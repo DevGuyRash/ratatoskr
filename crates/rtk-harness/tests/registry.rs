@@ -178,7 +178,8 @@ fn merged_retention_and_approval_machines_execute_their_standing_regressions() {
 fn merged_outbound_federation_and_kt_machines_are_executed() {
     let report = run_scenarios(23).unwrap();
     for id in [
-        "H-EFF-5", "H-EFF-6", "H-EFF-7", "H-LNK-8", "H-LNK-9", "H-FED-1", "H-ADM-9", "H-ADV-9",
+        "H-REST-3", "H-REST-5", "H-EFF-5", "H-EFF-6", "H-EFF-7", "H-LNK-8", "H-LNK-9", "H-FED-1",
+        "H-ADM-9", "H-ADV-9",
     ] {
         let result = report.iter().find(|r| r.id == id).unwrap();
         assert_ne!(result.coverage, Coverage::NotRun, "{id}");

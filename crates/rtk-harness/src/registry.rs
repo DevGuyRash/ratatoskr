@@ -244,9 +244,11 @@ fn missing(id: &str) -> &'static [&'static str] {
         "H-OFF-1" | "H-OFF-4" => {
             &["SDK bundle import, safe rejoin and durable endpoint driver are not available"]
         }
-        "H-RPL-10" | "H-REST-3" | "H-REST-5" => {
-            &["Missing SDK authority, consent or admission exercise in this scenario"]
-        }
+        "H-REST-3" => &["Rehearsal still needs MLS state discard and fresh-leaf rejoin"],
+        "H-REST-5" => &[
+            "Live duplicate WSS clients and offline restart are exercised separately in rtk-sdk tests/broker_wss.rs",
+        ],
+        "H-RPL-10" => &["Missing SDK authority, consent or admission exercise in this scenario"],
         "H-REST-1" | "H-EFF-4" => &[
             "Broker/SDK retention and outbound integration is unavailable; lower-machine coverage alone does not execute this entire scenario",
         ],

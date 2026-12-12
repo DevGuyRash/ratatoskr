@@ -18,6 +18,7 @@ use rtk_proto::{Admitter, DeviceCertificate, JoinConsent, JoinMode, KeyPackageRe
 use rtk_types::{ClientClass, Confidentiality, Discoverability, KeyCustody, LinkLevel, ReachClass};
 
 pub(super) fn run(results: &mut Results, rng: &mut SeededRng, now: Timestamp) -> Result<(), Error> {
+    recovery(results)?;
     let inviter = SigningKey::generate(rng, KeyClass::Device);
     let member = SigningKey::generate(rng, KeyClass::Device);
     let certificate = |principal, device, key: &SigningKey, key_custody| {
@@ -278,5 +279,120 @@ pub(super) fn run(results: &mut Results, rng: &mut SeededRng, now: Timestamp) ->
                 )),
         ));
     }
+    Ok(())
+}
+
+fn recovery(results: &mut Results) -> Result<(), Error> {
+    use rtk_identity::{
+        KeyAdmissionStatus, SafeRejoinDecision, SafeRejoinInput, WorkspaceIdentity,
+        safe_rejoin_decision,
+    };
+    use rtk_secrets::{
+        CustodianId, SliceId,
+        budget::{BudgetMode, BudgetPolicy, CountBudget, SliceGrant},
+    };
+    let identity = WorkspaceIdentity {
+        device: d(1),
+        machine_binding: [1; 32],
+        state_counter: 9,
+        secret_handles: vec![],
+    };
+    let copy: WorkspaceIdentity = rtk_codec::from_slice(&rtk_codec::to_vec(&identity)?)?;
+    let checks = results.entry("H-REST-5").or_default();
+    checks.push(check(
+        "a copied workspace on another machine requires new enrollment",
+        copy.load([2; 32], 9).is_err_and(|e| {
+            e.workspace_remedy()
+                .is_some_and(|r| r.command() == "rtk enroll --new-device")
+        }),
+    ));
+    let current = copy.load([1; 32], 9)?;
+    let restored = copy.load([1; 32], 7)?;
+    let snapshot = SafeRejoinInput {
+        local_generation: restored.counter,
+        broker_generation: current.counter,
+        hardware_counter: Some(current.counter),
+        local_epoch: 3,
+        broker_epoch: 4,
+        queued_handshakes: 1,
+        checkpoint_generation: None,
+        key_status: KeyAdmissionStatus::Active,
+    };
+    checks.push(check(
+        "the original accepts its queued handshake but a rolled-back copy must rejoin",
+        !current.restored
+            && restored.restored
+            && restored.device == current.device
+            && safe_rejoin_decision(SafeRejoinInput {
+                local_generation: current.counter,
+                ..snapshot
+            })? == SafeRejoinDecision::Normal
+            && safe_rejoin_decision(snapshot)? == SafeRejoinDecision::Restored,
+    ));
+    for key_status in [KeyAdmissionStatus::Revoked, KeyAdmissionStatus::Suspect] {
+        checks.push(check(
+            "a restored copy with a revoked or suspect key requires readmission",
+            safe_rejoin_decision(SafeRejoinInput {
+                key_status,
+                ..snapshot
+            })? == SafeRejoinDecision::ReadmissionRequired,
+        ));
+    }
+    let checks = results.entry("H-REST-3").or_default();
+    checks.push(check(
+        "a signed broker record behind hardware cannot authorize resumption",
+        safe_rejoin_decision(SafeRejoinInput {
+            local_generation: 9,
+            broker_generation: 8,
+            ..snapshot
+        })? == SafeRejoinDecision::BrokerRegressed,
+    ));
+    let owner = CustodianId([1; 32]);
+    let other = CustodianId([2; 32]);
+    let mut budget = CountBudget::new(
+        &BudgetPolicy {
+            carry: None,
+            mode: BudgetMode::Partitioned,
+            count: Some(6),
+            slices: vec![
+                SliceGrant {
+                    id: SliceId([1; 16]),
+                    custodian: owner,
+                    size: 2,
+                },
+                SliceGrant {
+                    id: SliceId([3; 16]),
+                    custodian: other,
+                    size: 4,
+                },
+            ],
+        },
+        BTreeSet::from([owner, other]),
+    )?;
+    budget.transfer(
+        other,
+        SliceId([3; 16]),
+        SliceGrant {
+            id: SliceId([2; 16]),
+            custodian: owner,
+            size: 2,
+        },
+    )?;
+    budget.spend_partitioned(owner, SliceId([1; 16]))?;
+    let before = budget.remaining(owner);
+    budget.discard_restored_slices(owner);
+    checks.push(check(
+        "restore discards every local slice and preserves another custodian's allowance",
+        before == Some(3)
+            && budget.remaining(owner) == Some(0)
+            && budget.remaining(other) == Some(2)
+            && [1, 2].into_iter().all(|n| {
+                refused(
+                    budget.spend_partitioned(owner, SliceId([n; 16])),
+                    Outcome::SecretBudgetExhausted,
+                )
+            })
+            && budget.spend_partitioned(other, SliceId([3; 16])).is_ok(),
+    ));
     Ok(())
 }
