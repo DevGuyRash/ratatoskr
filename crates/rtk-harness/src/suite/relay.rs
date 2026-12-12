@@ -5,7 +5,7 @@ use rtk_policy::CapabilityIssuer;
 use rtk_proto::{RelayTarget, UseEffect, UseRequest};
 use rtk_secrets::{
     CustodianId, ReleaseId, SliceId,
-    budget::{BudgetMode, BudgetPolicy, SliceGrant},
+    budget::{BudgetMode, BudgetPolicy, SliceGrant, SpendRegister},
     custody::RecipientPath,
     ledger::LeakageLedger,
     machine::{AdapterAdmission, LeakTransfer, RelayContext, UseContext, UseState},
@@ -259,13 +259,11 @@ pub(super) fn run(
             && spent.counts().remaining(source.custodian) == Some(0),
     ));
 
-    let relay = credential.verify(
-        issuer.root()?,
-        &PolicyVerification {
-            relay: true,
-            ..verification
-        },
-    )?;
+    let relay_check = PolicyVerification {
+        relay: true,
+        ..verification
+    };
+    let relay = credential.verify(issuer.root()?, &relay_check)?;
     let recipient = CustodianId([8; 32]);
     let grant = SliceGrant {
         id: SliceId([2; 16]),
@@ -315,6 +313,56 @@ pub(super) fn run(
     checks.push(check(
         "a spent slice cannot be relayed",
         refused(transfer(spent, &child), Outcome::SecretBudgetExhausted),
+    ));
+    // §23.3 NG-13. Two competing reservations name different children of
+    // one sequenced use. Only the first branch reaches this custodian.
+    let mut parent = policy.clone();
+    parent.budget.mode = BudgetMode::Sequenced;
+    parent.budget.slices.clear();
+    let sequenced =
+        PolicyCredential::mint(parent.clone(), &issuer, holder, now, parent.expires, rng)?;
+    let verified = sequenced.verify(issuer.root()?, &relay_check)?;
+    let mut state = UseState::new(&parent, now)?;
+    let mut balance = ledger.clone();
+    let preflight = refused(
+        state.relay(&verified, &child, &input, &mut balance, now),
+        Outcome::SecretBudgetUnreachable,
+    );
+    let mut register = SpendRegister::new(&parent)?;
+    let mut fork = register.clone();
+    let winner = register.reserve(source.custodian, child.digest()?, None, Seq(1), 1, true)?;
+    let mut alternate = child.clone();
+    alternate.budget.slices[0].id = SliceId([3; 16]);
+    let conflict = fork.reserve(source.custodian, alternate.digest()?, None, Seq(1), 1, true)?;
+    let authorized = RelayContext {
+        register: Some(&winner),
+        grant: input.grant.clone(),
+        ..input
+    };
+    let decision = state.relay(&verified, &child, &authorized, &mut balance, now)?;
+    let mut recovered: UseState = rtk_codec::from_slice(&rtk_codec::to_vec(&state)?)?;
+    recovered.discard_restored_slices(source.custodian);
+    let before = balance.clone();
+    let replay_denied = refused(
+        recovered.relay(&verified, &child, &authorized, &mut balance, now),
+        denied.clone(),
+    );
+    let received = UseState::new(&decision.policy, now)?;
+    let mut restored: UseState = rtk_codec::from_slice(&rtk_codec::to_vec(&received)?)?;
+    restored.discard_restored_slices(recipient);
+    let (consistent, contradicted) = super::retention::compare_winners(rng, now, winner, conflict)?;
+    checks.push(check(
+        crate::coverage::RELAY_FORK,
+        preflight
+            && decision.transferred == 1
+            && register.remaining() == 0
+            && recovered.remaining_count(None) == Some(0)
+            && replay_denied
+            && balance == before
+            && received.remaining_count(Some(recipient)) == Some(1)
+            && restored.remaining_count(Some(recipient)) == Some(0)
+            && consistent
+            && contradicted,
     ));
     let mut longer = child.clone();
     longer.expires = policy.expires.saturating_add(DurationMs::from_secs(1));

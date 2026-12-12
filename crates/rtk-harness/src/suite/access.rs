@@ -383,7 +383,20 @@ fn spend_rules(
         .clone()
         .reserve(custodian, [1; 32], None, Seq(1), 1, true)?;
     let b = register.reserve(other, [2; 32], None, Seq(1), 1, true)?;
-    super::retention::compare_winners(results, rng, now, a, b)?;
+    let (consistent, contradicted) = super::retention::compare_winners(rng, now, a, b)?;
+    results.insert(
+        "H-ADV-1",
+        vec![
+            check(
+                "two members agreeing about the same signed chain do not flag a fork",
+                consistent,
+            ),
+            check(
+                "competing signed winners at the same position contradict the space",
+                contradicted,
+            ),
+        ],
+    );
     super::relay::run(results, rng, now, before_sharing, path)
 }
 

@@ -263,12 +263,11 @@ impl Message {
 // Each custodian sees its own signed write sequenced at the same position. Neither
 // can distinguish the fork until the members exchange their authenticated views.
 pub(super) fn compare_winners(
-    results: &mut Results,
     rng: &mut SeededRng,
     now: Timestamp,
     first: rtk_secrets::budget::WonReservation,
     second: rtk_secrets::budget::WonReservation,
-) -> Result<(), Error> {
+) -> Result<(bool, bool), Error> {
     let f = Message::new(
         rng,
         now,
@@ -332,24 +331,14 @@ pub(super) fn compare_winners(
     )?;
     let mut audit = rtk_secrets::budget::SpendAudit::default();
     audit.observe(first.stamp())?;
-    results.insert(
-        "H-ADV-1",
-        vec![
-            check(
-                "two members agreeing about the same signed chain do not flag a fork",
-                compare_checkpoints(&a, &same, &f.devices).is_ok(),
-            ),
-            check(
-                "competing signed winners at the same position contradict the space",
-                matches!(
-                    compare_checkpoints(&a, &b, &f.devices),
-                    Err(rtk_retention::Error::Contradicted(_))
-                ) && audit.observe(second.stamp()).is_err()
-                    && audit.contradicted(),
-            ),
-        ],
-    );
-    Ok(())
+    Ok((
+        compare_checkpoints(&a, &same, &f.devices).is_ok(),
+        matches!(
+            compare_checkpoints(&a, &b, &f.devices),
+            Err(rtk_retention::Error::Contradicted(_))
+        ) && audit.observe(second.stamp()).is_err()
+            && audit.contradicted(),
+    ))
 }
 
 pub(super) struct NoticeSource {

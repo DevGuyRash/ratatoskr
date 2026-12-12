@@ -117,6 +117,8 @@ pub(crate) const WEBHOOK_RETRY: &str =
     "burn prevents restored webhook retry without erasing the possible disclosure";
 pub(crate) const OFFLINE_REPLY: &str =
     "restored offline reply waits for burn catch-up and persists its redaction";
+pub(crate) const RELAY_FORK: &str =
+    "sequenced relay survives custodian restore and detects contradictory winners";
 pub(crate) const DIRECT_NOTIFY: &str =
     "locked pair declares notify and cancels the notice after a signed burn";
 pub(crate) const STALE_BUNDLE: &str =
@@ -238,6 +240,7 @@ pub fn combination_report(build_hash: [u8; 32], seed: u64) -> Result<Combination
                 .iter()
                 .all(|c| c.passed() && c.criteria.get(DISCLOSURE_RESTORE) == Some(&true)),
         ),
+        ("NG-13", observed("H-SEC-8", RELAY_FORK)),
         ("NG-14", observed("H-SEC-4", REFLECT_REDIRECT)),
         ("NG-16", observed("H-LNK-9", DIRECT_NOTIFY)),
     ] {
