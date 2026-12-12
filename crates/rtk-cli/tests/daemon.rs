@@ -74,6 +74,44 @@ async fn owned_daemon_lease_bootstraps_and_calls_up() {
     );
 }
 
+/// PRD §5 and §13.1. A malformed query must not initiate the first direct directory fetch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn directory_search_validates_before_the_first_direct_fetch() {
+    let mut daemon = support::Daemon::start().await;
+    daemon.up().await;
+    for (args, code, disclosures) in [
+        (r#"{"query":"one","query":"two","page":{"limit":5}}"#, 2, 0),
+        (r#"{"query":"unlisted","page":{"limit":5}}"#, 0, 1),
+    ] {
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk"))
+            .env_clear()
+            .env("RTK_API_TOKEN", daemon.authorization.as_str())
+            .args(["--json", "--state-dir"])
+            .arg(daemon.state.path())
+            .args(["directory", "search", "--args", args])
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(code), "{response}");
+        assert_eq!(response["operation"], "directory.search");
+        assert_eq!(response["schema"], "cli.json.directory.search/3");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr)
+                .matches("The host sees the fetch IP.")
+                .count(),
+            disclosures
+        );
+        if code == 0 {
+            assert_eq!(response["reply"]["result"]["items"], serde_json::json!([]));
+        } else {
+            assert_eq!(response["reply"]["outcome"], "malformed");
+        }
+    }
+    daemon.stop();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn binary_opens_a_members_locator_against_the_real_daemon() {
     use rtk_api::dto::*;

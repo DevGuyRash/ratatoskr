@@ -41,6 +41,7 @@ fn clap_failures_name_the_requested_catalogue_operation() {
     for (words, expected) in [
         (vec!["secret", "put", "--unknown"], "secret.put"),
         (vec!["role", "edit", "--unknown"], "role.edit"),
+        (vec!["directory", "search", "--unknown"], "directory.search"),
         (vec!["thread", "list", "--unknown"], "thread.list"),
         (vec!["request", "submit", "--unknown"], "request.submit"),
         (vec!["inbox", "watch", "--unknown"], "inbox.watch"),

@@ -20,6 +20,10 @@ Set `space` to the space ID returned by `rtk up`. Run `rtk thread list --args "{
 
 For a local installation without a running daemon, pass the same `--state-dir` to `rtk up` and each subsequent `rtk --start-daemon` command. Ordinary local sends wait for the embedded broker's acknowledgment before that command exits. The `durably-queued` outcome means the endpoint has saved the message and its delivery remains pending. Retry with the original idempotency key.
 
+## Finding a space
+
+Run `rtk directory search --args '{"query":"project","page":{"limit":10}}'` to search published space cards. Unlisted spaces require the exact space ID. The CLI prints the host visibility warning before the first direct fetch. A configured oblivious relay keeps the request on the relayed path.
+
 ## Webhook inventory
 
 Run `rtk webhook list --args '{"limit":10}'` to list declarations visible to this endpoint. Supply `space` to restrict the page or `cursor` to continue from the returned `next_cursor`. Use `rtk webhook get --args "{\"registration\":\"$registration\"}"` for a single registration. Only the registrant sees the full sink and outcome lookup URLs. The daemon checks the authority journal for removals, so a populated page needs a broker connection.

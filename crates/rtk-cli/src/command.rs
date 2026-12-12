@@ -203,6 +203,10 @@ pub enum Command {
     Explain(ExplainArgs),
     Preflight(JsonArgs),
     Rehearse(RehearseArgs),
+    Directory {
+        #[command(subcommand)]
+        command: DirectoryCommand,
+    },
     Space {
         #[command(subcommand)]
         command: SpaceCommand,
@@ -522,6 +526,7 @@ simple_group!(InboxCommand { Watch => InboxWatch });
 simple_group!(JoinCommand { Approve => JoinApprove });
 simple_group!(InterruptCommand { Reports => InterruptReports });
 simple_group!(RequestCommand { Submit => RequestSubmit, Get => RequestGet, Cancel => RequestCancel, Dispute => RequestDispute, Resolve => RequestResolve, ForceClose => RequestForceClose, ForceCloseGet => RequestForceCloseGet, ConstraintsAdd => RequestConstraintsAdd, ConstraintsGet => RequestConstraintsGet, Redrive => RequestRedrive });
+simple_group!(DirectoryCommand { Search => DirectorySearch });
 simple_group!(ThreadCommand { Create => ThreadCreate, List => ThreadList, Follow => ThreadFollow, Unfollow => ThreadUnfollow });
 simple_group!(MessageCommand { Read => MessageRead, Edit => MessageEdit, CrossPost => MessageCrossPost, Search => MessageSearch, Lineage => MessageLineage, Derived => MessageDerived });
 simple_group!(AttachmentCommand { Read => AttachmentRead });
@@ -1479,6 +1484,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Reconcile(args) => generic(OperationId::Reconcile, &args).map(Some),
         Command::Explain(args) => explain_invocation(&args).map(Some),
         Command::Preflight(args) => generic(OperationId::Preflight, &args).map(Some),
+        Command::Directory { command } => generic(operation, command.request().1).map(Some),
         Command::Space { command } => generic(operation, command.request().1).map(Some),
         Command::Template { command } => generic(operation, command.request().1).map(Some),
         Command::Dm(args) => dm_invocation(&args).map(Some),
@@ -1618,6 +1624,7 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Explain(_) => OperationId::Explain,
         Command::Preflight(_) => OperationId::Preflight,
         Command::Rehearse(_) => OperationId::Rehearse,
+        Command::Directory { command } => command.request().0,
         Command::Space { command } => command.request().0,
         Command::Template { command } => command.request().0,
         Command::Dm(_) => OperationId::Dm,
@@ -2413,18 +2420,6 @@ where
             return response_exit_code(&value);
         }
     }
-    let mut fetch_arguments =
-        serde_json::from_slice::<Value>(&invocation.arguments).unwrap_or(Value::Null);
-    if operation == OperationId::DirectorySearch
-        && let Some(arguments) = fetch_arguments.as_object_mut()
-    {
-        arguments
-            .entry("direct_fetch_disclosed")
-            .or_insert(Value::Bool(false));
-        if let Ok(encoded) = serde_json::to_vec(&fetch_arguments) {
-            invocation.arguments = encoded;
-        }
-    }
     let bodies = loop {
         let result = match await_with_daemon_shutdown(
             &mut lease,
@@ -2439,20 +2434,16 @@ where
             Ok(result) => result,
             Err(()) => return 130,
         };
-        let disclosure = result
-            .as_ref()
-            .ok()
-            .and_then(|body| serde_json::from_slice::<Value>(body).ok())
-            .is_some_and(|value| {
-                value["reply"]["reason"] == rtk_net::fetch::DIRECT_FETCH_DISCLOSURE
-            });
         if operation == OperationId::DirectorySearch
-            && fetch_arguments["direct_fetch_disclosed"] != true
-            && disclosure
-            && let Some(arguments) = fetch_arguments.as_object_mut()
+            && let Ok(body) = &result
+            && let Ok(value) = serde_json::from_slice::<Value>(body)
+            && value["reply"]["reason"] == rtk_net::fetch::DIRECT_FETCH_DISCLOSURE
+            && let Ok(mut search) =
+                serde_json::from_slice::<DirectorySearchRequest>(&invocation.arguments)
+            && !search.direct_fetch_disclosed
         {
-            arguments.insert("direct_fetch_disclosed".into(), Value::Bool(true));
-            if let Ok(encoded) = serde_json::to_vec(&fetch_arguments) {
+            search.direct_fetch_disclosed = true;
+            if let Ok(encoded) = serde_json::to_vec(&search) {
                 eprintln!("{}", rtk_net::fetch::DIRECT_FETCH_DISCLOSURE);
                 invocation.arguments = encoded;
                 continue;
