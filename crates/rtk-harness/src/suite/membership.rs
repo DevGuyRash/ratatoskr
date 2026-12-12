@@ -242,6 +242,7 @@ pub(super) fn run(results: &mut Results, rng: &mut SeededRng, now: Timestamp) ->
         ));
     }
 
+    super::controllers::run(results, rng, &add.committer_device_set, now)?;
     let registry = OperationRegistry::core();
     for level in [LinkLevel::L1, LinkLevel::L2] {
         let mut link = LinkRequest {

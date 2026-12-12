@@ -1,0 +1,244 @@
+//! Controller objections, re-identification, and consent rollback (§4.6, §4.11, §12.9).
+use super::*;
+use rtk_identity::{
+    AnnouncementSigner, ControllerCard, ControllerSet, DeviceSet, IdentityAuthorityKeyCertificate,
+    IdentityContext, IdentityEvent, IdentityMarking, IdentityRecord, JournaledIdentity, OrgRoot,
+    RecoveryAnnouncement, RecoveryEventKind, StatementState, replay_identity,
+};
+use rtk_proto::{
+    ConsentAction, ConsentDecision, ConsentManifest, ConsentRule, ConsentScope, ConsentSubject,
+    ControllerSetChange, ControllerStatement, ControllerStatementBody, KeyMaterial, PrincipalKind,
+    SignedControllerStatement,
+};
+use rtk_types::OrgId;
+
+pub(super) fn run(
+    results: &mut Results,
+    rng: &mut SeededRng,
+    devices: &DeviceSet,
+    now: Timestamp,
+) -> Result<(), Error> {
+    let at = |hours| now.saturating_add(DurationMs::from_hours(hours));
+    let root_key = SigningKey::generate(rng, KeyClass::OrgRoot);
+    let org = OrgId::from_bytes([1; 16]);
+    let root = OrgRoot::new(org, root_key.verifying_key());
+    let authority = SigningKey::generate(rng, KeyClass::IdentityAuthority);
+    let certificate = IdentityAuthorityKeyCertificate::sign(
+        org,
+        authority.verifying_key(),
+        now,
+        at(500),
+        &root_key,
+    )?;
+    let a = SigningKey::generate(rng, KeyClass::Controller);
+    let b = SigningKey::generate(rng, KeyClass::Controller);
+    let key = |signer: &SigningKey| KeyMaterial::Ed25519(signer.verifying_key());
+    let pair = ControllerSet::new(1, vec![key(&a), key(&b)], 1, 2)?;
+    let solo = ControllerSet::new(1, vec![key(&a)], 1, 1)?;
+    let sign = |body, signer, time| {
+        SignedControllerStatement::sign_ed25519(
+            ControllerStatement {
+                principal: p(1),
+                body,
+                signed_at: time,
+            },
+            &[signer],
+        )
+    };
+    let proposal = |rng: &mut SeededRng, signer| {
+        sign(
+            ControllerStatementBody::ControllerChange {
+                base_version: 1,
+                change: ControllerSetChange::AddKey(key(&SigningKey::generate(
+                    rng,
+                    KeyClass::Controller,
+                ))),
+                proposed_at: now,
+            },
+            signer,
+            now,
+        )
+    };
+    let first = proposal(rng, &a)?;
+    let second = proposal(rng, &b)?;
+    let veto = |proposal: &SignedControllerStatement, signer| -> Result<IdentityEvent, Error> {
+        Ok(IdentityEvent::ControllerVeto(sign(
+            ControllerStatementBody::Veto {
+                change: proposal.digest()?,
+            },
+            signer,
+            at(2),
+        )?))
+    };
+    let entry = |position, hour, event| JournaledIdentity {
+        position,
+        sequenced_at: at(hour),
+        event,
+    };
+    let replay = |set: &ControllerSet, journal: &[JournaledIdentity], hour, suspect: &[_]| {
+        let time = at(hour);
+        replay_identity(
+            journal,
+            &IdentityContext {
+                owner: p(1),
+                initial_set: set,
+                device_set: devices,
+                root: Some(&root),
+                bindings: &[],
+                kt_head_at: time,
+                kt_max_staleness: DurationMs::from_hours(1),
+                window: DurationMs::from_hours(72),
+                suspect,
+                recorded: &[],
+                verifier: None,
+            },
+            time,
+        )
+    };
+    let initial = entry(1, 1, IdentityEvent::Statement(first.clone()));
+    let mut journal = vec![initial.clone()];
+    let mut takeover = Vec::new();
+    for (name, set) in [("one key", &solo), ("two keys", &pair)] {
+        let pending = replay(set, &journal, 72, &[])?;
+        let matured = replay(set, &journal, 73, &[])?;
+        takeover.push(check(
+            &format!("{name} waits 72 hours from sequencing"),
+            pending.controller_set.as_ref() == Some(set)
+                && pending
+                    .statements
+                    .iter()
+                    .any(|s| matches!(s.state, StatementState::Pending(_))),
+        ));
+        takeover.push(check(
+            &format!("{name} unopposed change takes effect at the deadline"),
+            matured
+                .controller_set
+                .is_some_and(|s| s.version() == 2 && s.keys().len() == set.keys().len() + 1),
+        ));
+    }
+    takeover.push(check(
+        "single-controller card warns of one-key takeover",
+        ControllerCard::from_set(&solo).marking == Some(IdentityMarking::OneKeyControllerTakeover)
+            && ControllerCard::from_set(&pair).marking.is_none(),
+    ));
+    journal.push(entry(2, 2, veto(&first, &b)?));
+    let vetoed = replay(&pair, &journal, 100, &[])?;
+    let mut race = vec![check(
+        "timely veto prevents a set change after the window",
+        vetoed.controller_set.as_ref() == Some(&pair) && !vetoed.contested(),
+    )];
+    journal = vec![
+        initial,
+        entry(2, 1, IdentityEvent::Statement(second.clone())),
+        entry(3, 2, veto(&first, &b)?),
+        entry(4, 2, veto(&second, &a)?),
+    ];
+    let contested = replay(&pair, &journal, 100, &[])?;
+    race.push(check(
+        "mutual vetoes cannot resolve by waiting",
+        contested.contested()
+            && contested.controller_set.as_ref() == Some(&pair)
+            && contested
+                .statements
+                .iter()
+                .filter(|s| s.state == StatementState::Deadlocked)
+                .count()
+                == 2,
+    ));
+    journal.push(entry(5, 101, IdentityEvent::Statement(proposal(rng, &b)?)));
+    let bypass = replay(&pair, &journal, 200, &[])?;
+    race.push(check(
+        "ordinary proposals cannot clear the dispute",
+        bypass.contested() && bypass.controller_set.as_ref() == Some(&pair),
+    ));
+    let replacement = ControllerSet::new(2, vec![key(&b)], 1, 1)?;
+    let announcement = Signed::sign(
+        RecoveryAnnouncement {
+            principal: p(1),
+            kind: RecoveryEventKind::ControllerSetReestablished,
+            signer: AnnouncementSigner::Authority,
+            device: None,
+            approving_device: None,
+            removed_device: None,
+            org: Some(org),
+            controller_set: Some(replacement.clone()),
+            proposed_at: at(202),
+        },
+        &authority,
+    )?;
+    journal.push(entry(
+        6,
+        202,
+        IdentityEvent::Record(IdentityRecord::Recovery {
+            announcement,
+            authority: Some(certificate),
+            certificate: None,
+        }),
+    ));
+    let open = replay(&pair, &journal, 273, &[])?;
+    let resolved = replay(&pair, &journal, 274, &[])?;
+    race.push(check(
+        "certified re-identification also waits out its objection window",
+        open.contested()
+            && open.controller_set.as_ref() == Some(&pair)
+            && !resolved.contested()
+            && resolved.controller_set.as_ref() == Some(&replacement),
+    ));
+    takeover.extend(race.iter().cloned());
+    results.insert("H-RACE-9", race);
+
+    let manifest = |version, decision| -> Result<ConsentManifest, Error> {
+        Ok(ConsentManifest {
+            principal: p(1),
+            version,
+            base_version: (version > 1).then_some(1),
+            issued_at: now,
+            rules: vec![ConsentRule::new(
+                ConsentSubject::Anyone,
+                ConsentAction::Contact,
+                decision,
+                None,
+                ConsentScope::Global,
+                Some(at(48)),
+                false,
+                None,
+                None,
+            )?],
+        })
+    };
+    let floor = manifest(1, ConsentDecision::Deny)?;
+    let loosened = manifest(2, ConsentDecision::Allow)?;
+    let statement = sign(
+        ControllerStatementBody::ConsentLoosen(loosened.clone()),
+        &a,
+        at(3),
+    )?;
+    let suspect = replay(
+        &pair,
+        &[entry(1, 3, IdentityEvent::Statement(statement))],
+        4,
+        &[(key(&a).id()?, at(2))],
+    )?;
+    let reverted = rtk_policy::revert_consent_to_floor(&loosened, &floor, at(4))?;
+    let decide = |manifest| {
+        rtk_policy::evaluate_private_consent(
+            at(4),
+            Some(manifest),
+            ConsentAction::Contact,
+            &rtk_policy::ConsentWorld::default(),
+            PrincipalKind::Human,
+            None,
+        )
+    };
+    takeover.push(check(
+        "compromised-since rejects the loosening and restores the earlier denial",
+        suspect
+            .statements
+            .iter()
+            .any(|s| s.state == StatementState::Suspect)
+            && matches!(decide(&loosened), rtk_policy::ConsentResult::Allow { .. })
+            && matches!(decide(&reverted), rtk_policy::ConsentResult::Deny { .. }),
+    ));
+    results.insert("H-RPL-11", takeover);
+    Ok(())
+}

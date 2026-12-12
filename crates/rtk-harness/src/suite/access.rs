@@ -186,19 +186,18 @@ pub(super) fn run(results: &mut Results, rng: &mut SeededRng, now: Timestamp) ->
     };
     let custodian = CustodianId([7; 32]);
     let slice = SliceId([1; 16]);
-    let mut budget = CountBudget::new(
-        &BudgetPolicy {
-            mode: BudgetMode::Partitioned,
-            count: Some(1),
-            carry: None,
-            slices: vec![SliceGrant {
-                id: slice,
-                custodian,
-                size: 1,
-            }],
-        },
-        [custodian].into(),
-    )?;
+    let grant = BudgetPolicy {
+        mode: BudgetMode::Partitioned,
+        count: Some(1),
+        carry: None,
+        slices: vec![SliceGrant {
+            id: slice,
+            custodian,
+            size: 1,
+        }],
+    };
+    spend_rules(results, now, evidence, grant.clone(), custodian)?;
+    let mut budget = CountBudget::new(&grant, [custodian].into())?;
     let mut snapshot = budget.clone();
     let mut audit = SpendAudit::default();
     let first = budget.spend_partitioned(custodian, slice)?;
@@ -228,5 +227,145 @@ pub(super) fn run(results: &mut Results, rng: &mut SeededRng, now: Timestamp) ->
             ),
         ],
     );
+    Ok(())
+}
+
+/// One unspent use, first assigned to a single custodian, then shared through a sequencer (§7.11).
+fn spend_rules(
+    results: &mut Results,
+    now: Timestamp,
+    evidence: CapabilityEvidence,
+    budget: rtk_secrets::budget::BudgetPolicy,
+    custodian: rtk_secrets::CustodianId,
+) -> Result<(), Error> {
+    use rtk_secrets::{
+        CustodianId,
+        budget::{BudgetMode, Rate, SpendRegister},
+        machine::UseState,
+        policy::{ContainedForm, Destination, Recipient, Reveal, UseClause, UseForm, UsePolicy},
+    };
+    use rtk_types::{LineageId, MraClass, SecretHandleId, UseClass};
+    let other = CustodianId([8; 32]);
+    let bound = DurationMs::from_mins(5);
+    let mut policy = UsePolicy {
+        handle: SecretHandleId::from_bytes([1; 16]),
+        lineage: LineageId::from_bytes([1; 16]),
+        creator: p(1),
+        generation: Generation(1),
+        evidence,
+        recipients: vec![Recipient {
+            principal: p(2),
+            agent: true,
+            custodian,
+        }],
+        uses: vec![UseClause {
+            name: "http-header".into(),
+            form: UseForm::Contained {
+                form: ContainedForm::HttpHeader,
+                position: "Authorization".into(),
+                method: None,
+                path_prefix: None,
+            },
+            destination: Destination::Origin {
+                origin: "https://example.test".into(),
+                identity_pin: [5; 32],
+            },
+            class: UseClass::Mediated(MraClass::Mra4),
+            parameters: Default::default(),
+            effect: EffectClass::E1,
+            charged: false,
+            response_alphabet: rtk_secrets::ledger::Charge::bits(1)?,
+            rate: Some(Rate {
+                count: 1,
+                per: DurationMs::from_mins(1),
+            }),
+            twin: None,
+        }],
+        relay: None,
+        depth: 0,
+        budget,
+        q_l: None,
+        expires: now.saturating_add(DurationMs::from_hours(1)),
+        reveal: Reveal::Never,
+        acknowledgments: Default::default(),
+        high_value: false,
+        require_charged: false,
+        require_attested: false,
+        revocation_freshness: bound,
+    };
+    let checks = results.entry("H-SEC-9").or_default();
+    checks.push(check(
+        "contained agent use needs a reveal-equivalent acknowledgment",
+        refused(policy.validate(now), Outcome::PolicyDenied),
+    ));
+    policy.acknowledgments.reveal_equivalent = true;
+    let mut state = UseState::new(&policy, now)?;
+    let edge = now.saturating_add(bound);
+    let later = edge.saturating_add(DurationMs::from_millis(1));
+    let current = state.live(&policy, edge, now).is_ok();
+    let stale = refused(state.live(&policy, later, now), Outcome::PolicyInputStale);
+    checks.push(check(
+        "acknowledgment and an assigned slice admit the policy",
+        current,
+    ));
+    state.revoke();
+    let revoked = refused(
+        state.live(&policy, edge, edge),
+        Outcome::SecretUseDenied { reason: None },
+    );
+    policy.recipients.push(Recipient {
+        principal: p(3),
+        agent: true,
+        custodian: other,
+    });
+    policy.budget.slices.clear();
+    checks.push(check(
+        "an unsliced count cannot be shared between two custodians",
+        refused(policy.validate(now), Outcome::PolicyDenied),
+    ));
+    policy.budget.mode = BudgetMode::Sequenced;
+    checks.push(check(
+        "the same count can be shared through a sequencer",
+        policy.validate(now).is_ok(),
+    ));
+    let mut register = SpendRegister::new(&policy)?;
+    results.insert(
+        "H-OFF-3",
+        vec![
+            check(
+                "a partitioned slice stops at stale revocation evidence without debiting a use",
+                current && stale && state.counts().remaining(custodian) == Some(1),
+            ),
+            check(
+                "offline sequenced reservation is unreachable, with its slot still available",
+                refused(
+                    register.reserve(custodian, [1; 32], None, Seq(1), 1, false),
+                    Outcome::SecretBudgetUnreachable,
+                ) && register.remaining() == 1
+                    && register.sequence().is_none(),
+            ),
+        ],
+    );
+    let checks = results.entry("H-RACE-7").or_default();
+    checks.push(check(
+        "revocation takes effect before the next admission even with a fresh feed",
+        current && revoked,
+    ));
+    for (first, second) in [(custodian, other), (other, custodian)] {
+        let mut raced = register.clone();
+        let won = raced.reserve(first, [1; 32], None, Seq(1), 1, true).is_ok();
+        let lost = refused(
+            raced.reserve(second, [2; 32], None, Seq(2), 1, true),
+            Outcome::CasConflict,
+        );
+        let exhausted = refused(
+            raced.reserve(second, [2; 32], Some(Seq(1)), Seq(2), 1, true),
+            Outcome::SecretBudgetExhausted,
+        );
+        checks.push(check(
+            "one custodian wins the last use and the losing retry is exhausted",
+            won && lost && exhausted && raced.remaining() == 0,
+        ));
+    }
     Ok(())
 }

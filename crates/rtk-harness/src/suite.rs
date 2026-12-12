@@ -2,6 +2,8 @@
 mod access;
 mod admission;
 mod approvals;
+mod authority;
+mod controllers;
 mod membership;
 mod outbound;
 mod retention;
@@ -75,6 +77,7 @@ pub(crate) fn run(seed: u64) -> Result<Results, Error> {
     let device_key = SigningKey::generate(&mut rng, KeyClass::Device);
     let broker_key = SigningKey::generate(&mut rng, KeyClass::Broker);
     admission::run(&mut results, &device_key, now)?;
+    authority::run(&mut results, &mut rng, &device_key, now)?;
     // Claims, partitions, stale holders and all-declined anycast.
     let mut claims =
         rtk_delivery::ClaimCoordinator::anycast(request(), BTreeSet::from([d(1), d(2)]))?;
@@ -207,6 +210,12 @@ pub(crate) fn run(seed: u64) -> Result<Results, Error> {
     let mut early = rtk_retention::copy::RecipientCopy::new(message(), p(1), now);
     let delivered = early.deliver(&envelope, &class, now, Default::default())?;
     let burned = early.evaluate(&envelope, &class, later, Default::default())?;
+    results.entry("H-CNT-3").or_default().push(check(
+        "at-time burn follows the injected trigger even across a one millisecond skew",
+        delivered.refusal.is_none()
+            && denied.refusal == Some(Outcome::BurnedBeforeDelivery)
+            && early.is_deleted(),
+    ));
     results.insert(
         "H-RACE-1",
         vec![

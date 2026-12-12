@@ -196,6 +196,7 @@ fn missing(id: &str) -> &'static [&'static str] {
         "H-ADM-2" | "H-ADM-4" | "H-RACE-4" | "H-ADM-5" | "H-ADM-10" | "H-RPL-9" | "H-ADM-9" => &[],
         "H-ADM-1" | "H-ADM-6" | "H-ADM-7" | "H-ADM-8" | "H-LNK-4" | "H-RPL-7" | "H-RPL-13"
         | "H-SEC-1" | "H-APR-3" => &[],
+        "H-RACE-9" | "H-RPL-11" => &[],
         "H-OFF-2" => &["Real secret-use and SDK bundle-import drivers remain unavailable"],
         "H-LNK-8" => {
             &["Bridge-only user pair-space creation and labeling require the bridge/SDK owners"]
@@ -209,7 +210,7 @@ fn missing(id: &str) -> &'static [&'static str] {
         "H-EFF-7" => &[
             "Full outbound service execution and external duplicate observations require the service owner",
         ],
-        "H-CNT-1" => &[],
+        "H-CNT-1" | "H-CNT-3" | "H-RACE-3" => &[],
         "H-CNT-2" => &["Federation coordinator and broker minority-side grants"],
         "H-CNT-4" => &["Adapter activation completion and live W4 runtime measurements"],
         "H-ADV-1" => &["Signed cross-endpoint checkpoint comparison through broker/SDK drivers"],
@@ -217,7 +218,7 @@ fn missing(id: &str) -> &'static [&'static str] {
             &["Broker ping webhook sink and SDK semantic dispatch integration"]
         }
         "H-ADV-5" => &["Broker withheld-feed gaps and export/bridge/notify driver integration"],
-        "H-RACE-7" => &["rtk-secrets revocation and use-policy evaluation"],
+        "H-RACE-7" => &["End-to-end admission of a signed use against concurrent revocation"],
         "H-REST-2" | "H-REST-4" | "H-RPL-14" | "H-RPL-15" => &[],
         "H-REST-6" => {
             &["Real PostgreSQL synchronous and asynchronous standby failover is rtk-e2e evidence"]
@@ -233,7 +234,7 @@ fn missing(id: &str) -> &'static [&'static str] {
         ],
         "H-EFF-8" => &["Full outbound driver from disclosure ledger to network send"],
         "H-RPL-17" => &["SDK ancestor fetching and depth-unverified rendering"],
-        "H-OFF-3" => &["rtk-secrets sequenced-budget reachability and custodian offline driver"],
+        "H-OFF-3" | "H-SEC-9" => &[],
         "H-FED-1" => &["Broker federation coordinator succession integration"],
         "H-FED-2" => &["Extension hot-swap and HostGateway effect-journal integration"],
         "H-FED-4" => &["SDK/MLS sequencer commit-conflict retry integration"],
@@ -258,7 +259,7 @@ fn missing(id: &str) -> &'static [&'static str] {
         id if id.starts_with("H-ADM-")
             || id.starts_with("H-RPL-")
             || id.starts_with("H-RACE-")
-            || matches!(id, "H-REST-3" | "H-REST-5" | "H-CNT-3") =>
+            || matches!(id, "H-REST-3" | "H-REST-5") =>
         {
             &["Missing SDK authority, consent or admission exercise in this scenario"]
         }
