@@ -2775,11 +2775,16 @@ async fn device_lookup_reuses_recorded_chains_but_still_checks_the_selected_peer
     use rtk_explain::explain::{Item, Target};
     let _serial = FAILPOINTS.lock().await;
     let Pair {
-        pki, alice, bob, a, ..
+        pki,
+        mut alice,
+        bob,
+        a,
+        ..
     } = pair(207).await;
     let other = Member::enroll(&pki, 209, PrincipalKind::Human).await;
     introduce(&other, &bob).await;
-    let lookup = || bob.endpoint.explain_metadata(Target::Device(alice.device));
+    let device = alice.device;
+    let lookup = || bob.endpoint.explain_metadata(Target::Device(device));
     let first = lookup().await.unwrap();
     assert!(
         matches!(first.detail(), Some(Item::Device(report)) if report.principal == alice.principal)
@@ -2799,6 +2804,30 @@ async fn device_lookup_reuses_recorded_chains_but_still_checks_the_selected_peer
     let known = lookup().await.unwrap();
     assert!(
         matches!(known.detail(), Some(Item::Device(report)) if report.principal == alice.principal)
+    );
+    let linked = alice.link_device(&pki, 210).await;
+    bob.endpoint
+        .record_principal(alice.facts.clone())
+        .await
+        .unwrap();
+    // Rebuilding after the peer write must now see the unreadable row. A stale
+    // positive cache hit would silently return the old chain here.
+    assert!(matches!(lookup().await, Err(SdkError::Store(_))));
+    db.execute(
+        "UPDATE sdk_records SET value=?2 WHERE kind='peer' AND key=?1",
+        rusqlite::params![
+            other.principal.as_bytes().as_slice(),
+            rtk_codec::to_vec(&other.facts).unwrap()
+        ],
+    )
+    .unwrap();
+    let newest = bob
+        .endpoint
+        .explain_metadata(Target::Device(linked.device))
+        .await
+        .unwrap();
+    assert!(
+        matches!(newest.detail(), Some(Item::Device(report)) if report.principal == alice.principal)
     );
     damage(alice.principal);
     assert!(matches!(lookup().await, Err(SdkError::Store(_))));

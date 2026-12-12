@@ -4426,9 +4426,9 @@ async fn ssh_proxy_authenticates_to_a_pinned_host_without_an_agent_socket() {
         async fn auth_publickey(
             &mut self,
             user: &str,
-            key: &russh::keys::PublicKey,
+            key: russh::server::VerifiedPublicKey<'_>,
         ) -> Result<Auth, Self::Error> {
-            Ok(if user == "git" && key == &self.client {
+            Ok(if user == "git" && key.public_key == &self.client {
                 Auth::Accept
             } else {
                 Auth::reject()
@@ -4664,9 +4664,12 @@ async fn a_tier_l_ssh_use_checks_stderr_and_the_output_of_a_failed_command() {
         async fn auth_publickey(
             &mut self,
             user: &str,
-            key: &russh::keys::PublicKey,
+            key: russh::server::VerifiedPublicKey<'_>,
         ) -> Result<Auth, Self::Error> {
-            self.user = self.clients.iter().position(|client| client == key);
+            self.user = self
+                .clients
+                .iter()
+                .position(|client| client == key.public_key);
             Ok(if user == "git" && self.user.is_some() {
                 Auth::Accept
             } else {
