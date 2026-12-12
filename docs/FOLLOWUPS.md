@@ -16,21 +16,6 @@ Source review: `.git/verify-final-w1-rtk-identity.md` (final verification of wav
 
 - **N24** (`rtk-identity`, `handles.rs` `ExternalRoleBinding::renew`, `tests/bindings.rs`): four renewal guards survive mutation because no test exercises them (`attestation.principal != self.principal`, `attestation.key != self.key`, `validity_start != attestation.validity_start`, `validity_start >= self.expiry`); extend `renewal_requires_exact_signed_interval_and_a_still_live_binding` with one renewal per guard (another principal, another external key expecting `PolicyDenied` with the binding unchanged, a `validity_start` equal to the old `expiry`, a `validity_start` that differs from the attestation's).
 
-## rtk-adapters
-
-Source review: `.git/verify-final-w2-rtk-adapters.md` (final verification of wave2/rtk-adapters, merged as a minor carry-over).
-
-- **N8** (`rtk-adapters`, `hooks.rs` `is_unrestricted_group`, `tests/hooks.rs`): only the restricted side of the matcher predicate that install and uninstall share is tested, so narrowing it to an absent `matcher` keeps every hooks test green while install would refuse an existing match-all group (`"matcher": "*"` or `""`) as a conflict and uninstall would leave this build's `rtk inbox` handler registered in it; add a test that, for both the Claude and the Codex file, installs over and uninstalls from `"*"` and `""` groups holding that handler (install unchanged, uninstall empties both groups' `hooks`).
-
-## rtk-delivery
-
-Source review: `.git/verify-final-c-delivery.md`.
-
-- **V1** (`handling.rs`, first DLQ timestamp): add the verifier's `a_requarantine_after_redrive_keeps_the_first_dlq_time` case to `tests/handling.rs`; DLQ, manual redrive, re-quarantine and another DLQ must retain the first DLQ time and refuse redrive at the original seven-day boundary.
-- **V2** (`control.rs`, cleanup boundary): add `(t(10), true)` to `late_cleanup_is_recorded_without_claiming_timely_completion`, so a step completed exactly at its deadline still prevents `CleanedUp` when every other step has completed.
-- **V3** (`handling.rs`, deferral backoff): extend `deferral_requires_a_future_time_inside_the_existing_deadlines` with a `RetryPending` row and `until = next_at - 1`, expecting `malformed` without shortening the retry backoff.
-- **V5** (`outbound.rs`, quarantine clock guard): assert that `dead_letter_quarantine` before the quarantine time returns `malformed` with an unchanged snapshot, or remove the redundant guard.
-
 ## rtk-retention
 
 Source review: `.git/verify-final-c-delivery.md`.
