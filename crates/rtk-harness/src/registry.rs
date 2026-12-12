@@ -210,7 +210,10 @@ fn missing(id: &str) -> &'static [&'static str] {
         "H-EFF-6" => &[
             "The bridge owner must issue platform deletion and render deletion requested, advisory",
         ],
-        "H-CNT-2" => &["Federation coordinator and broker minority-side grants"],
+        "H-FED-1" | "H-LNK-10" => &[],
+        "H-CNT-2" => {
+            &["The endpoint grant issuer still needs to observe loss of the sequencer lease"]
+        }
         "H-CNT-4" => &["Adapter activation completion and live W4 runtime measurements"],
         "H-REST-6" => {
             &["Real PostgreSQL synchronous and asynchronous standby failover is rtk-e2e evidence"]
@@ -224,7 +227,6 @@ fn missing(id: &str) -> &'static [&'static str] {
         "H-SEC-11" => &[
             "Actual webhook, bridge, notify, links, bundles and explain renderers are unavailable",
         ],
-        "H-FED-1" => &["Broker federation coordinator succession integration"],
         "H-FED-2" => &["Extension hot-swap and HostGateway effect-journal integration"],
         "H-FED-4" => &["SDK/MLS sequencer commit-conflict retry integration"],
         "H-META-1" => &[
@@ -233,7 +235,7 @@ fn missing(id: &str) -> &'static [&'static str] {
         "H-SEC-2" | "H-SEC-3" | "H-SEC-5" | "H-SEC-6" | "H-SEC-7" | "H-SEC-10" => {
             &["This scenario lacks the custodian, secret policy and extraction or issuer fixtures"]
         }
-        "H-LNK-7" | "H-LNK-10" | "H-ADV-8" => {
+        "H-LNK-7" | "H-ADV-8" => {
             &["This scenario lacks the broker and link, webhook or bridge drivers"]
         }
         "H-RCH-1" | "H-RCH-3" | "H-RCH-4" | "H-FED-3" => {

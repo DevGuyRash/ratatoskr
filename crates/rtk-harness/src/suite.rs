@@ -110,7 +110,7 @@ pub(crate) fn run(seed: u64) -> Result<Results, Error> {
     results.insert(
         "H-CNT-2",
         vec![check(
-            "minority cannot grant or renew",
+            "minority cannot renew a live claim",
             refused(
                 claims.renew(
                     d(2),
@@ -370,23 +370,6 @@ pub(crate) fn run(seed: u64) -> Result<Results, Error> {
                 && history
                     .current()
                     .is_some_and(|h| h.decision.label != ConfidentialityLabel::HostConfidential),
-        )],
-    );
-    let anchor = rtk_delivery::Anchor {
-        seq: Seq(1),
-        hash: [1; 32],
-    };
-    results.insert(
-        "H-FED-1",
-        vec![check(
-            "post-anchor E3 requires reconciliation",
-            rtk_delivery::reconcile_after_anchor(
-                Seq(2),
-                anchor,
-                Some(EffectClass::E3),
-                false,
-                false,
-            ) == rtk_delivery::AnchorReconciliation::OutcomeUnknownE3,
         )],
     );
     // Real wake storm, coalescing, global budget and activation limit under virtual time.

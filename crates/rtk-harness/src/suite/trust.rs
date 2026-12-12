@@ -96,18 +96,7 @@ pub(super) fn run(results: &mut Results, rng: &mut SeededRng, now: Timestamp) ->
             rtk_delivery::verify_succession(&wrong_anchor, &votes, &policy).is_err(),
         ),
     ]);
-    results.entry("H-FED-1").or_default().push(check(
-        "post-anchor work is revalidated",
-        rtk_delivery::reconcile_after_anchor(Seq(2), anchor, Some(EffectClass::E1), false, false)
-            == rtk_delivery::AnchorReconciliation::RevalidateE1
-            && rtk_delivery::reconcile_after_anchor(
-                Seq(1),
-                anchor,
-                Some(EffectClass::E1),
-                false,
-                false,
-            ) == rtk_delivery::AnchorReconciliation::Retain,
-    ));
+    partition(results, rng, now, &statement, &votes, &policy)?;
     let distinct = vec![independence(1), independence(2)];
     let mut shared = distinct.clone();
     shared[1].controlling_entity = shared[0].controlling_entity.clone();
@@ -234,5 +223,134 @@ pub(super) fn run(results: &mut Results, rng: &mut SeededRng, now: Timestamp) ->
             ),
         ],
     );
+    Ok(())
+}
+
+// §18.4, §21.2 H-CNT-2 and H-FED-1. The last two commits exist on the old
+// sequencer. Only the first message is covered by the elected successor's anchor.
+fn partition(
+    results: &mut Results,
+    rng: &mut SeededRng,
+    now: Timestamp,
+    statement: &rtk_delivery::SuccessionStatement,
+    votes: &[rtk_delivery::SuccessionVote],
+    policy: &rtk_delivery::SuccessionPolicy,
+) -> Result<(), Error> {
+    use crate::network::{Network, NetworkFaults, Packet};
+    use rtk_delivery::{
+        AnchorReconciliation, ClaimCoordinator, QuorumStatus, SendRequest, Sequencer,
+        SequencerDecision, SequencerView, reconcile_after_anchor,
+    };
+    let old = BrokerId([1; 32]);
+    let mut view = SequencerView::new(space(), Generation(1), old);
+    let mut seq = Sequencer::new(space(), Generation(1), d(1), Default::default());
+    seq.set_quorum(QuorumStatus::Established);
+    let send = |n: u8| SendRequest {
+        sender_device: d(3),
+        space: space(),
+        request: RequestId::from_bytes([n; 16]),
+        idempotency_key: rtk_proto::IdempotencyKey([n; 16]),
+        generation: Generation(1),
+        holder: d(1),
+        header_digest: HeaderDigest::from_bytes([n; 32]),
+    };
+    let clock = rtk_env::ManualClock::new(now);
+    let mut network = Network::new();
+    for n in 1..=3 {
+        let item = send(n);
+        let decision = seq.accept(now, item.clone())?;
+        seq.commit(item.clone(), &decision)?;
+        network.send(
+            Packet {
+                request: item.request,
+                from: d(3),
+                to: d(n),
+                bytes: rtk_codec::to_vec(&item)?,
+                deadline: now.saturating_add(DurationMs::from_secs(1)),
+            },
+            &clock,
+            rng,
+            NetworkFaults {
+                partition: n > 1,
+                ..Default::default()
+            },
+        )?;
+    }
+    let events = network.finish(&clock);
+    let now = rtk_env::Clock::now(&clock);
+    let checks = results.entry("H-CNT-2").or_default();
+    checks.push(check(
+        "every scheduled send delivers or reports timed-out (state unknown)",
+        Network::outcome(&events, send(1).request) == Some(Ok(()))
+            && (2..=3).all(|n| {
+                Network::outcome(&events, send(n).request) == Some(Err(Outcome::TimedOut))
+            })
+            && seq.scheduled().count() == 3,
+    ));
+    let pending = seq.accept(now, send(4))?;
+    let mut claims = ClaimCoordinator::anycast(request(), BTreeSet::from([d(1)]))?;
+    let lost = view.succeed(statement, &votes[..1], policy);
+    checks.push(check(
+        "the isolated signer cannot move the fence",
+        lost.is_err() && view.accepts(old, Generation(1)) && view.anchor().is_none(),
+    ));
+    seq.set_quorum(QuorumStatus::Lost);
+    claims.set_quorum(QuorumStatus::Lost);
+    checks.push(check(
+        "minority fences new claims, sends and uncommitted writes",
+        refused(
+            claims.acquire(d(1), now, DurationMs::from_secs(1)),
+            Outcome::Fenced,
+        ) && refused(seq.accept(now, send(4)), Outcome::Fenced)
+            && refused(seq.commit(send(4), &pending), Outcome::Fenced)
+            && seq.lookup(&send(4).key()).is_none(),
+    ));
+    view.succeed(statement, &votes[1..], policy)?;
+    seq.reconcile_succession(&view, d(2))?;
+    seq.set_quorum(QuorumStatus::Established);
+    claims.set_quorum(QuorumStatus::Established);
+    let checks = results.entry("H-FED-1").or_default();
+    checks.push(check(
+        "successor retains only the anchored queue and fences the old holder",
+        view.accepts(statement.new_broker, Generation(2))
+            && !view.accepts(old, Generation(1))
+            && seq.next_seq() == Seq(2)
+            && seq
+                .scheduled()
+                .map(|(s, k)| (*s, *k))
+                .eq([(Seq(1), send(1).key())])
+            && seq.lookup(&send(2).key()).is_none()
+            && seq.lookup(&send(3).key()).is_none()
+            && refused(seq.accept(now, send(4)), Outcome::Fenced)
+            && claims.acquire(d(1), now, DurationMs::from_secs(1)).is_ok(),
+    ));
+    let successor = |n| SendRequest {
+        generation: Generation(2),
+        holder: d(2),
+        ..send(n)
+    };
+    let prior = seq.accept(now, successor(1))?;
+    let reconcile =
+        |n, class| reconcile_after_anchor(Seq(n), statement.anchor, Some(class), false, false);
+    checks.push(check(
+        "pre-anchor retries stay deduplicated",
+        matches!(prior, SequencerDecision::Deduplicated(a) if a.seq == Seq(1))
+            && reconcile(1, EffectClass::E1) == AnchorReconciliation::Retain,
+    ));
+    if reconcile(2, EffectClass::E1) != AnchorReconciliation::RevalidateE1 {
+        return Err(Error::Refused(Outcome::PolicyDenied));
+    }
+    let retry = seq.accept(now, successor(2))?;
+    seq.commit(successor(2), &retry)?;
+    checks.push(check(
+        "post-anchor E1 revalidation permits a fresh acceptance",
+        matches!(retry, SequencerDecision::Accepted(a) if a.seq == Seq(2) && a.generation == Generation(2)),
+    ));
+    checks.push(check(
+        "post-anchor E3 is outcome-unknown and is not replayed",
+        reconcile(3, EffectClass::E3) == AnchorReconciliation::OutcomeUnknownE3
+            && seq.lookup(&send(3).key()).is_none()
+            && seq.next_seq() == Seq(3),
+    ));
     Ok(())
 }

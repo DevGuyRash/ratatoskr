@@ -17,7 +17,7 @@ rtk-proto.workspace = true
 rtk-delivery.workspace = true
 rtk-identity = { workspace = true, features = ["openpgp"] }
 rtk-ipc.workspace = true
-rtk-bridges.workspace = true
+rtk-bridges = { workspace = true, features = ["openpgp"] }
 rtk-net.workspace = true
 rtk-webhooks.workspace = true
 rtk-links.workspace = true

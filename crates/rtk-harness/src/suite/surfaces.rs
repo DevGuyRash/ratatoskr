@@ -82,5 +82,124 @@ pub(super) fn run(results: &mut Results, rng: &mut SeededRng) -> Result<(), Erro
             Outcome::Malformed,
         ),
     ));
+    relay_sealed_mail(results, rng)
+}
+
+// PRD §17.6, H-LNK-10. Observe the production MIME boundary for an initial send
+// and its reply. The fixture contains only the public recipient certificate.
+fn relay_sealed_mail(results: &mut Results, rng: &mut SeededRng) -> Result<(), Error> {
+    use rtk_bridges::email::{BoundEncryptionKey, protect};
+    let cert = include_str!("../../../rtk-crypto/tests/fixtures/openpgp-cert.asc");
+    let fingerprints = include_str!("../../../rtk-crypto/tests/fixtures/openpgp-fingerprints.txt");
+    let fingerprint = data_encoding::HEXUPPER
+        .decode(
+            fingerprints
+                .lines()
+                .nth(2)
+                .ok_or(Error::Malformed)?
+                .as_bytes(),
+        )
+        .map_err(|_| Error::Malformed)?;
+    let now = Timestamp::from_millis(1_750_000_000_000);
+    let key = BoundEncryptionKey::parse(
+        cert,
+        &fingerprint,
+        p(2),
+        now.saturating_add(DurationMs::from_hours(1)),
+    )?;
+    let mut send = |parent: Option<&rtk_bridges::email::MailThread>| {
+        protect(
+            "bridge@example.test",
+            "reader@example.test",
+            "Tue, 17 Jun 2025 00:00:00 +0000",
+            "Autumn reading list",
+            "Unpublished chapter",
+            &[rtk_bridges::outbound::File {
+                name: "reading-list.pdf".into(),
+                media_type: "application/pdf".into(),
+                bytes: b"first draft of the reading list".to_vec(),
+            }],
+            &key,
+            now,
+            rng,
+            parent,
+        )
+    };
+    let first = send(None)?;
+    let reply = send(Some(first.thread()))?;
+    let checks = results.entry("H-LNK-10").or_default();
+    checks.push(check(
+        "reply uses a distinct random Message-ID",
+        first.thread().id() != reply.thread().id(),
+    ));
+    for (kind, mail, parent) in [
+        ("initial", &first, None),
+        ("reply", &reply, Some(first.thread().id())),
+    ] {
+        let wire = std::str::from_utf8(mail.bytes()).map_err(|_| Error::Malformed)?;
+        let (headers, body) = wire.split_once("\r\n\r\n").ok_or(Error::Malformed)?;
+        let mut fields = BTreeMap::new();
+        for line in headers.lines() {
+            let (name, value) = line.split_once(": ").ok_or(Error::Malformed)?;
+            if fields.insert(name, value).is_some() {
+                return Err(Error::Malformed);
+            }
+        }
+        let mime = fields.remove("Content-Type").ok_or(Error::Malformed)?;
+        let boundary = mime
+            .strip_prefix(
+                "multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"",
+            )
+            .and_then(|s| s.strip_suffix('"'))
+            .ok_or(Error::Malformed)?;
+        let id = format!("<{}@ratatoskr.invalid>", mail.thread().id());
+        let mut expected = BTreeMap::from([
+            ("From", "bridge@example.test"),
+            ("To", "reader@example.test"),
+            ("Date", "Tue, 17 Jun 2025 00:00:00 +0000"),
+            ("Subject", "Encrypted message"),
+            ("Message-ID", id.as_str()),
+            ("MIME-Version", "1.0"),
+        ]);
+        let reference;
+        if let Some(parent) = parent {
+            reference = format!("<{parent}@ratatoskr.invalid>");
+            expected.insert("In-Reply-To", &reference);
+            expected.insert("References", &reference);
+        }
+        checks.push(check(
+            &format!("{kind} exposes only permitted headers and placeholder subject"),
+            fields == expected
+                && [mail.thread().id(), boundary]
+                    .iter()
+                    .all(|s| s.len() == 32 && s.bytes().all(|c| c.is_ascii_hexdigit())),
+        ));
+        let start = format!(
+            "--{boundary}\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--{boundary}\r\nContent-Type: application/octet-stream\r\n\r\n"
+        );
+        let end = format!("\r\n--{boundary}--\r\n");
+        let armor = body
+            .strip_prefix(&start)
+            .and_then(|b| b.strip_suffix(&end))
+            .ok_or(Error::Malformed)?;
+        checks.push(check(
+            &format!("{kind} has one encrypted payload and no visible attachment metadata"),
+            armor.starts_with("-----BEGIN PGP MESSAGE-----")
+                && armor.trim_end().ends_with("-----END PGP MESSAGE-----")
+                && armor.matches("-----BEGIN PGP MESSAGE-----").count() == 1
+                && !armor.contains(boundary)
+                && [
+                    "Autumn reading list",
+                    "Unpublished chapter",
+                    "reading-list.pdf",
+                    "application/pdf",
+                    "first draft of the reading list",
+                ]
+                .iter()
+                .all(|s| {
+                    !wire.contains(s) && !wire.contains(&data_encoding::BASE64.encode(s.as_bytes()))
+                }),
+        ));
+    }
     Ok(())
 }
