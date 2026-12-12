@@ -1617,9 +1617,7 @@ where
             }
             _ => return Err(BrokerError::refused(Outcome::PolicyDenied)),
         };
-        if epoch != state.epoch {
-            return Err(BrokerError::refused(Outcome::EpochStale));
-        }
+        crate::mls::check_epoch(epoch, state.epoch)?;
         if header.policy_generation != self.policy.generation {
             return Err(BrokerError::refused(Outcome::PolicyInputStale));
         }
@@ -2663,9 +2661,7 @@ where
             }
             return self.accepted(prior.seq, true).await;
         }
-        if envelope.epoch != state.epoch {
-            return Err(BrokerError::refused(Outcome::EpochStale));
-        }
+        crate::mls::check_epoch(envelope.epoch, state.epoch)?;
         if header.policy_generation != self.policy.generation {
             return Err(BrokerError::refused(Outcome::PolicyInputStale));
         }

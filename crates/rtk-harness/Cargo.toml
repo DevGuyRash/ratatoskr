@@ -17,7 +17,7 @@ rtk-proto.workspace = true
 rtk-delivery.workspace = true
 rtk-adapters.workspace = true
 rtk-sdk.workspace = true
-rtk-mls = { workspace=true, features=["test-support"] }
+rtk-mls = { workspace = true, features = ["test-support"] }
 rtk-broker.workspace = true
 rtk-store-pg.workspace = true
 rtk-wasm.workspace = true
@@ -45,6 +45,9 @@ tempfile.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 http.workspace = true
+wat.workspace = true
+rcgen.workspace = true
+tokio-rustls.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true
 data-encoding.workspace = true

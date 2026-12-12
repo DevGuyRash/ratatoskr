@@ -37,6 +37,22 @@ fn standing_rehearsals_cover_the_crash_and_restore_axes_and_admission_rules() {
     let report = run_scenarios(17).unwrap();
     for (id, expected) in [
         (
+            "H-REST-3",
+            &[
+                "fresh leaf",
+                "broker regression",
+                "discards every local slice",
+            ][..],
+        ),
+        (
+            "H-REST-5",
+            &["requires new enrollment", "rolled-back copy", "fresh leaf"][..],
+        ),
+        (
+            "H-FED-4",
+            &["winning commit", "re-send delivers", "reproposed"][..],
+        ),
+        (
             "H-CNT-4",
             &[
                 "500-agent",
@@ -65,7 +81,12 @@ fn standing_rehearsals_cover_the_crash_and_restore_axes_and_admission_rules() {
         ("H-REST-7", &["deposed writer", "same-lease writers"][..]),
         (
             "H-LNK-5",
-            &["mixed DNS", "origin challenge", "every redirect"][..],
+            &[
+                "mixed DNS",
+                "origin challenge",
+                "every redirect",
+                "TLS POST",
+            ][..],
         ),
         ("H-EFF-4", &["restored copies", "backup limits"][..]),
         (

@@ -212,7 +212,6 @@ fn missing(id: &str) -> &'static [&'static str] {
             "Actual webhook, bridge, notify, links, bundles and explain renderers are unavailable",
         ],
         "H-FED-2" => &["Extension hot-swap and HostGateway effect-journal integration"],
-        "H-FED-4" => &["SDK/MLS sequencer commit-conflict retry integration"],
         "H-META-1" => &[
             "Full execution coverage awaits the explicitly listed unavailable owners; catalogue completeness is enforced by an integration test",
         ],
@@ -229,13 +228,10 @@ fn missing(id: &str) -> &'static [&'static str] {
         "H-OFF-1" | "H-OFF-4" => {
             &["SDK bundle import, safe rejoin and durable endpoint driver are not available"]
         }
-        "H-REST-3" => &["Rehearsal still needs MLS state discard and fresh-leaf rejoin"],
-        "H-REST-5" => &[
-            "Live duplicate WSS clients and offline restart are exercised separately in rtk-sdk tests/broker_wss.rs",
-        ],
         "H-RPL-10" => &["Missing SDK authority, consent or admission exercise in this scenario"],
         "H-ADV-8" | "H-CNT-4" | "H-EFF-4" | "H-FED-3" | "H-LNK-5" | "H-REST-1" | "H-REST-6"
         | "H-REST-7" => &[],
+        "H-FED-4" | "H-REST-3" | "H-REST-5" => &[],
         _ => &["Scenario coverage has not been assessed"],
     }
 }

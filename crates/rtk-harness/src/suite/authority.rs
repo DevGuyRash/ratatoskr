@@ -229,19 +229,21 @@ fn privacy(
     let checks = results.entry("H-ADV-8").or_default();
     let absent = rtk_broker::refusal(&rtk_broker::BrokerError::not_found());
     let reference = rtk_codec::to_vec(&absent)?;
-    let uniform = |hidden: bool, cost: u64| -> Result<bool, Error> {
-        if !hidden {
-            return Ok(false);
-        }
-        let response = rtk_broker::refusal(&rtk_broker::BrokerError::not_found());
-        let delivered = rtk_broker::refusal_floor(
-            &rtk_broker::BrokerError::not_found(),
-            std::time::Duration::from_millis(cost),
-        );
+    let uniform = |error: Option<rtk_broker::BrokerError>, cost: u64| -> Result<bool, Error> {
+        let Some(error) = error else { return Ok(false) };
+        let response = rtk_broker::refusal(&error);
+        let delivered = rtk_broker::refusal_floor(&error, std::time::Duration::from_millis(cost));
         Ok(rtk_codec::to_vec(&response)? == reference
             && response.open::<rtk_proto::Refused>()?.outcome == Outcome::NotFound
-            && delivered == Some(std::time::Duration::from_millis(25)))
+            && delivered == Some(std::time::Duration::from_millis(cost.max(25))))
     };
+    let lookup = |subject| {
+        directory
+            .get(subject)
+            .ok_or_else(rtk_broker::BrokerError::not_found)
+            .err()
+    };
+    use rtk_types::Discoverability;
     for subject in [CardSubject::Space(space()), CardSubject::Principal(p(1))] {
         let card = Signed::sign(
             Card {
@@ -264,36 +266,42 @@ fn privacy(
             },
             signer,
         )?;
-        let unknown = uniform(directory.get(subject).is_none(), 0)?;
-        directory.set(subject, Some(card));
+        let unknown = uniform(lookup(subject), 0)?;
+        directory.project(subject, Discoverability::Listed, Some(card.clone()));
         let visible = directory.get(subject).is_some() && directory.search("listed").len() == 1;
-        directory.set(subject, None);
-        checks.push(check(
-            "unlisted space or principal returns the same timed refusal as absent",
-            unknown
-                && visible
-                && directory.search("").is_empty()
-                && uniform(directory.get(subject).is_none(), 9)?,
-        ));
+        for visibility in [Discoverability::Unlisted, Discoverability::Private] {
+            directory.project(subject, visibility, Some(card.clone()));
+            checks.push(check(
+                "unlisted space or principal returns the same timed refusal as absent",
+                unknown
+                    && visible
+                    && directory.search("").is_empty()
+                    && uniform(lookup(subject), 9)?,
+            ));
+        }
     }
+    let rates = rtk_links::discovery::RateDecision {
+        caller: true,
+        identity: true,
+        org: true,
+    };
+    let resolve = |query| {
+        rtk_links::discovery::resolve_handle(&handles, query, rates, now)
+            .err()
+            .map(|e| rtk_broker::BrokerError::from_outcome(&e))
+    };
     checks.push(check(
         "reserved and unissued handles are indistinguishable at the response floor",
         matches!(
             handles.resolve("listed@org.example", now),
             HandleResolution::Principal(_)
-        ) && uniform(
-            matches!(
-                handles.resolve("private@org.example", now),
-                HandleResolution::NotFound
-            ),
-            7,
-        )? && uniform(
-            matches!(
-                handles.resolve("absent@org.example", now),
-                HandleResolution::NotFound
-            ),
-            1,
-        )?,
+        ) && uniform(resolve("private@org.example"), 7)?
+            && uniform(resolve("absent@org.example"), 1)?
+            && uniform(resolve("invalid"), 1)?,
+    ));
+    checks.push(check(
+        "a lookup over the timing floor cannot be released before it completes",
+        uniform(resolve("private@org.example"), 31)?,
     ));
     Ok(())
 }

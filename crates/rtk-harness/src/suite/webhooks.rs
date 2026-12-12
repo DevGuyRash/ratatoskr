@@ -112,6 +112,7 @@ pub(super) async fn run(
             }),
     ));
     let mut registration = proposal("https://sink.invalid/hook").await?;
+    super::origin::redirects(results, rng, signer, registration.config().clone()).await?;
     let source = "https://sender.invalid/";
     let make_event = |text| {
         FrozenEvent::egress(

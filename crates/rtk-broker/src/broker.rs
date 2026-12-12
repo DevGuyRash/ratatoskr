@@ -11,7 +11,7 @@ use rtk_env::Clock;
 use rtk_kt::{LogAppend, LookupIdentifier, OperatorStatement, SignedOperatorStatement};
 use rtk_proto::{BrokerId, Scope};
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
-use rtk_types::{CapabilityId, Discoverability, DurationMs, Timestamp};
+use rtk_types::{CapabilityId, DurationMs, Timestamp};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -580,11 +580,12 @@ where
     };
     for scope in scopes {
         if let Scope::Principal(principal) = scope {
-            if let Ok((Discoverability::Listed, Some(stored))) =
+            if let Ok((visibility, Some(stored))) =
                 crate::authority::principal_listing(shared, principal).await
             {
-                shared.directory.set(
+                shared.directory.project(
                     rtk_proto::CardSubject::Principal(principal),
+                    visibility,
                     Some(stored.card),
                 );
             }
@@ -594,12 +595,12 @@ where
         let Ok(Some(bytes)) = shared.journals.authority_state(scope, policy_key()).await else {
             continue;
         };
-        if let Ok(policy) = decode::<crate::policy::SpacePolicy>(&bytes)
-            && policy.visibility == Discoverability::Listed
-        {
-            shared
-                .directory
-                .set(rtk_proto::CardSubject::Space(space), policy.card);
+        if let Ok(policy) = decode::<crate::policy::SpacePolicy>(&bytes) {
+            shared.directory.project(
+                rtk_proto::CardSubject::Space(space),
+                policy.visibility,
+                policy.card,
+            );
         }
     }
 }

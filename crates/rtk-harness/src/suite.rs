@@ -7,6 +7,8 @@ mod controllers;
 mod external_binding;
 mod links;
 mod membership;
+mod mls;
+mod origin;
 mod outbound;
 mod recovery;
 mod relay;
@@ -519,7 +521,7 @@ pub(crate) fn run(seed: u64) -> Result<Results, Error> {
     access::run(&mut results, &mut rng, now)?;
     surfaces::run(&mut results, &mut rng)?;
     tokio::runtime::Builder::new_current_thread()
-        .enable_time()
+        .enable_all()
         .build()
         .map_err(|_| Error::Worker)?
         .block_on(async {

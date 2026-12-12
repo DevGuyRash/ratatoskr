@@ -363,6 +363,7 @@ pub(super) fn run(
     let f = Message::new(rng, now, BurnTrigger::AtTime { at })?;
     f.wake(results, now, rights, cycles)?;
     tier_c(&f, results, rng)?;
+    super::mls::run(results, rng, &f.header.statement)?;
     let mut feed = BurnFeed::new(space());
     f.synchronize(&mut feed, now)?;
     let target = SourceClass::verify(f.message(), &f.devices, &f.broker_key)?;
@@ -485,16 +486,22 @@ pub(super) fn run(
     let before_burn = feed.clone();
     let mut copy = rtk_retention::copy::RecipientCopy::new(target.source, p(2), now);
     let class = &f.header.statement.burn_class;
-    let _ = copy.deliver(&f.envelope, class, now, Default::default())?;
+    let delivery = copy.deliver(&f.envelope, class, now, Default::default())?;
     let archived = rtk_codec::to_vec(&copy)?;
     feed.apply(&entry, Some(&valid), false)?;
     use rtk_retention::copy::{KeyCopy, RecipientCopy};
     let mut restored: RecipientCopy = rtk_codec::from_slice(&archived)?;
-    let mut deleted = true;
+    let mut deleted =
+        delivery.state == rtk_retention::copy::CopyState::Delivered && delivery.refusal.is_none();
     for held in [&mut copy, &mut restored] {
         deleted &= !held.is_deleted();
-        let _ = held.evaluate(&f.envelope, class, at, Default::default())?;
-        deleted &= held.is_deleted()
+        let decision = held.evaluate(&f.envelope, class, at, Default::default())?;
+        deleted &= decision.stop_retries
+            && matches!(
+                decision.burn,
+                rtk_retention::policy::BurnDecision::Delete(_)
+            )
+            && held.is_deleted()
             && !held.may_deliver()
             && !held.erase(&[KeyCopy::ArchiveWrapping], 1, 2)?
             && !held.erase(&[KeyCopy::Backup], 1, 2)?
@@ -651,10 +658,39 @@ fn tier_c(f: &Message, results: &mut Results, rng: &mut SeededRng) -> Result<(),
     let consent = ConsentApplied::attest(&opened);
     let validated = ValidatedMessage::new(opened, admission, honesty, request, consent)?;
     let gates = GatesPassed::attest(&validated, WakeLevel::Normal);
-    let frame = String::from_utf8(frame_quoted_message(&DispatchableMessage::new(
-        validated, gates, None, None,
-    )?)?)
-    .map_err(|_| Error::Malformed)?;
+    let wake = DispatchableMessage::new(validated, gates, None, None)?;
+    #[cfg(unix)]
+    {
+        use rtk_adapters::activation::{
+            ActivationAdapter, ActivationCommand, ActivationRequest, Briefing,
+        };
+        let request = ActivationRequest {
+            agent: p(2),
+            command: ActivationCommand::new("/usr/bin/true", [])?,
+            briefing: Briefing {
+                unread_messages: vec![],
+                active_notices: vec![],
+                open_requests: vec![],
+                followed_registers: vec![],
+                secret_handles: vec![],
+                inherited_constraints: vec![],
+                flags: Default::default(),
+            },
+        };
+        let mut adapter = ActivationAdapter::new(1);
+        let mut completed = true;
+        for _ in 0..2 {
+            let run = adapter
+                .activate(request.clone(), &wake)?
+                .ok_or(Error::Worker)?;
+            completed &= adapter.finish(run)?.success();
+        }
+        results.entry("H-CNT-4").or_default().push(check(
+            "completion reaps the owned activation and reopens the slot",
+            completed,
+        ));
+    }
+    let frame = String::from_utf8(frame_quoted_message(&wake)?).map_err(|_| Error::Malformed)?;
     let prompt = ScreenPattern::literal("ready>")?;
     results.insert(
         "H-FED-3",

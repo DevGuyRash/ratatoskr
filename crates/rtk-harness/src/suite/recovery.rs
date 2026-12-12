@@ -39,23 +39,34 @@ pub(super) async fn storage(results: &mut Results) -> Result<(), Error> {
         let mut contract = crate::trace::Contract::rehearsal(EffectClass::E1, E3Stance::AtMostOnce);
         contract.synchronous_durability = mode == Durability::SynchronousQuorum;
         let e1 = contract.classification().is_ok();
-        let primary = SqlitePrimaryStore::in_memory()?;
-        let standby = SqlitePrimaryStore::in_memory()?;
-        for db in [&primary, &standby] {
-            db.advance_generation(space(), old.generation, old.holder)
-                .await?;
-        }
+        let dir = tempfile::tempdir().map_err(|_| Error::Worker)?;
+        let path = dir.path().join("primary.db");
+        let replica = dir.path().join("standby.db");
+        let primary = SqlitePrimaryStore::open(&path)?;
+        primary
+            .advance_generation(space(), old.generation, old.holder)
+            .await?;
         let mut acknowledged = Vec::new();
-        for n in 1..=17 {
-            let seq = append(&primary, old, n, e1).await?;
-            if n <= 16 {
-                append(&standby, old, n, e1).await?;
-            }
-            if n <= 16 || mode == Durability::AsyncOnly {
-                acknowledged.push(seq);
-            }
+        for n in 1..=16 {
+            acknowledged.push(append(&primary, old, n, e1).await?);
+        }
+        rusqlite::Connection::open(&path)
+            .and_then(|db| db.backup(rusqlite::DatabaseName::Main, &replica, None))
+            .map_err(|_| Error::Worker)?;
+        // Lose the replication channel before commit 17. Model PG's waiting
+        // COMMIT by dropping the pending transaction at the crash boundary.
+        let mut pending = primary.sequenced(space(), old).await?;
+        let last = pending
+            .append_ciphertext(DedupKey([17; 32]), vec![17])
+            .await?;
+        if mode == Durability::AsyncOnly {
+            pending.commit().await?;
+            acknowledged.push(last.seq);
+        } else {
+            drop(pending);
         }
         drop(primary);
+        let standby = SqlitePrimaryStore::open(&replica)?;
         standby
             .advance_generation(space(), next.generation, next.holder)
             .await?;
@@ -78,7 +89,8 @@ pub(super) async fn storage(results: &mut Results) -> Result<(), Error> {
             checks.push(check(
                 "asynchronous loss is labeled and cannot claim E1",
                 !e1 && preserved
-                    && acknowledged.len() == 17
+                    && acknowledged.last() == Some(&Seq(17))
+                    && !log.iter().any(|item| item.seq == last.seq)
                     && mode.label() == "acknowledged writes may be lost on failover",
             ));
         }

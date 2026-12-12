@@ -6400,6 +6400,7 @@ dependencies = [
  "data-encoding",
  "http",
  "proptest",
+ "rcgen",
  "rtk-adapters",
  "rtk-api",
  "rtk-bridges",
@@ -6435,6 +6436,8 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
+ "wat",
  "zeroize",
 ]
 
