@@ -23,6 +23,7 @@ pub(super) fn run(
     mut policy: UsePolicy,
     path: RecipientPath,
 ) -> Result<(), Error> {
+    super::secrecy::pass_through(results, rng, now, &policy, path)?;
     let target = RelayTarget::Principal(p(3));
     let contained = policy.uses[0].clone();
     let clause = &mut policy.uses[0];
@@ -133,6 +134,83 @@ pub(super) fn run(
     ledger.allocate(source.id, source.custodian, 48)?;
     let initial = UseState::new(&policy, now)?;
     initial.check_retry(&valid, &passport, &context, &ledger, now)?;
+    super::secrecy::adapters(results, now, &policy.uses[0])?;
+    let denied = Outcome::SecretUseDenied { reason: None };
+    let network = rtk_net::NetworkPolicy::default();
+    let allowed = |url: &str, ip: [u8; 4]| {
+        rtk_net::Destination::parse(url)
+            .and_then(|d| network.validate(d, &[ip.into()]))
+            .is_ok()
+    };
+    let host = "https://example.test/api";
+    let public = [93, 184, 216, 34];
+    let other = rtk_secrets::policy::Destination::Origin {
+        origin: "https://other.test".into(),
+        identity_pin: [5; 32],
+    };
+    for (name, destination, ok) in [
+        ("outside origin", &other, true),
+        (
+            "redirect",
+            &policy.uses[0].destination,
+            rtk_net::Network::check_response_status(http::StatusCode::TEMPORARY_REDIRECT).is_ok(),
+        ),
+        (
+            "decimal address",
+            &policy.uses[0].destination,
+            allowed("https://2130706433/api", public),
+        ),
+        (
+            "changed DNS answer",
+            &policy.uses[0].destination,
+            allowed(host, [10, 0, 0, 1]),
+        ),
+    ] {
+        let mut blocked = initial.clone();
+        context.destination = destination;
+        context.network_policy_allowed = ok;
+        let admission = blocked.admit(&valid, &passport, &context, &mut ledger.clone(), now);
+        results.entry("H-SEC-6").or_default().push(check(
+            &format!("{name} denied before release or debit"),
+            allowed(host, public)
+                && refused(admission, denied.clone())
+                && blocked.counts().remaining(source.custodian) == Some(1),
+        ));
+    }
+    context.destination = &policy.uses[0].destination;
+    context.network_policy_allowed = true;
+    let mut wrong = signed.statement.clone();
+    wrong.nonce = [3; 32];
+    wrong.clause = "bound:other:read".into();
+    wrong.use_name.clone_from(&wrong.clause);
+    let wrong = Signed::sign(wrong, &cell)?;
+    let wrong_pass = book.redeem(&wrong, &attestation, p(2), request(), now)?;
+    results.entry("H-SEC-5").or_default().push(check(
+        "a signed request naming another adapter is outside the grant",
+        refused(
+            initial
+                .clone()
+                .admit(&valid, &wrong_pass, &context, &mut ledger.clone(), now),
+            Outcome::SecretUseDenied {
+                reason: Some(rtk_types::SecretUseDeniedReason::OutsideAdapter),
+            },
+        ),
+    ));
+    let mut echo_state = initial.clone();
+    let [raw, base64, transformed] = rtk_custodian::adapter::harness::echo_observations();
+    for (name, (found, replaced)) in [("plain", raw), ("base64", base64)] {
+        if found {
+            echo_state.record_echo();
+        }
+        results.entry("H-SEC-7").or_default().push(check(
+            &format!("{name} echo scrubbed and recorded as secret-echo-detected"),
+            found && replaced && echo_state.rotate_at_source(),
+        ));
+    }
+    results.entry("H-SEC-7").or_default().push(check(
+        "transformed response is an undetected limit of scrubbing",
+        transformed == (false, false),
+    ));
     let mut spent = initial.clone();
     let executed = spent.admit(&valid, &passport, &context, &mut ledger.clone(), now)?;
     results.entry("H-APR-4").or_default().push(check(
@@ -260,5 +338,65 @@ pub(super) fn run(
                 Outcome::DecryptFailed,
             ),
     ));
+    let checks = results.entry("H-SEC-5").or_default();
+    checks.push(check(
+        "operation registry has no raw signature, MAC or decryption action",
+        rtk_api::operation("secret.use").is_ok()
+            && rtk_api::operations().iter().all(|op| {
+                !matches!(
+                    op.id.as_str().rsplit('.').next(),
+                    Some("sign" | "mac" | "decrypt" | "raw-sign" | "raw-mac" | "raw-decrypt")
+                )
+            }),
+    ));
+    let mut invalid = envelope.clone();
+    invalid.ciphertext.clear();
+    let mut damaged = envelope.clone();
+    damaged.ciphertext[0] ^= 1;
+    use rtk_secrets::custody::{DecryptionFormat as Format, check_decryption};
+    checks.push(check(
+        "truncation, integrity, malformed and provenance failures all return decrypt-failed",
+        [invalid, damaged].iter().all(|item| {
+            refused(
+                hpke_open(&custodian, info, aad, item),
+                Outcome::DecryptFailed,
+            )
+        }) && [
+            Format::Age,
+            Format::Hpke,
+            Format::OpenPgp {
+                integrity_protected: true,
+            },
+        ]
+        .into_iter()
+        .all(|format| {
+            refused(
+                check_decryption(format, false, true),
+                Outcome::DecryptFailed,
+            ) && refused(
+                check_decryption(format, true, false),
+                Outcome::DecryptFailed,
+            )
+        }) && refused(
+            check_decryption(
+                Format::OpenPgp {
+                    integrity_protected: false,
+                },
+                true,
+                true,
+            ),
+            Outcome::DecryptFailed,
+        ),
+    ));
+    let payload = rtk_proto::SecretPayload {
+        handle: super::secrecy::panel(&policy, &initial, &ledger, path),
+        envelopes: vec![rtk_proto::SecretEnvelope {
+            device: d(2),
+            custodian_key: custodian.public_key(),
+            envelope: envelope.clone(),
+        }],
+        policy: credential.token().to_bytes(),
+    };
+    super::secrecy::projections(results, rng, now, payload)?;
     Ok(())
 }

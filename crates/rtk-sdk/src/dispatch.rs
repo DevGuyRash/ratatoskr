@@ -1403,7 +1403,8 @@ pub struct SealedBodyView {
 }
 
 impl SealedBodyView {
-    pub(crate) fn of(
+    /// Project authenticated local content, omitting secret envelopes and use-policy bytes.
+    pub fn of(
         body: &SealedBody,
         reply: Option<crate::ops::ReplyState>,
         reply_meta: Option<crate::ops::ReplyMeta>,

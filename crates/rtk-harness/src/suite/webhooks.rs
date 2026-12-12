@@ -114,7 +114,7 @@ pub(super) async fn run(
     let mut registration = proposal("https://sink.invalid/hook").await?;
     super::origin::redirects(results, rng, signer, registration.config().clone()).await?;
     let source = "https://sender.invalid/";
-    let make_event = |text| {
+    let make_event = |content| {
         FrozenEvent::egress(
             Egress {
                 id: EventId::egress(id, message(), Generation(1))?,
@@ -123,7 +123,7 @@ pub(super) async fn run(
                 message: message(),
                 ledger: LedgerId([3; 16]),
                 provenance: "member",
-                content: Content::Text(text),
+                content,
                 attachment_handles: &[],
                 burn: &BurnClass::none(),
                 burn_by: None,
@@ -131,8 +131,17 @@ pub(super) async fn run(
             None,
         )
     };
-    let frozen = make_event("accepted")?;
-    let different = make_event("modified")?;
+    let frozen = make_event(Content::Text("accepted"))?;
+    let different = make_event(Content::Text("modified"))?;
+    let handle = rtk_types::SecretHandleId::from_bytes([1; 16]);
+    let secret = make_event(Content::Secret(handle))?;
+    results.entry("H-SEC-11").or_default().push(check(
+        "webhook renders the secret handle in the frozen event",
+        String::from_utf8_lossy(secret.bytes()).contains(&handle.to_string())
+            && crate::secrets::Canary::from_bytes(vec![9; 32])?
+                .scan(secret.bytes())
+                .is_ok(),
+    ));
     let old = Ed25519SigningKey::generate(rng);
     let old_pin = old.verifying_key();
     let current = Ed25519SigningKey::generate(rng);

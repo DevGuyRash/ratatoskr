@@ -23,7 +23,7 @@ rtk-store-pg.workspace = true
 rtk-wasm.workspace = true
 rtk-api.workspace = true
 rtk-explain.workspace = true
-rtk-custodian.workspace = true
+rtk-custodian = { workspace = true, features = ["adapter-reference"] }
 rtk-identity = { workspace = true, features = ["openpgp"] }
 rtk-ipc.workspace = true
 rtk-bridges = { workspace = true, features = ["openpgp","slack"] }

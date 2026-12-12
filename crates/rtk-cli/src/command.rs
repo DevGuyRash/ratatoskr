@@ -1727,7 +1727,21 @@ fn rehearse(args: &RehearseArgs, json_mode: bool) -> i32 {
                 return response_exit_code(&value);
             }
         };
-        for report in reports {
+        for mut report in reports {
+            if report.id == "H-SEC-10" {
+                let accepts_metadata =
+                    Cli::try_parse_from(["rtk", "secret", "put", "--metadata", "{}"]).is_ok();
+                let denied = [
+                    ["rtk", "secret", "put", "public-marker"],
+                    ["rtk", "secret", "put", "--value=public-marker"],
+                ]
+                .into_iter()
+                .all(|args| Cli::try_parse_from(args).is_err());
+                report.checks.push((
+                    "CLI accepts metadata and rejects positional and named secret values".into(),
+                    accepts_metadata && denied,
+                ));
+            }
             if args.scenario != "all" && report.id != args.scenario {
                 continue;
             }

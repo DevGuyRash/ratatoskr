@@ -97,7 +97,7 @@ pub(super) async fn run(
         placement: rtk_labels::inventory::Placement::EndpointLocal,
         expires,
     };
-    let checks = RegistrationChecks {
+    let checks = || RegistrationChecks {
         caller: p(1),
         authority: Ok(()),
         space_policy: Ok(()),
@@ -106,9 +106,22 @@ pub(super) async fn run(
         locked: false,
         private_repository: true,
     };
+    let absent = Registration::create(
+        config.clone(),
+        checks(),
+        &Milestones::default(),
+        store.clone(),
+        &super::origin::Inventory::default(),
+        now,
+    )
+    .await;
+    results.entry("H-LNK-7").or_default().push(check(
+        "unqualified platform cannot accept mirror traffic",
+        refused(absent, Outcome::CapabilityAbsent),
+    ));
     let mirror = Registration::create(
-        config,
-        checks,
+        config.clone(),
+        checks(),
         &milestones,
         store.clone(),
         &super::origin::Inventory::default(),
@@ -255,9 +268,10 @@ pub(super) async fn run(
                 .await?
                 .operation()
                 == &operation
-            && check_op(Some(&sign(&proposal, CeremonyChannel::SeparateDevice)?))
-                .await
-                .is_err(),
+            && refused(
+                check_op(Some(&sign(&proposal, CeremonyChannel::SeparateDevice)?)).await,
+                Outcome::PolicyDenied,
+            ),
     ));
     checks.push(check(
         "signature mismatch and expired provider event are refused",
@@ -276,7 +290,7 @@ pub(super) async fn run(
         signer: Arc::new(SigningKey::generate(rng, KeyClass::Device)),
     };
     let event = |post: &str| {
-        serde_json::json!({"event_id":"same","team_id":"team","event":{"channel":"channel","user":"human","ts":post,"text":"prose"}}).to_string()
+        serde_json::json!({"event_id":if post=="post1" {"own"}else{"same"},"team_id":"team","event":{"channel":"channel","user":"human","ts":post,"text":"prose"}}).to_string()
     };
     let accept = async |post: &str| -> Result<_, Error> {
         let text = event(post);
@@ -284,7 +298,7 @@ pub(super) async fn run(
         let msg = verify(bytes, &slack_headers(bytes, now)?, now).await?;
         Ok(ingest.accept(endpoint, msg, "team", now).await)
     };
-    let bot = br#"{"event":{"bot_id":"bot"}}"#;
+    let bot = br#"{"team_id":"team","event_id":"bot","event":{"user":"human","channel":"channel","ts":"post4","text":"prose","bot_id":"bot"}}"#;
     checks.push(check(
         "own post ID and bot origin independently suppress loopback",
         refused(accept("post1").await?, Outcome::PolicyDenied)
@@ -296,7 +310,7 @@ pub(super) async fn run(
     let first = accept("post2").await?;
     checks.push(check(
         "a duplicate provider event ID cannot be rebound to different content",
-        !refused(first, Outcome::TargetMismatch)
+        refused(first, Outcome::NotFound)
             && refused(accept("post3").await?, Outcome::TargetMismatch),
     ));
     Ok(())

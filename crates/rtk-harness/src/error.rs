@@ -52,6 +52,7 @@ macro_rules! domain_error {
 }
 domain_error!(
     rtk_adapters::AdapterError,
+    rtk_custodian::Error,
     rtk_sdk::SdkError,
     rtk_mls::Error,
     rtk_broker::BrokerError,

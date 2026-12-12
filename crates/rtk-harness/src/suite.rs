@@ -16,6 +16,7 @@ mod preflight;
 mod recovery;
 mod relay;
 mod retention;
+mod secrecy;
 mod surfaces;
 mod trust;
 mod webhooks;

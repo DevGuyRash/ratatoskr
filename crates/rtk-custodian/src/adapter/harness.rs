@@ -150,3 +150,29 @@ pub fn check_reflection(
         broken,
     })
 }
+
+/// Reflection declarations in this build, including feature-selected adapters (§21.2).
+pub fn manifests() -> Vec<&'static super::AdapterManifest> {
+    super::registry::Registry::compiled().manifests().collect()
+}
+
+/// Fixed, public marker for §21.2. Only the match and replacement verdicts leave custody.
+pub fn echo_observations() -> [(bool, bool); 3] {
+    let marker = b"public rehearsal marker";
+    let replacement = b"handle";
+    let scrubber = crate::scrub::Scrubber::new(marker);
+    [
+        marker.to_vec(),
+        data_encoding::BASE64.encode(marker).into_bytes(),
+        rtk_crypto::sha256(marker).to_vec(),
+    ]
+    .map(|bytes| {
+        let (clean, found) = scrubber.scrub(&bytes, replacement);
+        // For a partial final Base64 quantum the scrubber replaces the matching
+        // window. A residual sextet and padding are outside that window.
+        (
+            found,
+            clean.starts_with(replacement) && !scrubber.found(&clean),
+        )
+    })
+}
