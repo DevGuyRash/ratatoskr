@@ -62,6 +62,101 @@ pub enum SpaceKind {
     },
 }
 
+impl SpaceKind {
+    fn initial_group(
+        &self,
+        me: PrincipalId,
+        history_none: bool,
+    ) -> Result<(GroupPolicy, Vec<PrincipalId>)> {
+        let (membership, required, principals) = match self.clone() {
+            SpaceKind::Group => (MembershipLock::Unlocked, BTreeSet::new(), vec![me]),
+            SpaceKind::Direct { peer } => {
+                let direct = "space.direct"
+                    .parse()
+                    .map_err(|_| SdkError::Invalid("capability id"))?;
+                (
+                    MembershipLock::Pair(me, peer),
+                    BTreeSet::from([direct]),
+                    vec![me, peer],
+                )
+            }
+            SpaceKind::Solo => (MembershipLock::Solo(me), BTreeSet::new(), vec![me]),
+            SpaceKind::BridgedPair {
+                bridge,
+                platform,
+                platform_user,
+                linked_principal,
+                counterpart,
+            } => {
+                if bridge != me
+                    || bridge == counterpart
+                    || linked_principal == Some(bridge)
+                    || linked_principal == Some(counterpart)
+                    || platform.is_empty()
+                    || platform.len() > 128
+                    || platform_user.is_empty()
+                    || platform_user.len() > 256
+                {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                let mut principals = vec![bridge, counterpart];
+                principals.extend(linked_principal);
+                (
+                    MembershipLock::BridgedPair {
+                        bridge,
+                        platform,
+                        platform_user,
+                        linked_principal,
+                        counterpart,
+                    },
+                    BTreeSet::new(),
+                    principals,
+                )
+            }
+        };
+        let group = GroupPolicy {
+            required,
+            membership,
+            // `team` keeps no history for later members; elsewhere members may re-share it under
+            // its authors' consent (§7.3).
+            history: if history_none {
+                rtk_mls::HistoryPolicy::None
+            } else {
+                rtk_mls::HistoryPolicy::ReShare
+            },
+            ..GroupPolicy::default()
+        };
+        Ok((group, principals))
+    }
+
+    /// §6.11. Preview the same membership lock and reader disclosure as space creation.
+    pub fn bridged_label(
+        &self,
+        creator: PrincipalId,
+    ) -> Result<Option<(ConfidentialityLabel, String)>> {
+        let (group, _) = self.initial_group(creator, false)?;
+        Ok(bridged_label(&group.membership))
+    }
+}
+
+fn bridged_label(lock: &MembershipLock) -> Option<(ConfidentialityLabel, String)> {
+    let MembershipLock::BridgedPair {
+        bridge,
+        platform,
+        platform_user,
+        ..
+    } = lock
+    else {
+        return None;
+    };
+    Some((
+        ConfidentialityLabel::Sealed,
+        format!(
+            "Bridged conversation with {platform_user} through {bridge} on {platform}. The bridge operator and {platform} read everything here."
+        ),
+    ))
+}
+
 /// A space's verification and participation state at this endpoint (§7.7, §4.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SpaceState {
@@ -1845,64 +1940,7 @@ pub(crate) fn plan_space(
         space.as_bytes(),
         &seed,
     )?;
-    let (membership, required, principals) = match kind.clone() {
-        SpaceKind::Group => (MembershipLock::Unlocked, BTreeSet::new(), vec![me]),
-        SpaceKind::Direct { peer } => {
-            let direct = "space.direct"
-                .parse()
-                .map_err(|_| SdkError::Invalid("capability id"))?;
-            (
-                MembershipLock::Pair(me, peer),
-                BTreeSet::from([direct]),
-                vec![me, peer],
-            )
-        }
-        SpaceKind::Solo => (MembershipLock::Solo(me), BTreeSet::new(), vec![me]),
-        SpaceKind::BridgedPair {
-            bridge,
-            platform,
-            platform_user,
-            linked_principal,
-            counterpart,
-        } => {
-            if bridge != me
-                || bridge == counterpart
-                || linked_principal == Some(bridge)
-                || linked_principal == Some(counterpart)
-                || platform.is_empty()
-                || platform.len() > 128
-                || platform_user.is_empty()
-                || platform_user.len() > 256
-            {
-                return Err(Outcome::PolicyDenied.into());
-            }
-            let mut principals = vec![bridge, counterpart];
-            principals.extend(linked_principal);
-            (
-                MembershipLock::BridgedPair {
-                    bridge,
-                    platform,
-                    platform_user,
-                    linked_principal,
-                    counterpart,
-                },
-                BTreeSet::new(),
-                principals,
-            )
-        }
-    };
-    let group = GroupPolicy {
-        required,
-        membership,
-        // `team` keeps no history for later members; elsewhere members may re-share it under
-        // its authors' consent (§7.3).
-        history: if template.policy.history_none {
-            rtk_mls::HistoryPolicy::None
-        } else {
-            rtk_mls::HistoryPolicy::ReShare
-        },
-        ..GroupPolicy::default()
-    };
+    let (group, principals) = kind.initial_group(me, template.policy.history_none)?;
     let retention_floor = DurationMs::from_days(u64::from(
         template.policy.incident_retention_floor_days.unwrap_or(0),
     ));
@@ -2055,19 +2093,9 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
         None => (0, Vec::new()),
     };
     let label = earned_label(ctx, record.space, &record.policy, &roster, epoch)?;
-    let (shown_label, label_text) = match &record.group.membership {
-        MembershipLock::BridgedPair {
-            bridge,
-            platform,
-            platform_user,
-            ..
-        } => (
-            ConfidentialityLabel::Sealed,
-            format!(
-                "Bridged conversation with {platform_user} through {bridge} on {platform}. The bridge operator and {platform} read everything here."
-            ),
-        ),
-        _ => {
+    let (shown_label, label_text) = match bridged_label(&record.group.membership) {
+        Some(label) => label,
+        None => {
             let inventories = crate::label_state::inventories(ctx, space)?;
             let lines = label.render_lines(
                 &inventories.history,
@@ -2288,6 +2316,15 @@ fn verify_invitation_signature(ctx: &Ctx<'_>, invitation: &Signed<Invitation>) -
         &statement.policy,
         &statement.policy_statement,
     )?;
+    let (expected, _) = statement.policy.kind.initial_group(
+        statement.policy.creator,
+        statement.policy.policy.history_none,
+    )?;
+    if statement.group.membership != expected.membership
+        || !expected.required.is_subset(&statement.group.required)
+    {
+        return Err(Outcome::HeaderMismatch.into());
+    }
     if !crate::join::owner_matches(ctx, statement.space, statement.policy.creator)? {
         return Err(Outcome::PolicyDenied.into());
     }

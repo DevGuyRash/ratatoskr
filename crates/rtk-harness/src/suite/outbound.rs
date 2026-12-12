@@ -81,9 +81,34 @@ pub(super) fn run(
     direct.direct_space = true;
     let mut secret = bridge.clone();
     secret.secret = true;
+    let account = rtk_bridges::identity::Account {
+        platform: rtk_bridges::Platform::Slack,
+        workspace: "team".into(),
+        user: "visitor".into(),
+    };
+    let kind = account.pair_kind(p(1), None, p(2))?;
+    let label = kind
+        .bridged_label(p(1))
+        .map_err(|e| Error::Refused(e.outcome()))?;
     results.insert(
         "H-LNK-8",
         vec![
+            check(
+                "platform-only account offers only a bridged pair",
+                matches!(
+                    rtk_bridges::identity::start_offer(None, false),
+                    rtk_bridges::identity::StartOffer::BridgedOnly
+                ) && refused(kind.bridged_label(p(2)), Outcome::PolicyDenied),
+            ),
+            check(
+                "pair label discloses both readers and never claims direct",
+                label.is_some_and(|(label, text)| {
+                    label == ConfidentialityLabel::Sealed
+                        && text.contains("team/visitor")
+                        && text.contains("bridge operator and slack read everything here")
+                        && !text.contains("direct")
+                }),
+            ),
             check(
                 "mirror bridge cannot attach to direct space",
                 bridge_route(&direct, false) == BridgeRoute::NotBridged(Outcome::PolicyDenied),

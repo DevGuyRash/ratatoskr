@@ -201,16 +201,13 @@ fn missing(id: &str) -> &'static [&'static str] {
         | "H-RPL-16" | "H-RPL-17" | "H-LNK-1" | "H-LNK-2" | "H-LNK-3" | "H-LNK-4" | "H-LNK-6"
         | "H-LNK-9" | "H-OFF-3" | "H-APR-1" | "H-APR-2" | "H-APR-3" | "H-RCH-2" => &[],
         "H-OFF-2" => &["Real secret-use and SDK bundle-import drivers remain unavailable"],
-        "H-LNK-8" => {
-            &["Bridge-only user pair-space creation and labeling require the bridge/SDK owners"]
-        }
         "H-LNK-5" => {
             &["Origin challenges and the redirect response still require a TLS transport fixture"]
         }
         "H-EFF-6" => &[
             "The bridge owner must issue platform deletion and render deletion requested, advisory",
         ],
-        "H-LNK-10" | "H-CNT-2" | "H-FED-1" => &[],
+        "H-LNK-8" | "H-LNK-10" | "H-CNT-2" | "H-FED-1" => &[],
         "H-CNT-4" => &["Adapter activation completion and live W4 runtime measurements"],
         "H-REST-6" => {
             &["Real PostgreSQL synchronous and asynchronous standby failover is rtk-e2e evidence"]

@@ -37,6 +37,14 @@ fn standing_rehearsals_cover_the_crash_and_restore_axes_and_admission_rules() {
     let report = run_scenarios(17).unwrap();
     for (id, expected) in [
         (
+            "H-LNK-8",
+            &[
+                "platform-only account",
+                "pair label discloses",
+                "cannot attach to direct",
+            ][..],
+        ),
+        (
             "H-FED-1",
             &[
                 "retains only the anchored queue",
