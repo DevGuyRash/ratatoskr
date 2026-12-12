@@ -201,17 +201,17 @@ pub fn combination_report(build_hash: [u8; 32], seed: u64) -> Result<Combination
             observed("H-RCH-1", R0_LOCATOR),
         ),
         (
-            "H-RCH-1/L1",
+            "H-RCH-1/L3",
             &["reach.r1", "link.l3"],
             observed("H-RCH-1", R1_GATEWAY),
         ),
         (
-            "H-RCH-1/L2",
+            "H-RCH-1/L1",
             &["reach.r2", "link.l1"],
             observed("H-RCH-1", R2_REPEATABLE),
         ),
         (
-            "H-RCH-1/L3",
+            "H-RCH-1/L2",
             &["reach.r2", "link.l2"],
             observed("H-RCH-1", R2_PASSPHRASE),
         ),
