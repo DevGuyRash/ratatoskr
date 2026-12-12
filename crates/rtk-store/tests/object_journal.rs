@@ -101,6 +101,21 @@ async fn local_head_put_without_an_etag_is_acknowledged_and_read_back() {
         result,
         AppendOutcome::Committed(journal.head(Scope::Deployment).await.unwrap())
     );
+    let prior = journal.head(Scope::Deployment).await.unwrap();
+    let second = journal
+        .append_cas(
+            Scope::Deployment,
+            2,
+            lease,
+            prior.hash,
+            DedupKey([8; 32]),
+            vec![8],
+        )
+        .await
+        .unwrap();
+    let head = journal.head(Scope::Deployment).await.unwrap();
+    assert_eq!(head.position, 2);
+    assert_eq!(second, AppendOutcome::Committed(head));
     task.abort();
     let _ = task.await;
 }
@@ -573,17 +588,6 @@ async fn failed_head_lock_can_be_repaired_by_a_verified_conditional_write() {
     state
         .ignore_retention
         .store(false, std::sync::atomic::Ordering::SeqCst);
-    // A read must neither repair the lock nor race the holder's conditional write.
-    state.requests.store(0, std::sync::atomic::Ordering::SeqCst);
-    assert!(matches!(
-        journal.head(Scope::Deployment).await,
-        Err(StoreError::CommitUnknown)
-    ));
-    assert_eq!(state.requests.load(std::sync::atomic::Ordering::SeqCst), 1);
-    journal
-        .advance_generation(Scope::Deployment, next.generation, next.holder)
-        .await
-        .unwrap();
     let head = journal.head(Scope::Deployment).await.unwrap();
     assert_eq!(head.generation, next.generation);
     assert_eq!(head.position, 0);
@@ -602,6 +606,44 @@ async fn failed_head_lock_can_be_repaired_by_a_verified_conditional_write() {
         AppendOutcome::Committed(_)
     ));
     assert_eq!(journal.head(Scope::Deployment).await.unwrap().position, 1);
+    // An uncertain head write during succession must not strand a committed key.
+    state
+        .ignore_retention
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let successor = rtk_store::SequencerLease::new(Generation(3), BrokerId::from_bytes([12; 32]));
+    assert!(matches!(
+        journal
+            .advance_generation(Scope::Deployment, successor.generation, successor.holder)
+            .await,
+        Err(StoreError::CommitUnknown)
+    ));
+    state
+        .ignore_retention
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let recovered = journal
+        .find_dedup(Scope::Deployment, DedupKey([10; 32]))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered.position(), 1);
+    assert_eq!(
+        journal.head(Scope::Deployment).await.unwrap().generation,
+        successor.generation
+    );
+    assert!(matches!(
+        journal
+            .append_cas(
+                Scope::Deployment,
+                2,
+                successor,
+                recovered.hash(),
+                DedupKey([10; 32]),
+                vec![10]
+            )
+            .await
+            .unwrap(),
+        AppendOutcome::Deduplicated(_)
+    ));
     task.abort();
     let _ = task.await;
 }

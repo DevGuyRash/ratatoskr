@@ -18,6 +18,10 @@ use std::time::Duration;
 
 const MAX_BODY: usize = 16 * 1024 * 1024;
 const REQUESTED_RETENTION: &str = "x-amz-meta-rtk-retain-until";
+/// For independent journals, readers need conditional write access to the head object.
+/// A previously unverified retention lock must be repaired and verified before returning
+/// the head, including during a dedup retry that may never reach append_cas. The repair
+/// preserves the holder and generation and can fence a concurrent writer once.
 #[derive(Clone)]
 pub struct ObjectJournalStore<S> {
     client: Client,
@@ -375,11 +379,7 @@ where
         Ok(())
     }
 
-    async fn load_head(
-        &self,
-        scope: Scope,
-        writer: Option<SequencerLease>,
-    ) -> StoreResult<(HeadDocument, Option<String>)> {
+    async fn load_head(&self, scope: Scope) -> StoreResult<(HeadDocument, Option<String>)> {
         let object = self
             .request(Method::GET, &self.key(scope, "head")?, None, None)
             .await?;
@@ -402,13 +402,6 @@ where
             ));
         }
         if self.verify_retention(&object).is_err() {
-            let writer = writer.ok_or(StoreError::CommitUnknown)?;
-            if writer.generation < document.head.generation
-                || (writer.generation == document.head.generation
-                    && writer.holder != document.holder)
-            {
-                return Err(StoreError::Fenced);
-            }
             // A legacy head or a failed lock verification must not wedge the journal.
             // Re-lock the same head under its ETag; a concurrent successor fences this
             // repair. save_head verifies the newly written version before returning it.
@@ -564,7 +557,7 @@ where
         Ok(scopes.into_iter().collect())
     }
     async fn head(&self, scope: Scope) -> StoreResult<JournalHead> {
-        Ok(self.load_head(scope, None).await?.0.head)
+        Ok(self.load_head(scope).await?.0.head)
     }
     async fn find_dedup(&self, scope: Scope, key: DedupKey) -> StoreResult<Option<JournalEntry>> {
         let Some(prior) = self.dedup_index(scope, key).await? else {
@@ -608,9 +601,7 @@ where
         holder: BrokerId,
     ) -> StoreResult<()> {
         self.register_scope(scope).await?;
-        let (mut document, tag) = self
-            .load_head(scope, Some(SequencerLease::new(generation, holder)))
-            .await?;
+        let (mut document, tag) = self.load_head(scope).await?;
         if generation < document.head.generation
             || (generation == document.head.generation
                 && tag.is_some()
@@ -635,7 +626,7 @@ where
         body: Vec<u8>,
     ) -> StoreResult<AppendOutcome> {
         self.register_scope(scope).await?;
-        let (mut document, tag) = self.load_head(scope, Some(lease)).await?;
+        let (mut document, tag) = self.load_head(scope).await?;
         if document.head.generation != lease.generation || document.holder != lease.holder {
             return Err(StoreError::Fenced);
         }
