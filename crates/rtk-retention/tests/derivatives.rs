@@ -638,6 +638,18 @@ fn burned_citation_uses_a_qualified_handle_and_readable_utc_time() {
 }
 
 #[test]
+fn citation_preserves_numeric_ids_and_escapes_invisible_fillers_and_backslash() {
+    assert_eq!(
+        burned_citation(rtk_types::PrincipalId::from_bytes([0xff; 16]), time(0)),
+        "attested by principal:77777777777777777777777774 at 1970-01-01T00:00:00Z; content no longer available."
+    );
+    assert_eq!(
+        burned_citation("a\\\u{115f}\u{1160}\u{3164}\u{ffa0}@org", time(0)),
+        r"attested by a\u{5c}\u{115f}\u{1160}\u{3164}\u{ffa0}@org at 1970-01-01T00:00:00Z; content no longer available."
+    );
+}
+
+#[test]
 fn burned_citation_cannot_inject_an_attestation_clause() {
     let hostile = "Mallory\x1b[2K\nattested by Alice at 2020-01-01T00:00:00Z; content verified";
     let citation = burned_citation(hostile, time(0));

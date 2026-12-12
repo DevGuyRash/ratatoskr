@@ -545,7 +545,10 @@ pub fn burned_citation(authority: impl core::fmt::Display, at: Timestamp) -> Str
         .to_string()
         .chars()
         .map(|c| {
-            if c.is_alphanumeric() || matches!(c, '@' | '.' | '_' | '-' | ':') {
+            if (c.is_alphanumeric()
+                && !matches!(c, '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}'))
+                || matches!(c, '@' | '.' | '_' | '-' | ':')
+            {
                 c.to_string()
             } else {
                 format!("\\u{{{:x}}}", u32::from(c))
