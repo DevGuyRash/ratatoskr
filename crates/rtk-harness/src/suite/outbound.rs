@@ -580,11 +580,16 @@ pub(super) fn run(
                         BTreeSet::new(),
                     )?;
                     let mut burned = recovered.clone();
+                    let decision =
+                        burned.authorize(authorize(gate(after, burned_at)), burned_at)?;
+                    let retry = burned.start(&effect_key, &burn_checks, burned_at);
+                    if let Ok(permit) = &retry {
+                        sink.call(permit.ext_key, false);
+                    }
                     outcomes.push(check(
                         crate::coverage::WEBHOOK_RETRY,
-                        burned.authorize(authorize(gate(after, burned_at)), burned_at)?
-                            == OutboundState::Rejected
-                            && burned.start(&effect_key, &burn_checks, burned_at).is_err()
+                        decision == OutboundState::Rejected
+                            && retry.is_err()
                             && restored
                                 .entry(ledger)
                                 .is_some_and(|entry| entry.state() == DisclosureState::Possible)

@@ -92,8 +92,12 @@ pub(super) async fn run(
             && BundleImport::freshness(&stamp, &marks)?.is_none()
             && InboxState::bundle_hold(None).is_none(),
     ));
-    marks.policy_generation = Some(Generation(3));
-    let stale_policy = BundleImport::freshness(&verified.manifest().stamp, &marks)?;
+    let stale_marks = HighWaterMarks {
+        policy_generation: Some(Generation(3)),
+        ..marks
+    };
+    let stale_policy = BundleImport::freshness(&verified.manifest().stamp, &stale_marks)?;
+    let current = BundleImport::freshness(&verified.manifest().stamp, &marks)?;
     let bound = |parameter| Outcome::BoundViolated { parameter };
     let limits = OperationalDefaults::default();
     let checks = results.entry("H-OFF-4").or_default();
@@ -182,14 +186,45 @@ pub(super) async fn run(
                 item.index == i && item.outcome == Some(Outcome::CapabilityAbsent)
             }),
     ));
-    results.entry("H-OFF-2").or_default().push(check(crate::coverage::STALE_BUNDLE,
-        stale_policy == Some(Outcome::BundleStale)
-            && InboxState::bundle_hold(stale_policy.as_ref()) == Some(InboxState::HistoryOnly)
-            && verified.items().len() == 2
-            && resumed.items.len() == 2
-            && [EffectClass::E2, EffectClass::E3].into_iter().enumerate().all(|(i, class)| {
-                matches!(&verified.items()[i], BundleItem::SignedOutbound(s) if s.statement.header.statement.effect_class == Some(class))
-                    && resumed.items[i].outcome == Some(Outcome::CapabilityAbsent)
-            })));
+    let mut gated = verified.items().len() == 2;
+    for (class, item) in [EffectClass::E2, EffectClass::E3]
+        .into_iter()
+        .zip(verified.items())
+    {
+        let BundleItem::SignedOutbound(outbound) = item else {
+            return Err(Error::Malformed);
+        };
+        let message = outbound.verify(&key.verifying_key())?;
+        let header = message.header.verify(&key.verifying_key())?;
+        let gate = |freshness: Option<&Outcome>| {
+            let authority = match InboxState::bundle_hold(freshness) {
+                Some(InboxState::HistoryOnly) => Err(Outcome::BundleStale),
+                Some(InboxState::Held(reason)) => Err(reason),
+                Some(_) => Err(Outcome::PolicyDenied),
+                None => Ok(()),
+            };
+            rtk_delivery::EffectChecks {
+                authority,
+                budget: Ok(()),
+                burn: Ok(()),
+                consent: Ok(()),
+                current_holder: device,
+                claim_generation: header.claim_generation,
+                lease_expires: now.saturating_add(DurationMs::from_secs(60)),
+                deadline: now.saturating_add(DurationMs::from_secs(60)),
+                evidence_complete: true,
+                broker_regressed: false,
+            }
+            .check(device, header.claim_generation, now)
+        };
+        gated &= header.effect_class == Some(class)
+            && gate(current.as_ref()).is_ok()
+            && refused(gate(stale_policy.as_ref()), Outcome::BundleStale)
+            && refused(gate(resumed.freshness.as_ref()), Outcome::OfflineStale);
+    }
+    results
+        .entry("H-OFF-2")
+        .or_default()
+        .push(check(crate::coverage::STALE_BUNDLE, gated));
     super::bridge::run(results, rng, &endpoint, &key, now, pool).await
 }

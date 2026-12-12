@@ -1373,7 +1373,13 @@ impl World {
                     restored == disclosures
                 } else {
                     restored.is_empty()
-                        && self.store.evidence_gap(self.fixtures.effects[1].request)?
+                        && disclosures.keys().all(|id| {
+                            self.local_attempts.iter().any(|(_, a)| {
+                                a.statement.disclosure_ref == Some(*id)
+                                    && self.store.evidence_gap(a.statement.request_id).ok()
+                                        == Some(true)
+                            })
+                        })
                 },
         );
         self.capture("disclosure-ledger-replay", &(disclosures, restored))?;

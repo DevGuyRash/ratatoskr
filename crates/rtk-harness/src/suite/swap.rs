@@ -271,14 +271,17 @@ pub(super) fn run(
             true,
             &key,
         )?;
-        let no_retry = restored.start_call(&key, checks, now).is_err();
+        let retry = restored.start_call(&key, checks, now);
+        if let Ok(next) = &retry {
+            sink.call(next.ext_key, class == EffectClass::E2);
+        }
         let checks = results.entry("H-FED-2").or_default();
         if class == EffectClass::E3 {
             checks.push(check(
                 crate::coverage::SWAP_EFFECT,
                 swapped
                     && action == RecoveryAction::Reconcile
-                    && no_retry
+                    && retry.is_err()
                     && sink.effects == [permit.ext_key],
             ));
         } else {
