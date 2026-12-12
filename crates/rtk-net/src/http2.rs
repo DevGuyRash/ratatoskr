@@ -55,16 +55,15 @@ impl Network {
                 request.destination,
                 deadline,
                 connect_deadline,
-                progress.clone(),
+                // Keep raw connection writes (preface and SETTINGS) private. Only
+                // accepting the application request below advances caller progress.
+                SendProgress::default(),
             )
             .await?;
         if connection.alpn_protocol() != Some(b"h2") {
             return Err(Error::new(ErrorKind::Tls));
         }
         let exception = connection.internal_exception().cloned();
-        // The connection preface and initial SETTINGS frame are protocol setup, not application
-        // request bytes. Mark the progress boundary when h2 accepts the request below.
-        connection.suppress_application_writes();
         let run = async {
             let (mut sender, driver) = h2::client::Builder::new()
                 .enable_push(false)

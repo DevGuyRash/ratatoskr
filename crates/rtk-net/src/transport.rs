@@ -348,7 +348,6 @@ impl Network {
             read_remaining: None,
             write_remaining: None,
             read_prefix: read_prefix.unwrap_or_default(),
-            track_writes: true,
             request_parameter: Param::EgressEventMaxSize,
             failed: None,
         })
@@ -507,7 +506,6 @@ pub struct Connection {
     pub(crate) read_remaining: Option<usize>,
     write_remaining: Option<usize>,
     read_prefix: Vec<u8>,
-    track_writes: bool,
     request_parameter: Param,
     failed: Option<ErrorKind>,
 }
@@ -540,9 +538,6 @@ impl Connection {
     }
     pub fn progress(&self) -> SendProgress {
         self.progress.clone()
-    }
-    pub(crate) fn suppress_application_writes(&mut self) {
-        self.track_writes = false;
     }
     /// Native session proof-of-possession channel binding (§4.9).
     pub fn export_keying_material(
@@ -669,9 +664,7 @@ impl AsyncWrite for Connection {
         }
         match Pin::new(&mut this.stream).poll_write(cx, buf) {
             Poll::Ready(Ok(n)) => {
-                if this.track_writes {
-                    this.progress.written(n);
-                }
+                this.progress.written(n);
                 if let Some(left) = &mut this.write_remaining {
                     *left -= n;
                 }
