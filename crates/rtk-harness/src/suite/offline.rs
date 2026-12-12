@@ -122,30 +122,42 @@ pub(super) async fn run(
                 bound(Param::BundleReassemblyTimeout),
             ),
     ));
-    endpoint
-        .configure_operational_defaults(OperationalDefaults {
-            bundle_max_items: 1,
-            ..limits.clone()
-        })
-        .await?;
-    let oversized = endpoint.import_bundle(bytes.clone()).await;
-    endpoint.configure_operational_defaults(limits).await?;
-    // Count actual committed writes on a disposable database. A second write aborts only
-    // its transaction, leaving exactly the first item's progress to survive the restart.
+    // Observe the SDK's import-progress rows on this disposable database. An
+    // AFTER trigger aborts the second transaction, leaving the first durable.
     let db = rusqlite::Connection::open(&path).map_err(|_| Error::Worker)?;
     let sql = |s: &str| db.execute_batch(s).map_err(|_| Error::Worker);
     sql("CREATE TABLE audit(k BLOB PRIMARY KEY);
          CREATE TRIGGER observe BEFORE INSERT ON sdk_records WHEN NEW.kind='import-progress' BEGIN INSERT INTO audit VALUES(NEW.key); END;
-         CREATE TRIGGER stop BEFORE INSERT ON sdk_records WHEN NEW.kind='import-progress' AND EXISTS(SELECT 1 FROM audit) BEGIN SELECT RAISE(ABORT,'interrupt import'); END;")?;
+         CREATE TRIGGER stop AFTER INSERT ON sdk_records WHEN NEW.kind='import-progress' AND (SELECT COUNT(*) FROM audit)>1 BEGIN SELECT RAISE(ABORT,'interrupt import'); END;")?;
     let count = || {
         db.query_row("SELECT COUNT(*) FROM audit", [], |row| row.get::<_, u32>(0))
             .map_err(|_| Error::Worker)
     };
+    for (size, items, parameter) in [
+        (bytes.len() as u64 - 1, 2, Param::BundleMaxSize),
+        (limits.bundle_max_size, 1, Param::BundleMaxItems),
+    ] {
+        endpoint
+            .configure_operational_defaults(OperationalDefaults {
+                bundle_max_size: size,
+                bundle_max_items: items,
+                ..limits.clone()
+            })
+            .await?;
+        checks.push(check(
+            "SDK rejects an oversized import before writing any progress",
+            refused(
+                endpoint.import_bundle(bytes.clone()).await,
+                bound(parameter),
+            ) && count()? == 0,
+        ));
+    }
+    endpoint.configure_operational_defaults(limits).await?;
     let interrupted = endpoint.import_bundle(bytes.clone()).await;
     drop(endpoint);
     checks.push(check(
-        "oversize is rejected before writes and the interrupted import commits one item",
-        refused(oversized, bound(Param::BundleMaxItems)) && interrupted.is_err() && count()? == 1,
+        "interrupted import commits one item before the injected write failure",
+        matches!(interrupted,Err(rtk_sdk::SdkError::Store(rtk_store::StoreError::Backend(ref reason))) if reason.contains("interrupt import")) && count()? == 1,
     ));
     sql("DROP TRIGGER stop;")?;
     let endpoint = Endpoint::open(EndpointStore::open(&path)?, config(rng)?).await?;
@@ -168,5 +180,5 @@ pub(super) async fn run(
                 item.index == i && item.outcome == Some(Outcome::CapabilityAbsent)
             }),
     ));
-    Ok(())
+    super::bridge::run(results, rng, &endpoint, &key, now, pool).await
 }

@@ -200,9 +200,6 @@ fn missing(id: &str) -> &'static [&'static str] {
         | "H-RPL-9" | "H-RPL-11" | "H-RPL-12" | "H-RPL-13" | "H-RPL-14" | "H-RPL-15"
         | "H-RPL-16" | "H-RPL-17" | "H-LNK-1" | "H-LNK-2" | "H-LNK-3" | "H-LNK-4" | "H-LNK-6"
         | "H-LNK-9" | "H-OFF-3" | "H-APR-1" | "H-APR-2" | "H-APR-3" | "H-RCH-2" => &[],
-        "H-EFF-6" => &[
-            "The bridge owner must issue platform deletion and render deletion requested, advisory",
-        ],
         "H-LNK-8" | "H-LNK-10" | "H-CNT-2" | "H-FED-1" => &[],
         "H-SEC-4" => &[
             "Actual bound-use adapters, reflection declarations and collusion: custodian and policy exercise missing",
@@ -217,7 +214,6 @@ fn missing(id: &str) -> &'static [&'static str] {
         "H-SEC-2" | "H-SEC-3" | "H-SEC-5" | "H-SEC-6" | "H-SEC-7" | "H-SEC-10" => {
             &["This scenario lacks the custodian, secret policy and extraction or issuer fixtures"]
         }
-        "H-LNK-7" => &["This scenario lacks the broker and link, webhook or bridge drivers"],
         "H-RCH-1" | "H-RCH-4" => {
             &["Missing real process exercise through daemon, SDK, gateway or adapter"]
         }
@@ -226,6 +222,7 @@ fn missing(id: &str) -> &'static [&'static str] {
         "H-FED-4" | "H-REST-3" | "H-REST-5" => &[],
         "H-APR-4" | "H-RCH-3" | "H-RPL-10" => &[],
         "H-OFF-1" | "H-OFF-2" | "H-OFF-4" => &[],
+        "H-EFF-6" | "H-LNK-7" => &[],
         _ => &["Scenario coverage has not been assessed"],
     }
 }

@@ -13,7 +13,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zeroize::Zeroizing;
 
 #[derive(Default)]
-struct Inventory(std::sync::Mutex<Vec<rtk_proto::ControlPayload>>);
+pub(super) struct Inventory(std::sync::Mutex<Vec<rtk_proto::ControlPayload>>);
 impl RegistrationJournal for Inventory {
     async fn declare(&self, declaration: &rtk_proto::ControlPayload) -> rtk_webhooks::Result<()> {
         self.0

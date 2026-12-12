@@ -3,6 +3,7 @@ mod access;
 mod admission;
 mod approvals;
 mod authority;
+mod bridge;
 mod controllers;
 mod external_binding;
 mod links;

@@ -26,7 +26,7 @@ rtk-explain.workspace = true
 rtk-custodian.workspace = true
 rtk-identity = { workspace = true, features = ["openpgp"] }
 rtk-ipc.workspace = true
-rtk-bridges = { workspace = true, features = ["openpgp"] }
+rtk-bridges = { workspace = true, features = ["openpgp","slack"] }
 rtk-net.workspace = true
 rtk-webhooks.workspace = true
 rtk-links.workspace = true
