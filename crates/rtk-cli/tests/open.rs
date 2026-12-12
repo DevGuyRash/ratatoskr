@@ -156,9 +156,35 @@ async fn native_open_scenario(oblivious: bool) {
             .env_remove("RTK_KT_TRUST");
         command
     };
+    use std::os::unix::fs::PermissionsExt;
+    assert!(std::fs::read_dir(state.path()).unwrap().next().is_none());
+    std::fs::remove_dir(state.path()).unwrap();
+    let missing = install().output().await.unwrap();
+    let reply: serde_json::Value = serde_json::from_slice(&missing.stdout).unwrap();
+    assert_eq!(reply["reply"]["outcome"], "target-unavailable");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&source)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        install().kill_on_drop(true).output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(result.status.code(), Some(2));
+    std::fs::remove_file(&source).unwrap();
     std::fs::write(&source, b"incomplete").unwrap();
     assert_eq!(install().output().await.unwrap().status.code(), Some(2));
     let valid = rtk_codec::to_vec(&pins).unwrap();
+    pins.log_key = pins.witnesses.witnesses[0].public_key.clone();
+    std::fs::write(&source, rtk_codec::to_vec(&pins).unwrap()).unwrap();
+    assert_eq!(install().output().await.unwrap().status.code(), Some(3));
+    pins.log_key = log_key.public_key();
     pins.witnesses.witnesses[0].declaration_signature = None;
     std::fs::write(&source, rtk_codec::to_vec(&pins).unwrap()).unwrap();
     assert_eq!(install().output().await.unwrap().status.code(), Some(3));
@@ -173,6 +199,14 @@ async fn native_open_scenario(oblivious: bool) {
         );
     }
     pins = rtk_codec::from_slice(&valid).unwrap();
+    assert_eq!(
+        std::fs::metadata(state.path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
     pins.origin = "other/kt/1".into();
     std::fs::write(&source, rtk_codec::to_vec(&pins).unwrap()).unwrap();
     assert_eq!(install().output().await.unwrap().status.code(), Some(3));

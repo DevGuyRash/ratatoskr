@@ -1113,7 +1113,14 @@ fn load_native_kt_trust(state_dir: Option<&Path>) -> Result<NativeKtTrust, Outco
 fn read_trust_bundle(path: &Path) -> Result<NativeKtTrust, Outcome> {
     use std::io::Read;
     let mut bytes = Vec::new();
-    let file = std::fs::File::open(path).map_err(|_| Outcome::PolicyInputStale)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nix::libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|_| Outcome::PolicyInputStale)?;
     if !file.metadata().is_ok_and(|m| m.is_file()) {
         return Err(Outcome::Malformed);
     }
@@ -1139,15 +1146,27 @@ fn read_trust_bundle(path: &Path) -> Result<NativeKtTrust, Outcome> {
 }
 
 fn install_native_kt_trust(state: &Path, source: &Path) -> Result<(), Outcome> {
-    let pins = read_trust_bundle(source)?;
+    let pins = read_trust_bundle(source).map_err(|error| match error {
+        Outcome::PolicyInputStale => Outcome::TargetUnavailable,
+        other => other,
+    })?;
     let bytes = rtk_codec::to_vec(&pins).map_err(|_| Outcome::Malformed)?;
-    std::fs::create_dir_all(state).map_err(|_| Outcome::Failed)?;
+    let mut directory = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        directory.mode(0o700);
+    }
+    directory
+        .recursive(true)
+        .create(state)
+        .map_err(|_| Outcome::Failed)?;
     let path = state.join("kt-trust.rce");
     let mut pending = tempfile::NamedTempFile::new_in(state).map_err(|_| Outcome::Failed)?;
     pending.write_all(&bytes).map_err(|_| Outcome::Failed)?;
     pending.as_file().sync_all().map_err(|_| Outcome::Failed)?;
     match pending.persist_noclobber(&path) {
-        Ok(_) => Ok(()),
+        Ok(_) => {}
         Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => {
             if !std::fs::symlink_metadata(&path)
                 .is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64)
@@ -1155,10 +1174,14 @@ fn install_native_kt_trust(state: &Path, source: &Path) -> Result<(), Outcome> {
             {
                 return Err(Outcome::PolicyDenied);
             }
-            Ok(())
         }
-        Err(_) => Err(Outcome::Failed),
+        Err(_) => return Err(Outcome::Failed),
     }
+    #[cfg(unix)]
+    std::fs::File::open(state)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|_| Outcome::OutcomeUnknown { reason: None })?;
+    Ok(())
 }
 
 fn native_network(url: &rtk_links::urls::OpenUrl, state: &Path) -> Result<Network, Outcome> {
