@@ -733,22 +733,55 @@ impl World {
         checks: &Checks,
     ) -> Result<AttemptEvent, Error> {
         let e = &self.fixtures.effects[index];
+        let attempt_id = AttemptId::from_bytes(draw(&mut self.rng));
+        let disclosure = if e.class == EffectClass::E3 {
+            let accepted = self
+                .accepted
+                .get(&rtk_delivery::SendKey {
+                    sender_device: self.fixtures.actors[0].device,
+                    space: self.fixtures.space,
+                    request: e.request,
+                    idempotency_key: IdempotencyKey(*e.request.as_bytes()),
+                })
+                .ok_or(Error::Malformed)?;
+            Some(Signed::sign(
+                rtk_proto::DisclosureIntent {
+                    ledger_id: rtk_proto::LedgerId(draw(&mut self.rng)),
+                    attempt_id,
+                    space: self.fixtures.space,
+                    object: rtk_proto::DisclosedObject::Message(MessageRef {
+                        space: self.fixtures.space,
+                        seq: accepted.seq,
+                        header_digest: accepted.header_digest,
+                    }),
+                    path: rtk_proto::DisclosurePath::Webhook,
+                    recipient_class: rtk_proto::RecipientClass::NamedSink,
+                    host_operated: true,
+                    actor: self.fixtures.actors[actor].device,
+                    time: self.clock.now(),
+                    expiry: None,
+                },
+                &self.fixtures.actors[actor].key,
+            )?)
+        } else {
+            None
+        };
         let attempt = AttemptRecord {
-            attempt_id: AttemptId::from_bytes(draw(&mut self.rng)),
+            attempt_id,
             effect_id: e.id,
             request_id: e.request,
             claim_generation: checks.claim.claim_generation,
             effect_class: e.class,
             executor: self.fixtures.actors[actor].device,
             time: self.clock.now(),
-            disclosure_ref: None,
+            disclosure_ref: disclosure.as_ref().map(|d| d.statement.ledger_id),
             args_commitment: ArgsCommitment(rtk_crypto::args_commitment(
                 &e.key, OP, &e.args, &TARGET, &e.id,
             )?),
         };
         Ok(AttemptEvent::new(
             Signed::sign(attempt, &self.fixtures.actors[actor].key)?,
-            None,
+            disclosure,
             BTreeSet::new(),
         )?)
     }
@@ -1281,6 +1314,25 @@ impl World {
         }
         Ok(())
     }
+    fn replay_disclosures(
+        &self,
+    ) -> Result<BTreeMap<rtk_proto::LedgerId, rtk_proto::DisclosureState>, Error> {
+        let mut ledger = rtk_labels::ledger::DisclosureLedger::new(self.fixtures.space);
+        let mut history = rtk_labels::labels::LabelHistory::new();
+        for entry in self.store.applied(JournalKind::Evidence)? {
+            let event = EvidenceEvent::from_body(entry.body())?;
+            if matches!(&event, EvidenceEvent::Outcome(o) if o.statement.disclosure_state.is_none())
+            {
+                continue;
+            }
+            ledger.replay(event, Seq(entry.position()), &mut history)?;
+        }
+        Ok(ledger
+            .entries()
+            .map(|e| (e.intent().ledger_id, e.state()))
+            .collect())
+    }
+
     fn broker_restore(&mut self, backup: &Backup) -> Result<(), Error> {
         if self.schedule.restore == RestoreVariant::None {
             return Ok(());
@@ -1289,6 +1341,7 @@ impl World {
             "restore starts after an acknowledged E3 attempt and external effect",
             !self.external[1].effects.is_empty(),
         );
+        let disclosures = self.replay_disclosures()?;
         let before: [usize; 2] = std::array::from_fn(|i| self.external[i].calls.len());
         let input = self.restore_input()?;
         self.store.load_backup(backup)?;
@@ -1305,6 +1358,25 @@ impl World {
             preserved,
         );
         let expected_complete = self.schedule.restore == RestoreVariant::JournalsIntact;
+        let restored = self.replay_disclosures()?;
+        self.check(
+            crate::coverage::DISCLOSURE_RESTORE,
+            self.store.revocations()?.len() == 1
+                && !disclosures.is_empty()
+                && disclosures.len()
+                    == self
+                        .local_attempts
+                        .iter()
+                        .filter(|(_, a)| a.statement.effect_class == EffectClass::E3)
+                        .count()
+                && if expected_complete {
+                    restored == disclosures
+                } else {
+                    restored.is_empty()
+                        && self.store.evidence_gap(self.fixtures.effects[1].request)?
+                },
+        );
+        self.capture("disclosure-ledger-replay", &(disclosures, restored))?;
         self.check(
             "restore decision matches scheduled journal loss",
             complete == expected_complete,

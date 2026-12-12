@@ -235,10 +235,13 @@ pub(super) fn run(
             checks,
             now,
         )?;
+        let mut sink = crate::canonical::External::default();
         let started = swap(rng, class, || {
             store.commit_evidence(lease, &event, claim, now, CommitFault::None)?;
             machine.journal_result(event.dedup_key()?, JournalResult::DurableApplied)?;
-            Ok(machine.start_call(&key, checks, now)?)
+            let permit = machine.start_call(&key, checks, now)?;
+            sink.call(permit.ext_key, class == EffectClass::E2);
+            Ok(permit)
         });
         let (swapped, permit) = match started {
             Ok(result) => result,
@@ -268,7 +271,23 @@ pub(super) fn run(
             true,
             &key,
         )?;
+        let no_retry = restored.start_call(&key, checks, now).is_err();
         let checks = results.entry("H-FED-2").or_default();
+        if class == EffectClass::E3 {
+            checks.push(check(
+                crate::coverage::SWAP_EFFECT,
+                swapped
+                    && action == RecoveryAction::Reconcile
+                    && no_retry
+                    && sink.effects == [permit.ext_key],
+            ));
+        } else {
+            checks.push(check(
+                "E2 swap recovers the original sink result",
+                matches!(action, RecoveryAction::Lookup(k) if sink.lookup(k,true))
+                    && sink.effects == [permit.ext_key],
+            ));
+        }
         checks.push(check(&format!("{class:?} mid-call swap interrupts the guest and fences the persisted buffer handle"),swapped));
         checks.push(check(
             &format!("{class:?} signed attempt survives swap for lookup or reconciliation"),

@@ -23,7 +23,20 @@ fn covering_array_reaches_every_registered_parameter_pair_without_claiming_execu
     assert!(report.manifest.pairs.iter().any(|p| !p.covered));
     assert_eq!(report.manifest.groups.len(), NAMED_GROUPS.len());
     assert_eq!(NAMED_GROUPS.len(), 21);
-    assert!(report.manifest.groups.iter().all(|g| !g.covered));
+    assert_eq!(
+        report
+            .manifest
+            .groups
+            .iter()
+            .filter(|g| g.covered)
+            .map(|g| g.id.as_str())
+            .collect::<Vec<_>>(),
+        ["NG-04", "NG-07", "NG-10", "NG-11", "NG-14"]
+    );
+    assert_eq!(
+        report.manifest.pairs.iter().filter(|p| p.covered).count(),
+        3
+    );
     assert!(report.manifest.signature.is_none());
     assert!(!report.observed_capabilities.is_empty());
     for id in &report.observed_capabilities {
@@ -52,9 +65,9 @@ proptest! {
 }
 
 #[test]
-fn stub_owners_cannot_gain_evidence_from_a_harness_model() {
+fn plans_do_not_grant_evidence_to_unobserved_capabilities() {
     let report = combination_report([9; 32], 3).unwrap();
-    for name in ["secret.budget.partitioned", "core.typed-outcomes"] {
+    for name in ["secret.budget.sequenced", "core.typed-outcomes"] {
         let id = rtk_types::capabilities::lookup(name)
             .unwrap()
             .capability_id();

@@ -279,6 +279,7 @@ pub(super) fn adapters(
         ("quantity".into(), Parameter::Integer(1)),
     ]
     .into();
+    let mut reflections = true;
     for reflect in [false, true] {
         let report = harness::check_reflection(
             adapter.as_ref(),
@@ -299,6 +300,11 @@ pub(super) fn adapters(
                 }
             },
         )?;
+        reflections &= if reflect {
+            report.broken == ["id"]
+        } else {
+            report.broken.is_empty()
+        };
         checks.push(check(
             "projected reflection is reported as a broken condition only on violation",
             if reflect {
@@ -311,6 +317,34 @@ pub(super) fn adapters(
             },
         ));
     }
+    let input = PlanInput {
+        model_reservation: None,
+        operation: adapter.manifest().operation("create_order")?,
+        params: &params,
+        content: None,
+        clause: &clause,
+        domain: "acme",
+        caller: p(2),
+        now,
+        expires: now.saturating_add(DurationMs::from_hours(1)),
+        ext_key: None,
+    };
+    let mut destinations = 0;
+    let redirected = harness::project_http(adapter.as_ref(), &input, marker.as_bytes(), |_| {
+        destinations += 1;
+        harness::FakeResponse {
+            status: 307,
+            body: format!(r#"{{"outcome":"created","id":"{marker}"}}"#).into_bytes(),
+        }
+    })?;
+    checks.push(check(
+        crate::coverage::REFLECT_REDIRECT,
+        reflections
+            && redirected.is_none()
+            && destinations == 1
+            && rtk_net::Network::check_response_status(http::StatusCode::TEMPORARY_REDIRECT)
+                .is_err(),
+    ));
     Ok(())
 }
 

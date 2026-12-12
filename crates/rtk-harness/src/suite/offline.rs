@@ -92,6 +92,8 @@ pub(super) async fn run(
             && BundleImport::freshness(&stamp, &marks)?.is_none()
             && InboxState::bundle_hold(None).is_none(),
     ));
+    marks.policy_generation = Some(Generation(3));
+    let stale_policy = BundleImport::freshness(&verified.manifest().stamp, &marks)?;
     let bound = |parameter| Outcome::BoundViolated { parameter };
     let limits = OperationalDefaults::default();
     let checks = results.entry("H-OFF-4").or_default();
@@ -180,5 +182,14 @@ pub(super) async fn run(
                 item.index == i && item.outcome == Some(Outcome::CapabilityAbsent)
             }),
     ));
+    results.entry("H-OFF-2").or_default().push(check(crate::coverage::STALE_BUNDLE,
+        stale_policy == Some(Outcome::BundleStale)
+            && InboxState::bundle_hold(stale_policy.as_ref()) == Some(InboxState::HistoryOnly)
+            && verified.items().len() == 2
+            && resumed.items.len() == 2
+            && [EffectClass::E2, EffectClass::E3].into_iter().enumerate().all(|(i, class)| {
+                matches!(&verified.items()[i], BundleItem::SignedOutbound(s) if s.statement.header.statement.effect_class == Some(class))
+                    && resumed.items[i].outcome == Some(Outcome::CapabilityAbsent)
+            })));
     super::bridge::run(results, rng, &endpoint, &key, now, pool).await
 }

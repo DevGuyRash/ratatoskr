@@ -110,11 +110,20 @@ pub struct CombinationRun {
     pub planned_rows: Vec<Configuration>,
     pub observed_capabilities: BTreeSet<CapabilityId>,
 }
-/// Execute the available joint real journal protocol and leave every other pair
-/// and all not-yet-executed named high-risk groups explicitly uncovered. The returned manifest
-/// is unsigned input to the build evidence publisher, never a release attestation.
+pub(crate) const SWAP_EFFECT: &str = "E3 swap leaves a single sink effect for reconciliation";
+pub(crate) const WEBHOOK_RETRY: &str =
+    "burn prevents restored webhook retry without erasing the possible disclosure";
+pub(crate) const STALE_BUNDLE: &str =
+    "stale bundle authority cannot dispatch signed E2 or E3 items";
+pub(crate) const REFLECT_REDIRECT: &str =
+    "reflecting adapter response at a redirect is never projected";
+pub(crate) const DISCLOSURE_RESTORE: &str =
+    "restored authority and attempt journals account for disclosure ledger";
+
+/// Record only joint observations from a single execution. The manifest is unsigned
+/// input to the evidence publisher, never a release attestation.
 pub fn combination_report(build_hash: [u8; 32], seed: u64) -> Result<CombinationRun, Error> {
-    let configuration = "rtk-harness: real SQLite commit/replay with simulated journals and faults; PostgreSQL unproven";
+    let configuration = "rtk-harness: SQLite rehearsal with simulated journals, custody and destinations; PostgreSQL unproven";
     let manifest = EvidenceManifest::new(build_hash, configuration);
     let planned_rows = covering_array(&manifest.parameter_partitions)?;
     let schedule = FaultSchedule {
@@ -132,6 +141,10 @@ pub fn combination_report(build_hash: [u8; 32], seed: u64) -> Result<Combination
             "external calls have an applied journal record",
         ),
         ("journal.authority.first", "authority journal PB-B"),
+        (
+            "secret.budget.partitioned",
+            "partitioned relay conserves both custodians' allowance",
+        ),
     ]
     .into_iter()
     .filter(|(_, criterion)| case.passed() && case.criteria.get(*criterion) == Some(&true))
@@ -159,8 +172,7 @@ pub fn combination_report(build_hash: [u8; 32], seed: u64) -> Result<Combination
         )?);
     }
     for pair in &manifest.pairs {
-        // These two capabilities currently have exactly one declared class, exercised together
-        // above. A registry expansion must not inherit this evidence automatically.
+        // Only singleton classes observed together in this canonical case qualify.
         if observed_capabilities.contains(&pair.first)
             && observed_capabilities.contains(&pair.second)
             && manifest
@@ -193,6 +205,50 @@ pub fn combination_report(build_hash: [u8; 32], seed: u64) -> Result<Combination
                 &bytes,
             )?);
         }
+    }
+    let suite = crate::suite::run(seed)?;
+    let intact = run_case(
+        seed,
+        FaultSchedule {
+            restore: crate::RestoreVariant::JournalsIntact,
+            ..schedule
+        },
+    )?;
+    let observed = |scenario: &str, criterion: &str| {
+        suite.get(scenario).is_some_and(|checks| {
+            checks.iter().any(|(name, _)| name == criterion)
+                && checks.iter().all(|(_, passed)| *passed)
+        })
+    };
+    for (group, passed) in [
+        ("NG-04", observed("H-FED-2", SWAP_EFFECT)),
+        ("NG-07", observed("H-EFF-7", WEBHOOK_RETRY)),
+        ("NG-10", observed("H-OFF-2", STALE_BUNDLE)),
+        (
+            "NG-11",
+            [&case, &intact]
+                .iter()
+                .all(|c| c.passed() && c.criteria.get(DISCLOSURE_RESTORE) == Some(&true)),
+        ),
+        ("NG-14", observed("H-SEC-4", REFLECT_REDIRECT)),
+    ] {
+        let run = EvidenceRun {
+            build_hash,
+            configuration: configuration.into(),
+            case: format!("combination/{group}/seed/{seed}"),
+            completed_at: Timestamp::UNIX_EPOCH,
+            target: ResultTarget::Group(group.into()),
+            kind: EvidenceKind::Rehearsal,
+            outcome: if passed {
+                RunOutcome::Passed
+            } else {
+                RunOutcome::Failed
+            },
+        };
+        results.push(ResultRecord::from_artifact(
+            format!("harness/group/{group}"),
+            &rtk_codec::to_vec(&run)?,
+        )?);
     }
     let manifest = EvidenceManifest::from_results(build_hash, configuration, results)?;
     Ok(CombinationRun {

@@ -579,6 +579,17 @@ pub(super) fn run(
                         )?),
                         BTreeSet::new(),
                     )?;
+                    let mut burned = recovered.clone();
+                    outcomes.push(check(
+                        crate::coverage::WEBHOOK_RETRY,
+                        burned.authorize(authorize(gate(after, burned_at)), burned_at)?
+                            == OutboundState::Rejected
+                            && burned.start(&effect_key, &burn_checks, burned_at).is_err()
+                            && restored
+                                .entry(ledger)
+                                .is_some_and(|entry| entry.state() == DisclosureState::Possible)
+                            && sink.effects == [permit.ext_key],
+                    ));
                     recovered.authorize(authorize(gate(before, now)), now)?;
                     let append = recovered.prepare(
                         event,
