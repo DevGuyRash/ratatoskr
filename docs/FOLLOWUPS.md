@@ -8,15 +8,6 @@ Source review: `.git/verify-final-fs-cli.md`.
 
 - **R3 KT trust provisioning** (source review `.git/verify-final-fs-cli-r2.md`; `rtkd-core` installer/operator handoff, consumed by `rtk-cli`): no shipped workspace path writes `<state-dir>/kt-trust.rce`. Provision the public log origin/key, VRF key and independently declared witness policy through the installation trust channel before native link opening can succeed (PRD §7.6; spec 05 E-7.6-5). Until that handoff exists, an operator must supply the canonical file described in `crates/rtk-cli/README.md` or select it with `RTK_KT_TRUST`; a fresh installation fails closed with `policy-input-stale`, as the native binary regression verifies. Fetching these pins from the link server would not supply independent trust.
 
-## rtk-labels
-
-Source review: `.git/verify-final-c-labels.md`. The completeness branch resolved the previous D8, D9 and D10 entries.
-
-- **R1** (`ledger.rs`, link receipts): add a link-bound entry and assert that a `WebhookDelivered` receipt with `ReceiptSubject::Link` returns `not-found`; this pins the surviving link-kind guard in `broker_observations_require_matching_kind_and_path`.
-- **N1** (`tests/results.rs`, manifest mutation property): draw the byte index across the entire encoded manifest, including its signature and bound list, and construct it with `EvidenceManifest::from_results` containing a result record so that record decoding is exercised.
-- **N2** (`labels.rs`, host-ingest generation fence): extend `host_ingest_is_gated_by_the_label_without_the_exports_policy_flag` with a stale generation expecting `fenced` and an empty history expecting `policy-input-stale`.
-- **N3** (`ledger.rs`, replay after object revocation): initialize a replayed entry's `revoked_at` from `revoked_objects`, and test replay after revocation so the inventory, entry view and link retention all preserve historical status; keep or remove the now-redundant object-level guards with that case covered.
-
 ## rtk-identity
 
 - **PRD question (recovery signer)**: the PRD's principal key was ruled to be the recovery signer (rotation needs the old signer and one active device, §4.5). The PRD gives no mechanism for replacing a *lost* recovery signer while devices remain; the existing recovery-event machinery has no replacement-signer payload. Decide whether a device-signed replacement with an objection window (vetoable by any other device) is intended before building one.
