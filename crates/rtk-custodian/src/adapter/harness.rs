@@ -62,6 +62,45 @@ pub fn compiled(id: &str) -> Option<Arc<dyn BoundAdapter>> {
         .cloned()
 }
 
+/// Exercise one generated HTTP operation against a local fake with a synthetic marker.
+/// Return only the adapter projection, never the request or the raw response.
+pub fn project_http(
+    adapter: &dyn BoundAdapter,
+    input: &PlanInput<'_>,
+    credential: &[u8],
+    fake: impl FnOnce(&FakeRequest<'_>) -> FakeResponse,
+) -> Result<Option<super::Projection>> {
+    let Plan::Http(plan) = adapter.plan(input)? else {
+        return Err(Error::failed("the reflection harness runs HTTP operations"));
+    };
+    let mut headers: Vec<(String, Vec<u8>)> = plan
+        .headers
+        .iter()
+        .map(|(k, v)| (k.as_str().to_owned(), v.as_bytes().to_vec()))
+        .collect();
+    if let super::CredentialPlacement::Header { name, prefix } = adapter.manifest().placement {
+        let mut value = prefix.as_bytes().to_vec();
+        value.extend_from_slice(credential);
+        headers.push((name.to_owned(), value));
+    }
+    let response = fake(&FakeRequest {
+        method: &plan.method,
+        path: &plan.path,
+        headers: &headers,
+        body: &plan.body,
+    });
+    match adapter.finish(
+        input,
+        StepResult::Http {
+            status: response.status,
+            body: &response.body,
+        },
+    ) {
+        Ok(Finish::Output(p)) => Ok(Some(p)),
+        Ok(_) | Err(_) => Ok(None),
+    }
+}
+
 /// Run `operation` under each of two distinct credentials against `fake` and compare the
 /// projections field by field.
 pub fn check_reflection(
@@ -88,35 +127,7 @@ pub fn check_reflection(
             expires: Timestamp::from_millis(u64::MAX / 2),
             ext_key: None,
         };
-        let Plan::Http(plan) = adapter.plan(&input)? else {
-            return Err(Error::failed("the reflection harness runs HTTP operations"));
-        };
-        let mut headers: Vec<(String, Vec<u8>)> = plan
-            .headers
-            .iter()
-            .map(|(k, v)| (k.as_str().to_owned(), v.as_bytes().to_vec()))
-            .collect();
-        if let super::CredentialPlacement::Header { name, prefix } = manifest.placement {
-            let mut value = prefix.as_bytes().to_vec();
-            value.extend_from_slice(credential);
-            headers.push((name.to_owned(), value));
-        }
-        let response = fake(&FakeRequest {
-            method: &plan.method,
-            path: &plan.path,
-            headers: &headers,
-            body: &plan.body,
-        });
-        let projection = match adapter.finish(
-            &input,
-            StepResult::Http {
-                status: response.status,
-                body: &response.body,
-            },
-        ) {
-            Ok(Finish::Output(p)) => Some(p),
-            _ => None,
-        };
+        let projection = project_http(adapter, &input, credential, &mut fake)?;
         projections.push((credential, projection));
     }
     let mut broken = Vec::new();

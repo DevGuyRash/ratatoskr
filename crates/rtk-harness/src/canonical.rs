@@ -1,5 +1,6 @@
 //! One connected model execution. Journal contents, claims, messages, external effects and
 //! custodian slices survive (or are lost at) the same crash/restore boundary.
+mod custody;
 mod explain;
 use crate::{
     Error,
@@ -148,6 +149,7 @@ struct World {
     seed: u64,
     schedule: FaultSchedule,
     fixtures: Fixtures,
+    custody: custody::Custody,
     rng: SeededRng,
     clock: ManualClock,
     store: SqliteHarnessStore,
@@ -183,6 +185,7 @@ impl World {
         Ok(Self {
             seed,
             schedule,
+            custody: custody::Custody::new(&fixtures, &mut rng)?,
             fixtures,
             rng,
             clock: ManualClock::new(Timestamp::from_millis(1000)),
@@ -939,8 +942,15 @@ impl World {
         self.same_key[index] &= key == expected;
         let journaled=self.store.applied(JournalKind::Evidence)?.iter().filter_map(|entry|EvidenceEvent::from_body(entry.body()).ok()).any(|event|matches!(event,EvidenceEvent::Attempt(a) if a.record().statement.attempt_id==attempt));
         self.check("external calls have an applied journal record", journaled);
-        let conforming = index == 0 && self.schedule.external == ExternalFake::Conforming;
-        if self.external[index].call(key, conforming) {
+        let duplicate = if index == 0 {
+            if !journaled {
+                return Err(Error::Refused(Outcome::JournalUnavailable));
+            }
+            self.bound_http(Some(key))?
+        } else {
+            self.external[index].call(key, false)
+        };
+        if duplicate {
             self.effect(index, EffectInput::Duplicate)?;
             self.observed[index] = self
                 .driver
@@ -1660,6 +1670,7 @@ impl World {
     fn execute(&mut self) -> Result<(), Error> {
         Self::unit(self.decision(Input::Reset)?)?;
         self.requests()?;
+        self.issue_handle(0)?;
         let c = self
             .store
             .current_claim(self.fixtures.e1_request)?
@@ -1726,6 +1737,7 @@ impl World {
         ] {
             self.acquire(request, 1)?;
         }
+        self.issue_handle(1)?;
         let stale = self.store.e1(e1_key, c, self.clock.now());
         self.check(
             "stale E1 writer fenced",
@@ -1848,7 +1860,7 @@ impl World {
                 self.store.revocations()?,
             ),
         )?;
-        Ok(())
+        self.verify_custody()
     }
     fn finish(mut self) -> Result<CaseReport, Error> {
         let replay = crate::check_trace(self.driver.records(), &self.fixtures.private);
@@ -1915,7 +1927,7 @@ pub(crate) fn check_case(case: &CaseReport) -> Result<crate::TraceCheck, Error> 
 /// Passing the available machine checks must never erase these §21.3 obligations.
 pub(crate) fn canonical_gaps() -> Vec<String> {
     [
-        "AT-CAN-07/08: this run omits custodian bound-use projection, secret relay and slice accounting",
+        "AT-CAN-07/08: simulated custodian state and HTTP destination require separate process evidence",
         "INV-73: PostgreSQL and complete service/adversarial/federation fault combinations require their real drivers",
     ].map(str::to_owned).to_vec()
 }

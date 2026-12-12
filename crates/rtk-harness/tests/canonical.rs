@@ -430,3 +430,77 @@ fn explain_reads_post_restore_journals_and_keeps_endpoint_attempts() {
         }
     }
 }
+
+#[test]
+fn takeover_debits_separate_slices_and_restore_cannot_refund_calls() {
+    for (boundary, external, expected) in [
+        (
+            PersistenceBoundary::Pb1,
+            ExternalFake::Conforming,
+            [1_u64, 2],
+        ),
+        (PersistenceBoundary::Pb3, ExternalFake::Conforming, [2, 1]),
+        (
+            PersistenceBoundary::Pb3,
+            ExternalFake::NonConforming,
+            [2, 2],
+        ),
+        (
+            PersistenceBoundary::Pb5,
+            ExternalFake::NonConforming,
+            [2, 1],
+        ),
+    ] {
+        for restore in [
+            RestoreVariant::None,
+            RestoreVariant::JournalsIntact,
+            RestoreVariant::EvidenceJournalLost,
+        ] {
+            let case = run_case(
+                31,
+                FaultSchedule {
+                    boundary,
+                    external,
+                    restore,
+                    ..FaultSchedule::for_seed(31)
+                },
+            )
+            .unwrap();
+            assert!(case.passed(), "{:?}", case.criteria);
+            let balance = case
+                .captures
+                .iter()
+                .find(|c| c.sink == "custodian-balances")
+                .unwrap();
+            let (spent, remaining): ([u64; 2], Option<u64>) =
+                rtk_codec::from_slice(&balance.bytes).unwrap();
+            assert_eq!(spent, expected);
+            assert_eq!(remaining, Some(4 - expected.iter().sum::<u64>()));
+            assert_eq!(
+                case.captures
+                    .iter()
+                    .filter(|c| c.sink == "model-context")
+                    .count(),
+                2
+            );
+            let calls: Vec<_> = case
+                .captures
+                .iter()
+                .filter(|c| c.sink == "bound-http-projection")
+                .collect();
+            assert_eq!(calls.len() as u64, expected.iter().sum::<u64>());
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|c| c.bytes == br#"{"applied":true}"#)
+                    .count() as u64,
+                case.effects[0].calls
+            );
+            assert_eq!(
+                case.criteria
+                    .get("canary absent from model, journal, ledger, trace and explain"),
+                Some(&true)
+            );
+        }
+    }
+}

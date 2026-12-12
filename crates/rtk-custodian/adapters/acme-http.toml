@@ -54,3 +54,15 @@ safe_idempotent = true
 predicate = { field = "match", delay_ms = 400 }
 params = [{ name = "prefix", type = "text", max = 64, charset = "printable" }]
 projection = [{ name = "match", type = "boolean", rule = "compared", near_uniform_bits = 0 }]
+
+# §21.3 canonical E2 fake. The idempotency key is supplied by the effect runner.
+[[operations]]
+name = "set_enabled"
+method = "PUT"
+path = "/v1/enabled"
+effect = "E2"
+class = "MRA-3"
+safe_idempotent = false
+body = "json"
+params = [{ name = "enabled", type = "boolean" }]
+projection = [{ name = "applied", type = "boolean", rule = "compared" }]
