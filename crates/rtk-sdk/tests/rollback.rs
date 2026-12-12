@@ -2769,3 +2769,38 @@ async fn a_delivery_with_a_lost_local_commit_reply_is_loaded_from_durable_state(
     );
     a.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn device_lookup_reuses_recorded_chains_but_still_checks_the_selected_peer() {
+    use rtk_explain::explain::{Item, Target};
+    let _serial = FAILPOINTS.lock().await;
+    let Pair {
+        pki, alice, bob, a, ..
+    } = pair(207).await;
+    let other = Member::enroll(&pki, 209, PrincipalKind::Human).await;
+    introduce(&other, &bob).await;
+    let lookup = || bob.endpoint.explain_metadata(Target::Device(alice.device));
+    let first = lookup().await.unwrap();
+    assert!(
+        matches!(first.detail(), Some(Item::Device(report)) if report.principal == alice.principal)
+    );
+    let db = rusqlite::Connection::open(&bob.db).unwrap();
+    let damage = |principal: PrincipalId| {
+        assert_eq!(
+            db.execute(
+                "UPDATE sdk_records SET value=x'ff' WHERE kind='peer' AND key=?1",
+                [principal.as_bytes().as_slice()]
+            )
+            .unwrap(),
+            1
+        );
+    };
+    damage(other.principal);
+    let known = lookup().await.unwrap();
+    assert!(
+        matches!(known.detail(), Some(Item::Device(report)) if report.principal == alice.principal)
+    );
+    damage(alice.principal);
+    assert!(matches!(lookup().await, Err(SdkError::Store(_))));
+    a.close().await;
+}

@@ -49,6 +49,7 @@ const STORED: Limits = Limits {
 pub(crate) mod kind {
     pub const SINGLETON: &str = "singleton";
     pub const PEER: &str = "peer";
+    pub const DEVICE_PRINCIPAL: &str = "device-principal-cache";
     pub const ADMISSION: &str = "admission";
     pub const ADMISSION_DATA: &str = "admission-data";
     pub const SPACE: &str = "space";
@@ -289,6 +290,7 @@ impl Db {
             tx.raw().execute_batch(SCHEMA)?;
             // Derived label inputs are disposable across builds; never migrate a cache layout.
             tx.delete_prefix(LABEL_INPUT_CACHE, &[])?;
+            tx.delete_prefix(kind::DEVICE_PRINCIPAL, &[])?;
             // PRD §4.2/§22.8: old signed/persisted layouts require an explicit migration.
             // Refuse before loading MLS or partially opening a legacy space collection.
             let version: Option<u32> = tx.get(kind::SINGLETON, RECORD_VERSION_KEY)?;
@@ -389,7 +391,7 @@ impl Tx<'_> {
         value: &T,
     ) -> Result<()> {
         let bytes = encode(value)?;
-        self.invalidate_label_inputs(kind, key, Some(&bytes))?;
+        self.invalidate_derived_inputs(kind, key, Some(&bytes))?;
         self.tx.execute(
             "INSERT INTO sdk_records(kind,key,value,secret) VALUES (?1,?2,?3,NULL)
              ON CONFLICT(kind,key) DO UPDATE SET value=excluded.value",
@@ -407,7 +409,7 @@ impl Tx<'_> {
         secret: Option<&[u8]>,
     ) -> Result<()> {
         let bytes = encode(value)?;
-        self.invalidate_label_inputs(kind, key, Some(&bytes))?;
+        self.invalidate_derived_inputs(kind, key, Some(&bytes))?;
         self.tx.execute(
             "INSERT INTO sdk_records(kind,key,value,secret) VALUES (?1,?2,?3,?4)
              ON CONFLICT(kind,key) DO UPDATE SET value=excluded.value, secret=excluded.secret",
@@ -439,7 +441,7 @@ impl Tx<'_> {
     }
 
     pub(crate) fn delete(&self, kind: &str, key: &[u8]) -> Result<()> {
-        self.invalidate_label_inputs(kind, key, None)?;
+        self.invalidate_derived_inputs(kind, key, None)?;
         self.tx.execute(
             "DELETE FROM sdk_records WHERE kind=?1 AND key=?2",
             params![kind, key],
@@ -449,7 +451,7 @@ impl Tx<'_> {
 
     /// Delete every record of `kind` whose key starts with `prefix`.
     pub(crate) fn delete_prefix(&self, kind: &str, prefix: &[u8]) -> Result<()> {
-        self.invalidate_label_inputs(kind, prefix, None)?;
+        self.invalidate_derived_inputs(kind, prefix, None)?;
         match upper_bound(prefix) {
             Some(upper) => self.tx.execute(
                 "DELETE FROM sdk_records WHERE kind=?1 AND key>=?2 AND key<?3",
@@ -466,7 +468,19 @@ impl Tx<'_> {
     /// PRD §3.5/§7.5: invalidate derived inputs in the same transaction as their evidence.
     /// Policy generation and roster epoch are checked by the cache reader. Evidence changes
     /// are rare, so invalidating all spaces avoids a second index of cross-space dependencies.
-    fn invalidate_label_inputs(&self, kind: &str, key: &[u8], value: Option<&[u8]>) -> Result<()> {
+    fn invalidate_derived_inputs(
+        &self,
+        kind: &str,
+        key: &[u8],
+        value: Option<&[u8]>,
+    ) -> Result<()> {
+        if kind == kind::PEER {
+            self.tx.execute(
+                "DELETE FROM sdk_records WHERE kind=?1 AND NOT EXISTS(
+                    SELECT 1 FROM sdk_records WHERE kind=?2 AND key=?3 AND value=?4)",
+                params![kind::DEVICE_PRINCIPAL, kind, key, value],
+            )?;
+        }
         let relevant = matches!(
             kind,
             kind::PEER

@@ -631,12 +631,40 @@ pub(crate) fn device_key(
 /// recorded chain certifies. An `Err` is this endpoint's own storage failing to be read, which
 /// says nothing about the device, and is never "not certified".
 pub(crate) fn principal_of(tx: &Tx<'_>, device: DeviceId) -> Result<Option<PrincipalId>> {
-    let records: Vec<(Vec<u8>, PrincipalFacts)> = tx.scan(kind::PEER, &[])?;
-    Ok(records.into_iter().find_map(|(_, facts)| {
-        facts
-            .entry(device)
-            .map(|entry| entry.certificate.statement.principal)
-    }))
+    if let Some(principal) = tx.get::<PrincipalId>(kind::DEVICE_PRINCIPAL, device.as_bytes())? {
+        let facts: PrincipalFacts =
+            tx.require(kind::PEER, principal.as_bytes(), "device principal")?;
+        if facts.principal() != principal
+            || facts
+                .entry(device)
+                .is_none_or(|e| e.certificate.statement.principal != principal)
+        {
+            return Err(crate::store::corrupt("device principal"));
+        }
+        return Ok(Some(principal));
+    }
+    // Rebuild from the same ordered records as a cold lookup. Preserve the first
+    // principal in key order if historical chains mention the same device.
+    let mut owners = std::collections::BTreeMap::new();
+    for (key, facts) in tx.scan::<PrincipalFacts>(kind::PEER, &[])? {
+        for entry in &facts.chain {
+            let certificate = &entry.certificate.statement;
+            if key != certificate.principal.as_bytes() || facts.principal() != certificate.principal
+            {
+                return Err(crate::store::corrupt("device principal"));
+            }
+            owners
+                .entry(certificate.device)
+                .or_insert(certificate.principal);
+        }
+    }
+    if !owners.contains_key(&device) {
+        return Ok(None);
+    }
+    for (id, principal) in &owners {
+        tx.put(kind::DEVICE_PRINCIPAL, id.as_bytes(), principal)?;
+    }
+    Ok(owners.get(&device).copied())
 }
 
 fn admission_key(
