@@ -135,15 +135,15 @@ sframe = { version = "2", default-features = false, features = ["rust-crypto"] }
 mdns-sd = { version = "0.13", default-features = false }
 # Storage.
 openraft = { version = "0.9.25", default-features = false, features = ["serde", "storage-v2"] }
-rusqlite = { version = "0.40", default-features = false, features = ["bundled"] }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
 tokio-postgres = { version = "0.7", default-features = false, features = ["runtime"] }
 deadpool-postgres = { version = "0.14", default-features = false, features = ["rt_tokio_1"] }
 # WASM.
 wasmi = { version = "2", default-features = false, features = ["std", "validate", "auto-dispatch", "deterministic"] }
 wasmi_core = { version = "2", default-features = false, features = ["std"] }
-wasmtime = { version = "49.0.4", default-features = false, features = ["runtime", "cranelift", "std"] }
+wasmtime = { version = "51.0.1", default-features = false, features = ["runtime", "cranelift", "std"] }
 wasmparser = { version = "0.228", default-features = false, features = ["std", "validate", "features"] }
-wat = { version = "1", default-features = false }
+wat = { version = "=1.263.0", default-features = false }
 # Source inspection for workspace tooling.
 proc-macro2 = { version = "1.0.107", default-features = false, features = ["span-locations"] }
 syn = { version = "2.0.119", default-features = false, features = ["full", "parsing", "visit"] }
@@ -167,7 +167,7 @@ tempfile = { version = "3", default-features = false }
 vt100 = { version = "0.16", default-features = false }
 filedescriptor = { version = "0.8", default-features = false }
 portable-pty = { version = "0.9", default-features = false }
-russh = { version = "=0.64.1", default-features = false, features = ["aws-lc-rs"] }
+russh = { version = "=0.66.1", default-features = false, features = ["aws-lc-rs"] }
 pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
 stringprep = { version = "0.1", default-features = false }
 

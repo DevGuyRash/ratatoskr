@@ -51,7 +51,7 @@ pub(super) async fn storage(results: &mut Results) -> Result<(), Error> {
             acknowledged.push(append(&primary, old, n, e1).await?);
         }
         rusqlite::Connection::open(&path)
-            .and_then(|db| db.backup("main", &replica, None))
+            .and_then(|db| db.backup("main", &replica, None::<fn(rusqlite::backup::Progress)>))
             .map_err(|_| Error::Worker)?;
         // Lose the replication channel before commit 17. Model PG's waiting
         // COMMIT by dropping the pending transaction at the crash boundary.

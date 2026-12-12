@@ -374,7 +374,7 @@ impl SqliteHarnessStore {
         let file = tempfile::NamedTempFile::new().map_err(storage_io)?;
         rusqlite::Connection::open(self.directory.path().join("primary.db"))
             .map_err(storage_io)?
-            .backup("main", file.path(), None)
+            .backup("main", file.path(), None::<fn(rusqlite::backup::Progress)>)
             .map_err(storage_io)?;
         Ok(Backup { file })
     }

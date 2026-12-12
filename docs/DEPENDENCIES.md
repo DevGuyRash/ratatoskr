@@ -45,7 +45,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Default features (ED-20).** §22.8 requires default features off. Entries that no workspace member uses yet still take their crate's non-empty default set: `tracing-subscriber`, `biscuit-auth`, `mdns-sd`, `clap`. The crate that first uses each one narrows it to `default-features = false` plus what it needs and updates its section (`cargo xtask deps` fails while a used entry lacks `default-features = false`, and when a member declares an external crate itself instead of taking it from the root); the defaults that matter for attack surface are called out below (`wasmi`'s `wat`, `rustls`'s TLS 1.2 code compiled in through other dependents).
 - **Identity verifier gap.** The adopted-verifier requirements and current `rtk-identity` capability boundary are recorded in [the identity verifier note](notes/misc-protocols.md#rtk-identity-external-controller-verifier-gap).
 - **Native code (§22.2 inventory INV-1).** aws-lc (`aws-lc-sys`, C and assembly) through `rustls`/`tokio-rustls` and every TLS-using entry; `ring` (C and assembly) wherever other dependents enable `rustls-webpki`'s `ring` features (the `rcgen` entry no longer does); SQLite's C core through `rusqlite`'s `bundled` feature. Build scripts and proc macros (INV-2) are named per section where the crate has them.
-- **Duplicates (ED-22).** `deny.toml` sets `multiple-versions = "deny"`, so `cargo deny check bans` (run by `cargo xtask ci`) fails when the workspace's tree holds two versions of one crate on a tier-1 target; duplicates only among dev-dependencies are not in any artifact and are not counted. A duplicate forced by the listed versions is recorded in `deny.toml`'s `[bans] skip` with its cause: today `base64` 0.22 (`tokio-postgres`) beside 0.23 (`rcgen`'s `pem`), and `winnow` 0.7 beside 1.0 inside `toml` 0.9 (`toml` 1.1 uses only 1.0). The probe of every entry found 63 more pairs that the crates combining them must converge or record when they land: most are two generations of RustCrypto traits (`digest`, `cipher`, `rand_core` 0.6 and 0.10) between OpenMLS's provider and newer crates (`ohttp`'s `hpke`, `x-wing`), where the entries pin the generation `openmls_rust_crypto` 0.6 uses; one is a second WebSocket stack, since `axum` 0.8.9's `ws` feature uses `tokio-tungstenite` 0.29 beside the 0.30 entry. `rtk-crypto` landed with 16 of those pairs (the digest 0.10 and rand_core 0.6 generation of `opaque-ke`, `pgp`, `ssh-key`, `ed25519-dalek` and `x25519-dalek` beside the digest 0.11 and rand 0.10 generation of `hkdf`, `hmac`, `sha2` and the `hpke-rs` crates, plus `syn` 2 and 3 in build-time macros); each is a `skip` entry in `deny.toml` for the older version, with its cause. `rtk-net` landed with 31 more `skip` entries (30 crates): 26 crates are the `hpke` 0.14 generation that `ohttp`'s `rust-hpke` feature brings beside the MLS provider's (`aead`, `aes`, `aes-gcm`, `curve25519-dalek`, `elliptic-curve`, `p256`, `sha3`, `x25519-dalek` and their companions), and four come from other adopted crates (`nom` 7 under `x509-parser` beside `pgp`'s 8, `sha1` 0.11 under `tungstenite`, `synstructure` in a build-time macro, and `untrusted` 0.7 under `aws-lc-rs` beside `rustls-webpki`'s 0.9). `rtk-mls` landed with three more (`pkcs8`, `spki` and `signature`: ML-DSA 0.1 in the OpenMLS provider beside the generation of the adopted classical curve crates), and `rtk-store` with two (`fallible-iterator` 0.2 under `postgres-protocol` beside `rusqlite`'s 0.3, and macOS-only `core-foundation` 0.9 under `system-configuration` beside the 0.10 under `reqwest`'s platform verifier), and `rtk-wasm` with two (`hashbrown` 0.16.1, which `gimli` 0.33 under Wasmtime 49 and Cranelift brings beside the 0.17 their other dependencies use, and `wasmparser` 0.228.0, which `wasmi` 2 and `rtk-wasm`'s admission validator use beside the 0.258 that Wasmtime 49 uses; only the older version of each is skipped, so a third version still fails), and `rtk-custodian` with two from `age` 0.11's always-built localization stack (`toml` 0.5 under the `find-crate` build-time macro beside the workspace's 0.9, and `rustc-hash` 1 under `fluent-bundle` beside the 2 that Cranelift and `sctp-proto` use).
+- **Duplicates (ED-22).** `deny.toml` sets `multiple-versions = "deny"`, so `cargo deny check bans` (run by `cargo xtask ci`) fails when the workspace's tree holds two versions of one crate on a tier-1 target; duplicates only among dev-dependencies are not in any artifact and are not counted. A duplicate forced by the listed versions is recorded in `deny.toml`'s `[bans] skip` with its cause: today `base64` 0.22 (`tokio-postgres`) beside 0.23 (`rcgen`'s `pem`), and `winnow` 0.7 beside 1.0 inside `toml` 0.9 (`toml` 1.1 uses only 1.0). The probe of every entry found 63 more pairs that the crates combining them must converge or record when they land: most are two generations of RustCrypto traits (`digest`, `cipher`, `rand_core` 0.6 and 0.10) between OpenMLS's provider and newer crates (`ohttp`'s `hpke`, `x-wing`), where the entries pin the generation `openmls_rust_crypto` 0.6 uses; one is a second WebSocket stack, since `axum` 0.8.9's `ws` feature uses `tokio-tungstenite` 0.29 beside the 0.30 entry. `rtk-crypto` landed with 16 of those pairs (the digest 0.10 and rand_core 0.6 generation of `opaque-ke`, `pgp`, `ssh-key`, `ed25519-dalek` and `x25519-dalek` beside the digest 0.11 and rand 0.10 generation of `hkdf`, `hmac`, `sha2` and the `hpke-rs` crates, plus `syn` 2 and 3 in build-time macros); each is a `skip` entry in `deny.toml` for the older version, with its cause. `rtk-net` landed with 31 more `skip` entries (30 crates): 26 crates are the `hpke` 0.14 generation that `ohttp`'s `rust-hpke` feature brings beside the MLS provider's (`aead`, `aes`, `aes-gcm`, `curve25519-dalek`, `elliptic-curve`, `p256`, `sha3`, `x25519-dalek` and their companions), and four come from other adopted crates (`nom` 7 under `x509-parser` beside `pgp`'s 8, `sha1` 0.11 under `tungstenite`, `synstructure` in a build-time macro, and `untrusted` 0.7 under `aws-lc-rs` beside `rustls-webpki`'s 0.9). `rtk-mls` landed with three more (`pkcs8`, `spki` and `signature`: ML-DSA 0.1 in the OpenMLS provider beside the generation of the adopted classical curve crates), and `rtk-store` with two (`fallible-iterator` 0.2 under `postgres-protocol` beside `rusqlite`'s 0.3, and macOS-only `core-foundation` 0.9 under `system-configuration` beside the 0.10 under `reqwest`'s platform verifier), and `rtk-wasm` with two (`hashbrown` 0.16.1, which `gimli` 0.33 under Wasmtime 51 and Cranelift brings beside the 0.17 their other dependencies use, and `wasmparser` 0.228.0, which `wasmi` 2 and `rtk-wasm`'s admission validator use beside the 0.258 that Wasmtime 51 uses; only the older version of each is skipped, so a third version still fails), and `rtk-custodian` with two from `age` 0.11's always-built localization stack (`toml` 0.5 under the `find-crate` build-time macro beside the workspace's 0.9, and `rustc-hash` 1 under `fluent-bundle` beside the 2 that Cranelift and `sctp-proto` use).
 
 ## Serialization, errors, logging
 
@@ -67,7 +67,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 
 ### `serde`
 
-- **Version · license:** 1.0.229 · `MIT OR Apache-2.0`
+- **Version · license:** 1.0.230 · `MIT OR Apache-2.0`
 - **Why:** the RCE canonical encoding is a serde `Serializer`/`Deserializer` (`rtk-codec`, §4.2 of the architecture), and DTOs, configuration and `cargo metadata` parsing derive through it.
 - **Alternatives considered:** hand-written encoders per type (rejected: every wire and journal type would need two hand-kept codecs); `bincode`/`postcard` (rejected: their formats are not the canonical sorted-map RCE the protocol signs).
 - **Attack surface:** privileged position — it drives the parsing of untrusted bytes, but the format logic that bounds sizes lives in first-party `rtk-codec` and `serde_json`; unsafe/native — 2 `unsafe` sites, a build script, and the `serde_derive` proc macro (INV-2); reachable code — the derive-generated visitors for every wire type; publishers — 6 crates beneath it, one maintainer group (dtolnay); maintenance — very active, ubiquitous; ownership — serde-rs project.
@@ -75,7 +75,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 
 ### `serde_json`
 
-- **Version · license:** 1.0.151 · `MIT OR Apache-2.0`
+- **Version · license:** 1.0.157 · `MIT OR Apache-2.0`
 - **Why:** the local API, CLI `--json`, MCP and gateway DTOs are JSON (`rtk-api`); `rtk-net` persists local gateway-key checkpoints and ACME credentials as JSON; `rtk-broker` renders the JSON Feed of a Listed transparent space (§17.5; it only writes JSON); `xtask` reads `cargo metadata`.
 - **Alternatives considered:** `simd-json` (more `unsafe`, no need for its speed); a first-party JSON parser (rejected by P16: a complex format).
 - **Attack surface:** privileged position — parses untrusted JSON on the gateway, local API and MCP surfaces; unsafe/native — 14 `unsafe` sites and a build script; reachable code — the whole parser, fuzzed upstream; recursion is limited by default (keep `unbounded_depth` off); publishers — 4 crates beneath it, dtolnay; maintenance — very active; ownership — serde-rs project.
@@ -470,7 +470,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 
 ### `url`
 
-- **Version · license:** 2.5.8 · `MIT OR Apache-2.0`
+- **Version · license:** 2.5.9 · `MIT OR Apache-2.0`
 - **Why:** URI syntax and WHATWG IPv4-spelling detection in `rtk-net`, applied after its own raw-authority checks reject credentials, case and dot tricks and numeric obfuscation; the standardized grammar is adopted instead of a hand-written general URL parser.
 - **Alternatives considered:** hand-written general URL parsing (rejected by P16).
 - **Attack surface:** privileged position — parses untrusted URL strings; unsafe/native — 1 `unsafe` site, no build script, and `idna` beneath it; reachable code — URL parsing, with the raw URL and the normalized identity both checked before DNS; publishers — 31 crates beneath it; maintenance — active; ownership — servo/rust-url.
@@ -580,7 +580,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 
 ### `rusqlite`
 
-- **Version · license:** 0.40.2 · `MIT` (SQLite itself is public domain)
+- **Version · license:** 0.44.0 · `MIT` (SQLite itself is public domain)
 - **Why:** SQLite (§22.6 A-09) for endpoint state, embedded brokers and the SQLite journal store (`rtk-store`), WAL with `synchronous=FULL`. `rtk-store` runs one writer thread per shard and answers over Tokio channels, with bounded WAL-reader work.
 - **Alternatives considered:** `sqlx` (async facade over a single-writer engine adds nothing; Ratatoskr runs a writer thread per shard); `libsql`/`limbo` (forks, younger).
 - **Attack surface:** privileged position — reads and writes all local state; files can be planted by a local attacker (bundles are parsed elsewhere); unsafe/native — 377 `unsafe` sites (FFI) and SQLite's C core compiled by `libsqlite3-sys` (INV-1, a build script with a C compiler); reachable code — SQL execution of first-party statements only; publishers — 12 crates beneath it; maintenance — active; ownership — rusqlite organization (SQLite by Hipp et al.).
@@ -606,7 +606,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 
 ### `wasmi`
 
-- **Version · license:** 2.0.0 · `MIT/Apache-2.0`
+- **Version · license:** 2.0.6 · `MIT/Apache-2.0`
 - **Why:** the default WASM runtime for extensions (§22.6 A-22, `rtk-wasm`), with fuel metering for the eight-axis meter.
 - **Alternatives considered:** Wasmtime (the feature-gated option: faster, JIT, much larger native-code surface); `wasm3` bindings (C interpreter).
 - **Attack surface:** privileged position — executes untrusted extension code inside the endpoint (high-risk extensions run in `rtkd ext-host`); unsafe/native — 290 `unsafe` sites and a build script; reachable code — module validation and the interpreter; publishers — 28 crates beneath it; maintenance — active, funded, audited releases; ownership — wasmi-labs (Robin Freyler).
@@ -689,7 +689,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 ### `tempfile`
 
 - **Version · license:** 3.27.0 · `MIT OR Apache-2.0`
-- **Why:** scratch directories for tests (the PostgreSQL clusters of `rtk-testkit`), atomic write-then-rename of local files (`rtk-adapters` writes its file drops, skills and hook configuration through restrictive unique temporary files), atomic encrypted ACME account/order/identity state replacement in rtk-net, and owned anonymous ciphertext spools for bounded SDK STREAM attachment uploads. Plaintext and attachment keys are never written to these spools.
+- **Why:** atomic, no-clobber KT pin installation in `rtk-cli`, scratch directories for tests (the PostgreSQL clusters of `rtk-testkit`), atomic write-then-rename of local files (`rtk-adapters` writes its file drops, skills and hook configuration through restrictive unique temporary files), atomic encrypted ACME account/order/identity state replacement in rtk-net, and owned anonymous ciphertext spools for bounded SDK STREAM attachment uploads. Plaintext and attachment keys are never written to these spools.
 - **Alternatives considered:** first-party temporary directories (secure creation with `O_EXCL` and cleanup on drop is a few dozen careful lines).
 - **Attack surface:** privileged position — creates files in shared temporary directories (race-safe creation is its purpose); unsafe/native — 3 `unsafe` sites; `rustix` beneath; reachable code — small; publishers — 10 crates beneath it; maintenance — active; ownership — Steven Allen (Stebalien).
 - **Features:** `default-features = false`; none (the default `getrandom` seeding is unneeded for test directories).
@@ -729,8 +729,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 
 ### `wasmtime`
 
-- **Version · license:** 49.0.4 · `Apache-2.0 WITH LLVM-exception`.
-- **Security floor:** 49.0.4 fixes RUSTSEC-2026-0378 and RUSTSEC-2026-0379 in addition to RUSTSEC-2026-0353 through RUSTSEC-2026-0364, retaining the existing optional runtime feature set.
+- **Version · license:** 51.0.1 · `Apache-2.0 WITH LLVM-exception`.
 - **Why:** optional heavy-workload extension runtime (§16.7), selected only with `rtk-wasm/wasmtime`.
 - **Alternatives considered:** wasmi remains the default; a homemade interpreter is refused until the §16.8 evidence gate is met.
 - **Attack surface:** privileged position — untrusted modules and host calls; unsafe/native — JIT code generation, executable memory and native stack transitions; reachable code — Cranelift, validator and runtime (no WASI, component model, cache, profiling or WAT); publishers — Bytecode Alliance and the Cranelift dependency tree, substantially larger than wasmi; maintenance — active upstream security response; ownership — Bytecode Alliance. Enabling it requires rerunning the extension conformance and differential suite; tests do not constitute independent sandbox review.
@@ -741,15 +740,15 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Version · license:** 0.228 · `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT`.
 - **Why:** validate and inspect untrusted modules before instantiation, with the same bounded proposal set in both runtimes.
 - **Alternatives considered:** first-party binary parsing rejected; runtime-only limits do not enforce the shared import and start-function policy before compilation.
-- **Attack surface:** privileged position — module admission; unsafe/native — upstream parser/validator implementation; reachable code — core module parser and validator; publishers — Bytecode Alliance, already transitive via wasmi; maintenance — active wasm-tools project; ownership — Bytecode Alliance. The production version matches wasmi's dependency. With `rtk-wasm/wasmtime`, Wasmtime 49 brings wasmparser 0.258 beside this 0.228, and `gimli` 0.33 brings `hashbrown` 0.16 beside Cranelift's 0.17; `deny.toml` skips the older version of each (`wasmparser@0.228.0`, `hashbrown@0.16.1`).
+- **Attack surface:** privileged position — module admission; unsafe/native — upstream parser/validator implementation; reachable code — core module parser and validator; publishers — Bytecode Alliance, already transitive via wasmi; maintenance — active wasm-tools project; ownership — Bytecode Alliance. The production version matches wasmi's dependency. With `rtk-wasm/wasmtime`, Wasmtime 51 brings wasmparser 0.258 beside this 0.228, and `gimli` 0.33 brings `hashbrown` 0.16 beside Cranelift's 0.17; `deny.toml` skips the older version of each (`wasmparser@0.228.0`, `hashbrown@0.16.1`).
 - **Features:** `default-features = false`; `std`, `validate`, `features`.
 
 ### `wat`
 
-- **Version · license:** 1 · `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT`.
-- **Why:** small readable WASM fixtures in extension integration and differential tests; dev dependency only.
+- **Version · license:** 1.263.0 · `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT`.
+- **Why:** readable WASM fixtures in extension integration tests and CLI rehearsals. This version shares wasm-encoder with Wasmtime 51.
 - **Alternatives considered:** opaque binary fixtures obscure the behavior under test; a homemade assembler is unnecessary.
-- **Attack surface:** privileged position — test input conversion only; unsafe/native — upstream implementation, no production reachability; reachable code — text parser and encoder; publishers — wasm-tools; maintenance — active; ownership — Bytecode Alliance.
+- **Attack surface:** privileged position — test and rehearsal input conversion only, using the upstream parser; reachable code — text parser and encoder; publishers — wasm-tools; maintenance — active; ownership — Bytecode Alliance.
 - **Features:** `default-features = false`.
 
 ### `wasmi_core`
@@ -824,11 +823,11 @@ The `adapter-git` feature uses the installed `/usr/bin/git` to decode and valida
 
 ### `russh`
 
-- **Version · license:** 0.64.1 · `Apache-2.0`.
+- **Version · license:** 0.66.1 · `Apache-2.0`.
 - **Why:** adopted SSH transport, host-key verification and channel framing for the custodian's proxying MRA-1 client (DEC-E1-SSH), with no agent socket or forwarding interface.
 - **Alternatives considered:** launching OpenSSH with a credential file or agent socket would expand the credential boundary; a local SSH protocol implementation would be less reviewable.
 - **Attack surface:** remote SSH packets and unencrypted Ed25519 private-key parsing. The custodian pins the host key before authentication, caps channel buffers and bytes, owns the transport bridge, and signs the user-authentication transcript on ComputePool. Russh's own protocol task terminates when that bridge closes. Maintained by the russh project; adopted native crypto is aws-lc-rs, already used by rtk-net.
-- **Features:** `default-features = false`; `aws-lc-rs`. Optional under `adapter-ssh`; no RSA, DSA or legacy cipher feature. Russh 0.64 requires ssh-key 0.7 and its RustCrypto generation; exact unavoidable older-version exceptions are recorded in `deny.toml`.
+- **Features:** `default-features = false`; `aws-lc-rs`. Optional under `adapter-ssh`; no RSA, DSA or legacy cipher feature. Russh 0.66 requires ssh-key 0.7 and its RustCrypto generation; exact unavoidable older-version exceptions are recorded in `deny.toml`.
 
 ### `pbkdf2`
 
