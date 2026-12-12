@@ -12,7 +12,11 @@ fn independence(n: u8) -> IndependenceStatement {
         infrastructure: vec![format!("infrastructure-{n}")],
     }
 }
-pub(super) fn run(results: &mut Results, rng: &mut SeededRng, now: Timestamp) -> Result<(), Error> {
+pub(super) fn run(
+    results: &mut Results,
+    rng: &mut SeededRng,
+    now: Timestamp,
+) -> Result<rtk_delivery::Anchor, Error> {
     let keys: Vec<_> = (0..3)
         .map(|_| SigningKey::generate(rng, KeyClass::Device))
         .collect();
@@ -96,7 +100,7 @@ pub(super) fn run(results: &mut Results, rng: &mut SeededRng, now: Timestamp) ->
             rtk_delivery::verify_succession(&wrong_anchor, &votes, &policy).is_err(),
         ),
     ]);
-    partition(results, rng, now, &statement, &votes, &policy)?;
+    let verified_anchor = partition(results, rng, now, &statement, &votes, &policy)?;
     let distinct = vec![independence(1), independence(2)];
     let mut shared = distinct.clone();
     shared[1].controlling_entity = shared[0].controlling_entity.clone();
@@ -223,7 +227,7 @@ pub(super) fn run(results: &mut Results, rng: &mut SeededRng, now: Timestamp) ->
             ),
         ],
     );
-    Ok(())
+    Ok(verified_anchor)
 }
 
 // §18.4, §21.2 H-CNT-2 and H-FED-1. The last two commits exist on the old
@@ -235,7 +239,7 @@ fn partition(
     statement: &rtk_delivery::SuccessionStatement,
     votes: &[rtk_delivery::SuccessionVote],
     policy: &rtk_delivery::SuccessionPolicy,
-) -> Result<(), Error> {
+) -> Result<rtk_delivery::Anchor, Error> {
     use crate::network::{Network, NetworkFaults, Packet};
     use rtk_delivery::{
         AnchorReconciliation, ClaimCoordinator, QuorumStatus, SendRequest, Sequencer,
@@ -248,7 +252,7 @@ fn partition(
     let send = |n: u8| SendRequest {
         sender_device: d(3),
         space: space(),
-        request: RequestId::from_bytes([n; 16]),
+        request: RequestId::from_bytes([4 - n; 16]),
         idempotency_key: rtk_proto::IdempotencyKey([n; 16]),
         generation: Generation(1),
         holder: d(1),
@@ -351,17 +355,42 @@ fn partition(
     if reconcile(2, EffectClass::E1) != AnchorReconciliation::RevalidateE1 {
         return Err(Error::Refused(Outcome::PolicyDenied));
     }
+    let message = MessageRef {
+        space: space(),
+        seq: Seq(2),
+        header_digest: send(2).header_digest,
+    };
+    let effect = crate::trace::Contract::rehearsal(EffectClass::E1, E3Stance::AtMostOnce)
+        .classification()?;
+    let mut queue = rtk_delivery::DeliveryQueue::new(rtk_delivery::RetryPolicy::webhook(3, 2)?, 1)?;
+    queue.enqueue(
+        rtk_delivery::DeliveryItem {
+            message,
+            request: Some(send(2).request),
+            effect,
+            deadline: now.saturating_add(DurationMs::from_secs(60)),
+        },
+        now,
+    )?;
+    let mut decisions = rtk_delivery::DeliveryChecks {
+        authority: Err(Outcome::PolicyDenied),
+        budget: Ok(()),
+        burn: Ok(()),
+        consent: Ok(()),
+        effect: Ok(effect),
+    };
+    checks.push(check(
+        "post-anchor E1 fails under revoked authority",
+        refused(queue.begin(message, &decisions, now), Outcome::PolicyDenied)
+            && queue.next_ready(now) == Some(message),
+    ));
+    decisions.authority = Ok(());
+    queue.begin(message, &decisions, now)?;
     let retry = seq.accept(now, successor(2))?;
     seq.commit(successor(2), &retry)?;
     checks.push(check(
         "post-anchor E1 revalidation permits a fresh acceptance",
         matches!(retry, SequencerDecision::Accepted(a) if a.seq == Seq(2) && a.generation == Generation(2)),
     ));
-    checks.push(check(
-        "post-anchor E3 is outcome-unknown and is not replayed",
-        reconcile(3, EffectClass::E3) == AnchorReconciliation::OutcomeUnknownE3
-            && seq.lookup(&send(3).key()).is_none()
-            && seq.next_seq() == Seq(3),
-    ));
-    Ok(())
+    view.anchor().ok_or(Error::Malformed)
 }

@@ -479,10 +479,10 @@ pub(crate) fn run(seed: u64) -> Result<Results, Error> {
             && matches!(downgraded.outcome(), Some(Outcome::WakeDowngraded { .. })),
     ));
     access::reply_chain(&mut results)?;
-    effect_cases(&mut results, &mut rng, now, &device_key)?;
+    let anchor = trust::run(&mut results, &mut rng, now)?;
+    effect_cases(&mut results, &mut rng, now, &device_key, anchor)?;
     retention::run(&mut results, &mut rng, now, &rights, &cycles)?;
     approvals::run(&mut results, &mut rng, now)?;
-    trust::run(&mut results, &mut rng, now)?;
     membership::run(&mut results, &mut rng, now)?;
     access::run(&mut results, &mut rng, now)?;
     surfaces::run(&mut results, &mut rng)?;
@@ -510,6 +510,7 @@ fn effect_cases(
     rng: &mut SeededRng,
     now: Timestamp,
     key: &SigningKey,
+    anchor: rtk_delivery::Anchor,
 ) -> Result<(), Error> {
     use rtk_delivery::{
         AttemptState, EffectMachine, ExternalResult, JournalResult, ReconcilerDecision,
@@ -589,6 +590,19 @@ fn effect_cases(
         )],
     );
     machine.journal_result(event.dedup_key()?, JournalResult::DurableApplied)?;
+    let mut discarded = machine.clone();
+    results.entry("H-FED-1").or_default().push(check(
+        "post-anchor E3 is outcome-unknown and refuses an actual retry",
+        discarded.reconcile_succession(Seq(3), anchor, &ek) == Some(RecoveryAction::Reconcile)
+            && discarded.state() == AttemptState::OutcomeUnknown
+            && refused(
+                discarded.start_call(&ek, &checks, now),
+                Outcome::OutcomeUnknown {
+                    reason: Some(rtk_types::UnknownReason::EvidenceGap),
+                },
+            )
+            && machine.reconcile_succession(Seq(1), anchor, &ek).is_none(),
+    ));
     machine.start_call(&ek, &checks, now)?;
     let outcome = machine.observe(ExternalResult::Ambiguous, Some(Seq(2)), now)?;
     let event = machine.record_outcome(Signed::sign(outcome, key)?, &binding, &checks, now)?;
