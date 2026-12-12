@@ -538,6 +538,13 @@ impl Endpoint {
             .map_err(|_| SdkError::Outcome(Outcome::CasConflict))
     }
 
+    pub(crate) async fn duplicate_held(&self) -> Result<bool> {
+        let inner = self.inner.clone();
+        self.pool
+            .submit(move || inner.db.txn(|tx| inner.is_duplicate(tx)))?
+            .await?
+    }
+
     /// §4.4. Stop all handles immediately, including when persisting the hold fails.
     pub(crate) async fn hold_duplicate(&self) -> Result<()> {
         let inner = self.inner.clone();
@@ -904,6 +911,11 @@ impl Endpoint {
 }
 
 impl Inner {
+    fn is_duplicate(&self, tx: &Tx<'_>) -> Result<bool> {
+        Ok(self.duplicate.load(std::sync::atomic::Ordering::Acquire)
+            || tx.get::<bool>(kind::SINGLETON, DUPLICATE)? == Some(true))
+    }
+
     pub(crate) fn maintain_disclosure_details(&self) -> Result<()> {
         rtk_env::failpoint!("endpoint.maintain_disclosure_details")?;
         let mut rng = self.rng.lock().unwrap_or_else(PoisonError::into_inner);
@@ -915,9 +927,7 @@ impl Inner {
         let durable_generation = std::cell::Cell::new(None);
         let startup_change = std::cell::Cell::new(None);
         let result = self.db.txn(|tx| {
-            if self.duplicate.load(std::sync::atomic::Ordering::Acquire)
-                || tx.get::<bool>(kind::SINGLETON, DUPLICATE)? == Some(true)
-            {
+            if self.is_duplicate(tx)? {
                 return Err(Outcome::DeviceDuplicate.into());
             }
             let mut ctx = Ctx {

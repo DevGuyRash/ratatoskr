@@ -914,7 +914,15 @@ async fn drive<C: Connector>(
     // Whether the broker just refused a session authenticated with a journaled rotation's new
     // key: KT does not list it yet, so the next session uses the current key.
     let mut rotated_refused = false;
+    let duplicate = ClientStatus::SessionHeld {
+        step: SessionStep::Start,
+        outcome: Outcome::DeviceDuplicate,
+    };
     loop {
+        if matches!(endpoint.duplicate_held().await, Ok(true)) {
+            status.send_replace(duplicate);
+            return;
+        }
         if !matches!(*status.borrow(), ClientStatus::BrokerRegressed { .. }) {
             status.send_replace(ClientStatus::Connecting);
         }
@@ -942,6 +950,12 @@ async fn drive<C: Connector>(
                 rotated_refused = false;
                 match end {
                     Ok(end) => end,
+                    Err(SdkError::Outcome(Outcome::DeviceDuplicate))
+                        if matches!(endpoint.duplicate_held().await, Ok(true)) =>
+                    {
+                        status.send_replace(duplicate);
+                        return;
+                    }
                     Err(error) => {
                         rotated_refused = rotated && error.outcome() == Outcome::NotAdmitted;
                         steps.ended(error)
@@ -955,10 +969,7 @@ async fn drive<C: Connector>(
                 if let Err(error) = endpoint.hold_duplicate().await {
                     tracing::error!(target:"rtk_sdk", outcome=%error.outcome(), "device held but duplicate record could not be persisted");
                 }
-                status.send_replace(ClientStatus::SessionHeld {
-                    step: SessionStep::Start,
-                    outcome: Outcome::DeviceDuplicate,
-                });
+                status.send_replace(duplicate);
                 return;
             }
             SessionEnd::Closed => {

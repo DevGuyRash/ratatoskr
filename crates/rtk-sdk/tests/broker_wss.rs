@@ -448,6 +448,12 @@ async fn duplicate_live_devices_stop_both_clients_and_remain_held_offline() {
     one.close().await;
     two.close().await;
     broker.shutdown().await;
+    let held = BrokerClient::start(alice.endpoint.clone(), connect());
+    assert_eq!(
+        held.connected(WAIT).await.unwrap_err().outcome(),
+        Outcome::DeviceDuplicate
+    );
+    held.close().await;
     for path in [&alice.db, &copy] {
         assert!(matches!(open(path, 293).await,Err(e) if e.outcome()==Outcome::DeviceDuplicate));
     }
