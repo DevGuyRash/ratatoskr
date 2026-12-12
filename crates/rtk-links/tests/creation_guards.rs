@@ -16,7 +16,7 @@ fn creation_frame_must_match_creator_ledger_and_canonical_row() {
     let event = plan
         .disclosure_event(attempt(232), &effect_key(), &signer())
         .unwrap();
-    let ledger = ledger_from_event(event.clone());
+    let ledger = ledger_from_event(event.clone(), Some(plan.declaration().link));
     let frame = NewLink::new(
         plan.activate(&ledger, &effect_key(), NOW).unwrap(),
         None,
@@ -26,6 +26,11 @@ fn creation_frame_must_match_creator_ledger_and_canonical_row() {
     .into_request(vec![1], event.clone(), &signer())
     .unwrap();
     CreateRequest::verify(frame.clone(), &certificate(), &ledger, NOW).unwrap();
+
+    for other in [None, Some(id(231))] {
+        let unrelated = ledger_from_event(event.clone(), other);
+        assert!(CreateRequest::verify(frame.clone(), &certificate(), &unrelated, NOW).is_err());
+    }
 
     for cert in [
         rtk_proto::DeviceCertificate {
@@ -88,7 +93,7 @@ fn broker_refuses_dropbox_creation_without_the_holder_factor() {
     let event = plan
         .disclosure_event(attempt(240), &effect_key(), &signer())
         .unwrap();
-    let ledger = ledger_from_event(event.clone());
+    let ledger = ledger_from_event(event.clone(), Some(plan.declaration().link));
     let fragment =
         urls::Fragment::generate(rtk_net::Origin::parse("https://broker.example").unwrap());
     let descriptor = dropbox::seal_box(

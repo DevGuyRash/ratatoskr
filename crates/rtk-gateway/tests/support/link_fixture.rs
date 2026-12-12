@@ -165,8 +165,9 @@ pub async fn create<P: PrimaryStore, J: JournalStore>(
     };
     let mut ledger = rtk_labels::DisclosureLedger::new(source.space);
     ledger
-        .replay(
-            journal_event,
+        .replay_for_exported_object(
+            event.clone(),
+            rtk_labels::ledger::ExportedObjectId::Link(plan.declaration().link),
             Seq(head.position + 1),
             &mut rtk_labels::LabelHistory::new(),
         )

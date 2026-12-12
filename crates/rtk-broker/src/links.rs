@@ -88,6 +88,33 @@ where
     Ok(handler)
 }
 
+/// Caller-supplied bytes alone cannot establish write-before-effect. The signed
+/// creation request binds the link to this exact attempt and is verified by LinkStore.
+pub(crate) async fn creation_ledger(
+    evidence: &impl JournalStore,
+    request: &rtk_links::wire::CreateRequest,
+) -> BrokerResult<rtk_labels::DisclosureLedger> {
+    let declaration = request.record.declaration();
+    let event = rtk_proto::EvidenceEvent::Attempt(Box::new(request.attempt.clone()));
+    let committed = evidence
+        .find_dedup(Scope::Space(declaration.space), event.dedup_key()?)
+        .await?
+        .ok_or(BrokerError::refused(Outcome::JournalUnavailable))?;
+    if committed.body() != event.to_body()? {
+        return Err(BrokerError::refused(Outcome::JournalUnavailable));
+    }
+    let mut ledger = rtk_labels::DisclosureLedger::new(declaration.space);
+    ledger
+        .replay_for_exported_object(
+            request.attempt.clone(),
+            rtk_labels::ledger::ExportedObjectId::Link(declaration.link),
+            rtk_types::Seq(committed.position()),
+            &mut rtk_labels::LabelHistory::new(),
+        )
+        .map_err(|e| BrokerError::from_outcome(&e))?;
+    Ok(ledger)
+}
+
 /// The deployment-scope index entry mapping a link to its space.
 fn index_key(link: LinkId) -> BrokerResult<DedupKey> {
     Ok(DedupKey(rtk_proto::tagged_digest(
@@ -249,24 +276,9 @@ where
                 ) {
                     return Err(BrokerError::refused(Outcome::Overloaded));
                 }
-                // Only an actually journaled attempt supplies the creation ledger: the
-                // client's copy of the attempt alone never satisfies write-before-effect.
-                let mut ledger = rtk_labels::DisclosureLedger::new(space);
-                let mut history = rtk_labels::LabelHistory::new();
-                let event =
-                    rtk_proto::EvidenceEvent::Attempt(Box::new(signed.statement.attempt.clone()));
-                let committed = shared
-                    .journals
-                    .evidence
-                    .find_dedup(Scope::Space(space), event.dedup_key()?)
-                    .await?
-                    .ok_or(BrokerError::refused(Outcome::JournalUnavailable))?;
-                if committed.body() != event.to_body()? {
-                    return Err(BrokerError::refused(Outcome::JournalUnavailable));
-                }
-                ledger
-                    .replay(event, rtk_types::Seq(committed.position()), &mut history)
-                    .map_err(|e| BrokerError::from_outcome(&e))?;
+                let ledger =
+                    crate::links::creation_ledger(&shared.journals.evidence, &signed.statement)
+                        .await?;
                 let store = self.store(&shared, space, &restore)?;
                 store
                     .create_request(

@@ -177,7 +177,7 @@ async fn separate_gateway_endpoint() {
                 &signer(),
             )
             .unwrap();
-            let ledger = ledger_from_event(event);
+            let ledger = ledger_from_event(event, None);
             GatewayRead::authorized(&declaration, &ledger, lid, body, &effect_key(), NOW)
         };
         let request = ServeRequest {

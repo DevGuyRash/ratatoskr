@@ -466,6 +466,10 @@ async fn link_and_revocation_explanations_read_the_brokers_own_lifecycle_records
             clock.now(),
             None,
         )
+        .unwrap()
+        .for_exported_object(rtk_labels::ledger::ExportedObjectId::Link(
+            plan.declaration().link,
+        ))
         .unwrap();
     let id = ledger
         .apply(

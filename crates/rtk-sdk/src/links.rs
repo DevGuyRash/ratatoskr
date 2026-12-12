@@ -1143,8 +1143,9 @@ impl CreationSystem<'_> {
                 }
                 let mut ledger = rtk_labels::DisclosureLedger::new(state.input.space);
                 ledger
-                    .replay(
-                        rtk_proto::EvidenceEvent::Attempt(Box::new(event.clone())),
+                    .replay_for_exported_object(
+                        event.clone(),
+                        rtk_labels::ledger::ExportedObjectId::Link(link),
                         position,
                         &mut rtk_labels::LabelHistory::new(),
                     )

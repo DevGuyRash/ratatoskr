@@ -11,7 +11,7 @@ use rtk_links::{
     urls::{Fragment, OpenUrl, PublicLinkUrl, new_link_id},
 };
 use rtk_policy::{OperationRegistry, Right};
-use rtk_proto::{ArgsCommitment, AttemptRecord, BrokerId, EvidenceEvent, LedgerId, Scope};
+use rtk_proto::{ArgsCommitment, AttemptRecord, BrokerId, LedgerId, Scope};
 use rtk_store::{
     JournalApplier, JournalStore, PrimaryStore, RestoreDecision, SequencerLease,
     SqliteJournalStore, SqlitePrimaryStore,
@@ -197,8 +197,9 @@ pub(super) async fn run(
             &effect_key,
             signer,
         )?;
-        ledger.replay(
-            EvidenceEvent::Attempt(Box::new(attempt)),
+        ledger.replay_for_exported_object(
+            attempt,
+            rtk_labels::ledger::ExportedObjectId::Link(link),
             Seq(n.into()),
             &mut LabelHistory::new(),
         )?;

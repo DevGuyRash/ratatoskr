@@ -134,8 +134,9 @@ where
     };
     let mut ledger = rtk_labels::DisclosureLedger::new(space);
     ledger
-        .replay(
-            journal_event,
+        .replay_for_exported_object(
+            event.clone(),
+            rtk_labels::ledger::ExportedObjectId::Link(plan.declaration().link),
             Seq(position),
             &mut rtk_labels::LabelHistory::new(),
         )

@@ -190,24 +190,9 @@ where
                 {
                     return Err(BrokerError::not_found());
                 }
-                // Only an actually journaled attempt supplies a creation ledger. Client-provided
-                // attempt bytes alone never satisfy write-before-effect.
-                let mut ledger = rtk_labels::DisclosureLedger::new(space);
-                let mut history = rtk_labels::LabelHistory::new();
-                let event =
-                    rtk_proto::EvidenceEvent::Attempt(Box::new(signed.statement.attempt.clone()));
-                let committed = shared
-                    .journals
-                    .evidence
-                    .find_dedup(Scope::Space(space), event.dedup_key()?)
-                    .await?
-                    .ok_or(BrokerError::refused(Outcome::JournalUnavailable))?;
-                if committed.body() != event.to_body()? {
-                    return Err(BrokerError::refused(Outcome::JournalUnavailable));
-                }
-                ledger
-                    .replay(event, rtk_types::Seq(committed.position()), &mut history)
-                    .map_err(|e| BrokerError::from_outcome(&e))?;
+                let ledger =
+                    crate::links::creation_ledger(&shared.journals.evidence, &signed.statement)
+                        .await?;
                 store
                     .create_request(
                         signed,

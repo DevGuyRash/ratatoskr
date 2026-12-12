@@ -71,7 +71,10 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
             .await
             .is_err()
     );
-    let projection = ledger_from_event(creation_request.statement.attempt.clone());
+    let projection = ledger_from_event(
+        creation_request.statement.attempt.clone(),
+        Some(creation_request.statement.record.declaration().link),
+    );
     let mut forged = creation_request.clone();
     forged.statement.sealed_declaration.push(9);
     assert!(
@@ -1475,7 +1478,7 @@ fn creator_exports_signed_frame() {
     let event = plan
         .disclosure_event(attempt(82), &effect_key(), &signer())
         .unwrap();
-    let ledger = ledger_from_event(event.clone());
+    let ledger = ledger_from_event(event.clone(), Some(plan.declaration().link));
     let row = NewLink::new(
         plan.activate(&ledger, &effect_key(), NOW).unwrap(),
         Some(cipher()),

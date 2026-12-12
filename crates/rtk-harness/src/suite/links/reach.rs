@@ -303,8 +303,9 @@ pub(super) async fn run(
         let plan = prepare(spec.clone(), &authority, now, &registry)?;
         let mut ledger = DisclosureLedger::new(space());
         let event = plan.disclosure_event(attempt(n, now), &key, signer)?;
-        ledger.replay(
-            EvidenceEvent::Attempt(Box::new(event)),
+        ledger.replay_for_exported_object(
+            event,
+            rtk_labels::ledger::ExportedObjectId::Link(link),
             Seq(1),
             &mut LabelHistory::new(),
         )?;

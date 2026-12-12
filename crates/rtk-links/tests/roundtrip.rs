@@ -50,6 +50,7 @@ async fn real_boxes_round_trip_over_tls_and_fenced_storage_for_every_level() {
     };
     let plaintext = b"the exact creation-time snapshot";
     let mut urls = Vec::new();
+    let mut once_creation = None;
     let mut gateway_read = None;
     let mut gateway_store = None;
     let mut authorization = None;
@@ -74,6 +75,9 @@ async fn real_boxes_round_trip_over_tls_and_fenced_storage_for_every_level() {
         let event = plan
             .disclosure_event(attempt(n), &effect_key(), &signer())
             .unwrap();
+        if level == LinkLevel::L1 {
+            once_creation = Some((ledger.clone(), event.clone()));
+        }
         let live = plan.activate(&ledger, &effect_key(), NOW).unwrap();
         let fragment = Fragment::generate(origin.clone());
         let public = PublicLinkUrl::new(origin.clone(), id(n)).unwrap();
@@ -401,16 +405,36 @@ async fn real_boxes_round_trip_over_tls_and_fenced_storage_for_every_level() {
             .all(|target| !target.contains('#') && !target.contains('?'))
     );
     assert!(!store.inspect(id(102)).await.unwrap().ciphertext_present());
+    let receipt = store.redemption_receipt(id(102), 1).await.unwrap().unwrap();
     assert_eq!(
-        store
-            .redemption_receipt(id(102), 1)
-            .await
-            .unwrap()
-            .unwrap()
-            .statement
-            .kind(),
+        receipt.statement.kind(),
         rtk_proto::ReceiptKind::LinkRedeemed
     );
+    let (live, event) = once_creation.unwrap();
+    let mut restored = rtk_labels::DisclosureLedger::new(space());
+    restored
+        .replay_for_exported_object(
+            event,
+            rtk_labels::ledger::ExportedObjectId::Link(id(102)),
+            Seq(2),
+            &mut history(),
+        )
+        .unwrap();
+    let broker_key =
+        SigningKey::generate(&mut SeededRng::from_u64(90), KeyClass::Broker).verifying_key();
+    for mut ledger in [live, restored] {
+        let before = ledger.entries().next().unwrap().state();
+        ledger.observe(receipt.clone(), &broker_key).unwrap();
+        assert_eq!(ledger.broker_observations().collect::<Vec<_>>(), [&receipt]);
+        assert_eq!(ledger.entries().next().unwrap().state(), before);
+        assert_eq!(
+            ledger
+                .observe(receipt.clone(), &broker_key)
+                .unwrap_err()
+                .outcome(),
+            Outcome::CasConflict
+        );
+    }
     assert_eq!(pages::not_found().body().as_slice(), pages::NOT_FOUND);
     stop.send(()).unwrap();
     server.await.unwrap();

@@ -554,7 +554,8 @@ pub(crate) fn check_ledger(
         .entry(declaration.ledger)
         .ok_or_else(|| Error::new(Outcome::JournalUnavailable, "missing disclosure intent"))?;
     let intent = entry.intent();
-    if entry.state() != DisclosureState::Possible
+    if entry.exported_object() != Some(rtk_labels::ledger::ExportedObjectId::Link(declaration.link))
+        || entry.state() != DisclosureState::Possible
         || !entry.live(now)
         || intent.space != declaration.space
         || intent.actor != declaration.device
