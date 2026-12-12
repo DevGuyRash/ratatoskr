@@ -199,21 +199,22 @@ pub(super) fn run(
             },
         ),
     ));
-    let mut echo_state = initial.clone();
-    let [raw, base64, transformed] = rtk_custodian::adapter::harness::echo_observations();
-    for (name, (found, replaced)) in [("plain", raw), ("base64", base64)] {
-        if found {
+    for response in rtk_custodian::adapter::harness::echo_observations() {
+        let mut echo_state = initial.clone();
+        if response.detected {
             echo_state.record_echo();
         }
+        let expected = matches!(response.channel, "plain" | "base64" | "hex");
         results.entry("H-SEC-7").or_default().push(check(
-            &format!("{name} echo scrubbed and recorded as secret-echo-detected"),
-            found && replaced && echo_state.rotate_at_source(),
+            &format!(
+                "{} response matches expected secret-echo-detected and rotation behavior",
+                response.channel
+            ),
+            response.detected == expected
+                && response.replaced == expected
+                && echo_state.rotate_at_source() == expected,
         ));
     }
-    results.entry("H-SEC-7").or_default().push(check(
-        "transformed response is an undetected limit of scrubbing",
-        transformed == (false, false),
-    ));
     let mut spent = initial.clone();
     let executed = spent.admit(&valid, &passport, &context, &mut ledger.clone(), now)?;
     results.entry("H-RCH-1").or_default().push(check(

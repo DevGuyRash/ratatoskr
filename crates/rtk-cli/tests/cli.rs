@@ -109,33 +109,42 @@ fn missing_api_token_matches_mcp_policy_denial() {
 
 #[cfg(feature = "rehearse")]
 #[test]
-fn rehearsal_reports_all_102_passes_for_the_requested_seed() {
+fn rehearsal_reports_all_102_passes_for_every_requested_seed() {
     let home = tempfile::tempdir().unwrap();
-    let run = |scenario: &str| {
+    let run = |scenario: &str, seeds: &str| {
         Command::new(env!("CARGO_BIN_EXE_rtk"))
             .arg("--state-dir")
             .arg(home.path())
-            .args(["--json", "rehearse", "--scenario", scenario, "--seed", "1"])
+            .args([
+                "--json",
+                "rehearse",
+                "--scenario",
+                scenario,
+                "--seeds",
+                seeds,
+            ])
             .output()
             .unwrap()
     };
-    let output = run("all");
+    let output = run("all", "3");
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(output.status.success(), "{value}");
     let result = &value["reply"]["result"];
     assert_eq!(result["passed"], true);
     let rows = result["scenarios"].as_array().unwrap();
-    assert_eq!(rows.len(), 102);
-    assert!(
-        rows.iter()
-            .all(|r| r["passed"] == true && r["seed"] == 1 && r["outcome"].is_null())
-    );
-    assert!(
-        rows.iter()
-            .map(|r| r["scenario"].as_str().unwrap())
-            .eq(rtk_harness::scenario_registry().iter().copied())
-    );
-    let unknown = run("H-UNKNOWN-1");
+    assert_eq!(rows.len(), 306);
+    for (seed, rows) in rows.chunks_exact(102).enumerate() {
+        assert!(
+            rows.iter()
+                .all(|r| r["passed"] == true && r["seed"] == seed && r["outcome"].is_null())
+        );
+        assert!(
+            rows.iter()
+                .map(|r| r["scenario"].as_str().unwrap())
+                .eq(rtk_harness::scenario_registry().iter().copied())
+        );
+    }
+    let unknown = run("H-UNKNOWN-1", "1");
     assert!(!unknown.status.success());
     let value: serde_json::Value = serde_json::from_slice(&unknown.stdout).unwrap();
     assert_eq!(value["reply"]["outcome"], "not-found");

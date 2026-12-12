@@ -527,44 +527,29 @@ pub(super) fn pass_through(
                 && admission.reveal_equivalent()
                 && state.counts().remaining(slice.custodian) == Some(0),
         ));
-        // §15.4 injects external observations. The destination and process are
-        // modeled with a two-symbol public alphabet, never a real credential.
-        let rtk_secrets::budget::SpendStamp::Partitioned { ordinal, .. } = admission.count() else {
-            return Err(Error::Malformed);
-        };
-        let observations: &[(&str, [&[u8]; 2])] = if process {
-            &[("transformed process output", [b"blue", b"green"])]
-        } else {
-            &[
-                ("plain", [b"A", b"B"]),
-                ("base64", [b"QQ==", b"Qg=="]),
-                ("hex", [b"41", b"42"]),
-                ("chunked", [b"1\r\nA\r\n", b"1\r\nB\r\n"]),
-                ("compressed", [b"compressed-A", b"compressed-B"]),
-                ("reader-selected encryption", [b"box-A", b"box-B"]),
-                ("comparison", [b"no", b"yes"]),
-            ]
-        };
-        for (channel, pair) in observations {
-            let mut seen = BTreeSet::new();
-            for symbol in pair {
-                let reply = rtk_proto::UseResult::Done {
-                    output: symbol.to_vec(),
-                    echo_detected: false,
-                    ledger_ordinal: ordinal,
-                };
-                let wire = rtk_codec::to_vec(&reply)?;
-                let rtk_proto::UseResult::Done { output, .. } = rtk_codec::from_slice(&wire)?
-                else {
-                    return Err(Error::Malformed);
-                };
-                seen.insert(output);
+        let observations = harness::echo_observations();
+        let mut exposed = false;
+        for observation in observations {
+            let channel = observation.channel;
+            if channel != "constant response"
+                && (channel == "transformed process output") != process
+            {
+                continue;
             }
+            let literal = matches!(channel, "plain" | "base64" | "hex");
+            let distinguishable = !literal && channel != "constant response";
+            exposed |= observation.distinguishable;
             checks.push(check(
-                &format!("{name} {channel} simulated observations distinguish both public inputs"),
-                seen.len() == 2 && admission.reveal_equivalent() && before,
+                &format!("{name} simulated {channel} response after custody scrubbing"),
+                observation.distinguishable == distinguishable
+                    && observation.detected == literal
+                    && observation.replaced == literal,
             ));
         }
+        checks.push(check(
+            &format!("{name} remains reveal-equivalent despite literal echo scrubbing"),
+            exposed && admission.reveal_equivalent() && state.revealed_agents().contains(&p(2)),
+        ));
     }
     Ok(())
 }

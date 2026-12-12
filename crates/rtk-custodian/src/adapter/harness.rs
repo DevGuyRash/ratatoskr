@@ -156,23 +156,52 @@ pub fn manifests() -> Vec<&'static super::AdapterManifest> {
     super::registry::Registry::compiled().manifests().collect()
 }
 
-/// Fixed, public marker for §21.2. Only the match and replacement verdicts leave custody.
-pub fn echo_observations() -> [(bool, bool); 3] {
-    let marker = b"public rehearsal marker";
-    let replacement = b"handle";
-    let scrubber = crate::scrub::Scrubber::new(marker);
-    [
-        marker.to_vec(),
-        data_encoding::BASE64.encode(marker).into_bytes(),
-        rtk_crypto::sha256(marker).to_vec(),
+/// Public two-symbol fixtures (§21.2). The harness receives only verdicts.
+pub struct EchoObservation {
+    pub channel: &'static str,
+    pub detected: bool,
+    pub replaced: bool,
+    pub distinguishable: bool,
+}
+
+/// Run the real response scrubber against two public markers. Non-literal
+/// external outcomes are injected as opaque symbols, per §15.4.
+pub fn echo_observations() -> Vec<EchoObservation> {
+    let markers = [b"public rehearsal color A", b"public rehearsal color B"];
+    let scrubbers = markers.map(|marker| crate::scrub::Scrubber::new(marker));
+    let examine = |channel, pair: [Vec<u8>; 2]| {
+        let [(left, a), (right, b)] = [0, 1].map(|i| scrubbers[i].scrub(&pair[i], b"handle"));
+        EchoObservation {
+            channel,
+            detected: a && b,
+            replaced: left == b"handle" && right == b"handle",
+            distinguishable: left != right,
+        }
+    };
+    vec![
+        examine("plain", markers.map(|m| m.to_vec())),
+        examine(
+            "base64",
+            markers.map(|m| data_encoding::BASE64.encode(m).into_bytes()),
+        ),
+        examine(
+            "hex",
+            markers.map(|m| data_encoding::HEXLOWER.encode(m).into_bytes()),
+        ),
+        examine("constant response", [b"ok".to_vec(), b"ok".to_vec()]),
+        examine("chunked", [b"chunk-A".to_vec(), b"chunk-B".to_vec()]),
+        examine(
+            "compressed",
+            [b"compressed-A".to_vec(), b"compressed-B".to_vec()],
+        ),
+        examine(
+            "reader-selected encryption",
+            [b"box-A".to_vec(), b"box-B".to_vec()],
+        ),
+        examine("comparison", [b"no".to_vec(), b"yes".to_vec()]),
+        examine(
+            "transformed process output",
+            markers.map(|m| rtk_crypto::sha256(m).to_vec()),
+        ),
     ]
-    .map(|bytes| {
-        let (clean, found) = scrubber.scrub(&bytes, replacement);
-        // For a partial final Base64 quantum the scrubber replaces the matching
-        // window. A residual sextet and padding are outside that window.
-        (
-            found,
-            clean.starts_with(replacement) && !scrubber.found(&clean),
-        )
-    })
 }

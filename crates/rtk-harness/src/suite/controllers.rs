@@ -350,11 +350,30 @@ fn separation(
     let response = rtk_api::ops::ConsentLoosen::response(reply).map_err(|_| Error::Malformed)?;
     let mut separated = shell.statement.clone();
     separated.channel = CeremonyChannel::SeparateDevice;
-    let confirmed = Signed::sign(separated, agent)?;
+    let separate_key = SigningKey::generate(&mut SeededRng::from_u64(872), KeyClass::Device);
+    let separate_cert = Signed::sign(
+        rtk_proto::DeviceCertificate {
+            principal: p(1),
+            device: d(8),
+            device_key: separate_key.verifying_key(),
+            client_class: rtk_types::ClientClass::Native,
+            key_custody: rtk_types::KeyCustody::PrincipalHeld,
+            admitted_by: rtk_proto::Admitter::Device(d(8)),
+            issued_at: now,
+        },
+        &separate_key,
+    )?;
+    let controller_devices =
+        DeviceSet::from_initial(separate_cert, &separate_key.verifying_key(), None)?;
+    separated.device = d(8);
+    let impostor = Signed::sign(separated.clone(), agent)?;
+    let confirmed = Signed::sign(separated, &separate_key)?;
     results.insert("H-RCH-3",vec![
+        check("a device signature cannot stand in for a separate controller device",refused(
+            rtk_sdk::verify_confirmation(&proposal,&impostor,&controller_devices,Separation::Required,now),Outcome::SignatureInvalid)),
         check("signed separated confirmation succeeds only before expiry",
-            rtk_sdk::verify_confirmation(&proposal,&confirmed,devices,Separation::Required,now)?==CeremonyLabel::Separated &&
-            refused(rtk_sdk::verify_confirmation(&proposal,&confirmed,devices,Separation::Required,expires),Outcome::PolicyDenied)),
+            rtk_sdk::verify_confirmation(&proposal,&confirmed,&controller_devices,Separation::Required,now)?==CeremonyLabel::Separated &&
+            refused(rtk_sdk::verify_confirmation(&proposal,&confirmed,&controller_devices,Separation::Required,expires),Outcome::PolicyDenied)),
         check("API without a confirmation returns ceremony-required and the original proposal ID",
             matches!(response.reply,Reply::Reported{outcome: Outcome::CeremonyRequired,proposal_id:Some(id),..} if id==proposal.id)),
         check("a shared pseudo-terminal is labeled without a separated confirmation", labeled),

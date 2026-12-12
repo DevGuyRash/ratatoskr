@@ -1701,6 +1701,16 @@ fn operation_hint(command: &Command) -> OperationId {
 }
 
 #[cfg(feature = "rehearse")]
+fn rehearsal_failure(report: &rtk_harness::ScenarioResult, seed: u64) -> String {
+    let reason = if report.missing.is_empty() {
+        "no rehearsed checks".into()
+    } else {
+        report.missing.join(", ")
+    };
+    format!("{} seed {}: {}", report.id, seed, reason)
+}
+
+#[cfg(feature = "rehearse")]
 fn rehearse(args: &RehearseArgs, json_mode: bool) -> i32 {
     if args.backend != "sqlite" {
         let value = reported(
@@ -1778,20 +1788,7 @@ fn rehearse(args: &RehearseArgs, json_mode: bool) -> i32 {
                 outcome: (!passed).then_some(Outcome::Failed),
             });
             if !passed {
-                let failed_checks = report
-                    .checks
-                    .iter()
-                    .filter(|(_, ok)| !*ok)
-                    .map(|(name, _)| name.as_str())
-                    .collect::<Vec<_>>();
-                let detail = if !report.missing.is_empty() {
-                    report.missing.join("; ")
-                } else if !failed_checks.is_empty() {
-                    format!("failed checks: {}", failed_checks.join(", "))
-                } else {
-                    "no rehearsed checks".to_owned()
-                };
-                failures.push(format!("{} seed {}: {}", scenario_id, seed, detail));
+                failures.push(rehearsal_failure(&report, seed));
             }
         }
     }
@@ -2622,6 +2619,21 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "rehearse")]
+    #[test]
+    fn failed_surface_check_names_the_scenario_seed_and_reason() {
+        let mut report = rtk_harness::ScenarioResult {
+            id: "H-RCH-4".into(),
+            coverage: rtk_harness::Coverage::Rehearsed,
+            evidence: EvidenceStatus::Rehearsed,
+            checks: vec![("exchange".into(), true)],
+            missing: vec![],
+        };
+        report.record_check("platform refusal".into(), false);
+        let reason = rehearsal_failure(&report, 17);
+        assert!(reason.contains("H-RCH-4 seed 17") && reason.contains("platform refusal"));
+    }
 
     #[test]
     fn custodian_answers_are_not_discarded_after_the_plan() {

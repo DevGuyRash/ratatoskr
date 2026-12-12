@@ -235,11 +235,21 @@ pub(super) fn run(
             checks,
             now,
         )?;
-        let (swapped, permit) = swap(rng, class, || {
+        let started = swap(rng, class, || {
             store.commit_evidence(lease, &event, claim, now, CommitFault::None)?;
             machine.journal_result(event.dedup_key()?, JournalResult::DurableApplied)?;
             Ok(machine.start_call(&key, checks, now)?)
-        })?;
+        });
+        let (swapped, permit) = match started {
+            Ok(result) => result,
+            Err(error) => {
+                results.entry("H-FED-2").or_default().push(check(
+                    &format!("{class:?} mid-call swap failed ({error})"),
+                    false,
+                ));
+                continue;
+            }
+        };
         let persisted = store.applied(JournalKind::Evidence)?;
         let Some(row) = persisted.first() else {
             return Err(Error::Malformed);
