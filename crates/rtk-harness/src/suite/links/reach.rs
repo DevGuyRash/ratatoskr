@@ -40,7 +40,11 @@ pub(super) fn boxes(
     let link = provenance.link;
     let opened = linkbox::open(post, fragment, None, &cert, link)?;
     checks.push(check(
-        &format!("R2 {mode:?} L1 verifies creator and content digest before release"),
+        if mode == RetrievalMode::Repeatable {
+            crate::coverage::R2_REPEATABLE
+        } else {
+            "R2 Once L1 verifies creator and content digest before release"
+        },
         opened.content.as_slice() == b"snapshot"
             && opened.provenance.statement.content_digest == rtk_crypto::sha256(b"snapshot")
             && opened.provenance.verify(&cert.device_key).is_ok()
@@ -63,7 +67,7 @@ pub(super) fn boxes(
             rng,
         )?;
         checks.push(check(
-            "R2 L2 requires both factors and rejects hostile work factors",
+            crate::coverage::R2_PASSPHRASE,
             linkbox::open(&ciphertext, fragment, None, &cert, link).is_err()
                 && linkbox::open(&ciphertext, fragment, Some(&pass), &cert, link)?
                     .content
@@ -258,13 +262,22 @@ pub(super) async fn run(
     let url = PublicLinkUrl::new(rtk_net::Origin::parse("https://gateway.example")?, spec.id)?;
     let denied =
         rtk_net::NetworkPolicy::default().validate(url.destination()?, &[[10, 0, 0, 1].into()]);
-    checks.push(check("R0 locator and instructions give an upgrade path, truncated and cached pages grant nothing",
-        page.status()==200 && page.headers()["cache-control"]=="no-store" && String::from_utf8_lossy(page.body()).contains("rtk open")
-        && instructions.status()==200 && upgrade(instructions.body())
-        && instructions.body().get(..32).is_some_and(|short| !upgrade(short))
-        && fetch(Method::Get).await?.body()==instructions.body()
-        && store.inspect(locator.id).await?.redemptions()==0 && instructions.headers()["cache-control"]=="no-store"
-        && !pages::supports(ReachClass::R0,LinkLevel::L0,LinkVerb::Post)));
+    checks.push(check(
+        crate::coverage::R0_LOCATOR,
+        page.status() == 200
+            && page.headers()["cache-control"] == "no-store"
+            && String::from_utf8_lossy(page.body()).contains("rtk open")
+            && instructions.status() == 200
+            && upgrade(instructions.body())
+            && instructions
+                .body()
+                .get(..32)
+                .is_some_and(|short| !upgrade(short))
+            && fetch(Method::Get).await?.body() == instructions.body()
+            && store.inspect(locator.id).await?.redemptions() == 0
+            && instructions.headers()["cache-control"] == "no-store"
+            && !pages::supports(ReachClass::R0, LinkLevel::L0, LinkVerb::Post),
+    ));
     checks.push(check(
         "R0 loses no content to a stripped fragment and stops on domain refusal",
         OpenUrl::parse(url.as_str()).is_err() && denied.is_err(),
@@ -440,7 +453,7 @@ pub(super) async fn run(
             let retry = read(method, Some(header.as_str()), retry_lid).await?;
             let received = ok.body().get(..4).ok_or(Error::Malformed)?;
             checks.push(check(
-                "R1 detects truncation, retries repeatable reads and preserves once consumption",
+                crate::coverage::R1_GATEWAY,
                 serde_json::from_slice::<serde_json::Value>(received).is_err()
                     && serde_json::from_slice::<serde_json::Value>(ok.body())
                         .is_ok_and(|v| v["text"] == "gateway-only text")

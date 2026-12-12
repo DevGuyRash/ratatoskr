@@ -36,8 +36,25 @@ fn covering_array_reaches_every_registered_parameter_pair_without_claiming_execu
         ]
     );
     assert_eq!(
-        report.manifest.pairs.iter().filter(|p| p.covered).count(),
-        3
+        report
+            .manifest
+            .pairs
+            .iter()
+            .filter(|p| p.covered)
+            .map(|p| (p.first.as_str(), p.second.as_str()))
+            .collect::<std::collections::BTreeSet<_>>(),
+        [
+            ("journal.authority.first", "journal.evidence"),
+            ("journal.authority.first", "secret.budget.partitioned"),
+            ("journal.evidence", "secret.budget.partitioned"),
+            ("bridge.notify.fixed", "space.direct"),
+            ("secret.budget.partitioned", "secret.budget.sequenced"),
+            ("link.l0", "reach.r0"),
+            ("link.l1", "reach.r2"),
+            ("link.l2", "reach.r2"),
+            ("link.l3", "reach.r1"),
+        ]
+        .into()
     );
     assert!(report.manifest.signature.is_none());
     assert!(!report.observed_capabilities.is_empty());
@@ -69,7 +86,7 @@ proptest! {
 #[test]
 fn plans_do_not_grant_evidence_to_unobserved_capabilities() {
     let report = combination_report([9; 32], 3).unwrap();
-    for name in ["secret.budget.sequenced", "core.typed-outcomes"] {
+    for name in ["store.postgres.fenced", "core.typed-outcomes"] {
         let id = rtk_types::capabilities::lookup(name)
             .unwrap()
             .capability_id();
