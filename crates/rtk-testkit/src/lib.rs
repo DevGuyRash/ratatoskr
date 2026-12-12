@@ -25,8 +25,9 @@
 //!   next requests can fail before the effect or lose the answer after it.
 //! - [`WebhookSink`] ([`Reply`], [`Delivery`]): an HTTPS webhook sink that records deliveries
 //!   and can fail, delay, or respond slowly.
-//! - [`canary`]: planted values and scans of captures, files and streams; diagnostics contain
-//!   only canary indices, representations and offsets.
+//! - [`canary`] scans captures, streams, files and quiescent directories. Embedded base64 at
+//!   all alignments requires at least seven input bytes. Diagnostics contain only canary indices,
+//!   representations, offsets and file paths for directory scans.
 //! - [`FakeDns`] and [`s3`]: rebinding/mixed answers and authenticated conditional object writes.
 //! - [`destinations`]: echo/extraction, reflection-declaration violations and redirectors.
 //! - [`shortener`]: shlink create/lookup/list/edit/delete, author isolation and malicious redirects.
