@@ -1769,7 +1769,7 @@ fn operation_hint(command: &Command) -> OperationId {
     }
 }
 
-/// §23.3 NG-21. No simulated host can supply a live confinement or service receipt.
+/// Rehearse §23.3 class decisions. NG-21 still needs native service and confinement receipts.
 #[cfg(feature = "rehearse")]
 fn rehearse_platform_classes(report: &mut rtk_harness::ScenarioResult) {
     use rtk_types::{ControllerSeparation, CustodianClass};
@@ -1778,24 +1778,26 @@ fn rehearse_platform_classes(report: &mut rtk_harness::ScenarioResult) {
         Platform, classify,
     };
     for os in [Platform::Linux, Platform::MacOs, Platform::Windows] {
-        for install in [
-            InstallType::User,
-            InstallType::System,
-            InstallType::Container,
+        for (declared, detected) in [
+            (InstallType::User, false),
+            (InstallType::System, false),
+            (InstallType::Container, false),
+            (InstallType::System, true),
         ] {
             let mut host = HostProbe::unsupported(os);
-            host.container_detected = install == InstallType::Container;
+            host.container_detected = detected;
+            let install = if detected {
+                InstallType::Container
+            } else {
+                declared
+            };
             for remote in [false, true] {
                 for mediated in [false, true] {
                     for separate in [false, true] {
                         let startup = classify(
                             &host,
                             ClassContext {
-                                install: if host.container_detected {
-                                    InstallType::System
-                                } else {
-                                    install
-                                },
+                                install: declared,
                                 agent: if mediated {
                                     AgentPlacement::Mediated
                                 } else {
@@ -1814,17 +1816,40 @@ fn rehearse_platform_classes(report: &mut rtk_harness::ScenarioResult) {
                                 ..Default::default()
                             },
                         );
+                        let sc = if remote {
+                            CustodianClass::Sc1
+                        } else {
+                            CustodianClass::Sc3
+                        };
+                        let x = if mediated {
+                            EnforcementClass::X1
+                        } else {
+                            EnforcementClass::X0
+                        };
+                        let cc = if separate {
+                            ControllerSeparation::Cc1
+                        } else {
+                            ControllerSeparation::Cc3
+                        };
+                        // §12.6 sets the S2 floor by custody and enforcement only.
                         let s2 = startup.require_s2();
+                        let floor = if remote && mediated {
+                            s2.is_ok()
+                        } else {
+                            s2.is_err_and(|e| e.outcome() == Outcome::UnsupportedForRecipient)
+                        };
+                        let absent = startup
+                            .require_x2()
+                            .is_err_and(|e| e.outcome() == Outcome::CapabilityAbsent);
                         report.record_check(
-                            format!("{os:?} {install:?} remote={remote} mediated={mediated} separate={separate}"),
-                            startup.tier_one && startup.install == install
-                                && startup.sc.class == if remote { CustodianClass::Sc1 } else { CustodianClass::Sc3 }
-                                && startup.x.class == if mediated { EnforcementClass::X1 } else { EnforcementClass::X0 }
-                                && startup.cc.class == if separate { ControllerSeparation::Cc1 } else { ControllerSeparation::Cc3 }
-                                && startup.require_x2().is_err_and(|e| e.outcome() == Outcome::CapabilityAbsent)
-                                && if remote && mediated { s2.is_ok() } else {
-                                    s2.is_err_and(|e| e.outcome() == Outcome::UnsupportedForRecipient)
-                                },
+                            format!("{os:?} {declared:?} detected={detected} {sc:?} {x:?} {cc:?}"),
+                            startup.tier_one
+                                && startup.install == install
+                                && startup.sc.class == sc
+                                && startup.x.class == x
+                                && startup.cc.class == cc
+                                && absent
+                                && floor,
                         );
                     }
                 }
