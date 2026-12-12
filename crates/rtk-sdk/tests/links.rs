@@ -25,6 +25,7 @@ use rtk_testkit::TestCa;
 use rtk_types::{DurationMs, HasOutcome, LinkLevel, MessageRef, Outcome, SpaceId};
 
 struct World {
+    primary: SqlitePrimaryStore,
     pki: common::Pki,
     alice: Member,
     client: BrokerClient,
@@ -74,8 +75,9 @@ async fn broker_world(kind: PrincipalKind, custody: rtk_types::KeyCustody) -> Wo
     let ca = TestCa::new();
     let keys = BrokerKeys::from_seed(&[31; 32], "sdk-links-test").unwrap();
     let leases = Leases::single(keys.broker_id());
+    let primary = SqlitePrimaryStore::open(dir.path().join("primary.db")).unwrap();
     let broker = BrokerBuilder::new(
-        SqlitePrimaryStore::open(dir.path().join("primary.db")).unwrap(),
+        primary.clone(),
         SqliteJournalStore::open(dir.path().join("authority.db")).unwrap(),
         SqliteJournalStore::open(dir.path().join("evidence.db")).unwrap(),
         keys,
@@ -142,6 +144,7 @@ async fn broker_world(kind: PrincipalKind, custody: rtk_types::KeyCustody) -> Wo
     client.connected(WAIT).await.unwrap();
     client.register_endpoint_state().await.unwrap();
     World {
+        primary,
         pki,
         alice,
         client,
@@ -150,6 +153,74 @@ async fn broker_world(kind: PrincipalKind, custody: rtk_types::KeyCustody) -> Wo
         port,
         _dir: dir,
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deposed_sequencer_cannot_authorize_a_grant() {
+    use rtk_store::PrimaryStore;
+    let world = world().await;
+    let space = bare_space(&world).await;
+    let endpoint = &world.alice.endpoint;
+    common::eventually(endpoint, || async {
+        endpoint.space_info(space).await.unwrap().cursor.0 > 0
+    })
+    .await;
+    let rights = || [rtk_policy::Right::new("send").unwrap()].into();
+    let expiry = endpoint.now().saturating_add(DurationMs::from_mins(5));
+    let grant = || {
+        world.client.issue_grant(
+            space,
+            world.alice.principal,
+            endpoint.device_key(),
+            rights(),
+            expiry,
+            None,
+            None,
+        )
+    };
+    grant().await.unwrap();
+    let before = endpoint.grant_records(space).await.unwrap();
+    assert_eq!(before.len(), 1);
+    let stale = world
+        .client
+        .request::<_, rtk_broker::wire::Accepted>(
+            &rtk_broker::wire::GrantFence {
+                space,
+                applied: rtk_types::Seq(0),
+            },
+            WAIT,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(stale.outcome(), Outcome::PolicyInputStale);
+    world
+        .primary
+        .advance_generation(
+            space,
+            rtk_types::Generation(42),
+            rtk_proto::BrokerId([42; 32]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(grant().await.unwrap_err().outcome(), Outcome::Fenced);
+    assert_eq!(
+        endpoint
+            .issue_grant(
+                space,
+                world.alice.principal,
+                endpoint.device_key(),
+                rights(),
+                expiry,
+                None,
+                None
+            )
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::Fenced
+    );
+    assert_eq!(endpoint.grant_records(space).await.unwrap(), before);
+    shutdown(world).await;
 }
 
 async fn space_with_message(world: &World, text: &str) -> (SpaceId, MessageRef) {

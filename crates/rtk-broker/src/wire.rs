@@ -119,6 +119,8 @@ pub mod ops {
     pub const PRINCIPAL_STATUS: &str = "authority.principal-status";
     /// [`ConsentFilterSubmit`](super::ConsentFilterSubmit).
     pub const CONSENT_FILTER: &str = "authority.consent-filter";
+    /// [`GrantFence`](super::GrantFence).
+    pub const GRANT_FENCE: &str = "authority.grant-fence";
     /// [`AuthorityAck`](super::AuthorityAck).
     pub const AUTHORITY_ACK: &str = "authority.ack";
     /// [`PushRegister`](super::PushRegister).
@@ -783,6 +785,15 @@ frame_body!(ChildSend, caps::SIGNATURE_BINDING, ops::SEND_CHILD);
 frame_body!(RelayedSend, caps::SIGNATURE_BINDING, ops::SEND_RELAYED);
 frame_body!(PostDeliver, caps::SIGNATURE_BINDING, ops::POST_DELIVER);
 frame_body!(PushRegister, caps::SIGNATURE_BINDING, ops::PUSH_REGISTER);
+/// Check the issuer's applied position under the current writable space lease (§18.4).
+/// The issuer alone holds the grant payload, recipient and signing material.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantFence {
+    pub space: SpaceId,
+    pub applied: Seq,
+}
+frame_body!(GrantFence, AUTHORITY_CAP, ops::GRANT_FENCE);
+
 /// Bind the authenticated recipient to its notify registration before publication.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotifyDeclare {

@@ -147,6 +147,11 @@ pub(crate) enum Command {
         caller: Caller,
         reply: oneshot::Sender<BrokerResult<Recipient>>,
     },
+    GrantFence {
+        caller: Caller,
+        applied: Seq,
+        reply: oneshot::Sender<BrokerResult<()>>,
+    },
     /// A member's rights under the space's policy (a non-member gets the uniform not-found).
     Rights {
         caller: Caller,
@@ -470,6 +475,7 @@ fn refuse(command: Command, error: BrokerError) {
         Command::Exists { reply } => drop(reply.send(false)),
         Command::Subscribe { reply, .. } => drop(reply.send(Err(error))),
         Command::Member { reply, .. } => drop(reply.send(Err(error))),
+        Command::GrantFence { reply, .. } => drop(reply.send(Err(error))),
         Command::Rights { reply, .. } => drop(reply.send(Err(error))),
         Command::Receipts { reply, .. } => drop(reply.send(Err(error))),
         Command::Policy { reply, .. }
@@ -932,6 +938,7 @@ where
             | Command::Commit { caller, .. }
             | Command::Subscribe { caller, .. }
             | Command::Member { caller, .. }
+            | Command::GrantFence { caller, .. }
             | Command::Rights { caller, .. }
             | Command::Receipts { caller, .. }
             | Command::Policy { caller, .. }
@@ -1115,6 +1122,14 @@ where
                     principal: entry.principal,
                     joined_at: entry.joined_at,
                 }));
+            }
+            Command::GrantFence {
+                caller,
+                applied,
+                reply,
+            } => {
+                let result = self.grant_fence(caller, applied).await;
+                let _ = reply.send(self.fenced(result).await);
             }
             Command::Rights { caller, reply } => {
                 let _ = reply.send(
@@ -1534,6 +1549,17 @@ where
             space: self.space,
             generation: lease.generation,
         })
+    }
+
+    async fn grant_fence(&mut self, caller: Caller, applied: Seq) -> BrokerResult<()> {
+        self.member_write(&caller).await?;
+        let lease = self.writable().await?;
+        let mut tx = self.begin(lease).await?;
+        let state = self.sync(&mut tx).await?;
+        self.member(&caller)?;
+        self.machine(lease, state.next_seq)?.check_grant(applied)?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Accept, deduplicate, schedule and fan out one application message (§10.1, §6.4).

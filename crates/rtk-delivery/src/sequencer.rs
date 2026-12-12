@@ -247,6 +247,18 @@ impl Sequencer {
     pub fn set_quorum(&mut self, quorum: QuorumStatus) {
         self.quorum = quorum;
     }
+    /// A grant must reflect every sequenced authority change. A disconnected
+    /// minority cannot validate one even when its local cursor looks current (§18.4).
+    pub fn check_grant(&self, applied: Seq) -> Result<()> {
+        if self.quorum != QuorumStatus::Established {
+            return Err(Outcome::Fenced.into());
+        }
+        if applied.0.checked_add(1) != Some(self.next_seq.0) {
+            return Err(Outcome::PolicyInputStale.into());
+        }
+        Ok(())
+    }
+
     /// Scheduling is part of the same acceptance state transition as deduplication.
     pub fn scheduled(&self) -> impl Iterator<Item = (&Seq, &SendKey)> {
         self.schedule.iter()

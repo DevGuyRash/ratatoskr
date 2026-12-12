@@ -2005,6 +2005,24 @@ where
                 &wire::ApprovalConsumptionStatus { consumed },
             )?])
         }
+        (AUTHORITY_CAP, wire::ops::GRANT_FENCE) => {
+            let query: wire::GrantFence = frame.open()?;
+            ask_session(session, retry, handle(shared, query.space), |reply| {
+                Command::GrantFence {
+                    caller,
+                    applied: query.applied,
+                    reply,
+                }
+            })
+            .await?;
+            Ok(vec![Frame::wrap(
+                0,
+                &wire::Accepted {
+                    seq: Some(query.applied),
+                    data: None,
+                },
+            )?])
+        }
         (AUTHORITY_CAP, wire::ops::NOTIFY_DECLARE) => {
             let input: wire::NotifyDeclare = frame.open()?;
             // This mutating RPC reaches only an applied, writable authority scope. Current
@@ -2413,6 +2431,7 @@ where
         (AUTHORITY_CAP, wire::ops::NOTIFY_DECLARE) => {
             frame.open::<wire::NotifyDeclare>().ok()?.space
         }
+        (AUTHORITY_CAP, wire::ops::GRANT_FENCE) => frame.open::<wire::GrantFence>().ok()?.space,
         (AUTHORITY_CAP, wire::ops::NOTIFY_REMOVE) => frame.open::<wire::NotifyRemove>().ok()?.space,
         (AUTHORITY_CAP, wire::ops::NOTIFY_GET) => frame.open::<wire::NotifyGet>().ok()?.space,
         (AUTHORITY_CAP, wire::ops::AUTHORITY_HEADS) => {

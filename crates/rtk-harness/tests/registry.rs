@@ -37,21 +37,21 @@ fn standing_rehearsals_cover_the_crash_and_restore_axes_and_admission_rules() {
     let report = run_scenarios(17).unwrap();
     for (id, expected) in [
         (
+            "H-CNT-2",
+            &[
+                "timed-out",
+                "minority fences grants",
+                "minority fences new claims",
+                "cannot renew",
+            ][..],
+        ),
+        (
             "H-LNK-10",
             &[
                 "initial exposes",
                 "reply exposes",
                 "distinct random Message-ID",
                 "encrypted payload",
-            ][..],
-        ),
-        (
-            "H-FED-1",
-            &[
-                "only one disjoint partition",
-                "anchored queue",
-                "E1 revalidation",
-                "E3 is outcome-unknown",
             ][..],
         ),
         (

@@ -501,7 +501,7 @@ pub(crate) fn retention_envelope(
 }
 
 const BROKER_GENERATION: &str = "native-broker-generation";
-fn broker_generation(tx: &Tx<'_>, space: SpaceId) -> Result<Option<Generation>> {
+pub(crate) fn broker_generation(tx: &Tx<'_>, space: SpaceId) -> Result<Option<Generation>> {
     let policy = tx.get::<rtk_broker::SpacePolicy>("native-broker-policy", space.as_bytes())?;
     let joined = tx.get::<Generation>(BROKER_GENERATION, space.as_bytes())?;
     Ok(policy.map(|p| p.generation).into_iter().chain(joined).max())

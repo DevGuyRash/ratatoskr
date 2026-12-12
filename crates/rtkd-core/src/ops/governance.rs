@@ -230,7 +230,8 @@ pub(super) async fn dispatch(
                     .map_err(domain)?
             };
             let capability = endpoint
-                .endpoint()
+                .sequencer()
+                .await?
                 .issue_grant(
                     input.space,
                     input.principal,

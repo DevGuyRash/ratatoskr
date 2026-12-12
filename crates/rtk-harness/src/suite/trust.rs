@@ -288,6 +288,11 @@ fn partition(
             && seq.scheduled().count() == 3,
     ));
     let pending = seq.accept(now, send(4))?;
+    checks.push(check(
+        "a grant requires an up-to-date issuer",
+        seq.check_grant(Seq(3)).is_ok()
+            && refused(seq.check_grant(Seq(2)), Outcome::PolicyInputStale),
+    ));
     let mut claims = ClaimCoordinator::anycast(request(), BTreeSet::from([d(1)]))?;
     let lost = view.succeed(statement, &votes[..1], policy);
     checks.push(check(
@@ -296,6 +301,10 @@ fn partition(
     ));
     seq.set_quorum(QuorumStatus::Lost);
     claims.set_quorum(QuorumStatus::Lost);
+    checks.push(check(
+        "minority fences grants even for a current issuer",
+        refused(seq.check_grant(Seq(3)), Outcome::Fenced),
+    ));
     checks.push(check(
         "minority fences new claims, sends and uncommitted writes",
         refused(

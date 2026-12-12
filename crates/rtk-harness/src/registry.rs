@@ -210,10 +210,8 @@ fn missing(id: &str) -> &'static [&'static str] {
         "H-EFF-6" => &[
             "The bridge owner must issue platform deletion and render deletion requested, advisory",
         ],
-        "H-FED-1" | "H-LNK-10" => &[],
-        "H-CNT-2" => {
-            &["The endpoint grant issuer still needs to observe loss of the sequencer lease"]
-        }
+        "H-LNK-10" | "H-CNT-2" => &[],
+        "H-FED-1" => &["Successor retries must enforce reconciliation after the anchor"],
         "H-CNT-4" => &["Adapter activation completion and live W4 runtime measurements"],
         "H-REST-6" => {
             &["Real PostgreSQL synchronous and asynchronous standby failover is rtk-e2e evidence"]
