@@ -13,7 +13,7 @@ use rtk_mls::{ApprovedProfiles, Provider, RustCrypto};
 use rtk_policy::OperationRegistry;
 use rtk_proto::{Admitter, DeviceCertificate, PrincipalCredential, Signed};
 use rtk_store::EndpointStore;
-use rtk_types::{CapabilityId, DeviceId, Outcome, PrincipalId, SpaceId, Timestamp};
+use rtk_types::{CapabilityId, DeviceId, HasOutcome, Outcome, PrincipalId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
@@ -177,6 +177,30 @@ pub(crate) struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
+    /// Isolate each independent recovery item. Snapshot keys before modifying rows
+    /// so a failed decode or write cannot undo other work or skip the next key.
+    pub(crate) fn recover_records(
+        &mut self,
+        kind: &'static str,
+        mut recover: impl FnMut(&mut Self, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let keys = self
+            .tx
+            .raw()
+            .prepare("SELECT key FROM sdk_records WHERE kind=?1 ORDER BY key")?
+            .query_map([kind], |row| row.get::<_, Vec<u8>>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for key in keys {
+            self.tx.raw().execute_batch("SAVEPOINT recover_record")?;
+            if let Err(error) = recover(self, &key) {
+                self.tx.raw().execute_batch("ROLLBACK TO recover_record")?;
+                tracing::warn!(kind, outcome = %error.outcome(), "endpoint record remains held");
+            }
+            self.tx.raw().execute_batch("RELEASE recover_record")?;
+        }
+        Ok(())
+    }
+
     /// The installed identity, or `not-admitted` before enrollment completes.
     pub fn identity(&self) -> Result<Identity> {
         self.tx
