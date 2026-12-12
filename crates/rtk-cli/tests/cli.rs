@@ -107,19 +107,38 @@ fn missing_api_token_matches_mcp_policy_denial() {
     assert_eq!(value["reply"]["outcome"], "policy-denied");
 }
 
+#[cfg(feature = "rehearse")]
 #[test]
-fn rehearsal_failure_reports_seed_and_missing_prerequisite() {
-    let binary = rtk_testkit::bin_path("rtk-cli", "rtk");
-    let output = Command::new(binary)
-        .args(["--json", "rehearse", "--scenario", "H-CNT-2", "--seed", "1"])
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1));
+fn rehearsal_reports_all_102_passes_for_the_requested_seed() {
+    let home = tempfile::tempdir().unwrap();
+    let run = |scenario: &str| {
+        Command::new(env!("CARGO_BIN_EXE_rtk"))
+            .arg("--state-dir")
+            .arg(home.path())
+            .args(["--json", "rehearse", "--scenario", scenario, "--seed", "1"])
+            .output()
+            .unwrap()
+    };
+    let output = run("all");
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(value["reply"]["outcome"], "failed");
-    let reason = value["reply"]["reason"].as_str().unwrap();
-    assert!(reason.contains("H-CNT-2 seed 1"));
-    assert!(reason.contains("Federation coordinator"));
+    assert!(output.status.success(), "{value}");
+    let result = &value["reply"]["result"];
+    assert_eq!(result["passed"], true);
+    let rows = result["scenarios"].as_array().unwrap();
+    assert_eq!(rows.len(), 102);
+    assert!(
+        rows.iter()
+            .all(|r| r["passed"] == true && r["seed"] == 1 && r["outcome"].is_null())
+    );
+    assert!(
+        rows.iter()
+            .map(|r| r["scenario"].as_str().unwrap())
+            .eq(rtk_harness::scenario_registry().iter().copied())
+    );
+    let unknown = run("H-UNKNOWN-1");
+    assert!(!unknown.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&unknown.stdout).unwrap();
+    assert_eq!(value["reply"]["outcome"], "not-found");
 }
 
 #[test]

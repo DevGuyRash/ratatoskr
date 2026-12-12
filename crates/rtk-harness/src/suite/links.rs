@@ -169,7 +169,8 @@ pub(super) async fn run(
             admission_key: None,
         };
         if n == 1 {
-            reach::run(
+            // Keep the gateway and drop-box futures off the caller's worker stack.
+            Box::pin(reach::run(
                 results.entry("H-RCH-1").or_default(),
                 rng,
                 signer,
@@ -177,7 +178,7 @@ pub(super) async fn run(
                 &broker,
                 &facts,
                 spec.clone(),
-            )
+            ))
             .await?;
         }
         let plan = prepare(spec, &authority, now, &registry)?;

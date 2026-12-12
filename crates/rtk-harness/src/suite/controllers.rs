@@ -325,7 +325,7 @@ fn separation(
             .err()
             .and_then(|err| match err {
                 rtk_identity::IdentityError::CeremonyRequired { proposal } => {
-                    Some(Reply::<()>::ceremony(proposal))
+                    Some(Reply::<rtk_api::dto::Committed>::ceremony(proposal))
                 }
                 _ => None,
             })
@@ -346,12 +346,24 @@ fn separation(
     )?;
     let confirm = |mode| rtk_sdk::verify_confirmation(&proposal, &shell, devices, mode, now);
     let labeled = confirm(Separation::Labeled)? == CeremonyLabel::WithoutSeparatedConfirmation;
+    use rtk_api::Operation;
+    let response = rtk_api::ops::ConsentLoosen::response(reply).map_err(|_| Error::Malformed)?;
+    let mut separated = shell.statement.clone();
+    separated.channel = CeremonyChannel::SeparateDevice;
+    let confirmed = Signed::sign(separated, agent)?;
     results.insert("H-RCH-3",vec![
+        check("signed separated confirmation succeeds only before expiry",
+            rtk_sdk::verify_confirmation(&proposal,&confirmed,devices,Separation::Required,now)?==CeremonyLabel::Separated &&
+            refused(rtk_sdk::verify_confirmation(&proposal,&confirmed,devices,Separation::Required,expires),Outcome::PolicyDenied)),
         check("API without a confirmation returns ceremony-required and the original proposal ID",
-            matches!(reply,Reply::Reported{outcome: Outcome::CeremonyRequired,proposal_id:Some(id),..} if id==proposal.id)),
+            matches!(response.reply,Reply::Reported{outcome: Outcome::CeremonyRequired,proposal_id:Some(id),..} if id==proposal.id)),
         check("a shared pseudo-terminal is labeled without a separated confirmation", labeled),
     ]);
     let checks = results.entry("H-RPL-10").or_default();
+    checks.push(check(
+        "agent device key cannot sign a controller consent loosening",
+        device_denied,
+    ));
     for class in [Cc1, Cc2, Cc3] {
         let member = MemberDeclaration {
             controller_separation: class,
@@ -373,8 +385,8 @@ fn separation(
             refused(confirm(Separation::Required), Outcome::SeparationRequired)
         };
         checks.push(check(
-            &format!("{class:?} device cannot sign controller consent and separation floors hold"),
-            device_denied && floors && shell_gate,
+            &format!("{class:?} applies channel and consent separation floors"),
+            floors && shell_gate,
         ));
     }
     Ok(())

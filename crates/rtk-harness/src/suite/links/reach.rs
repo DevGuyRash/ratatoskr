@@ -221,13 +221,36 @@ pub(super) async fn run(
     let receiver = age::x25519::Identity::generate();
     let uri = http::Uri::from_static("/r/opaque");
     let page = pages::serve_locator(&http::Method::GET, &uri).ok_or(Error::Malformed)?;
-    let instructions = pages::Instructions {
-        level: LinkLevel::L0,
-        verb: LinkVerb::View,
-        mode: RetrievalMode::Repeatable,
-        admission_key: Some(rtk_crypto::X25519Secret::generate(rng).public_key()),
-    }
-    .render();
+    let mut locator = spec.clone();
+    locator.id = new_link_id(rng);
+    locator.level = LinkLevel::L0;
+    locator.mode = None;
+    locator.ledger = rtk_links::machine::handle_ledger(locator.id);
+    locator.admission_key = Some(rtk_crypto::X25519Secret::generate(rng).public_key());
+    let plan = prepare(locator.clone(), &authority, now, &registry)?;
+    let create =
+        NewLink::new(plan.activate_handle()?, None, None)?.into_handle_request(vec![1], signer)?;
+    store
+        .create_handle(create, certificate(signer, now), &broker.compute)
+        .await?;
+    let mut public_facts = facts.clone();
+    public_facts.admission_key = locator.admission_key;
+    let fetch = async |method| {
+        store
+            .serve(
+                ServeRequest {
+                    link: locator.id,
+                    method,
+                    authorization: None,
+                    gateway: None,
+                    ip: IpClass::Public,
+                },
+                ready(Ok(public_facts.clone())),
+                broker,
+            )
+            .await
+    };
+    let instructions = fetch(Method::Get).await?;
     let upgrade = |bytes: &[u8]| {
         std::str::from_utf8(bytes)
             .is_ok_and(|t| t.contains("header-capable HTTP tool") && t.contains("Once needs POST."))
@@ -237,7 +260,10 @@ pub(super) async fn run(
         rtk_net::NetworkPolicy::default().validate(url.destination()?, &[[10, 0, 0, 1].into()]);
     checks.push(check("R0 locator and instructions give an upgrade path, truncated and cached pages grant nothing",
         page.status()==200 && page.headers()["cache-control"]=="no-store" && String::from_utf8_lossy(page.body()).contains("rtk open")
-        && upgrade(instructions.body()) && !upgrade(&instructions.body()[..32]) && instructions.headers()["cache-control"]=="no-store"
+        && instructions.status()==200 && upgrade(instructions.body())
+        && instructions.body().get(..32).is_some_and(|short| !upgrade(short))
+        && fetch(Method::Get).await?.body()==instructions.body()
+        && store.inspect(locator.id).await?.redemptions()==0 && instructions.headers()["cache-control"]=="no-store"
         && !pages::supports(ReachClass::R0,LinkLevel::L0,LinkVerb::Post)));
     checks.push(check(
         "R0 loses no content to a stripped fragment and stops on domain refusal",
@@ -340,7 +366,7 @@ pub(super) async fn run(
         )?;
         if verb == LinkVerb::View {
             let lid = LedgerId([n + 60; 16]);
-            let body = Zeroizing::new(b"gateway-only text".to_vec());
+            let body = Zeroizing::new(br#"{"text":"gateway-only text"}"#.to_vec());
             let intent = GatewayRead::disclosure_event(
                 &decl,
                 &body,
@@ -414,7 +440,9 @@ pub(super) async fn run(
             let received = ok.body().get(..4).ok_or(Error::Malformed)?;
             checks.push(check(
                 "R1 detects truncation, retries repeatable reads and preserves once consumption",
-                received.len() < body.len()
+                serde_json::from_slice::<serde_json::Value>(received).is_err()
+                    && serde_json::from_slice::<serde_json::Value>(ok.body())
+                        .is_ok_and(|v| v["text"] == "gateway-only text")
                     && if once {
                         retry.status() == 404 && store.inspect(link).await?.redemptions() == 1
                     } else {
@@ -433,9 +461,12 @@ pub(super) async fn run(
                 invalid.status()==404 && ok.body().as_slice()==body.as_slice()
                 && duplicate.status()==404 && rejected.is_err_and(|e| !format!("{e:?}").contains(header.trim_start_matches("Bearer ")))));
         } else {
-            for (i, content) in [b"post".as_slice(), b"reply".as_slice()]
-                .into_iter()
-                .enumerate()
+            for (i, content) in [
+                br#"{"id":1,"text":"post"}"#.as_slice(),
+                br#"{"id":2,"reply_to":1,"text":"reply"}"#.as_slice(),
+            ]
+            .into_iter()
+            .enumerate()
             {
                 let deposit = dropbox::Deposit::seal_external(&decl, content)?;
                 let request_id = RequestId::from_bytes([40 + i as u8; 16]);

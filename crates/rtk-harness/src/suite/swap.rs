@@ -8,7 +8,11 @@ use rtk_types::{
 };
 use rtk_wasm::*;
 
-fn swap(rng: &mut SeededRng, class: EffectClass) -> std::result::Result<bool, Error> {
+fn swap(
+    rng: &mut SeededRng,
+    class: EffectClass,
+    start: impl FnOnce() -> std::result::Result<rtk_delivery::CallPermit, Error>,
+) -> std::result::Result<(bool, rtk_delivery::CallPermit), Error> {
     let id = RegistrationId::from_bytes([4; 16]);
     let signer = SigningKey::generate(rng, KeyClass::ReleaseSigner);
     let scope = InvocationScope {
@@ -156,18 +160,22 @@ fn swap(rng: &mut SeededRng, class: EffectClass) -> std::result::Result<bool, Er
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
+    // Start the external attempt only while this guest is outstanding.
+    let permit = if seen { start() } else { Err(Error::Worker) };
     let change = instance.hot_swap(new, next, None, DurationMs::ZERO);
     let interrupted = thread.join().map_err(|_| Error::Worker)?;
     let change = change?;
-    Ok(seen
-        && interrupted.is_err()
-        && change.generation == Generation(2)
-        && matches!(change.status, SwapStatus::Activated)
-        && change.old_generation == Generation(1)
-        && refused(
-            instance.invoke(scope, InvocationInput::Empty),
-            Outcome::Fenced,
-        ))
+    Ok((
+        matches!(interrupted, Err(rtk_wasm::Error::Cancelled))
+            && change.generation == Generation(2)
+            && matches!(change.status, SwapStatus::Activated)
+            && change.old_generation == Generation(1)
+            && refused(
+                instance.invoke(scope, InvocationInput::Empty),
+                Outcome::Fenced,
+            ),
+        permit?,
+    ))
 }
 
 pub(super) fn run(
@@ -227,12 +235,11 @@ pub(super) fn run(
             checks,
             now,
         )?;
-        store.commit_evidence(lease, &event, claim, now, CommitFault::None)?;
-        machine.journal_result(event.dedup_key()?, JournalResult::DurableApplied)?;
-        let permit = machine.start_call(&key, checks, now)?;
-        // The endpoint-only guest has no egress. The driver owns the external
-        // attempt and holds its call permit across interruption of the guest.
-        let swapped = swap(rng, class)?;
+        let (swapped, permit) = swap(rng, class, || {
+            store.commit_evidence(lease, &event, claim, now, CommitFault::None)?;
+            machine.journal_result(event.dedup_key()?, JournalResult::DurableApplied)?;
+            Ok(machine.start_call(&key, checks, now)?)
+        })?;
         let persisted = store.applied(JournalKind::Evidence)?;
         let Some(row) = persisted.first() else {
             return Err(Error::Malformed);
@@ -257,6 +264,7 @@ pub(super) fn run(
             &format!("{class:?} signed attempt survives swap for lookup or reconciliation"),
             persisted.len() == 1
                 && saved.record() == &record
+                && saved.record().statement.attempt_id == permit.attempt_id
                 && action
                     == if class == EffectClass::E2 {
                         RecoveryAction::Lookup(permit.ext_key)

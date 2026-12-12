@@ -1732,7 +1732,7 @@ fn rehearse(args: &RehearseArgs, json_mode: bool) -> i32 {
                 use rtkd_core::platform::{HostProbe, Platform, classify};
                 for os in [Platform::Linux, Platform::MacOs, Platform::Windows] {
                     let startup = classify(&HostProbe::unsupported(os), Default::default());
-                    report.checks.push((
+                    report.record_check(
                         format!("{os:?} without evidence refuses unavailable confinement and S2"),
                         startup.tier_one
                             && startup
@@ -1741,7 +1741,7 @@ fn rehearse(args: &RehearseArgs, json_mode: bool) -> i32 {
                             && startup
                                 .require_s2()
                                 .is_err_and(|e| e.outcome() == Outcome::UnsupportedForRecipient),
-                    ));
+                    );
                 }
             }
             if report.id == "H-SEC-10" {
@@ -1753,10 +1753,10 @@ fn rehearse(args: &RehearseArgs, json_mode: bool) -> i32 {
                 ]
                 .into_iter()
                 .all(|args| Cli::try_parse_from(args).is_err());
-                report.checks.push((
+                report.record_check(
                     "CLI accepts metadata and rejects positional and named secret values".into(),
                     accepts_metadata && denied,
-                ));
+                );
             }
             if args.scenario != "all" && report.id != args.scenario {
                 continue;

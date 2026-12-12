@@ -1,35 +1,39 @@
 use rtk_harness::{Coverage, run_scenarios, scenario_registry};
 use rtk_types::EvidenceStatus;
 #[test]
-fn every_scenario_has_execution_results_or_explicit_missing_owners() {
+fn all_102_standing_scenarios_execute_and_pass() {
     let report = run_scenarios(19).unwrap();
-    assert_eq!(report.len(), scenario_registry().len());
+    assert_eq!(report.len(), 102);
     assert!(
         report
             .iter()
-            .filter(|r| r.coverage == Coverage::Rehearsed)
-            .count()
-            >= 15
+            .map(|r| r.id.as_str())
+            .eq(scenario_registry().iter().copied())
     );
-    for result in report {
-        assert!(
-            result.checks.iter().all(|(_, ok)| *ok),
+    for result in &report {
+        assert_eq!(
+            result.coverage,
+            Coverage::Rehearsed,
             "{} {:?}",
             result.id,
             result.checks
         );
-        match result.coverage {
-            Coverage::Rehearsed => {
-                assert!(result.missing.is_empty());
-                assert_eq!(result.evidence, EvidenceStatus::Rehearsed);
-                assert!(!result.checks.is_empty());
-            }
-            Coverage::Partial | Coverage::NotRun => {
-                assert!(!result.missing.is_empty());
-                assert_ne!(result.evidence, EvidenceStatus::Rehearsed);
-            }
-        }
+        assert_eq!(result.evidence, EvidenceStatus::Rehearsed);
+        assert!(result.missing.is_empty());
+        assert!(!result.checks.is_empty());
+        assert!(
+            result
+                .checks
+                .iter()
+                .all(|(name, ok)| !name.is_empty() && *ok)
+        );
     }
+    let mut failed = report[0].clone();
+    failed.record_check("failed surface check".into(), false);
+    failed.record_check("later passing surface check".into(), true);
+    assert_eq!(failed.coverage, Coverage::Partial);
+    assert_eq!(failed.evidence, EvidenceStatus::ImplementedUnproven);
+    assert_eq!(failed.missing.len(), 1);
 }
 
 #[test]

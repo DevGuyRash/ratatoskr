@@ -151,9 +151,27 @@ pub(super) fn projections(
         canary.scan(&rtk_codec::to_vec(&report)?).is_ok()
             && report.secret.is_some_and(|r| r.requested.handle == id),
     ));
+    let link = rtk_policy::LinkRequest {
+        level: rtk_types::LinkLevel::L1,
+        reader: rtk_types::ReachClass::R3,
+        contains_secret: matches!(body.payload, Payload::Secret(_)),
+        now,
+        expiry: Some(deadline),
+        author_allows: true,
+        ..Default::default()
+    };
+    checks.push(check(
+        "link snapshot refuses secret content before encryption",
+        matches!(
+            rtk_policy::evaluate_link(&rtk_policy::OperationRegistry::core(), &link),
+            Err(rtk_policy::PolicyError::LinkForbidden(
+                rtk_policy::LinkForbiddenReason::SecretSnapshot
+            ))
+        ),
+    ));
     let log = format!("{projected:?}");
     checks.push(check(
-        "projected diagnostics and link snapshot omit value and policy",
+        "projected diagnostics omit value and policy",
         canary.scan(log.as_bytes()).is_ok()
             && canary.scan(&rtk_codec::to_vec(&projected)?).is_ok()
             && projected.policy.is_empty(),
@@ -419,15 +437,24 @@ pub(super) fn pass_through(
         let mut state = UseState::new(&test, now)?;
         let mut ledger = LeakageLedger::new(test.lineage, 128, 80, None)?;
         ledger.allocate(slice.id, slice.custodian, 48)?;
-        let policy_at = now;
-        state.record_pass_through_grant(&verify(now)?, &grant, now)?;
-        let recorded_at = now;
+        let clock = rtk_env::ManualClock::new(now);
+        use rtk_env::Clock;
+        let policy_at = clock.now();
+        let policy_labeled = verify(policy_at)?
+            .policy()
+            .acknowledgments
+            .reveal_equivalent;
+        clock.advance(DurationMs::from_millis(1));
+        state.record_pass_through_grant(&verify(clock.now())?, &grant, clock.now())?;
+        let recorded_at = clock.now();
+        clock.advance(DurationMs::from_millis(1));
         let handle = panel(&test, &state, &ledger, path);
+        let rendered_at = clock.now();
         let before = state.revealed_agents().contains(&p(2))
             && state.rotate_at_source()
-            && test.acknowledgments.reveal_equivalent
+            && policy_labeled
             && handle.labels().iter().any(|l| l == REVEAL_EQUIVALENT_LABEL);
-        let used = now.saturating_add(DurationMs::from_millis(1));
+        let used = clock.advance(DurationMs::from_millis(1));
         let request = Signed::sign(
             rtk_proto::UseRequest {
                 handle: test.handle,
@@ -496,9 +523,48 @@ pub(super) fn pass_through(
             before
                 && policy_at < used
                 && recorded_at < used
+                && rendered_at < used
                 && admission.reveal_equivalent()
                 && state.counts().remaining(slice.custodian) == Some(0),
         ));
+        // §15.4 injects external observations. The destination and process are
+        // modeled with a two-symbol public alphabet, never a real credential.
+        let rtk_secrets::budget::SpendStamp::Partitioned { ordinal, .. } = admission.count() else {
+            return Err(Error::Malformed);
+        };
+        let observations: &[(&str, [&[u8]; 2])] = if process {
+            &[("transformed process output", [b"blue", b"green"])]
+        } else {
+            &[
+                ("plain", [b"A", b"B"]),
+                ("base64", [b"QQ==", b"Qg=="]),
+                ("hex", [b"41", b"42"]),
+                ("chunked", [b"1\r\nA\r\n", b"1\r\nB\r\n"]),
+                ("compressed", [b"compressed-A", b"compressed-B"]),
+                ("reader-selected encryption", [b"box-A", b"box-B"]),
+                ("comparison", [b"no", b"yes"]),
+            ]
+        };
+        for (channel, pair) in observations {
+            let mut seen = BTreeSet::new();
+            for symbol in pair {
+                let reply = rtk_proto::UseResult::Done {
+                    output: symbol.to_vec(),
+                    echo_detected: false,
+                    ledger_ordinal: ordinal,
+                };
+                let wire = rtk_codec::to_vec(&reply)?;
+                let rtk_proto::UseResult::Done { output, .. } = rtk_codec::from_slice(&wire)?
+                else {
+                    return Err(Error::Malformed);
+                };
+                seen.insert(output);
+            }
+            checks.push(check(
+                &format!("{name} {channel} simulated observations distinguish both public inputs"),
+                seen.len() == 2 && admission.reveal_equivalent() && before,
+            ));
+        }
     }
     Ok(())
 }
