@@ -1769,6 +1769,70 @@ fn operation_hint(command: &Command) -> OperationId {
     }
 }
 
+/// §23.3 NG-21. No simulated host can supply a live confinement or service receipt.
+#[cfg(feature = "rehearse")]
+fn rehearse_platform_classes(report: &mut rtk_harness::ScenarioResult) {
+    use rtk_types::{ControllerSeparation, CustodianClass};
+    use rtkd_core::platform::{
+        AgentPlacement, ClassContext, ControllerLocation, Custody, HostProbe, InstallType,
+        Platform, classify,
+    };
+    for os in [Platform::Linux, Platform::MacOs, Platform::Windows] {
+        for install in [
+            InstallType::User,
+            InstallType::System,
+            InstallType::Container,
+        ] {
+            let mut host = HostProbe::unsupported(os);
+            host.container_detected = install == InstallType::Container;
+            for remote in [false, true] {
+                for mediated in [false, true] {
+                    for separate in [false, true] {
+                        let startup = classify(
+                            &host,
+                            ClassContext {
+                                install: if host.container_detected {
+                                    InstallType::System
+                                } else {
+                                    install
+                                },
+                                agent: if mediated {
+                                    AgentPlacement::Mediated
+                                } else {
+                                    AgentPlacement::Unmediated
+                                },
+                                custody: if remote {
+                                    Custody::RemoteUseApi
+                                } else {
+                                    Custody::Local
+                                },
+                                controller: if separate {
+                                    ControllerLocation::SeparateDeviceOrService
+                                } else {
+                                    ControllerLocation::Reachable
+                                },
+                                ..Default::default()
+                            },
+                        );
+                        let s2 = startup.require_s2();
+                        report.record_check(
+                            format!("{os:?} {install:?} remote={remote} mediated={mediated} separate={separate}"),
+                            startup.tier_one && startup.install == install
+                                && startup.sc.class == if remote { CustodianClass::Sc1 } else { CustodianClass::Sc3 }
+                                && startup.x.class == if mediated { EnforcementClass::X1 } else { EnforcementClass::X0 }
+                                && startup.cc.class == if separate { ControllerSeparation::Cc1 } else { ControllerSeparation::Cc3 }
+                                && startup.require_x2().is_err_and(|e| e.outcome() == Outcome::CapabilityAbsent)
+                                && if remote && mediated { s2.is_ok() } else {
+                                    s2.is_err_and(|e| e.outcome() == Outcome::UnsupportedForRecipient)
+                                },
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(feature = "rehearse")]
 fn rehearsal_failure(report: &rtk_harness::ScenarioResult, seed: u64) -> String {
     let reason = if report.missing.is_empty() {
@@ -1808,20 +1872,7 @@ fn rehearse(args: &RehearseArgs, json_mode: bool) -> i32 {
         };
         for mut report in reports {
             if report.id == "H-RCH-4" {
-                use rtkd_core::platform::{HostProbe, Platform, classify};
-                for os in [Platform::Linux, Platform::MacOs, Platform::Windows] {
-                    let startup = classify(&HostProbe::unsupported(os), Default::default());
-                    report.record_check(
-                        format!("{os:?} without evidence refuses unavailable confinement and S2"),
-                        startup.tier_one
-                            && startup
-                                .require_x2()
-                                .is_err_and(|e| e.outcome() == Outcome::CapabilityAbsent)
-                            && startup
-                                .require_s2()
-                                .is_err_and(|e| e.outcome() == Outcome::UnsupportedForRecipient),
-                    );
-                }
+                rehearse_platform_classes(&mut report);
             }
             if report.id == "H-SEC-10" {
                 let accepts_metadata =
