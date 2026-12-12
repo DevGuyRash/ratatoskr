@@ -139,7 +139,7 @@ pub(crate) const DISCLOSURE_RESTORE: &str =
 /// Record only joint observations from a single execution. The manifest is unsigned
 /// input to the evidence publisher, never a release attestation.
 pub fn combination_report(build_hash: [u8; 32], seed: u64) -> Result<CombinationRun, Error> {
-    let configuration = "rtk-harness: SQLite rehearsal with simulated journals, custody and destinations; PostgreSQL unproven";
+    let configuration = "rtk-harness canonical and standing rehearsals with SQLite, simulated services and local fixtures. PostgreSQL unproven";
     let manifest = EvidenceManifest::new(build_hash, configuration);
     let planned_rows = covering_array(&manifest.parameter_partitions)?;
     let schedule = FaultSchedule {
@@ -177,7 +177,7 @@ pub fn combination_report(build_hash: [u8; 32], seed: u64) -> Result<Combination
     // scenario cannot establish the cross-product of their capabilities.
     let observations: &[(&str, &[&str], bool)] = &[
         (
-            "canonical",
+            "canonical/PB3/after-append/evidence-lost",
             &[
                 "journal.evidence",
                 "journal.authority.first",
@@ -186,101 +186,96 @@ pub fn combination_report(build_hash: [u8; 32], seed: u64) -> Result<Combination
             canonical,
         ),
         (
-            "NG-13",
+            "H-SEC-8/NG-13",
             &["secret.budget.sequenced", "secret.budget.partitioned"],
             observed("H-SEC-8", RELAY_FORK),
         ),
         (
-            "NG-16",
+            "H-LNK-9/NG-16",
             &["space.direct", "bridge.notify.fixed"],
             observed("H-LNK-9", DIRECT_NOTIFY),
         ),
         (
-            "H-RCH-1",
+            "H-RCH-1/L0",
             &["reach.r0", "link.l0"],
             observed("H-RCH-1", R0_LOCATOR),
         ),
         (
-            "H-RCH-1",
+            "H-RCH-1/L1",
             &["reach.r1", "link.l3"],
             observed("H-RCH-1", R1_GATEWAY),
         ),
         (
-            "H-RCH-1",
+            "H-RCH-1/L2",
             &["reach.r2", "link.l1"],
             observed("H-RCH-1", R2_REPEATABLE),
         ),
         (
-            "H-RCH-1",
+            "H-RCH-1/L3",
             &["reach.r2", "link.l2"],
             observed("H-RCH-1", R2_PASSPHRASE),
         ),
     ];
-    let observed_capabilities: BTreeSet<_> = observations
-        .iter()
-        .filter(|(_, _, passed)| *passed)
-        .flat_map(|(_, names, _)| names.iter())
-        .map(|name| {
-            rtk_types::capabilities::lookup(name)
-                .map(|d| d.capability_id())
-                .ok_or(Error::Malformed)
-        })
-        .collect::<Result<_, _>>()?;
     let mut results = Vec::new();
-    for id in &observed_capabilities {
+    let mut record = |source: &str, case: String, target, passed| -> Result<(), Error> {
         let run = EvidenceRun {
             build_hash,
             configuration: configuration.into(),
-            case: format!("combination/{id}/seed/{seed}"),
+            case: format!("combination/{source}/seed/{seed}/{case}"),
             completed_at: Timestamp::UNIX_EPOCH,
-            target: ResultTarget::Capability(id.clone()),
+            target,
             kind: EvidenceKind::Rehearsal,
-            outcome: RunOutcome::Passed,
+            outcome: if passed {
+                RunOutcome::Passed
+            } else {
+                RunOutcome::Failed
+            },
         };
-        let bytes = rtk_codec::to_vec(&run)?;
         results.push(ResultRecord::from_artifact(
-            format!("harness/combination/{id}"),
-            &bytes,
+            format!("harness/{source}/seed/{seed}/{case}"),
+            &rtk_codec::to_vec(&run)?,
         )?);
-    }
-    for pair in &manifest.pairs {
-        let Some((source, _, _)) = observations.iter().find(|(_, names, passed)| {
-            *passed && names.contains(&pair.first.as_str()) && names.contains(&pair.second.as_str())
-        }) else {
-            continue;
+        Ok(())
+    };
+    let mut observed_capabilities = BTreeSet::new();
+    for &(source, names, passed) in observations {
+        for name in names {
+            let id = rtk_types::capabilities::lookup(name)
+                .ok_or(Error::Malformed)?
+                .capability_id();
+            if passed {
+                observed_capabilities.insert(id.clone());
+            }
+            record(
+                source,
+                format!("capability/{id}"),
+                ResultTarget::Capability(id),
+                passed,
+            )?;
+        }
+        let singleton = |id: &CapabilityId, class: &str| {
+            names.contains(&id.as_str())
+                && manifest
+                    .parameter_partitions
+                    .get(id)
+                    .is_some_and(|classes| classes.len() == 1 && classes[0] == class)
         };
-        if manifest
-            .parameter_partitions
-            .get(&pair.first)
-            .is_some_and(|c| c.len() == 1 && c[0] == pair.first_class)
-            && manifest
-                .parameter_partitions
-                .get(&pair.second)
-                .is_some_and(|c| c.len() == 1 && c[0] == pair.second_class)
-        {
-            let target = ResultTarget::Pair {
-                first: pair.first.clone(),
-                first_class: pair.first_class.clone(),
-                second: pair.second.clone(),
-                second_class: pair.second_class.clone(),
-            };
-            let run = EvidenceRun {
-                build_hash,
-                configuration: configuration.into(),
-                case: format!(
-                    "combination/{source}/seed/{seed}/pair/{}/{}",
-                    pair.first, pair.second
-                ),
-                completed_at: Timestamp::UNIX_EPOCH,
-                target,
-                kind: EvidenceKind::Rehearsal,
-                outcome: RunOutcome::Passed,
-            };
-            let bytes = rtk_codec::to_vec(&run)?;
-            results.push(ResultRecord::from_artifact(
-                format!("harness/pair/{}/{}", pair.first, pair.second),
-                &bytes,
-            )?);
+        for pair in &manifest.pairs {
+            if singleton(&pair.first, &pair.first_class)
+                && singleton(&pair.second, &pair.second_class)
+            {
+                record(
+                    source,
+                    format!("pair/{}/{}", pair.first, pair.second),
+                    ResultTarget::Pair {
+                        first: pair.first.clone(),
+                        first_class: pair.first_class.clone(),
+                        second: pair.second.clone(),
+                        second_class: pair.second_class.clone(),
+                    },
+                    passed,
+                )?;
+            }
         }
     }
     for (group, passed) in [
@@ -299,23 +294,12 @@ pub fn combination_report(build_hash: [u8; 32], seed: u64) -> Result<Combination
         ("NG-14", observed("H-SEC-4", REFLECT_REDIRECT)),
         ("NG-16", observed("H-LNK-9", DIRECT_NOTIFY)),
     ] {
-        let run = EvidenceRun {
-            build_hash,
-            configuration: configuration.into(),
-            case: format!("combination/{group}/seed/{seed}"),
-            completed_at: Timestamp::UNIX_EPOCH,
-            target: ResultTarget::Group(group.into()),
-            kind: EvidenceKind::Rehearsal,
-            outcome: if passed {
-                RunOutcome::Passed
-            } else {
-                RunOutcome::Failed
-            },
-        };
-        results.push(ResultRecord::from_artifact(
-            format!("harness/group/{group}"),
-            &rtk_codec::to_vec(&run)?,
-        )?);
+        record(
+            group,
+            "group".into(),
+            ResultTarget::Group(group.into()),
+            passed,
+        )?;
     }
     let manifest = EvidenceManifest::from_results(build_hash, configuration, results)?;
     Ok(CombinationRun {

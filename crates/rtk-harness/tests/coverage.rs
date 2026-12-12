@@ -1,6 +1,6 @@
 use proptest::prelude::*;
 use rtk_harness::coverage::{combination_report, covering_array};
-use rtk_labels::evidence::{EvidenceManifest, NAMED_GROUPS};
+use rtk_labels::evidence::{EvidenceManifest, NAMED_GROUPS, ResultTarget};
 #[test]
 fn covering_array_reaches_every_registered_parameter_pair_without_claiming_execution() {
     let report = combination_report([1; 32], 17).unwrap();
@@ -56,6 +56,31 @@ fn covering_array_reaches_every_registered_parameter_pair_without_claiming_execu
         ]
         .into()
     );
+    let records = &report.manifest.results;
+    for record in records {
+        let ResultTarget::Pair { first, second, .. } = &record.run().target else {
+            continue;
+        };
+        let source = match first.as_str() {
+            "bridge.notify.fixed" => "H-LNK-9/NG-16",
+            "secret.budget.partitioned" => "H-SEC-8/NG-13",
+            "link.l0" => "H-RCH-1/L0",
+            "link.l1" => "H-RCH-1/L1",
+            "link.l2" => "H-RCH-1/L2",
+            "link.l3" => "H-RCH-1/L3",
+            _ => "canonical/PB3/after-append/evidence-lost",
+        };
+        let prefix = format!("combination/{source}/seed/17");
+        assert_eq!(record.run().case, format!("{prefix}/pair/{first}/{second}"));
+        for id in [first, second] {
+            assert!(
+                records
+                    .iter()
+                    .any(|r| r.run().case == format!("{prefix}/capability/{id}")
+                        && r.run().target == ResultTarget::Capability(id.clone()))
+            );
+        }
+    }
     assert!(report.manifest.signature.is_none());
     assert!(!report.observed_capabilities.is_empty());
     for id in &report.observed_capabilities {
