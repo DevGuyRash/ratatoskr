@@ -14,6 +14,7 @@ pub(super) fn projections(
     rng: &mut SeededRng,
     now: Timestamp,
     secret: SecretPayload,
+    canary: Canary,
 ) -> Result<(), Error> {
     use rtk_adapters::activation::{Briefing, BriefingMessage, RegisterValue, SecretHandleInfo};
     use rtk_api::dto::{
@@ -21,7 +22,7 @@ pub(super) fn projections(
         SecretUseRequest,
     };
     use rtk_explain::preflight::{ActionKind, SecretInput, SecretMode, SecretRecipient};
-    let canary = Canary::from_bytes(vec![9; 32])?;
+
     let body = SealedBody::new(
         Payload::Secret(secret.clone()),
         rtk_crypto::FrankingKey::generate(rng),
@@ -171,6 +172,13 @@ pub(super) fn adapters(
     let response = format!(
         r#"{{"headers":{{"authorization":"{marker}"}},"extra":"{marker}","error":"{marker}"}}"#
     );
+    checks.push(check(
+        "colluding destination removes the bearer opacity claim",
+        rtk_secrets::labels::opacity(source.class, 48, true)
+            == rtk_secrets::labels::DESTINATION_HOLDS_VALUE
+            && rtk_secrets::labels::opacity(source.class, 48, false)
+                == rtk_secrets::labels::OTHER_BEARER,
+    ));
     let manifests = harness::manifests();
     checks.push(check(
         "compiled reflection inventory is populated",
@@ -202,14 +210,20 @@ pub(super) fn adapters(
             };
             closed &= clause.validate_parameters(&params).is_err();
             for status in [200, 400, 500] {
-                if let Ok(output) = adapter.finish(
+                match adapter.finish(
                     &input,
                     StepResult::Http {
                         status,
                         body: response.as_bytes(),
                     },
                 ) {
-                    closed &= matches!(output,Finish::Output(projection) if canary.scan(&projection.release(|_|true)).is_ok());
+                    Ok(Finish::Output(projection)) => {
+                        closed &= canary.scan(&projection.release(|_| true)).is_ok()
+                    }
+                    Ok(Finish::Http(_)) => closed = false,
+                    Err(error) => {
+                        closed &= canary.scan(format!("{error:?} {error}").as_bytes()).is_ok()
+                    }
                 }
             }
         }

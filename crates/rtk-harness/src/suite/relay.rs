@@ -169,12 +169,15 @@ pub(super) fn run(
         let mut blocked = initial.clone();
         context.destination = destination;
         context.network_policy_allowed = ok;
-        let admission = blocked.admit(&valid, &passport, &context, &mut ledger.clone(), now);
+        let mut balance = ledger.clone();
+        let admission = blocked.admit(&valid, &passport, &context, &mut balance, now);
         results.entry("H-SEC-6").or_default().push(check(
             &format!("{name} denied before release or debit"),
             allowed(host, public)
                 && refused(admission, denied.clone())
-                && blocked.counts().remaining(source.custodian) == Some(1),
+                && blocked.counts().remaining(source.custodian) == Some(1)
+                && ledger.spent_factor() == balance.spent_factor()
+                && ledger.slice_cap(source.id) == balance.slice_cap(source.id),
         ));
     }
     context.destination = &policy.uses[0].destination;
@@ -213,6 +216,10 @@ pub(super) fn run(
     ));
     let mut spent = initial.clone();
     let executed = spent.admit(&valid, &passport, &context, &mut ledger.clone(), now)?;
+    results.entry("H-RCH-1").or_default().push(check(
+        "R1 uses the granted operation by handle and receives no raw key",
+        executed.handle() == signed.statement.handle && !executed.reveal_equivalent(),
+    ));
     results.entry("H-APR-4").or_default().push(check(
         "read-only secret admission preserves the last slice until execution",
         executed.handle() == policy.handle
@@ -397,6 +404,12 @@ pub(super) fn run(
         }],
         policy: credential.token().to_bytes(),
     };
-    super::secrecy::projections(results, rng, now, payload)?;
+    super::secrecy::projections(
+        results,
+        rng,
+        now,
+        payload,
+        crate::secrets::Canary::from_bytes(sentinel.to_vec())?,
+    )?;
     Ok(())
 }

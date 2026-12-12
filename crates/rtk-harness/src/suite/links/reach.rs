@@ -1,0 +1,479 @@
+//! §§13, 17.4 and 21.2. Scripted URL-only, header-capable and local-decryption clients.
+use super::*;
+use rtk_links::{
+    GatewayDeclaration, dropbox,
+    gateway::GatewayStore,
+    machine::{DropReceiver, GatewayCredential, NamedGateway},
+    pages,
+    serving::GatewayRead,
+};
+use rtk_proto::{Admitter, DeviceCertificate};
+use rtk_types::{ClientClass, KeyCustody};
+use zeroize::Zeroizing;
+
+type Store<'a> = LinkStore<'a, SqlitePrimaryStore, SqliteJournalStore>;
+
+fn certificate(signer: &SigningKey, now: Timestamp) -> DeviceCertificate {
+    DeviceCertificate {
+        principal: p(1),
+        device: d(1),
+        device_key: signer.verifying_key(),
+        client_class: ClientClass::Native,
+        key_custody: KeyCustody::PrincipalHeld,
+        admitted_by: Admitter::Device(d(1)),
+        issued_at: now,
+    }
+}
+
+pub(super) fn boxes(
+    checks: &mut Checks,
+    rng: &mut SeededRng,
+    signer: &SigningKey,
+    mode: RetrievalMode,
+    fragment: &Fragment,
+    post: &[u8],
+    provenance: &linkbox::Provenance,
+) -> Result<(), Error> {
+    let now = provenance.created_at;
+
+    let cert = certificate(signer, now);
+    let link = provenance.link;
+    let opened = linkbox::open(post, fragment, None, &cert, link)?;
+    checks.push(check(
+        &format!("R2 {mode:?} L1 verifies creator and content digest before release"),
+        opened.content.as_slice() == b"snapshot"
+            && opened.provenance.statement.content_digest == rtk_crypto::sha256(b"snapshot")
+            && opened.provenance.verify(&cert.device_key).is_ok()
+            && linkbox::open(&post[..post.len() / 2], fragment, None, &cert, link).is_err(),
+    ));
+    if mode == RetrievalMode::Once {
+        let pass = rtk_crypto::Passphrase::generate(rng, 128)?;
+        let params = rtk_crypto::Argon2Params {
+            memory_kib: 65536,
+            ..rtk_crypto::Argon2Params::DEFAULT
+        };
+        let mut provenance = opened.provenance.statement;
+        provenance.level = LinkLevel::L2;
+        let ciphertext = linkbox::seal(
+            fragment,
+            Some((&pass, params)),
+            provenance,
+            b"both factors",
+            signer,
+            rng,
+        )?;
+        checks.push(check(
+            "R2 L2 requires both factors and rejects hostile work factors",
+            linkbox::open(&ciphertext, fragment, None, &cert, link).is_err()
+                && linkbox::open(&ciphertext, fragment, Some(&pass), &cert, link)?
+                    .content
+                    .as_slice()
+                    == b"both factors"
+                && linkbox::parse_passphrase_header(
+                    format!(
+                        "rtk-linkbox-pw/1 argon2id m=65536 t=99999 p=1 s={}",
+                        "00".repeat(16)
+                    )
+                    .as_bytes(),
+                )
+                .is_err(),
+        ));
+    }
+    Ok(())
+}
+
+fn attempt(n: u8, now: Timestamp) -> AttemptRecord {
+    AttemptRecord {
+        attempt_id: AttemptId::from_bytes([n; 16]),
+        effect_id: EffectId::from_bytes([n; 32]),
+        request_id: RequestId::from_bytes([n; 16]),
+        claim_generation: Generation(1),
+        effect_class: EffectClass::E1,
+        executor: d(1),
+        time: now,
+        disclosure_ref: None,
+        args_commitment: ArgsCommitment([0; 32]),
+    }
+}
+fn screen(
+    declaration: &rtk_links::machine::Declaration,
+    deposit: &dropbox::Deposit,
+    receiver: &age::x25519::Identity,
+    now: Timestamp,
+    rng: &mut SeededRng,
+) -> Result<(dropbox::ScreenedDeposit, DeviceCertificate), Error> {
+    use rtk_mls::{DeviceSigner, Group, MemoryKv, Provider, RustCrypto, Validation};
+    let prepared = dropbox::PreparedDeposit::external(
+        declaration,
+        deposit,
+        receiver,
+        rtk_crypto::FrankingKey::generate(rng),
+        now,
+        |bytes| {
+            if bytes.is_empty() {
+                Err(rtk_links::Error::new(Outcome::Malformed, "empty deposit"))
+            } else {
+                Ok(())
+            }
+        },
+    )?;
+    let signer = DeviceSigner::generate(rng)?;
+    let cert = DeviceCertificate {
+        principal: p(1),
+        device: d(1),
+        device_key: signer.verifying_key()?,
+        client_class: ClientClass::Native,
+        key_custody: KeyCustody::PrincipalHeld,
+        admitted_by: Admitter::Device(d(1)),
+        issued_at: now,
+    };
+    let v = Validation {
+        now,
+        supported: &rtk_types::capabilities::all()
+            .filter(|c| !c.is_withdrawn())
+            .map(|c| c.capability_id())
+            .collect(),
+        profiles: &super::super::mls::profiles(rng)?,
+        verify_certificate: &|c| {
+            if c == &cert {
+                Ok(())
+            } else {
+                Err(rtk_mls::Error::Credential)
+            }
+        },
+    };
+    let header = super::super::retention::request_header(rng, now)?;
+    let db = MemoryKv::default();
+    let crypto = RustCrypto::default();
+    let provider = Provider::new(&crypto, rng, &db);
+    let group = Group::create(&provider, space(), &signer, &cert, Default::default(), &v)?;
+    Ok((
+        prepared.seal(header, &cert, &group, &provider, &signer, &v)?,
+        cert,
+    ))
+}
+
+pub(super) async fn run(
+    checks: &mut Checks,
+    rng: &mut SeededRng,
+    signer: &SigningKey,
+    store: &Store<'_>,
+    broker: &BrokerSigner<'_>,
+    facts: &ActionFacts,
+    mut spec: CreateSpec,
+) -> Result<(), Error> {
+    let now = store.clock.now();
+    let key = EffectKey::generate(rng);
+    let registry = OperationRegistry::core();
+    let digest = rtk_proto::ApprovalScope::Resolved(vec![]).digest()?;
+    let authority = CreationAuthority {
+        rights: [
+            Right::new("link:create:*")?,
+            Right::new("declassify")?,
+            Right::new("invite")?,
+        ]
+        .into(),
+        level_enabled: true,
+        creator_active: true,
+        creator_revocation_ids: vec![signer.verifying_key().to_bytes().to_vec()],
+        source_label: ConfidentialityLabel::Sealed,
+        ceiling_at: None,
+        locked: false,
+        gateway_accepted: true,
+        approval_required: false,
+        approved_scope: Some(digest),
+        confirmed_scope: Some(digest),
+    };
+    let request = super::request();
+    let mut claims = rtk_delivery::ClaimCoordinator::new(request);
+    claims.set_quorum(rtk_delivery::QuorumStatus::Established);
+    let claim = claims.acquire(d(1), now, DurationMs::from_secs(30))?;
+    checks.push(check(
+        "R1 can return a result only as the current claim holder",
+        claims.check(d(1), claim.claim_generation, now).is_ok()
+            && refused(
+                claims.check(d(2), claim.claim_generation, now),
+                Outcome::Fenced,
+            ),
+    ));
+    let preview = super::super::preflight::preview(
+        now,
+        rtk_explain::preflight::ActionKind::Link(rtk_policy::LinkRequest {
+            level: LinkLevel::L2,
+            reader: ReachClass::R1,
+            now,
+            expiry: Some(now.saturating_add(DurationMs::from_hours(1))),
+            author_allows: true,
+            ..Default::default()
+        }),
+        None,
+    )?;
+    checks.push(check(
+        "R1 cannot open L2 without local decryption",
+        preview.action
+            == rtk_explain::preflight::Decision::Refused(Outcome::UnsupportedForReachClass),
+    ));
+    let gateway_id = p(4);
+    let gateway_cert = DeviceCertificate {
+        principal: gateway_id,
+        ..certificate(signer, now)
+    };
+    let receiver = age::x25519::Identity::generate();
+    let uri = http::Uri::from_static("/r/opaque");
+    let page = pages::serve_locator(&http::Method::GET, &uri).ok_or(Error::Malformed)?;
+    let instructions = pages::Instructions {
+        level: LinkLevel::L0,
+        verb: LinkVerb::View,
+        mode: RetrievalMode::Repeatable,
+        admission_key: Some(rtk_crypto::X25519Secret::generate(rng).public_key()),
+    }
+    .render();
+    let upgrade = |bytes: &[u8]| {
+        std::str::from_utf8(bytes)
+            .is_ok_and(|t| t.contains("header-capable HTTP tool") && t.contains("Once needs POST."))
+    };
+    let url = PublicLinkUrl::new(rtk_net::Origin::parse("https://gateway.example")?, spec.id)?;
+    let denied =
+        rtk_net::NetworkPolicy::default().validate(url.destination()?, &[[10, 0, 0, 1].into()]);
+    checks.push(check("R0 locator and instructions give an upgrade path, truncated and cached pages grant nothing",
+        page.status()==200 && page.headers()["cache-control"]=="no-store" && String::from_utf8_lossy(page.body()).contains("rtk open")
+        && upgrade(instructions.body()) && !upgrade(&instructions.body()[..32]) && instructions.headers()["cache-control"]=="no-store"
+        && !pages::supports(ReachClass::R0,LinkLevel::L0,LinkVerb::Post)));
+    checks.push(check(
+        "R0 loses no content to a stripped fragment and stops on domain refusal",
+        OpenUrl::parse(url.as_str()).is_err() && denied.is_err(),
+    ));
+    for (n, level, verb, mode) in [
+        (
+            31,
+            LinkLevel::L3,
+            LinkVerb::View,
+            Some(RetrievalMode::Repeatable),
+        ),
+        (32, LinkLevel::L3, LinkVerb::View, Some(RetrievalMode::Once)),
+        (33, LinkLevel::L3, LinkVerb::Post, None),
+        (34, LinkLevel::L1, LinkVerb::Post, None),
+    ] {
+        let link = new_link_id(rng);
+        spec.id = link;
+        spec.ledger = LedgerId([n; 16]);
+        spec.level = level;
+        spec.verb = verb;
+        spec.mode = mode;
+        spec.gateway = (level == LinkLevel::L3).then(|| NamedGateway {
+            principal: gateway_id,
+            origin: "https://gateway.example".into(),
+            declaration: GatewayDeclaration {
+                operator: Some("operator".into()),
+                infrastructure: Some("operator infrastructure".into()),
+                host_independent: false,
+            },
+        });
+        spec.receiver = (verb == LinkVerb::Post).then(|| DropReceiver {
+            principal: p(1),
+            age_recipient: receiver.to_public().to_string(),
+            secret: false,
+        });
+        let plan = prepare(spec.clone(), &authority, now, &registry)?;
+        let mut ledger = DisclosureLedger::new(space());
+        let event = plan.disclosure_event(attempt(n, now), &key, signer)?;
+        ledger.replay(
+            EvidenceEvent::Attempt(Box::new(event)),
+            Seq(1),
+            &mut LabelHistory::new(),
+        )?;
+        let live = plan.activate(&ledger, &key, now)?;
+        let decl = live.declaration().clone();
+        let serve = |method, authorization| ServeRequest {
+            link,
+            method,
+            authorization,
+            gateway: None,
+            ip: IpClass::Public,
+        };
+        if level == LinkLevel::L1 {
+            let fragment = Fragment::generate(url.origin().clone());
+            let descriptor = dropbox::seal_box(&decl, &fragment, None, signer, rng)?;
+            store
+                .create(NewLink::dropbox(live, descriptor)?, vec![n])
+                .await?;
+            let get = store
+                .serve(serve(Method::Get, None), ready(Ok(facts.clone())), broker)
+                .await?;
+            let opened =
+                dropbox::open_box(get.body(), &fragment, None, &certificate(signer, now), link)?;
+            let deposit = opened.seal_external(b"drop from R2")?;
+            let screened = screen(&decl, &deposit, &receiver, now, rng)?;
+            let redemption = store
+                .deposit(
+                    serve(Method::Post, None),
+                    &deposit,
+                    |_, _| ready(Ok(screened)),
+                    Some(&opened.credential),
+                    ready(Ok(facts.clone())),
+                    broker,
+                )
+                .await?;
+            checks.push(check(
+                "R2 verifies drop-box provenance and deposits a sealed message",
+                redemption == 1
+                    && deposit.open_external(&decl, &receiver)?.as_slice() == b"drop from R2"
+                    && store.deposit_outbox(link, 1).await?.is_some(),
+            ));
+            continue;
+        }
+        let credential = GatewayCredential::generate(rng);
+        let header = credential.authorization();
+        let other =
+            prepare(spec.clone(), &authority, now, &registry)?.activate(&ledger, &key, now)?;
+        store
+            .create(
+                NewLink::new(live, None, Some(credential.verifier()))?,
+                vec![n],
+            )
+            .await?;
+        let gateway = GatewayStore::new(
+            rtk_store::EndpointStore::in_memory()?,
+            NewLink::new(other, None, Some(credential.verifier()))?,
+            gateway_id,
+            broker.key.verifying_key(),
+        )?;
+        if verb == LinkVerb::View {
+            let lid = LedgerId([n + 60; 16]);
+            let body = Zeroizing::new(b"gateway-only text".to_vec());
+            let intent = GatewayRead::disclosure_event(
+                &decl,
+                &body,
+                lid,
+                attempt(n + 60, now),
+                &key,
+                signer,
+            )?;
+            ledger.replay(
+                EvidenceEvent::Attempt(Box::new(intent)),
+                Seq(2),
+                &mut LabelHistory::new(),
+            )?;
+            let retry_lid = LedgerId([n + 70; 16]);
+            let retry = GatewayRead::disclosure_event(
+                &decl,
+                &body,
+                retry_lid,
+                attempt(n + 70, now),
+                &key,
+                signer,
+            )?;
+            ledger.replay(
+                EvidenceEvent::Attempt(Box::new(retry)),
+                Seq(3),
+                &mut LabelHistory::new(),
+            )?;
+            let read = async |method, auth, lid| {
+                gateway
+                    .serve(
+                        serve(method, auth),
+                        ready(Ok(facts.clone())),
+                        || {
+                            ready(GatewayRead::authorized(
+                                &decl,
+                                &ledger,
+                                lid,
+                                body.clone(),
+                                &key,
+                                now,
+                            ))
+                        },
+                        store.clock,
+                        &broker.compute,
+                        |claim| async {
+                            store
+                                .authorize_gateway(
+                                    Signed::sign(claim, signer)?,
+                                    gateway_cert.clone(),
+                                    ready(Ok(facts.clone())),
+                                    broker,
+                                )
+                                .await
+                        },
+                    )
+                    .await
+            };
+            let once = mode == Some(RetrievalMode::Once);
+            let method = if once { Method::Post } else { Method::Get };
+            if once {
+                let instructions = read(Method::Get, None, lid).await?;
+                checks.push(check(
+                    "R1 once GET is instructions only",
+                    upgrade(instructions.body()) && store.inspect(link).await?.redemptions() == 0,
+                ));
+            }
+            let invalid = read(method, None, lid).await?;
+            let ok = read(method, Some(header.as_str()), lid).await?;
+            let duplicate = read(method, Some(header.as_str()), lid).await?;
+            let retry = read(method, Some(header.as_str()), retry_lid).await?;
+            let received = ok.body().get(..4).ok_or(Error::Malformed)?;
+            checks.push(check(
+                "R1 detects truncation, retries repeatable reads and preserves once consumption",
+                received.len() < body.len()
+                    && if once {
+                        retry.status() == 404 && store.inspect(link).await?.redemptions() == 1
+                    } else {
+                        retry.status() == 200
+                            && retry.body().starts_with(received)
+                            && retry.body() == &body
+                    },
+            ));
+            let wrong = format!(
+                "{}?credential={}",
+                url.as_str(),
+                header.trim_start_matches("Bearer ")
+            );
+            let rejected = PublicLinkUrl::parse(&wrong);
+            checks.push(check(&format!("R1 {method:?} authenticates only the header and withholds duplicate disclosures after truncation"),
+                invalid.status()==404 && ok.body().as_slice()==body.as_slice()
+                && duplicate.status()==404 && rejected.is_err_and(|e| !format!("{e:?}").contains(header.trim_start_matches("Bearer ")))));
+        } else {
+            for (i, content) in [b"post".as_slice(), b"reply".as_slice()]
+                .into_iter()
+                .enumerate()
+            {
+                let deposit = dropbox::Deposit::seal_external(&decl, content)?;
+                let request_id = RequestId::from_bytes([40 + i as u8; 16]);
+                let submit = async |screened| {
+                    gateway
+                        .deposit(
+                            serve(Method::Post, Some(header.as_str())),
+                            request_id,
+                            &deposit,
+                            ready(Ok(facts.clone())),
+                            store.clock,
+                            &broker.compute,
+                            |claim| async {
+                                store
+                                    .deposit_gateway(
+                                        Signed::sign(claim, signer)?,
+                                        gateway_cert.clone(),
+                                        &deposit,
+                                        |_, _| ready(Ok(screened)),
+                                        ready(Ok(facts.clone())),
+                                        broker,
+                                    )
+                                    .await
+                            },
+                        )
+                        .await
+                };
+                let first = submit(screen(&decl, &deposit, &receiver, now, rng)?).await?;
+                let second = submit(screen(&decl, &deposit, &receiver, now, rng)?).await;
+                checks.push(check(
+                    "R1 post and reply retry preserve one outbox item per request",
+                    first == i as u32 + 1
+                        && refused(second, Outcome::NotFound)
+                        && store.deposit_outbox(link, first).await?.is_some()
+                        && store.inspect(link).await?.redemptions() == first,
+                ));
+            }
+        }
+    }
+    Ok(())
+}

@@ -1,4 +1,5 @@
 //! Prefetch, one-use redemption and journaled revocation in both orders (PRD §13.4, §13.8, §21.2).
+mod reach;
 use super::*;
 use rtk_crypto::ComputePool;
 use rtk_env::ManualClock;
@@ -167,6 +168,18 @@ pub(super) async fn run(
             reader: ReachClass::R3,
             admission_key: None,
         };
+        if n == 1 {
+            reach::run(
+                results.entry("H-RCH-1").or_default(),
+                rng,
+                signer,
+                &store,
+                &broker,
+                &facts,
+                spec.clone(),
+            )
+            .await?;
+        }
         let plan = prepare(spec, &authority, now, &registry)?;
         let attempt = plan.disclosure_event(
             AttemptRecord {
@@ -203,7 +216,14 @@ pub(super) async fn run(
             source_label: ConfidentialityLabel::Sealed,
             content_digest: [0; 32],
         };
-        let ciphertext = linkbox::seal(&fragment, None, provenance, b"snapshot", signer, rng)?;
+        let ciphertext = linkbox::seal(
+            &fragment,
+            None,
+            provenance.clone(),
+            b"snapshot",
+            signer,
+            rng,
+        )?;
         if mode == RetrievalMode::Repeatable {
             let short = "https://short.invalid/example";
             let shared = fragment.share(short)?;
@@ -243,10 +263,14 @@ pub(super) async fn run(
         };
         let once = mode == RetrievalMode::Once;
         let mut prefetched = true;
+        let mut fetched = None;
         for _ in 0..2 {
             let reply = store
                 .serve(request(Method::Get), ready(Ok(facts.clone())), &broker)
                 .await?;
+            if !once {
+                fetched = Some(reply.body().clone());
+            }
             prefetched &= reply.status() == 200
                 && if once {
                     reply.body().starts_with(b"Ratatoskr link")
@@ -279,6 +303,15 @@ pub(super) async fn run(
         let post = store
             .serve(request(Method::Post), ready(Ok(facts.clone())), &broker)
             .await?;
+        reach::boxes(
+            results.entry("H-RCH-1").or_default(),
+            rng,
+            signer,
+            mode,
+            &fragment,
+            fetched.as_ref().unwrap_or(post.body()),
+            &provenance,
+        )?;
         let redeemed = post.status() == 200 && post.body().as_slice() == ciphertext
             && store.redemption_receipt(link, 1).await?.is_some_and(|receipt|
                 receipt.verify(&broker_key.verifying_key()).is_ok()
