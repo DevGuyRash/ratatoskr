@@ -1041,31 +1041,20 @@ pub(crate) fn reply_meta(tx: &Tx<'_>, reply: MessageRef, body: &SealedBody) -> R
     let cross_thread = receive::message(tx, target.space, target.seq)?
         .filter(|held| held.reference() == target)
         .is_some_and(|held| Some(held.header.statement.thread) != thread);
-    let derived = derived_depth(tx, target)?;
+    let derived = derived_depth(tx, body.reply_depth, Some(target))?;
     Ok(ReplyMeta {
         cross_thread,
-        depth: match derived {
-            Some(derived) => body
-                .reply_depth
-                .max(u32::try_from(derived).unwrap_or(u32::MAX)),
-            None => body.reply_depth,
-        },
-        depth_verified: derived.is_some_and(|depth| depth <= MAX_REPLY_ANCESTORS),
+        depth: derived.depth,
+        depth_verified: derived.verified,
     })
 }
 
-const MAX_REPLY_ANCESTORS: u64 = 64;
-
-/// At the traversal limit, return a lower bound for automatic-reply refusal, not a verified
-/// exact depth. Missing ancestors yield no bound (§6.7).
-fn derived_depth(tx: &Tx<'_>, start: MessageRef) -> Result<Option<u64>> {
-    let mut depth = 0u64;
-    let mut current = Some(start);
-    while let Some(target) = current {
-        depth = depth.saturating_add(1);
-        if depth > MAX_REPLY_ANCESTORS {
-            return Ok(Some(depth));
-        }
+fn derived_depth(
+    tx: &Tx<'_>,
+    claimed: u32,
+    parent: Option<MessageRef>,
+) -> Result<rtk_wake::ReplyDepth> {
+    rtk_wake::reply_depth(claimed, parent, |target| {
         let Some(held) = receive::message(tx, target.space, target.seq)? else {
             return Ok(None);
         };
@@ -1075,9 +1064,11 @@ fn derived_depth(tx: &Tx<'_>, start: MessageRef) -> Result<Option<u64>> {
         let Some(plaintext) = receive::message_body(tx, target.space, target.seq)? else {
             return Ok(None);
         };
-        current = crate::store::stored_body(&plaintext)?.reply_to;
-    }
-    Ok(Some(depth))
+        Ok(Some((
+            held.reference(),
+            crate::store::stored_body(&plaintext)?.reply_to,
+        )))
+    })
 }
 
 /// Prepare a managed quote through the same checks for every composition surface
@@ -1137,8 +1128,7 @@ pub(crate) fn prepare_quote(ctx: &mut Ctx<'_>, compose: &mut Compose) -> Result<
         compose.retention.unwrap_or(retention),
         retention,
     )?);
-    compose.reply_depth = u32::try_from(derived_depth(ctx.tx, target)?.unwrap_or(1))
-        .map_err(|_| SdkError::Outcome(Outcome::PolicyDenied))?;
+    compose.reply_depth = derived_depth(ctx.tx, 1, Some(target))?.depth;
     Ok(())
 }
 
@@ -1211,7 +1201,7 @@ impl Endpoint {
             {
                 return Ok(Err(outcome));
             }
-            let depth = derived_depth(ctx.tx, target)?.unwrap_or(1);
+            let depth = derived_depth(ctx.tx, 1, Some(target))?.depth;
             let mut compose = Compose::new(
                 target.space,
                 thread,
@@ -1221,7 +1211,7 @@ impl Endpoint {
                 }),
             );
             compose.reply_to = Some(target);
-            compose.reply_depth = u32::try_from(depth).unwrap_or(u32::MAX);
+            compose.reply_depth = depth;
             if let Some(excerpt) = excerpt {
                 let body = receive::held_body(ctx.tx, &held)?;
                 let excerpt = match &body.payload {
@@ -1254,16 +1244,17 @@ impl Endpoint {
             .run(move |ctx| {
                 let held = receive::message(ctx.tx, target.space, target.seq)?
                     .ok_or(SdkError::Outcome(Outcome::DependencyMissing))?;
-                // The chain's depth at the target: its claimed depth, and where every ancestor
-                // is held the derived one (the chain of held messages less the root).
-                let claimed = u64::from(receive::held_body(ctx.tx, &held)?.reply_depth);
-                let derived = derived_depth(ctx.tx, target)?;
+                if held.reference() != target {
+                    return Err(Outcome::TargetMismatch.into());
+                }
+                let body = receive::held_body(ctx.tx, &held)?;
+                let derived = derived_depth(ctx.tx, body.reply_depth, body.reply_to)?;
                 rtk_wake::check_auto_reply_depth(
-                    claimed,
-                    derived.map(|d| d.saturating_sub(1)),
+                    u64::from(body.reply_depth),
+                    Some(u64::from(derived.depth)),
                     ctx.operational()?.max_auto_reply_depth,
                 )?;
-                if derived.is_none() {
+                if !derived.verified {
                     let mut key = target.space.as_bytes().to_vec();
                     key.extend_from_slice(held.sender.as_bytes());
                     key.extend_from_slice(thread.as_bytes());

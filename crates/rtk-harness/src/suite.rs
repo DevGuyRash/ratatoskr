@@ -494,18 +494,7 @@ pub(crate) fn run(seed: u64) -> Result<Results, Error> {
         downgraded.granted == WakeLevel::Normal
             && matches!(downgraded.outcome(), Some(Outcome::WakeDowngraded { .. })),
     ));
-    results.insert(
-        "H-RPL-17",
-        vec![check(
-            "derived reply depth cannot be understated",
-            rtk_wake::check_auto_reply_depth(
-                0,
-                Some(rtk_types::defaults::MAX_AUTO_REPLY_DEPTH),
-                rtk_types::defaults::MAX_AUTO_REPLY_DEPTH,
-            )
-            .is_err(),
-        )],
-    );
+    access::reply_chain(&mut results)?;
     effect_cases(&mut results, &mut rng, now, &device_key)?;
     retention::run(&mut results, &mut rng, now, &rights, &cycles)?;
     approvals::run(&mut results, &mut rng, now)?;

@@ -7,7 +7,7 @@ use rtk_links::{
     LinkVerb, RetrievalMode, linkbox,
     machine::{ActionFacts, CreateSpec, CreationAuthority, IpClass, NewLink, State, prepare},
     serving::{BrokerSigner, LinkStore, Method, ServeRequest, apply_authority},
-    urls::{Fragment, PublicLinkUrl, new_link_id},
+    urls::{Fragment, OpenUrl, PublicLinkUrl, new_link_id},
 };
 use rtk_policy::{OperationRegistry, Right};
 use rtk_proto::{ArgsCommitment, AttemptRecord, BrokerId, EvidenceEvent, LedgerId, Scope};
@@ -204,6 +204,34 @@ pub(super) async fn run(
             content_digest: [0; 32],
         };
         let ciphertext = linkbox::seal(&fragment, None, provenance, b"snapshot", signer, rng)?;
+        if mode == RetrievalMode::Repeatable {
+            let short = "https://short.invalid/example";
+            let shared = fragment.share(short)?;
+            let mut native = OpenUrl::parse(&shared)?;
+            let wrong = PublicLinkUrl::new(rtk_net::Origin::parse("https://wrong.invalid")?, link)?;
+            let checks = results.entry("H-LNK-2").or_default();
+            checks.push(check(
+                "native requests omit the fragment and reject an unpinned origin",
+                native.destination().url() == short
+                    && refused(native.redirect(wrong.as_str()), Outcome::PolicyDenied)
+                    && native.destination().url() == short,
+            ));
+            native.redirect(url.as_str())?;
+            checks.push(check(
+                "native redirect keeps the original pin",
+                native.verify_final_origin().is_ok() && native.destination().url() == url.as_str(),
+            ));
+            // A browser inherits the original fragment on a redirect with no fragment.
+            let (_, inherited) = shared.split_once('#').ok_or(Error::Malformed)?;
+            let browser = zeroize::Zeroizing::new(format!("{}#{inherited}", wrong.as_str()));
+            let landing = OpenUrl::parse(&browser)?;
+            checks.push(check(
+                "the shortener operator can recover the key via its browser landing page",
+                landing.destination().origin() == wrong.origin()
+                    && linkbox::decrypt(&ciphertext, &landing.fragment, None)?.creator_hint()
+                        == (p(1), d(1)),
+            ));
+        }
         let row = NewLink::new(live, Some(ciphertext.clone()), None)?;
         store.create(row, vec![n]).await?;
         let request = |method| ServeRequest {

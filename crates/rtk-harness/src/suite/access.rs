@@ -385,3 +385,58 @@ fn spend_rules(
     super::retention::compare_winners(results, rng, now, a, b)?;
     super::relay::run(results, rng, now, before_sharing, path)
 }
+
+pub(super) fn reply_chain(results: &mut Results) -> Result<(), Error> {
+    use rtk_wake::{WakeError, check_auto_reply_depth, reply_depth};
+    let cap = rtk_types::defaults::MAX_AUTO_REPLY_DEPTH;
+    let mut chain = BTreeMap::new();
+    let mut parent = None;
+    let checks = results.entry("H-RPL-17").or_default();
+    for turn in 0..=8u8 {
+        let sender = if turn % 2 == 0 { "alice" } else { "bob" };
+        let held = reply_depth(0, parent, |target| {
+            Ok::<_, Error>(chain.get(&target).copied())
+        })?;
+        let decision = check_auto_reply_depth(0, Some(held.depth.into()), cap);
+        checks.push(check(
+            &format!("{sender} checks understated depth at turn {turn}"),
+            held.verified
+                && held.depth == u32::from(turn)
+                && if turn == 8 {
+                    decision == Err(WakeError::ReplyDepthLimit)
+                } else {
+                    decision.is_ok()
+                },
+        ));
+        if decision.is_err() {
+            break;
+        }
+        let current = MessageRef {
+            space: space(),
+            seq: Seq(u64::from(turn) + 1),
+            header_digest: HeaderDigest::from_bytes([turn; 32]),
+        };
+        chain.insert(current, (current, parent));
+        parent = Some(current);
+    }
+    let high = reply_depth(11, parent, |target| {
+        Ok::<_, Error>(chain.get(&target).copied())
+    })?;
+    checks.push(check(
+        "a higher claim is preserved",
+        high.verified && high.depth == 11,
+    ));
+    chain.remove(&MessageRef {
+        space: space(),
+        seq: Seq(3),
+        header_digest: HeaderDigest::from_bytes([2; 32]),
+    });
+    let gap = reply_depth(3, parent, |target| {
+        Ok::<_, Error>(chain.get(&target).copied())
+    })?;
+    checks.push(check(
+        "missing ancestor keeps the claim and marks depth unverified",
+        !gap.verified && gap.depth == 3,
+    ));
+    Ok(())
+}
