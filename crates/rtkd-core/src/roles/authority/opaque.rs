@@ -45,18 +45,18 @@ pub enum OpaqueOperation {
 /// never reads a link, so those purposes are `policy-denied` in every build; only a purpose that
 /// is allowed can be merely `capability-absent`.
 fn check_purpose(operation: &OpaqueOperation) -> rtk_authority::Result<()> {
-    match operation {
-        OpaqueOperation::Register(request) => {
-            rtk_authority::require_opaque(request.statement.purpose)
-        }
-        OpaqueOperation::Upload { authorization, .. } => {
-            rtk_authority::require_opaque(authorization.statement.purpose)
-        }
-        OpaqueOperation::Login { purpose, .. } | OpaqueOperation::WebSession(purpose) => {
-            rtk_authority::require_opaque(*purpose)
-        }
-        OpaqueOperation::Finish(_) => Ok(()),
+    let purpose = match operation {
+        OpaqueOperation::Register(request) => request.statement.purpose,
+        OpaqueOperation::Upload { authorization, .. } => authorization.statement.purpose,
+        OpaqueOperation::Login { purpose, .. } | OpaqueOperation::WebSession(purpose) => *purpose,
+        OpaqueOperation::Finish(_) => return Ok(()),
+    };
+    rtk_authority::require_opaque(purpose)?;
+    // Other workspace members can enable OPAQUE in the dependency alone.
+    if !cfg!(feature = "opaque") {
+        return Err(rtk_authority::Error::Refused(Outcome::CapabilityAbsent));
     }
+    Ok(())
 }
 
 #[cfg_attr(not(feature = "opaque"), allow(dead_code))]
