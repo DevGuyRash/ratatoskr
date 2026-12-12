@@ -375,7 +375,11 @@ where
         Ok(())
     }
 
-    async fn load_head(&self, scope: Scope) -> StoreResult<(HeadDocument, Option<String>)> {
+    async fn load_head(
+        &self,
+        scope: Scope,
+        writer: Option<SequencerLease>,
+    ) -> StoreResult<(HeadDocument, Option<String>)> {
         let object = self
             .request(Method::GET, &self.key(scope, "head")?, None, None)
             .await?;
@@ -398,10 +402,20 @@ where
             ));
         }
         if self.verify_retention(&object).is_err() {
+            let writer = writer.ok_or(StoreError::CommitUnknown)?;
+            if writer.generation < document.head.generation
+                || (writer.generation == document.head.generation
+                    && writer.holder != document.holder)
+            {
+                return Err(StoreError::Fenced);
+            }
             // A legacy head or a failed lock verification must not wedge the journal.
             // Re-lock the same head under its ETag; a concurrent successor fences this
             // repair. save_head verifies the newly written version before returning it.
-            let tag = self.save_head(&document, object.tag).await?;
+            let tag = self
+                .save_head(&document, object.tag)
+                .await?
+                .ok_or(StoreError::CommitUnknown)?;
             return Ok((document, Some(tag)));
         }
         Ok((document, object.tag))
@@ -448,11 +462,14 @@ where
     async fn committed_dedup(
         &self,
         mut cursor: JournalHead,
+        indexed_position: u64,
         key: DedupKey,
     ) -> StoreResult<Option<JournalEntry>> {
         // An append-only index may name an orphan. Only a matching entry reachable from
         // the committed head counts, including a later retry that left the index intact.
-        while cursor.position > 0 {
+        // The immutable index is reserved before writing the first candidate entry.
+        // A later winner can only be at that position or above it.
+        while cursor.position >= indexed_position {
             let entry = self.entry(cursor).await?;
             if entry.dedup_key() == key {
                 return Ok(Some(entry));
@@ -466,7 +483,11 @@ where
         }
         Ok(None)
     }
-    async fn save_head(&self, document: &HeadDocument, tag: Option<String>) -> StoreResult<String> {
+    async fn save_head(
+        &self,
+        document: &HeadDocument,
+        tag: Option<String>,
+    ) -> StoreResult<Option<String>> {
         let condition = tag
             .map(|t| ("if-match", t))
             .unwrap_or(("if-none-match", "*".into()));
@@ -480,7 +501,7 @@ where
             .await?;
         match response.status {
             StatusCode::PRECONDITION_FAILED => Err(StoreError::Fenced),
-            s if s.is_success() => response.tag.ok_or(StoreError::CommitUnknown),
+            s if s.is_success() => Ok(response.tag),
             s if s.is_server_error() => Err(StoreError::CommitUnknown),
             _ => Err(StoreError::Unavailable),
         }
@@ -543,13 +564,14 @@ where
         Ok(scopes.into_iter().collect())
     }
     async fn head(&self, scope: Scope) -> StoreResult<JournalHead> {
-        Ok(self.load_head(scope).await?.0.head)
+        Ok(self.load_head(scope, None).await?.0.head)
     }
     async fn find_dedup(&self, scope: Scope, key: DedupKey) -> StoreResult<Option<JournalEntry>> {
-        if self.dedup_index(scope, key).await?.is_none() {
+        let Some(prior) = self.dedup_index(scope, key).await? else {
             return Ok(None);
-        }
-        self.committed_dedup(self.head(scope).await?, key).await
+        };
+        self.committed_dedup(self.head(scope).await?, prior.position, key)
+            .await
     }
     async fn read_from(
         &self,
@@ -586,7 +608,9 @@ where
         holder: BrokerId,
     ) -> StoreResult<()> {
         self.register_scope(scope).await?;
-        let (mut document, tag) = self.load_head(scope).await?;
+        let (mut document, tag) = self
+            .load_head(scope, Some(SequencerLease::new(generation, holder)))
+            .await?;
         if generation < document.head.generation
             || (generation == document.head.generation
                 && tag.is_some()
@@ -611,14 +635,16 @@ where
         body: Vec<u8>,
     ) -> StoreResult<AppendOutcome> {
         self.register_scope(scope).await?;
-        let (mut document, tag) = self.load_head(scope).await?;
+        let (mut document, tag) = self.load_head(scope, Some(lease)).await?;
         if document.head.generation != lease.generation || document.holder != lease.holder {
             return Err(StoreError::Fenced);
         }
         let index_key = self.key(scope, &format!("dedup/{}", hex(&key.0)))?;
         let prior = self.dedup_index(scope, key).await?;
-        if prior.is_some()
-            && let Some(entry) = self.committed_dedup(document.head, key).await?
+        if let Some(index) = prior
+            && let Some(entry) = self
+                .committed_dedup(document.head, index.position, key)
+                .await?
         {
             return Ok(AppendOutcome::Deduplicated(entry));
         }

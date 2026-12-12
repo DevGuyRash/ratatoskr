@@ -16,18 +16,91 @@ use server::{fake_s3, sign};
 mod lookup;
 
 #[tokio::test]
-async fn fresh_append_after_4000_objects_uses_constant_requests() {
+async fn fresh_append_and_orphan_retry_cost_are_independent_of_journal_length() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let _serial = SERIAL.lock().await;
+    let mut costs = Vec::new();
+    for entries in lookup::LENGTHS {
+        let (endpoint, state, task, client) = fake_s3().await;
+        let journal = ObjectJournalStore::new(client, &endpoint, sign)
+            .await
+            .unwrap();
+        let primary = rtk_store::SqlitePrimaryStore::in_memory().unwrap();
+        lookup::seed(&primary, &journal, entries).await;
+        state.requests.store(0, SeqCst);
+        lookup::fresh_append(&primary, &journal, entries).await;
+        let fresh = state.requests.swap(0, SeqCst);
+        let head = journal.head(Scope::Deployment).await.unwrap();
+        let lease = rtk_store::SequencerLease::new(Generation(1), BrokerId::from_bytes([64; 32]));
+        let key = DedupKey([99; 32]);
+        let append = || {
+            journal.append_cas(
+                Scope::Deployment,
+                head.position + 1,
+                lease,
+                head.hash,
+                key,
+                vec![8],
+            )
+        };
+        rtk_env::failpoints::set("object.after_entry_put", rtk_env::failpoints::Action::Error);
+        let failed = append().await;
+        rtk_env::failpoints::remove("object.after_entry_put");
+        assert!(matches!(failed, Err(StoreError::Unavailable)));
+        state.requests.store(0, SeqCst);
+        assert!(
+            journal
+                .find_dedup(Scope::Deployment, key)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            append().await.unwrap(),
+            AppendOutcome::Committed(_)
+        ));
+        let retry = state.requests.load(SeqCst);
+        assert!(matches!(
+            append().await.unwrap(),
+            AppendOutcome::Deduplicated(_)
+        ));
+        costs.push((fresh, retry));
+        task.abort();
+        let _ = task.await;
+    }
+    assert_eq!(costs[0], costs[1]);
+}
+
+#[tokio::test]
+async fn local_head_put_without_an_etag_is_acknowledged_and_read_back() {
     let _serial = SERIAL.lock().await;
     let (endpoint, state, task, client) = fake_s3().await;
     let journal = ObjectJournalStore::new(client, &endpoint, sign)
         .await
         .unwrap();
-    let primary = rtk_store::SqlitePrimaryStore::in_memory().unwrap();
-    lookup::seed(&primary, &journal).await;
-    state.requests.store(0, std::sync::atomic::Ordering::SeqCst);
-    lookup::fresh_append(&primary, &journal).await;
-    // The append needs ten requests; checking the preceding key and another scope adds five.
-    assert_eq!(state.requests.load(std::sync::atomic::Ordering::SeqCst), 15);
+    state
+        .omit_head_put_tag
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let lease = rtk_store::SequencerLease::new(Generation(1), BrokerId::from_bytes([1; 32]));
+    journal
+        .advance_generation(Scope::Deployment, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    let result = journal
+        .append_cas(
+            Scope::Deployment,
+            1,
+            lease,
+            EntryHash::GENESIS,
+            DedupKey([7; 32]),
+            vec![7],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        result,
+        AppendOutcome::Committed(journal.head(Scope::Deployment).await.unwrap())
+    );
     task.abort();
     let _ = task.await;
 }
@@ -500,6 +573,17 @@ async fn failed_head_lock_can_be_repaired_by_a_verified_conditional_write() {
     state
         .ignore_retention
         .store(false, std::sync::atomic::Ordering::SeqCst);
+    // A read must neither repair the lock nor race the holder's conditional write.
+    state.requests.store(0, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(
+        journal.head(Scope::Deployment).await,
+        Err(StoreError::CommitUnknown)
+    ));
+    assert_eq!(state.requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+    journal
+        .advance_generation(Scope::Deployment, next.generation, next.holder)
+        .await
+        .unwrap();
     let head = journal.head(Scope::Deployment).await.unwrap();
     assert_eq!(head.generation, next.generation);
     assert_eq!(head.position, 0);
