@@ -33,6 +33,8 @@ H-CNT-3 and H-RACE-3 exercise skewed clocks, a signed token, its revocation feed
 
 H-LNK-1 fetches one-use and repeatable L1 links twice before the first POST and checks the signed redemption receipt. H-RACE-6 commits revocation during a second POST's lookup and checks that the first receipt survives while further reads and redemptions stop. Both scenarios use the SQLite link store and authority journal. The seed controls the schedule and identifiers. The age library generates fresh ciphertext each run.
 
+H-RACE-2 uses a signed burn feed to check webhook, mirror and notification deliveries before authorization and at the first byte. Each attempt uses its own signed disclosure path. H-EFF-5 checks that a successful webhook remains acknowledged in the ledger after a burn and the retry is refused. These checks exercise the delivery decisions with a simulated transport response.
+
 `scenario_registry()` contains the 102 permanent H-* IDs. `run_scenarios(seed)` returns checks and missing prerequisites for every ID. `Coverage::Rehearsed` requires executable coverage without a listed prerequisite gap; the `evidence` field is rehearsed only if the checks passed. Presence in the registry alone is never a passing test. Catalogue integration tests compare the registry directly with spec 16.
 
 `coverage::covering_array` constructs bounded pairwise plans from registered capability parameter classes. `combination_report(build_hash, seed)` produces an unsigned `rtk-labels::EvidenceManifest`, records only the two journal capabilities actually exercised together, and leaves the remaining pairs and all 21 not-yet-executed named groups uncovered. A covering-array row is a plan, not evidence of execution.

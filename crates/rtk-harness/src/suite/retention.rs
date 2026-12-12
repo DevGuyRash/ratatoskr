@@ -6,7 +6,6 @@ use rtk_crypto::{
 };
 use rtk_proto::*;
 use rtk_retention::{
-    copy::RecipientCopy,
     derivatives::*,
     feed::*,
     integrity::*,
@@ -303,6 +302,7 @@ pub(super) fn run(results: &mut Results, rng: &mut SeededRng, now: Timestamp) ->
         DedupKey([1; 32]),
         AuthorityEvent::Burn(valid.notice()?).to_body()?,
     )?;
+    let before_burn = feed.clone();
     feed.apply(&entry, Some(&valid), false)?;
     managed.apply_feed(&feed);
     let deleted = render(&feed, &managed, &quote, false, target.source, stale_at)?
@@ -339,46 +339,7 @@ pub(super) fn run(results: &mut Results, rng: &mut SeededRng, now: Timestamp) ->
             )? == QuoteRendering::Hidden(Outcome::TargetBurned),
         )],
     );
-    let copy = RecipientCopy::new(target.source, p(2), now);
-    let mut stops = true;
-    for action in [
-        GatedAction::Egress,
-        GatedAction::BridgePost,
-        GatedAction::Notify,
-    ] {
-        stops &= external_delivery(
-            &feed,
-            action,
-            &target,
-            &copy,
-            None,
-            at,
-            defaults::BURN_SYNC_MAX_STALENESS,
-        )? == ExternalBurnDecision::CancelBeforeFirstByte;
-        stops &= external_delivery(
-            &feed,
-            action,
-            &target,
-            &copy,
-            Some(now),
-            at,
-            defaults::BURN_SYNC_MAX_STALENESS,
-        )? == ExternalBurnDecision::AlreadyInFlightNotRecallable;
-    }
-    results.insert(
-        "H-RACE-2",
-        vec![check(
-            "burn at the first-byte boundary cancels unsent copies and exposes in-flight copies",
-            stops,
-        )],
-    );
-    results.insert(
-        "H-EFF-5",
-        vec![check(
-            "burn stops retries and never claims to recall a departed copy",
-            stops,
-        )],
-    );
+    super::outbound::run(results, rng, &f.recipient, &target, &before_burn, &feed, at)?;
 
     let mut local = Message::new(rng, now, BurnTrigger::ViewOnce)?;
     local.receipts.push(Signed::sign(

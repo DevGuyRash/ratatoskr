@@ -1,14 +1,50 @@
 //! Standing cases over the shipped outbound machine and boundary authorizers.
 use super::*;
 use rtk_delivery::*;
+use rtk_labels::{
+    labels::{ExposureRecord, LabelHistory, Position},
+    ledger::{DisclosureLedger, JournalAppend},
+};
 use rtk_proto::*;
+use rtk_retention::{
+    copy::RecipientCopy,
+    derivatives::{ExternalBurnDecision, SourceClass, external_delivery},
+    feed::{BurnFeed, GatedAction},
+};
 
 pub(super) fn run(
     results: &mut Results,
     rng: &mut SeededRng,
-    now: Timestamp,
     signer: &SigningKey,
+    source: &SourceClass,
+    before: &BurnFeed,
+    after: &BurnFeed,
+    burned_at: Timestamp,
 ) -> std::result::Result<(), Error> {
+    let now = source.sequenced_at;
+    let copy = RecipientCopy::new(source.source, p(2), now);
+    let freshness = rtk_types::defaults::BURN_SYNC_MAX_STALENESS;
+    let stale_at = now
+        .saturating_add(freshness)
+        .saturating_add(DurationMs::from_millis(1));
+    let mut labels = label_input(now);
+    labels.host_readable_exports_enabled = true;
+    let mut history = LabelHistory::new();
+    history.advance(
+        Position {
+            epoch: rtk_labels::Epoch(1),
+            seq: Seq(1),
+        },
+        Generation(1),
+        &labels,
+        now,
+    )?;
+    let mut live = DisclosureLedger::new(space());
+    let mut restored = DisclosureLedger::new(space());
+    let ack = |position| JournalAppend::Durable {
+        position,
+        independent: true,
+    };
     let allowed = EgressAuthorization {
         registration: Ok(()),
         approval: Ok(()),
@@ -19,21 +55,12 @@ pub(super) fn run(
         burn: Ok(()),
         network: Ok(()),
     };
-    let mut burned = allowed.clone();
-    burned.burn = Err(Outcome::BurnedBeforeDelivery);
     let mut stale = allowed.clone();
     stale.author_consent = Err(Outcome::PolicyInputStale);
-    results.entry("H-EFF-5").or_default().extend([
-        check(
-            "burn refuses outbound retry",
-            authorize_egress(&burned)
-                == AuthorizationDecision::Rejected(Outcome::BurnedBeforeDelivery),
-        ),
-        check(
-            "stale consent defers outbound delivery",
-            authorize_egress(&stale) == AuthorizationDecision::Deferred(Outcome::PolicyInputStale),
-        ),
-    ]);
+    results.entry("H-EFF-5").or_default().push(check(
+        "stale consent defers outbound delivery",
+        authorize_egress(&stale) == AuthorizationDecision::Deferred(Outcome::PolicyInputStale),
+    ));
     let bridge = BridgeAuthorization {
         attachment: Ok(()),
         approval: Ok(()),
@@ -110,7 +137,7 @@ pub(super) fn run(
         ],
     );
     let binding = SignerBinding {
-        device: d(1),
+        device: d(2),
         key: signer.verifying_key(),
     };
     let checks = EffectChecks {
@@ -118,7 +145,7 @@ pub(super) fn run(
         budget: Ok(()),
         burn: Ok(()),
         consent: Ok(()),
-        current_holder: d(1),
+        current_holder: d(2),
         claim_generation: Generation(1),
         lease_expires: now.saturating_add(DurationMs::from_hours(1)),
         deadline: now.saturating_add(DurationMs::from_hours(1)),
@@ -135,6 +162,66 @@ pub(super) fn run(
     .into_iter()
     .enumerate()
     {
+        let (action, path, recipient_class) = match kind {
+            OutboundKind::EgressWebhook => (
+                GatedAction::Egress,
+                DisclosurePath::Webhook,
+                RecipientClass::NamedSink,
+            ),
+            OutboundKind::BridgeChat => (
+                GatedAction::BridgePost,
+                DisclosurePath::Bridge("mirror".into()),
+                RecipientClass::NamedPlatform,
+            ),
+            OutboundKind::NotifyNotice => (
+                GatedAction::Notify,
+                DisclosurePath::Notify("new-message".into()),
+                RecipientClass::NamedPlatform,
+            ),
+            _ => return Err(Error::Malformed),
+        };
+        let transmission = |feed, first_byte, time| {
+            external_delivery(feed, action, source, &copy, first_byte, time, freshness)
+        };
+        let gate = |feed, time| -> std::result::Result<(), Outcome> {
+            match transmission(feed, None, time).map_err(|error| error.outcome())? {
+                ExternalBurnDecision::Eligible => Ok(()),
+                ExternalBurnDecision::Deferred => Err(Outcome::PolicyInputStale),
+                _ => Err(Outcome::BurnedBeforeDelivery),
+            }
+        };
+        let authorize = |burn| match kind {
+            OutboundKind::BridgeChat => match bridge_route(
+                &BridgeAuthorization {
+                    burn,
+                    ..bridge.clone()
+                },
+                false,
+            ) {
+                BridgeRoute::Content => AuthorizationDecision::Authorized,
+                BridgeRoute::NotBridged(reason) | BridgeRoute::Placeholder(reason) => {
+                    AuthorizationDecision::Rejected(reason)
+                }
+            },
+            OutboundKind::NotifyNotice => match authorize_notify(&NotifyAuthorization {
+                burn,
+                ..notify.clone()
+            }) {
+                Ok(()) => AuthorizationDecision::Authorized,
+                Err(error) => AuthorizationDecision::Rejected(error.outcome()),
+            },
+            _ => authorize_egress(&EgressAuthorization {
+                burn,
+                ..allowed.clone()
+            }),
+        };
+        let retry = authorize(gate(after, burned_at));
+        let stopped = retry == AuthorizationDecision::Rejected(Outcome::BurnedBeforeDelivery);
+        results.entry("H-RACE-2").or_default().push(check(
+            &format!("{kind:?} requires a fresh feed at authorization"),
+            transmission(before, None, stale_at)? == ExternalBurnDecision::Deferred
+                && authorize(gate(before, stale_at)) != AuthorizationDecision::Authorized,
+        ));
         let id = EffectId::from_bytes([n as u8 + 21; 32]);
         let attempt = AttemptId::from_bytes([n as u8 + 21; 16]);
         let ledger = LedgerId([n as u8 + 21; 16]);
@@ -146,7 +233,7 @@ pub(super) fn run(
                 request_id: request(),
                 claim_generation: Generation(1),
                 effect_class: class,
-                executor: d(1),
+                executor: d(2),
                 time: now,
                 disclosure_ref: Some(ledger),
                 args_commitment: ArgsCommitment(rtk_crypto::args_commitment(
@@ -164,11 +251,11 @@ pub(super) fn run(
                 ledger_id: ledger,
                 attempt_id: attempt,
                 space: space(),
-                object: DisclosedObject::Message(message()),
-                path: DisclosurePath::Webhook,
-                recipient_class: RecipientClass::NamedSink,
+                object: DisclosedObject::Message(source.source),
+                path: path.clone(),
+                recipient_class,
                 host_operated: true,
-                actor: d(1),
+                actor: d(2),
                 time: now,
                 expiry: None,
             },
@@ -178,7 +265,7 @@ pub(super) fn run(
         let contract =
             crate::trace::Contract::rehearsal(class, kind.default_stance()).classification()?;
         let mut machine = OutboundMachine::new(kind, id, request(), contract, now)?;
-        machine.authorize(authorize_egress(&allowed), now)?;
+        machine.authorize(authorize(gate(before, now)), now)?;
         if kind == OutboundKind::NotifyNotice {
             let mut bare = record.statement.clone();
             bare.disclosure_ref = None;
@@ -219,15 +306,49 @@ pub(super) fn run(
             "E2/E3 outbound cannot start without journal acknowledgement",
             offline,
         ));
+        let EvidenceEvent::Attempt(attempt) = &pending else {
+            return Err(Error::Malformed);
+        };
+        let authorized = live.authorize_intent(
+            *attempt.clone(),
+            &binding.key,
+            &history,
+            Generation(1),
+            now,
+            None,
+        )?;
+        let position = Seq(2 * n as u64 + 1);
+        let no_ack = refused(
+            live.apply(authorized.clone(), JournalAppend::Unavailable),
+            Outcome::JournalUnavailable,
+        ) && live.entry(ledger).is_none();
+        live.apply(authorized, ack(position))?;
         machine.journal_result(pending.dedup_key()?, JournalResult::DurableApplied)?;
+        let mut replay_history = history.clone();
+        restored.replay(pending, position, &mut replay_history)?;
+        results.entry("H-ADM-5").or_default().push(check(
+            "durable disclosure creates exposure mark on replay",
+            replay_history.exposures().iter().any(|entry| matches!(entry, ExposureRecord::Mark(mark) if mark.ledger == ledger && mark.possible)),
+        ));
+        results.entry("H-EFF-8").or_default().push(check(
+            &format!("{kind:?} shares a durable append and recovers a possible exposure"),
+            offline
+                && no_ack
+                && restored
+                    .entry(ledger)
+                    .is_some_and(|entry| entry.state() == DisclosureState::Possible),
+        ));
         let mut burn_checks = checks.clone();
-        burn_checks.burn = Err(Outcome::BurnedBeforeDelivery);
+        burn_checks.burn = gate(after, burned_at);
         results.entry("H-RACE-2").or_default().push(check(
-            "burn checked before first outbound byte",
-            refused(
-                machine.clone().start(&effect_key, &burn_checks, now),
-                Outcome::BurnedBeforeDelivery,
-            ),
+            &format!("{kind:?} burn before first byte stops the call"),
+            stopped
+                && transmission(after, None, burned_at)?
+                    == ExternalBurnDecision::CancelBeforeFirstByte
+                && refused(
+                    machine.clone().start(&effect_key, &burn_checks, burned_at),
+                    Outcome::BurnedBeforeDelivery,
+                ),
         ));
         let mut pre_call = machine.clone();
         pre_call.start(&effect_key, &checks, now)?;
@@ -238,7 +359,32 @@ pub(super) fn run(
                 && pre_outcome.details_seq.is_some(),
         ));
         machine.start(&effect_key, &checks, now)?;
+        live.start(ledger, &mut history, Generation(1), now)?;
         machine.first_byte_written(now)?;
+        let left = transmission(after, Some(now), burned_at)?
+            == ExternalBurnDecision::AlreadyInFlightNotRecallable;
+        results.entry("H-RACE-2").or_default().push(check(
+            &format!("{kind:?} in flight stays visible in the disclosure ledger"),
+            left && live.entry(ledger).is_some_and(|entry| {
+                entry.state() == DisclosureState::Possible && entry.intent().path == path
+            }),
+        ));
+        if kind == OutboundKind::EgressWebhook {
+            let mut delivered = machine.clone();
+            let signed = Signed::sign(delivered.response(Some(204), Some(Seq(7)), now)?, signer)?;
+            let event = delivered.record_outcome(signed.clone(), &binding, &checks, now)?;
+            delivered.journal_result(event.dedup_key()?, JournalResult::DurableApplied)?;
+            live.record_outcome(signed, &binding.key, ack(Seq(position.0 + 1)), &mut history)?;
+            results.entry("H-EFF-5").or_default().push(check(
+                "burn stops webhook retries without recalling acknowledged copies",
+                stopped
+                    && left
+                    && delivered.state() == OutboundState::Acknowledged
+                    && live
+                        .entry(ledger)
+                        .is_some_and(|entry| entry.state() == DisclosureState::Acknowledged),
+            ));
+        }
         let outcome = machine.response(None, Some(Seq(7)), now)?;
         outcomes.push(check(
             "lost response after first byte is ambiguous",
@@ -280,7 +426,7 @@ pub(super) fn run(
             },
         ));
         if kind == OutboundKind::BridgeChat {
-            results.insert("H-EFF-6", vec![check("mirror send crosses first-byte boundary and burn prevents another content post", machine.effect().disclosure_state() == Some(DisclosureState::Possible) && authorize_egress(&burned) == AuthorizationDecision::Rejected(Outcome::BurnedBeforeDelivery))]);
+            results.insert("H-EFF-6", vec![check("mirror send crosses first-byte boundary and burn prevents another content post", machine.effect().disclosure_state() == Some(DisclosureState::Possible) && stopped)]);
         }
     }
     results.insert("H-EFF-7", outcomes);

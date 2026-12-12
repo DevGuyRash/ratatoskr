@@ -554,10 +554,8 @@ pub(crate) fn run(seed: u64) -> Result<Results, Error> {
         )],
     );
     effect_cases(&mut results, &mut rng, now, &device_key)?;
-    disclosure_cases(&mut results, &mut rng, now, &device_key)?;
     retention::run(&mut results, &mut rng, now)?;
     approvals::run(&mut results, &mut rng, now)?;
-    outbound::run(&mut results, &mut rng, now, &device_key)?;
     trust::run(&mut results, &mut rng, now)?;
     membership::run(&mut results, &mut rng, now)?;
     access::run(&mut results, &mut rng, now)?;
@@ -730,113 +728,6 @@ fn effect_cases(
             "asynchronous failover cannot claim E1",
             refused(e1.classification(), Outcome::CapabilityAbsent),
         )],
-    );
-    Ok(())
-}
-fn disclosure_cases(
-    results: &mut Results,
-    rng: &mut SeededRng,
-    now: Timestamp,
-    key: &SigningKey,
-) -> Result<(), Error> {
-    use rtk_labels::{
-        labels::{LabelHistory, Position},
-        ledger::JournalAppend,
-    };
-    use rtk_proto::{
-        ArgsCommitment, AttemptEvent, AttemptRecord, DisclosedObject, DisclosureIntent,
-        DisclosurePath, DisclosureState, EvidenceEvent, LedgerId, RecipientClass,
-    };
-    let ek = EffectKey::generate(rng);
-    let id = EffectId::from_bytes([2; 32]);
-    let attempt = AttemptId::from_bytes([2; 16]);
-    let ledger = LedgerId([2; 16]);
-    let record = Signed::sign(
-        AttemptRecord {
-            attempt_id: attempt,
-            effect_id: id,
-            request_id: request(),
-            claim_generation: Generation(1),
-            effect_class: EffectClass::E3,
-            executor: d(1),
-            time: now,
-            disclosure_ref: Some(ledger),
-            args_commitment: ArgsCommitment(rtk_crypto::args_commitment(
-                &ek,
-                "disclose",
-                &false,
-                &space(),
-                &id,
-            )?),
-        },
-        key,
-    )?;
-    let intent = Signed::sign(
-        DisclosureIntent {
-            ledger_id: ledger,
-            attempt_id: attempt,
-            space: space(),
-            object: DisclosedObject::Message(message()),
-            path: DisclosurePath::Webhook,
-            recipient_class: RecipientClass::NamedSink,
-            host_operated: true,
-            actor: d(1),
-            time: now,
-            expiry: None,
-        },
-        key,
-    )?;
-    let event = AttemptEvent::new(record, Some(intent), BTreeSet::new())?;
-    let mut input = label_input(now);
-    input.host_readable_exports_enabled = true;
-    let mut history = LabelHistory::new();
-    history.advance(
-        Position {
-            epoch: rtk_labels::Epoch(1),
-            seq: Seq(1),
-        },
-        Generation(1),
-        &input,
-        now,
-    )?;
-    let mut live = rtk_labels::DisclosureLedger::new(space());
-    let authorized = live.authorize_intent(
-        event.clone(),
-        &key.verifying_key(),
-        &history,
-        Generation(1),
-        now,
-        None,
-    )?;
-    let no_ack = refused(
-        live.apply(authorized.clone(), JournalAppend::Unavailable),
-        Outcome::JournalUnavailable,
-    ) && live.entry(ledger).is_none();
-    live.apply(
-        authorized,
-        JournalAppend::Durable {
-            position: Seq(1),
-            independent: true,
-        },
-    )?;
-    let mut restored = rtk_labels::DisclosureLedger::new(space());
-    restored.replay(
-        EvidenceEvent::Attempt(Box::new(event)),
-        Seq(1),
-        &mut history,
-    )?;
-    results.entry("H-ADM-5").or_default().push(check("durable disclosure creates exposure mark", history.exposures().iter().any(|e| matches!(e, rtk_labels::labels::ExposureRecord::Mark(mark) if mark.ledger == ledger && mark.possible))));
-    results.insert(
-        "H-EFF-8",
-        vec![
-            check("intent and attempt share durable append", no_ack),
-            check(
-                "crash leaves possible exposure",
-                restored
-                    .entry(ledger)
-                    .is_some_and(|e| e.state() == DisclosureState::Possible),
-            ),
-        ],
     );
     Ok(())
 }
