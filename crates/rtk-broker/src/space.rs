@@ -1165,7 +1165,7 @@ where
                 let _ = reply.send(result);
             }
             Command::JoinCard { reply } => {
-                let result = if self.policy.visibility == Discoverability::Listed {
+                let result = if self.policy.visibility != Discoverability::Private {
                     self.policy
                         .card
                         .as_ref()
@@ -1429,7 +1429,7 @@ where
         if policy.generation != Generation(1)
             || !holds(&creator_rights, rights::ADMIN)
             || !policy.lock_permits(caller.principal)
-            || (policy.visibility == Discoverability::Listed && caller.probationary)
+            || (policy.card.is_some() && caller.probationary)
         {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
@@ -3185,9 +3185,9 @@ where
             caller.principal,
             floor_update.as_ref().map(|(action, _)| action),
         )?;
-        let listing = policy.visibility == Discoverability::Listed
-            && (current.visibility != Discoverability::Listed || policy.card != current.card);
-        if listing {
+        if policy.card.is_some()
+            && (current.visibility != policy.visibility || policy.card != current.card)
+        {
             if caller.probationary {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }

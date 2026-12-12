@@ -304,11 +304,11 @@ async fn directory(env: Env) {
         .await;
     assert_eq!(refused(&reply), Outcome::PolicyDenied);
 
-    // Stepping back removes the card for the future.
+    // Stepping back leaves admission reachable by exact ID and removes all directory exposure.
     let mut back = listed.clone();
     back.generation = Generation(4);
     back.visibility = Discoverability::Unlisted;
-    back.card = None;
+    let expected = back.card.clone().unwrap();
     let reply = owner
         .call(&PolicyChange {
             space,
@@ -320,6 +320,11 @@ async fn directory(env: Env) {
         names(&search(&https, "").await),
         BTreeSet::from(["Tea Room".into()])
     );
+
+    let reply = member.call(&rtk_broker::wire::JoinCardRead { space }).await;
+    let response = open_or_refusal::<Accepted>(&reply).unwrap();
+    let direct: Signed<Card> = rtk_codec::from_slice(&response.data.unwrap()).unwrap();
+    assert_eq!(direct, expected);
 
     for client in [owner, steward, member, newcomer] {
         client.close().await;
