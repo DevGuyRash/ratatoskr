@@ -207,7 +207,19 @@ pub(super) fn run(
     };
     let lookup: LookupResponse = rtk_codec::from_slice(&encoded)?;
     verify_lookup(&lookup, vrf_public)?;
-    let mut checkpoint = CheckpointNote::sign(remote.head(), &log_key)?;
+    let remote_key = TransparencySigningKey::generate("remote-kt", NoteRole::Log, rng)?;
+    let mut checkpoint = CheckpointNote::sign(remote.head(), &remote_key)?;
+    let mut changed_response = lookup.clone();
+    changed_response.entry.principal = p(8);
+    remote.append(
+        handle.clone(),
+        lookup.entry.clone(),
+        now.saturating_add(DurationMs::from_secs(1)),
+    )?;
+    let LookupResult::Found(newer) = remote.lookup(handle.clone())? else {
+        return Err(Error::Malformed);
+    };
+    verify_lookup(&newer, vrf_public)?;
     let mut witnesses = Vec::new();
     for n in [1, 2] {
         let name = format!("witness-{n}");
@@ -235,7 +247,7 @@ pub(super) fn run(
     }
     let policy = WitnessPolicy::new(2, witnesses, independence(0))?;
     let bound = DurationMs::from_hours(1);
-    let remote_label = |policy: &WitnessPolicy, at| -> Result<_, Error> {
+    let remote_label = |policy: &WitnessPolicy, at, proof: &LookupResponse| -> Result<_, Error> {
         let freshness = evaluate_freshness(
             &checkpoint,
             None,
@@ -244,28 +256,55 @@ pub(super) fn run(
             at,
             bound,
             remote_origin,
-            &log_key.public_key(),
+            &remote_key.public_key(),
         )?;
-        let mut input = label_input(now);
+        let mut input = label_input(at);
         let fresh = freshness
             .require_fresh(at)
             .ok()
-            .filter(|verified| verified.head() == &lookup.head);
+            .filter(|verified| verified.head() == &proof.head);
         input.kt.head_at = fresh.map(|_| now);
         input.kt.independent_witnesses = fresh.map_or(0, |h| h.counted() as u64);
-        Ok(rtk_labels::labels::evaluate(&input, at).label)
+        Ok((rtk_labels::labels::evaluate(&input, at).label, freshness))
     };
     let mut shared = policy.clone();
     shared.host_operator = independence(1);
     let late = now.saturating_add(DurationMs::from_hours(2));
+    let (current, accepted) = remote_label(&policy, now, &lookup)?;
+    let (expired, overdue) = remote_label(&policy, late, &lookup)?;
+    let (dependent, insufficient) = remote_label(&shared, now, &lookup)?;
+    let later = now.saturating_add(DurationMs::from_secs(1));
+    let (mismatch, prior) = remote_label(&policy, later, &newer)?;
     results.entry("H-ADM-9").or_default().push(check(
         crate::coverage::REMOTE_TRUST,
         lookup.identifier == handle
             && lookup.entry.principal == p(7)
-            && remote_label(&policy, now)? == ConfidentialityLabel::HostConfidential
-            && remote_label(&policy, late)? != ConfidentialityLabel::HostConfidential
-            && remote_label(&shared, now)? != ConfidentialityLabel::HostConfidential
-            && remote_label(&shared, late)? != ConfidentialityLabel::HostConfidential,
+            && matches!(
+                verify_lookup(&changed_response, vrf_public),
+                Err(KtError::SignatureInvalid)
+            )
+            && checkpoint
+                .verify_log_signature(&log_key.public_key())
+                .is_err()
+            && accepted.require_fresh(now)?.counted() == 2
+            && current == ConfidentialityLabel::HostConfidential
+            && matches!(
+                overdue,
+                KtFreshness::Stale {
+                    reason: StaleReason::WitnessesTimely
+                }
+            )
+            && expired != ConfidentialityLabel::HostConfidential
+            && matches!(
+                insufficient,
+                KtFreshness::Stale {
+                    reason: StaleReason::WitnessQuorum
+                }
+            )
+            && shared.count_independent(&checkpoint, now, bound) == 1
+            && dependent != ConfidentialityLabel::HostConfidential
+            && prior.require_fresh(later)?.head() != &newer.head
+            && mismatch != ConfidentialityLabel::HostConfidential,
     ));
     let fresh = evaluate_freshness(
         &note,
