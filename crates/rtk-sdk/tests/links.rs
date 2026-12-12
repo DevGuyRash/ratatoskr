@@ -1980,6 +1980,62 @@ mod shortener {
         }
     }
 
+    /// §23.3 NG-06. A browser may keep the final URL even after the shortener removes its alias.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_cached_shortener_destination_cannot_serve_a_burned_snapshot() {
+        let shop = Shop::start().await;
+        let alice = &shop.world.alice.endpoint;
+        let created = shop.created(shop.input(LinkLevel::L1)).await;
+        let link = created.summary.declaration.link;
+        let custody = shop.custody(false, false);
+        let short = shop
+            .world
+            .client
+            .shorten_link(link, &custody)
+            .await
+            .unwrap();
+        let credential = LinkCredential::parse(&created.credential.unwrap()).unwrap();
+        let share = rtk_sdk::links::short_share_url(&short, &credential).unwrap();
+        assert!(
+            shop.open(&share)
+                .await
+                .unwrap()
+                .starts_with(b"age-encryption.org")
+        );
+        let row = shop.row(&custody, short.as_str()).await;
+        let cached = row["longUrl"].as_str().unwrap();
+        assert_eq!(cached, created.summary.public_url);
+        assert_eq!(shop.world.plain(cached, false).await.status, 200);
+
+        let burn = alice.request_burn(shop.message).await.unwrap();
+        shop.world.client.burn(burn).await.unwrap();
+        common::eventually(alice, || async {
+            shop.world.plain(cached, false).await.status == 404
+        })
+        .await;
+        // The alias still resolves, so the broker must independently refuse its destination.
+        assert_eq!(shop.row(&custody, short.as_str()).await["longUrl"], cached);
+        assert_eq!(
+            shop.open(&share).await.unwrap_err().outcome(),
+            Outcome::NotFound
+        );
+        common::eventually(alice, || async {
+            shop.world.client.synchronize_burns().await.unwrap();
+            shop.world.client.enforce_links().await.unwrap();
+            alice.links_to_unshorten().await.unwrap() == [link]
+        })
+        .await;
+        shop.world
+            .client
+            .unshorten_link(link, &custody)
+            .await
+            .unwrap();
+        assert!(alice.link_short_url(link).await.unwrap().is_none());
+        assert_eq!(shop.world.plain(cached, false).await.status, 404);
+        assert_eq!(*custody.deletes.lock().unwrap(), 1);
+        shutdown(shop.world).await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_link_is_shortened_by_its_endpoint_and_the_short_name_goes_with_its_revocation() {
         let shop = Shop::start().await;
