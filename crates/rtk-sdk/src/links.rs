@@ -1349,15 +1349,17 @@ impl BrokerClient {
     pub async fn ensure_admission_key(&self, space: SpaceId) -> Result<()> {
         self.endpoint.require_visible_space(space).await?;
         match self.endpoint.admission_public_key(space).await {
-            Ok(_) => return Ok(()),
-            Err(error) if error.outcome() == Outcome::PolicyInputStale => {}
+            Ok(_) => {}
+            Err(error) if error.outcome() == Outcome::PolicyInputStale => {
+                let receiver = self.endpoint.publish_admission_receiver(space).await?;
+                self.wait_accepted(receiver, WAIT).await?;
+                let rotation = self.endpoint.rotate_admission_key(space).await?;
+                self.wait_accepted(rotation, WAIT).await?;
+                self.endpoint.admission_public_key(space).await?;
+            }
             Err(error) => return Err(error),
         }
-        let receiver = self.endpoint.publish_admission_receiver(space).await?;
-        self.wait_accepted(receiver, WAIT).await?;
-        let rotation = self.endpoint.rotate_admission_key(space).await?;
-        self.wait_accepted(rotation, WAIT).await?;
-        self.endpoint.admission_public_key(space).await.map(|_| ())
+        self.endpoint.maintain_admission_key(self, space).await
     }
 
     /// Create a prepared link: wait for its typed request to be accepted, claim and run it

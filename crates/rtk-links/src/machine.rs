@@ -863,6 +863,8 @@ impl ServingGate {
 /// Computed by the serving assembler from current authenticated policy/burn projections.
 #[derive(Clone, Debug)]
 pub struct ActionFacts {
+    /// The current public key from the sequenced policy, for L0 instructions only.
+    pub admission_key: Option<rtk_crypto::X25519Public>,
     pub creator_authorized: bool,
     pub revoked_capabilities: BTreeSet<Vec<u8>>,
     pub visible: bool,

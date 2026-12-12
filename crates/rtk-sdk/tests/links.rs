@@ -874,8 +874,10 @@ async fn an_active_box_is_polled_even_after_thirty_two_unrelated_spaces() {
     // Leave the other spaces local. Only the room with a box needs a broker.
     let endpoint = &world.alice.endpoint;
     for _ in 0..33 {
-        endpoint.create_space(world.pki.template(SpaceTemplate::Team), SpaceKind::Group)
-            .await.unwrap();
+        endpoint
+            .create_space(world.pki.template(SpaceTemplate::Team), SpaceKind::Group)
+            .await
+            .unwrap();
     }
     let spaces = endpoint.spaces().await.unwrap();
     assert_eq!(spaces.len(), 33);
@@ -1279,6 +1281,20 @@ async fn an_l0_handle_serves_instructions_and_the_admission_key_to_every_reader_
         );
         assert!(!page.body.starts_with(b"age-encryption.org"));
     }
+    // An existing handle tracks the new admission key without reissuing the URL.
+    let rotation = endpoint.rotate_admission_key(space).await.unwrap();
+    world.client.wait_accepted(rotation, WAIT).await.unwrap();
+    let current = endpoint.admission_public_key(space).await.unwrap();
+    assert_ne!(key.public, current.public);
+    endpoint
+        .maintain_admission_keys(&world.client)
+        .await
+        .unwrap();
+    let page = world.plain(&created.summary.public_url, false).await;
+    assert_eq!(page.status, 200);
+    let text = String::from_utf8(page.body.to_vec()).unwrap();
+    assert!(!text.contains(&advertised));
+    assert!(text.contains(&data_encoding::BASE64URL_NOPAD.encode(&current.public.to_bytes())));
     // Stepping the space back to Private invalidates the handle for the future (§13.9) and no
     // new one is made, but the creator can still end the one it has.
     let policy = endpoint.managed_policy(space).await.unwrap();

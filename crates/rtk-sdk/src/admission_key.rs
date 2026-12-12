@@ -442,7 +442,7 @@ impl Endpoint {
         failure.map_or(Ok(()), Err)
     }
 
-    async fn maintain_admission_key(
+    pub(crate) async fn maintain_admission_key(
         &self,
         client: &crate::BrokerClient,
         space: SpaceId,

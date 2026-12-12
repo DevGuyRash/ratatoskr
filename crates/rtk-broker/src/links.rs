@@ -311,7 +311,9 @@ where
                     return Err(BrokerError::refused(Outcome::Overloaded));
                 }
                 // A handle exists only while its space is Unlisted or Listed (§13.9).
-                if !handle_visible(&shared, space).await? {
+                if declaration.admission_key.is_none()
+                    || declaration.admission_key != handle_key(&shared, space).await?
+                {
                     return Err(BrokerError::refused(Outcome::PolicyDenied));
                 }
                 let store = self.store(&shared, space, &restore)?;
@@ -570,8 +572,12 @@ where
     Ok(signed.verify(&request.caller.key)?.clone())
 }
 
-/// Whether the space's visibility lets an L0 handle exist (§13.9): Unlisted or Listed.
-async fn handle_visible<P, J>(shared: &Shared<P, J>, space: SpaceId) -> BrokerResult<bool>
+/// A handle follows the current sequenced admission key (§13.9), including
+/// withdrawal during rotation and when the space returns to Private.
+async fn handle_key<P, J>(
+    shared: &Shared<P, J>,
+    space: SpaceId,
+) -> BrokerResult<Option<rtk_crypto::X25519Public>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -584,7 +590,10 @@ where
             .await?
             .ok_or_else(BrokerError::not_found)?,
     )?;
-    Ok(policy.visibility != rtk_types::Discoverability::Private)
+    if policy.visibility == rtk_types::Discoverability::Private {
+        return Ok(None);
+    }
+    Ok(policy.card.and_then(|card| card.statement.admission_key))
 }
 
 /// Current action-time facts for `d` (§13.8) from the broker's own authority state. Facts only
@@ -622,17 +631,16 @@ where
                 .is_some();
         }
     }
-    // An L0 handle exists only while the space is Unlisted or Listed (§13.9): stepping back
-    // to Private invalidates it for the future.
-    let visible = if d.level == LinkLevel::L0 {
-        handle_visible(shared, d.space).await?
+    let admission_key = if d.level == LinkLevel::L0 {
+        handle_key(shared, d.space).await?
     } else {
-        true
+        None
     };
     Ok(ActionFacts {
         creator_authorized: creator && !revoked && !ended,
         revoked_capabilities: BTreeSet::new(),
-        visible,
+        visible: d.level != LinkLevel::L0 || admission_key.is_some(),
+        admission_key,
         rate_allowed: true,
         burned,
         author_allows: true,
