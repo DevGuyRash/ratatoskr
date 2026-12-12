@@ -1,5 +1,6 @@
 //! One connected model execution. Journal contents, claims, messages, external effects and
 //! custodian slices survive (or are lost at) the same crash/restore boundary.
+mod explain;
 use crate::{
     Error,
     network::{Network, NetworkEvent, NetworkFaults, Packet},
@@ -161,7 +162,7 @@ struct World {
     possible: [u64; 2],
     retry_faults_used: bool,
     evidence_fault_used: bool,
-    local_attempts: BTreeMap<AttemptId, Signed<AttemptRecord>>,
+    local_attempts: BTreeMap<Seq, Signed<AttemptRecord>>,
     accepted: BTreeMap<rtk_delivery::SendKey, rtk_delivery::Acceptance>,
     lost_messages: BTreeMap<rtk_delivery::SendKey, Outcome>,
     broker_regressed: bool,
@@ -889,7 +890,7 @@ impl World {
         if let EvidenceEvent::Attempt(attempt) = &event {
             let record = attempt.record().clone();
             self.local_attempts
-                .insert(record.statement.attempt_id, record.clone());
+                .insert(Seq(head.position), record.clone());
             self.capture("local-attempt-log", &record)?;
             let copy = self
                 .driver
@@ -1834,6 +1835,7 @@ impl World {
         }
         self.check("no message lost silently", self.messages_accounted()?);
         self.opacity()?;
+        self.explain_requests()?;
         self.capture(
             "endpoint-result-summary",
             &(
@@ -1911,7 +1913,6 @@ pub(crate) fn check_case(case: &CaseReport) -> Result<crate::TraceCheck, Error> 
 pub(crate) fn canonical_gaps() -> Vec<String> {
     [
         "AT-CAN-07/08: this run omits custodian bound-use projection, secret relay and slice accounting",
-        "AT-CAN-11: this run captures endpoint results without rendering rtk-explain output",
         "INV-73: PostgreSQL and complete service/adversarial/federation fault combinations require their real drivers",
     ].map(str::to_owned).to_vec()
 }

@@ -21,7 +21,7 @@ M8 requires an architecture-owner decision outside the assigned `rtk-harness` cr
 
 The canonical run exchanges three logical work requests through a shared faulted network queue and uses the real sequencer, claim, effect, retention, wake and label evaluators. Attempts and outcomes go through the real commit protocol and its signature/fence checks. Local attempt copies persist outside broker backups; sealed attempt-control copies are sequenced. The two executor fixtures derive the same external key. The external fakes expose actual call/effect counts, and every duplicate or uncertain outcome appears in the report. Revocation inputs model an already-authorized authority event; identity signatures and policy evaluation are not reimplemented here.
 
-The canonical simulation does not drive the complete secret-use, relay and explain paths. `CaseReport::missing` names AT-CAN-07/08 (real secret use, projection and relay), AT-CAN-11 (real explain output), and the remaining backend/service fault coverage. The standing scenarios separately scan captures made from synthetic secret fixtures.
+After recovery, each case renders the three requests through `rtk-explain` in compact JSON, pretty text and Mermaid. The trace uses the local acknowledged attempt positions, restored outcome records and applied authority journal. Lost evidence stays explicit even when the endpoint retains its own attempt. The separate CLI process tests cover command dispatch. The canonical model still lacks the full custodian path and service fault matrix.
 
 ## Coverage and evidence
 

@@ -354,3 +354,74 @@ fn a_single_lost_request_is_retried_among_delivered_and_duplicated_peers() {
     );
     assert!(case.passed(), "{:?}", case.criteria);
 }
+
+#[test]
+fn explain_reads_post_restore_journals_and_keeps_endpoint_attempts() {
+    for restore in [
+        RestoreVariant::JournalsIntact,
+        RestoreVariant::EvidenceJournalLost,
+    ] {
+        let case = run_case(
+            4,
+            FaultSchedule {
+                boundary: PersistenceBoundary::Pb3,
+                stance: E3Stance::AtLeastOnce,
+                external: ExternalFake::NonConforming,
+                restore,
+                ..FaultSchedule::for_seed(4)
+            },
+        )
+        .unwrap();
+        assert!(case.passed(), "{:?}", case.criteria);
+        let reports: Vec<serde_json::Value> = case
+            .captures
+            .iter()
+            .filter(|c| c.sink == "explain-json")
+            .map(|c| serde_json::from_slice(&c.bytes).unwrap())
+            .collect();
+        assert_eq!(reports.len(), 3);
+        assert_eq!(reports[0]["trace"]["attempts"], serde_json::json!([]));
+        assert_eq!(
+            reports[0]["detail"]["request"]["state"],
+            "OperationallyClosed"
+        );
+        for (report, effect) in reports[1..].iter().zip(&case.effects) {
+            let detail = &report["detail"]["request"];
+            assert_eq!(detail["id"], serde_json::json!(effect.request));
+            assert_eq!(report["trace"]["authority"][0]["position"], 1);
+            let attempts = report["trace"]["attempts"].as_array().unwrap();
+            assert_eq!(attempts.len(), 2);
+            assert_eq!(attempts[0]["duplicates"], 0);
+            assert_eq!(attempts[1]["duplicates"], 1);
+            if restore == RestoreVariant::EvidenceJournalLost {
+                assert_eq!(detail["final_outcome"], "outcome-unknown: evidence-gap");
+                assert_eq!(attempts[1]["recovery"], "outcome-unknown: evidence-gap");
+                assert!(attempts[1]["outcome"].is_null());
+            } else {
+                assert!(detail["final_outcome"].is_null());
+                assert_eq!(attempts[1]["outcome"]["status"], "done");
+            }
+        }
+        for sink in ["explain-diagram", "explain-text"] {
+            let outputs: Vec<_> = case
+                .captures
+                .iter()
+                .filter(|c| c.sink == sink)
+                .map(|c| std::str::from_utf8(&c.bytes).unwrap())
+                .collect();
+            assert_eq!(outputs.len(), 3);
+            assert!(outputs.iter().all(|s| s.contains("revocation")));
+            assert_eq!(
+                outputs
+                    .iter()
+                    .filter(|s| s.contains("evidence-gap"))
+                    .count(),
+                if restore == RestoreVariant::EvidenceJournalLost {
+                    2
+                } else {
+                    0
+                }
+            );
+        }
+    }
+}
