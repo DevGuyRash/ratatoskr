@@ -776,18 +776,19 @@ pub(crate) struct LedgerLinks {
 /// declaration in the same transaction as the disclosure and signature checks.
 #[cfg(feature = "gateway")]
 pub(crate) fn bind_import(tx: &crate::store::Tx<'_>, d: &Declaration) -> Result<()> {
+    if let Some(previous) = ledger_links(tx, d.space)?.bindings.get(&d.ledger) {
+        return if *previous == d.link {
+            Ok(())
+        } else {
+            Err(Outcome::Fenced.into())
+        };
+    }
     let key = [
         d.space.as_bytes().as_slice(),
         d.ledger.as_bytes().as_slice(),
     ]
     .concat();
     let binding = (d.ledger, d.link);
-    if let Some(previous) = tx.get::<(rtk_proto::LedgerId, LinkId)>(IMPORTED, &key)? {
-        if previous != binding {
-            return Err(Outcome::Fenced.into());
-        }
-        return Ok(());
-    }
     tx.put(IMPORTED, &key, &binding)
 }
 

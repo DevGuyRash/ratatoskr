@@ -535,6 +535,28 @@ async fn scenario(mut env: Env) {
         created_links.push(pair);
     }
     client.register_gateway_state().await.unwrap();
+    // A refused import must not turn a recorded disclosure into a live link.
+    // Repeating a signed import after that refusal must count exactly one link.
+    let (creation, header) = &created_links[0];
+    let mut changed = creation.clone();
+    changed.statement.sealed_declaration.push(1);
+    let inventory = || member.endpoint.space_inventories(space);
+    let before = inventory().await.unwrap().exported.live;
+    let rejected = client.import_gateway_link(changed, header.clone()).await;
+    assert!(
+        matches!(rejected, Err(ref error) if rtk_types::HasOutcome::outcome(error) == rtk_types::Outcome::SignatureInvalid)
+    );
+    assert_eq!(inventory().await.unwrap().exported.live, before);
+    for _ in 0..2 {
+        client
+            .import_gateway_link(creation.clone(), header.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            inventory().await.unwrap().exported.live.get("link"),
+            Some(&1)
+        );
+    }
     client.close().await;
     let state = sdk::process::snapshot(&member, pki.now());
     std::fs::set_permissions(state.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
