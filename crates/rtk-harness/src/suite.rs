@@ -289,37 +289,6 @@ pub(crate) fn run(seed: u64) -> Result<Results, Error> {
             ),
         ],
     );
-    let mut feed = rtk_retention::feed::BurnFeed::new(space());
-    let head = Signed::sign(
-        rtk_retention::feed::BurnFeedHead {
-            space: space(),
-            journal: rtk_proto::FeedHead {
-                position: 0,
-                hash: [0; 32],
-            },
-            through: Seq(3),
-            at: now,
-        },
-        &broker_key,
-    )?;
-    feed.finish_sync(&head, &broker_key.verifying_key(), now)?;
-    let stale = now
-        .saturating_add(rtk_types::defaults::BURN_SYNC_MAX_STALENESS)
-        .saturating_add(DurationMs::from_millis(1));
-    results.insert(
-        "H-ADV-5",
-        vec![check(
-            "stale quote hidden",
-            refused(
-                feed.check_gate(
-                    rtk_retention::feed::GatedAction::Quote { reply: Seq(3) },
-                    stale,
-                    rtk_types::defaults::BURN_SYNC_MAX_STALENESS,
-                ),
-                Outcome::QuoteHiddenSyncRequired,
-            ),
-        )],
-    );
     // Label inputs are the authenticated facts a driver must supply, not mocked decisions.
     let mut labels = label_input(now);
     let strong =
@@ -486,14 +455,6 @@ pub(crate) fn run(seed: u64) -> Result<Results, Error> {
             ),
         ],
     );
-    let mut pings =
-        rtk_wake::PingLimiter::new(rtk_wake::WakeBudget::new(1, DurationMs::from_secs(1)));
-    let first = pings.admit(now);
-    let second = pings.admit(now);
-    results.insert(
-        "H-ADV-3",
-        vec![check("forged pings rate limited", first != second)],
-    );
     let request = rtk_wake::WakeRequest::new(WakeLevel::Urgent, [p(2)])?;
     let grant = rtk_wake::grant_wake(rtk_wake::WakeGrantInput {
         now,
@@ -557,7 +518,7 @@ pub(crate) fn run(seed: u64) -> Result<Results, Error> {
         )],
     );
     effect_cases(&mut results, &mut rng, now, &device_key)?;
-    retention::run(&mut results, &mut rng, now)?;
+    retention::run(&mut results, &mut rng, now, &rights, &cycles)?;
     approvals::run(&mut results, &mut rng, now)?;
     trust::run(&mut results, &mut rng, now)?;
     membership::run(&mut results, &mut rng, now)?;

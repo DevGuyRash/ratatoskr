@@ -25,6 +25,17 @@ fn covering_array_reaches_every_registered_parameter_pair_without_claiming_execu
     assert_eq!(NAMED_GROUPS.len(), 21);
     assert!(report.manifest.groups.iter().all(|g| !g.covered));
     assert!(report.manifest.signature.is_none());
+    assert!(!report.observed_capabilities.is_empty());
+    for id in &report.observed_capabilities {
+        assert!(
+            report.manifest.capabilities[id]
+                .statuses
+                .contains(&rtk_types::EvidenceStatus::Rehearsed)
+        );
+    }
+    let error = report.manifest.validate().unwrap_err();
+    assert_eq!(error.outcome, rtk_types::Outcome::PolicyDenied);
+    assert_eq!(error.reason, "evidence manifest is not signed");
     assert_eq!(
         covering_array(&report.manifest.parameter_partitions).unwrap(),
         report.planned_rows

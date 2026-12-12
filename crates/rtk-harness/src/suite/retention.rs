@@ -59,8 +59,8 @@ impl Message {
             claim_generation: Generation(1),
             size_bucket: SizeBucket(1),
             audience: Audience::ThreadSubscribers,
-            wake_requested: WakeLevel::None,
-            wake_targets: BTreeSet::new(),
+            wake_requested: WakeLevel::Normal,
+            wake_targets: BTreeSet::from([p(2)]),
             budget_claim: None,
             burn_class: HeaderBurnClass {
                 triggers: BurnClass::new([trigger]),
@@ -83,7 +83,7 @@ impl Message {
                 seq: Seq(1),
                 generation: Generation(1),
                 delivered_at: now,
-                wake_granted: WakeLevel::None,
+                wake_granted: WakeLevel::Normal,
                 header_digest: header.digest()?,
                 epoch: 1,
                 franking_tag: FrankingTag([0; 32]),
@@ -158,31 +158,116 @@ impl Message {
             &self.broker,
         )?)
     }
-    fn synchronize(&self, feed: &mut BurnFeed, at: Timestamp) -> Result<(), Error> {
+    fn checkpoint(&self, feed: &BurnFeed, at: Timestamp) -> Result<Signed<BurnFeedHead>, Error> {
         let h = feed.journal_head();
-        feed.finish_sync(
-            &Signed::sign(
-                BurnFeedHead {
-                    space: space(),
-                    journal: FeedHead {
-                        position: h.position,
-                        hash: h.hash.0,
-                    },
-                    through: Seq(10),
-                    at,
+        Ok(Signed::sign(
+            BurnFeedHead {
+                space: space(),
+                journal: FeedHead {
+                    position: h.position,
+                    hash: h.hash.0,
                 },
-                &self.broker,
-            )?,
-            &self.broker_key,
-            at,
-        )?;
+                through: Seq(10),
+                at,
+            },
+            &self.broker,
+        )?)
+    }
+
+    fn synchronize(&self, feed: &mut BurnFeed, at: Timestamp) -> Result<(), Error> {
+        feed.finish_sync(&self.checkpoint(feed, at)?, &self.broker_key, at)?;
+        Ok(())
+    }
+
+    fn wake(
+        &self,
+        results: &mut Results,
+        now: Timestamp,
+        rights: &rtk_wake::WakeRights,
+        cycles: &rtk_wake::WakeCycleDetector,
+    ) -> Result<(), Error> {
+        use rtk_wake::{
+            DispatchDecision, DispatchGate, DispatchInput, EndpointWakeState, MessageValidation,
+            PingDecision, WakeBudget, WakeError, WakeRequest, dispatch_wake,
+        };
+        let mut state = EndpointWakeState::new(WakeBudget::new(1, DurationMs::from_secs(1)), 1);
+        let checks = results.entry("H-ADV-3").or_default();
+        checks.push(check(
+            "an unsolicited ping permits one fetch, repeated pings are suppressed",
+            state.pings.admit(now) == PingDecision::Fetch
+                && state.pings.admit(now) == PingDecision::RateLimited,
+        ));
+        let h = &self.header.statement;
+        let request = WakeRequest::new(h.wake_requested, h.wake_targets.iter().copied())?;
+        let annotation = self.annotation.verify(&self.broker_key)?;
+        let sender = self.devices.get(&h.sender_device).ok_or(Error::Malformed)?;
+        let honest = h.content_commitment
+            == rtk_crypto::commit(
+                &self.body.franking_key,
+                &h.commitment_input()?,
+                &self.body.encode()?,
+            );
+        let mut dispatch = |header: &SignedHeader| {
+            dispatch_wake(
+                &mut state,
+                DispatchInput {
+                    message_id: annotation.header_digest,
+                    request: &request,
+                    target: p(2),
+                    sender: sender.principal,
+                    cycles,
+                    broker_grant: Some(annotation.wake_granted),
+                    consent_ceiling: WakeLevel::Normal,
+                    local_policy_ceiling: WakeLevel::Normal,
+                    role_proof: rights,
+                    message_seq: Some(annotation.seq),
+                    validation: MessageValidation {
+                        signature_valid: header.verify(&sender.key).is_ok()
+                            && header
+                                .digest()
+                                .is_ok_and(|id| id == annotation.header_digest),
+                        sender_admitted: self.devices.contains_key(&header.statement.sender_device),
+                        header_honest: honest,
+                    },
+                    gate: DispatchGate::Ready,
+                    flags: Default::default(),
+                    now,
+                    interrupt_deadline: now.saturating_add(DurationMs::from_secs(1)),
+                    expires_at: now.saturating_add(DurationMs::from_secs(1)),
+                },
+            )
+        };
+        // Keep the broker's real grant and the sender's exact body. A different device
+        // signing the same fields must neither launch a model nor consume the replay slot.
+        let forged = Signed::sign(h.clone(), &self.recipient)?;
+        let rejected = dispatch(&forged) == Err(WakeError::Unvalidated);
+        let once = matches!(
+            dispatch(&self.header)?,
+            DispatchDecision::Wake {
+                level: WakeLevel::Normal,
+                ..
+            }
+        ) && dispatch(&self.header)? == DispatchDecision::Duplicate;
+        for id in ["H-ADV-3", "H-ADV-4"] {
+            results.entry(id).or_default().push(check(
+                "a broker grant cannot dispatch a forgery, the valid signed message wakes once",
+                rejected && once,
+            ));
+        }
         Ok(())
     }
 }
 
-pub(super) fn run(results: &mut Results, rng: &mut SeededRng, now: Timestamp) -> Result<(), Error> {
+pub(super) fn run(
+    results: &mut Results,
+    rng: &mut SeededRng,
+    now: Timestamp,
+    rights: &rtk_wake::WakeRights,
+    cycles: &rtk_wake::WakeCycleDetector,
+) -> Result<(), Error> {
     let at = now.saturating_add(DurationMs::from_secs(1));
     let f = Message::new(rng, now, BurnTrigger::AtTime { at })?;
+    f.wake(results, now, rights, cycles)?;
     let mut feed = BurnFeed::new(space());
     f.synchronize(&mut feed, now)?;
     let target = SourceClass::verify(f.message(), &f.devices, &f.broker_key)?;
@@ -304,6 +389,28 @@ pub(super) fn run(results: &mut Results, rng: &mut SeededRng, now: Timestamp) ->
     )?;
     let before_burn = feed.clone();
     feed.apply(&entry, Some(&valid), false)?;
+    let checkpoint = f.checkpoint(&feed, stale_at)?;
+    let mut withheld = before_burn.clone();
+    let missing = refused(
+        withheld.finish_sync(&checkpoint, &f.broker_key, stale_at),
+        Outcome::PolicyInputStale,
+    );
+    let stale_quote = render(&withheld, &managed, &quote, true, target.source, stale_at)?;
+    feed.finish_sync(&checkpoint, &f.broker_key, stale_at)?;
+    results.insert(
+        "H-ADV-5",
+        vec![
+            check(
+                "the next signed checkpoint requires the withheld burn entry",
+                missing && feed.catch_up_ready(),
+            ),
+            check(
+                "stale sync hides both a verified local excerpt and an unheld quote",
+                live && hidden
+                    && stale_quote == QuoteRendering::Hidden(Outcome::QuoteHiddenSyncRequired),
+            ),
+        ],
+    );
     managed.apply_feed(&feed);
     let deleted = render(&feed, &managed, &quote, false, target.source, stale_at)?
         == QuoteRendering::Hidden(Outcome::TargetBurned);

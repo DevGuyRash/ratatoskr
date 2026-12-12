@@ -112,6 +112,55 @@ pub(super) async fn run(
     };
     let frozen = make_event("accepted")?;
     let different = make_event("modified")?;
+    let old = Ed25519SigningKey::generate(rng);
+    let old_pin = old.verifying_key();
+    let current = Ed25519SigningKey::generate(rng);
+    let current_pin = current.verifying_key();
+    // The broker can sign an activity assertion without any underlying message.
+    let ping = FrozenEvent::ping(
+        EventId::new("activity-1")?,
+        "https://broker.invalid/",
+        now,
+        rtk_webhooks::cloudevents::PingData {
+            subscription: "subscription".into(),
+            space: "room".into(),
+            cursor: Some(1),
+            kind: None,
+            wake_granted: Some(true),
+        },
+        false,
+    )?;
+    let broker = Ed25519SigningKey::generate(rng);
+    let pin = broker.verifying_key();
+    let signed_ping = SignedWebhookHeaders::sign(
+        &[&WebhookSigner::Ed25519(broker)],
+        ping.id().as_str(),
+        now,
+        ping.bytes(),
+        &NoMac,
+        pool,
+        None,
+    )
+    .await?;
+    let verify_ping = |keys| {
+        rtk_webhooks::signing::verify(
+            &signed_ping.webhook_id,
+            &signed_ping.webhook_timestamp,
+            &signed_ping.webhook_signature,
+            ping.bytes(),
+            keys,
+            now,
+            &NoMac,
+            pool,
+        )
+    };
+    let trusted = [TrustedKey::Ed25519(pin)];
+    let unrelated = [TrustedKey::Ed25519(current_pin)];
+    results.entry("H-ADV-4").or_default().push(check(
+        "acting on a signed activity ping alone trusts the broker's assertion",
+        verify_ping(&trusted).await?.webhook_id == ping.id().as_str()
+            && refused(verify_ping(&unrelated).await, Outcome::SignatureInvalid),
+    ));
     let checks = results.entry("H-LNK-6").or_default();
     checks.push(check(
         "same event cannot retry with different payload bytes",
@@ -122,10 +171,6 @@ pub(super) async fn run(
             ),
     ));
 
-    let old = Ed25519SigningKey::generate(rng);
-    let old_pin = old.verifying_key();
-    let current = Ed25519SigningKey::generate(rng);
-    let current_pin = current.verifying_key();
     let mut keys = SigningKeys::new(Generation(1), WebhookSigner::Ed25519(old), 1)?;
     let queued = keys.queue(frozen.id().clone())?;
     let later = now.saturating_add(DurationMs::from_secs(1));

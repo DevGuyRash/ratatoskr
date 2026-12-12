@@ -215,10 +215,7 @@ fn missing(id: &str) -> &'static [&'static str] {
         "H-CNT-2" => &["Federation coordinator and broker minority-side grants"],
         "H-CNT-4" => &["Adapter activation completion and live W4 runtime measurements"],
         "H-ADV-1" => &["Signed cross-endpoint checkpoint comparison through broker/SDK drivers"],
-        "H-ADV-3" | "H-ADV-4" => {
-            &["Broker ping webhook sink and SDK semantic dispatch integration"]
-        }
-        "H-ADV-5" => &["Broker withheld-feed gaps and export/bridge/notify driver integration"],
+        "H-ADV-3" | "H-ADV-4" | "H-ADV-5" => &[],
         "H-RACE-7" | "H-SEC-8" => &[],
         "H-REST-2" | "H-REST-4" | "H-RPL-14" | "H-RPL-15" => &[],
         "H-REST-6" => {

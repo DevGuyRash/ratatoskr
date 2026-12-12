@@ -265,6 +265,16 @@ pub(super) fn run(
         let contract =
             crate::trace::Contract::rehearsal(class, kind.default_stance()).classification()?;
         let mut machine = OutboundMachine::new(kind, id, request(), contract, now)?;
+        let mut stale = machine.clone();
+        let decision = stale.authorize(authorize(gate(before, stale_at)), stale_at)?;
+        results.entry("H-ADV-5").or_default().push(check(
+            &format!("{kind:?} cannot start while the feed is withheld"),
+            matches!(decision, OutboundState::Rejected | OutboundState::Deferred)
+                && refused(
+                    stale.start(&effect_key, &checks, stale_at),
+                    Outcome::PolicyDenied,
+                ),
+        ));
         machine.authorize(authorize(gate(before, now)), now)?;
         if kind == OutboundKind::NotifyNotice {
             let mut bare = record.statement.clone();
