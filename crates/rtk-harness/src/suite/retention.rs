@@ -725,3 +725,12 @@ fn tier_c(f: &Message, results: &mut Results, rng: &mut SeededRng) -> Result<(),
     );
     Ok(())
 }
+
+pub(super) fn request_header(rng: &mut SeededRng, now: Timestamp) -> Result<PublicHeader, Error> {
+    let mut header = Message::new(rng, now, BurnTrigger::ViewOnce)?
+        .header
+        .statement;
+    header.kind = Kind::Request;
+    header.op_class = OpClass::Act;
+    Ok(header)
+}

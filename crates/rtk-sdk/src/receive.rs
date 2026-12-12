@@ -1278,12 +1278,20 @@ fn follow_chain(
     crate::chain::append(ctx, annotation.statement.seq, header)
 }
 
-/// A bundle item's freshness decides how its inbox entry is held (§5.1).
+impl crate::dispatch::InboxState {
+    /// A bundle item's freshness decides how its inbox entry is held (§5.1).
+    pub fn bundle_hold(freshness: Option<&Outcome>) -> Option<Self> {
+        match freshness {
+            Some(Outcome::BundleStale) => Some(Self::HistoryOnly),
+            Some(Outcome::OfflineStale) => Some(Self::Held(Outcome::OfflineStale)),
+            _ => None,
+        }
+    }
+}
+
 fn hold_as(ctx: &Ctx<'_>, message: MessageRef, freshness: Option<&Outcome>) -> Result<()> {
-    let state = match freshness {
-        Some(Outcome::BundleStale) => crate::dispatch::InboxState::HistoryOnly,
-        Some(Outcome::OfflineStale) => crate::dispatch::InboxState::Held(Outcome::OfflineStale),
-        _ => return Ok(()),
+    let Some(state) = crate::dispatch::InboxState::bundle_hold(freshness) else {
+        return Ok(());
     };
     if let Some(mut entry) = crate::dispatch::inbox_entry(ctx.tx, message)? {
         entry.state = state;

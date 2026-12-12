@@ -33,6 +33,45 @@ pub struct BundleImport {
     pub items: Vec<ImportedItem>,
 }
 
+impl BundleImport {
+    /// Classify an authenticated manifest against the endpoint's durable marks (§5.1).
+    pub fn freshness(stamp: &FreshnessStamp, marks: &HighWaterMarks) -> Result<Option<Outcome>> {
+        if !stamp.contradicted(marks).is_empty() {
+            tracing::warn!(target: "rtk_sdk", "bundle stamp contradicts this endpoint's feeds");
+            return Err(SdkError::Outcome(Outcome::PolicyDenied));
+        }
+        let freshness = if !stamp.rolled_back(marks).is_empty() {
+            Some(Outcome::BundleStale)
+        } else if !FreshnessStamp::missing(marks).is_empty() {
+            Some(Outcome::OfflineStale)
+        } else {
+            None
+        };
+        Ok(freshness)
+    }
+
+    /// Reject a file before decoding and recheck the signed item count before any write.
+    pub fn check_limits(
+        settings: &rtk_types::OperationalDefaults,
+        bytes: u64,
+        items: u64,
+    ) -> Result<()> {
+        if bytes > settings.bundle_max_size {
+            return Err(Outcome::BoundViolated {
+                parameter: rtk_types::Param::BundleMaxSize,
+            }
+            .into());
+        }
+        if items > settings.bundle_max_items {
+            return Err(Outcome::BoundViolated {
+                parameter: rtk_types::Param::BundleMaxItems,
+            }
+            .into());
+        }
+        Ok(())
+    }
+}
+
 /// One item's result.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImportedItem {
@@ -228,17 +267,7 @@ fn open(ctx: &Ctx<'_>, bytes: &[u8]) -> Result<(Bundle, [u8; 32], Option<Outcome
     let id = rtk_proto::tagged_digest("rtk-sdk.bundle", bundle.manifest())?;
     let marks = high_water(ctx, bundle.manifest().space)?;
     let stamp = bundle.manifest().stamp;
-    if !stamp.contradicted(&marks).is_empty() {
-        tracing::warn!(target: "rtk_sdk", "bundle stamp contradicts this endpoint's feeds");
-        return Err(SdkError::Outcome(Outcome::PolicyDenied));
-    }
-    let freshness = if !stamp.rolled_back(&marks).is_empty() {
-        Some(Outcome::BundleStale)
-    } else if !FreshnessStamp::missing(&marks).is_empty() {
-        Some(Outcome::OfflineStale)
-    } else {
-        None
-    };
+    let freshness = BundleImport::freshness(&stamp, &marks)?;
     Ok((bundle, id, freshness))
 }
 
@@ -384,19 +413,13 @@ impl Endpoint {
         let (items, id, freshness, bundle_space, exporter) = self
             .run(move |ctx| {
                 let settings = ctx.operational()?;
-                if bytes.len() as u64 > settings.bundle_max_size {
-                    return Err(Outcome::BoundViolated {
-                        parameter: rtk_types::Param::BundleMaxSize,
-                    }
-                    .into());
-                }
+                BundleImport::check_limits(&settings, bytes.len() as u64, 0)?;
                 let (bundle, id, freshness) = open(ctx, &bytes)?;
-                if bundle.items().len() as u64 > settings.bundle_max_items {
-                    return Err(Outcome::BoundViolated {
-                        parameter: rtk_types::Param::BundleMaxItems,
-                    }
-                    .into());
-                }
+                BundleImport::check_limits(
+                    &settings,
+                    bytes.len() as u64,
+                    bundle.items().len() as u64,
+                )?;
                 let (space, exporter) = (bundle.manifest().space, bundle.manifest().exporter);
                 Ok((bundle.into_items(), id, freshness, space, exporter))
             })

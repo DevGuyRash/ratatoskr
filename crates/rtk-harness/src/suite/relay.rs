@@ -104,7 +104,7 @@ pub(super) fn run(
         whole_value_candidate: false,
         closed_release: true,
     };
-    let context = UseContext {
+    let mut context = UseContext {
         observed_capabilities: &policy.evidence,
         operation_effect: EffectClass::E1,
         custody: path.custody,
@@ -132,18 +132,35 @@ pub(super) fn run(
     let mut ledger = LeakageLedger::new(policy.lineage, 128, 80, None)?;
     ledger.allocate(source.id, source.custodian, 48)?;
     let initial = UseState::new(&policy, now)?;
-    let predicted = initial
-        .clone()
-        .admit(&valid, &passport, &context, &mut ledger.clone(), now)?;
+    initial.check_retry(&valid, &passport, &context, &ledger, now)?;
     let mut spent = initial.clone();
     let executed = spent.admit(&valid, &passport, &context, &mut ledger.clone(), now)?;
     results.entry("H-APR-4").or_default().push(check(
-        "secret admission on the snapshot preserves the last slice until execution",
-        predicted.handle() == policy.handle
-            && predicted.count() == executed.count()
+        "read-only secret admission preserves the last slice until execution",
+        executed.handle() == policy.handle
+            && spent
+                .check_retry(&valid, &passport, &context, &ledger, now)
+                .is_err()
             && initial.counts().remaining(source.custodian) == Some(1)
             && spent.counts().remaining(source.custodian) == Some(0),
     ));
+    let mut offline = policy.clone();
+    offline.uses[0].effect = EffectClass::E3;
+    let offline_credential =
+        PolicyCredential::mint(offline.clone(), &issuer, holder, now, policy.expires, rng)?;
+    let checked = offline_credential.verify(issuer.root()?, &verification)?;
+    let mut disconnected = UseState::new(&offline, now)?;
+    context.operation_effect = EffectClass::E3;
+    context.journal_acknowledged = false;
+    results.entry("H-OFF-2").or_default().push(check(
+        "signed secret use lacks an authoritative journal acknowledgment and preserves the slice",
+        refused(
+            disconnected.admit(&checked, &passport, &context, &mut ledger.clone(), now),
+            Outcome::JournalUnavailable,
+        ) && disconnected.counts().remaining(source.custodian) == Some(1),
+    ));
+    context.operation_effect = EffectClass::E1;
+    context.journal_acknowledged = true;
     let mut revoked = initial.clone();
     revoked.revoke();
     let denied = Outcome::SecretUseDenied { reason: None };

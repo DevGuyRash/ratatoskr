@@ -8,6 +8,7 @@ mod external_binding;
 mod links;
 mod membership;
 mod mls;
+mod offline;
 mod origin;
 mod outbound;
 mod preflight;
@@ -514,7 +515,7 @@ pub(crate) fn run(seed: u64) -> Result<Results, Error> {
             && matches!(downgraded.outcome(), Some(Outcome::WakeDowngraded { .. })),
     ));
     access::reply_chain(&mut results)?;
-    let anchor = trust::run(&mut results, &mut rng, now)?;
+    let (anchor, kt) = trust::run(&mut results, &mut rng, now)?;
     effect_cases(&mut results, &mut rng, now, &device_key, anchor)?;
     retention::run(&mut results, &mut rng, now, &rights, &cycles)?;
     approvals::run(&mut results, &mut rng, now)?;
@@ -533,6 +534,7 @@ pub(crate) fn run(seed: u64) -> Result<Results, Error> {
                 )
                 .map_err(|_| Error::Worker)?,
             );
+            offline::run(&mut results, &mut rng, now, &broker_key, kt, pool.clone()).await?;
             recovery::storage(&mut results).await?;
             webhooks::run(&mut results, &mut rng, &device_key, now, &pool).await?;
             links::run(&mut results, &mut rng, &device_key, &broker_key, now, pool).await
@@ -625,6 +627,32 @@ fn effect_cases(
             unavailable && machine.start_call(&ek, &checks, now).is_err(),
         )],
     );
+    let mut intent = record.statement.clone();
+    intent.effect_class = EffectClass::E2;
+    let mut e2 = EffectMachine::new(
+        id,
+        request(),
+        crate::trace::Contract::rehearsal(EffectClass::E2, E3Stance::AtMostOnce)
+            .classification()
+            .map_err(|e| Error::Refused(e.outcome()))?,
+    )?;
+    let pending = e2.prepare(
+        AttemptEvent::new(Signed::sign(intent, key)?, None, BTreeSet::new())?,
+        &binding,
+        &ek,
+        "suite",
+        &false,
+        &space(),
+        &checks,
+        now,
+    )?;
+    results.entry("H-OFF-2").or_default().push(check(
+        "E2 cannot start while its authoritative journal is offline",
+        refused(
+            e2.journal_result(pending.dedup_key()?, JournalResult::Unavailable),
+            Outcome::JournalUnavailable,
+        ) && e2.start_call(&ek, &checks, now).is_err(),
+    ));
     machine.journal_result(event.dedup_key()?, JournalResult::DurableApplied)?;
     let mut discarded = machine.clone();
     results.entry("H-FED-1").or_default().push(check(

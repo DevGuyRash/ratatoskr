@@ -1,0 +1,172 @@
+//! §§5.1, 21.2. Signed carry files, offline holds and resumption after a local write fails.
+use super::*;
+use rtk_crypto::{ComputePool, KeyStore, MemoryKeyStore};
+use rtk_proto::{
+    Bundle, BundleItem, FeedHead, FreshnessStamp, HighWaterMarks, KtTreeHead, QrPart, QrReassembly,
+    SendMessage,
+};
+use rtk_sdk::{BundleImport, Endpoint, EndpointConfig, InboxState, KtTrust, TrustAnchors};
+use rtk_store::EndpointStore;
+use rtk_types::{OperationalDefaults, Param};
+use std::sync::Arc;
+
+pub(super) async fn run(
+    results: &mut Results,
+    rng: &mut SeededRng,
+    now: Timestamp,
+    broker: &SigningKey,
+    kt: KtTrust,
+    pool: Arc<ComputePool>,
+) -> Result<(), Error> {
+    let keys = Arc::new(MemoryKeyStore::new());
+    let trust = TrustAnchors {
+        kt,
+        broker: broker.verifying_key(),
+        org_roots: vec![],
+        release_signers: vec![],
+    };
+    let config = |rng: &mut SeededRng| -> Result<_, Error> {
+        Ok(EndpointConfig {
+            keystore: keys.clone(),
+            pool: pool.clone(),
+            profiles: super::mls::profiles(rng)?,
+            clock: Arc::new(rtk_env::ManualClock::new(now)),
+            rng: Box::new(SeededRng::from_u64(701)),
+            trust: trust.clone(),
+            operations: rtk_policy::OperationRegistry::core(),
+            wake: Default::default(),
+        })
+    };
+    let dir = tempfile::tempdir().map_err(|_| Error::Worker)?;
+    let path = dir.path().join("endpoint.db");
+    let endpoint = Endpoint::create(EndpointStore::open(&path)?, config(rng)?).await?;
+    let device = endpoint.device();
+    let key = keys
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .map_err(|_| Error::Worker)?
+        .ok_or(Error::Malformed)?;
+    let stamp = FreshnessStamp {
+        sequencer_generation: Generation(2),
+        policy_generation: Generation(2),
+        burn_feed_head: FeedHead {
+            position: 1,
+            hash: [1; 32],
+        },
+        revocation_feed_head: FeedHead {
+            position: 2,
+            hash: [2; 32],
+        },
+        kt_head: KtTreeHead {
+            tree_size: 3,
+            root_hash: [3; 32],
+        },
+        exported_at: now,
+    };
+    let mut marks = HighWaterMarks {
+        sequencer_generation: Some(Generation(3)),
+        policy_generation: Some(Generation(2)),
+        burn_feed_head: Some(stamp.burn_feed_head),
+        revocation_feed_head: Some(stamp.revocation_feed_head),
+        kt_head: Some(stamp.kt_head),
+    };
+    let mut items = Vec::new();
+    for class in [EffectClass::E2, EffectClass::E3] {
+        let mut header = super::retention::request_header(rng, now)?;
+        header.sender_device = device;
+        header.effect_class = Some(class);
+        let request = SendMessage {
+            header: Signed::sign(header, &key)?,
+            mls: vec![1, 2, 3],
+            device_generation: 1,
+        };
+        items.push(BundleItem::SignedOutbound(Signed::sign(request, &key)?));
+    }
+    let bytes = Bundle::seal(&key, device, space(), stamp, 1, 1, items)?.encode()?;
+    let verified = rtk_proto::UnverifiedBundle::decode(&bytes)?.verify(&key.verifying_key())?;
+    let stale = BundleImport::freshness(&verified.manifest().stamp, &marks)?;
+    marks.sequencer_generation = Some(Generation(2));
+    results.entry("H-OFF-1").or_default().push(check(
+        "rolled-back manifest is bundle-stale and content stays history only",
+        stale == Some(Outcome::BundleStale)
+            && InboxState::bundle_hold(stale.as_ref()) == Some(InboxState::HistoryOnly)
+            && BundleImport::freshness(&stamp, &marks)?.is_none()
+            && InboxState::bundle_hold(None).is_none(),
+    ));
+    let bound = |parameter| Outcome::BoundViolated { parameter };
+    let limits = OperationalDefaults::default();
+    let checks = results.entry("H-OFF-4").or_default();
+    checks.push(check(
+        "byte and item limits include the maximum, refuse the next unit",
+        BundleImport::check_limits(&limits, 268435456, 100000).is_ok()
+            && refused(
+                BundleImport::check_limits(&limits, 268435457, 1),
+                bound(Param::BundleMaxSize),
+            )
+            && refused(
+                BundleImport::check_limits(&limits, 1, 100001),
+                bound(Param::BundleMaxItems),
+            ),
+    ));
+    let part = |index, total| QrPart::new([8; 16], index, total, vec![index as u8]);
+    let first = part(0, 2)?;
+    let mut qr = QrReassembly::start(&first, now);
+    let late = now.saturating_add(DurationMs::from_secs(601));
+    checks.push(check(
+        "incomplete QR sequence expires at ten minutes, 257 parts rejected",
+        part(255, 256).is_ok()
+            && refused(part(0, 257), bound(Param::BundleMaxQrParts))
+            && qr.add(&first, now)?.is_none()
+            && !qr.expired(now.saturating_add(DurationMs::from_secs(600)))
+            && refused(
+                qr.add(&part(1, 2)?, late),
+                bound(Param::BundleReassemblyTimeout),
+            ),
+    ));
+    endpoint
+        .configure_operational_defaults(OperationalDefaults {
+            bundle_max_items: 1,
+            ..limits.clone()
+        })
+        .await?;
+    let oversized = endpoint.import_bundle(bytes.clone()).await;
+    endpoint.configure_operational_defaults(limits).await?;
+    // Count actual committed writes on a disposable database. A second write aborts only
+    // its transaction, leaving exactly the first item's progress to survive the restart.
+    let db = rusqlite::Connection::open(&path).map_err(|_| Error::Worker)?;
+    let sql = |s: &str| db.execute_batch(s).map_err(|_| Error::Worker);
+    sql("CREATE TABLE audit(k BLOB PRIMARY KEY);
+         CREATE TRIGGER observe BEFORE INSERT ON sdk_records WHEN NEW.kind='import-progress' BEGIN INSERT INTO audit VALUES(NEW.key); END;
+         CREATE TRIGGER stop BEFORE INSERT ON sdk_records WHEN NEW.kind='import-progress' AND EXISTS(SELECT 1 FROM audit) BEGIN SELECT RAISE(ABORT,'interrupt import'); END;")?;
+    let count = || {
+        db.query_row("SELECT COUNT(*) FROM audit", [], |row| row.get::<_, u32>(0))
+            .map_err(|_| Error::Worker)
+    };
+    let interrupted = endpoint.import_bundle(bytes.clone()).await;
+    drop(endpoint);
+    checks.push(check(
+        "oversize is rejected before writes and the interrupted import commits one item",
+        refused(oversized, bound(Param::BundleMaxItems)) && interrupted.is_err() && count()? == 1,
+    ));
+    sql("DROP TRIGGER stop;")?;
+    let endpoint = Endpoint::open(EndpointStore::open(&path)?, config(rng)?).await?;
+    let resumed = endpoint.import_bundle(bytes.clone()).await?;
+    let repeated = endpoint.import_bundle(bytes).await?;
+    checks.push(check(
+        "reopen processes the remaining item exactly once and replay writes nothing",
+        resumed == repeated && count()? == 2,
+    ));
+    results.entry("H-OFF-1").or_default().push(check(
+        "restored endpoint without synchronized feeds holds offline-stale",
+        resumed.freshness == Some(Outcome::OfflineStale)
+            && InboxState::bundle_hold(resumed.freshness.as_ref())
+                == Some(InboxState::Held(Outcome::OfflineStale)),
+    ));
+    results.entry("H-OFF-2").or_default().push(check(
+        "signed E2 and E3 outbound requests grant no execution authority to the importing endpoint",
+        resumed.items.len() == 2
+            && resumed.items.iter().enumerate().all(|(i, item)| {
+                item.index == i && item.outcome == Some(Outcome::CapabilityAbsent)
+            }),
+    ));
+    Ok(())
+}

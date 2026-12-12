@@ -200,7 +200,6 @@ fn missing(id: &str) -> &'static [&'static str] {
         | "H-RPL-9" | "H-RPL-11" | "H-RPL-12" | "H-RPL-13" | "H-RPL-14" | "H-RPL-15"
         | "H-RPL-16" | "H-RPL-17" | "H-LNK-1" | "H-LNK-2" | "H-LNK-3" | "H-LNK-4" | "H-LNK-6"
         | "H-LNK-9" | "H-OFF-3" | "H-APR-1" | "H-APR-2" | "H-APR-3" | "H-RCH-2" => &[],
-        "H-OFF-2" => &["Real secret-use and SDK bundle-import drivers remain unavailable"],
         "H-EFF-6" => &[
             "The bridge owner must issue platform deletion and render deletion requested, advisory",
         ],
@@ -222,13 +221,11 @@ fn missing(id: &str) -> &'static [&'static str] {
         "H-RCH-1" | "H-RCH-4" => {
             &["Missing real process exercise through daemon, SDK, gateway or adapter"]
         }
-        "H-OFF-1" | "H-OFF-4" => {
-            &["SDK bundle import, safe rejoin and durable endpoint driver are not available"]
-        }
         "H-ADV-8" | "H-CNT-4" | "H-EFF-4" | "H-FED-3" | "H-LNK-5" | "H-REST-1" | "H-REST-6"
         | "H-REST-7" => &[],
         "H-FED-4" | "H-REST-3" | "H-REST-5" => &[],
         "H-APR-4" | "H-RCH-3" | "H-RPL-10" => &[],
+        "H-OFF-1" | "H-OFF-2" | "H-OFF-4" => &[],
         _ => &["Scenario coverage has not been assessed"],
     }
 }

@@ -16,7 +16,7 @@ pub(super) fn run(
     results: &mut Results,
     rng: &mut SeededRng,
     now: Timestamp,
-) -> Result<rtk_delivery::Anchor, Error> {
+) -> Result<(rtk_delivery::Anchor, rtk_sdk::KtTrust), Error> {
     let keys: Vec<_> = (0..3)
         .map(|_| SigningKey::generate(rng, KeyClass::Device))
         .collect();
@@ -227,7 +227,15 @@ pub(super) fn run(
             ),
         ],
     );
-    Ok(verified_anchor)
+    Ok((
+        verified_anchor,
+        rtk_sdk::KtTrust {
+            origin: origin.into(),
+            log_key: log_key.public_key(),
+            vrf: VrfKey::from_secret(&[102; 32]).public_key(),
+            witnesses: policy,
+        },
+    ))
 }
 
 // §18.4, §21.2 H-CNT-2 and H-FED-1. The last two commits exist on the old
