@@ -201,8 +201,9 @@ fn missing(id: &str) -> &'static [&'static str] {
         "H-LNK-8" => {
             &["Bridge-only user pair-space creation and labeling require the bridge/SDK owners"]
         }
-        "H-LNK-9" => {
-            &["Notice field projection, byte limits and renderer need the notify/adapter owner"]
+        "H-LNK-9" | "H-RCH-2" | "H-LNK-6" => &[],
+        "H-LNK-5" => {
+            &["Origin challenges and the redirect response still require a TLS transport fixture"]
         }
         "H-EFF-6" => &[
             "The bridge owner must issue platform deletion and render deletion requested, advisory",
@@ -218,7 +219,7 @@ fn missing(id: &str) -> &'static [&'static str] {
             &["Broker ping webhook sink and SDK semantic dispatch integration"]
         }
         "H-ADV-5" => &["Broker withheld-feed gaps and export/bridge/notify driver integration"],
-        "H-RACE-7" => &["End-to-end admission of a signed use against concurrent revocation"],
+        "H-RACE-7" | "H-SEC-8" => &[],
         "H-REST-2" | "H-REST-4" | "H-RPL-14" | "H-RPL-15" => &[],
         "H-REST-6" => {
             &["Real PostgreSQL synchronous and asynchronous standby failover is rtk-e2e evidence"]

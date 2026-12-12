@@ -7,8 +7,11 @@ mod controllers;
 mod links;
 mod membership;
 mod outbound;
+mod relay;
 mod retention;
+mod surfaces;
 mod trust;
+mod webhooks;
 use rtk_labels::labels::{AdmissionPolicy, KtStatus, LabelInputs, OperatorStatementEffects};
 use rtk_types::{DurationMs, Timestamp};
 pub(crate) fn label_input(now: Timestamp) -> LabelInputs {
@@ -559,17 +562,22 @@ pub(crate) fn run(seed: u64) -> Result<Results, Error> {
     trust::run(&mut results, &mut rng, now)?;
     membership::run(&mut results, &mut rng, now)?;
     access::run(&mut results, &mut rng, now)?;
+    surfaces::run(&mut results, &mut rng)?;
     tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
         .map_err(|_| Error::Worker)?
-        .block_on(links::run(
-            &mut results,
-            &mut rng,
-            &device_key,
-            &broker_key,
-            now,
-        ))?;
+        .block_on(async {
+            let pool = std::sync::Arc::new(
+                rtk_crypto::ComputePool::new(
+                    std::num::NonZeroUsize::MIN,
+                    std::num::NonZeroUsize::MIN,
+                )
+                .map_err(|_| Error::Worker)?,
+            );
+            webhooks::run(&mut results, &mut rng, &device_key, now, &pool).await?;
+            links::run(&mut results, &mut rng, &device_key, &broker_key, now, pool).await
+        })?;
     Ok(results)
 }
 

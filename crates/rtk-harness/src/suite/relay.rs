@@ -1,0 +1,237 @@
+//! Signed-use admission, revocation races and relay attenuation (PRD §7.11, §21.2, §23.3).
+use super::*;
+use rtk_crypto::{X25519Secret, hpke_open, hpke_seal};
+use rtk_policy::CapabilityIssuer;
+use rtk_proto::{RelayTarget, UseEffect, UseRequest};
+use rtk_secrets::{
+    CustodianId, ReleaseId, SliceId,
+    budget::{BudgetMode, BudgetPolicy, SliceGrant},
+    custody::RecipientPath,
+    ledger::LeakageLedger,
+    machine::{AdapterAdmission, LeakTransfer, RelayContext, UseContext, UseState},
+    passport::{CellAttestation, PassportBook},
+    policy::{
+        Parameter, PolicyCredential, PolicyVerification, Recipient, RelayPolicy, UseForm, UsePolicy,
+    },
+};
+use rtk_types::{MraClass, UseClass};
+
+pub(super) fn run(
+    results: &mut Results,
+    rng: &mut SeededRng,
+    now: Timestamp,
+    mut policy: UsePolicy,
+    path: RecipientPath,
+) -> Result<(), Error> {
+    let target = RelayTarget::Principal(p(3));
+    let contained = policy.uses[0].clone();
+    let clause = &mut policy.uses[0];
+    clause.name = "bound:catalog:read".into();
+    clause.form = UseForm::Bound {
+        adapter: "catalog".into(),
+        operation: "read".into(),
+        domain: "catalog".into(),
+    };
+    clause.class = UseClass::Mediated(MraClass::Mra3);
+    clause.rate = Some(rtk_secrets::budget::Rate {
+        count: 10,
+        per: DurationMs::from_mins(1),
+    });
+    policy.acknowledgments.reviewed_not_tested = true;
+    policy.relay = Some(RelayPolicy {
+        targets: vec![target.clone()],
+        maximum_depth: 1,
+    });
+    let source = &policy.budget.slices[0];
+    let cell = SigningKey::generate(rng, KeyClass::Session);
+    let mut seed = zeroize::Zeroizing::new([0; 32]);
+    (rng as &mut dyn rtk_crypto::Rng).fill_bytes(seed.as_mut());
+    let issuer = CapabilityIssuer::from_bytes(&seed);
+    let holder = cell.verifying_key().to_bytes();
+    let credential =
+        PolicyCredential::mint(policy.clone(), &issuer, holder, now, policy.expires, rng)?;
+    let verification = PolicyVerification {
+        caller_is_agent: true,
+        relay_signers: &BTreeMap::new(),
+        now,
+        caller: p(2),
+        holder,
+        space: space(),
+        relay: false,
+        revoked: &[],
+        revocation_as_of: now,
+    };
+    let valid = credential.verify(issuer.root()?, &verification)?;
+    let attestation = CellAttestation {
+        caller: p(2),
+        key: cell.verifying_key(),
+        attestation_digest: rtk_crypto::sha256(b"cell"),
+        valid_until: policy.expires,
+        verified: true,
+    };
+    let signed = Signed::sign(
+        UseRequest {
+            handle: policy.handle,
+            use_name: policy.uses[0].name.clone(),
+            clause: policy.uses[0].name.clone(),
+            parameters: rtk_codec::to_vec(&BTreeMap::<String, Parameter>::new())?,
+            space: space(),
+            request_id: request(),
+            effect: UseEffect::Internal,
+            nonce: [1; 32],
+            cell_key: cell.verifying_key(),
+            attestation: b"cell".to_vec(),
+        },
+        &cell,
+    )?;
+    let mut book = PassportBook::default();
+    let passport = book.redeem(&signed, &attestation, p(2), request(), now)?;
+    let adapter = AdapterAdmission {
+        reviewed: true,
+        reflection: &Default::default(),
+        grammar_valid: true,
+        parameters_safe: true,
+        safe_idempotent_read: true,
+        key_bound: false,
+        crypto_output: None,
+        signing_authority: None,
+        reads_own_verifier: false,
+        entire_object_gate_built: true,
+        twin: None,
+        issuer_can_mint_twin: false,
+        compares_every_call: true,
+        issuer_expiring_credentials: false,
+        whole_value_candidate: false,
+        closed_release: true,
+    };
+    let context = UseContext {
+        observed_capabilities: &policy.evidence,
+        operation_effect: EffectClass::E1,
+        custody: path.custody,
+        enforcement: path.enforcement,
+        custodian: source.custodian,
+        destination: &policy.uses[0].destination,
+        network_policy_allowed: true,
+        adapter: Some(&adapter),
+        contained: None,
+        decryption: None,
+        authority_allowed: true,
+        approvals_satisfied: true,
+        andon_clear: true,
+        journal_acknowledged: true,
+        revocation_as_of: now,
+        grant: None,
+        veiled_cell_available: true,
+        count_slice: source.id,
+        register: None,
+        count_epoch: 0,
+        leak_slice: source.id,
+        release: ReleaseId([1; 16]),
+        gate_minted_lifetime: rtk_types::defaults::GATE_MINTED_AUTHORITY_LIFETIME,
+    };
+    let mut ledger = LeakageLedger::new(policy.lineage, 128, 80, None)?;
+    ledger.allocate(source.id, source.custodian, 48)?;
+    let initial = UseState::new(&policy, now)?;
+    let mut spent = initial.clone();
+    spent.admit(&valid, &passport, &context, &mut ledger.clone(), now)?;
+    let mut revoked = initial.clone();
+    revoked.revoke();
+    let denied = Outcome::SecretUseDenied { reason: None };
+    results.entry("H-RACE-7").or_default().push(check(
+        "revocation before signed admission denies the use and preserves its count",
+        refused(
+            revoked.admit(&valid, &passport, &context, &mut ledger.clone(), now),
+            denied.clone(),
+        ) && revoked.counts().remaining(source.custodian) == Some(1)
+            && spent.counts().remaining(source.custodian) == Some(0),
+    ));
+
+    let relay = credential.verify(
+        issuer.root()?,
+        &PolicyVerification {
+            relay: true,
+            ..verification
+        },
+    )?;
+    let recipient = CustodianId([8; 32]);
+    let grant = SliceGrant {
+        id: SliceId([2; 16]),
+        custodian: recipient,
+        size: 1,
+    };
+    let mut child = policy.clone();
+    child.depth = 1;
+    child.relay = None;
+    child.recipients = vec![Recipient {
+        principal: p(3),
+        agent: true,
+        custodian: recipient,
+    }];
+    child.budget = BudgetPolicy {
+        mode: BudgetMode::Partitioned,
+        count: Some(1),
+        carry: None,
+        slices: vec![grant.clone()],
+    };
+    let input = RelayContext {
+        observed_capabilities: &policy.evidence,
+        leakage: LeakTransfer {
+            source: source.id,
+            child: grant.id,
+            bits: 12,
+        },
+        role_membership_verified: false,
+        target: &target,
+        share_authorized: true,
+        consent: true,
+        source_custodian: source.custodian,
+        source_slice: source.id,
+        grant,
+        register: None,
+        revocation_as_of: now,
+        path,
+    };
+    let transfer = |mut state: UseState, child: &UsePolicy| {
+        state.relay(&relay, child, &input, &mut ledger.clone(), now)
+    };
+    let checks = results.entry("H-SEC-8").or_default();
+    checks.push(check(
+        "valid child receives exactly one use",
+        transfer(initial.clone(), &child)?.transferred == 1,
+    ));
+    checks.push(check(
+        "a spent slice cannot be relayed",
+        refused(transfer(spent, &child), Outcome::SecretBudgetExhausted),
+    ));
+    let mut longer = child.clone();
+    longer.expires = policy.expires.saturating_add(DurationMs::from_secs(1));
+    let mut added = child.clone();
+    added.uses.push(contained);
+    let mut deeper = child;
+    deeper.depth = 2;
+    for (name, invalid) in [
+        ("wider expiry", longer),
+        ("extra contained use", added),
+        ("excess depth", deeper),
+    ] {
+        checks.push(check(
+            name,
+            refused(transfer(initial.clone(), &invalid), denied.clone()),
+        ));
+    }
+    let custodian = X25519Secret::generate(rng);
+    let carrier = X25519Secret::generate(rng);
+    let info = b"ratatoskr.secret-envelope";
+    let aad = policy.handle.as_bytes();
+    let sentinel = zeroize::Zeroizing::new([9; 32]);
+    let envelope = hpke_seal(&custodian.public_key(), info, aad, sentinel.as_slice())?;
+    checks.push(check(
+        "S1 can carry the sealed envelope but only its custodian opens it",
+        hpke_open(&custodian, info, aad, &envelope)?.as_slice() == sentinel.as_slice()
+            && refused(
+                hpke_open(&carrier, info, aad, &envelope),
+                Outcome::DecryptFailed,
+            ),
+    ));
+    Ok(())
+}

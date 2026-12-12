@@ -16,7 +16,7 @@ use rtk_store::{
     SqliteJournalStore, SqlitePrimaryStore,
 };
 use rtk_types::{LinkLevel, ReachClass};
-use std::{future::ready, num::NonZeroUsize, sync::Arc};
+use std::{future::ready, sync::Arc};
 
 pub(super) async fn run(
     results: &mut Results,
@@ -24,6 +24,7 @@ pub(super) async fn run(
     signer: &SigningKey,
     broker_key: &SigningKey,
     now: Timestamp,
+    compute: Arc<ComputePool>,
 ) -> Result<(), Error> {
     let primary = SqlitePrimaryStore::in_memory()?;
     let journal = SqliteJournalStore::in_memory()?;
@@ -48,9 +49,7 @@ pub(super) async fn run(
     let broker = BrokerSigner {
         id: lease.holder,
         key: broker_key,
-        compute: Arc::new(
-            ComputePool::new(NonZeroUsize::MIN, NonZeroUsize::MIN).map_err(|_| Error::Worker)?,
-        ),
+        compute,
     };
     let facts = ActionFacts {
         admission_key: None,

@@ -196,7 +196,15 @@ pub(super) fn run(results: &mut Results, rng: &mut SeededRng, now: Timestamp) ->
             size: 1,
         }],
     };
-    spend_rules(results, now, evidence, grant.clone(), custodian)?;
+    spend_rules(
+        results,
+        now,
+        evidence,
+        grant.clone(),
+        custodian,
+        rng,
+        capable,
+    )?;
     let mut budget = CountBudget::new(&grant, [custodian].into())?;
     let mut snapshot = budget.clone();
     let mut audit = SpendAudit::default();
@@ -237,6 +245,8 @@ fn spend_rules(
     evidence: CapabilityEvidence,
     budget: rtk_secrets::budget::BudgetPolicy,
     custodian: rtk_secrets::CustodianId,
+    rng: &mut SeededRng,
+    path: RecipientPath,
 ) -> Result<(), Error> {
     use rtk_secrets::{
         CustodianId,
@@ -313,6 +323,7 @@ fn spend_rules(
         state.live(&policy, edge, edge),
         Outcome::SecretUseDenied { reason: None },
     );
+    let before_sharing = policy.clone();
     policy.recipients.push(Recipient {
         principal: p(3),
         agent: true,
@@ -367,5 +378,5 @@ fn spend_rules(
             won && lost && exhausted && raced.remaining() == 0,
         ));
     }
-    Ok(())
+    super::relay::run(results, rng, now, before_sharing, path)
 }

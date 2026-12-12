@@ -35,6 +35,10 @@ H-LNK-1 fetches one-use and repeatable L1 links twice before the first POST and 
 
 H-RACE-2 uses a signed burn feed to check webhook, mirror and notification deliveries before authorization and at the first byte. Each attempt uses its own signed disclosure path. H-EFF-5 checks that a successful webhook remains acknowledged in the ledger after a burn and the retry is refused. These checks exercise the delivery decisions with a simulated transport response.
 
+H-RACE-7 exercises signed use admission on either side of revocation and the last slot in sequenced and partitioned budgets. H-SEC-8 checks relay depth, scope, expiry, remaining allowance and who can open a sealed envelope. These cases exercise policy and cryptographic decisions in the harness. The canonical scenario still needs a live custodian path.
+
+H-RCH-2 passes authenticated requests through the loopback Host and Origin checks. H-LNK-9 checks the complete wire object for all seven notice types, the 512-byte limit and the disclosure requirement. H-LNK-6 rotates a queued webhook's signing key, checks both signatures and tests replay against a SQLite store for both ingest placements. H-LNK-5 checks destination policy during registration. It remains partial until the challenge and redirect paths run over TLS.
+
 `scenario_registry()` contains the 102 permanent H-* IDs. `run_scenarios(seed)` returns checks and missing prerequisites for every ID. `Coverage::Rehearsed` requires executable coverage without a listed prerequisite gap; the `evidence` field is rehearsed only if the checks passed. Presence in the registry alone is never a passing test. Catalogue integration tests compare the registry directly with spec 16.
 
 `coverage::covering_array` constructs bounded pairwise plans from registered capability parameter classes. `combination_report(build_hash, seed)` produces an unsigned `rtk-labels::EvidenceManifest`, records only the two journal capabilities actually exercised together, and leaves the remaining pairs and all 21 not-yet-executed named groups uncovered. A covering-array row is a plan, not evidence of execution.
