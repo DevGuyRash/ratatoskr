@@ -964,6 +964,25 @@ pub fn port_of(url: &str) -> u16 {
     authority.rsplit(':').next().unwrap().parse().unwrap()
 }
 
+// API response completion can precede the final task dropping its executor. Wait for the
+// observable ownership condition, then join the test-owned transport driver.
+pub async fn close_broker_client(mut client: Arc<BrokerClient>) {
+    tokio::time::timeout(WAIT, async move {
+        loop {
+            match Arc::try_unwrap(client) {
+                Ok(client) => {
+                    client.close().await;
+                    return;
+                }
+                Err(held) => client = held,
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("API tasks must release the broker client before teardown completes");
+}
+
 /// Wait until `predicate` holds for `endpoint`, re-checking on every change.
 pub async fn eventually<F, Fut>(endpoint: &Endpoint, mut predicate: F)
 where

@@ -233,9 +233,16 @@ impl BrokerClient {
     /// creator's authority and consent, hold the resulting message and offer it to the broker.
     /// The message is sent only by [`BrokerClient::release_deposits`], once the broker commits.
     pub async fn screen_deposits(&self) -> Result<()> {
-        let mut spaces = self.endpoint.spaces().await?;
-        spaces.sort();
-        for space in spaces.into_iter().take(32) {
+        // Poll each space with a live plain drop box once, regardless of the number
+        // of unrelated spaces the creator belongs to.
+        let spaces: std::collections::BTreeSet<_> = self
+            .live_links()
+            .await?
+            .into_iter()
+            .filter(|d| d.verb == LinkVerb::Post && d.receiver.as_ref().is_some_and(|r| !r.secret))
+            .map(|d| d.space)
+            .collect();
+        for space in spaces {
             let tasks = match self.poll_deposits(space).await {
                 Ok(tasks) => tasks,
                 Err(error) => {

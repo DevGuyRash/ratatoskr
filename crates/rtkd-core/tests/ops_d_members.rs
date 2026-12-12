@@ -3,7 +3,7 @@
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
 mod common;
 
-use common::{Member, Pki, WAIT, eventually, introduce, join};
+use common::{Member, Pki, WAIT, close_broker_client, eventually, introduce, join};
 use rtk_api::{Operation, Request, dto::*, ops};
 use rtk_policy::{Right, SpaceTemplate};
 use rtk_proto::{Audience, Payload, PrincipalKind, TextPayload};
@@ -318,25 +318,6 @@ impl Socket {
         self.cancel.cancel();
         self.task.await.unwrap().unwrap();
     }
-}
-
-// API response completion can precede the final task dropping its executor. Wait for the
-// observable ownership condition, then join the test-owned transport driver.
-async fn close_broker_client(mut client: Arc<BrokerClient>) {
-    tokio::time::timeout(WAIT, async move {
-        loop {
-            match Arc::try_unwrap(client) {
-                Ok(client) => {
-                    client.close().await;
-                    return;
-                }
-                Err(held) => client = held,
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("API tasks must release the broker client before teardown completes");
 }
 
 struct Team {

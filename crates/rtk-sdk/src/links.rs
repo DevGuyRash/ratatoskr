@@ -1708,25 +1708,28 @@ impl BrokerClient {
         Ok(committed)
     }
 
+    async fn live_links(&self) -> Result<Vec<Declaration>> {
+        self.endpoint
+            .run(|ctx| {
+                Ok(ctx
+                    .tx
+                    .scan::<Saved>(RECORD, &[])?
+                    .into_iter()
+                    .filter(|(_, saved)| {
+                        saved.committed && saved.ended.is_none() && saved.draft.expiry > ctx.now
+                    })
+                    .map(|(_, saved)| saved.draft)
+                    .collect())
+            })
+            .await
+    }
+
     /// One sweep of the action-time checks of every live link this endpoint created (§13.8):
     /// serving ends, by a signed invalidation the broker journals, for a burn of an included
     /// message, a tightening by an included author, or the loss of the creator's own
     /// authority. A gap in what this endpoint knows ends nothing. Returns the links ended.
     pub async fn enforce_links(&self) -> Result<Vec<LinkId>> {
-        let candidates = self
-            .endpoint
-            .run(|ctx| {
-                let entries: Vec<(Vec<u8>, Saved)> = ctx.tx.scan(RECORD, &[])?;
-                Ok(entries
-                    .into_iter()
-                    .map(|(_, saved)| saved)
-                    .filter(|saved| {
-                        saved.committed && saved.ended.is_none() && saved.draft.expiry > ctx.now
-                    })
-                    .map(|saved| saved.draft)
-                    .collect::<Vec<_>>())
-            })
-            .await?;
+        let candidates = self.live_links().await?;
         let mut ended = Vec::new();
         for d in candidates {
             let checked = {
@@ -1815,52 +1818,6 @@ fn summary(info: rtk_links::endpoint::LinkInfo, origin: &str) -> Result<LinkSumm
         redemptions: info.redemptions,
         ip_classes: info.ip_classes,
     })
-}
-
-/// Owned, bounded enforcement of the action-time checks. It wakes on every change to the
-/// endpoint's state and at least every few seconds, and a fault in one sweep never stops the
-/// next.
-pub struct LinkDriver {
-    stop: tokio::sync::watch::Sender<bool>,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl LinkDriver {
-    pub fn start(endpoint: Endpoint, client: std::sync::Arc<BrokerClient>) -> Self {
-        let (stop, mut receiver) = tokio::sync::watch::channel(false);
-        let mut changes = endpoint.inner.changes.subscribe();
-        let task = tokio::spawn(async move {
-            let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = receiver.changed() => break,
-                    _ = tick.tick() => {}
-                    _ = changes.changed() => {}
-                }
-                if *receiver.borrow() {
-                    break;
-                }
-                if let Err(error) = client.enforce_links().await {
-                    tracing::debug!(outcome = %error.outcome(), "link enforcement deferred");
-                }
-                if let Err(error) = client.drive_deposits().await {
-                    tracing::debug!(outcome = %error.outcome(), "drop box duties deferred");
-                }
-            }
-        });
-        Self { stop, task }
-    }
-
-    pub fn is_finished(&self) -> bool {
-        self.task.is_finished()
-    }
-
-    pub async fn close(self) {
-        self.stop.send_replace(true);
-        let _ = self.task.await;
-    }
 }
 
 // The paste flow (§13.10): the content is a message in a transient note-to-self space of the

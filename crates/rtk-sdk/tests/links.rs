@@ -869,6 +869,33 @@ impl World {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_active_box_is_polled_even_after_thirty_two_unrelated_spaces() {
+    let world = world().await;
+    // Leave the other spaces local. Only the room with a box needs a broker.
+    let endpoint = &world.alice.endpoint;
+    for _ in 0..33 {
+        endpoint.create_space(world.pki.template(SpaceTemplate::Team), SpaceKind::Group)
+            .await.unwrap();
+    }
+    let spaces = endpoint.spaces().await.unwrap();
+    assert_eq!(spaces.len(), 33);
+    let last = spaces.into_iter().max().unwrap();
+    endpoint.publish_space(&world.client, last).await.unwrap();
+    world.client.register_endpoint_state().await.unwrap();
+    world.client.flush();
+    let boxed = made_drop(&world, drop_input(last, LinkLevel::L1, 1, &world), None).await;
+    let descriptor = world.descriptor(&boxed).await;
+    let bearer = descriptor.credential.expose_for_redemption();
+    let deposit = descriptor.seal_external(b"last room").unwrap();
+    let reply = world
+        .deposit(boxed.link, Some(bearer.as_str()), deposit.ciphertext)
+        .await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(world.externals(last).await, 1);
+    shutdown(world).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_plain_drop_box_screens_a_strangers_deposit_into_the_room_as_external() {
     let world = world().await;
     let space = bare_space(&world).await;

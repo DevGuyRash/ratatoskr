@@ -99,7 +99,7 @@ struct BrokerSession {
     remote: Option<String>,
     /// The action-time checks of links and the screening of drop-box deposits (§13.8), which
     /// run for as long as the session does.
-    _links: rtk_sdk::links::LinkDriver,
+    _links: tokio_util::task::AbortOnDropHandle<()>,
 }
 impl BrokerSession {
     fn new(
@@ -109,8 +109,29 @@ impl BrokerSession {
         port: Option<u16>,
         remote: Option<String>,
     ) -> Self {
+        let mut changes = endpoint.changes();
+        let worker = Arc::downgrade(&client);
+        let links = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = tick.tick() => {}
+                    result = changes.changed() => if result.is_err() { break; }
+                }
+                let Some(client) = worker.upgrade() else {
+                    break;
+                };
+                if let Err(error) = client.enforce_links().await {
+                    tracing::debug!(outcome = %error.outcome(), "link enforcement deferred");
+                }
+                if let Err(error) = client.drive_deposits().await {
+                    tracing::debug!(outcome = %error.outcome(), "drop box duties deferred");
+                }
+            }
+        });
         Self {
-            _links: rtk_sdk::links::LinkDriver::start(endpoint.clone(), client.clone()),
+            _links: tokio_util::task::AbortOnDropHandle::new(links),
             client,
             child,
             port,
