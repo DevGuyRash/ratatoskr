@@ -180,7 +180,7 @@ pub(super) async fn run(
     ]);
     let notified = direct_notice(
         source,
-        notice,
+        locator,
         config.clone(),
         store.clone(),
         &milestones,
@@ -332,7 +332,7 @@ pub(super) async fn run(
 
 async fn direct_notice(
     source: super::retention::NoticeSource,
-    notice: Notice,
+    locator: Locator,
     config: Config,
     store: BridgeStore,
     milestones: &Milestones,
@@ -340,15 +340,40 @@ async fn direct_notice(
 ) -> Result<bool, Error> {
     // §23.3 NG-16. A locked pair can publish an endpoint notice without
     // adding the platform as a member. The same burn feed gates both attempts.
-    let direct = rtk_sdk::SpaceKind::Direct { peer: p(1) };
-    let (group, members) = direct.initial_group(p(2), true)?;
-    direct.verify_membership(p(2), &group)?;
-    let locked = matches!(group.membership, rtk_mls::MembershipLock::Pair(..));
+    let group = &source.group;
+    let members: BTreeSet<_> = group
+        .members
+        .iter()
+        .map(|c| (c.principal, c.device))
+        .collect();
+    if !group.active
+        || group.space != source.target.source.space
+        || group.space != source.before.space()
+        || group.space != source.after.space()
+        || members != BTreeSet::from([(p(1), d(1)), (p(2), d(2))])
+    {
+        return Ok(false);
+    }
+    let direct = rtk_sdk::SpaceKind::Direct { peer: p(2) };
+    direct.verify_membership(p(1), &group.policy)?;
+    let locked = matches!(group.policy.membership, rtk_mls::MembershipLock::Pair(..));
+    let mut aliases = LocalAliases::default();
+    aliases.set_space(group.space, "Private pair".into())?;
+    // One new message and one registered member, independent of roster size (§17.6).
+    let notice = Notice::build(
+        &aliases,
+        group.space,
+        Event::NewMessage,
+        1,
+        locator,
+        Some(p(1)),
+        Default::default(),
+    )?;
     let direct_config = Config {
         id: RegistrationId::from_bytes([12; 16]),
         registrant: p(2),
         device: d(2),
-        space: source.target.source.space,
+        space: group.space,
         destination_name: "Direct notices".into(),
         ..config
     };
@@ -403,9 +428,9 @@ async fn direct_notice(
         let burn = match decision {
             ExternalBurnDecision::Eligible => Ok(()),
             ExternalBurnDecision::CancelBeforeFirstByte => Err(Outcome::BurnedBeforeDelivery),
-            _ => return Err(Error::Malformed),
+            _ => return Ok(None),
         };
-        Ok(Delivery::notice(
+        Ok(Some(Delivery::notice(
             &reg,
             notice.clone(),
             source.target.source,
@@ -416,13 +441,15 @@ async fn direct_notice(
                 burn,
             },
             time,
-        ))
+        )))
     };
-    let allowed = send(&source.before, now)??.bound_request(&reg, "team")?;
+    let Some(Ok(delivery)) = send(&source.before, now)? else {
+        return Ok(false);
+    };
+    let allowed = delivery.bound_request(&reg, "team")?;
     let sent = Request::decode(&allowed.body).map_err(|_| Error::Malformed)?;
     let declared = declarations.bridge_declaration()?;
     Ok(locked
-        && members == [p(2), p(1)]
         && refused(denied, Outcome::PolicyDenied)
         && declared.space == source.target.source.space
         && declared.registrant == p(2)
@@ -431,8 +458,6 @@ async fn direct_notice(
             == "Activity of this space is reported to Slack for 1 member (notify)."
         && matches!(declared.destination.kind,rtk_labels::inventory::DestinationKind::Notify { platform, event_types } if platform=="slack" && event_types.contains("new-message"))
         && matches!(sent,Request::Notify{notice: bytes,..} if bytes == notice.bytes()?)
-        && refused(
-            send(&source.after, source.burned_at)?,
-            Outcome::BurnedBeforeDelivery,
-        ))
+        && send(&source.after, source.burned_at)?
+            .is_some_and(|outcome| refused(outcome, Outcome::BurnedBeforeDelivery)))
 }

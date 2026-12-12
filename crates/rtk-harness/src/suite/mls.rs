@@ -27,7 +27,7 @@ pub(super) fn run(
     results: &mut Results,
     rng: &mut SeededRng,
     template: &PublicHeader,
-) -> Result<(), Error> {
+) -> Result<rtk_mls::GroupSnapshot, Error> {
     use rtk_labels::platform::{self, InstallType, Platform};
     for os in [Platform::Linux, Platform::MacOs, Platform::Windows] {
         for arch in ["x86-64", "AArch64"] {
@@ -54,7 +54,7 @@ pub(super) fn run(
                 creator_declares_minting: false,
                 production: false,
             };
-            let dm = exchange(results, rng, template, Some(arch))?;
+            let (dm, _) = exchange(results, rng, template, Some(arch))?;
             results.entry("H-RCH-4").or_default().push(check(
                 &format!("{os:?} {arch} simulated user startup and direct exchange"),
                 dm && refused(
@@ -73,8 +73,8 @@ pub(super) fn run(
         "member declares controller separation: none",
         local.cc.label == "controller separation: none",
     ));
-    exchange(results, rng, template, None)?;
-    Ok(())
+    let (_, joined) = exchange(results, rng, template, None)?;
+    Ok(joined)
 }
 
 fn exchange(
@@ -82,7 +82,7 @@ fn exchange(
     rng: &mut SeededRng,
     template: &PublicHeader,
     arch: Option<&str>,
-) -> Result<bool, Error> {
+) -> Result<(bool, rtk_mls::GroupSnapshot), Error> {
     let alice = DeviceSigner::generate(rng)?;
     let bob = DeviceSigner::generate(rng)?;
     // OpenMLS validates native KeyPackage lifetimes against the host clock (§15.4).
@@ -160,6 +160,7 @@ fn exchange(
     let old = MemoryKv::default();
     let pb = Provider::new(&crypto, &mut bob_rng, &old);
     let previous = join(&pb, &bob, &b)?;
+    let joined = group.info(&pb, &v)?;
     if let Some(arch) = arch {
         let wire = group.encrypt(&pa, &alice, &ah, arch.as_bytes(), &v)?;
         let Processed::Application(incoming) = group.process(&pb, &wire, &ah, &v)? else {
@@ -173,10 +174,13 @@ fn exchange(
             principal: p(3),
             ..replacement_cert.clone()
         };
-        return Ok(members == [a.principal, b.principal]
-            && policy.membership.check(&stranger).is_err()
-            && incoming.plaintext.as_slice() == arch.as_bytes()
-            && reply.plaintext.as_slice() == b"received");
+        return Ok((
+            members == [a.principal, b.principal]
+                && policy.membership.check(&stranger).is_err()
+                && incoming.plaintext.as_slice() == arch.as_bytes()
+                && reply.plaintext.as_slice() == b"received",
+            joined,
+        ));
     }
     let text = b"waiting for the winning commit";
     let queued = group.encrypt(&pb, &bob, &bh, text, &v)?;
@@ -253,5 +257,5 @@ fn exchange(
             && replacement_cert.device_key != b.device_key
             && rejoined,
     ));
-    Ok(rejoined)
+    Ok((rejoined, joined))
 }

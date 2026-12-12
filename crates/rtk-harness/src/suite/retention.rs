@@ -353,6 +353,7 @@ pub(super) fn compare_winners(
 }
 
 pub(super) struct NoticeSource {
+    pub group: rtk_mls::GroupSnapshot,
     pub target: SourceClass,
     pub before: BurnFeed,
     pub after: BurnFeed,
@@ -370,7 +371,7 @@ pub(super) fn run(
     let f = Message::new(rng, now, BurnTrigger::AtTime { at })?;
     f.wake(results, now, rights, cycles)?;
     tier_c(&f, results, rng)?;
-    super::mls::run(results, rng, &f.header.statement)?;
+    let group = super::mls::run(results, rng, &f.header.statement)?;
     let mut feed = BurnFeed::new(space());
     f.synchronize(&mut feed, now)?;
     let target = SourceClass::verify(f.message(), &f.devices, &f.broker_key)?;
@@ -626,6 +627,7 @@ pub(super) fn run(
     super::outbound::run(results, rng, &f.recipient, &target, &before_burn, &feed, at)?;
 
     let notice = NoticeSource {
+        group,
         target,
         before: before_burn,
         after: feed,
