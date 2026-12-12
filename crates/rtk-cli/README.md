@@ -20,6 +20,16 @@ Set `space` to the space ID returned by `rtk up`. Run `rtk thread list --args "{
 
 For a local installation without a running daemon, pass the same `--state-dir` to `rtk up` and each subsequent `rtk --start-daemon` command. Ordinary local sends wait for the embedded broker's acknowledgment before that command exits. The `durably-queued` outcome means the endpoint has saved the message and its delivery remains pending. Retry with the original idempotency key.
 
+## Requesting admission
+
+With a running daemon and a provisioned broker, use the space ID you received to request admission. The endpoint needs current verified identity information for the card signer.
+
+```sh
+rtk join --args "{\"space\":\"$space\",\"note\":\"Requesting access\"}"
+```
+
+The daemon seals the request to the space's admission key. A Listed space publishes its card in the directory. An Unlisted space makes the key available through an exact space lookup. After a change to the invite or admission holders, keep their daemons connected so they can exchange receiving keys and rotate the shared key. During rotation, the card can be unavailable.
+
 ## Offline bundles
 
 Use `rtk bundle export --space "$space" --output-dir trip` to write the signed bundle files in transport order. The directory must be new. The client creates it privately and writes numbered files beginning with `000001.rtk`. Use `--after N` to start after a sequence number, `--include-outbox` to include prepared offline sends, or `--qr` to write encoded QR parts. The files contain ciphertext and visible transport metadata. Keep them private.

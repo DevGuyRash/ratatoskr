@@ -6,7 +6,7 @@ use crate::store::kind;
 use crate::{Result, SdkError};
 use rtk_mls::KeyPackage;
 use rtk_proto::Signed;
-use rtk_types::{DeviceId, Outcome, PrincipalId, RequestId, SpaceId, Timestamp};
+use rtk_types::{DeviceId, Discoverability, Outcome, PrincipalId, RequestId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 
 /// Requester-signed admission intent. It carries no note or private consent rule.
@@ -412,7 +412,6 @@ impl Endpoint {
         name: String,
         description: String,
     ) -> Result<Signed<rtk_proto::Card>> {
-        let key = self.admission_public_key(space).await?;
         self.run(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
             if !record.policy.holds(ctx.principal()?, "invite")
@@ -420,33 +419,129 @@ impl Endpoint {
             {
                 return Err(Outcome::PolicyDenied.into());
             }
-            if name.trim().is_empty() || name.len() > 256 || description.len() > 4096 {
-                return Err(Outcome::Malformed.into());
-            }
-            Ok(Signed::sign(
-                rtk_proto::Card {
-                    subject: rtk_proto::CardSubject::Space(space),
-                    version: key.generation.0,
-                    name,
-                    description,
-                    capabilities: Vec::new(),
-                    accepted_operations: Vec::new(),
-                    join_mode: Some(rtk_proto::JoinMode::RequestToJoin),
-                    admission_key: Some(key.public),
-                    label: record.policy.label,
-                    label_history: "admission key publication".into(),
-                    owner: ctx.principal()?,
-                    egress: Default::default(),
-                    availability: None,
-                    gateway: None,
-                    handle: None,
-                    issued_at: ctx.now,
-                },
-                ctx.inner.keys().signing(),
-            )?)
+            let key =
+                crate::admission_key::current_key(ctx, space)?.ok_or(Outcome::PolicyInputStale)?;
+            sign_card(
+                ctx,
+                key,
+                name,
+                description,
+                rtk_proto::JoinMode::RequestToJoin,
+                record.policy.label,
+            )
         })
         .await
     }
+}
+
+fn sign_card(
+    ctx: &Ctx<'_>,
+    key: crate::AdmissionPublicKey,
+    name: String,
+    description: String,
+    join_mode: rtk_proto::JoinMode,
+    label: rtk_types::ConfidentialityLabel,
+) -> Result<Signed<rtk_proto::Card>> {
+    if name.trim().is_empty() || name.len() > 256 || description.len() > 4096 {
+        return Err(Outcome::Malformed.into());
+    }
+    Ok(Signed::sign(
+        rtk_proto::Card {
+            subject: rtk_proto::CardSubject::Space(key.space),
+            version: key.generation.0,
+            name,
+            description,
+            capabilities: Vec::new(),
+            accepted_operations: Vec::new(),
+            join_mode: Some(join_mode),
+            admission_key: Some(key.public),
+            label,
+            label_history: "admission key publication".into(),
+            owner: ctx.principal()?,
+            egress: Default::default(),
+            availability: None,
+            gateway: None,
+            handle: None,
+            issued_at: ctx.now,
+        },
+        ctx.inner.keys().signing(),
+    )?)
+}
+
+/// The broker space policy this endpoint last saw, from the broker's authenticated notices.
+pub(crate) const BROKER_POLICY: &str = "native-broker-policy";
+
+/// Changing a listing requires both rights. An Unlisted handle only needs administration.
+pub(crate) fn may_publish(
+    policy: &rtk_broker::SpacePolicy,
+    visibility: Discoverability,
+    principal: PrincipalId,
+) -> bool {
+    use rtk_broker::policy::{holds, rights};
+    let held = policy.rights_of(principal);
+    holds(&held, rights::ADMIN)
+        && ((policy.visibility != Discoverability::Listed && visibility != Discoverability::Listed)
+            || holds(&held, rights::LIST))
+}
+
+pub(crate) fn card_current(
+    card: &Signed<rtk_proto::Card>,
+    record: &crate::space::SpaceRecord,
+    key: &crate::AdmissionPublicKey,
+) -> bool {
+    let card = &card.statement;
+    card.subject == rtk_proto::CardSubject::Space(record.space)
+        && card.admission_key == Some(key.public)
+        && card.version == key.generation.0
+        && card.name == record.policy.name
+        && card.label == record.policy.label
+        && card.join_mode == Some(record.policy.policy.join_mode)
+}
+
+/// Set the listing fields of the broker policy this endpoint publishes for `record` (§13.1,
+/// §13.9). The sealed discoverability is published as is, except that a Listed space stays
+/// Unlisted at the broker until its card can carry the admission key every current holder shares;
+/// the current card is reused, or a holder of `list` signs one for the current key.
+pub(crate) fn apply_listing(
+    ctx: &mut Ctx<'_>,
+    record: &crate::space::SpaceRecord,
+    stored: Option<&rtk_broker::SpacePolicy>,
+    policy: &mut rtk_broker::SpacePolicy,
+) -> Result<()> {
+    policy.join_mode = record.policy.policy.join_mode;
+    policy.card = None;
+    let visibility = record.policy.policy.discoverability;
+    if visibility == Discoverability::Private {
+        return Ok(());
+    }
+    policy.visibility = Discoverability::Unlisted;
+    let Some(key) = crate::admission_key::current_key(ctx, record.space)? else {
+        return Ok(());
+    };
+    if let Some(card) = stored
+        .filter(|policy| policy.visibility == visibility)
+        .and_then(|policy| policy.card.as_ref())
+        .filter(|card| card_current(card, record, &key))
+    {
+        policy.card = Some(card.clone());
+    } else if may_publish(stored.unwrap_or(policy), visibility, ctx.principal()?) {
+        let description = stored
+            .and_then(|policy| policy.card.as_ref())
+            .map(|card| card.statement.description.clone())
+            .unwrap_or_default();
+        policy.card = Some(sign_card(
+            ctx,
+            key,
+            record.policy.name.clone(),
+            description,
+            record.policy.policy.join_mode,
+            record.policy.label,
+        )?);
+    }
+    if policy.card.is_some() {
+        policy.visibility = visibility;
+    }
+    Ok(())
 }
 
 impl Endpoint {
@@ -464,7 +559,7 @@ impl Endpoint {
                 let record = crate::space::load(ctx.tx, space)?;
                 let mut policy = ctx
                     .tx
-                    .get::<rtk_broker::SpacePolicy>("native-broker-policy", space.as_bytes())?
+                    .get::<rtk_broker::SpacePolicy>(BROKER_POLICY, space.as_bytes())?
                     .unwrap_or(crate::local_broker::initial_policy(&record)?);
                 policy.generation = rtk_types::Generation(
                     policy
@@ -482,10 +577,7 @@ impl Endpoint {
         let _: rtk_broker::wire::AuthorityAck = client
             .request(&change, std::time::Duration::from_secs(10))
             .await?;
-        self.run_changed(move |ctx| {
-            ctx.tx
-                .put("native-broker-policy", space.as_bytes(), &change.policy)
-        })
-        .await
+        self.run_changed(move |ctx| ctx.tx.put(BROKER_POLICY, space.as_bytes(), &change.policy))
+            .await
     }
 }

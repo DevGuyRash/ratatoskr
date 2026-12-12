@@ -648,3 +648,32 @@ async fn creation_options(
         kt_max_staleness: input.kt_max_staleness,
     })
 }
+
+impl DispatchContext {
+    /// Drive admission-key rotation (§13.9) for the owner and managed agents.
+    pub async fn run_admission(self: Arc<Self>) {
+        let stop = &self.lifecycle.shutdown;
+        let mut beat = tokio::time::interval(std::time::Duration::from_secs(2));
+        beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => return,
+                _ = beat.tick() => {}
+            }
+            let agents = self.agents.endpoints().await;
+            for runtime in self.endpoint.iter().chain(&agents) {
+                if let Ok(client) = runtime.sequencer().await {
+                    tokio::select! {
+                        () = stop.cancelled() => return,
+                        result = runtime.endpoint().maintain_admission_keys(&client) => {
+                            if let Err(error) = result {
+                                tracing::warn!(outcome = %error.outcome(), "admission key upkeep deferred");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -285,7 +285,12 @@ pub(crate) fn initial_policy(
             ..
         } => return Err(Outcome::UnsupportedForRecipient.into()),
     };
-    policy.visibility = record.policy.policy.discoverability;
+    // The initial notice precedes the first sealed admission-key distribution.
+    // Publish a Listed card only after the current holders share its key (§13.9).
+    if record.policy.policy.discoverability != rtk_types::Discoverability::Private {
+        policy.visibility = rtk_types::Discoverability::Unlisted;
+        policy.join_mode = record.policy.policy.join_mode;
+    }
     policy.confidentiality = record.policy.policy.confidentiality;
     policy.generation = record.policy.generation;
     Ok(policy)
