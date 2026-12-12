@@ -446,46 +446,17 @@ async fn explain(
             crate::api::completed(operation, result)?
         }
         rtk_api::dto::ExplainTarget::Webhook(id) => {
-            let mut selected = None;
-            for (message, sender, device, bytes) in endpoint
-                .diagnostic_controls("webhook-declared".into())
-                .await
-                .map_err(domain)?
-            {
-                let declaration: rtk_webhooks::records::Declared = rtk_codec::from_slice(&bytes)
-                    .map_err(|_| Error::malformed("webhook declaration"))?;
-                let config = &declaration.registration;
-                if config.id == *id
-                    && config.registrant == sender
-                    && config.device == device
-                    && config.space == message.space
-                {
-                    selected = Some((message, declaration));
-                }
-            }
-            let (message, declaration) = selected
-                .ok_or_else(|| Error::refused(Outcome::NotFound, "webhook registration"))?;
-            let config = declaration.registration;
-            let kind = match config.kind {
-                rtk_webhooks::registration::Kind::Ping => rtk_api::dto::WebhookKind::Ping,
-                rtk_webhooks::registration::Kind::Egress => rtk_api::dto::WebhookKind::Egress,
-                rtk_webhooks::registration::Kind::MemberDelivery => {
-                    rtk_api::dto::WebhookKind::MemberDelivery
-                }
-                rtk_webhooks::registration::Kind::Ingest => rtk_api::dto::WebhookKind::Ingest,
-            };
-            let client = runtime.sequencer().await?;
-            let authority =
-                authority_pages(&client, rtk_proto::Scope::Space(message.space)).await?;
-            let revoked = authority.iter().any(|(_, event)| matches!(event, Some(rtk_proto::AuthorityEvent::RegistrationRemoved { registration, .. }) if registration == id));
-            let origin = rtk_net::Destination::parse(&config.sink_url)
-                .map_err(domain)?
-                .origin()
-                .as_str()
-                .to_owned();
+            let super::webhook::Observed {
+                message,
+                view,
+                origin,
+                expires,
+                revoked,
+            } = super::webhook::get(context, *id).await?;
+            let kind = view.kind;
             let mut result = metadata_result(input.target.clone());
             result.detail = Some(
-                serde_json::json!({"registration": id, "kind": kind, "declared_at": message, "origin": origin, "expiry": config.expires, "revoked": revoked}),
+                serde_json::json!({"registration": id, "kind": kind, "declared_at": message, "origin": origin, "expiry": expires, "revoked": revoked}),
             );
             result.registration = Some(rtk_api::dto::RegistrationTrace {
                 level: None,
@@ -1864,7 +1835,7 @@ async fn preflight_other(
     crate::api::completed(operation, result)
 }
 
-async fn authority_pages(
+pub(super) async fn authority_pages(
     client: &rtk_sdk::BrokerClient,
     scope: rtk_proto::Scope,
 ) -> Result<Vec<(rtk_proto::JournalHead, Option<rtk_proto::AuthorityEvent>)>> {

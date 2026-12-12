@@ -20,6 +20,12 @@ Set `space` to the space ID returned by `rtk up`. Run `rtk thread list --args "{
 
 For a local installation without a running daemon, pass the same `--state-dir` to `rtk up` and each subsequent `rtk --start-daemon` command. Ordinary local sends wait for the embedded broker's acknowledgment before that command exits. The `durably-queued` outcome means the endpoint has saved the message and its delivery remains pending. Retry with the original idempotency key.
 
+## Webhook inventory
+
+Run `rtk webhook list --args '{"limit":10}'` to list declarations visible to this endpoint. Supply `space` to restrict the page or `cursor` to continue from the returned `next_cursor`. Use `rtk webhook get --args "{\"registration\":\"$registration\"}"` for a single registration. Only the registrant sees the full sink and outcome lookup URLs. The daemon checks the authority journal for removals, so a populated page needs a broker connection.
+
+An authenticated declaration alone leaves the challenge pending. Expired or revoked registrations appear as removed. Register, verify, rotate, redrive and remove still return `target-unavailable` without the registration service.
+
 ## Requesting admission
 
 With a running daemon and a provisioned broker, use the space ID you received to request admission. The endpoint needs current verified identity information for the card signer.

@@ -15,9 +15,15 @@ pub(super) async fn dispatch(
             super::thread::offset(&request.page)?;
             directory(operation, request, &context).await
         }
+        Request::WebhookGet(input) => {
+            let entry = super::webhook::get(&context, input.registration).await?;
+            crate::api::completed(operation, entry.view)
+        }
+        Request::WebhookList(input) => {
+            let runtime = context.endpoint()?;
+            crate::api::completed(operation, super::webhook::list(&runtime, &input).await?)
+        }
         Request::WebhookRegister(_)
-        | Request::WebhookGet(_)
-        | Request::WebhookList(_)
         | Request::WebhookRemove(_)
         | Request::WebhookVerify(_)
         | Request::WebhookRotate(_)

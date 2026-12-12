@@ -1765,7 +1765,66 @@ async fn join_request_and_webhook_explanations_show_only_the_authorized_declared
         .await
         .unwrap();
     team.a.wait_accepted(id, WAIT).await.unwrap();
+    let mut expired = declaration.clone();
+    expired.registration.id = rtk_types::RegistrationId::from_bytes([83; 16]);
+    expired.registration.expires = team.pki.now();
+    let mut wrong_device = declaration.clone();
+    wrong_device.registration.device = team.bob.device;
+    wrong_device.registration.sink_generation = Generation(2);
+    for other in [&expired, &wrong_device] {
+        let id = team
+            .alice
+            .endpoint
+            .send(Compose::new(
+                team.space,
+                team.thread,
+                Payload::Control(rtk_proto::ControlPayload::Domain {
+                    name: "webhook-declared".into(),
+                    body: rtk_codec::to_vec(other).unwrap(),
+                }),
+            ))
+            .await
+            .unwrap();
+        team.a.wait_accepted(id, WAIT).await.unwrap();
+    }
+    team.settle().await;
     let (a, b) = team.sockets().await;
+    let lookup = RegistrationRequest { registration };
+    let view = completed(a.call::<ops::WebhookGet>(&lookup).await);
+    assert_eq!(view.state, WebhookState::PendingChallenge);
+    assert_eq!(view.scope, ExternalEffectScope::Notify);
+    assert_eq!(view.stance, WebhookStance::E3AtMostOnce);
+    assert_eq!(
+        view.sink_url.as_deref(),
+        Some("https://example.org/member-delivery")
+    );
+    assert_eq!(view.generation, Generation(1));
+    let member = completed(b.call::<ops::WebhookGet>(&lookup).await);
+    assert_eq!(member.sink_url, None);
+    assert_eq!(member.kind, WebhookKind::MemberDelivery);
+    let mut query = PageRequest {
+        space: Some(team.space),
+        cursor: None,
+        limit: 1,
+    };
+    let first = completed(a.call::<ops::WebhookList>(&query).await);
+    assert_eq!(first.items, [view]);
+    assert_eq!(first.next_cursor.as_deref(), Some("1"));
+    query.cursor = first.next_cursor;
+    let second = completed(a.call::<ops::WebhookList>(&query).await);
+    assert_eq!(second.items.len(), 1);
+    assert_eq!(second.items[0].registration, expired.registration.id);
+    assert_eq!(second.items[0].state, WebhookState::Removed);
+    assert!(second.next_cursor.is_none());
+    query.space = Some(listed);
+    query.cursor = None;
+    assert!(
+        completed(a.call::<ops::WebhookList>(&query).await)
+            .items
+            .is_empty()
+    );
+    query.cursor = Some("bad".into());
+    refused(a.call::<ops::WebhookList>(&query).await, Outcome::Malformed);
     let joined = completed(
         a.call::<ops::Explain>(&ExplainRequest {
             target: ExplainTarget::JoinRequest(request),
@@ -1826,6 +1885,19 @@ async fn join_request_and_webhook_explanations_show_only_the_authorized_declared
         &team.pki,
     )
     .await;
+    refused(
+        outsider_api.call::<ops::WebhookGet>(&lookup).await,
+        Outcome::NotFound,
+    );
+    assert!(
+        completed(
+            outsider_api
+                .call::<ops::WebhookList>(&PageRequest::default())
+                .await
+        )
+        .items
+        .is_empty()
+    );
     refused(
         outsider_api
             .call::<ops::Explain>(&ExplainRequest {
