@@ -157,3 +157,99 @@ fn apply<'a, T: rtk_store::ApplyTxn>(
 ) -> rtk_store::ApplyFuture<'a> {
     Box::pin(async move { tx.put(entry.dedup_key(), entry.body().to_vec()).await })
 }
+
+// PRD §19, H-REST-6. Only s1 can acknowledge this workload. Leave one more
+// transaction in flight when the primary stops, then serve from the promoted node.
+#[tokio::test]
+async fn promotion_preserves_synchronous_messages_and_register_effects() {
+    failover(false).await;
+}
+
+#[tokio::test]
+async fn asynchronous_standby_never_advertises_e1_across_promotion() {
+    failover(true).await;
+}
+
+async fn failover(asynchronous: bool) {
+    use rtk_store::StateTable;
+    use rtk_types::Seq;
+    let mut cluster = match PgCluster::start_replicated().await {
+        Ok(cluster) => cluster,
+        Err(skip) => return skip.report(),
+    };
+    cluster.stop("s2").await;
+    let db = cluster.create_database().await;
+    let tls = support::TlsPools::configure_primary(&mut cluster, asynchronous).await;
+    let primary = PostgresPrimaryStore::from_pool(tls.pool(cluster.config(&db), 2))
+        .await
+        .unwrap();
+    assert_mode(&primary, asynchronous).await;
+    let space = SpaceId::from_bytes([41; 16]);
+    let lease = SequencerLease::new(Generation(1), BrokerId::from_bytes([41; 32]));
+    primary
+        .advance_generation(space, lease.generation, lease.holder)
+        .await
+        .unwrap();
+
+    for n in 1u8..=16 {
+        let mut tx = primary.sequenced(space, lease).await.unwrap();
+        let key = DedupKey([n; 32]);
+        tx.append_ciphertext(key, vec![n]).await.unwrap();
+        if !asynchronous {
+            tx.put(StateTable::Registers, key, vec![n, 1])
+                .await
+                .unwrap();
+        }
+        let ack = tx.commit().await.unwrap();
+        assert_eq!(ack.len(), 1);
+        assert_eq!(ack[0].seq, Seq(u64::from(n)));
+    }
+    let mut pending = primary.sequenced(space, lease).await.unwrap();
+    pending
+        .append_ciphertext(DedupKey([17; 32]), vec![17])
+        .await
+        .unwrap();
+    cluster.stop("primary").await;
+    assert!(pending.commit().await.is_err());
+    drop(primary);
+    cluster.promote("s1").await;
+    cluster.restart("s2").await;
+    let tls = support::TlsPools::configure_primary(&mut cluster, asynchronous).await;
+    let promoted = PostgresPrimaryStore::from_pool(tls.pool(cluster.config(&db), 2))
+        .await
+        .unwrap();
+    assert_mode(&promoted, asynchronous).await;
+    let log = promoted.read_space_from(space, Seq(1), 32).await.unwrap();
+    if !asynchronous {
+        assert_eq!(log.len(), 16);
+    }
+    assert!(log.len() <= 16);
+    for (index, item) in log.iter().enumerate() {
+        let n = u8::try_from(index + 1).unwrap();
+        assert_eq!(item.seq, Seq(u64::from(n)));
+        assert_eq!(item.dedup_key, DedupKey([n; 32]));
+        assert_eq!(item.ciphertext, [n]);
+        if !asynchronous {
+            assert_eq!(
+                promoted.read_register(space, item.dedup_key).await.unwrap(),
+                Some(vec![n, 1])
+            );
+        }
+    }
+}
+
+async fn assert_mode(store: &PostgresPrimaryStore, asynchronous: bool) {
+    if asynchronous {
+        assert_eq!(
+            store.durability().label(),
+            "acknowledged writes may be lost on failover"
+        );
+        assert_eq!(
+            store.ensure_e1_available().await.unwrap_err().outcome(),
+            Outcome::CapabilityAbsent
+        );
+    } else {
+        assert_eq!(store.durability(), Durability::SynchronousQuorum);
+        store.ensure_e1_available().await.unwrap();
+    }
+}
