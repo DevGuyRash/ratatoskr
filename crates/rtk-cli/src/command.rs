@@ -1094,15 +1094,7 @@ fn open_invocation(args: &OpenArgs, operation: OperationId) -> Result<Invocation
     Ok(invocation)
 }
 
-#[derive(serde::Deserialize, serde::Serialize)]
-struct NativeKtTrust {
-    origin: String,
-    log_key: rtk_kt::TransparencyPublicKey,
-    vrf: rtk_kt::VrfPublicKey,
-    witnesses: rtk_kt::WitnessPolicy,
-}
-
-fn load_native_kt_trust(state_dir: Option<&Path>) -> Result<NativeKtTrust, Outcome> {
+fn load_native_kt_trust(state_dir: Option<&Path>) -> Result<rtk_sdk::KtTrust, Outcome> {
     let path = std::env::var_os("RTK_KT_TRUST")
         .map(PathBuf::from)
         .or_else(|| state_dir.map(|dir| dir.join("kt-trust.rce")))
@@ -1110,7 +1102,7 @@ fn load_native_kt_trust(state_dir: Option<&Path>) -> Result<NativeKtTrust, Outco
     read_trust_bundle(&path)
 }
 
-fn read_trust_bundle(path: &Path) -> Result<NativeKtTrust, Outcome> {
+fn read_trust_bundle(path: &Path) -> Result<rtk_sdk::KtTrust, Outcome> {
     use std::io::Read;
     let mut bytes = Vec::new();
     let mut options = std::fs::OpenOptions::new();
@@ -1127,7 +1119,7 @@ fn read_trust_bundle(path: &Path) -> Result<NativeKtTrust, Outcome> {
     file.take(rtk_codec::Limits::DEFAULT.max_size as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| Outcome::PolicyInputStale)?;
-    let trust: NativeKtTrust = rtk_codec::from_slice(&bytes).map_err(|_| Outcome::Malformed)?;
+    let trust: rtk_sdk::KtTrust = rtk_codec::from_slice(&bytes).map_err(|_| Outcome::Malformed)?;
     rtk_kt::LogHead::empty(trust.origin.clone()).map_err(|_| Outcome::Malformed)?;
     rtk_kt::VrfPublicKey::from_bytes(trust.vrf.to_bytes()).map_err(|_| Outcome::Malformed)?;
     trust
