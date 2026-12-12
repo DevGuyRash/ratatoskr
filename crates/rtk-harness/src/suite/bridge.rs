@@ -66,6 +66,7 @@ pub(super) async fn run(
     key: &SigningKey,
     now: Timestamp,
     pool: Arc<rtk_crypto::ComputePool>,
+    source: super::retention::NoticeSource,
 ) -> Result<(), Error> {
     let store = BridgeStore::new(rtk_store::EndpointStore::in_memory()?, pool.clone());
     let id = RegistrationId::from_bytes([11; 16]);
@@ -177,6 +178,19 @@ pub(super) async fn run(
         check("bridge emits exactly the sealed placeholder and locator",matches!(decode(&placeholder)?, Request::Post{text,files,..} if text==format!("{SECRET_PLACEHOLDER} {}",locator.as_str()) && files.is_empty())),
         check("notify emits only local alias, event, count and locator",json==serde_json::json!({"event":"new-message","space_alias":"Local inbox","count":"1","locator":locator.as_str()})),
     ]);
+    let notified = direct_notice(
+        source,
+        notice,
+        config.clone(),
+        store.clone(),
+        &milestones,
+        now,
+    )
+    .await?;
+    results
+        .entry("H-LNK-9")
+        .or_default()
+        .push(check(crate::coverage::DIRECT_NOTIFY, notified));
     store
         .remember_post(
             Platform::Slack,
@@ -314,4 +328,111 @@ pub(super) async fn run(
             && refused(accept("post3").await?, Outcome::TargetMismatch),
     ));
     Ok(())
+}
+
+async fn direct_notice(
+    source: super::retention::NoticeSource,
+    notice: Notice,
+    config: Config,
+    store: BridgeStore,
+    milestones: &Milestones,
+    now: Timestamp,
+) -> Result<bool, Error> {
+    // §23.3 NG-16. A locked pair can publish an endpoint notice without
+    // adding the platform as a member. The same burn feed gates both attempts.
+    let direct = rtk_sdk::SpaceKind::Direct { peer: p(1) };
+    let (group, members) = direct.initial_group(p(2), true)?;
+    direct.verify_membership(p(2), &group)?;
+    let locked = matches!(group.membership, rtk_mls::MembershipLock::Pair(..));
+    let direct_config = Config {
+        id: RegistrationId::from_bytes([12; 16]),
+        registrant: p(2),
+        device: d(2),
+        space: source.target.source.space,
+        destination_name: "Direct notices".into(),
+        ..config
+    };
+    let pair_checks = |config: &Config| RegistrationChecks {
+        locked,
+        caller: p(2),
+        approved_text: Some(config.approval_text()),
+        authority: Ok(()),
+        space_policy: Ok(()),
+        approval: Ok(()),
+        private_repository: true,
+    };
+    let declarations = super::origin::Inventory::default();
+    let denied = Registration::create(
+        direct_config.clone(),
+        pair_checks(&direct_config),
+        milestones,
+        store.clone(),
+        &declarations,
+        now,
+    )
+    .await;
+    let direct_config = Config {
+        mode: Mode::Notify {
+            opt_ins: Default::default(),
+            cadence: rtk_bridges::registration::Cadence::Immediate,
+            choice: rtk_bridges::registration::DigestChoice::EveryMessage,
+        },
+        ..direct_config
+    };
+    let reg = Registration::create(
+        direct_config.clone(),
+        pair_checks(&direct_config),
+        milestones,
+        store.clone(),
+        &declarations,
+        now,
+    )
+    .await?;
+    let copy = rtk_retention::copy::RecipientCopy::new(source.target.source, p(2), now);
+    let send = |feed, time| -> Result<_, Error> {
+        use rtk_retention::derivatives::{ExternalBurnDecision, external_delivery};
+        let decision = external_delivery(
+            feed,
+            rtk_retention::feed::GatedAction::Notify,
+            &source.target,
+            &copy,
+            None,
+            time,
+            rtk_types::defaults::BURN_SYNC_MAX_STALENESS,
+        )?;
+        let burn = match decision {
+            ExternalBurnDecision::Eligible => Ok(()),
+            ExternalBurnDecision::CancelBeforeFirstByte => Err(Outcome::BurnedBeforeDelivery),
+            _ => return Err(Error::Malformed),
+        };
+        Ok(Delivery::notice(
+            &reg,
+            notice.clone(),
+            source.target.source,
+            &rtk_delivery::NotifyAuthorization {
+                registration: Ok(()),
+                space_policy: Ok(()),
+                event_opted_in: true,
+                burn,
+            },
+            time,
+        ))
+    };
+    let allowed = send(&source.before, now)??.bound_request(&reg, "team")?;
+    let sent = Request::decode(&allowed.body).map_err(|_| Error::Malformed)?;
+    let declared = declarations.bridge_declaration()?;
+    Ok(locked
+        && members == [p(2), p(1)]
+        && refused(denied, Outcome::PolicyDenied)
+        && declared.space == source.target.source.space
+        && declared.registrant == p(2)
+        && declared.device == d(2)
+        && declared.approval_text
+            == "Activity of this space is reported to Slack for 1 member (notify)."
+        && matches!(declared.destination.kind,rtk_labels::inventory::DestinationKind::Notify { platform, event_types } if platform=="slack" && event_types.contains("new-message"))
+        && matches!(sent,Request::Notify{notice: bytes,..} if bytes == notice.bytes()?)
+        && refused(
+            send(&source.after, source.burned_at)?,
+            Outcome::BurnedBeforeDelivery,
+        ))
 }

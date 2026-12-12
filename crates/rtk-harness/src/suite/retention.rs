@@ -352,13 +352,20 @@ pub(super) fn compare_winners(
     Ok(())
 }
 
+pub(super) struct NoticeSource {
+    pub target: SourceClass,
+    pub before: BurnFeed,
+    pub after: BurnFeed,
+    pub burned_at: Timestamp,
+}
+
 pub(super) fn run(
     results: &mut Results,
     rng: &mut SeededRng,
     now: Timestamp,
     rights: &rtk_wake::WakeRights,
     cycles: &rtk_wake::WakeCycleDetector,
-) -> Result<(), Error> {
+) -> Result<NoticeSource, Error> {
     let at = now.saturating_add(DurationMs::from_secs(1));
     let f = Message::new(rng, now, BurnTrigger::AtTime { at })?;
     f.wake(results, now, rights, cycles)?;
@@ -618,6 +625,12 @@ pub(super) fn run(
     ));
     super::outbound::run(results, rng, &f.recipient, &target, &before_burn, &feed, at)?;
 
+    let notice = NoticeSource {
+        target,
+        before: before_burn,
+        after: feed,
+        burned_at: at,
+    };
     let mut local = Message::new(rng, now, BurnTrigger::ViewOnce)?;
     let preview = super::preflight::preview(
         now,
@@ -672,7 +685,7 @@ pub(super) fn run(
             local_only,
         )],
     );
-    Ok(())
+    Ok(notice)
 }
 
 fn tier_c(f: &Message, results: &mut Results, rng: &mut SeededRng) -> Result<(), Error> {

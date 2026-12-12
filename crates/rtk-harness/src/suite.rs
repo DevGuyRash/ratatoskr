@@ -520,7 +520,7 @@ pub(crate) fn run(seed: u64) -> Result<Results, Error> {
     access::reply_chain(&mut results)?;
     let (anchor, kt) = trust::run(&mut results, &mut rng, now)?;
     effect_cases(&mut results, &mut rng, now, &device_key, anchor)?;
-    retention::run(&mut results, &mut rng, now, &rights, &cycles)?;
+    let notice = retention::run(&mut results, &mut rng, now, &rights, &cycles)?;
     approvals::run(&mut results, &mut rng, now)?;
     membership::run(&mut results, &mut rng, now)?;
     access::run(&mut results, &mut rng, now)?;
@@ -537,7 +537,16 @@ pub(crate) fn run(seed: u64) -> Result<Results, Error> {
                 )
                 .map_err(|_| Error::Worker)?,
             );
-            offline::run(&mut results, &mut rng, now, &broker_key, kt, pool.clone()).await?;
+            offline::run(
+                &mut results,
+                &mut rng,
+                now,
+                &broker_key,
+                kt,
+                pool.clone(),
+                notice,
+            )
+            .await?;
             recovery::storage(&mut results).await?;
             webhooks::run(&mut results, &mut rng, &device_key, now, &pool).await?;
             links::run(&mut results, &mut rng, &device_key, &broker_key, now, pool).await

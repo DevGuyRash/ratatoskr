@@ -14,6 +14,21 @@ use zeroize::Zeroizing;
 
 #[derive(Default)]
 pub(super) struct Inventory(std::sync::Mutex<Vec<rtk_proto::ControlPayload>>);
+impl Inventory {
+    pub(super) fn bridge_declaration(
+        &self,
+    ) -> Result<rtk_bridges::registration::Declaration, Error> {
+        let saved = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match saved.as_slice() {
+            [rtk_proto::ControlPayload::Domain { name, body }]
+                if name == "rtk-bridges.registration" =>
+            {
+                Ok(rtk_codec::from_slice(body)?)
+            }
+            _ => Err(Error::Malformed),
+        }
+    }
+}
 impl RegistrationJournal for Inventory {
     async fn declare(&self, declaration: &rtk_proto::ControlPayload) -> rtk_webhooks::Result<()> {
         self.0

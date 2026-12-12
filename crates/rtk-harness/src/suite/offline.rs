@@ -17,6 +17,7 @@ pub(super) async fn run(
     broker: &SigningKey,
     kt: KtTrust,
     pool: Arc<ComputePool>,
+    notice: super::retention::NoticeSource,
 ) -> Result<(), Error> {
     let keys = Arc::new(MemoryKeyStore::new());
     let trust = TrustAnchors {
@@ -226,5 +227,5 @@ pub(super) async fn run(
         .entry("H-OFF-2")
         .or_default()
         .push(check(crate::coverage::STALE_BUNDLE, gated));
-    super::bridge::run(results, rng, &endpoint, &key, now, pool).await
+    super::bridge::run(results, rng, &endpoint, &key, now, pool, notice).await
 }
