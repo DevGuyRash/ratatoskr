@@ -90,14 +90,42 @@ pub(super) async fn dispatch(
                 triggers: rtk_types::BurnClass::new(triggers),
                 hide_until_floor: false,
             });
-            queued(
-                operation,
-                endpoint
-                    .endpoint()
-                    .send_idempotent(compose, input.idempotency_key, intent)
-                    .await,
-                &context,
-            )
+            let queued_send = endpoint
+                .endpoint()
+                .send_idempotent(compose, input.idempotency_key, intent)
+                .await;
+            // A one-command client shuts its daemon down as soon as we reply. Let the
+            // resumed local sequencer acknowledge the message while it is still running.
+            if context.embedded_broker
+                && let Ok(id) = &queued_send
+                && let Ok(client) = endpoint.sequencer().await
+            {
+                match client
+                    .wait_accepted(*id, std::time::Duration::from_secs(10))
+                    .await
+                {
+                    Ok(_) if input.wake == rtk_types::WakeLevel::None => {
+                        let message = endpoint.endpoint().sent_ref(*id).await.map_err(domain)?;
+                        context
+                            .changes
+                            .send_modify(|value| *value = value.wrapping_add(1));
+                        return crate::api::completed(
+                            operation,
+                            rtk_api::dto::SendResult {
+                                message,
+                                requested: input.wake,
+                                granted: input.wake,
+                                wake_outcome: None,
+                            },
+                        );
+                    }
+                    Err(error) if error.outcome() != Outcome::DurablyQueued => {
+                        return Err(domain(error));
+                    }
+                    _ => {}
+                }
+            }
+            queued(operation, queued_send, &context)
         }
         (OperationId::MessageRead, Request::MessageRead(input)) => {
             crate::api::completed(operation, read(&endpoint, input.message).await?)

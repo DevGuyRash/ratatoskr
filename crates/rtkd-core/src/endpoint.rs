@@ -567,6 +567,34 @@ impl EndpointRuntime {
             .map_err(domain)
     }
 
+    /// Reconnect a CLI-owned session to the local installation selected by an earlier up.
+    pub async fn resume_embedded_broker(&self) -> Result<bool> {
+        if self.state_dir.join("remote-broker.rce").try_exists()?
+            || !self
+                .endpoint
+                .member_embedded_sequencer()
+                .await
+                .map_err(domain)?
+        {
+            return Ok(false);
+        }
+        let broker = self.state_dir.join("broker");
+        if ![
+            "primary.db",
+            "authority.db",
+            "evidence.db",
+            "enrollment.rce",
+            "tls.der",
+        ]
+        .iter()
+        .all(|name| broker.join(name).is_file())
+        {
+            return Ok(false);
+        }
+        self.start_embedded_broker().await?;
+        Ok(true)
+    }
+
     /// Start the normal broker role as a separate child and establish its authenticated SDK
     /// session before reporting readiness. A requested remote broker needs provisioned trust;
     /// merely naming a URL cannot replace the endpoint's pinned authority.

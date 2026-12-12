@@ -13,7 +13,7 @@ target/debug/rtk --state-dir "$state" --json up
 target/debug/rtk --state-dir "$state" --start-daemon --json daemon status
 ```
 
-The first command against the endpoint creates a device and a private solo space. The response includes the recovery proposal and the platform classes the daemon observed. Each invocation owns its daemon until the command ends. Reuse the same state directory to reopen that identity. Protect the directory and keep it for as long as you need the identity.
+The first command against the endpoint creates a device and a private solo space. The response includes the recovery proposal and the platform classes the daemon observed. Each invocation owns its daemon until the command ends. Reuse the same state directory to reopen that identity. With `--start-daemon`, the CLI also reconnects the existing embedded broker when its enrollment, primary database and both journals are present. A missing journal leaves that session offline. Remote deployments require their own provisioned broker connection. Protect the directory and keep it for as long as you need the identity.
 
 Use `target/debug/rtk --help` to see commands. The [CLI guide](crates/rtk-cli/README.md) covers connecting to an existing daemon, trust inputs for opening links, and the distinction between a locator and a shared copy.
 

@@ -392,10 +392,7 @@ pub(crate) fn inputs(
             independent_witnesses: marks.kt_witnesses,
         },
         release_trust_independent: crate::conformance::release_verified(ctx.tx)?,
-        member_embedded_sequencer: ctx
-            .tx
-            .get("label-member-embedded", b"current")?
-            .unwrap_or(false),
+        member_embedded_sequencer: crate::operator_labels::embedded(ctx.tx)?,
         operator,
         violated_bounds: BTreeSet::new(),
     })

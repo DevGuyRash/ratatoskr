@@ -33,8 +33,45 @@ async fn owned_daemon_lease_bootstraps_and_calls_up() {
         .unwrap();
     let response: rtk_api::dto::Response<rtk_api::dto::UpResult> =
         serde_json::from_slice(&response).unwrap();
-    assert!(matches!(response.reply, Reply::Completed { .. }));
+    let Reply::Completed { result } = response.reply else {
+        panic!("local up failed")
+    };
+    assert!(result.embedded_broker);
     lease.shutdown().await;
+
+    let status = async || {
+        let lease =
+            DaemonLease::start_with_binary(state.path(), rtk_testkit::bin_path("rtkd", "rtkd"))
+                .await
+                .unwrap();
+        let body = lease
+            .client()
+            .call(ops::DaemonStatus::spec(), b"{}", Duration::from_secs(30))
+            .await
+            .unwrap();
+        let response: rtk_api::dto::Response<rtk_api::dto::DaemonStatus> =
+            serde_json::from_slice(&body).unwrap();
+        lease.shutdown().await;
+        support::completed(response)
+    };
+    assert!(
+        status()
+            .await
+            .running
+            .contains(&rtk_api::dto::DaemonRole::Broker)
+    );
+    let journal = state.path().join("broker/evidence.db");
+    std::fs::rename(&journal, state.path().join("offline.db")).unwrap();
+    assert!(
+        !status()
+            .await
+            .running
+            .contains(&rtk_api::dto::DaemonRole::Broker)
+    );
+    assert!(
+        !journal.exists(),
+        "reopening must never silently replace a lost journal"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

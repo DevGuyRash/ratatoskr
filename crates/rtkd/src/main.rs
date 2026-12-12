@@ -43,6 +43,9 @@ enum Command {
         state_dir: PathBuf,
         #[arg(long)]
         config: Option<PathBuf>,
+        /// Reopen an existing local sequencer for one CLI-owned session (§17.5).
+        #[arg(long)]
+        resume_embedded: bool,
         /// Receive the initial client's fresh 32-byte token seed through a private stdin pipe.
         #[arg(long)]
         token_stdin: bool,
@@ -378,6 +381,7 @@ fn entry() -> Result<()> {
         Command::Run {
             state_dir,
             config,
+            resume_embedded,
             token_stdin,
         } => {
             if !token_stdin {
@@ -401,11 +405,11 @@ fn entry() -> Result<()> {
             };
             #[cfg(unix)]
             {
-                runtime()?.block_on(run(state_dir, config, seed))
+                runtime()?.block_on(run(state_dir, config, seed, resume_embedded))
             }
             #[cfg(not(unix))]
             {
-                let _ = (state_dir, config, seed);
+                let _ = (state_dir, config, seed, resume_embedded);
                 Err(Error::refused(
                     Outcome::CapabilityAbsent,
                     "local IPC construction",
@@ -611,6 +615,7 @@ async fn run(
     state_dir: PathBuf,
     config: rtkd_core::config::DaemonConfig,
     seed: zeroize::Zeroizing<[u8; 32]>,
+    resume_embedded: bool,
 ) -> Result<()> {
     use rtkd_core::{
         api::LocalApi,
@@ -706,6 +711,14 @@ async fn run(
                 supervisor.role(ProcessRole::Authority)?,
             ));
         }
+        // Only up can bootstrap a local installation. Missing stores must not be recreated
+        // when a caller is just opening an existing endpoint for a single command.
+        let embedded_broker = if resume_embedded && config.broker_endpoint().is_none() {
+            endpoint.resume_embedded_broker().await.unwrap_or_else(|error| {
+                tracing::warn!(outcome = %error.outcome(), "local broker unavailable, endpoint remains offline");
+                false
+            })
+        } else { false };
         let (tokens, bootstrap) = rtkd_core::api::bootstrap_token(seed)?;
         let context = Arc::new(rtkd_core::ops::DispatchContext {
             endpoint: Some(Arc::new(endpoint)),
@@ -715,7 +728,7 @@ async fn run(
             peers,
             custodian: Some(custodian_peer),
             state_dir: state_dir.clone(),
-            embedded_broker: false,
+            embedded_broker,
             gateway: Default::default(),
             join_driver: Default::default(),
             changes,

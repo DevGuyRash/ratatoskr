@@ -474,7 +474,7 @@ impl DaemonLease {
         let mut child = Command::new(binary.as_ref())
             .args(["run", "--state-dir"])
             .arg(&state_dir)
-            .arg("--token-stdin")
+            .args(["--token-stdin", "--resume-embedded"])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::inherit())
