@@ -197,6 +197,14 @@ async fn real_boxes_round_trip_over_tls_and_fenced_storage_for_every_level() {
     let server_clock = clock.clone();
     let server_origin = origin.clone();
     let server_logs = logs.clone();
+    // The signed declaration survives a key rotation. Only the current key
+    // from the sequenced policy may be served on the existing handle (§13.9).
+    let initial_key = spec(101, LinkLevel::L0, LinkVerb::View)
+        .admission_key
+        .unwrap();
+    let current_key =
+        rtk_crypto::X25519Secret::generate(&mut SeededRng::from_u64(202)).public_key();
+    assert_ne!(initial_key, current_key);
     let acceptor = tokio_rustls::TlsAcceptor::from(ca.server());
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn(async move {
@@ -281,8 +289,12 @@ async fn real_boxes_round_trip_over_tls_and_fenced_storage_for_every_level() {
                     .await
                     .unwrap()
             } else {
+                let mut current = facts();
+                if request.link == id(101) {
+                    current.admission_key = Some(current_key);
+                }
                 store
-                    .serve(request, ready_facts(&facts()), &broker)
+                    .serve(request, ready_facts(&current), &broker)
                     .await
                     .unwrap()
             };
@@ -313,7 +325,11 @@ async fn real_boxes_round_trip_over_tls_and_fenced_storage_for_every_level() {
         )
         .await
         .unwrap();
-    assert!(String::from_utf8_lossy(&response.body).contains("Admission HPKE key"));
+    assert_eq!(response.status, http::StatusCode::OK);
+    let body = String::from_utf8_lossy(&response.body);
+    assert!(body.contains("Admission HPKE key"));
+    assert!(body.contains(&data_encoding::BASE64URL_NOPAD.encode(&current_key.to_bytes())));
+    assert!(!body.contains(&data_encoding::BASE64URL_NOPAD.encode(&initial_key.to_bytes())));
     assert_eq!(response.headers["referrer-policy"], "no-referrer");
     assert!(response.headers.get("set-cookie").is_none());
     for index in [1, 2] {
