@@ -37,6 +37,15 @@ fn standing_rehearsals_cover_the_crash_and_restore_axes_and_admission_rules() {
     let report = run_scenarios(17).unwrap();
     for (id, expected) in [
         (
+            "H-RPL-12",
+            &[
+                "monitor poll goes stale",
+                "published but unseen",
+                "compromise interval",
+                "KT order",
+            ][..],
+        ),
+        (
             "H-CNT-1",
             &[
                 "Pb1",

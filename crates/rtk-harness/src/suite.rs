@@ -4,6 +4,7 @@ mod admission;
 mod approvals;
 mod authority;
 mod controllers;
+mod external_binding;
 mod links;
 mod membership;
 mod outbound;
@@ -517,6 +518,7 @@ pub(crate) fn run(seed: u64) -> Result<Results, Error> {
             webhooks::run(&mut results, &mut rng, &device_key, now, &pool).await?;
             links::run(&mut results, &mut rng, &device_key, &broker_key, now, pool).await
         })?;
+    external_binding::run(&mut results, &mut rng)?;
     Ok(results)
 }
 

@@ -190,32 +190,28 @@ pub fn run_scenarios(seed: u64) -> Result<Vec<ScenarioResult>, Error> {
 }
 fn missing(id: &str) -> &'static [&'static str] {
     match id {
-        "H-RACE-1" | "H-RACE-8" | "H-RPL-8" | "H-RPL-16" | "H-EFF-1" | "H-EFF-2" | "H-EFF-3"
-        | "H-ADM-3" | "H-ADV-6" | "H-ADV-7" | "H-ADV-2" | "H-RPL-1" | "H-RPL-2" | "H-RPL-3"
-        | "H-RPL-4" | "H-RPL-5" | "H-APR-1" | "H-APR-2" => &[],
-        "H-ADM-2" | "H-ADM-4" | "H-RACE-4" | "H-ADM-5" | "H-ADM-10" | "H-RPL-9" | "H-ADM-9" => &[],
-        "H-ADM-1" | "H-ADM-6" | "H-ADM-7" | "H-ADM-8" | "H-LNK-4" | "H-RPL-7" | "H-RPL-13"
-        | "H-SEC-1" | "H-APR-3" => &[],
-        "H-RACE-9" | "H-RPL-11" | "H-LNK-1" | "H-RACE-6" | "H-RACE-2" | "H-EFF-5" => &[],
+        "H-CNT-1" | "H-CNT-3" | "H-ADV-1" | "H-ADV-2" | "H-ADV-3" | "H-ADV-4" | "H-ADV-5"
+        | "H-ADV-6" | "H-ADV-7" | "H-ADV-9" | "H-RACE-1" | "H-RACE-2" | "H-RACE-3" | "H-RACE-4"
+        | "H-RACE-5" | "H-RACE-6" | "H-RACE-7" | "H-RACE-8" | "H-RACE-9" | "H-REST-2"
+        | "H-REST-4" | "H-ADM-1" | "H-ADM-2" | "H-ADM-3" | "H-ADM-4" | "H-ADM-5" | "H-ADM-6"
+        | "H-ADM-7" | "H-ADM-8" | "H-ADM-9" | "H-ADM-10" | "H-SEC-1" | "H-SEC-8" | "H-SEC-9"
+        | "H-EFF-1" | "H-EFF-2" | "H-EFF-3" | "H-EFF-5" | "H-EFF-7" | "H-EFF-8" | "H-RPL-1"
+        | "H-RPL-2" | "H-RPL-3" | "H-RPL-4" | "H-RPL-5" | "H-RPL-6" | "H-RPL-7" | "H-RPL-8"
+        | "H-RPL-9" | "H-RPL-11" | "H-RPL-12" | "H-RPL-13" | "H-RPL-14" | "H-RPL-15"
+        | "H-RPL-16" | "H-RPL-17" | "H-LNK-1" | "H-LNK-2" | "H-LNK-3" | "H-LNK-4" | "H-LNK-6"
+        | "H-LNK-9" | "H-OFF-3" | "H-APR-1" | "H-APR-2" | "H-APR-3" | "H-RCH-2" => &[],
         "H-OFF-2" => &["Real secret-use and SDK bundle-import drivers remain unavailable"],
         "H-LNK-8" => {
             &["Bridge-only user pair-space creation and labeling require the bridge/SDK owners"]
         }
-        "H-LNK-9" | "H-RCH-2" | "H-LNK-6" => &[],
         "H-LNK-5" => {
             &["Origin challenges and the redirect response still require a TLS transport fixture"]
         }
         "H-EFF-6" => &[
             "The bridge owner must issue platform deletion and render deletion requested, advisory",
         ],
-        "H-EFF-7" | "H-EFF-8" => &[],
-        "H-CNT-1" | "H-CNT-3" | "H-RACE-3" => &[],
         "H-CNT-2" => &["Federation coordinator and broker minority-side grants"],
         "H-CNT-4" => &["Adapter activation completion and live W4 runtime measurements"],
-        "H-ADV-1" | "H-ADV-9" | "H-LNK-3" => &[],
-        "H-ADV-3" | "H-ADV-4" | "H-ADV-5" => &[],
-        "H-RACE-7" | "H-SEC-8" => &[],
-        "H-REST-2" | "H-REST-4" | "H-RPL-14" | "H-RPL-15" => &[],
         "H-REST-6" => {
             &["Real PostgreSQL synchronous and asynchronous standby failover is rtk-e2e evidence"]
         }
@@ -228,38 +224,33 @@ fn missing(id: &str) -> &'static [&'static str] {
         "H-SEC-11" => &[
             "Actual webhook, bridge, notify, links, bundles and explain renderers are unavailable",
         ],
-        "H-RPL-6" | "H-RPL-17" | "H-LNK-2" | "H-RACE-5" => &[],
-        "H-OFF-3" | "H-SEC-9" => &[],
         "H-FED-1" => &["Broker federation coordinator succession integration"],
         "H-FED-2" => &["Extension hot-swap and HostGateway effect-journal integration"],
         "H-FED-4" => &["SDK/MLS sequencer commit-conflict retry integration"],
         "H-META-1" => &[
             "Full execution coverage awaits the explicitly listed unavailable owners; catalogue completeness is enforced by an integration test",
         ],
-        id if id.starts_with("H-SEC-") => {
+        "H-SEC-2" | "H-SEC-3" | "H-SEC-5" | "H-SEC-6" | "H-SEC-7" | "H-SEC-10" => {
             &["This scenario lacks the custodian, secret policy and extraction or issuer fixtures"]
         }
-        id if id.starts_with("H-LNK-") || id == "H-ADV-8" => {
+        "H-LNK-7" | "H-LNK-10" | "H-ADV-8" => {
             &["This scenario lacks the broker and link, webhook or bridge drivers"]
         }
-        id if id.starts_with("H-RCH-") || matches!(id, "H-FED-3") => {
+        "H-RCH-1" | "H-RCH-3" | "H-RCH-4" | "H-FED-3" => {
             &["Missing real process exercise through daemon, SDK, gateway or adapter"]
         }
-        id if id.starts_with("H-APR-") => &[
-            "rtk-policy authority snapshots and rtk-explain preflight/execution assembler are not available",
-        ],
-        id if id.starts_with("H-OFF-") => {
+        "H-APR-4" => {
+            &["Missing preflight and execution comparison over the same authority snapshot"]
+        }
+        "H-OFF-1" | "H-OFF-4" => {
             &["SDK bundle import, safe rejoin and durable endpoint driver are not available"]
         }
-        id if id.starts_with("H-ADM-")
-            || id.starts_with("H-RPL-")
-            || id.starts_with("H-RACE-")
-            || matches!(id, "H-REST-3" | "H-REST-5") =>
-        {
+        "H-RPL-10" | "H-REST-3" | "H-REST-5" => {
             &["Missing SDK authority, consent or admission exercise in this scenario"]
         }
-        _ => &[
+        "H-REST-1" | "H-EFF-4" => &[
             "Broker/SDK retention and outbound integration is unavailable; lower-machine coverage alone does not execute this entire scenario",
         ],
+        _ => &["Scenario coverage has not been assessed"],
     }
 }
