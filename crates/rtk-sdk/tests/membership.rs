@@ -1275,3 +1275,44 @@ async fn membership_maintenance_passes_held_drafts_without_releasing_their_conte
     c.close().await;
     d.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn welcome_selects_the_committed_key_package_when_an_invitation_was_answered_twice() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 8211, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 8212, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    let invitation = alice.endpoint.invite(space, bob.principal).await.unwrap();
+    let answer = async || {
+        let JoinDecision::Offer(offer) = bob
+            .endpoint
+            .consider_invitation(invitation.clone())
+            .await
+            .unwrap()
+        else {
+            panic!("expected a join offer")
+        };
+        *offer
+    };
+    let mut offers = [answer().await, answer().await];
+    offers.sort_by_key(|o| o.consent.statement.key_package_ref.0);
+    let [unused, chosen] = offers;
+    assert_ne!(
+        unused.consent.statement.key_package_ref,
+        chosen.consent.statement.key_package_ref
+    );
+    let pending = alice.endpoint.admit(chosen).await.unwrap();
+    a.wait_accepted(pending.commit, WAIT).await.unwrap();
+    let welcome = alice.endpoint.welcome(pending).await.unwrap();
+    assert_eq!(bob.endpoint.accept_welcome(welcome).await.unwrap(), space);
+    assert_eq!(bob.endpoint.space_info(space).await.unwrap().epoch, 1);
+    a.close().await;
+}

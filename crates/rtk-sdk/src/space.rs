@@ -3118,20 +3118,30 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<Spac
         return Err(SdkError::Outcome(Outcome::HeaderMismatch));
     }
     let commit_seq = commit.seq;
-    if find(ctx.tx, statement.space)?.is_some_and(|r| r.state != SpaceState::Rejoining) {
+    let previous = find(ctx.tx, statement.space)?;
+    if previous
+        .as_ref()
+        .is_some_and(|r| r.state != SpaceState::Rejoining)
+    {
         return Err(SdkError::Outcome(Outcome::CasConflict));
     }
-    let pending: Vec<(Vec<u8>, PendingJoin)> = ctx.tx.scan(kind::JOIN, &[])?;
-    let pending = pending
-        .into_iter()
-        .map(|(_, p)| p)
-        .find(|p| p.consent.statement.space == statement.space)
-        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    // Re-check the manifest before any Welcome API runs (§4.3 rule 38): it still allows the
-    // join, or still asks and the controller accepted it in a ceremony.
+    // A retry can leave more than one signed consent for this space. Select only the
+    // KeyPackage named by this Welcome, then authenticate it before consuming any key.
     let (decision, _) = admission_consent(ctx, &statement)?;
-    let consented = decision == rtk_proto::ConsentDecision::Allow
-        || (decision == rtk_proto::ConsentDecision::Ask && pending.accepted_in_ceremony);
+    if decision == rtk_proto::ConsentDecision::Deny {
+        return Err(Outcome::NotAdmitted.into());
+    }
+    let recipient = Group::welcome_recipient(&welcome.welcome)?;
+    let pending: PendingJoin = ctx
+        .tx
+        .get(kind::JOIN, &recipient.0)?
+        .ok_or(Outcome::NotAdmitted)?;
+    match &pending.invitation {
+        Some(original) if original != &invitation => return Err(Outcome::PolicyDenied.into()),
+        None if previous.is_none() => return Err(Outcome::NotAdmitted.into()),
+        _ => {}
+    }
+    let consented = decision == rtk_proto::ConsentDecision::Allow || pending.accepted_in_ceremony;
     let keys = ctx.inner.keys();
     let signer = keys.mls();
     let expected = statement.group.clone();
@@ -3192,7 +3202,6 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<Spac
         .iter()
         .find(|head| head.sender == ctx.inner.device)
         .copied();
-    let previous = find(ctx.tx, space)?;
     let record = SpaceRecord {
         space,
         policy: statement.policy.clone(),
