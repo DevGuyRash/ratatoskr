@@ -31,7 +31,7 @@ fn covering_array_reaches_every_registered_parameter_pair_without_claiming_execu
             .filter(|g| g.covered)
             .map(|g| g.id.as_str())
             .collect::<Vec<_>>(),
-        ["NG-04", "NG-07", "NG-10", "NG-11", "NG-14"]
+        ["NG-04", "NG-05", "NG-07", "NG-10", "NG-11", "NG-14"]
     );
     assert_eq!(
         report.manifest.pairs.iter().filter(|p| p.covered).count(),

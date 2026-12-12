@@ -110,6 +110,8 @@ pub struct CombinationRun {
     pub planned_rows: Vec<Configuration>,
     pub observed_capabilities: BTreeSet<CapabilityId>,
 }
+pub(crate) const REMOTE_TRUST: &str =
+    "federated lookup needs fresh KT and independent witnesses for host confidentiality";
 pub(crate) const SWAP_EFFECT: &str = "E3 swap leaves a single sink effect for reconciliation";
 pub(crate) const WEBHOOK_RETRY: &str =
     "burn prevents restored webhook retry without erasing the possible disclosure";
@@ -222,6 +224,7 @@ pub fn combination_report(build_hash: [u8; 32], seed: u64) -> Result<Combination
     };
     for (group, passed) in [
         ("NG-04", observed("H-FED-2", SWAP_EFFECT)),
+        ("NG-05", observed("H-ADM-9", REMOTE_TRUST)),
         ("NG-07", observed("H-EFF-7", WEBHOOK_RETRY)),
         ("NG-10", observed("H-OFF-2", STALE_BUNDLE)),
         (

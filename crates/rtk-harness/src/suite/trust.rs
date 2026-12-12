@@ -158,6 +158,56 @@ pub(super) fn run(
         },
         &log_key,
     )?;
+    // §23.3 NG-05. The remote home returns the lookup proof, while witnesses
+    // sign the log checkpoint independently of that response.
+    use rtk_broker::federation::PeerMessage;
+    let remote_origin = "remote.invalid/kt";
+    let vrf = VrfKey::generate(rng);
+    let vrf_public = vrf.public_key();
+    let mut remote = TransparencyLog::open(remote_origin, vrf, MemoryStore::new())?;
+    let handle = LookupIdentifier::Handle("member@remote.invalid".into());
+    remote.append(
+        handle.clone(),
+        KtEntry {
+            principal: p(7),
+            devices: vec![],
+            custodian_keys: vec![],
+            credentials: vec![],
+            controller_set: None,
+            attributes: vec![KtAttribute::Handle(HandleBinding {
+                handle: "member@remote.invalid".into(),
+                principal: p(7),
+                status: HandleStatus::Active,
+                kt_position: 1,
+                forward_until: None,
+            })],
+        },
+        now,
+    )?;
+    let query = PeerMessage::Lookup {
+        id: 3,
+        identifier: handle.clone(),
+    };
+    let PeerMessage::Lookup { id, identifier } = PeerMessage::decode(&query.encode()?)? else {
+        return Err(Error::Malformed);
+    };
+    let LookupResult::Found(answer) = remote.lookup(identifier)? else {
+        return Err(Error::Malformed);
+    };
+    let response = PeerMessage::Found {
+        id,
+        response: Some(rtk_codec::to_vec(&*answer)?),
+    };
+    let PeerMessage::Found {
+        id: 3,
+        response: Some(encoded),
+    } = PeerMessage::decode(&response.encode()?)?
+    else {
+        return Err(Error::Malformed);
+    };
+    let lookup: LookupResponse = rtk_codec::from_slice(&encoded)?;
+    verify_lookup(&lookup, vrf_public)?;
+    let mut checkpoint = CheckpointNote::sign(remote.head(), &log_key)?;
     let mut witnesses = Vec::new();
     for n in [1, 2] {
         let name = format!("witness-{n}");
@@ -176,11 +226,47 @@ pub(super) fn run(
             }
             .sign_declaration(&declaration)?,
         );
+        checkpoint = checkpoint.with_signature(
+            Cosignature::sign(&key, &checkpoint, now)?.to_note_signature(&key.public_key()),
+        )?;
         note = note.with_signature(
             Cosignature::sign(&key, &note, now)?.to_note_signature(&key.public_key()),
         )?;
     }
     let policy = WitnessPolicy::new(2, witnesses, independence(0))?;
+    let bound = DurationMs::from_hours(1);
+    let remote_label = |policy: &WitnessPolicy, at| -> Result<_, Error> {
+        let freshness = evaluate_freshness(
+            &checkpoint,
+            None,
+            &[],
+            policy,
+            at,
+            bound,
+            remote_origin,
+            &log_key.public_key(),
+        )?;
+        let mut input = label_input(now);
+        let fresh = freshness
+            .require_fresh(at)
+            .ok()
+            .filter(|verified| verified.head() == &lookup.head);
+        input.kt.head_at = fresh.map(|_| now);
+        input.kt.independent_witnesses = fresh.map_or(0, |h| h.counted() as u64);
+        Ok(rtk_labels::labels::evaluate(&input, at).label)
+    };
+    let mut shared = policy.clone();
+    shared.host_operator = independence(1);
+    let late = now.saturating_add(DurationMs::from_hours(2));
+    results.entry("H-ADM-9").or_default().push(check(
+        crate::coverage::REMOTE_TRUST,
+        lookup.identifier == handle
+            && lookup.entry.principal == p(7)
+            && remote_label(&policy, now)? == ConfidentialityLabel::HostConfidential
+            && remote_label(&policy, late)? != ConfidentialityLabel::HostConfidential
+            && remote_label(&shared, now)? != ConfidentialityLabel::HostConfidential
+            && remote_label(&shared, late)? != ConfidentialityLabel::HostConfidential,
+    ));
     let fresh = evaluate_freshness(
         &note,
         None,
