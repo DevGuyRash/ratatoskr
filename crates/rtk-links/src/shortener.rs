@@ -79,9 +79,7 @@ impl<C: ShlinkCustodian> EndpointShlink<C> {
             }
             _ => return Err(Error::denied()),
         };
-        if !origin.as_str().starts_with("https://") {
-            return Err(Error::denied());
-        }
+        crate::urls::require_https(&origin)?;
         Ok(Self {
             origin,
             key,

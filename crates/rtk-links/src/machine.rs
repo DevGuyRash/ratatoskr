@@ -390,7 +390,7 @@ pub fn prepare_with_defaults(
         if !authority.gateway_accepted {
             return Err(Error::denied());
         }
-        rtk_net::Origin::parse(&gateway.origin)?;
+        crate::urls::require_https(&rtk_net::Origin::parse(&gateway.origin)?)?;
     } else if spec.gateway.is_some() {
         return Err(Error::denied());
     }
@@ -398,7 +398,7 @@ pub fn prepare_with_defaults(
         if ticket {
             return Err(Error::denied());
         }
-        rtk_net::Origin::parse(shortener)?;
+        crate::urls::require_https(&rtk_net::Origin::parse(shortener)?)?;
     }
     let (parameter, default) = lifetime(spec.level, ticket, settings);
     let requested = spec

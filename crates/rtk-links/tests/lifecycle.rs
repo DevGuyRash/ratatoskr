@@ -247,6 +247,29 @@ fn creation_uses_registry_rights_and_binds_approval_to_immutable_scope() {
 }
 
 #[test]
+fn gateway_and_shortener_origins_only_accept_https() {
+    for level in [LinkLevel::L1, LinkLevel::L3] {
+        let mut input = spec(77, level, LinkVerb::View);
+        if level == LinkLevel::L1 {
+            input.shortener = Some("https://short.example".into());
+        }
+        prepare(input.clone(), &authority(), NOW, &registry()).unwrap();
+        for scheme in ["wss", "smtp", "imap"] {
+            let origin = format!("{scheme}://example.org");
+            if let Some(gateway) = &mut input.gateway {
+                gateway.origin = origin;
+            } else {
+                input.shortener = Some(origin);
+            }
+            let error = prepare(input.clone(), &authority(), NOW, &registry())
+                .err()
+                .unwrap();
+            assert_eq!(error.outcome(), Outcome::PolicyDenied);
+        }
+    }
+}
+
+#[test]
 fn only_policy_required_l3_creation_needs_approval_and_ceremony() {
     for verb in [
         LinkVerb::View,

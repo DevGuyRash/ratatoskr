@@ -1062,16 +1062,6 @@ fn open_invocation(args: &OpenArgs, operation: OperationId) -> Result<Invocation
         }
         Err(_) => return Err(SurfaceError::Malformed),
     };
-    if parsed
-        .fragment
-        .origin()
-        .as_str()
-        .strip_prefix("https://")
-        .is_none()
-        || parsed.destination().protocol() != Protocol::Https
-    {
-        return Err(SurfaceError::Malformed);
-    }
     let mut invocation = Invocation::new(operation, b"{}".to_vec());
     let passphrase = if args.passphrase_file.is_some() || args.passphrase_stdin {
         let mut bytes =

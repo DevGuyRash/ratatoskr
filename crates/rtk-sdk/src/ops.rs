@@ -8,8 +8,9 @@
 
 use std::collections::BTreeSet;
 
-use rtk_crypto::{AeadKey, AeadNonce, EffectKey};
+use rtk_crypto::EffectKey;
 use rtk_delivery::Register;
+use rtk_links::locator::{self, LocatorKey};
 use rtk_policy::AgentConsentPolicy;
 use rtk_proto::{
     Approval, ApprovalDecision, ApprovalRequestPayload, ApprovalScope, Audience, BurnRequest,
@@ -1139,12 +1140,6 @@ pub(crate) fn prepare_quote(ctx: &mut Ctx<'_>, compose: &mut Compose) -> Result<
     compose.reply_depth = u32::try_from(derived_depth(ctx.tx, target)?.unwrap_or(1))
         .map_err(|_| SdkError::Outcome(Outcome::PolicyDenied))?;
     Ok(())
-}
-
-fn locator_aad(id: &LocatorKeyId) -> Vec<u8> {
-    let mut aad = b"ratatoskr.locator".to_vec();
-    aad.extend_from_slice(&id.0);
-    aad
 }
 
 impl Endpoint {
@@ -2726,113 +2721,45 @@ fn seal_locator(
     seq: Seq,
     header_digest: HeaderDigest,
 ) -> Result<String> {
-    Ok(format!(
-        "{LOCATOR_NATIVE}{}",
-        encode_locator(&seal_locator_artifact(
-            ctx,
-            LocatorTarget {
-                space,
-                kind,
-                seq,
-                header_digest,
-            },
-        )?)
-    ))
+    Ok(native_locator(&seal_locator_artifact(
+        ctx,
+        LocatorTarget {
+            space,
+            kind,
+            seq,
+            header_digest,
+        },
+    )?))
 }
 
 fn seal_locator_artifact(ctx: &mut Ctx<'_>, target: LocatorTarget) -> Result<Locator> {
     let (id, key) = current_locator_key(ctx.tx, target.space)?
         .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
-    let key: [u8; 32] = crate::store::exact(&key, "locator key")?;
-    let nonce = AeadNonce::random(&mut *ctx.rng);
-    let sealed = AeadKey::from_bytes(Zeroizing::new(key)).seal(
-        &nonce,
-        &locator_aad(&id),
-        &rtk_codec::to_vec(&target)?,
-    )?;
-    let mut bytes = nonce.0.to_vec();
-    bytes.extend_from_slice(&sealed);
-    Ok(Locator {
-        key_id: id,
-        sealed: bytes,
-    })
-}
-
-/// The native form's prefix (§6.12).
-const LOCATOR_NATIVE: &str = "ratatoskr:loc/";
-/// The web form's path; the locator rides in the fragment.
-const LOCATOR_WEB_PATH: &str = "/r#";
-/// Longest locator text parsed.
-const MAX_LOCATOR_LEN: usize = 4096;
-
-/// `<key-id>.<sealed>`, each base64url without padding.
-fn encode_locator(locator: &Locator) -> String {
-    format!(
-        "{}.{}",
-        data_encoding::BASE64URL_NOPAD.encode(&locator.key_id.0),
-        data_encoding::BASE64URL_NOPAD.encode(&locator.sealed)
-    )
-}
-
-/// A locator in its native form `ratatoskr:loc/<key-id>.<sealed>` or its web form
-/// `https://<home-broker>/r#<key-id>.<sealed>`.
-fn decode_locator(text: &str) -> Option<Locator> {
-    if text.len() > MAX_LOCATOR_LEN {
-        return None;
-    }
-    let body = match text.strip_prefix(LOCATOR_NATIVE) {
-        Some(body) => body,
-        None => {
-            let rest = text.strip_prefix("https://")?;
-            let (host, body) = rest.split_once(LOCATOR_WEB_PATH)?;
-            if host.is_empty() || host.contains(['/', '?', '#']) {
-                return None;
-            }
-            body
-        }
-    };
-    let (id, sealed) = body.split_once('.')?;
-    let id: [u8; 16] = data_encoding::BASE64URL_NOPAD
-        .decode(id.as_bytes())
-        .ok()?
-        .try_into()
-        .ok()?;
-    let sealed = data_encoding::BASE64URL_NOPAD
-        .decode(sealed.as_bytes())
-        .ok()?;
-    Some(Locator {
-        key_id: LocatorKeyId(id),
-        sealed,
-    })
+    let key = Zeroizing::new(crate::store::exact(&key, "locator key")?);
+    LocatorKey::from_sealed_control(id, key)
+        .seal(&target, ctx.rng)
+        .map_err(|error| SdkError::Outcome(error.outcome()))
 }
 
 /// Encode a canonical locator in its native, fragment-safe form.
-pub fn native_locator(locator: &Locator) -> String {
-    format!("{LOCATOR_NATIVE}{}", encode_locator(locator))
-}
+pub use rtk_links::locator::native as native_locator;
 
-/// Parse a native or web locator using the SDK's bounded locator grammar.
+/// Parse a native or web locator without attempting local resolution.
 pub fn parse_locator(text: &str) -> Result<Locator> {
-    decode_locator(text).ok_or(SdkError::Outcome(Outcome::Malformed))
+    locator::parse(text).map_err(|_| SdkError::Outcome(Outcome::Malformed))
 }
 
-/// The web form of a locator for a home broker's origin (`https://host[:port]`): the whole
-/// locator rides in the fragment, which never reaches the server (§6.12, §13.4).
-pub fn web_locator(locator: &str, home_broker: &str) -> Result<String> {
-    let parsed = decode_locator(locator).ok_or(SdkError::Outcome(Outcome::Malformed))?;
-    let host = home_broker
-        .strip_prefix("https://")
-        .filter(|host| !host.is_empty() && !host.contains(['/', '?', '#']))
-        .ok_or(SdkError::Outcome(Outcome::Malformed))?;
-    Ok(format!(
-        "https://{host}{LOCATOR_WEB_PATH}{}",
-        encode_locator(&parsed)
-    ))
+/// The whole locator rides in the fragment, which never reaches the server (§6.12, §13.4).
+pub fn web_locator(text: &str, home_broker: &str) -> Result<String> {
+    let locator = parse_locator(text)?;
+    let origin =
+        rtk_net::Origin::parse(home_broker).map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
+    locator::web(&locator, &origin).map_err(|_| SdkError::Outcome(Outcome::Malformed))
 }
 
 fn resolve_locator(ctx: &Ctx<'_>, text: &str) -> Result<LocatorResolution> {
     let not_visible = || SdkError::Outcome(Outcome::NotVisible);
-    let locator = decode_locator(text).ok_or_else(not_visible)?;
+    let locator = locator::parse(text).map_err(|_| not_visible())?;
     // Find the key by ID in any space this endpoint is a member of.
     let keys: Vec<(Vec<u8>, LocatorKeyId)> = ctx.tx.scan(kind::LOCATOR_KEY, &[])?;
     let (storage_key, _) = keys
@@ -2843,17 +2770,10 @@ fn resolve_locator(ctx: &Ctx<'_>, text: &str) -> Result<LocatorResolution> {
         .tx
         .get_secret(kind::LOCATOR_KEY, &storage_key)?
         .ok_or_else(not_visible)?;
-    let key: [u8; 32] = key.as_slice().try_into().map_err(|_| not_visible())?;
-    let nonce_len = rtk_crypto::AEAD_NONCE_LEN;
-    let (nonce, sealed) = locator
-        .sealed
-        .split_at_checked(nonce_len)
-        .ok_or_else(not_visible)?;
-    let nonce: [u8; rtk_crypto::AEAD_NONCE_LEN] = nonce.try_into().map_err(|_| not_visible())?;
-    let plaintext = AeadKey::from_bytes(Zeroizing::new(key))
-        .open(&AeadNonce(nonce), &locator_aad(&locator.key_id), sealed)
+    let key = Zeroizing::new(key.as_slice().try_into().map_err(|_| not_visible())?);
+    let target = LocatorKey::from_sealed_control(locator.key_id, key)
+        .open(&locator)
         .map_err(|_| not_visible())?;
-    let target: LocatorTarget = rtk_codec::from_slice(&plaintext).map_err(|_| not_visible())?;
     // A member who received the target: the space is held, and not left.
     let record = space::find(ctx.tx, target.space)?
         .filter(|record| record.state != space::SpaceState::Removed)

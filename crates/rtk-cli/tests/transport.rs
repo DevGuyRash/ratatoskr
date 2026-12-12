@@ -66,14 +66,23 @@ fn rtk(socket: &Path) -> Command {
 #[tokio::test]
 async fn native_and_web_locators_reach_the_local_resolver() {
     use rtk_api::dto::LocatorResolveRequest;
-    use rtk_proto::{Locator, LocatorKeyId};
+    use rtk_proto::{LocatorKind, LocatorTarget};
+    use rtk_types::{HeaderDigest, Seq, SpaceId};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("api.sock");
     let listener = UnixListener::bind(&path).unwrap();
-    let locator = Locator {
-        key_id: LocatorKeyId([42; 16]),
-        sealed: vec![1, 2, 3, 4],
-    };
+    let mut rng = rtk_crypto::SeededRng::from_u64(42);
+    let locator = rtk_links::locator::LocatorKey::generate(&mut rng)
+        .seal(
+            &LocatorTarget {
+                space: SpaceId::from_bytes([7; 16]),
+                kind: LocatorKind::Message,
+                seq: Seq(5),
+                header_digest: HeaderDigest::from_bytes([9; 32]),
+            },
+            &mut rng,
+        )
+        .unwrap();
     let expected = locator.clone();
     let server = tokio::spawn(async move {
         for _ in 0..2 {
@@ -98,7 +107,7 @@ async fn native_and_web_locators_reach_the_local_resolver() {
             .await;
         }
     });
-    let native = rtk_sdk::native_locator(&locator);
+    let native = rtk_links::locator::native(&locator);
     for url in [
         native.clone(),
         rtk_sdk::web_locator(&native, "https://broker.example").unwrap(),

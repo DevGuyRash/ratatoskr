@@ -36,6 +36,12 @@ Secret imports additionally carry a device-signed `DepositorAuthorization` bindi
 
 `paste::prepare` calls the SDK's narrow `PasteNotes` interface to store the real note in the creator's solo MLS space. It inherits that note's reference, author consent and effective burn limits. The resulting `PasteDraft` follows the ordinary ledger gate; `finish` yields its URL and `NewLink`. A passphrase selects L2, otherwise L1; `once` is an ordinary once snapshot. The broker must still persist the row and sealed declaration before the CLI prints the URL. There is no anonymous constructor.
 
+## Local locators
+
+The SDK and CLI use `rtk_links::locator` for both `ratatoskr:loc/<key-id>.<sealed>` and `https://<home-broker>/r#<key-id>.<sealed>`. The key ID and sealed bytes use unpadded base64url. The key ID authenticates the sealed target as associated data. The reader also accepts the older library's base32 key IDs and the older SDK's prefixed associated data. Both paths authenticate the ciphertext before decoding the target.
+
+A web locator requires a canonical HTTPS origin. `locator::web` returns a result so that an invalid origin can be refused. Link boxes, shorteners, gateway declarations and final origin pins also require HTTPS.
+
 ## Native and R2 opening format
 
 The public URL is `https://<origin>/l/<base32-id>`, where the uppercase unpadded base32 ID is exactly 16 random bytes. It has no query. An L1/L2 fragment is `v1.<base64url-origin>.<age-identity>`: origin uses unpadded base64url, and identity uses age's canonical identity text. Extract the fragment locally. `client::fetch_box` sends only the public URL through `rtk-net`; it may inspect one shortener redirect to the pinned final origin and never transmits, replaces or forwards the fragment. Links are at most 2,048 characters.
