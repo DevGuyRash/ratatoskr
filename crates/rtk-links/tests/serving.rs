@@ -112,12 +112,7 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
     wire::CreateRequest::verify(second.clone(), &certificate(), &projection, NOW).unwrap();
     assert!(
         store
-            .create_request(
-                second,
-                certificate(),
-                projection,
-                &pool()
-            )
+            .create_request(second, certificate(), projection, &pool())
             .await
             .is_err()
     );

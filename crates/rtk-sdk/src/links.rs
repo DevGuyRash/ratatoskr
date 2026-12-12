@@ -44,6 +44,7 @@ pub use shortener::{
 };
 
 const RECORD: &str = "link-record";
+const IMPORTED: &str = "link-import-ledger";
 const REFERENCE: &str = "link-reference";
 const SECRET: &str = "link-credential";
 const PASSPHRASE: &str = "link-passphrase";
@@ -771,6 +772,25 @@ pub(crate) struct LedgerLinks {
     pub ended: Vec<(LinkId, Timestamp)>,
 }
 
+/// The L3 operator holds no creator-side Saved record. Bind the broker-confirmed
+/// declaration in the same transaction as the disclosure and signature checks.
+#[cfg(feature = "gateway")]
+pub(crate) fn bind_import(tx: &crate::store::Tx<'_>, d: &Declaration) -> Result<()> {
+    let key = [
+        d.space.as_bytes().as_slice(),
+        d.ledger.as_bytes().as_slice(),
+    ]
+    .concat();
+    let binding = (d.ledger, d.link);
+    if let Some(previous) = tx.get::<(rtk_proto::LedgerId, LinkId)>(IMPORTED, &key)? {
+        if previous != binding {
+            return Err(Outcome::Fenced.into());
+        }
+        return Ok(());
+    }
+    tx.put(IMPORTED, &key, &binding)
+}
+
 pub(crate) fn ledger_links(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<LedgerLinks> {
     let mut links = LedgerLinks::default();
     for (_, saved) in tx.scan::<Saved>(RECORD, &[])? {
@@ -784,6 +804,17 @@ pub(crate) fn ledger_links(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<
         }
         if let Some(at) = saved.ended_at {
             links.ended.push((saved.link, at));
+        }
+    }
+    for (_, (ledger, link)) in
+        tx.scan::<(rtk_proto::LedgerId, LinkId)>(IMPORTED, space.as_bytes())?
+    {
+        if links
+            .bindings
+            .insert(ledger, link)
+            .is_some_and(|old| old != link)
+        {
+            return Err(Outcome::Fenced.into());
         }
     }
     Ok(links)

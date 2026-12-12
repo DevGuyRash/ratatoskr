@@ -631,6 +631,7 @@ impl crate::BrokerClient {
                         creation.statement.attempt.clone(),
                     )),
                 )?;
+                crate::links::bind_import(ctx.tx, d)?;
                 let (ledger, _) = crate::label_state::ledger(ctx.tx, d.space)?;
                 let (link, _) = rtk_links::wire::CreateRequest::verify(
                     creation,
