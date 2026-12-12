@@ -1350,6 +1350,27 @@ async fn community_only_lists_after_the_signed_join_key_is_available() {
         Outcome::TargetUnavailable
     );
     common::introduce(&world.alice, &reader).await;
+    // Browsing a different publisher first cannot pin the owner or suppress a lower version.
+    use rtk_crypto::KeyStore;
+    let mut switched = listings[0].statement.clone();
+    switched.version += 1;
+    switched.owner = reader.principal;
+    switched.issued_at = world.pki.now();
+    let signer = reader
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let switched = rtk_proto::Signed::sign(switched, &signer).unwrap();
+    assert_eq!(
+        reader
+            .endpoint
+            .verify_directory_cards(vec![switched.clone()])
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
     let cards = reader
         .endpoint
         .verify_directory_cards(listings.clone())
@@ -1367,17 +1388,7 @@ async fn community_only_lists_after_the_signed_join_key_is_available() {
             .unwrap(),
         key
     );
-    // An otherwise valid higher version from another known signer cannot replace the publisher.
-    use rtk_crypto::KeyStore;
-    let mut switched = cards[0].clone();
-    switched.version += 1;
-    switched.owner = reader.principal;
-    let signer = reader
-        .keystore
-        .signing_key(rtk_sdk::DEVICE_KEY)
-        .unwrap()
-        .unwrap();
-    let switched = rtk_proto::Signed::sign(switched, &signer).unwrap();
+    // Once selected, the join key binds the invitation to that publisher.
     assert!(
         reader
             .endpoint

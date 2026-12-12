@@ -3161,7 +3161,22 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<Spac
     // A retry can leave more than one signed consent for this space. Select only the
     // KeyPackage named by this Welcome, then authenticate it before consuming any key.
     let (decision, _) = admission_consent(ctx, &statement)?;
-    if decision == rtk_proto::ConsentDecision::Deny {
+    let authorized = |pending: &PendingJoin| {
+        pending.consent.statement.space == statement.space
+            && pending.consent.statement.inviter_principal == statement.inviter
+            && pending.consent.statement.expiry > ctx.now
+            && (decision == rtk_proto::ConsentDecision::Allow || pending.accepted_in_ceremony)
+    };
+    // On Ask the ceremony must cover this exact signed invitation before even
+    // the public routing hint is read. Recheck the selected package below.
+    if decision == rtk_proto::ConsentDecision::Deny
+        || (decision == rtk_proto::ConsentDecision::Ask
+            && !ctx
+                .tx
+                .scan::<PendingJoin>(kind::JOIN, &[])?
+                .iter()
+                .any(|(_, p)| authorized(p) && p.invitation.as_ref() == Some(&invitation)))
+    {
         return Err(Outcome::NotAdmitted.into());
     }
     let recipient = Group::welcome_recipient(&welcome.welcome)?;
@@ -3174,9 +3189,7 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<Spac
         None if previous.is_none() => return Err(Outcome::NotAdmitted.into()),
         _ => {}
     }
-    let consented = decision == rtk_proto::ConsentDecision::Allow || pending.accepted_in_ceremony;
-    let keys = ctx.inner.keys();
-    let signer = keys.mls();
+    let consented = authorized(&pending);
     let expected = statement.group.clone();
     let space = statement.space;
     let joined = with_mls(ctx, |p, v| {
@@ -3189,13 +3202,11 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<Spac
             v,
         )?;
         Group::join(p, &welcome.welcome, &consent, &expected, v, |_| {
-            if consented {
-                Ok(())
-            } else {
-                Err(rtk_mls::Error::JoinConsent)
+            if !consented {
+                return Err(rtk_mls::Error::JoinConsent);
             }
+            Ok(())
         })?;
-        let _ = signer;
         Ok(())
     });
     if let Err(error) = joined {

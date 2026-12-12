@@ -386,12 +386,12 @@ impl crate::BrokerClient {
     }
 }
 
-// A nonmember has no local space yet. Keep the first authenticated publisher consistent
-// across discovery, key retrieval, and the creator statement in a subsequent invitation.
+// Bind the publisher selected at key retrieval to the subsequent invitation.
+// Browsing a directory alone cannot establish who owns a space.
 pub(crate) fn owner_matches(ctx: &Ctx<'_>, space: SpaceId, owner: PrincipalId) -> Result<bool> {
     Ok(ctx
         .tx
-        .get::<PrincipalId>("directory-space-owner", space.as_bytes())?
+        .get::<PrincipalId>("selected-join-owner", space.as_bytes())?
         .is_none_or(|p| p == owner))
 }
 
@@ -433,7 +433,10 @@ fn verify_card(ctx: &Ctx<'_>, card: &Signed<rtk_proto::Card>, listed: bool) -> R
     }) {
         return Ok(false);
     }
-    let key = rtk_codec::to_vec(&value.subject)?;
+    let key = match value.subject {
+        rtk_proto::CardSubject::Space(_) => rtk_codec::to_vec(&(value.subject, value.owner))?,
+        rtk_proto::CardSubject::Principal(_) => rtk_codec::to_vec(&value.subject)?,
+    };
     let digest = rtk_crypto::sha256(&rtk_codec::to_vec(value)?);
     if let Some((version, old)) = ctx
         .tx
@@ -445,9 +448,9 @@ fn verify_card(ctx: &Ctx<'_>, card: &Signed<rtk_proto::Card>, listed: bool) -> R
     ctx.tx
         .put("directory-card-version", &key, &(value.version, digest))?;
 
-    if let rtk_proto::CardSubject::Space(space) = value.subject {
+    if !listed && let rtk_proto::CardSubject::Space(space) = value.subject {
         ctx.tx
-            .put("directory-space-owner", space.as_bytes(), &value.owner)?;
+            .put("selected-join-owner", space.as_bytes(), &value.owner)?;
     }
     Ok(true)
 }
@@ -461,10 +464,17 @@ impl Endpoint {
     ) -> Result<Vec<rtk_proto::Card>> {
         self.run(move |ctx| {
             let mut verified = Vec::new();
+            let mut unresolved = false;
             for card in cards {
-                if verify_card(ctx, &card, true)? {
-                    verified.push(card.statement);
+                match verify_card(ctx, &card, true) {
+                    Ok(true) => verified.push(card.statement),
+                    Ok(false) => {}
+                    Err(SdkError::Outcome(Outcome::TargetUnavailable)) => unresolved = true,
+                    Err(error) => return Err(error),
                 }
+            }
+            if unresolved && verified.is_empty() {
+                return Err(Outcome::TargetUnavailable.into());
             }
             Ok(verified)
         })
