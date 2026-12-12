@@ -68,7 +68,7 @@ where
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
     J: rtk_store::JournalStore + Send + Sync + 'static,
 {
-    let alice = Member::enroll(pki, 6201, PrincipalKind::Human).await;
+    let mut alice = Member::enroll(pki, 6201, PrincipalKind::Human).await;
     let bob = Member::enroll(pki, 6202, PrincipalKind::Human).await;
     introduce(&alice, &bob).await;
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
@@ -335,6 +335,9 @@ where
             .outcome(),
         Outcome::TargetBurned
     );
+    // §23.3 NG-02. Retain the erased mark in a snapshot that predates
+    // rotation. The live key store advances with the next archive epoch.
+    let after_erasure = alice.snapshot();
     let next_a = alice
         .endpoint
         .consent_to_archive(archive, space, retention, expires, 2)
@@ -371,6 +374,27 @@ where
     );
     a.close().await;
     b.close().await;
+    alice.restore(pki, &after_erasure).await;
+    assert_eq!(
+        alice.endpoint.startup_state(),
+        rtk_sdk::StartupState::Restored
+    );
+    assert!(alice.endpoint.resync_pending().await.unwrap());
+    let info = alice.endpoint.space_info(space).await.unwrap();
+    assert!(info.devices.is_empty());
+    assert_eq!(
+        alice
+            .endpoint
+            .archived_body(archive, sources[0])
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::TargetBurned
+    );
+    assert!(matches!(
+        alice.endpoint.archived_body(archive, sources[1]).await.unwrap().payload,
+        Payload::Text(t) if t.text == "archive surviving canary"
+    ));
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn archives_on_sqlite() {
