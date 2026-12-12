@@ -135,17 +135,48 @@ async fn native_open_scenario(oblivious: bool) {
             )
             .unwrap();
     }
-    std::fs::write(
-        state.path().join("kt-trust.rce"),
-        rtk_codec::to_vec(&PinnedKt {
-            origin: "test/kt/1".to_owned(),
-            log_key: log_key.public_key(),
-            vrf: vrf.public_key(),
-            witnesses,
-        })
-        .unwrap(),
-    )
-    .unwrap();
+    let mut pins = PinnedKt {
+        origin: "test/kt/1".to_owned(),
+        log_key: log_key.public_key(),
+        vrf: vrf.public_key(),
+        witnesses,
+    };
+    let operator = tempfile::tempdir().unwrap();
+    let source = operator.path().join("public.rce");
+    let installed = state.path().join("kt-trust.rce");
+    let install = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rtk"));
+        command
+            .arg("--json")
+            .arg("--state-dir")
+            .arg(state.path())
+            .arg("install")
+            .arg("--kt-trust")
+            .arg(&source)
+            .env_remove("RTK_KT_TRUST");
+        command
+    };
+    std::fs::write(&source, b"incomplete").unwrap();
+    assert_eq!(install().output().await.unwrap().status.code(), Some(2));
+    let valid = rtk_codec::to_vec(&pins).unwrap();
+    pins.witnesses.witnesses[0].declaration_signature = None;
+    std::fs::write(&source, rtk_codec::to_vec(&pins).unwrap()).unwrap();
+    assert_eq!(install().output().await.unwrap().status.code(), Some(3));
+    assert!(!installed.exists());
+    std::fs::write(&source, &valid).unwrap();
+    for _ in 0..2 {
+        let result = install().output().await.unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+    }
+    pins = rtk_codec::from_slice(&valid).unwrap();
+    pins.origin = "other/kt/1".into();
+    std::fs::write(&source, rtk_codec::to_vec(&pins).unwrap()).unwrap();
+    assert_eq!(install().output().await.unwrap().status.code(), Some(3));
+    assert_eq!(std::fs::read(installed).unwrap(), valid);
     let root = SigningKey::generate(&mut SeededRng::from_u64(51), KeyClass::OrgRoot);
     let broker = SigningKey::generate(&mut SeededRng::from_u64(52), KeyClass::Broker);
     let provision = rtkd_core::endpoint::RemoteBrokerProvision {

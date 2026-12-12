@@ -10,7 +10,6 @@ use http::{HeaderValue, header};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use rand_core::RngCore;
-#[cfg(feature = "rehearse")]
 use rtk_api::{Operation, ops};
 use rtk_api::{OperationId, dto::*};
 use rtk_custodian::protocol::IngestAnswer;
@@ -362,6 +361,9 @@ pub struct EnrollArgs {
 
 #[derive(Args, Debug)]
 pub struct InstallArgs {
+    /// Install only the public KT pins from an independently supplied operator RCE bundle.
+    #[arg(long, value_name="FILE", conflicts_with_all=["system","args"])]
+    pub kt_trust: Option<PathBuf>,
     #[arg(long)]
     pub system: bool,
     #[arg(long = "args")]
@@ -731,7 +733,9 @@ fn install_invocation(args: &InstallArgs) -> Result<Invocation, SurfaceError> {
         })
         .map_err(|_| SurfaceError::Malformed)?,
     };
-    Ok(Invocation::new(OperationId::Install, bytes))
+    let mut invocation = Invocation::new(OperationId::Install, bytes);
+    invocation.trust_bundle.clone_from(&args.kt_trust);
+    Ok(invocation)
 }
 
 fn send_invocation(args: &SendArgs) -> Result<Invocation, SurfaceError> {
@@ -1103,8 +1107,58 @@ fn load_native_kt_trust(state_dir: Option<&Path>) -> Result<NativeKtTrust, Outco
         .map(PathBuf::from)
         .or_else(|| state_dir.map(|dir| dir.join("kt-trust.rce")))
         .unwrap_or_else(|| crate::default_state_dir().join("kt-trust.rce"));
-    let bytes = std::fs::read(path).map_err(|_| Outcome::PolicyInputStale)?;
-    rtk_codec::from_slice(&bytes).map_err(|_| Outcome::Malformed)
+    read_trust_bundle(&path)
+}
+
+fn read_trust_bundle(path: &Path) -> Result<NativeKtTrust, Outcome> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    let file = std::fs::File::open(path).map_err(|_| Outcome::PolicyInputStale)?;
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return Err(Outcome::Malformed);
+    }
+    file.take(rtk_codec::Limits::DEFAULT.max_size as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Outcome::PolicyInputStale)?;
+    let trust: NativeKtTrust = rtk_codec::from_slice(&bytes).map_err(|_| Outcome::Malformed)?;
+    rtk_kt::LogHead::empty(trust.origin.clone()).map_err(|_| Outcome::Malformed)?;
+    rtk_kt::VrfPublicKey::from_bytes(trust.vrf.to_bytes()).map_err(|_| Outcome::Malformed)?;
+    trust
+        .witnesses
+        .validate_pins()
+        .map_err(|_| Outcome::PolicyDenied)?;
+    if trust
+        .witnesses
+        .witnesses
+        .iter()
+        .any(|w| w.public_key.to_bytes() == trust.log_key.to_bytes())
+    {
+        return Err(Outcome::PolicyDenied);
+    }
+    Ok(trust)
+}
+
+fn install_native_kt_trust(state: &Path, source: &Path) -> Result<(), Outcome> {
+    let pins = read_trust_bundle(source)?;
+    let bytes = rtk_codec::to_vec(&pins).map_err(|_| Outcome::Malformed)?;
+    std::fs::create_dir_all(state).map_err(|_| Outcome::Failed)?;
+    let path = state.join("kt-trust.rce");
+    let mut pending = tempfile::NamedTempFile::new_in(state).map_err(|_| Outcome::Failed)?;
+    pending.write_all(&bytes).map_err(|_| Outcome::Failed)?;
+    pending.as_file().sync_all().map_err(|_| Outcome::Failed)?;
+    match pending.persist_noclobber(&path) {
+        Ok(_) => Ok(()),
+        Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => {
+            if !std::fs::symlink_metadata(&path)
+                .is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64)
+                || std::fs::read(path).map_err(|_| Outcome::Failed)? != bytes
+            {
+                return Err(Outcome::PolicyDenied);
+            }
+            Ok(())
+        }
+        Err(_) => Err(Outcome::Failed),
+    }
 }
 
 fn native_network(url: &rtk_links::urls::OpenUrl, state: &Path) -> Result<Network, Outcome> {
@@ -2265,6 +2319,24 @@ where
             return response_exit_code(&value);
         }
     }
+    if let Some(source) = invocation.trust_bundle {
+        let state = cli.state_dir.unwrap_or_else(crate::default_state_dir);
+        let value = match install_native_kt_trust(&state, &source) {
+            Ok(()) => ops::Install::response(Reply::Completed { result: Empty {} })
+                .ok()
+                .and_then(|response| serde_json::to_value(response).ok())
+                .unwrap_or_else(|| {
+                    reported(
+                        operation,
+                        Outcome::Failed,
+                        Some("trust installation response"),
+                    )
+                }),
+            Err(outcome) => reported(operation, outcome, Some("KT trust installation")),
+        };
+        emit_line(render(&value, cli.json));
+        return response_exit_code(&value);
+    }
     if let Some(key) = invocation.generated_idempotency_key {
         eprintln!("idempotency-key={key}");
     }
@@ -2689,6 +2761,7 @@ mod tests {
     #[test]
     fn typed_install_defaults_to_user_install() {
         let invocation = install_invocation(&InstallArgs {
+            kt_trust: None,
             system: false,
             args: None,
         })
