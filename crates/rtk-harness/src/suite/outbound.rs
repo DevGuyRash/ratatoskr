@@ -153,11 +153,32 @@ pub(super) fn run(
         broker_regressed: false,
     };
     let mut outcomes = Vec::new();
-    for (n, (class, kind)) in [
-        (EffectClass::E3, OutboundKind::EgressWebhook),
-        (EffectClass::E2, OutboundKind::EgressWebhook),
-        (EffectClass::E3, OutboundKind::BridgeChat),
-        (EffectClass::E3, OutboundKind::NotifyNotice),
+    for (n, (class, kind, stance)) in [
+        (
+            EffectClass::E3,
+            OutboundKind::EgressWebhook,
+            E3Stance::AtMostOnce,
+        ),
+        (
+            EffectClass::E2,
+            OutboundKind::EgressWebhook,
+            E3Stance::AtMostOnce,
+        ),
+        (
+            EffectClass::E3,
+            OutboundKind::BridgeChat,
+            E3Stance::AtLeastOnce,
+        ),
+        (
+            EffectClass::E3,
+            OutboundKind::NotifyNotice,
+            E3Stance::AtLeastOnce,
+        ),
+        (
+            EffectClass::E3,
+            OutboundKind::EgressWebhook,
+            E3Stance::AtLeastOnce,
+        ),
     ]
     .into_iter()
     .enumerate()
@@ -261,9 +282,8 @@ pub(super) fn run(
             },
             signer,
         )?;
-        let event = AttemptEvent::new(record.clone(), Some(disclosure), BTreeSet::new())?;
-        let contract =
-            crate::trace::Contract::rehearsal(class, kind.default_stance()).classification()?;
+        let event = AttemptEvent::new(record.clone(), Some(disclosure.clone()), BTreeSet::new())?;
+        let contract = crate::trace::Contract::rehearsal(class, stance).classification()?;
         let mut machine = OutboundMachine::new(kind, id, request(), contract, now)?;
         let mut stale = machine.clone();
         let decision = stale.authorize(authorize(gate(before, stale_at)), stale_at)?;
@@ -368,9 +388,11 @@ pub(super) fn run(
             pre_outcome.status == OutcomeStatus::FailedDefinite
                 && pre_outcome.details_seq.is_some(),
         ));
-        machine.start(&effect_key, &checks, now)?;
+        let mut sink = crate::canonical::External::default();
+        let permit = machine.start(&effect_key, &checks, now)?;
         live.start(ledger, &mut history, Generation(1), now)?;
         machine.first_byte_written(now)?;
+        sink.call(permit.ext_key, class == EffectClass::E2);
         let left = transmission(after, Some(now), burned_at)?
             == ExternalBurnDecision::AlreadyInFlightNotRecallable;
         results.entry("H-RACE-2").or_default().push(check(
@@ -403,7 +425,7 @@ pub(super) fn run(
         let pending =
             machine.record_outcome(Signed::sign(outcome, signer)?, &binding, &checks, now)?;
         machine.journal_result(pending.dedup_key()?, JournalResult::DurableApplied)?;
-        if class == EffectClass::E3 && kind.default_stance() == E3Stance::AtMostOnce {
+        if class == EffectClass::E3 && stance == E3Stance::AtMostOnce {
             outcomes.push(check(
                 "default outbound does not retry lost response",
                 machine.state() == OutboundState::OutcomeUnknown
@@ -412,7 +434,7 @@ pub(super) fn run(
         }
         let mut recovered = OutboundMachine::new(kind, id, request(), contract, now)?;
         let action = recovered.recover(
-            record,
+            record.clone(),
             None,
             &binding,
             "outbound",
@@ -423,7 +445,7 @@ pub(super) fn run(
         )?;
         outcomes.push(check(
             "outbound recovery honors effect contract",
-            match (class, kind.default_stance()) {
+            match (class, stance) {
                 (EffectClass::E2, _) => {
                     action
                         == RecoveryAction::Lookup(ExtKey(rtk_crypto::ext_key(&effect_key, &id, 0)))
@@ -435,6 +457,96 @@ pub(super) fn run(
                 _ => action == RecoveryAction::Reconcile,
             },
         ));
+        if kind == OutboundKind::EgressWebhook {
+            match (class, stance) {
+                (EffectClass::E3, E3Stance::AtMostOnce) => {
+                    let unknown = action == RecoveryAction::Reconcile
+                        && recovered.state() == OutboundState::OutcomeUnknown
+                        && refused(
+                            recovered.start(&effect_key, &checks, now),
+                            Outcome::PolicyDenied,
+                        )
+                        && sink.effects == [permit.ext_key];
+                    results.entry("H-EFF-8").or_default().push(check(
+                        "after the sink acts a crash without a signed outcome leaves the attempt unknown",
+                        unknown && restored.entry(ledger).is_some_and(|entry| entry.state() == DisclosureState::Possible),
+                    ));
+                    outcomes.push(check(
+                        "default webhook cannot repeat the observed effect",
+                        unknown,
+                    ));
+                }
+                (EffectClass::E2, _) => {
+                    let RecoveryAction::Lookup(key) = action else {
+                        return Err(Error::Malformed);
+                    };
+                    let found = sink.lookup(key, true);
+                    let lookup = if found {
+                        LookupResult::Found
+                    } else {
+                        LookupResult::NotFound
+                    };
+                    let outcome = recovered.record_lookup(lookup, Some(Seq(8)), &checks, now)?;
+                    let append = recovered.record_outcome(
+                        Signed::sign(outcome, signer)?,
+                        &binding,
+                        &checks,
+                        now,
+                    )?;
+                    let state = recovered
+                        .journal_result(append.dedup_key()?, JournalResult::DurableApplied)?;
+                    outcomes.push(check(
+                        "E2 lookup confirms the existing effect without resending",
+                        found && state == OutboundState::Acknowledged && sink.effects == [key],
+                    ));
+                }
+                (EffectClass::E3, E3Stance::AtLeastOnce) => {
+                    let attempt_id = AttemptId::from_bytes([91; 16]);
+                    let next = LedgerId([91; 16]);
+                    let event = AttemptEvent::new(
+                        Signed::sign(
+                            AttemptRecord {
+                                attempt_id,
+                                disclosure_ref: Some(next),
+                                ..record.statement
+                            },
+                            signer,
+                        )?,
+                        Some(Signed::sign(
+                            DisclosureIntent {
+                                ledger_id: next,
+                                attempt_id,
+                                ..disclosure.statement
+                            },
+                            signer,
+                        )?),
+                        BTreeSet::new(),
+                    )?;
+                    recovered.authorize(authorize(gate(before, now)), now)?;
+                    let append = recovered.prepare(
+                        event,
+                        &binding,
+                        &effect_key,
+                        "outbound",
+                        &false,
+                        &space(),
+                        &checks,
+                        now,
+                    )?;
+                    recovered.journal_result(append.dedup_key()?, JournalResult::DurableApplied)?;
+                    let retry = recovered.start(&effect_key, &checks, now)?;
+                    recovered.first_byte_written(now)?;
+                    let duplicate = sink.call(retry.ext_key, false);
+                    outcomes.push(check(
+                        "opted-in webhook retry repeats the same key and reports one duplicate",
+                        duplicate
+                            && sink.effects == [permit.ext_key, permit.ext_key]
+                            && recovered.effect().duplicate_count() == 1,
+                    ));
+                }
+                _ => return Err(Error::Malformed),
+            }
+        }
         if kind == OutboundKind::BridgeChat {
             results.insert("H-EFF-6", vec![check("mirror send crosses first-byte boundary and burn prevents another content post", machine.effect().disclosure_state() == Some(DisclosureState::Possible) && stopped)]);
         }

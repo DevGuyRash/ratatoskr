@@ -378,5 +378,10 @@ fn spend_rules(
             won && lost && exhausted && raced.remaining() == 0,
         ));
     }
+    let a = register
+        .clone()
+        .reserve(custodian, [1; 32], None, Seq(1), 1, true)?;
+    let b = register.reserve(other, [2; 32], None, Seq(1), 1, true)?;
+    super::retention::compare_winners(results, rng, now, a, b)?;
     super::relay::run(results, rng, now, before_sharing, path)
 }

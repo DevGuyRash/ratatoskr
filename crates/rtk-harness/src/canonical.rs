@@ -127,15 +127,15 @@ impl Fixtures {
     }
 }
 #[derive(Default)]
-struct External {
+pub(super) struct External {
     calls: Vec<ExtKey>,
-    effects: Vec<ExtKey>,
+    pub(super) effects: Vec<ExtKey>,
 }
 impl External {
-    fn lookup(&self, key: ExtKey, conforming: bool) -> bool {
+    pub(super) fn lookup(&self, key: ExtKey, conforming: bool) -> bool {
         conforming && self.effects.contains(&key)
     }
-    fn call(&mut self, key: ExtKey, conforming: bool) -> bool {
+    pub(super) fn call(&mut self, key: ExtKey, conforming: bool) -> bool {
         self.calls.push(key);
         if !conforming || !self.effects.contains(&key) {
             self.effects.push(key);

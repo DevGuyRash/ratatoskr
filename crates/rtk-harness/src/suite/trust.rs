@@ -199,59 +199,38 @@ pub(super) fn run(results: &mut Results, rng: &mut SeededRng, now: Timestamp) ->
         &log_key.public_key(),
     )?;
     let proof = tree.prove_inclusion(0).as_bytes().to_vec();
-    let accepted = verify_operator_statement(
-        &statement,
-        &broker_key.verifying_key(),
-        &fresh,
-        0,
-        &proof,
-        origin,
-        now,
-    )
-    .is_ok();
+    let verify = |candidate: &SignedOperatorStatement, head: &KtFreshness| {
+        verify_operator_statement(
+            candidate,
+            &broker_key.verifying_key(),
+            head,
+            0,
+            &proof,
+            origin,
+            now,
+        )
+    };
     let mut changed = statement.clone();
     changed.statement.audit_log_retention = "forever".into();
-    let tampered = verify_operator_statement(
-        &changed,
-        &broker_key.verifying_key(),
-        &fresh,
-        0,
-        &proof,
-        origin,
-        now,
-    )
-    .is_err();
+    let tampered = verify(&changed, &fresh).is_err();
     let changed = sign_operator_statement(changed.statement, &broker_key)?;
     results.insert(
         "H-ADV-9",
         vec![
-            check("logged witnessed operator statement accepted", accepted),
+            check(
+                "logged witnessed operator statement accepted",
+                verify(&statement, &fresh).is_ok(),
+            ),
             check("tampered operator statement rejected", tampered),
             check(
-                "signed but unlogged operator change flagged",
-                verify_operator_statement(
-                    &changed,
-                    &broker_key.verifying_key(),
-                    &fresh,
-                    0,
-                    &proof,
-                    origin,
-                    now,
-                )
-                .is_err(),
+                "a valid broker signature cannot hide an unlogged retention change",
+                changed.verify(&broker_key.verifying_key()).is_ok()
+                    && matches!(verify(&changed, &fresh), Err(KtError::ReleaseNotLogged))
+                    && verify(&statement, &fresh).is_ok(),
             ),
             check(
                 "unchecked head never authenticates statement",
-                verify_operator_statement(
-                    &statement,
-                    &broker_key.verifying_key(),
-                    &KtFreshness::Unchecked,
-                    0,
-                    &proof,
-                    origin,
-                    now,
-                )
-                .is_err(),
+                verify(&statement, &KtFreshness::Unchecked).is_err(),
             ),
         ],
     );

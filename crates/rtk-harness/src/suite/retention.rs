@@ -20,6 +20,7 @@ struct Message {
     annotation: SignedAnnotation,
     broker: SigningKey,
     broker_key: VerifyingKey,
+    sender: SigningKey,
     recipient: SigningKey,
     devices: DeviceRoster,
     envelope: Envelope,
@@ -112,6 +113,7 @@ impl Message {
             annotation,
             broker_key: broker.verifying_key(),
             broker,
+            sender,
             recipient,
             devices,
             envelope,
@@ -256,6 +258,98 @@ impl Message {
         }
         Ok(())
     }
+}
+
+// Each custodian sees its own signed write sequenced at the same position. Neither
+// can distinguish the fork until the members exchange their authenticated views.
+pub(super) fn compare_winners(
+    results: &mut Results,
+    rng: &mut SeededRng,
+    now: Timestamp,
+    first: rtk_secrets::budget::WonReservation,
+    second: rtk_secrets::budget::WonReservation,
+) -> Result<(), Error> {
+    let f = Message::new(
+        rng,
+        now,
+        BurnTrigger::AtTime {
+            at: now.saturating_add(DurationMs::from_hours(1)),
+        },
+    )?;
+    let mut checkpoint = |device,
+                          key: &SigningKey,
+                          winner: &rtk_secrets::budget::WonReservation|
+     -> Result<Signed<Checkpoint>, Error> {
+        let body = SealedBody::new(
+            Payload::State(RegisterWrite {
+                register: "spend".into(),
+                value: rtk_codec::to_vec(winner)?,
+                if_seq: None,
+            }),
+            FrankingKey::generate(rng),
+        );
+        let mut h = f.header.statement.clone();
+        h.kind = Kind::State;
+        h.sender_device = device;
+        h.wake_requested = WakeLevel::None;
+        h.wake_targets.clear();
+        h.content_commitment =
+            rtk_crypto::commit(&body.franking_key, &h.commitment_input()?, &body.encode()?);
+        let header = Signed::sign(h, key)?;
+        let mut annotation = f.annotation.statement.clone();
+        annotation.header_digest = header.digest()?;
+        annotation.wake_granted = WakeLevel::None;
+        let annotation = Signed::sign(annotation, &f.broker)?;
+        let mut chain = SenderChain::new(space(), device);
+        chain.append(
+            SequencedHeader {
+                header: &header,
+                annotation: &annotation,
+            },
+            &f.devices,
+            &f.broker_key,
+        )?;
+        Ok(Signed::sign(
+            Checkpoint {
+                space: space(),
+                position: Seq(1),
+                chain_heads: vec![chain.head()],
+                epoch: 1,
+                epoch_authenticator: [4; 32],
+                signer: device,
+            },
+            key,
+        )?)
+    };
+    let a = checkpoint(d(1), &f.sender, &first)?;
+    let b = checkpoint(d(2), &f.recipient, &second)?;
+    let same = Signed::sign(
+        Checkpoint {
+            signer: d(2),
+            ..a.statement.clone()
+        },
+        &f.recipient,
+    )?;
+    let mut audit = rtk_secrets::budget::SpendAudit::default();
+    audit.observe(first.stamp())?;
+    results.insert(
+        "H-ADV-1",
+        vec![
+            check(
+                "two members agreeing about the same signed chain do not flag a fork",
+                compare_checkpoints(&a, &same, &f.devices).is_ok(),
+            ),
+            check(
+                "competing signed winners at the same position contradict the space",
+                matches!(
+                    compare_checkpoints(&a, &b, &f.devices),
+                    Err(rtk_retention::Error::Contradicted(_))
+                ) && audit.observe(second.stamp()).is_err()
+                    && audit.contradicted(),
+            ),
+        ],
+    );
+    Ok(())
 }
 
 pub(super) fn run(

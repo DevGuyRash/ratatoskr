@@ -35,6 +35,10 @@ H-LNK-1 fetches one-use and repeatable L1 links twice before the first POST and 
 
 H-RACE-2 uses a signed burn feed to check webhook, mirror and notification deliveries before authorization and at the first byte. Each attempt uses its own signed disclosure path. H-EFF-5 checks that a successful webhook remains acknowledged in the ledger after a burn and the retry is refused. These checks exercise the delivery decisions with a simulated transport response.
 
+H-ADV-1 gives two custodians different winners for the same final slot and compares signed checkpoints and spend ordinals. H-ADV-9 checks a broker-signed change against the witnessed log. H-LNK-3 rejects unsafe box layouts, URL credentials and excessive key derivation costs.
+
+H-EFF-7 and H-EFF-8 use the same simulated sink as the canonical scenario. They check the ledger before delivery and recover an attempt after the sink acted. Default delivery stays uncertain, E2 records the lookup result and an explicit at-least-once retry can duplicate the effect.
+
 H-ADV-3 and H-ADV-4 distinguish a rate-limited fetch from a semantic wake. A broker can sign an activity ping on its own. The endpoint rejects a sender forgery and dispatches the authentic message once. H-ADV-5 withholds a burn entry, checks the signed checkpoint against both journal heads, hides stale excerpts and refuses to start webhook, mirror and notice deliveries.
 
 H-RACE-7 exercises signed use admission on either side of revocation and the last slot in sequenced and partitioned budgets. H-SEC-8 checks relay depth, scope, expiry, remaining allowance and who can open a sealed envelope. These cases exercise policy and cryptographic decisions in the harness. The canonical scenario still needs a live custodian path.

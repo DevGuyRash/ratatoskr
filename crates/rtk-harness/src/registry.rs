@@ -208,13 +208,11 @@ fn missing(id: &str) -> &'static [&'static str] {
         "H-EFF-6" => &[
             "The bridge owner must issue platform deletion and render deletion requested, advisory",
         ],
-        "H-EFF-7" => &[
-            "Full outbound service execution and external duplicate observations require the service owner",
-        ],
+        "H-EFF-7" | "H-EFF-8" => &[],
         "H-CNT-1" | "H-CNT-3" | "H-RACE-3" => &[],
         "H-CNT-2" => &["Federation coordinator and broker minority-side grants"],
         "H-CNT-4" => &["Adapter activation completion and live W4 runtime measurements"],
-        "H-ADV-1" => &["Signed cross-endpoint checkpoint comparison through broker/SDK drivers"],
+        "H-ADV-1" | "H-ADV-9" | "H-LNK-3" => &[],
         "H-ADV-3" | "H-ADV-4" | "H-ADV-5" => &[],
         "H-RACE-7" | "H-SEC-8" => &[],
         "H-REST-2" | "H-REST-4" | "H-RPL-14" | "H-RPL-15" => &[],
@@ -230,7 +228,6 @@ fn missing(id: &str) -> &'static [&'static str] {
         "H-SEC-11" => &[
             "Actual webhook, bridge, notify, links, bundles and explain renderers are unavailable",
         ],
-        "H-EFF-8" => &["Full outbound driver from disclosure ledger to network send"],
         "H-RPL-17" => &["SDK ancestor fetching and depth-unverified rendering"],
         "H-OFF-3" | "H-SEC-9" => &[],
         "H-FED-1" => &["Broker federation coordinator succession integration"],
@@ -261,7 +258,6 @@ fn missing(id: &str) -> &'static [&'static str] {
         {
             &["Missing SDK authority, consent or admission exercise in this scenario"]
         }
-        "H-ADV-9" => &["Client operator-statement tracking across broker/KT/SDK integration"],
         _ => &[
             "Broker/SDK retention and outbound integration is unavailable; lower-machine coverage alone does not execute this entire scenario",
         ],

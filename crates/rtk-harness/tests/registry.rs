@@ -64,6 +64,32 @@ fn standing_rehearsals_cover_the_crash_and_restore_axes_and_admission_rules() {
             &["credential proxy", "custodian", "gateway", "bridge"][..],
         ),
         ("H-ADM-2", &["admission", "history"][..]),
+        (
+            "H-ADV-1",
+            &["same signed chain", "competing signed winners"][..],
+        ),
+        (
+            "H-ADV-9",
+            &["unlogged retention change", "unchecked head"][..],
+        ),
+        (
+            "H-LNK-3",
+            &[
+                "PassphraseOnly",
+                "PassphraseOutsideIdentityLayer",
+                "SecretInQuery",
+                "CredentialInPath",
+                "work factor",
+            ][..],
+        ),
+        (
+            "H-EFF-7",
+            &["default webhook", "E2 lookup", "one duplicate"][..],
+        ),
+        (
+            "H-EFF-8",
+            &["durable append", "crash without a signed outcome"][..],
+        ),
     ] {
         let result = report.iter().find(|item| item.id == id).unwrap();
         assert_eq!(

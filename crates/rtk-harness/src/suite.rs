@@ -371,17 +371,6 @@ pub(crate) fn run(seed: u64) -> Result<Results, Error> {
                     .is_some_and(|h| h.decision.label != ConfidentialityLabel::HostConfidential),
         )],
     );
-    let mut equivocation = rtk_delivery::EquivocationDetector::default();
-    equivocation.observe(Generation(1), Seq(1), [1; 32]);
-    results.insert(
-        "H-ADV-1",
-        vec![check(
-            "forked winners detected",
-            equivocation.observe(Generation(1), Seq(1), [2; 32])
-                == rtk_delivery::EquivocationResult::Contradicted
-                && equivocation.evidence().is_some(),
-        )],
-    );
     let anchor = rtk_delivery::Anchor {
         seq: Seq(1),
         hash: [1; 32],

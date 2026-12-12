@@ -26,6 +26,72 @@ pub(super) async fn run(
     now: Timestamp,
     compute: Arc<ComputePool>,
 ) -> Result<(), Error> {
+    let safe = LinkRequest {
+        level: LinkLevel::L2,
+        reader: ReachClass::R3,
+        now,
+        expiry: Some(now.saturating_add(DurationMs::from_hours(1))),
+        author_allows: true,
+        ..Default::default()
+    };
+    let registry = OperationRegistry::core();
+    let checks = results.entry("H-LNK-3").or_default();
+    use rtk_policy::{LinkForbiddenReason as Reason, LinkRequest, PolicyError};
+    checks.push(check(
+        "native L2 is available with both factors",
+        matches!(
+            rtk_policy::evaluate_link(&registry, &safe)?.verdict,
+            rtk_policy::LinkVerdict::SafeOnOpeningPath
+        ),
+    ));
+    for (reason, invalid) in [
+        (
+            Reason::PassphraseOnly,
+            LinkRequest {
+                passphrase_only: true,
+                ..safe.clone()
+            },
+        ),
+        (
+            Reason::PassphraseOutsideIdentityLayer,
+            LinkRequest {
+                passphrase_outside_identity: true,
+                ..safe.clone()
+            },
+        ),
+        (
+            Reason::SecretInQuery,
+            LinkRequest {
+                secret_in_query: true,
+                ..safe.clone()
+            },
+        ),
+        (
+            Reason::CredentialInPath,
+            LinkRequest {
+                credential_in_path: true,
+                ..safe
+            },
+        ),
+    ] {
+        checks.push(check(&format!("reject {reason:?}"),
+            matches!(rtk_policy::evaluate_link(&registry, &invalid), Err(PolicyError::LinkForbidden(found)) if found == reason),
+        ));
+    }
+    let header = |passes| {
+        format!(
+            "rtk-linkbox-pw/1 argon2id m=65536 t={passes} p=1 s={}",
+            "00".repeat(16)
+        )
+    };
+    checks.push(check(
+        "excessive inner-box work factor refused before key derivation",
+        linkbox::parse_passphrase_header(header(3).as_bytes()).is_ok()
+            && refused(
+                linkbox::parse_passphrase_header(header(99999).as_bytes()),
+                Outcome::Failed,
+            ),
+    ));
     let primary = SqlitePrimaryStore::in_memory()?;
     let journal = SqliteJournalStore::in_memory()?;
     let lease = SequencerLease::new(Generation(1), BrokerId([3; 32]));
@@ -101,7 +167,7 @@ pub(super) async fn run(
             reader: ReachClass::R3,
             admission_key: None,
         };
-        let plan = prepare(spec, &authority, now, &OperationRegistry::core())?;
+        let plan = prepare(spec, &authority, now, &registry)?;
         let attempt = plan.disclosure_event(
             AttemptRecord {
                 attempt_id: AttemptId::from_bytes([n; 16]),
