@@ -29,23 +29,7 @@ async fn sdk_wss_batches_interoperate_with_the_real_broker_and_replays_are_refus
     let keys = BrokerKeys::from_seed(&[19; 32], "sdk-wss-test").unwrap();
     let broker_key = keys.verifying_key();
     let broker = start_broker(&pki, &dir, &ca, keys).await;
-    let identity = alice.endpoint.identity().await.unwrap();
-    // A human's self-signed first-device certificate must be in the authority-published
-    // KT device set before the broker can authenticate it (§4.1, §4.3).
-    broker
-        .kt_append(
-            rtk_kt::LookupIdentifier::Principal(alice.principal),
-            rtk_kt::KtEntry {
-                principal: alice.principal,
-                devices: vec![identity.certificate.statement.clone()],
-                custodian_keys: Vec::new(),
-                credentials: vec![identity.credential.statement.clone()],
-                controller_set: identity.credential.statement.controller_set.clone(),
-                attributes: Vec::new(),
-            },
-            pki.now(),
-        )
-        .unwrap();
+    let identity = publish_device(&broker, &alice, pki.now()).await;
     let port = broker.local_addr().port();
     let mut connector = WssConnector::new(
         loopback_network(&ca, pki.clock.clone(), &[port]),
@@ -368,4 +352,103 @@ async fn authenticated_control_requests_correlate_concurrent_replies_and_preserv
     client.close().await;
     broker.shutdown().await;
     assert_eq!(broker.task_count(), 0);
+}
+
+async fn publish_device(
+    broker: &rtk_broker::Broker<SqlitePrimaryStore, SqliteJournalStore>,
+    alice: &Member,
+    now: rtk_types::Timestamp,
+) -> rtk_sdk::Identity {
+    let identity = alice.endpoint.identity().await.unwrap();
+    // A human's self-signed first-device certificate must be in the authority-published
+    // KT device set before the broker can authenticate it (§4.1, §4.3).
+    broker
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(alice.principal),
+            rtk_kt::KtEntry {
+                principal: alice.principal,
+                devices: vec![identity.certificate.statement.clone()],
+                custodian_keys: Vec::new(),
+                credentials: vec![identity.credential.statement.clone()],
+                controller_set: identity.credential.statement.controller_set.clone(),
+                attributes: Vec::new(),
+            },
+            now,
+        )
+        .unwrap();
+    identity
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn duplicate_live_devices_stop_both_clients_and_remain_held_offline() {
+    use rtk_sdk::{BrokerClient, ClientStatus, Endpoint};
+    use rtk_types::HasOutcome;
+    let pki = common::system_pki();
+    let alice = Member::enroll(&pki, 192, PrincipalKind::Human).await;
+    let dir = tempfile::tempdir().unwrap();
+    let ca = TestCa::new();
+    let keys = BrokerKeys::from_seed(&[18; 32], "sdk-duplicate").unwrap();
+    let key = keys.verifying_key();
+    let broker = start_broker(&pki, &dir, &ca, keys).await;
+    publish_device(&broker, &alice, pki.now()).await;
+    let port = broker.local_addr().port();
+    let connect = || {
+        WssConnector::new(
+            loopback_network(&ca, pki.clock.clone(), &[port]),
+            Destination::parse(&format!("wss://127.0.0.1:{port}/v1/ws")).unwrap(),
+            Limits::default(),
+        )
+    };
+    let copy = dir.path().join("copy.db");
+    rusqlite::Connection::open(&alice.db)
+        .unwrap()
+        .execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
+        .unwrap();
+    let open = |path: &std::path::Path, seed| {
+        let mut config = pki.config(alice.keystore.clone(), seed);
+        config.trust.broker = key;
+        Endpoint::open(rtk_store::EndpointStore::open(path).unwrap(), config)
+    };
+    let first = open(&alice.db, 291).await.unwrap();
+    let second = open(&copy, 292).await.unwrap();
+    let one = BrokerClient::start(first.clone(), connect());
+    one.connected(WAIT).await.unwrap();
+    let two = BrokerClient::start(second.clone(), connect());
+    for (client, endpoint) in [(&one, &first), (&two, &second)] {
+        let mut status = client.status();
+        tokio::time::timeout(
+            WAIT,
+            status.wait_for(|s| {
+                matches!(
+                    s,
+                    ClientStatus::SessionHeld {
+                        outcome: Outcome::DeviceDuplicate,
+                        ..
+                    }
+                )
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            client.connected(WAIT).await.unwrap_err().outcome(),
+            Outcome::DeviceDuplicate
+        );
+        assert_eq!(
+            endpoint.spaces().await.unwrap_err().outcome(),
+            Outcome::DeviceDuplicate
+        );
+    }
+    // An independent endpoint handle opened before the hold shares the same database.
+    assert_eq!(
+        alice.endpoint.spaces().await.unwrap_err().outcome(),
+        Outcome::DeviceDuplicate
+    );
+    one.close().await;
+    two.close().await;
+    broker.shutdown().await;
+    for path in [&alice.db, &copy] {
+        assert!(matches!(open(path, 293).await,Err(e) if e.outcome()==Outcome::DeviceDuplicate));
+    }
 }

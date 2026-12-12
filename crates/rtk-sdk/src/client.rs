@@ -172,7 +172,8 @@ pub enum ClientStatus {
     /// [`MAX_APPLY_ATTEMPTS`] sessions, or found a record the step needs corrupt, and the client
     /// stopped reconnecting. Nothing is lost, denied or failed: the receipts and denials queued
     /// for the broker, the queued messages and the cursors are as they were. A client started
-    /// again takes the step again.
+    /// again takes the step again. A broker-confirmed duplicate instead holds device
+    /// startup immediately and persists that refusal across restarts (§4.4).
     SessionHeld {
         /// The step that could not be taken.
         step: SessionStep,
@@ -402,8 +403,13 @@ impl BrokerClient {
         let mut status = self.status.clone();
         tokio::time::timeout(timeout, async {
             loop {
-                if matches!(*status.borrow_and_update(), ClientStatus::Connected { .. }) {
-                    return Ok(());
+                match &*status.borrow_and_update() {
+                    ClientStatus::Connected { .. } => return Ok(()),
+                    ClientStatus::SessionHeld {
+                        outcome: Outcome::DeviceDuplicate,
+                        ..
+                    } => return Err(Outcome::DeviceDuplicate.into()),
+                    _ => {}
                 }
                 status
                     .changed()
@@ -684,6 +690,7 @@ impl BrokerClient {
 }
 
 enum SessionEnd {
+    Duplicate,
     Closed,
     Lost(Option<Outcome>),
     /// An item cannot be applied; the client stops with the cursor before it.
@@ -944,6 +951,16 @@ async fn drive<C: Connector>(
             Err(error) => SessionEnd::Lost(Some(error.outcome())),
         };
         match end {
+            SessionEnd::Duplicate => {
+                if let Err(error) = endpoint.hold_duplicate().await {
+                    tracing::error!(target:"rtk_sdk", outcome=%error.outcome(), "device held but duplicate record could not be persisted");
+                }
+                status.send_replace(ClientStatus::SessionHeld {
+                    step: SessionStep::Start,
+                    outcome: Outcome::DeviceDuplicate,
+                });
+                return;
+            }
             SessionEnd::Closed => {
                 status.send_replace(ClientStatus::Closed);
                 return;
@@ -1064,7 +1081,7 @@ async fn handshake<T: FrameTransport>(
     mut transport: T,
     exporter: Option<[u8; 32]>,
     rotated: bool,
-) -> Result<Session<T>> {
+) -> Result<Option<Session<T>>> {
     let (identity, keys) = if rotated {
         endpoint.rotated_identity().await?
     } else {
@@ -1108,19 +1125,22 @@ async fn handshake<T: FrameTransport>(
             },
         )?)
         .await?;
-    let ready: SessionReady = recv_within(&mut transport, HANDSHAKE_DEADLINE)
-        .await?
-        .open()?;
+    // Only the authenticated broker's response to our device proof may
+    // quarantine a new connection. An earlier refusal cannot retire a key.
+    let ready: SessionReady = match recv_within(&mut transport, HANDSHAKE_DEADLINE).await {
+        Err(SdkError::Outcome(Outcome::DeviceDuplicate)) => return Ok(None),
+        response => response?.open()?,
+    };
     if ready.session != statement.session {
         return Err(SdkError::Outcome(Outcome::SignatureInvalid));
     }
-    Ok(Session {
+    Ok(Some(Session {
         transport,
         key,
         session: statement.session,
         batch: 0,
         corr: 0,
-    })
+    }))
 }
 
 #[derive(Default)]
@@ -1177,7 +1197,7 @@ async fn run_session<T: FrameTransport>(
         steps,
         rotated,
     } = mode;
-    let (initial_spaces, mut session) = steps
+    let (initial_spaces, session) = steps
         .take(SessionStep::Start, async {
             let spaces: BTreeSet<SpaceId> = endpoint.spaces().await?.into_iter().collect();
             Ok((
@@ -1186,6 +1206,9 @@ async fn run_session<T: FrameTransport>(
             ))
         })
         .await?;
+    let Some(mut session) = session else {
+        return Ok(SessionEnd::Duplicate);
+    };
     if rotated {
         endpoint.switch_device_key().await?;
     }
@@ -1723,7 +1746,10 @@ async fn handle_frame(
             .await?;
     } else if frame.is::<SessionClose>() {
         let close: SessionClose = frame.open()?;
-        return Ok(Some(SessionEnd::Lost(close.reason)));
+        return Ok(Some(match close.reason {
+            Some(Outcome::DeviceDuplicate) => SessionEnd::Duplicate,
+            reason => SessionEnd::Lost(reason),
+        }));
     }
     Ok(None)
 }

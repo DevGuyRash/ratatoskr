@@ -90,6 +90,7 @@ pub(crate) struct LocalDevice {
     pub generation: u64,
 }
 
+pub(crate) const DUPLICATE: &[u8] = b"device-duplicate";
 pub(crate) const LOCAL: &[u8] = b"local";
 pub(crate) const IDENTITY: &[u8] = b"identity";
 // This key alias exists only while device creation has not returned successfully. It lets
@@ -117,6 +118,7 @@ pub(crate) struct Inner {
     pub startup: Mutex<StartupState>,
     /// Set when a broker's record was found behind this endpoint's state.
     pub regressed: std::sync::atomic::AtomicBool,
+    duplicate: std::sync::atomic::AtomicBool,
     pub retirement_overdue: std::sync::atomic::AtomicBool,
     pub verified_egress: Mutex<VerifiedEgressCache>,
     /// One execution lock per effect, shared by every runner of this endpoint.
@@ -513,6 +515,7 @@ impl Endpoint {
                 retirement_overdue: std::sync::atomic::AtomicBool::new(false),
                 verified_egress: Mutex::new(BTreeMap::new()),
                 regressed: std::sync::atomic::AtomicBool::new(false),
+                duplicate: std::sync::atomic::AtomicBool::new(false),
                 effect_locks: Default::default(),
                 evidence_locks: Default::default(),
                 wake: Mutex::new(crate::dispatch::WakeRuntime::new(config.wake)),
@@ -533,6 +536,18 @@ impl Endpoint {
             .webauthn
             .set(verifier)
             .map_err(|_| SdkError::Outcome(Outcome::CasConflict))
+    }
+
+    /// §4.4. Stop all handles immediately, including when persisting the hold fails.
+    pub(crate) async fn hold_duplicate(&self) -> Result<()> {
+        let inner = self.inner.clone();
+        inner
+            .duplicate
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.notify();
+        self.pool
+            .submit(move || inner.db.txn(|tx| tx.put(kind::SINGLETON, DUPLICATE, &true)))?
+            .await?
     }
 
     /// Run `apply` in one endpoint transaction on the compute pool. Closure errors roll back;
@@ -900,6 +915,11 @@ impl Inner {
         let durable_generation = std::cell::Cell::new(None);
         let startup_change = std::cell::Cell::new(None);
         let result = self.db.txn(|tx| {
+            if self.duplicate.load(std::sync::atomic::Ordering::Acquire)
+                || tx.get::<bool>(kind::SINGLETON, DUPLICATE)? == Some(true)
+            {
+                return Err(Outcome::DeviceDuplicate.into());
+            }
             let mut ctx = Ctx {
                 inner: self,
                 tx,

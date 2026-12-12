@@ -150,6 +150,9 @@ pub(crate) fn startup(
     trust: &TrustAnchors,
     now: Timestamp,
 ) -> Result<StartupState> {
+    if tx.get::<bool>(kind::SINGLETON, crate::endpoint::DUPLICATE)? == Some(true) {
+        return Err(Outcome::DeviceDuplicate.into());
+    }
     let mut local: LocalDevice = tx.require(kind::SINGLETON, LOCAL, "device record")?;
     let Some(identity) = tx.get::<Identity>(kind::SINGLETON, IDENTITY)? else {
         return Ok(StartupState::NotEnrolled);
