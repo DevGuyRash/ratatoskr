@@ -484,6 +484,7 @@ pub(super) fn run(
         AuthorityEvent::Burn(valid.notice()?).to_body()?,
     )?;
     let before_burn = feed.clone();
+    let offline = rtk_codec::to_vec(&(&feed, &managed))?;
     let mut copy = rtk_retention::copy::RecipientCopy::new(target.source, p(2), now);
     let class = &f.header.statement.burn_class;
     let delivery = copy.deliver(&f.envelope, class, now, Default::default())?;
@@ -579,6 +580,42 @@ pub(super) fn run(
             )? == QuoteRendering::Hidden(Outcome::TargetBurned),
         )],
     );
+    // §23.3 NG-09. The recipient went offline before the burn and recovers
+    // the old feed and the reply together, including the still-held excerpt.
+    let (saved, mut quotes): (BurnFeed, ManagedQuotes) = rtk_codec::from_slice(&offline)?;
+    let mut caught_up = BurnFeed::resume(saved)?;
+    let held_back = !caught_up.catch_up_ready()
+        && quotes.marker(reply.source, quote.excerpt_digest).is_none()
+        && render(&caught_up, &quotes, &quote, true, target.source, now)?
+            == QuoteRendering::Hidden(Outcome::QuoteHiddenSyncRequired)
+        && refused(
+            caught_up.finish_sync(&checkpoint, &f.broker_key, stale_at),
+            Outcome::PolicyInputStale,
+        );
+    caught_up.apply(&entry, Some(&valid), false)?;
+    quotes.apply_feed(&caught_up);
+    let pending_checkpoint = !caught_up.catch_up_ready();
+    caught_up.finish_sync(&checkpoint, &f.broker_key, stale_at)?;
+    let redacted: ManagedQuotes = rtk_codec::from_slice(&rtk_codec::to_vec(&quotes)?)?;
+    results.entry("H-RPL-5").or_default().push(check(
+        crate::coverage::OFFLINE_REPLY,
+        live && held_back
+            && pending_checkpoint
+            && caught_up.catch_up_ready()
+            && redacted
+                .marker(reply.source, quote.excerpt_digest)
+                .is_some()
+            && render(&caught_up, &redacted, &quote, true, target.source, stale_at)?
+                == QuoteRendering::Hidden(Outcome::TargetBurned)
+            && render(
+                &empty_feed,
+                &redacted,
+                &quote,
+                false,
+                target.source,
+                stale_at,
+            )? == QuoteRendering::Hidden(Outcome::TargetBurned),
+    ));
     super::outbound::run(results, rng, &f.recipient, &target, &before_burn, &feed, at)?;
 
     let mut local = Message::new(rng, now, BurnTrigger::ViewOnce)?;

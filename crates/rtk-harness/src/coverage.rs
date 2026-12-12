@@ -115,6 +115,8 @@ pub(crate) const REMOTE_TRUST: &str =
 pub(crate) const SWAP_EFFECT: &str = "E3 swap leaves a single sink effect for reconciliation";
 pub(crate) const WEBHOOK_RETRY: &str =
     "burn prevents restored webhook retry without erasing the possible disclosure";
+pub(crate) const OFFLINE_REPLY: &str =
+    "restored offline reply waits for burn catch-up and persists its redaction";
 pub(crate) const STALE_BUNDLE: &str =
     "stale bundle authority cannot dispatch signed E2 or E3 items";
 pub(crate) const REFLECT_REDIRECT: &str =
@@ -226,6 +228,7 @@ pub fn combination_report(build_hash: [u8; 32], seed: u64) -> Result<Combination
         ("NG-04", observed("H-FED-2", SWAP_EFFECT)),
         ("NG-05", observed("H-ADM-9", REMOTE_TRUST)),
         ("NG-07", observed("H-EFF-7", WEBHOOK_RETRY)),
+        ("NG-09", observed("H-RPL-5", OFFLINE_REPLY)),
         ("NG-10", observed("H-OFF-2", STALE_BUNDLE)),
         (
             "NG-11",
