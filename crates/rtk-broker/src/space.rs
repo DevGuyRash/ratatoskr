@@ -564,6 +564,10 @@ fn join_pending_index_key() -> rtk_proto::DedupKey {
     state_key("join-pending-index", &[])
 }
 
+fn grant_head_key() -> rtk_proto::DedupKey {
+    state_key("grant-authority-head", &[])
+}
+
 /// The sequencer machine names its holder as a device ID; the broker's holder is its broker ID.
 fn holder_device(lease: SequencerLease) -> DeviceId {
     let bytes = lease.holder.as_bytes();
@@ -1557,7 +1561,15 @@ where
         let mut tx = self.begin(lease).await?;
         let state = self.sync(&mut tx).await?;
         self.member(&caller)?;
-        self.machine(lease, state.next_seq)?.check_grant(applied)?;
+        // Older stores without the watermark require a fully caught-up issuer.
+        let head = tx
+            .get(StateTable::Registers, grant_head_key())
+            .await?
+            .map(|bytes| decode::<Seq>(&bytes))
+            .transpose()?
+            .unwrap_or(Seq(state.next_seq.0.saturating_sub(1)));
+        self.machine(lease, state.next_seq)?
+            .check_grant(applied, head)?;
         tx.commit().await?;
         Ok(())
     }
@@ -2372,6 +2384,12 @@ where
         seq: Seq,
         sender: DeviceId,
     ) -> BrokerResult<()> {
+        // Sealed policy changes are controls. Membership commits and broker notices
+        // also fence grants. Ordinary posts cannot move the authority watermark.
+        if !matches!(record, LogRecord::Message(m) if m.header.statement.kind != Kind::Control) {
+            txn.put(StateTable::Registers, grant_head_key(), encode(&seq)?)
+                .await?;
+        }
         if matches!(record, LogRecord::Message(_)) {
             let devices: Vec<_> = self.roster.members.keys().copied().collect();
             txn.put(

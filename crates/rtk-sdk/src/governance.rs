@@ -230,7 +230,7 @@ impl Endpoint {
         expiry: Timestamp,
         thread: Option<rtk_types::ThreadId>,
         request: Option<rtk_types::RequestId>,
-        fence: Option<rtk_types::Seq>,
+        fence: Option<(rtk_types::Seq, Generation, u64)>,
     ) -> Result<CapabilityRef> {
         self.run(move |ctx| {
             let record = space::load(ctx.tx, space)?;
@@ -238,7 +238,11 @@ impl Endpoint {
             require_right(&record, issuer, "grant:issue")?;
             space::require_sendable(&record)?;
             match fence {
-                Some(applied) if record.cursor != applied => {
+                Some((applied, policy, membership))
+                    if record.cursor < applied
+                        || record.policy.generation != policy
+                        || record.membership_generation != membership =>
+                {
                     return Err(Outcome::PolicyInputStale.into());
                 }
                 None if space::broker_generation(ctx.tx, space)?.is_some() => {
@@ -988,7 +992,7 @@ pub(crate) fn derivative_narrowing_gate(
 
 impl crate::BrokerClient {
     /// Fence issuance against the current sequencer, then recheck the issuer's
-    /// rights and cursor in the transaction that records the grant (§12.1, §18.4).
+    /// rights and authority generations in the transaction that records the grant (§12.1, §18.4).
     #[allow(clippy::too_many_arguments)]
     pub async fn issue_grant(
         &self,
@@ -1000,13 +1004,17 @@ impl crate::BrokerClient {
         thread: Option<rtk_types::ThreadId>,
         request: Option<rtk_types::RequestId>,
     ) -> Result<CapabilityRef> {
-        let applied = self
+        let (applied, policy, membership) = self
             .endpoint
             .run(move |ctx| {
                 let record = space::load(ctx.tx, space)?;
                 require_right(&record, ctx.principal()?, "grant:issue")?;
                 space::require_sendable(&record)?;
-                Ok(record.cursor)
+                Ok((
+                    record.cursor,
+                    record.policy.generation,
+                    record.membership_generation,
+                ))
             })
             .await?;
         let ack: rtk_broker::wire::Accepted = self
@@ -1027,7 +1035,7 @@ impl crate::BrokerClient {
                 expiry,
                 thread,
                 request,
-                Some(applied),
+                Some((applied, policy, membership)),
             )
             .await
     }

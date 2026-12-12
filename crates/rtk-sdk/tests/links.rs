@@ -193,6 +193,46 @@ async fn a_deposed_sequencer_cannot_authorize_a_grant() {
         .await
         .unwrap_err();
     assert_eq!(stale.outcome(), Outcome::PolicyInputStale);
+    // An unrelated post sequenced after the issuer took its snapshot must not
+    // prevent issuance. A subsequent control must invalidate the same snapshot.
+    let info = endpoint.space_info(space).await.unwrap();
+    let fence = rtk_broker::wire::GrantFence {
+        space,
+        applied: info.cursor,
+    };
+    let post = endpoint
+        .send(rtk_sdk::Compose::new(
+            space,
+            info.main_thread,
+            rtk_proto::Payload::Text(rtk_proto::TextPayload {
+                text: "ordinary traffic".into(),
+                supersedes: None,
+            }),
+        ))
+        .await
+        .unwrap();
+    let seq = world.client.wait_accepted(post, WAIT).await.unwrap();
+    assert!(seq > info.cursor);
+    let ack: rtk_broker::wire::Accepted = world.client.request(&fence, WAIT).await.unwrap();
+    assert_eq!(ack.seq, Some(info.cursor));
+    let update = endpoint
+        .publish_authority(space, world.alice.principal, Default::default())
+        .await
+        .unwrap();
+    let seq = world.client.wait_accepted(update, WAIT).await.unwrap();
+    assert_eq!(
+        world
+            .client
+            .request::<_, rtk_broker::wire::Accepted>(&fence, WAIT)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+    common::eventually(endpoint, || async {
+        endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
     world
         .primary
         .advance_generation(
