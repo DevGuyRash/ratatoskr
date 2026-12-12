@@ -1,0 +1,232 @@
+//! Prefetch, one-use redemption and journaled revocation in both orders (PRD §13.4, §13.8, §21.2).
+use super::*;
+use rtk_crypto::ComputePool;
+use rtk_env::ManualClock;
+use rtk_labels::{labels::LabelHistory, ledger::DisclosureLedger};
+use rtk_links::{
+    LinkVerb, RetrievalMode, linkbox,
+    machine::{ActionFacts, CreateSpec, CreationAuthority, IpClass, NewLink, State, prepare},
+    serving::{BrokerSigner, LinkStore, Method, ServeRequest, apply_authority},
+    urls::{Fragment, PublicLinkUrl, new_link_id},
+};
+use rtk_policy::{OperationRegistry, Right};
+use rtk_proto::{ArgsCommitment, AttemptRecord, BrokerId, EvidenceEvent, LedgerId, Scope};
+use rtk_store::{
+    JournalApplier, JournalStore, PrimaryStore, RestoreDecision, SequencerLease,
+    SqliteJournalStore, SqlitePrimaryStore,
+};
+use rtk_types::{LinkLevel, ReachClass};
+use std::{future::ready, num::NonZeroUsize, sync::Arc};
+
+pub(super) async fn run(
+    results: &mut Results,
+    rng: &mut SeededRng,
+    signer: &SigningKey,
+    broker_key: &SigningKey,
+    now: Timestamp,
+) -> Result<(), Error> {
+    let primary = SqlitePrimaryStore::in_memory()?;
+    let journal = SqliteJournalStore::in_memory()?;
+    let lease = SequencerLease::new(Generation(1), BrokerId([3; 32]));
+    primary
+        .advance_generation(space(), lease.generation, lease.holder)
+        .await?;
+    journal
+        .advance_generation(Scope::Space(space()), lease.generation, lease.holder)
+        .await?;
+    let clock = ManualClock::new(now);
+    let store = LinkStore {
+        primary: &primary,
+        authority: &journal,
+        clock: &clock,
+        space: space(),
+        lease,
+        pending_deposits: &Default::default(),
+        restore: &RestoreDecision::Serve,
+        apply: apply_authority::<<SqlitePrimaryStore as JournalApplier>::ApplyTxn>,
+    };
+    let broker = BrokerSigner {
+        id: lease.holder,
+        key: broker_key,
+        compute: Arc::new(
+            ComputePool::new(NonZeroUsize::MIN, NonZeroUsize::MIN).map_err(|_| Error::Worker)?,
+        ),
+    };
+    let facts = ActionFacts {
+        admission_key: None,
+        creator_authorized: true,
+        revoked_capabilities: Default::default(),
+        visible: true,
+        rate_allowed: true,
+        burned: false,
+        author_allows: true,
+        delegate_authorized: true,
+        burn_synchronized: true,
+    };
+    let authority = CreationAuthority {
+        rights: [Right::new("link:create:L1")?, Right::new("declassify")?].into(),
+        level_enabled: true,
+        creator_active: true,
+        creator_revocation_ids: vec![signer.verifying_key().to_bytes().to_vec()],
+        source_label: ConfidentialityLabel::Sealed,
+        ceiling_at: None,
+        locked: false,
+        gateway_accepted: false,
+        approval_required: false,
+        approved_scope: None,
+        confirmed_scope: None,
+    };
+    let mut ledger = DisclosureLedger::new(space());
+    let effect_key = EffectKey::generate(rng);
+    for (n, mode) in [(1u8, RetrievalMode::Once), (2, RetrievalMode::Repeatable)] {
+        let link = new_link_id(rng);
+        let spec = CreateSpec {
+            id: link,
+            creator: p(1),
+            device: d(1),
+            space: space(),
+            ledger: LedgerId([n; 16]),
+            level: LinkLevel::L1,
+            verb: LinkVerb::View,
+            mode: Some(mode),
+            expiry: None,
+            uses: None,
+            sources: vec![],
+            gateway: None,
+            shortener: None,
+            approve_on_redeem: false,
+            join_target: None,
+            guest_threads: BTreeSet::new(),
+            enrollment_org: None,
+            receiver: None,
+            reader: ReachClass::R3,
+            admission_key: None,
+        };
+        let plan = prepare(spec, &authority, now, &OperationRegistry::core())?;
+        let attempt = plan.disclosure_event(
+            AttemptRecord {
+                attempt_id: AttemptId::from_bytes([n; 16]),
+                effect_id: EffectId::from_bytes([n; 32]),
+                request_id: request(),
+                claim_generation: Generation(1),
+                effect_class: plan.operation().effect_class,
+                executor: d(1),
+                time: now,
+                disclosure_ref: None,
+                args_commitment: ArgsCommitment([0; 32]),
+            },
+            &effect_key,
+            signer,
+        )?;
+        ledger.replay(
+            EvidenceEvent::Attempt(Box::new(attempt)),
+            Seq(n.into()),
+            &mut LabelHistory::new(),
+        )?;
+        let live = plan.activate(&ledger, &effect_key, now)?;
+        let url = PublicLinkUrl::parse(&format!(
+            "https://broker.invalid/l/{}",
+            data_encoding::BASE32_NOPAD.encode(link.as_bytes())
+        ))?;
+        let fragment = Fragment::generate(url.origin().clone());
+        let provenance = linkbox::Provenance {
+            link,
+            creator: p(1),
+            device: d(1),
+            created_at: now,
+            level: LinkLevel::L1,
+            source_label: ConfidentialityLabel::Sealed,
+            content_digest: [0; 32],
+        };
+        let ciphertext = linkbox::seal(&fragment, None, provenance, b"snapshot", signer, rng)?;
+        let row = NewLink::new(live, Some(ciphertext.clone()), None)?;
+        store.create(row, vec![n]).await?;
+        let request = |method| ServeRequest {
+            link,
+            method,
+            authorization: None,
+            gateway: None,
+            ip: IpClass::Public,
+        };
+        let once = mode == RetrievalMode::Once;
+        let mut prefetched = true;
+        for _ in 0..2 {
+            let reply = store
+                .serve(request(Method::Get), ready(Ok(facts.clone())), &broker)
+                .await?;
+            prefetched &= reply.status() == 200
+                && if once {
+                    reply.body().starts_with(b"Ratatoskr link")
+                } else {
+                    reply.body().as_slice() == ciphertext
+                };
+        }
+        let before = store.inspect(link).await?;
+        let untouched = before.redemptions() == 0
+            && before.state(now) == State::Live
+            && before.ciphertext_present()
+            && store.redemption_receipt(link, 1).await?.is_none();
+        let post = store
+            .serve(request(Method::Post), ready(Ok(facts.clone())), &broker)
+            .await?;
+        let redeemed = post.status() == 200 && post.body().as_slice() == ciphertext
+            && store.redemption_receipt(link, 1).await?.is_some_and(|receipt|
+                receipt.verify(&broker_key.verifying_key()).is_ok()
+                && receipt.statement.kind() == ReceiptKind::LinkRedeemed
+                && matches!(receipt.statement.subject(), ReceiptSubject::Link {link: id, ..} if *id == link));
+        results.entry("H-LNK-1").or_default().push(check(
+            &format!("{mode:?} GETs leave the first redemption to POST"),
+            prefetched && untouched && redeemed,
+        ));
+        if !once {
+            // The first POST precedes revocation. The next has begun lookup when the
+            // authority commits. Its previously valid facts must not reopen the link.
+            let race = results.entry("H-RACE-6").or_default();
+            race.push(check(
+                "redemption committed first keeps its receipt",
+                redeemed && store.inspect(link).await?.state(now) == State::Live,
+            ));
+            let stale = facts.clone();
+            let losing = store
+                .serve(
+                    request(Method::Post),
+                    async {
+                        store.revoke(link, true, false).await?;
+                        Ok(stale)
+                    },
+                    &broker,
+                )
+                .await?;
+            race.push(check(
+                "revocation committed during lookup stops redemption",
+                losing.status() == 404,
+            ));
+        }
+        let expected = if once {
+            State::Consumed
+        } else {
+            State::Revoked
+        };
+        let after = store.inspect(link).await?;
+        let mut closed = after.state(now) == expected
+            && !after.ciphertext_present()
+            && after.redemptions() == 1
+            && store.redemption_receipt(link, 1).await?.is_some()
+            && store.redemption_receipt(link, 2).await?.is_none();
+        for method in [Method::Get, Method::Post] {
+            closed &= store
+                .serve(request(method), ready(Ok(facts.clone())), &broker)
+                .await?
+                .status()
+                == 404;
+        }
+        results
+            .entry(if once { "H-LNK-1" } else { "H-RACE-6" })
+            .or_default()
+            .push(check(
+                &format!("{expected:?} link stops serving and redeeming"),
+                closed,
+            ));
+    }
+    Ok(())
+}

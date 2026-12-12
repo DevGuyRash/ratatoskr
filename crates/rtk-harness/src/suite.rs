@@ -4,6 +4,7 @@ mod admission;
 mod approvals;
 mod authority;
 mod controllers;
+mod links;
 mod membership;
 mod outbound;
 mod retention;
@@ -560,6 +561,17 @@ pub(crate) fn run(seed: u64) -> Result<Results, Error> {
     trust::run(&mut results, &mut rng, now)?;
     membership::run(&mut results, &mut rng, now)?;
     access::run(&mut results, &mut rng, now)?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .map_err(|_| Error::Worker)?
+        .block_on(links::run(
+            &mut results,
+            &mut rng,
+            &device_key,
+            &broker_key,
+            now,
+        ))?;
     Ok(results)
 }
 
