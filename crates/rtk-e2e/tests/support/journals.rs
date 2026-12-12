@@ -126,6 +126,62 @@ async fn journal_loss(backend: Backend, authority: bool) {
     a.close().await;
     b.close().await;
     drop(process);
+    if !authority {
+        // §21.3 PB-B after a durable E3 attempt. Keep both journals for one
+        // recovery, then lose only the execution journal on the next restart.
+        let phone = env.org.device_of(alice.principal);
+        let (mut process, address, mode) = support::Process::broker(
+            &config,
+            &env.path("captures"),
+            Some("journal.after_append=crash"),
+            false,
+        )
+        .await;
+        assert_eq!(mode, "Serving");
+        let mut a = Client::connect(address, &env.ca, &alice).await;
+        Client::connect(address, &env.ca, &phone)
+            .await
+            .close()
+            .await;
+        let revoke = RevokeSubmit {
+            id: RevocationId::from_bytes(random16()),
+            target: RevocationTarget::Device {
+                principal: alice.principal,
+                device: phone.device,
+            },
+            compromised_since: None,
+            requested_at: now(),
+        };
+        assert!(a.try_call(&revoke).await.is_none());
+        assert!(!process.wait().await.success());
+        assert!(
+            String::from_utf8_lossy(&process.stderr())
+                .contains("rtk failpoint journal.after_append: crash")
+        );
+        drop(a);
+        drop(process);
+        let (process, address, mode) =
+            support::Process::broker(&config, &env.path("captures"), None, false).await;
+        assert_eq!(mode, "Serving");
+        assert_eq!(
+            Client::establish(address, &env.ca, &phone, Binding::Exporter)
+                .await
+                .err(),
+            Some(Outcome::PolicyDenied)
+        );
+        let mut a = Client::connect(address, &env.ca, &alice).await;
+        let authority_ack: AuthorityAck = open_or_refusal(&a.call(&revoke).await).unwrap();
+        assert!(authority_ack.deduplicated);
+        assert_eq!(authority_ack.position, 1);
+        let mut b = Client::connect(address, &env.ca, &bob).await;
+        let retry: AttemptAck = open_or_refusal(&b.call(&evidence).await).unwrap();
+        assert!(retry.deduplicated);
+        assert_eq!(retry.position, ack.position);
+        assert_eq!(retry.attempt_id, ack.attempt_id);
+        a.close().await;
+        b.close().await;
+        drop(process);
+    }
     let scope = SqlParam::Bytes(rtk_codec::to_vec(&Scope::Space(space)).unwrap());
     let db = if authority {
         Db::Authority
