@@ -1728,6 +1728,22 @@ fn rehearse(args: &RehearseArgs, json_mode: bool) -> i32 {
             }
         };
         for mut report in reports {
+            if report.id == "H-RCH-4" {
+                use rtkd_core::platform::{HostProbe, Platform, classify};
+                for os in [Platform::Linux, Platform::MacOs, Platform::Windows] {
+                    let startup = classify(&HostProbe::unsupported(os), Default::default());
+                    report.checks.push((
+                        format!("{os:?} without evidence refuses unavailable confinement and S2"),
+                        startup.tier_one
+                            && startup
+                                .require_x2()
+                                .is_err_and(|e| e.outcome() == Outcome::CapabilityAbsent)
+                            && startup
+                                .require_s2()
+                                .is_err_and(|e| e.outcome() == Outcome::UnsupportedForRecipient),
+                    ));
+                }
+            }
             if report.id == "H-SEC-10" {
                 let accepts_metadata =
                     Cli::try_parse_from(["rtk", "secret", "put", "--metadata", "{}"]).is_ok();

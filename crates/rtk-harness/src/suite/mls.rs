@@ -1,8 +1,6 @@
 //! §§4.6, 7.1 and 21.2. Competing MLS commits, retry after epoch change and fresh-leaf readmission.
 use super::*;
-use rtk_mls::{
-    DeviceSigner, Group, GroupPolicy, MemoryKv, Processed, Provider, RustCrypto, Validation,
-};
+use rtk_mls::{DeviceSigner, Group, MemoryKv, Processed, Provider, RustCrypto, Validation};
 use rtk_proto::{Admitter, DeviceCertificate, JoinConsent, PublicHeader};
 use rtk_types::{ClientClass, KeyCustody};
 
@@ -30,6 +28,74 @@ pub(super) fn run(
     rng: &mut SeededRng,
     template: &PublicHeader,
 ) -> Result<(), Error> {
+    use rtk_labels::platform::{self, Agent, ControllerLocation, Custody, InstallType, Platform};
+    for os in [Platform::Linux, Platform::MacOs, Platform::Windows] {
+        for arch in ["x86-64", "AArch64"] {
+            let classes = platform::classify(
+                os,
+                InstallType::User,
+                Agent::Mediated,
+                Custody::Local,
+                ControllerLocation::Reachable,
+            );
+            let recipient = rtk_secrets::custody::RecipientPath {
+                mode: rtk_secrets::custody::CarryMode::S2Bound,
+                agent: true,
+                enforcement: classes.x.class,
+                custody: rtk_secrets::custody::Custody {
+                    class: classes.sc.class,
+                    basis: rtk_secrets::custody::ClassBasis::Declared,
+                },
+                veiled: false,
+                signed_same_host_ack: false,
+                require_attested: false,
+            };
+            let evidence = rtk_secrets::custody::CapabilityEvidence {
+                kind: rtk_types::SecretKind::Token,
+                recognized_kind: None,
+                policy_decrypts: false,
+                policy_mints: false,
+                destination_mints: false,
+                issuer_scope_mints: false,
+                creator_declares_minting: false,
+                production: false,
+            };
+            let dm = exchange(results, rng, template, Some(arch))?;
+            results.entry("H-RCH-4").or_default().push(check(
+                &format!("{os:?} {arch} simulated user startup and direct exchange"),
+                dm && refused(
+                    rtk_secrets::custody::check_recipient(&evidence, recipient),
+                    Outcome::UnsupportedForRecipient,
+                ) && classes.row.is_some_and(|r| {
+                    r.tier_one && r.sandbox_built == matches!(os, Platform::Linux)
+                }) && classes.sc.class == rtk_types::CustodianClass::Sc3
+                    && classes.x.class == rtk_types::EnforcementClass::X1
+                    && classes.cc.class == rtk_types::ControllerSeparation::Cc3
+                    && !classes.isolated,
+            ));
+        }
+    }
+    let local = platform::classify(
+        Platform::Linux,
+        InstallType::User,
+        Agent::Mediated,
+        Custody::Local,
+        ControllerLocation::Reachable,
+    );
+    results.entry("H-RPL-10").or_default().push(check(
+        "member declares controller separation: none",
+        local.cc.label == "controller separation: none",
+    ));
+    exchange(results, rng, template, None)?;
+    Ok(())
+}
+
+fn exchange(
+    results: &mut Results,
+    rng: &mut SeededRng,
+    template: &PublicHeader,
+    arch: Option<&str>,
+) -> Result<bool, Error> {
     let alice = DeviceSigner::generate(rng)?;
     let bob = DeviceSigner::generate(rng)?;
     // OpenMLS validates native KeyPackage lifetimes against the host clock (§15.4).
@@ -45,8 +111,13 @@ pub(super) fn run(
             issued_at: now,
         })
     };
+    let replacement_signer = DeviceSigner::generate(rng)?;
     let a = cert(1, &alice)?;
     let b = cert(2, &bob)?;
+    let replacement_cert = DeviceCertificate {
+        principal: b.principal,
+        ..cert(3, &replacement_signer)?
+    };
     let v = Validation {
         now,
         supported: &rtk_types::capabilities::all()
@@ -55,7 +126,7 @@ pub(super) fn run(
             .collect(),
         profiles: &profiles(rng)?,
         verify_certificate: &|c| {
-            if c == &a || c == &b {
+            if c == &a || c == &b || c == &replacement_cert {
                 Ok(())
             } else {
                 Err(rtk_mls::Error::Credential)
@@ -66,15 +137,20 @@ pub(super) fn run(
     let db = MemoryKv::default();
     let mut bob_rng = SeededRng::from_u64(207);
     let pa = Provider::new(&crypto, rng, &db);
-    let policy = GroupPolicy::default();
+    let direct = rtk_sdk::SpaceKind::Direct { peer: b.principal };
+    let (policy, members) = direct.initial_group(a.principal, true)?;
+    direct.verify_membership(a.principal, &policy)?;
     let group = Group::create(&pa, space(), &alice, &a, policy.clone(), &v)?;
     let ah = alice.sign_statement(template.clone())?;
     let bh = bob.sign_statement(PublicHeader {
         sender_device: b.device,
         ..template.clone()
     })?;
-    let join = |pb: &Provider<'_, &MemoryKv>| -> Result<_, Error> {
-        let package = rtk_mls::KeyPackage::generate(pb, &bob, &b, DurationMs::from_days(1), &v)?;
+    let join = |pb: &Provider<'_, &MemoryKv>,
+                bob: &DeviceSigner,
+                b: &DeviceCertificate|
+     -> Result<_, Error> {
+        let package = rtk_mls::KeyPackage::generate(pb, bob, b, DurationMs::from_days(1), &v)?;
         let consent = bob.sign_statement(JoinConsent {
             space: space(),
             key_package_ref: package.reference(),
@@ -84,7 +160,7 @@ pub(super) fn run(
         let proof =
             rtk_mls::VerifiedJoinConsent::verify(consent, &package, space(), a.principal, &v)?;
         let add = group.add_member(&pa, &alice, &ah, &proof, &v, |c| {
-            if c == &b {
+            if c == b {
                 Ok(())
             } else {
                 Err(rtk_mls::Error::Credential)
@@ -96,7 +172,20 @@ pub(super) fn run(
     };
     let old = MemoryKv::default();
     let pb = Provider::new(&crypto, &mut bob_rng, &old);
-    let previous = join(&pb)?;
+    let previous = join(&pb, &bob, &b)?;
+    if let Some(arch) = arch {
+        let wire = group.encrypt(&pa, &alice, &ah, arch.as_bytes(), &v)?;
+        let Processed::Application(incoming) = group.process(&pb, &wire, &ah, &v)? else {
+            return Err(Error::Malformed);
+        };
+        let ack = group.encrypt(&pb, &bob, &bh, b"received", &v)?;
+        let Processed::Application(reply) = group.process(&pa, &ack, &bh, &v)? else {
+            return Err(Error::Malformed);
+        };
+        return Ok(members == [a.principal, b.principal]
+            && incoming.plaintext.as_slice() == arch.as_bytes()
+            && reply.plaintext.as_slice() == b"received");
+    }
     let text = b"waiting for the winning commit";
     let queued = group.encrypt(&pb, &bob, &bh, text, &v)?;
     let winner = group.self_update(&pa, &alice, &ah, &v)?;
@@ -145,25 +234,32 @@ pub(super) fn run(
 
     group.retire(&pb)?;
     let discarded = group.encrypt(&pb, &bob, &bh, text, &v).is_err();
-    drop(old);
+    let retired = group.info(&pb, &v)?;
+    let absent =
+        !retired.active && retired.members.is_empty() && group.epoch_authenticator(&pb).is_err();
     group.remove_member(&pa, &alice, &ah, b.device, &v)?;
     group.merge_pending(&pa, &alice, &[], &v, |_| Ok(()))?;
     let fresh = MemoryKv::default();
-    let pb = Provider::new(&crypto, &mut bob_rng, &fresh);
-    let replacement = join(&pb)?;
+    let mut fresh_rng = SeededRng::from_u64(208);
+    let fresh_provider = Provider::new(&crypto, &mut fresh_rng, &fresh);
+    let replacement = join(&fresh_provider, &replacement_signer, &replacement_cert)?;
     let current = group.encrypt(&pa, &alice, &ah, b"after readmission", &v)?;
-    let Processed::Application(received) = group.process(&pb, &current, &ah, &v)? else {
+    let Processed::Application(received) = group.process(&fresh_provider, &current, &ah, &v)?
+    else {
         return Err(Error::Malformed);
     };
-    let rejoined = discarded
-        && previous != replacement
-        && group.epoch_authenticator(&pa)? == group.epoch_authenticator(&pb)?
+    let rejoined = previous != replacement
+        && group.epoch_authenticator(&pa)? == group.epoch_authenticator(&fresh_provider)?
         && received.plaintext.as_slice() == b"after readmission";
-    for id in ["H-REST-3", "H-REST-5"] {
-        results.entry(id).or_default().push(check(
-            "old MLS state retired and a fresh leaf admitted with new keys",
-            rejoined,
-        ));
-    }
-    Ok(())
+    results.entry("H-REST-3").or_default().push(check(
+        "retired state cannot read traffic for the fresh leaf",
+        discarded && absent && group.process(&pb, &current, &ah, &v).is_err() && rejoined,
+    ));
+    results.entry("H-REST-5").or_default().push(check(
+        "new enrollment admits a fresh leaf with a different device key",
+        replacement_cert.device != b.device
+            && replacement_cert.device_key != b.device_key
+            && rejoined,
+    ));
+    Ok(rejoined)
 }

@@ -1,60 +1,20 @@
-//! The sole §17.5 class table. Kernel support is diagnostic; a live launch receipt is required
+//! §17.5 host probes and verified inputs to the shared class table. Kernel support is diagnostic; a live launch receipt is required
 //! to report X2/D1. Configuration cannot assert an attestation or an unbuilt OS construction.
 use crate::{
     Error, Result,
     sandbox::{SandboxEvidence, SandboxLauncher, SandboxSupport},
 };
 use rtk_types::{ControllerSeparation, CustodianClass, DelegateClass, EnforcementClass, Outcome};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 #[cfg(unix)]
 use std::path::Path;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Platform {
-    Linux,
-    MacOs,
-    Windows,
-    FreeBsd,
-    Other,
-}
-impl Platform {
-    pub const fn current() -> Self {
-        if cfg!(target_os = "linux") {
-            Self::Linux
-        } else if cfg!(target_os = "macos") {
-            Self::MacOs
-        } else if cfg!(target_os = "windows") {
-            Self::Windows
-        } else if cfg!(target_os = "freebsd") {
-            Self::FreeBsd
-        } else {
-            Self::Other
-        }
-    }
-}
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum InstallType {
-    #[default]
-    User,
-    System,
-    Container,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Basis {
-    Declared,
-}
+use rtk_labels::platform::{self, reported};
+pub use rtk_labels::platform::{
+    Basis, ClassReport, ControllerLocation, CustodianConstruction, InstallType, PLATFORM_TABLE,
+    Platform, PlatformRow,
+};
 
-/// A kernel-observed class is still `declared`, not vendor-root-attested (F2).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct ClassReport<T> {
-    pub class: T,
-    pub basis: Basis,
-    pub label: &'static str,
-    pub construction_id: &'static str,
-}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Unavailable {
     pub outcome: Outcome,
@@ -68,130 +28,6 @@ impl Unavailable {
         }
     }
 }
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-pub enum CustodianConstruction {
-    LinuxIdentity,
-    LinuxConfinement,
-    Absent,
-}
-#[derive(Clone, Copy, Debug, Serialize)]
-pub struct PlatformRow {
-    pub platform: Platform,
-    pub install: InstallType,
-    pub tier_one: bool,
-    pub custodian: CustodianConstruction,
-    pub sandbox_built: bool,
-}
-/// This table describes constructions actually shipped by this build, not hypothetical VMs,
-/// jails or sibling containers. Remote use-API custody is orthogonal to these local rows.
-pub const PLATFORM_TABLE: &[PlatformRow] = &[
-    PlatformRow {
-        platform: Platform::Linux,
-        install: InstallType::User,
-        tier_one: true,
-        custodian: CustodianConstruction::LinuxConfinement,
-        sandbox_built: true,
-    },
-    PlatformRow {
-        platform: Platform::Linux,
-        install: InstallType::System,
-        tier_one: true,
-        custodian: CustodianConstruction::LinuxIdentity,
-        sandbox_built: true,
-    },
-    PlatformRow {
-        platform: Platform::Linux,
-        install: InstallType::Container,
-        tier_one: true,
-        custodian: CustodianConstruction::Absent,
-        sandbox_built: true,
-    },
-    PlatformRow {
-        platform: Platform::MacOs,
-        install: InstallType::User,
-        tier_one: true,
-        custodian: CustodianConstruction::Absent,
-        sandbox_built: false,
-    },
-    PlatformRow {
-        platform: Platform::MacOs,
-        install: InstallType::System,
-        tier_one: true,
-        custodian: CustodianConstruction::Absent,
-        sandbox_built: false,
-    },
-    PlatformRow {
-        platform: Platform::MacOs,
-        install: InstallType::Container,
-        tier_one: true,
-        custodian: CustodianConstruction::Absent,
-        sandbox_built: false,
-    },
-    PlatformRow {
-        platform: Platform::Windows,
-        install: InstallType::User,
-        tier_one: true,
-        custodian: CustodianConstruction::Absent,
-        sandbox_built: false,
-    },
-    PlatformRow {
-        platform: Platform::Windows,
-        install: InstallType::System,
-        tier_one: true,
-        custodian: CustodianConstruction::Absent,
-        sandbox_built: false,
-    },
-    PlatformRow {
-        platform: Platform::Windows,
-        install: InstallType::Container,
-        tier_one: true,
-        custodian: CustodianConstruction::Absent,
-        sandbox_built: false,
-    },
-    PlatformRow {
-        platform: Platform::FreeBsd,
-        install: InstallType::User,
-        tier_one: false,
-        custodian: CustodianConstruction::Absent,
-        sandbox_built: false,
-    },
-    PlatformRow {
-        platform: Platform::FreeBsd,
-        install: InstallType::System,
-        tier_one: false,
-        custodian: CustodianConstruction::Absent,
-        sandbox_built: false,
-    },
-    PlatformRow {
-        platform: Platform::FreeBsd,
-        install: InstallType::Container,
-        tier_one: false,
-        custodian: CustodianConstruction::Absent,
-        sandbox_built: false,
-    },
-    PlatformRow {
-        platform: Platform::Other,
-        install: InstallType::User,
-        tier_one: false,
-        custodian: CustodianConstruction::Absent,
-        sandbox_built: false,
-    },
-    PlatformRow {
-        platform: Platform::Other,
-        install: InstallType::System,
-        tier_one: false,
-        custodian: CustodianConstruction::Absent,
-        sandbox_built: false,
-    },
-    PlatformRow {
-        platform: Platform::Other,
-        install: InstallType::Container,
-        tier_one: false,
-        custodian: CustodianConstruction::Absent,
-        sandbox_built: false,
-    },
-];
 
 #[derive(Clone, Debug, Serialize)]
 pub struct HostProbe {
@@ -325,11 +161,6 @@ pub enum AgentPlacement<'a> {
     Confined(&'a SandboxEvidence),
 }
 #[derive(Clone, Copy, Debug)]
-pub enum ControllerLocation {
-    Reachable,
-    SeparateDeviceOrService,
-}
-#[derive(Clone, Copy, Debug)]
 pub enum DelegatePlacement {
     Local,
     Member,
@@ -433,78 +264,34 @@ impl PlatformReport {
         }
     }
 }
-fn reported<T>(class: T, label: &'static str, construction_id: &'static str) -> ClassReport<T> {
-    ClassReport {
-        class,
-        basis: Basis::Declared,
-        label,
-        construction_id,
-    }
-}
 pub fn classify(host: &HostProbe, context: ClassContext<'_>) -> PlatformReport {
     let install = if host.container_detected {
         InstallType::Container
     } else {
         context.install
     };
-    let row = PLATFORM_TABLE
-        .iter()
-        .find(|r| r.platform == host.platform && r.install == install);
-    let confined = row.is_some_and(|r| r.sandbox_built)
-        && matches!(context.agent, AgentPlacement::Confined(_));
-    let isolated = match row.map(|r| r.custodian) {
-        Some(CustodianConstruction::LinuxConfinement) => confined,
-        Some(CustodianConstruction::LinuxIdentity) => {
-            matches!(context.custody, Custody::VerifiedService(_))
-        }
-        _ => false,
-    };
-    let sc = if matches!(context.custody, Custody::RemoteUseApi) {
-        reported(
-            CustodianClass::Sc1,
-            "remote custodian; use API only",
-            "remote-use-api",
-        )
-    } else if isolated {
-        reported(
-            CustodianClass::Sc2,
-            "same-host custody; conditional on isolation",
-            if install == InstallType::System {
-                "linux-system-service-identity"
-            } else {
-                "linux-userns-landlock-seccomp"
-            },
-        )
-    } else {
-        reported(CustodianClass::Sc3, "secret custody: none", "none")
-    };
-    let x = if confined {
-        reported(
-            EnforcementClass::X2,
-            "enforced-conditional on confinement",
-            "linux-userns-landlock-seccomp",
-        )
-    } else if matches!(context.agent, AgentPlacement::Unmediated) {
-        reported(EnforcementClass::X0, "advisory, no bound", "none")
-    } else {
-        reported(
-            EnforcementClass::X1,
-            "mediated paths only; other paths are unmediated",
-            "local-api-gate",
-        )
-    };
-    let cc = match context.controller {
-        ControllerLocation::SeparateDeviceOrService => reported(
-            ControllerSeparation::Cc1,
-            "separate device or service; declared",
-            "separate-controller-device-or-service",
-        ),
-        _ => reported(
-            ControllerSeparation::Cc3,
-            "controller separation: none",
-            "none",
-        ),
-    };
+    let platform::Classes {
+        row,
+        sc,
+        x,
+        cc,
+        isolated,
+    } = platform::classify(
+        host.platform,
+        install,
+        match context.agent {
+            AgentPlacement::Unmediated => platform::Agent::Unmediated,
+            AgentPlacement::Mediated => platform::Agent::Mediated,
+            AgentPlacement::Confined(_) => platform::Agent::Confined,
+        },
+        match context.custody {
+            Custody::Local => platform::Custody::Local,
+            Custody::VerifiedService(_) => platform::Custody::VerifiedService,
+            Custody::RemoteUseApi => platform::Custody::RemoteUseApi,
+        },
+        context.controller,
+    );
+    let confined = x.class == EnforcementClass::X2;
     let delegate = match context.delegate {
         DelegatePlacement::Member => reported(
             DelegateClass::D3,
