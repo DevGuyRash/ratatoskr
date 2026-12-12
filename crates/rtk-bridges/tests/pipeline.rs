@@ -976,13 +976,17 @@ where
     rtk_env::failpoints::remove("executor.pb2");
     assert!(interrupted.is_err());
     assert!(seen.lock().await.is_empty());
-    assert!(
-        !bob.endpoint
-            .disclosures(space, None, 128)
-            .await
-            .unwrap()
-            .is_empty()
+    let disclosures = bob.endpoint.disclosures(space, None, 128).await.unwrap();
+    let intent = disclosures
+        .iter()
+        .map(|entry| &entry.intent.statement)
+        .find(|intent| intent.object == rtk_proto::DisclosedObject::Message(message))
+        .expect("notice journaled before the transport ran");
+    assert_eq!(
+        intent.path,
+        rtk_proto::DisclosurePath::Notify("new-message".into())
     );
+    rtk_labels::catalog::path_for(&intent.path).unwrap();
     let original = plan.arguments().unwrap();
     let plan = Delivery::restore(&registration, &runner, request)
         .await

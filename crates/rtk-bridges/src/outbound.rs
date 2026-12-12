@@ -559,6 +559,27 @@ impl Delivery {
         )
         .map_err(mapped)
     }
+    fn disclosure_path(&self, mode: &Mode) -> Result<Option<DisclosurePath>> {
+        let path = match (&self.body, mode) {
+            (Body::Delete { .. }, _) => return Ok(None),
+            (Body::Notice(bytes), Mode::Notify { .. }) => {
+                // Recover the original event from the frozen notice, including after restart.
+                #[derive(Deserialize)]
+                struct Header {
+                    event: String,
+                }
+                let header: Header = serde_json::from_slice(bytes).map_err(malformed)?;
+                DisclosurePath::Notify(header.event)
+            }
+            (Body::Notice(_), _) | (_, Mode::Notify { .. }) => {
+                return Err(Outcome::TargetMismatch.into());
+            }
+            (_, Mode::Mirror) => DisclosurePath::Bridge("mirror".into()),
+            (_, Mode::RelaySealed) => DisclosurePath::Bridge("relay-sealed".into()),
+        };
+        rtk_labels::catalog::path_for(&path).map_err(mapped)?;
+        Ok(Some(path))
+    }
     /// Run a sequenced, claimed SDK request whose arguments equal `arguments()`. The request
     /// and its claim are created by the endpoint surface, which also grants the named right.
     #[allow(clippy::too_many_arguments)]
@@ -586,6 +607,7 @@ impl Delivery {
         let system = System {
             delivery: self,
             registration,
+            path: self.disclosure_path(&registration.config.mode)?,
             transport,
             checks,
             workers,
@@ -668,6 +690,7 @@ const fn platform_text_limit(platform: Platform) -> usize {
 struct System<'a, T, G> {
     delivery: &'a Delivery,
     registration: &'a Registration,
+    path: Option<DisclosurePath>,
     transport: &'a T,
     checks: &'a G,
     workers: &'a Workers,
@@ -691,19 +714,9 @@ impl<T: PlatformTransport, G: BoundaryChecks> ExternalSystem for System<'_, T, G
         &self.target
     }
     fn disclosure(&self) -> Option<Disclosure> {
-        if !self
-            .delivery
-            .kind(self.registration.config.platform)
-            .disclosure()
-        {
-            return None;
-        }
         Some(Disclosure {
             object: DisclosedObject::Message(self.delivery.message),
-            path: match self.delivery.body {
-                Body::Notice(_) => DisclosurePath::Notify("notice".into()),
-                _ => DisclosurePath::Bridge(format!("{:?}", self.registration.config.mode.wire())),
-            },
+            path: self.path.clone()?,
             recipient_class: RecipientClass::NamedPlatform,
             host_operated: matches!(
                 self.registration.config.placement,
