@@ -41,6 +41,16 @@ fn clap_failures_name_the_requested_catalogue_operation() {
     for (words, expected) in [
         (vec!["secret", "put", "--unknown"], "secret.put"),
         (vec!["role", "edit", "--unknown"], "role.edit"),
+        (vec!["thread", "list", "--unknown"], "thread.list"),
+        (vec!["request", "submit", "--unknown"], "request.submit"),
+        (vec!["inbox", "watch", "--unknown"], "inbox.watch"),
+        (vec!["claim", "renew", "--unknown"], "claim.renew"),
+        (vec!["controller", "object", "--unknown"], "identity.veto"),
+        (vec!["space", "labels-set", "--unknown"], "space.labels.set"),
+        (
+            vec!["call", "set-speaking-mode", "--unknown"],
+            "call.set_speaking_mode",
+        ),
         (
             vec!["consent", "derivative-relax", "--unknown"],
             "consent.derivative-relax",

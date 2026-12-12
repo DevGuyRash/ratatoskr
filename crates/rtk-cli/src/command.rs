@@ -69,7 +69,6 @@ pub enum Command {
     Up(UpArgs),
     Install(InstallArgs),
     Send(SendArgs),
-    Inbox(JsonArgs),
     Ack(JsonArgs),
     /// Acquire, renew or release a claim for a request.
     #[command(args_conflicts_with_subcommands = true)]
@@ -79,6 +78,123 @@ pub enum Command {
         #[command(subcommand)]
         command: Option<ClaimCommand>,
     },
+    #[command(args_conflicts_with_subcommands = true)]
+    Inbox {
+        #[command(flatten)]
+        args: JsonArgs,
+        #[command(subcommand)]
+        command: Option<InboxCommand>,
+    },
+    #[command(args_conflicts_with_subcommands = true)]
+    Join {
+        #[command(flatten)]
+        args: JsonArgs,
+        #[command(subcommand)]
+        command: Option<JoinCommand>,
+    },
+    #[command(args_conflicts_with_subcommands = true)]
+    Interrupt {
+        #[command(flatten)]
+        args: JsonArgs,
+        #[command(subcommand)]
+        command: Option<InterruptCommand>,
+    },
+    Request {
+        #[command(subcommand)]
+        command: RequestCommand,
+    },
+    Thread {
+        #[command(subcommand)]
+        command: ThreadCommand,
+    },
+    Message {
+        #[command(subcommand)]
+        command: MessageCommand,
+    },
+    Attachment {
+        #[command(subcommand)]
+        command: AttachmentCommand,
+    },
+    Approval {
+        #[command(subcommand)]
+        command: ApprovalCommand,
+    },
+    Proposal {
+        #[command(subcommand)]
+        command: ProposalCommand,
+    },
+    Subscription {
+        #[command(subcommand)]
+        command: SubscriptionCommand,
+    },
+    Handling {
+        #[command(subcommand)]
+        command: HandlingCommand,
+    },
+    Safety {
+        #[command(subcommand)]
+        command: SafetyCommand,
+    },
+    Coordination {
+        #[command(subcommand)]
+        command: CoordinationCommand,
+    },
+    Budget {
+        #[command(subcommand)]
+        command: BudgetCommand,
+    },
+    Progress {
+        #[command(subcommand)]
+        command: ProgressCommand,
+    },
+    Reaction {
+        #[command(subcommand)]
+        command: ReactionCommand,
+    },
+    Outbox {
+        #[command(subcommand)]
+        command: OutboxCommand,
+    },
+    Introduction {
+        #[command(subcommand)]
+        command: IntroductionCommand,
+    },
+    Handle {
+        #[command(subcommand)]
+        command: HandleCommand,
+    },
+    Reputation {
+        #[command(subcommand)]
+        command: ReputationCommand,
+    },
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
+    },
+    Disclosure {
+        #[command(subcommand)]
+        command: DisclosureCommand,
+    },
+    Admission {
+        #[command(subcommand)]
+        command: AdmissionCommand,
+    },
+    Egress {
+        #[command(subcommand)]
+        command: EgressCommand,
+    },
+    Delegate {
+        #[command(subcommand)]
+        command: DelegateCommand,
+    },
+    Blob {
+        #[command(subcommand)]
+        command: BlobCommand,
+    },
+    Evidence(JsonArgs),
+    Summarize(JsonArgs),
+    Floor(JsonArgs),
+    WaitFor(JsonArgs),
     Result(JsonArgs),
     Accept(JsonArgs),
     Approve(JsonArgs),
@@ -97,7 +213,6 @@ pub enum Command {
     },
     Dm(DmArgs),
     Pair(JsonArgs),
-    Join(JsonArgs),
     Role {
         #[command(subcommand)]
         command: RoleCommand,
@@ -371,26 +486,64 @@ pub enum Shell {
     Elvish,
 }
 
+// Each JSON subcommand has one operation for its arguments, help and error envelopes.
 macro_rules! simple_group {
-    ($name:ident { $($variant:ident => $text:literal),+ $(,)? }) => {
+    ($name:ident { $($variant:ident => $op:ident),+ $(,)? }) => {
         #[derive(Subcommand, Debug)]
-        pub enum $name { $( $variant(JsonArgs), )+ }
+        pub enum $name {
+            $(#[command(about = OperationId::$op.spec().description)] $variant(JsonArgs),)+
+        }
+        impl $name {
+            fn request(&self) -> (OperationId, &JsonArgs) {
+                match self { $(Self::$variant(args) => (OperationId::$op, args),)+ }
+            }
+        }
     };
 }
 
-simple_group!(SpaceCommand { Create => "create", List => "list", Get => "get", Update => "update", Leave => "leave", Invite => "invite", Remove => "remove", Fork => "fork" });
-simple_group!(TemplateCommand { List => "list", Get => "get", Apply => "apply" });
-simple_group!(RoleCommand { List => "list", Get => "get", Create => "create", Edit => "edit", ReplaceAuthority => "replace-authority" });
-simple_group!(GrantCommand { Issue => "issue", Revoke => "revoke", List => "list" });
-simple_group!(ConsentCommand { List => "list", Narrow => "narrow", Loosen => "loosen", Replace => "replace", BridgeOptIn => "bridge-opt-in", Withdraw => "withdraw", Answer => "answer", DerivativeRelax => "derivative-relax" });
-simple_group!(ControllerCommand { Get => "get", Change => "change", Veto => "veto", Revert => "revert", Object => "object" });
-simple_group!(StateCommand { Read => "read", Write => "write", History => "history", Watch => "watch" });
-simple_group!(WebhookCommand { Register => "register", Get => "get", List => "list", Remove => "remove", Challenge => "challenge", Verify => "verify", Rotate => "rotate", Redrive => "redrive" });
-simple_group!(ClaimCommand { Renew => "renew", Release => "release" });
-simple_group!(BridgeCommand { Attach => "attach", Detach => "detach", List => "list", Link => "link", Confirm => "confirm" });
-simple_group!(NotifyCommand { Add => "add", Remove => "remove", List => "list" });
-simple_group!(GatewayCommand { Start => "start", Status => "status", Stop => "stop" });
-simple_group!(CallCommand { Start => "start", Join => "join", Leave => "leave", End => "end", Mute => "mute", Record => "record" });
+simple_group!(SpaceCommand { Create => SpaceCreate, List => SpaceList, Get => SpaceGet, Update => SpaceUpdate, Leave => SpaceLeave, Invite => SpaceInvite, Remove => SpaceRemove, Fork => SpaceFork, Inventory => SpaceInventory, LabelsSet => SpaceLabelsSet, PolicySetEnvelope => SpacePolicySetEnvelope, LegalHoldApply => SpaceLegalHoldApply });
+simple_group!(TemplateCommand { List => TemplateList, Get => TemplateGet, Apply => TemplateApply });
+simple_group!(RoleCommand { List => RoleList, Get => RoleGet, Create => RoleCreate, Edit => RoleEdit, ReplaceAuthority => RoleReplaceAuthority });
+simple_group!(GrantCommand { Issue => GrantIssue, Revoke => GrantRevoke, List => GrantList });
+simple_group!(ConsentCommand { List => ConsentList, Narrow => ConsentNarrow, Loosen => ConsentLoosen, Replace => ConsentReplace, BridgeOptIn => ConsentBridgeOptIn, Withdraw => ConsentWithdraw, Answer => ConsentAnswer, DerivativeRelax => ConsentDerivativeRelax, PublishDerivatives => DerivativeConsentPublish });
+simple_group!(ControllerCommand { Get => ControllerGet, Change => ControllerChange, Veto => ControllerVeto, Revert => ControllerRevert, Object => IdentityVeto });
+simple_group!(StateCommand { Read => StateRead, Write => StateWrite, History => StateHistory, Watch => StateWatch });
+simple_group!(WebhookCommand { Register => WebhookRegister, Get => WebhookGet, List => WebhookList, Remove => WebhookRemove, Challenge => WebhookVerify, Verify => WebhookVerify, Rotate => WebhookRotate, Redrive => WebhookRedrive });
+simple_group!(ClaimCommand { Renew => ClaimRenew, Release => ClaimRelease });
+simple_group!(BridgeCommand { Attach => BridgeAttach, Detach => BridgeDetach, List => BridgeList, Link => BridgeLink, Confirm => BridgeConfirm });
+simple_group!(NotifyCommand { Add => NotifyAdd, Remove => NotifyRemove, List => NotifyList });
+simple_group!(GatewayCommand { Start => GatewayStart, Status => GatewayStatus, Stop => GatewayStop });
+simple_group!(CallCommand { Start => CallStart, Join => CallJoin, Leave => CallLeave, End => CallEnd, Mute => CallMute, Record => CallRecord, SetSpeakingMode => CallSetSpeakingMode });
+simple_group!(NoticeCommand { Post => NoticePost, List => NoticeList });
+simple_group!(ReminderCommand { Set => ReminderSet, List => ReminderList });
+simple_group!(DeviceCommand { List => DeviceList, Get => DeviceGet, Revoke => DeviceRevoke, Rotate => DeviceRotate });
+simple_group!(KeyCommand { List => KeyList, Bind => KeyBind, Revoke => KeyRevoke });
+simple_group!(InboxCommand { Watch => InboxWatch });
+simple_group!(JoinCommand { Approve => JoinApprove });
+simple_group!(InterruptCommand { Reports => InterruptReports });
+simple_group!(RequestCommand { Submit => RequestSubmit, Get => RequestGet, Cancel => RequestCancel, Dispute => RequestDispute, Resolve => RequestResolve, ForceClose => RequestForceClose, ForceCloseGet => RequestForceCloseGet, ConstraintsAdd => RequestConstraintsAdd, ConstraintsGet => RequestConstraintsGet, Redrive => RequestRedrive });
+simple_group!(ThreadCommand { Create => ThreadCreate, List => ThreadList, Follow => ThreadFollow, Unfollow => ThreadUnfollow });
+simple_group!(MessageCommand { Read => MessageRead, Edit => MessageEdit, CrossPost => MessageCrossPost, Search => MessageSearch, Lineage => MessageLineage, Derived => MessageDerived });
+simple_group!(AttachmentCommand { Read => AttachmentRead });
+simple_group!(ApprovalCommand { Revoke => ApprovalRevoke });
+simple_group!(ProposalCommand { Get => ProposalGet });
+simple_group!(SubscriptionCommand { Request => SubscriptionRequest });
+simple_group!(HandlingCommand { Begin => HandlingBegin, Report => HandlingReport, Get => HandlingGet });
+simple_group!(SafetyCommand { Apply => SafetyApply, Get => SafetyGet });
+simple_group!(CoordinationCommand { Apply => CoordinationApply, Get => CoordinationGet });
+simple_group!(BudgetCommand { Apply => BudgetApply, Get => BudgetGet, Binding => BudgetBinding });
+simple_group!(ProgressCommand { Send => ProgressSend });
+simple_group!(ReactionCommand { Send => ReactionSend });
+simple_group!(OutboxCommand { Redrive => OutboxRedrive });
+simple_group!(IntroductionCommand { Send => IntroductionSend });
+simple_group!(HandleCommand { Issue => HandleIssue, Rename => HandleRename, Resolve => HandleResolve });
+simple_group!(ReputationCommand { Inspect => ReputationInspect, Respond => ReputationRespond });
+simple_group!(ConfigCommand { Get => ConfigGet, Set => ConfigSet });
+simple_group!(DisclosureCommand { Detail => DisclosureDetail });
+simple_group!(AdmissionCommand { Reattest => AdmissionReattest });
+simple_group!(EgressCommand { PrepareJoin => EgressPrepareJoin, Publish => EgressPublish, Refresh => EgressRefresh, Acknowledge => EgressAcknowledge });
+simple_group!(DelegateCommand { Create => DelegateCreate, Revoke => DelegateRevoke });
+simple_group!(BlobCommand { Write => BlobWrite, Read => BlobRead, Remove => BlobRemove });
 #[derive(Subcommand, Debug)]
 pub enum BundleCommand {
     /// Save signed bundles or encoded QR parts in their transport order.
@@ -473,10 +626,6 @@ fn bundle_invocation(command: BundleCommand) -> Result<Invocation, SurfaceError>
         }
     }
 }
-simple_group!(NoticeCommand { Post => "post", List => "list" });
-simple_group!(ReminderCommand { Set => "set", List => "list" });
-simple_group!(DeviceCommand { List => "list", Get => "get", Revoke => "revoke", Rotate => "rotate" });
-simple_group!(KeyCommand { List => "list", Bind => "bind", Revoke => "revoke" });
 #[derive(Subcommand, Debug)]
 pub enum DaemonCommand {
     Start(DaemonArgs),
@@ -1293,15 +1442,46 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         }
         Command::Install(args) => install_invocation(&args).map(Some),
         Command::Send(args) => send_invocation(&args).map(Some),
-        Command::Inbox(args) => generic(OperationId::Inbox, &args).map(Some),
         Command::Ack(args) => generic(OperationId::Ack, &args).map(Some),
         Command::Claim { args, command } => {
-            let args = match command {
-                Some(ClaimCommand::Renew(input) | ClaimCommand::Release(input)) => input,
-                None => args,
-            };
-            generic(operation, &args).map(Some)
+            generic(operation, command.as_ref().map_or(&args, |c| c.request().1)).map(Some)
         }
+        Command::Inbox { args, command } => {
+            generic(operation, command.as_ref().map_or(&args, |c| c.request().1)).map(Some)
+        }
+        Command::Join { args, command } => {
+            generic(operation, command.as_ref().map_or(&args, |c| c.request().1)).map(Some)
+        }
+        Command::Interrupt { args, command } => {
+            generic(operation, command.as_ref().map_or(&args, |c| c.request().1)).map(Some)
+        }
+        Command::Request { command } => generic(operation, command.request().1).map(Some),
+        Command::Thread { command } => generic(operation, command.request().1).map(Some),
+        Command::Message { command } => generic(operation, command.request().1).map(Some),
+        Command::Attachment { command } => generic(operation, command.request().1).map(Some),
+        Command::Approval { command } => generic(operation, command.request().1).map(Some),
+        Command::Proposal { command } => generic(operation, command.request().1).map(Some),
+        Command::Subscription { command } => generic(operation, command.request().1).map(Some),
+        Command::Handling { command } => generic(operation, command.request().1).map(Some),
+        Command::Safety { command } => generic(operation, command.request().1).map(Some),
+        Command::Coordination { command } => generic(operation, command.request().1).map(Some),
+        Command::Budget { command } => generic(operation, command.request().1).map(Some),
+        Command::Progress { command } => generic(operation, command.request().1).map(Some),
+        Command::Reaction { command } => generic(operation, command.request().1).map(Some),
+        Command::Outbox { command } => generic(operation, command.request().1).map(Some),
+        Command::Introduction { command } => generic(operation, command.request().1).map(Some),
+        Command::Handle { command } => generic(operation, command.request().1).map(Some),
+        Command::Reputation { command } => generic(operation, command.request().1).map(Some),
+        Command::Config { command } => generic(operation, command.request().1).map(Some),
+        Command::Disclosure { command } => generic(operation, command.request().1).map(Some),
+        Command::Admission { command } => generic(operation, command.request().1).map(Some),
+        Command::Egress { command } => generic(operation, command.request().1).map(Some),
+        Command::Delegate { command } => generic(operation, command.request().1).map(Some),
+        Command::Blob { command } => generic(operation, command.request().1).map(Some),
+        Command::Evidence(args) => generic(operation, &args).map(Some),
+        Command::Summarize(args) => generic(operation, &args).map(Some),
+        Command::Floor(args) => generic(operation, &args).map(Some),
+        Command::WaitFor(args) => generic(operation, &args).map(Some),
         Command::Result(args) => generic(OperationId::Result, &args).map(Some),
         Command::Accept(args) => generic(OperationId::Accept, &args).map(Some),
         Command::Approve(args) => generic(OperationId::Approve, &args).map(Some),
@@ -1309,59 +1489,14 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Reconcile(args) => generic(OperationId::Reconcile, &args).map(Some),
         Command::Explain(args) => explain_invocation(&args).map(Some),
         Command::Preflight(args) => generic(OperationId::Preflight, &args).map(Some),
-        Command::Space { command } => match command {
-            SpaceCommand::Create(a) => generic(OperationId::SpaceCreate, &a),
-            SpaceCommand::List(a) => generic(OperationId::SpaceList, &a),
-            SpaceCommand::Get(a) => generic(OperationId::SpaceGet, &a),
-            SpaceCommand::Update(a) => generic(OperationId::SpaceUpdate, &a),
-            SpaceCommand::Leave(a) => generic(OperationId::SpaceLeave, &a),
-            SpaceCommand::Invite(a) => generic(OperationId::SpaceInvite, &a),
-            SpaceCommand::Remove(a) => generic(OperationId::SpaceRemove, &a),
-            SpaceCommand::Fork(a) => generic(OperationId::SpaceFork, &a),
-        }
-        .map(Some),
-        Command::Template { command } => match command {
-            TemplateCommand::List(a) => generic(OperationId::TemplateList, &a),
-            TemplateCommand::Get(a) => generic(OperationId::TemplateGet, &a),
-            TemplateCommand::Apply(a) => generic(OperationId::TemplateApply, &a),
-        }
-        .map(Some),
+        Command::Space { command } => generic(operation, command.request().1).map(Some),
+        Command::Template { command } => generic(operation, command.request().1).map(Some),
         Command::Dm(args) => dm_invocation(&args).map(Some),
         Command::Pair(args) => generic(OperationId::Pair, &args).map(Some),
-        Command::Join(args) => generic(OperationId::Join, &args).map(Some),
-        Command::Role { command } => match command {
-            RoleCommand::List(a) => generic(OperationId::RoleList, &a),
-            RoleCommand::Get(a) => generic(OperationId::RoleGet, &a),
-            RoleCommand::Create(a) => generic(OperationId::RoleCreate, &a),
-            RoleCommand::Edit(a) => generic(OperationId::RoleEdit, &a),
-            RoleCommand::ReplaceAuthority(a) => generic(OperationId::RoleReplaceAuthority, &a),
-        }
-        .map(Some),
-        Command::Grant { command } => match command {
-            GrantCommand::Issue(a) => generic(OperationId::GrantIssue, &a),
-            GrantCommand::Revoke(a) => generic(OperationId::GrantRevoke, &a),
-            GrantCommand::List(a) => generic(OperationId::GrantList, &a),
-        }
-        .map(Some),
-        Command::Consent { command } => match command {
-            ConsentCommand::List(a) => generic(OperationId::ConsentList, &a),
-            ConsentCommand::Narrow(a) => generic(OperationId::ConsentNarrow, &a),
-            ConsentCommand::Loosen(a) => generic(OperationId::ConsentLoosen, &a),
-            ConsentCommand::Replace(a) => generic(OperationId::ConsentReplace, &a),
-            ConsentCommand::BridgeOptIn(a) => generic(OperationId::ConsentBridgeOptIn, &a),
-            ConsentCommand::Withdraw(a) => generic(OperationId::ConsentWithdraw, &a),
-            ConsentCommand::Answer(a) => generic(OperationId::ConsentAnswer, &a),
-            ConsentCommand::DerivativeRelax(a) => generic(OperationId::ConsentDerivativeRelax, &a),
-        }
-        .map(Some),
-        Command::Controller { command } => match command {
-            ControllerCommand::Get(a) => generic(OperationId::ControllerGet, &a),
-            ControllerCommand::Change(a) => generic(OperationId::ControllerChange, &a),
-            ControllerCommand::Veto(a) => generic(OperationId::ControllerVeto, &a),
-            ControllerCommand::Revert(a) => generic(OperationId::ControllerRevert, &a),
-            ControllerCommand::Object(a) => generic(OperationId::IdentityVeto, &a),
-        }
-        .map(Some),
+        Command::Role { command } => generic(operation, command.request().1).map(Some),
+        Command::Grant { command } => generic(operation, command.request().1).map(Some),
+        Command::Consent { command } => generic(operation, command.request().1).map(Some),
+        Command::Controller { command } => generic(operation, command.request().1).map(Some),
         Command::Link { command } => match command {
             LinkCommand::Create(a) => link_create_invocation(&a),
             LinkCommand::Get(a) => generic(OperationId::LinkGet, &a),
@@ -1399,13 +1534,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         .map(Some),
         Command::Paste(args) => paste_invocation(&args).map(Some),
         Command::Locate(args) => generic(OperationId::Locate, &args).map(Some),
-        Command::State { command } => match command {
-            StateCommand::Read(a) => generic(OperationId::StateRead, &a),
-            StateCommand::Write(a) => generic(OperationId::StateWrite, &a),
-            StateCommand::History(a) => generic(OperationId::StateHistory, &a),
-            StateCommand::Watch(a) => generic(OperationId::StateWatch, &a),
-        }
-        .map(Some),
+        Command::State { command } => generic(operation, command.request().1).map(Some),
         Command::Secret { command } => match command {
             SecretCommand::Put(a) => secret_put_invocation(&a),
             SecretCommand::List(a) => generic(OperationId::SecretList, &a),
@@ -1418,75 +1547,20 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
             SecretCommand::Reveal(a) => generic(OperationId::SecretReveal, &a),
         }
         .map(Some),
-        Command::Webhook { command } => match command {
-            WebhookCommand::Register(a) => generic(OperationId::WebhookRegister, &a),
-            WebhookCommand::Get(a) => generic(OperationId::WebhookGet, &a),
-            WebhookCommand::List(a) => generic(OperationId::WebhookList, &a),
-            WebhookCommand::Remove(a) => generic(OperationId::WebhookRemove, &a),
-            WebhookCommand::Challenge(a) | WebhookCommand::Verify(a) => {
-                generic(OperationId::WebhookVerify, &a)
-            }
-            WebhookCommand::Rotate(a) => generic(OperationId::WebhookRotate, &a),
-            WebhookCommand::Redrive(a) => generic(OperationId::WebhookRedrive, &a),
-        }
-        .map(Some),
-        Command::Bridge { command } => match command {
-            BridgeCommand::Attach(a) => generic(OperationId::BridgeAttach, &a),
-            BridgeCommand::Detach(a) => generic(OperationId::BridgeDetach, &a),
-            BridgeCommand::List(a) => generic(OperationId::BridgeList, &a),
-            BridgeCommand::Link(a) => generic(OperationId::BridgeLink, &a),
-            BridgeCommand::Confirm(a) => generic(OperationId::BridgeConfirm, &a),
-        }
-        .map(Some),
-        Command::Notify { command } => match command {
-            NotifyCommand::Add(a) => generic(OperationId::NotifyAdd, &a),
-            NotifyCommand::Remove(a) => generic(OperationId::NotifyRemove, &a),
-            NotifyCommand::List(a) => generic(OperationId::NotifyList, &a),
-        }
-        .map(Some),
-        Command::Gateway { command } => match command {
-            GatewayCommand::Start(a) => generic(OperationId::GatewayStart, &a),
-            GatewayCommand::Status(a) => generic(OperationId::GatewayStatus, &a),
-            GatewayCommand::Stop(a) => generic(OperationId::GatewayStop, &a),
-        }
-        .map(Some),
-        Command::Call { command } => match command {
-            CallCommand::Start(a) => generic(OperationId::CallStart, &a),
-            CallCommand::Join(a) => generic(OperationId::CallJoin, &a),
-            CallCommand::Leave(a) => generic(OperationId::CallLeave, &a),
-            CallCommand::End(a) => generic(OperationId::CallEnd, &a),
-            CallCommand::Mute(a) => generic(OperationId::CallMute, &a),
-            CallCommand::Record(a) => generic(OperationId::CallRecord, &a),
-        }
-        .map(Some),
+        Command::Webhook { command } => generic(operation, command.request().1).map(Some),
+        Command::Bridge { command } => generic(operation, command.request().1).map(Some),
+        Command::Notify { command } => generic(operation, command.request().1).map(Some),
+        Command::Gateway { command } => generic(operation, command.request().1).map(Some),
+        Command::Call { command } => generic(operation, command.request().1).map(Some),
         Command::Bundle { command } => bundle_invocation(command).map(Some),
-        Command::Notice { command } => match command {
-            NoticeCommand::Post(a) => generic(OperationId::NoticePost, &a),
-            NoticeCommand::List(a) => generic(OperationId::NoticeList, &a),
-        }
-        .map(Some),
-        Command::Reminder { command } => match command {
-            ReminderCommand::Set(a) => generic(OperationId::ReminderSet, &a),
-            ReminderCommand::List(a) => generic(OperationId::ReminderList, &a),
-        }
-        .map(Some),
+        Command::Notice { command } => generic(operation, command.request().1).map(Some),
+        Command::Reminder { command } => generic(operation, command.request().1).map(Some),
         Command::Andon(args) => generic(OperationId::Andon, &args).map(Some),
         Command::Burn(args) => generic(OperationId::Burn, &args).map(Some),
         Command::Checkpoint(args) => generic(OperationId::Checkpoint, &args).map(Some),
         Command::Enroll(args) => enroll_invocation(&args).map(Some),
-        Command::Device { command } => match command {
-            DeviceCommand::List(a) => generic(OperationId::DeviceList, &a),
-            DeviceCommand::Get(a) => generic(OperationId::DeviceGet, &a),
-            DeviceCommand::Revoke(a) => generic(OperationId::DeviceRevoke, &a),
-            DeviceCommand::Rotate(a) => generic(OperationId::DeviceRotate, &a),
-        }
-        .map(Some),
-        Command::Key { command } => match command {
-            KeyCommand::List(a) => generic(OperationId::KeyList, &a),
-            KeyCommand::Bind(a) => generic(OperationId::KeyBind, &a),
-            KeyCommand::Revoke(a) => generic(OperationId::KeyRevoke, &a),
-        }
-        .map(Some),
+        Command::Device { command } => generic(operation, command.request().1).map(Some),
+        Command::Key { command } => generic(operation, command.request().1).map(Some),
         Command::Recover(args) => generic(OperationId::Recover, &args).map(Some),
         Command::Report(args) => generic(OperationId::Report, &args).map(Some),
         Command::Daemon { command } => match command {
@@ -1506,13 +1580,46 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Up(_) => OperationId::Up,
         Command::Install(_) => OperationId::Install,
         Command::Send(_) => OperationId::MessageSend,
-        Command::Inbox(_) => OperationId::Inbox,
         Command::Ack(_) => OperationId::Ack,
-        Command::Claim { command, .. } => match command {
-            None => OperationId::Claim,
-            Some(ClaimCommand::Renew(_)) => OperationId::ClaimRenew,
-            Some(ClaimCommand::Release(_)) => OperationId::ClaimRelease,
-        },
+        Command::Claim { command, .. } => command
+            .as_ref()
+            .map_or(OperationId::Claim, |c| c.request().0),
+        Command::Inbox { command, .. } => command
+            .as_ref()
+            .map_or(OperationId::Inbox, |c| c.request().0),
+        Command::Join { command, .. } => command
+            .as_ref()
+            .map_or(OperationId::Join, |c| c.request().0),
+        Command::Interrupt { command, .. } => command
+            .as_ref()
+            .map_or(OperationId::Interrupt, |c| c.request().0),
+        Command::Request { command } => command.request().0,
+        Command::Thread { command } => command.request().0,
+        Command::Message { command } => command.request().0,
+        Command::Attachment { command } => command.request().0,
+        Command::Approval { command } => command.request().0,
+        Command::Proposal { command } => command.request().0,
+        Command::Subscription { command } => command.request().0,
+        Command::Handling { command } => command.request().0,
+        Command::Safety { command } => command.request().0,
+        Command::Coordination { command } => command.request().0,
+        Command::Budget { command } => command.request().0,
+        Command::Progress { command } => command.request().0,
+        Command::Reaction { command } => command.request().0,
+        Command::Outbox { command } => command.request().0,
+        Command::Introduction { command } => command.request().0,
+        Command::Handle { command } => command.request().0,
+        Command::Reputation { command } => command.request().0,
+        Command::Config { command } => command.request().0,
+        Command::Disclosure { command } => command.request().0,
+        Command::Admission { command } => command.request().0,
+        Command::Egress { command } => command.request().0,
+        Command::Delegate { command } => command.request().0,
+        Command::Blob { command } => command.request().0,
+        Command::Evidence(_) => OperationId::Evidence,
+        Command::Summarize(_) => OperationId::Summarize,
+        Command::Floor(_) => OperationId::Floor,
+        Command::WaitFor(_) => OperationId::WaitFor,
         Command::Result(_) => OperationId::Result,
         Command::Accept(_) => OperationId::Accept,
         Command::Approve(_) => OperationId::Approve,
@@ -1521,53 +1628,14 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Explain(_) => OperationId::Explain,
         Command::Preflight(_) => OperationId::Preflight,
         Command::Rehearse(_) => OperationId::Rehearse,
-        Command::Space { command } => match command {
-            SpaceCommand::Create(_) => OperationId::SpaceCreate,
-            SpaceCommand::List(_) => OperationId::SpaceList,
-            SpaceCommand::Get(_) => OperationId::SpaceGet,
-            SpaceCommand::Update(_) => OperationId::SpaceUpdate,
-            SpaceCommand::Leave(_) => OperationId::SpaceLeave,
-            SpaceCommand::Invite(_) => OperationId::SpaceInvite,
-            SpaceCommand::Remove(_) => OperationId::SpaceRemove,
-            SpaceCommand::Fork(_) => OperationId::SpaceFork,
-        },
-        Command::Template { command } => match command {
-            TemplateCommand::List(_) => OperationId::TemplateList,
-            TemplateCommand::Get(_) => OperationId::TemplateGet,
-            TemplateCommand::Apply(_) => OperationId::TemplateApply,
-        },
+        Command::Space { command } => command.request().0,
+        Command::Template { command } => command.request().0,
         Command::Dm(_) => OperationId::Dm,
         Command::Pair(_) => OperationId::Pair,
-        Command::Join(_) => OperationId::Join,
-        Command::Role { command } => match command {
-            RoleCommand::List(_) => OperationId::RoleList,
-            RoleCommand::Get(_) => OperationId::RoleGet,
-            RoleCommand::Create(_) => OperationId::RoleCreate,
-            RoleCommand::Edit(_) => OperationId::RoleEdit,
-            RoleCommand::ReplaceAuthority(_) => OperationId::RoleReplaceAuthority,
-        },
-        Command::Grant { command } => match command {
-            GrantCommand::Issue(_) => OperationId::GrantIssue,
-            GrantCommand::Revoke(_) => OperationId::GrantRevoke,
-            GrantCommand::List(_) => OperationId::GrantList,
-        },
-        Command::Consent { command } => match command {
-            ConsentCommand::List(_) => OperationId::ConsentList,
-            ConsentCommand::Narrow(_) => OperationId::ConsentNarrow,
-            ConsentCommand::Loosen(_) => OperationId::ConsentLoosen,
-            ConsentCommand::Replace(_) => OperationId::ConsentReplace,
-            ConsentCommand::BridgeOptIn(_) => OperationId::ConsentBridgeOptIn,
-            ConsentCommand::Withdraw(_) => OperationId::ConsentWithdraw,
-            ConsentCommand::Answer(_) => OperationId::ConsentAnswer,
-            ConsentCommand::DerivativeRelax(_) => OperationId::ConsentDerivativeRelax,
-        },
-        Command::Controller { command } => match command {
-            ControllerCommand::Get(_) => OperationId::ControllerGet,
-            ControllerCommand::Change(_) => OperationId::ControllerChange,
-            ControllerCommand::Veto(_) => OperationId::ControllerVeto,
-            ControllerCommand::Revert(_) => OperationId::ControllerRevert,
-            ControllerCommand::Object(_) => OperationId::IdentityVeto,
-        },
+        Command::Role { command } => command.request().0,
+        Command::Grant { command } => command.request().0,
+        Command::Consent { command } => command.request().0,
+        Command::Controller { command } => command.request().0,
         Command::Link { command } => match command {
             LinkCommand::Create(_) => OperationId::LinkCreate,
             LinkCommand::Get(_) => OperationId::LinkGet,
@@ -1594,12 +1662,7 @@ fn operation_hint(command: &Command) -> OperationId {
         }
         Command::Paste(_) => OperationId::Paste,
         Command::Locate(_) => OperationId::Locate,
-        Command::State { command } => match command {
-            StateCommand::Read(_) => OperationId::StateRead,
-            StateCommand::Write(_) => OperationId::StateWrite,
-            StateCommand::History(_) => OperationId::StateHistory,
-            StateCommand::Watch(_) => OperationId::StateWatch,
-        },
+        Command::State { command } => command.request().0,
         Command::Secret { command } => match command {
             SecretCommand::Put(_) => OperationId::SecretPut,
             SecretCommand::List(_) => OperationId::SecretList,
@@ -1611,67 +1674,23 @@ fn operation_hint(command: &Command) -> OperationId {
             SecretCommand::Revoke(_) => OperationId::SecretRevoke,
             SecretCommand::Reveal(_) => OperationId::SecretReveal,
         },
-        Command::Webhook { command } => match command {
-            WebhookCommand::Register(_) => OperationId::WebhookRegister,
-            WebhookCommand::Get(_) => OperationId::WebhookGet,
-            WebhookCommand::List(_) => OperationId::WebhookList,
-            WebhookCommand::Remove(_) => OperationId::WebhookRemove,
-            WebhookCommand::Challenge(_) | WebhookCommand::Verify(_) => OperationId::WebhookVerify,
-            WebhookCommand::Rotate(_) => OperationId::WebhookRotate,
-            WebhookCommand::Redrive(_) => OperationId::WebhookRedrive,
-        },
-        Command::Bridge { command } => match command {
-            BridgeCommand::Attach(_) => OperationId::BridgeAttach,
-            BridgeCommand::Detach(_) => OperationId::BridgeDetach,
-            BridgeCommand::List(_) => OperationId::BridgeList,
-            BridgeCommand::Link(_) => OperationId::BridgeLink,
-            BridgeCommand::Confirm(_) => OperationId::BridgeConfirm,
-        },
-        Command::Notify { command } => match command {
-            NotifyCommand::Add(_) => OperationId::NotifyAdd,
-            NotifyCommand::Remove(_) => OperationId::NotifyRemove,
-            NotifyCommand::List(_) => OperationId::NotifyList,
-        },
-        Command::Gateway { command } => match command {
-            GatewayCommand::Start(_) => OperationId::GatewayStart,
-            GatewayCommand::Status(_) => OperationId::GatewayStatus,
-            GatewayCommand::Stop(_) => OperationId::GatewayStop,
-        },
-        Command::Call { command } => match command {
-            CallCommand::Start(_) => OperationId::CallStart,
-            CallCommand::Join(_) => OperationId::CallJoin,
-            CallCommand::Leave(_) => OperationId::CallLeave,
-            CallCommand::End(_) => OperationId::CallEnd,
-            CallCommand::Mute(_) => OperationId::CallMute,
-            CallCommand::Record(_) => OperationId::CallRecord,
-        },
+        Command::Webhook { command } => command.request().0,
+        Command::Bridge { command } => command.request().0,
+        Command::Notify { command } => command.request().0,
+        Command::Gateway { command } => command.request().0,
+        Command::Call { command } => command.request().0,
         Command::Bundle { command } => match command {
             BundleCommand::Export { .. } => OperationId::BundleExport,
             BundleCommand::Import { .. } => OperationId::BundleImport,
         },
-        Command::Notice { command } => match command {
-            NoticeCommand::Post(_) => OperationId::NoticePost,
-            NoticeCommand::List(_) => OperationId::NoticeList,
-        },
-        Command::Reminder { command } => match command {
-            ReminderCommand::Set(_) => OperationId::ReminderSet,
-            ReminderCommand::List(_) => OperationId::ReminderList,
-        },
+        Command::Notice { command } => command.request().0,
+        Command::Reminder { command } => command.request().0,
         Command::Andon(_) => OperationId::Andon,
         Command::Burn(_) => OperationId::Burn,
         Command::Checkpoint(_) => OperationId::Checkpoint,
         Command::Enroll(_) => OperationId::Enroll,
-        Command::Device { command } => match command {
-            DeviceCommand::List(_) => OperationId::DeviceList,
-            DeviceCommand::Get(_) => OperationId::DeviceGet,
-            DeviceCommand::Revoke(_) => OperationId::DeviceRevoke,
-            DeviceCommand::Rotate(_) => OperationId::DeviceRotate,
-        },
-        Command::Key { command } => match command {
-            KeyCommand::List(_) => OperationId::KeyList,
-            KeyCommand::Bind(_) => OperationId::KeyBind,
-            KeyCommand::Revoke(_) => OperationId::KeyRevoke,
-        },
+        Command::Device { command } => command.request().0,
+        Command::Key { command } => command.request().0,
         Command::Recover(_) => OperationId::Recover,
         Command::Report(_) => OperationId::Report,
         Command::Daemon { command } => match command {
@@ -1908,13 +1927,21 @@ fn operation_hint_from_args(args: &[std::ffi::OsString]) -> OperationId {
             }
         }
     }
+    // Parse the command path without invalid arguments so aliases use the same catalogue entry.
+    if let Ok(cli) = Cli::try_parse_from(std::iter::once("rtk").chain(command_path.iter().copied()))
+        && !matches!(
+            cli.command,
+            Command::Completion(_) | Command::Open(_) | Command::Link { .. }
+        )
+    {
+        return operation_hint(&cli.command);
+    }
     let operation = match command_path.as_slice() {
         ["send"] => "message.send".to_owned(),
         ["open"] | ["link", "open"] if args.iter().any(|arg| arg == "--redeem") => {
             "link.redeem".to_owned()
         }
         ["open"] => "link.open".to_owned(),
-        ["webhook", "challenge"] => "webhook.verify".to_owned(),
         _ => command_path.join("."),
     };
     rtk_api::operation(&operation).map_or(OperationId::Up, |spec| spec.id)

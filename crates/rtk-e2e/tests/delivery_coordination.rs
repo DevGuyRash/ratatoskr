@@ -61,7 +61,17 @@ async fn request(
     thread: rtk_types::ThreadId,
     tag: u8,
 ) -> RequestSubmitRequest {
-    let input = RequestSubmitRequest {
+    let input = submission(space, thread, tag);
+    completed(daemon.call::<ops::RequestSubmit>(&input).await);
+    input
+}
+
+fn submission(
+    space: rtk_types::SpaceId,
+    thread: rtk_types::ThreadId,
+    tag: u8,
+) -> RequestSubmitRequest {
+    RequestSubmitRequest {
         independently_reproducible_evidence: false,
         space,
         thread,
@@ -75,9 +85,7 @@ async fn request(
         wake: WakeLevel::None,
         targets: vec![],
         idempotency_key: RequestId::from_bytes([tag.wrapping_add(1); 16]),
-    };
-    completed(daemon.call::<ops::RequestSubmit>(&input).await);
-    input
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -989,18 +997,21 @@ async fn cli_request() -> (Daemon, RequestSubmitRequest) {
     )
     .solo
     .space;
-    let thread = completed(
-        daemon
-            .call::<ops::ThreadList>(&PageRequest {
-                space: Some(space),
-                cursor: None,
-                limit: 10,
-            })
-            .await,
-    )
-    .items[0]
-        .thread;
-    let submitted = request(&daemon, space, thread, 193).await;
+    let page = serde_json::json!({"space":space,"limit":10}).to_string();
+    let (code, reply) = daemon.cli(&["thread", "list", "--args", &page], None).await;
+    assert!(code.success(), "{reply}");
+    let threads: Page<ThreadView> = completed(serde_json::from_value(reply).unwrap());
+    let submitted = submission(space, threads.items[0].thread, 193);
+    let body = serde_json::to_string(&submitted).unwrap();
+    let (code, reply) = daemon
+        .cli(&["request", "submit", "--args", &body], None)
+        .await;
+    assert!(code.success(), "{reply}");
+    assert_eq!(reply["operation"], "request.submit");
+    assert_eq!(
+        reply["reply"]["result"]["request"],
+        serde_json::json!(submitted.request)
+    );
     (daemon, submitted)
 }
 
