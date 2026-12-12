@@ -13,6 +13,7 @@ pub(super) fn run(
     holder: &SigningKey,
     now: Timestamp,
 ) -> Result<(), Error> {
+    privacy(results, rng, holder, now)?;
     let mut seed = zeroize::Zeroizing::new([0; 32]);
     (rng as &mut dyn rtk_crypto::Rng).fill_bytes(seed.as_mut());
     let issuer = CapabilityIssuer::from_bytes(&seed);
@@ -198,6 +199,101 @@ pub(super) fn run(
             verify(fast.now(), slow.now(), &[]),
             Outcome::PolicyInputStale,
         ),
+    ));
+    Ok(())
+}
+
+fn privacy(
+    results: &mut Results,
+    rng: &mut SeededRng,
+    signer: &SigningKey,
+    now: Timestamp,
+) -> Result<(), Error> {
+    use rtk_identity::{HandleNamespace, HandleResolution, OrgNamespace, OrgRoot};
+    use rtk_proto::{Card, CardSubject};
+    let directory = rtk_broker::Directory::default();
+    let org = rtk_types::OrgId::from_bytes([7; 16]);
+    let root_key = SigningKey::generate(rng, KeyClass::OrgRoot);
+    let mut root = OrgRoot::new(org, root_key.verifying_key());
+    root.pin_namespace(&Signed::sign(
+        OrgNamespace {
+            org,
+            domain: "org.example".into(),
+            root_generation: 0,
+        },
+        &root_key,
+    )?)?;
+    let mut handles = HandleNamespace::new("org.example", &root)?;
+    handles.reserve("private@org.example")?;
+    handles.issue("listed@org.example", p(1))?;
+    let checks = results.entry("H-ADV-8").or_default();
+    let absent = rtk_broker::refusal(&rtk_broker::BrokerError::not_found());
+    let reference = rtk_codec::to_vec(&absent)?;
+    let uniform = |hidden: bool, cost: u64| -> Result<bool, Error> {
+        if !hidden {
+            return Ok(false);
+        }
+        let response = rtk_broker::refusal(&rtk_broker::BrokerError::not_found());
+        let delivered = rtk_broker::refusal_floor(
+            &rtk_broker::BrokerError::not_found(),
+            std::time::Duration::from_millis(cost),
+        );
+        Ok(rtk_codec::to_vec(&response)? == reference
+            && response.open::<rtk_proto::Refused>()?.outcome == Outcome::NotFound
+            && delivered == Some(std::time::Duration::from_millis(25)))
+    };
+    for subject in [CardSubject::Space(space()), CardSubject::Principal(p(1))] {
+        let card = Signed::sign(
+            Card {
+                subject,
+                version: 1,
+                name: "listed".into(),
+                description: String::new(),
+                capabilities: vec![],
+                accepted_operations: vec![],
+                join_mode: None,
+                admission_key: None,
+                label: ConfidentialityLabel::Sealed,
+                label_history: String::new(),
+                owner: p(1),
+                egress: Default::default(),
+                availability: None,
+                gateway: None,
+                handle: None,
+                issued_at: now,
+            },
+            signer,
+        )?;
+        let unknown = uniform(directory.get(subject).is_none(), 0)?;
+        directory.set(subject, Some(card));
+        let visible = directory.get(subject).is_some() && directory.search("listed").len() == 1;
+        directory.set(subject, None);
+        checks.push(check(
+            "unlisted space or principal returns the same timed refusal as absent",
+            unknown
+                && visible
+                && directory.search("").is_empty()
+                && uniform(directory.get(subject).is_none(), 9)?,
+        ));
+    }
+    checks.push(check(
+        "reserved and unissued handles are indistinguishable at the response floor",
+        matches!(
+            handles.resolve("listed@org.example", now),
+            HandleResolution::Principal(_)
+        ) && uniform(
+            matches!(
+                handles.resolve("private@org.example", now),
+                HandleResolution::NotFound
+            ),
+            7,
+        )? && uniform(
+            matches!(
+                handles.resolve("absent@org.example", now),
+                HandleResolution::NotFound
+            ),
+            1,
+        )?,
     ));
     Ok(())
 }

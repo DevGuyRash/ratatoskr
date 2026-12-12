@@ -1440,10 +1440,12 @@ where
             }
         }
     };
-    if matches!(result, Err(BrokerError::Refused(Outcome::NotFound))) {
+    if let Err(error) = &result
+        && let Some(deadline) = refusal_floor(error, started.elapsed())
+    {
         // The uniform not-found also takes uniform time (§13.9): an identifier that does not
         // exist, one that is private, and one the caller may not see are answered alike.
-        tokio::time::sleep_until(started + NOT_FOUND_FLOOR).await;
+        tokio::time::sleep_until(started + deadline).await;
     }
     let mut frames = match result {
         Ok(frames) => frames,
@@ -1459,8 +1461,16 @@ where
 /// timing does not tell an unknown identifier from a private one (§13.9).
 pub(crate) const NOT_FOUND_FLOOR: std::time::Duration = std::time::Duration::from_millis(25);
 
+/// Earliest reply offset for a private or absent identifier (§13.9).
+pub fn refusal_floor(
+    error: &BrokerError,
+    elapsed: std::time::Duration,
+) -> Option<std::time::Duration> {
+    matches!(error, BrokerError::Refused(Outcome::NotFound)).then_some(elapsed.max(NOT_FOUND_FLOOR))
+}
+
 /// The frame refusing a request with `error`'s outcome (`overloaded` carries its retry delay).
-pub(crate) fn refusal(error: &BrokerError) -> Frame {
+pub fn refusal(error: &BrokerError) -> Frame {
     let frame = match error {
         BrokerError::Overloaded { retry_after } => Frame::wrap(
             0,

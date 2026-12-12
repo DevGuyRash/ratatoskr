@@ -8,6 +8,7 @@ mod external_binding;
 mod links;
 mod membership;
 mod outbound;
+mod recovery;
 mod relay;
 mod retention;
 mod surfaces;
@@ -391,40 +392,71 @@ pub(crate) fn run(seed: u64) -> Result<Results, Error> {
     let mut granted = 0;
     let mut active = 0;
     let mut overloaded = 0;
+    let mut coalesced = 0;
+    let mut limited = 0;
     for n in 0..500 {
         let recipient = p(n + 2);
         let request = rtk_wake::WakeRequest::new(WakeLevel::Normal, [recipient])?;
-        let grant = rtk_wake::grant_wake(rtk_wake::WakeGrantInput {
-            now,
-            sender: p(1),
-            recipient,
-            request: &request,
-            rights: &rights,
-            consent_ceiling: WakeLevel::Normal,
-            quiet_hours_ceiling: WakeLevel::Normal,
-            budgets: &mut budgets,
-            coalescer: &mut coalescer,
-            group: None,
-            role: None,
-            message_seq: None,
-            cycles: &cycles,
-        })?;
-        if grant.granted != WakeLevel::None {
+        let mut send = || {
+            rtk_wake::grant_wake(rtk_wake::WakeGrantInput {
+                now,
+                sender: p(1),
+                recipient,
+                request: &request,
+                rights: &rights,
+                consent_ceiling: WakeLevel::Normal,
+                quiet_hours_ceiling: WakeLevel::Normal,
+                budgets: &mut budgets,
+                coalescer: &mut coalescer,
+                group: None,
+                role: None,
+                message_seq: None,
+                cycles: &cycles,
+            })
+        };
+        let grant = send()?;
+        if grant.granted == WakeLevel::Normal {
             granted += 1;
-            if activations.try_start().is_ok() {
-                active += 1
-            } else {
-                overloaded += 1
+            let repeated = send()?;
+            if repeated.coalesced
+                && repeated.granted == WakeLevel::None
+                && repeated.coalesced_level == Some(WakeLevel::Normal)
+            {
+                coalesced += 1;
             }
+            match activations.try_start() {
+                Ok(()) => active += 1,
+                Err(e) if e.outcome() == Outcome::Overloaded => overloaded += 1,
+                Err(e) => return Err(e.into()),
+            }
+        } else if grant.reason == Some(rtk_types::WakeReason::RateLimit) && !grant.coalesced {
+            limited += 1;
         }
+    }
+    let mut recycled = true;
+    for _ in 0..active {
+        activations.finish();
+        recycled &= activations.try_start().is_ok()
+            && refused(activations.try_start(), Outcome::Overloaded);
     }
     results.insert(
         "H-CNT-4",
         vec![
-            check("500-agent storm obeys wake budget", granted == 32),
             check(
-                "activation cap and overload",
+                "500-agent storm obeys wake budget",
+                granted == 32 && limited == 468,
+            ),
+            check(
+                "repeat wakes coalesce without consuming new grants",
+                coalesced == 32,
+            ),
+            check(
+                "activation cap returns typed overload",
                 active == 8 && overloaded == 24,
+            ),
+            check(
+                "each completed activation releases exactly one slot",
+                recycled,
             ),
         ],
     );
@@ -498,6 +530,7 @@ pub(crate) fn run(seed: u64) -> Result<Results, Error> {
                 )
                 .map_err(|_| Error::Worker)?,
             );
+            recovery::storage(&mut results).await?;
             webhooks::run(&mut results, &mut rng, &device_key, now, &pool).await?;
             links::run(&mut results, &mut rng, &device_key, &broker_key, now, pool).await
         })?;

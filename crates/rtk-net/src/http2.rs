@@ -89,9 +89,7 @@ impl Network {
                     .map_err(|_| Error::new(ErrorKind::Transport))?;
                 let (parts, mut incoming) = response.into_parts();
                 progress.received(parts.status.as_u16());
-                if parts.status.is_redirection() {
-                    return Err(Error::new(ErrorKind::Redirect));
-                }
+                Network::check_response_status(parts.status)?;
                 if parts
                     .headers
                     .get(header::CONTENT_LENGTH)

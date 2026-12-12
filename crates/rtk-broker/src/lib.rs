@@ -118,6 +118,7 @@ pub use router::{
     LinkRequest, LinkResponse, LinkService, Pending, Router, SecretRevocations, ServiceRequest,
 };
 pub use server::{EXPORTER_LABEL, PROOF_HEADER};
+pub use session::{refusal, refusal_floor};
 pub use sink::SinkSession;
 pub use wire::TrustAnchor;
 

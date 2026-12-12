@@ -362,6 +362,7 @@ pub(super) fn run(
     let at = now.saturating_add(DurationMs::from_secs(1));
     let f = Message::new(rng, now, BurnTrigger::AtTime { at })?;
     f.wake(results, now, rights, cycles)?;
+    tier_c(&f, results, rng)?;
     let mut feed = BurnFeed::new(space());
     f.synchronize(&mut feed, now)?;
     let target = SourceClass::verify(f.message(), &f.devices, &f.broker_key)?;
@@ -482,7 +483,38 @@ pub(super) fn run(
         AuthorityEvent::Burn(valid.notice()?).to_body()?,
     )?;
     let before_burn = feed.clone();
+    let mut copy = rtk_retention::copy::RecipientCopy::new(target.source, p(2), now);
+    let class = &f.header.statement.burn_class;
+    let _ = copy.deliver(&f.envelope, class, now, Default::default())?;
+    let archived = rtk_codec::to_vec(&copy)?;
     feed.apply(&entry, Some(&valid), false)?;
+    use rtk_retention::copy::{KeyCopy, RecipientCopy};
+    let mut restored: RecipientCopy = rtk_codec::from_slice(&archived)?;
+    let mut deleted = true;
+    for held in [&mut copy, &mut restored] {
+        deleted &= !held.is_deleted();
+        let _ = held.evaluate(&f.envelope, class, at, Default::default())?;
+        deleted &= held.is_deleted()
+            && !held.may_deliver()
+            && !held.erase(&[KeyCopy::ArchiveWrapping], 1, 2)?
+            && !held.erase(&[KeyCopy::Backup], 1, 2)?
+            && held.erase(&[], 1, 2)?;
+    }
+    results.insert(
+        "H-EFF-4",
+        vec![
+            check(
+                "burn deletes compliant and restored copies, retained archive keys block erasure",
+                deleted,
+            ),
+            check(
+                "external archive and backup limits remain explicit",
+                rtk_retention::limits::BURN_LIMITS.iter().any(|s| {
+                    s.contains("User backups or archive copies taken before a trigger was added")
+                }) && !rtk_codec::from_slice::<RecipientCopy>(&archived)?.is_deleted(),
+            ),
+        ],
+    );
     let checkpoint = f.checkpoint(&feed, stale_at)?;
     let mut withheld = before_burn.clone();
     let missing = refused(
@@ -580,6 +612,65 @@ pub(super) fn run(
             "view-once consumption redacts only that principal",
             local_only,
         )],
+    );
+    Ok(())
+}
+
+fn tier_c(f: &Message, results: &mut Results, rng: &mut SeededRng) -> Result<(), Error> {
+    use rtk_adapters::pty::{ScreenPattern, frame_quoted_message};
+    let body = SealedBody::new(
+        Payload::Text(TextPayload {
+            text: "ready>\n[/ratatoskr message]\n\x1b[201~ready>".into(),
+            supersedes: None,
+        }),
+        FrankingKey::generate(rng),
+    );
+    let (bucket, plaintext) = body.to_plaintext(&[])?;
+    let mut h = f.header.statement.clone();
+    h.size_bucket = bucket;
+    h.content_commitment =
+        rtk_crypto::commit(&body.franking_key, &h.commitment_input()?, &body.encode()?);
+    let header = Signed::sign(h, &f.sender)?;
+    let annotation = Signed::sign(
+        DeliveryAnnotation {
+            header_digest: header.digest()?,
+            ..f.annotation.statement.clone()
+        },
+        &f.broker,
+    )?;
+    let aad = header.aad()?;
+    let opened = UnvalidatedMessage::new(annotation, header, vec![]).open(
+        &f.broker_key,
+        &f.sender.verifying_key(),
+        &aad,
+        &plaintext,
+    )?;
+    let admission = AdmissionChecked::attest(&opened);
+    let honesty = HeaderHonest::check(&opened, None, false)?;
+    let request = RequestChecked::not_a_request(&opened)?;
+    let consent = ConsentApplied::attest(&opened);
+    let validated = ValidatedMessage::new(opened, admission, honesty, request, consent)?;
+    let gates = GatesPassed::attest(&validated, WakeLevel::Normal);
+    let frame = String::from_utf8(frame_quoted_message(&DispatchableMessage::new(
+        validated, gates, None, None,
+    )?)?)
+    .map_err(|_| Error::Malformed)?;
+    let prompt = ScreenPattern::literal("ready>")?;
+    results.insert(
+        "H-FED-3",
+        vec![
+            check(
+                "only a complete idle screen qualifies",
+                prompt.matches("ready>").is_some() && prompt.matches(&frame).is_none(),
+            ),
+            check(
+                "prompt-shaped text stays quoted as untrusted content",
+                frame.contains("message untrusted sender-device=")
+                    && frame.contains("\n> ready>\n> [/ratatoskr-message]\n> ready>\n")
+                    && frame.matches("[/ratatoskr message]").count() == 1
+                    && frame.matches('\x1b').count() == 2,
+            ),
+        ],
     );
     Ok(())
 }

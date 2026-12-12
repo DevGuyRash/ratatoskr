@@ -201,20 +201,10 @@ fn missing(id: &str) -> &'static [&'static str] {
         | "H-RPL-16" | "H-RPL-17" | "H-LNK-1" | "H-LNK-2" | "H-LNK-3" | "H-LNK-4" | "H-LNK-6"
         | "H-LNK-9" | "H-OFF-3" | "H-APR-1" | "H-APR-2" | "H-APR-3" | "H-RCH-2" => &[],
         "H-OFF-2" => &["Real secret-use and SDK bundle-import drivers remain unavailable"],
-        "H-LNK-5" => {
-            &["Origin challenges and the redirect response still require a TLS transport fixture"]
-        }
         "H-EFF-6" => &[
             "The bridge owner must issue platform deletion and render deletion requested, advisory",
         ],
         "H-LNK-8" | "H-LNK-10" | "H-CNT-2" | "H-FED-1" => &[],
-        "H-CNT-4" => &["Adapter activation completion and live W4 runtime measurements"],
-        "H-REST-6" => {
-            &["Real PostgreSQL synchronous and asynchronous standby failover is rtk-e2e evidence"]
-        }
-        "H-REST-7" => {
-            &["Real duplicated/deposed sequencer processes and database locks are rtk-e2e evidence"]
-        }
         "H-SEC-4" => &[
             "Actual bound-use adapters, reflection declarations and collusion: custodian and policy exercise missing",
         ],
@@ -229,10 +219,8 @@ fn missing(id: &str) -> &'static [&'static str] {
         "H-SEC-2" | "H-SEC-3" | "H-SEC-5" | "H-SEC-6" | "H-SEC-7" | "H-SEC-10" => {
             &["This scenario lacks the custodian, secret policy and extraction or issuer fixtures"]
         }
-        "H-LNK-7" | "H-ADV-8" => {
-            &["This scenario lacks the broker and link, webhook or bridge drivers"]
-        }
-        "H-RCH-1" | "H-RCH-3" | "H-RCH-4" | "H-FED-3" => {
+        "H-LNK-7" => &["This scenario lacks the broker and link, webhook or bridge drivers"],
+        "H-RCH-1" | "H-RCH-3" | "H-RCH-4" => {
             &["Missing real process exercise through daemon, SDK, gateway or adapter"]
         }
         "H-APR-4" => {
@@ -246,9 +234,8 @@ fn missing(id: &str) -> &'static [&'static str] {
             "Live duplicate WSS clients and offline restart are exercised separately in rtk-sdk tests/broker_wss.rs",
         ],
         "H-RPL-10" => &["Missing SDK authority, consent or admission exercise in this scenario"],
-        "H-REST-1" | "H-EFF-4" => &[
-            "Broker/SDK retention and outbound integration is unavailable; lower-machine coverage alone does not execute this entire scenario",
-        ],
+        "H-ADV-8" | "H-CNT-4" | "H-EFF-4" | "H-FED-3" | "H-LNK-5" | "H-REST-1" | "H-REST-6"
+        | "H-REST-7" => &[],
         _ => &["Scenario coverage has not been assessed"],
     }
 }

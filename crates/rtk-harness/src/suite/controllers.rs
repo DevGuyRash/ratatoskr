@@ -95,6 +95,29 @@ pub(super) fn run(
             time,
         )
     };
+    let replaced = sign(
+        ControllerStatementBody::ControllerChange {
+            base_version: 1,
+            change: ControllerSetChange::ReplaceKey {
+                old: key(&a).id()?,
+                new: key(&b),
+            },
+            proposed_at: now,
+        },
+        &a,
+        now,
+    )?;
+    let restored = super::recovery::restore_authority(results, now, replaced)?;
+    let recovered = replay(
+        &solo,
+        &[entry(1, 1, IdentityEvent::Statement(restored))],
+        74,
+        &[],
+    )?;
+    results.entry("H-REST-1").or_default().push(check(
+        "replaced controller cannot return after restore",
+        recovered.controller_set == Some(ControllerSet::new(2, vec![key(&b)], 1, 1)?),
+    ));
     let initial = entry(1, 1, IdentityEvent::Statement(first.clone()));
     let mut journal = vec![initial.clone()];
     let mut takeover = Vec::new();

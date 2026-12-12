@@ -86,11 +86,31 @@ pub(super) async fn run(
         ("decimal address", "https://2130706433/hook"),
         ("mixed DNS", "https://mixed.invalid/hook"),
     ] {
-        results.entry("H-LNK-5").or_default().push(check(
+        let checks = results.entry("H-LNK-5").or_default();
+        checks.push(check(
             &format!("registration rejects {case}"),
             refused(proposal(url).await, Outcome::PolicyDenied),
         ));
+        let challenge = url.replace("/hook", &format!("/.well-known/ratatoskr-sink/{id}"));
+        let validation = match rtk_net::Destination::parse(&challenge) {
+            Err(e) => Err(e),
+            Ok(dest) => network.validate(dest, rtk_net::Limits::webhook()).await,
+        };
+        checks.push(check(
+            &format!("origin challenge rejects {case}"),
+            refused(validation, Outcome::PolicyDenied),
+        ));
     }
+    results.entry("H-LNK-5").or_default().push(check(
+        "delivery and challenge HTTP drivers reject every redirect before reading the body",
+        Network::check_response_status(http::StatusCode::OK).is_ok()
+            && (300..400).all(|status| {
+                http::StatusCode::from_u16(status).is_ok_and(|status| {
+                    Network::check_response_status(status)
+                        .is_err_and(|e| e.kind == rtk_net::ErrorKind::Redirect)
+                })
+            }),
+    ));
     let mut registration = proposal("https://sink.invalid/hook").await?;
     let source = "https://sender.invalid/";
     let make_event = |text| {

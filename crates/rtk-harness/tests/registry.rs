@@ -37,6 +37,38 @@ fn standing_rehearsals_cover_the_crash_and_restore_axes_and_admission_rules() {
     let report = run_scenarios(17).unwrap();
     for (id, expected) in [
         (
+            "H-CNT-4",
+            &[
+                "500-agent",
+                "coalesce",
+                "typed overload",
+                "releases exactly one",
+            ][..],
+        ),
+        ("H-ADV-8", &["timed refusal", "reserved and unissued"][..]),
+        ("H-FED-3", &["complete idle", "untrusted content"][..]),
+        (
+            "H-REST-1",
+            &[
+                "link revocation",
+                "secret revocation",
+                "webhook removal",
+                "bridge detachment",
+                "replaced controller",
+                "lost authority",
+            ][..],
+        ),
+        (
+            "H-REST-6",
+            &["synchronous promotion", "asynchronous loss"][..],
+        ),
+        ("H-REST-7", &["deposed writer", "same-lease writers"][..]),
+        (
+            "H-LNK-5",
+            &["mixed DNS", "origin challenge", "every redirect"][..],
+        ),
+        ("H-EFF-4", &["restored copies", "backup limits"][..]),
+        (
             "H-LNK-8",
             &[
                 "requires operated custody",
