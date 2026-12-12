@@ -38,24 +38,11 @@ Source review: `.git/verify-final-c-delivery.md`.
 - **V4** (`derivatives.rs`, citation escaping): assert the exact citation for `PrincipalId::from_bytes([0xff; 16])`, whose encoded ID contains digits, and assert the generated escape for a backslash; this pins digit pass-through and backslash encoding.
 - **V6** (`derivatives.rs`, citation handle contract): document that the identity layer supplies a PRECIS-validated handle, or explicitly escape the invisible Hangul fillers U+115F, U+1160, U+3164 and U+FFA0 that `is_alphanumeric()` currently passes through.
 
-## rtk-harness
-
-Source review: `.git/verify-final-c-labels.md`.
-
-- **N4** (`tests/coverage.rs`, evidence derivation): assert that every observed capability has `EvidenceStatus::Rehearsed` and that `manifest.validate()` fails only because the manifest is not signed, pinning the result kind and outcome as well as pair coverage.
-
 ## rtk-net
 
 Source review: `.git/verify-final-c-ipc-net.md` (joint rtk-ipc/rtk-net verification).
 
 - **N1** (`http2.rs`, excluding preface bytes from application progress): removing `suppress_application_writes()` survives the suite. No production fix is required; retain this as an accepted coverage gap, or simplify by removing `track_writes`, `suppress_application_writes` and the corresponding README claim while retaining `mark_application_write`. Do not introduce a racy reset-after-TLS test.
-
-## rtk-explain
-
-Source review: `.git/verify-final-w3-rtk-explain.md`.
-
-- **R2-1** (`consent.rs`, standing-allowance history): make `list` return a `Result` and reject history for another principal, versions not strictly increasing, or versions at or above the current manifest with `malformed`; add a test for each rejection so an incorrectly ordered history cannot silently understate allowance age.
-- **R2-2 — HIGH PRIORITY** (`preflight.rs`, approval composition): dropping `!requirement.human_required` from the early return at the review's line 677 still passes the suite and would allow a ceremony-only operation. Register an operation with `approval_required=false`, `ceremony_required=true` and no approval input, and assert `Refused(CeremonyRequired)`. Also change the supplied approval context's `op` and `args` after signing and assert that the action's binding still governs, and pin `Unknown` against `Deferred` in the decision-lattice test.
 
 ## rtk-api
 
@@ -94,7 +81,6 @@ Source review: `.git/verify-final-c-store.md` (r2). These are the accepted N9–
 Source reviews: `.git/review-c-labels.md` and `.git/review-c-ipc-net.md`, “Wave-3 adaptations at merge”.
 
 - **Disclosure receipts** (`machine.rs`, `serving.rs` and the creation driver): carry the `LinkId` alongside each disclosure intent, bind authorization with `AuthorizedIntent::for_exported_object(ExportedObjectId::Link(link))`, and restore it with `replay_for_exported_object`; otherwise `DisclosureLedger::observe` cannot record the emitted `LinkRedeemed` receipt and returns `not-found`.
-- **HTTPS origins** (`machine.rs`): check `Protocol::Https` wherever an HTTPS-only origin is intended. `Destination::parse` and `Origin::parse` also accept `smtp://` and `imap://` (as well as the previously accepted non-HTTPS schemes).
 
 ## rtk-authority
 
