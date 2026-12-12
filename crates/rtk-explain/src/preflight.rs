@@ -896,6 +896,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unknown_overrides_a_deferral_in_either_order() {
+        let unknown = Decision::Unknown(NotEvaluatedReason::UnpublishedConsent);
+        let deferred = Decision::Deferred(Outcome::PolicyInputStale);
+        let mut decision = deferred.clone();
+        decision.include(&unknown);
+        assert_eq!(decision, unknown);
+        decision.include(&deferred);
+        assert_eq!(decision, unknown);
+    }
+
+    #[test]
     fn pending_decisions_override_placeholders_in_either_order() {
         let placeholder = Decision::Placeholder(Outcome::PolicyInputStale);
         for pending in [

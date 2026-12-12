@@ -462,6 +462,9 @@ fn approval_preflight_never_consumes_and_preserves_expiry_and_ceremony_refusals(
         separation: ControllerSeparation::Cc2,
         human: true,
     });
+    // The action binds the signed operation, regardless of a caller-supplied context.
+    input.context.op = "wrong.operation".into();
+    input.context.args = vec![7];
     a.approval = Some(input);
     let before = format!("{s:?}").into_bytes();
     assert_eq!(evaluate(&s, &a).decision, Decision::Allowed);
@@ -630,6 +633,41 @@ fn admission_checks_a_through_f_and_success_use_identity_evaluator() {
     assert_eq!(
         evaluate(&s, &a).decision,
         Decision::Unknown(NotEvaluatedReason::MissingAdmissionSnapshot)
+    );
+}
+
+#[test]
+fn a_ceremony_without_an_approval_threshold_still_requires_human_input() {
+    let mut s = snapshot();
+    let mut a = action();
+    a.operation = rtk_policy::OperationRequest::new("test.ceremony", vec![]);
+    a.operation.space = Some(SpaceId::from_bytes([1; 16]));
+    a.recipients.clear();
+    a.kind = ActionKind::Operation;
+    s.registry
+        .register(
+            rtk_policy::OperationDescriptor::new(
+                "test.ceremony",
+                "test/1",
+                [],
+                OpClass::Act,
+                EffectClass::E3,
+                E3Stance::AtMostOnce,
+                false,
+                true,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let report = evaluate(&s, &a);
+    assert_eq!(report.effect.approval_requirement.threshold, 0);
+    assert_eq!(
+        report.effect.approval,
+        Decision::Refused(Outcome::CeremonyRequired)
+    );
+    assert_eq!(
+        report.decision,
+        Decision::Refused(Outcome::CeremonyRequired)
     );
 }
 
