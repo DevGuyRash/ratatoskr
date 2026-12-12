@@ -28,6 +28,19 @@ The [canonical scenarios](tests/support/daemon.rs) use one broker. The [journal 
 
 The secret tests use provisioned policies, a confirming device and controlled services for successful uses. They also check refusal on an unconfined installation and refusal of relay without authenticated recipient custody. The gateway tests check authorized plaintext and scan broker storage and captures for a canary. Those scans cover the exercised paths only.
 
-The [workloads](tests/support/workloads.rs) run on both stores. W1 checks ordered delivery to a small fleet. W2 checks catch-up under queue pressure. W3 checks churn, stale epochs and retries. W4 checks coalesced wake grants. W5 checks journal recovery and deduplication after a broker kill. The [PRD §15.3](../../context/PRD.md) capacity targets require separate measurements on named release hardware.
+The [workloads](tests/support/workloads.rs) run on both stores. W1 checks ordered delivery to a small fleet. W2 checks catch-up under queue pressure. W3 checks churn, stale epochs and retries. W4 checks coalesced wake grants. W5 checks journal recovery and deduplication after a broker kill. It also measures attempt and authority acknowledgments on an established connection. The [PRD §15.3](../../context/PRD.md) capacity targets require separate measurements on named release hardware.
 
 Outstanding release evidence includes W6 mixed delivery with failing sinks, W7 replicated PostgreSQL failover, W8 custodian throughput, the full reader and bridge matrices, independent protocol interoperability, operational drills and cross-platform runs. The [feature map](../../docs/feature-map-b.md) records the acceptance criteria. A passing local suite establishes only the scenarios it ran.
+
+## Local W5 measurements
+
+The December 12, 2026 run of `cargo test --locked -p rtk-e2e --test scenarios -- --test-threads=2` ran 24 tests on Linux x86-64 with an AMD Ryzen 9 3900X, Rust 1.98.1, an unoptimized build with debug symbols disabled, and concurrent build and test work. The broker and clients shared the host. Each row measures 100 successful, consecutive, non-deduplicated acknowledgments in milliseconds. Attempts alternate E3 and E2. Authority writes revoke a different test device each time. Timings include the client round trip and acknowledgment decoding. Setup, connection establishment and claim issuance occur outside the measured interval.
+
+| Store | Acknowledgment | p50 | p99 | Maximum |
+|---|---|---:|---:|---:|
+| SQLite | Attempt | 3.626 | 5.349 | 5.875 |
+| SQLite | Authority | 2.161 | 3.368 | 3.420 |
+| PostgreSQL 18 | Attempt | 20.857 | 26.699 | 29.031 |
+| PostgreSQL 18 | Authority | 12.012 | 16.031 | 18.377 |
+
+The [workload](tests/support/workloads.rs) prints nearest-rank percentiles on each run. These figures describe one local workload. Release capacity and deployment-specific p99 targets still require measurements on the chosen hardware and journal topology.
