@@ -5,7 +5,7 @@ use super::{
     support::{self, Daemon, completed},
 };
 use rtk_api::{dto::Reply, dto::*, ops};
-use rtk_crypto::{KeyClass, KeyStore, SeededRng, SigningKey};
+use rtk_crypto::{KeyClass, SeededRng, SigningKey};
 use rtk_gateway::{
     Declaration,
     launch::{GatewayConfig, TrustConfig},
@@ -16,6 +16,7 @@ use rtk_types::{DelegateClass, DeviceId, DurationMs, KeyCustody, PrincipalId};
 use std::os::unix::fs::PermissionsExt;
 
 async fn gateway_management(backend: Backend) {
+    support::binary("rtk-broker", "rtk-broker").await;
     support::binary("rtk-gateway", "rtk-gateway").await;
     let mut env = Env::new(backend).await.expect("PostgreSQL is required");
     let mut pki = sdk::system_pki();
@@ -89,17 +90,6 @@ async fn gateway_management(backend: Backend) {
         )
         .await
         .unwrap();
-    let core_identity = Identity {
-        principal: member.principal,
-        device: member.device,
-        key: member
-            .keystore
-            .signing_key(rtk_sdk::DEVICE_KEY)
-            .unwrap()
-            .unwrap(),
-        certificate: identity.certificate.clone(),
-        credential: identity.credential.clone(),
-    };
     rtk_identity::verify_principal_credential(
         &identity.credential,
         &pki.authority_cert,
@@ -122,21 +112,7 @@ async fn gateway_management(backend: Backend) {
         entry.entry.devices,
         vec![identity.certificate.statement.clone()]
     );
-    let mut raw = Client::connect(address, &env.ca, &core_identity).await;
-    let frame = raw
-        .call(&rtk_broker::wire::SpaceCreate {
-            space,
-            epoch: 0,
-            policy: rtk_broker::SpacePolicy::new_private(member.principal),
-        })
-        .await;
-    assert!(
-        !frame.is::<rtk_proto::Refused>(),
-        "{:?}",
-        frame.open::<rtk_proto::Refused>()
-    );
-    raw.close().await;
-    let client = BrokerClient::start_gateway(
+    let client = BrokerClient::start_bootstrap(
         member.endpoint.clone(),
         rtk_sdk::WssConnector::new(
             sdk::loopback_network(&env.ca, pki.clock.clone(), &[address.port()]),
@@ -145,6 +121,8 @@ async fn gateway_management(backend: Backend) {
         ),
     );
     client.connected(WAIT).await.unwrap();
+    member.endpoint.publish_space(&client, space).await.unwrap();
+    client.flush();
     let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
     let consent = member
         .endpoint

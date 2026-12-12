@@ -275,31 +275,6 @@ async fn scenario(mut env: Env) {
         .create_space(template, SpaceKind::Group)
         .await
         .unwrap();
-    let core_identity = common::Identity {
-        principal: member.principal,
-        device: member.device,
-        key: member
-            .keystore
-            .signing_key(rtk_sdk::DEVICE_KEY)
-            .unwrap()
-            .unwrap(),
-        certificate: identity.certificate.clone(),
-        credential: identity.credential.clone(),
-    };
-    let mut raw = common::Client::connect(broker.addr, &env.ca, &core_identity).await;
-    let frame = raw
-        .call(&rtk_broker::wire::SpaceCreate {
-            space,
-            epoch: 0,
-            policy: rtk_broker::SpacePolicy::new_private(member.principal),
-        })
-        .await;
-    assert!(
-        !frame.is::<rtk_proto::Refused>(),
-        "{:?}",
-        frame.open::<rtk_proto::Refused>()
-    );
-    raw.close().await;
     let connector = || {
         rtk_sdk::WssConnector::new(
             sdk::loopback_network(&env.ca, pki.clock.clone(), &[broker.addr.port()]),
@@ -307,12 +282,14 @@ async fn scenario(mut env: Env) {
             rtk_net::Limits::default(),
         )
     };
-    let client = BrokerClient::start_gateway(member.endpoint.clone(), connector());
+    let client = BrokerClient::start_bootstrap(member.endpoint.clone(), connector());
     assert_eq!(pki.broker.verifying_key(), broker.key);
     client
         .connected(WAIT)
         .await
         .unwrap_or_else(|e| panic!("broker session {e}; {:?}", *client.status().borrow()));
+    member.endpoint.publish_space(&client, space).await.unwrap();
+    client.flush();
     let export = member
         .endpoint
         .publish_authority(
@@ -1372,10 +1349,11 @@ async fn scenario(mut env: Env) {
         serde_json::to_value(work).unwrap(),
         "{a2a}"
     );
+    // The default broker accepts custom leases up to ten minutes.
     let wrong_lease = http(
         &network,
         format!("{origin}/v1/operations/claim"),
-        Some(serde_json::json!({"space":space,"request":work,"generation":1,"lease":1000})),
+        Some(serde_json::json!({"space":space,"request":work,"generation":1,"lease":600001})),
         Some(&authorization),
         Some((&key, &key_id, "wrong-lease")),
     )
@@ -1387,7 +1365,7 @@ async fn scenario(mut env: Env) {
     let no_claim = http(
         &network,
         format!("{origin}/v1/operations/claim"),
-        Some(serde_json::json!({"space":space,"request":work,"generation":1,"lease":600000})),
+        Some(serde_json::json!({"space":space,"request":work,"generation":1,"lease":240000})),
         Some(&no_claim_header),
         Some((&key, &key_id, "no-claim-right")),
     )
@@ -1399,7 +1377,7 @@ async fn scenario(mut env: Env) {
     let claim = http(
         &network,
         format!("{origin}/v1/operations/claim"),
-        Some(serde_json::json!({"space":space,"request":work,"generation":1,"lease":600000})),
+        Some(serde_json::json!({"space":space,"request":work,"generation":1,"lease":240000})),
         Some(&authorization),
         Some((&key, &key_id, "claim-1")),
     )
