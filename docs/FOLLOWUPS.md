@@ -29,15 +29,6 @@ Source review: `.git/verify-final-c-ipc-net.md` (joint rtk-ipc/rtk-net verificat
 
 - **N1** (`http2.rs`, excluding preface bytes from application progress): removing `suppress_application_writes()` survives the suite. No production fix is required; retain this as an accepted coverage gap, or simplify by removing `track_writes`, `suppress_application_writes` and the corresponding README claim while retaining `mark_application_write`. Do not introduce a racy reset-after-TLS test.
 
-## rtk-api
-
-Source review: `.git/verify-final-w3-rtk-api.md`. I1 was addressed during integration with parsed JSON comparisons and recursively key-sorted digests.
-
-- **R1** (`README.md`, decoder/schema contract): document that the decoder accepts a superset of the published schemas and that the schemas define the contract; the remaining positional-struct, unit-variant-object and omitted-retention-ceiling encodings predate the fix round. If strict equality is later required, use a cached generated-schema validator before typed decoding while preserving exact bound outcomes.
-- **T1** (`tests/secret_policy.rs`, request envelope): add an unknown envelope member and a duplicate `operation` to `dispatch_envelopes_require_objects_and_operation_strings`, asserting refusal through both `Request::from_json` and ordinary serde decoding.
-- **T2** (`tests/dtos.rs`, preflight decoder): loop over all ten supported operations from the request corpus, asserting the expected variant through decode/re-encode equality, and refuse an eleventh operation.
-- **T3** (`tests/schemas.rs`, integer bounds): walk OpenAPI, every MCP input schema and every standalone request/response schema, asserting that every integer node has both `minimum` and `maximum` so a future unsupported integer width cannot become unbounded silently.
-
 ## rtk-secrets
 
 Source review: `.git/verify-final-w3-rtk-secrets.md` (r3), with the surviving-mutant definitions in `.git/verify-final-w3-rtk-secrets-mutants.py` and explanations in `.git/verify-final-w3-rtk-secrets-r1.md`.

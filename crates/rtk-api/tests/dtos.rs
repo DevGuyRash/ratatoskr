@@ -342,3 +342,32 @@ fn link_requests_and_views_of_the_earlier_layout_still_decode() {
             .contains("passphrase_transfer")
     );
 }
+
+#[test]
+fn preflight_preserves_each_supported_operation_and_its_arguments() {
+    let requests: serde_json::Value =
+        serde_json::from_str(include_str!("golden/requests.json")).unwrap();
+    for operation in [
+        "message.send",
+        "link.create",
+        "webhook.register",
+        "bridge.attach",
+        "notify.add",
+        "secret.put",
+        "secret.use",
+        "space.create",
+        "template.apply",
+        "request.submit",
+    ] {
+        let mut expected = json!({"operation": operation, "arguments": requests[operation]});
+        let action: PreflightAction = serde_json::from_value(expected.clone()).unwrap();
+        if operation == "request.submit" {
+            // The legacy fixture omits the optional §8.4 evidence flag.
+            expected["arguments"]["independently_reproducible_evidence"] = json!(false);
+        }
+        assert_eq!(json!(action), expected, "{operation}");
+    }
+    let unsupported = json!({"operation": "daemon.status", "arguments": requests["daemon.status"]});
+    assert!(serde_json::from_value::<Request>(unsupported.clone()).is_ok());
+    assert!(serde_json::from_value::<PreflightAction>(unsupported).is_err());
+}
