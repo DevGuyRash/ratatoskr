@@ -231,13 +231,7 @@ impl Endpoint {
     /// Create the signed invitation that a controller sends back to the requester.
     pub async fn approve_join_request(&self, request: RequestId) -> Result<JoinHandoff> {
         self.run(move |ctx| {
-            let pending: PendingJoinRequest = ctx
-                .tx
-                .get(kind::JOIN_REQUEST, request.as_bytes())?
-                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            if pending.expires <= ctx.now {
-                return Err(SdkError::Outcome(Outcome::NotAdmitted));
-            }
+            let pending = pending_request(ctx, request)?;
             let invitation = crate::space::invite_requested(
                 ctx,
                 pending.space,

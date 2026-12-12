@@ -114,6 +114,15 @@ async fn exercise_request(template: SpaceTemplate) {
         assert_eq!(
             alice
                 .endpoint
+                .queue_join_decision(request, true)
+                .await
+                .unwrap_err()
+                .outcome(),
+            rtk_types::Outcome::PolicyDenied
+        );
+        assert_eq!(
+            alice
+                .endpoint
                 .approve_join_request(request)
                 .await
                 .err()

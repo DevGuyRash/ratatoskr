@@ -3,7 +3,8 @@
 //! commit that adds a leaf is merged, and the locked direct and note-to-self spaces.
 //!
 //! The join flow, in its enforced order (§4.3, spec 02 §4.1):
-//! 1. a member holding `invite` signs an [`Invitation`] naming the space, its policy and label;
+//! 1. a member signs an [`Invitation`] naming the space, its policy and label. Direct invitations
+//!    require `invite`. Community requests require `admit`. Other requests accept either right.
 //! 2. the invitee's endpoint evaluates its consent manifest; on `allow` it generates a
 //!    KeyPackage and signs a join-consent bound to it ([`JoinOffer`]);
 //! 3. the committer verifies the consent and runs checks (a)–(f) before OpenMLS derives any
