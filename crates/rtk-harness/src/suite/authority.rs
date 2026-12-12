@@ -89,6 +89,96 @@ pub(super) fn run(
                     == Some(AuthorityConjunct::TokenOrGrantScope),
         ));
     }
+    use rtk_policy::{AuthorizationDecision, BrokerConsentFilter, ConsentWorld, RuleRef};
+    use rtk_proto::{
+        ConsentAction, ConsentDecision, ConsentManifest, ConsentRule, ConsentScope, ConsentSubject,
+    };
+    let action = ConsentAction::Dispatch;
+    let mut manifest = ConsentManifest {
+        principal: p(2),
+        version: 1,
+        base_version: None,
+        issued_at: now,
+        rules: vec![ConsentRule::new(
+            ConsentSubject::Anyone,
+            action,
+            ConsentDecision::Allow,
+            None,
+            ConsentScope::Global,
+            Some(now.saturating_add(DurationMs::from_hours(1))),
+            false,
+            None,
+            None,
+        )?],
+    };
+    let filter = BrokerConsentFilter::issue(
+        &manifest,
+        &manifest.rules.iter().map(RuleRef::from_rule).collect(),
+        &issuer,
+        now,
+        "broker",
+        holder,
+        None,
+        rng,
+    )?;
+    let world = ConsentWorld {
+        sender: Some(p(1)),
+        operation: Some("send".into()),
+        ..Default::default()
+    };
+    let permitted = |time, head| filter.permits(time, action, WakeLevel::None, &world, &[], head);
+    let admitted = effective_authority(&input);
+    manifest.base_version = Some(1);
+    manifest.version = 2;
+    manifest.rules = vec![ConsentRule::new(
+        ConsentSubject::Anyone,
+        action,
+        ConsentDecision::Deny,
+        None,
+        ConsentScope::Global,
+        None,
+        false,
+        None,
+        None,
+    )?];
+    let tightened = rtk_policy::evaluate_private_consent(
+        now,
+        Some(&manifest),
+        action,
+        &world,
+        rtk_proto::PrincipalKind::Human,
+        None,
+    );
+    let current = effective_authority(&AuthorityInput {
+        consent: Some(&tightened),
+        ..input
+    });
+    let checks = results.entry("H-RACE-5").or_default();
+    checks.push(check(
+        "broker admitted the old consent before tightening",
+        filter.applies_at(now, action) && permitted(now, now)? && admitted.allowed,
+    ));
+    for (name, decision) in [
+        (
+            "broker first",
+            AuthorizationDecision::stricter(admitted.clone(), current.clone()),
+        ),
+        (
+            "endpoint first",
+            AuthorizationDecision::stricter(current, admitted),
+        ),
+    ] {
+        checks.push(check(
+            name,
+            !decision.allowed
+                && decision.denied_by == Some(AuthorityConjunct::RecipientConsent)
+                && decision.outcome == Some(Outcome::DeclinedByRecipientPolicy),
+        ));
+    }
+    checks.push(check(
+        "a stale consent filter revocation head cannot authorize dispatch",
+        permitted(deadline, now)? && refused(permitted(fast.now(), now), Outcome::PolicyInputStale),
+    ));
     let skew = results.entry("H-CNT-3").or_default();
     skew.push(check(
         "only the slow clock still accepts the cached token",

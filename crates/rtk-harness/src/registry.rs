@@ -228,7 +228,7 @@ fn missing(id: &str) -> &'static [&'static str] {
         "H-SEC-11" => &[
             "Actual webhook, bridge, notify, links, bundles and explain renderers are unavailable",
         ],
-        "H-RPL-17" | "H-LNK-2" => &[],
+        "H-RPL-17" | "H-LNK-2" | "H-RACE-5" => &[],
         "H-OFF-3" | "H-SEC-9" => &[],
         "H-FED-1" => &["Broker federation coordinator succession integration"],
         "H-FED-2" => &["Extension hot-swap and HostGateway effect-journal integration"],

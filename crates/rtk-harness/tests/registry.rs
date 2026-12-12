@@ -119,7 +119,7 @@ fn merged_retention_and_approval_machines_execute_their_standing_regressions() {
             "H-LNK-4", "H-RPL-7", "H-RPL-13", "H-SEC-1", "H-REST-4", "H-RPL-14", "H-RPL-15",
             "H-CNT-3", "H-RACE-3", "H-RACE-9", "H-RPL-11", "H-OFF-3", "H-SEC-9", "H-LNK-1",
             "H-RACE-6", "H-RACE-2", "H-EFF-5", "H-RCH-2", "H-LNK-6", "H-LNK-9", "H-RACE-7",
-            "H-SEC-8",
+            "H-SEC-8", "H-RPL-17", "H-LNK-2", "H-RACE-5",
         ] {
             let result = report.iter().find(|r| r.id == id).unwrap();
             assert_eq!(
