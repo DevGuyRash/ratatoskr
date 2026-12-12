@@ -7,7 +7,7 @@ use rtk_links::{
     pages,
     serving::GatewayRead,
 };
-use rtk_proto::{Admitter, DeviceCertificate};
+use rtk_proto::{Admitter, DeviceCertificate, EvidenceEvent};
 use rtk_types::{ClientClass, KeyCustody};
 use zeroize::Zeroizing;
 

@@ -83,6 +83,7 @@ async fn h2_absolute_deadline_closes_a_stalled_response_with_ambiguous_outcome()
         assert!(!matches!(conn.accept().await, Some(Ok(_))));
     };
     let client = async {
+        let progress = SendProgress::default();
         let error = net
             .send_http2(
                 HttpRequest::new(Method::GET, target, Zeroizing::new(Vec::new())),
@@ -90,7 +91,7 @@ async fn h2_absolute_deadline_closes_a_stalled_response_with_ambiguous_outcome()
                     absolute: rtk_types::DurationMs::from_secs(1),
                     ..Limits::default()
                 },
-                SendProgress::default(),
+                progress.clone(),
             )
             .await
             .err()
@@ -98,6 +99,8 @@ async fn h2_absolute_deadline_closes_a_stalled_response_with_ambiguous_outcome()
         assert_eq!(error.kind, ErrorKind::Deadline);
         assert_eq!(error.outcome().to_string(), "outcome-unknown");
         assert!(error.first_byte_written);
+        assert!(progress.first_byte_written());
+        assert_eq!(progress.response_status(), None);
     };
     tokio::time::timeout(Duration::from_secs(10), async {
         tokio::join!(server, client);
@@ -346,11 +349,12 @@ async fn h2_requires_alpn_and_validated_dns_before_sending() {
         assert!(bytes.is_empty());
     };
     let client = async {
+        let progress = SendProgress::default();
         let error = net
             .send_http2(
                 HttpRequest::new(Method::GET, target.clone(), Zeroizing::new(Vec::new())),
                 Limits::default(),
-                SendProgress::default(),
+                progress.clone(),
             )
             .await
             .err()
@@ -358,6 +362,8 @@ async fn h2_requires_alpn_and_validated_dns_before_sending() {
         assert_eq!(error.kind, ErrorKind::Tls);
         assert!(error.is_pre_send());
         assert_eq!(error.outcome(), Outcome::TargetUnavailable);
+        assert!(!progress.first_byte_written());
+        assert_eq!(progress.response_status(), None);
     };
     tokio::time::timeout(Duration::from_secs(10), async {
         tokio::join!(server, client);
