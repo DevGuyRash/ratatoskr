@@ -18,6 +18,7 @@ mod relay;
 mod retention;
 mod secrecy;
 mod surfaces;
+mod swap;
 mod trust;
 mod webhooks;
 use rtk_labels::labels::{AdmissionPolicy, KtStatus, LabelInputs, OperatorStatementEffects};
@@ -598,6 +599,7 @@ fn effect_cases(
         evidence_complete: true,
         broker_regressed: false,
     };
+    swap::run(results, rng, now, key, &checks)?;
     let make = || {
         EffectMachine::new(
             id,

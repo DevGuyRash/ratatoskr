@@ -201,7 +201,6 @@ fn missing(id: &str) -> &'static [&'static str] {
         | "H-RPL-16" | "H-RPL-17" | "H-LNK-1" | "H-LNK-2" | "H-LNK-3" | "H-LNK-4" | "H-LNK-6"
         | "H-LNK-9" | "H-OFF-3" | "H-APR-1" | "H-APR-2" | "H-APR-3" | "H-RCH-2" => &[],
         "H-LNK-8" | "H-LNK-10" | "H-CNT-2" | "H-FED-1" => &[],
-        "H-FED-2" => &["Extension hot-swap and HostGateway effect-journal integration"],
         "H-META-1" => &[
             "Full execution coverage awaits the explicitly listed unavailable owners; catalogue completeness is enforced by an integration test",
         ],
@@ -218,6 +217,7 @@ fn missing(id: &str) -> &'static [&'static str] {
         "H-OFF-1" | "H-OFF-2" | "H-OFF-4" => &[],
         "H-EFF-6" | "H-LNK-7" => &[],
         "H-SEC-10" | "H-SEC-11" | "H-SEC-2" | "H-SEC-4" | "H-SEC-5" | "H-SEC-6" | "H-SEC-7" => &[],
+        "H-FED-2" => &[],
         _ => &["Scenario coverage has not been assessed"],
     }
 }
