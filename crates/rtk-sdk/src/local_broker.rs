@@ -271,25 +271,7 @@ pub(crate) fn initial_policy(
         .get_mut("owner")
         .ok_or(Outcome::PolicyDenied)?
         .extend(crate::space::rights(&crate::space::LINK_RIGHTS));
-    policy.lock = match record.group.membership.clone() {
-        rtk_mls::MembershipLock::Unlocked => rtk_identity::MembershipLock::None,
-        rtk_mls::MembershipLock::Solo(principal) => rtk_identity::MembershipLock::Solo(principal),
-        rtk_mls::MembershipLock::Pair(first, second) => {
-            rtk_identity::MembershipLock::Pair { first, second }
-        }
-        rtk_mls::MembershipLock::BridgedPair {
-            bridge,
-            linked_principal: Some(linked),
-            counterpart,
-            ..
-        } => rtk_identity::MembershipLock::BridgedPair {
-            parties: [bridge, linked, counterpart].into(),
-        },
-        rtk_mls::MembershipLock::BridgedPair {
-            linked_principal: None,
-            ..
-        } => return Err(Outcome::UnsupportedForRecipient.into()),
-    };
+    policy.lock = crate::space::admission_lock(&record.group);
     // The initial notice precedes the first sealed admission-key distribution.
     // Publish a Listed card only after the current holders share its key (§13.9).
     if record.policy.policy.discoverability != rtk_types::Discoverability::Private {

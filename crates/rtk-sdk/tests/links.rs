@@ -54,6 +54,10 @@ impl World {
 }
 
 async fn world() -> World {
+    broker_world(PrincipalKind::Human, rtk_types::KeyCustody::PrincipalHeld).await
+}
+
+async fn broker_world(kind: PrincipalKind, custody: rtk_types::KeyCustody) -> World {
     let mut pki = common::system_pki();
     // The endpoint pins the broker's key: derive both from one seed.
     let mut seed = [0u8; 32];
@@ -65,7 +69,7 @@ async fn world() -> World {
     )
     .unwrap();
     pki.broker = SigningKey::generate(&mut SeededRng::from_seed(seed), KeyClass::Broker);
-    let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
+    let alice = Member::enroll_with_custody(&pki, 311, kind, pki.feeds(1), custody).await;
     let dir = tempfile::tempdir().unwrap();
     let ca = TestCa::new();
     let keys = BrokerKeys::from_seed(&[31; 32], "sdk-links-test").unwrap();
@@ -1245,6 +1249,65 @@ impl World {
             .await
             .unwrap()
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn broker_accepts_a_private_platform_only_pair_without_a_native_user_leaf() {
+    let world = broker_world(
+        PrincipalKind::Service,
+        rtk_types::KeyCustody::OperatedBy("bridge-operator".parse().unwrap()),
+    )
+    .await;
+    let endpoint = &world.alice.endpoint;
+    let counterpart = rtk_types::PrincipalId::from_bytes([42; 16]);
+    let kind = SpaceKind::BridgedPair {
+        bridge: world.alice.principal,
+        platform: "Example Chat".into(),
+        platform_user: "team/user".into(),
+        linked_principal: None,
+        counterpart,
+    };
+    let template = |t| world.pki.template(t);
+    assert_eq!(
+        endpoint
+            .create_space(template(SpaceTemplate::Community), kind.clone())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let space = endpoint
+        .create_space(template(SpaceTemplate::Team), kind.clone())
+        .await
+        .unwrap();
+    endpoint.publish_space(&world.client, space).await.unwrap();
+    world.client.register_endpoint_state().await.unwrap();
+    world.client.flush();
+    let info = endpoint.space_info(space).await.unwrap();
+    assert_eq!(info.kind, kind);
+    assert_eq!(info.discoverability, rtk_types::Discoverability::Private);
+    assert!(
+        info.label_text
+            .contains("The bridge operator and Example Chat read everything here.")
+    );
+    assert_eq!(
+        endpoint
+            .invite(space, counterpart)
+            .await
+            .unwrap()
+            .statement
+            .invitee,
+        counterpart
+    );
+    assert_eq!(
+        endpoint
+            .invite(space, rtk_types::PrincipalId::from_bytes([43; 16]))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    shutdown(world).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

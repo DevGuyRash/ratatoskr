@@ -1816,6 +1816,9 @@ pub(crate) fn plan_space(
         }
         _ => {}
     }
+    if kind != SpaceKind::Group && template.policy.discoverability != Discoverability::Private {
+        return Err(Outcome::PolicyDenied.into());
+    }
     if template.policy.confidentiality == Confidentiality::Transparent {
         // Broker-readable spaces need the broker's plaintext path, search and feeds.
         return Err(SdkError::Outcome(Outcome::CapabilityAbsent));
@@ -1864,6 +1867,7 @@ pub(crate) fn plan_space(
             if bridge != me
                 || bridge == counterpart
                 || linked_principal == Some(bridge)
+                || linked_principal == Some(counterpart)
                 || platform.is_empty()
                 || platform.len() > 128
                 || platform_user.is_empty()
@@ -2195,18 +2199,7 @@ fn invite_with_intent(
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    let locked_out = match &record.group.membership {
-        MembershipLock::Unlocked => false,
-        MembershipLock::Pair(p, q) => invitee != *p && invitee != *q,
-        MembershipLock::Solo(p) => invitee != *p,
-        MembershipLock::BridgedPair {
-            bridge,
-            linked_principal,
-            counterpart,
-            ..
-        } => invitee != *bridge && Some(invitee) != *linked_principal && invitee != *counterpart,
-    };
-    if locked_out {
+    if !admission_lock(&record.group).permits(invitee) {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
     let mut policy = record.policy.clone();
@@ -2671,7 +2664,7 @@ pub(crate) fn answer_airlock(
 }
 
 /// The admission lock in rtk-identity's terms.
-fn admission_lock(group: &GroupPolicy) -> AdmissionLock {
+pub(crate) fn admission_lock(group: &GroupPolicy) -> AdmissionLock {
     match &group.membership {
         MembershipLock::Unlocked => AdmissionLock::None,
         MembershipLock::Pair(first, second) => AdmissionLock::Pair {
