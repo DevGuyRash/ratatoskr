@@ -34,6 +34,28 @@ pub(super) async fn get(context: &DispatchContext, id: RegistrationId) -> Result
     Ok(entry)
 }
 
+pub(super) async fn remove(
+    context: &DispatchContext,
+    registration: RegistrationId,
+) -> Result<rtk_api::dto::Committed> {
+    let entry = get(context, registration).await?;
+    let client = context.endpoint()?.sequencer().await?;
+    let committed: rtk_broker::wire::WebhookRemoved = client
+        .request(
+            &rtk_broker::wire::WebhookRemove {
+                space: entry.message.space,
+                registration,
+            },
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .map_err(domain)?;
+    Ok(rtk_api::dto::Committed {
+        generation: committed.head.generation,
+        seq: rtk_types::Seq(committed.head.position),
+    })
+}
+
 pub(super) async fn list(
     runtime: &EndpointRuntime,
     request: &PageRequest,

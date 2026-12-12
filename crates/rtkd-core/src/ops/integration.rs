@@ -23,8 +23,11 @@ pub(super) async fn dispatch(
             let runtime = context.endpoint()?;
             crate::api::completed(operation, super::webhook::list(&runtime, &input).await?)
         }
+        Request::WebhookRemove(input) => crate::api::completed(
+            operation,
+            super::webhook::remove(&context, input.registration).await?,
+        ),
         Request::WebhookRegister(_)
-        | Request::WebhookRemove(_)
         | Request::WebhookVerify(_)
         | Request::WebhookRotate(_)
         | Request::WebhookRedrive(_) => {

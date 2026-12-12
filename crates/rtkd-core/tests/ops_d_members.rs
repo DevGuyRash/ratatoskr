@@ -1719,52 +1719,8 @@ async fn join_request_and_webhook_explanations_show_only_the_authorized_declared
         .receive_join_request(sealed)
         .await
         .unwrap();
-    let registration = rtk_types::RegistrationId::from_bytes([82; 16]);
-    let capability = team
-        .alice
-        .endpoint
-        .grant_capability(
-            team.space,
-            team.alice.endpoint.device_key(),
-            [Right::new("read").unwrap()].into(),
-            DurationMs::from_mins(20),
-        )
-        .await
-        .unwrap();
-    let declaration = rtk_webhooks::records::Declared {
-        registration: rtk_webhooks::registration::Config {
-            id: registration,
-            kind: rtk_webhooks::registration::Kind::MemberDelivery,
-            registrant: team.alice.principal,
-            device: team.alice.device,
-            space: team.space,
-            space_handle: "diagnostics fixture".into(),
-            sink_url: "https://example.org/member-delivery".into(),
-            sink_generation: Generation(1),
-            capability,
-            scope: rtk_webhooks::registration::EffectScope::Notify,
-            stance: rtk_webhooks::registration::Stance::AtMostOnce,
-            selector: "all".into(),
-            expires: team.pki.now().saturating_add(DurationMs::from_mins(20)),
-            signing_mode: rtk_webhooks::SigningMode::Ed25519,
-        },
-        approval_text: "ciphertext delivery to this device".into(),
-        internal_exception: None,
-    };
-    let id = team
-        .alice
-        .endpoint
-        .send(Compose::new(
-            team.space,
-            team.thread,
-            Payload::Control(rtk_proto::ControlPayload::Domain {
-                name: "webhook-declared".into(),
-                body: rtk_codec::to_vec(&declaration).unwrap(),
-            }),
-        ))
-        .await
-        .unwrap();
-    team.a.wait_accepted(id, WAIT).await.unwrap();
+    let declaration = publish_member_webhook(&team).await;
+    let registration = declaration.registration.id;
     let mut expired = declaration.clone();
     expired.registration.id = rtk_types::RegistrationId::from_bytes([83; 16]);
     expired.registration.expires = team.pki.now();
@@ -2105,4 +2061,128 @@ async fn approval_revoke_reports_whether_it_preceded_the_journal_commit_point() 
     close_broker_client(team.a).await;
     close_broker_client(team.b).await;
     close_broker_client(c).await;
+}
+
+async fn publish_member_webhook(team: &Team) -> rtk_webhooks::records::Declared {
+    let registration = rtk_types::RegistrationId::from_bytes([82; 16]);
+    let capability = team
+        .alice
+        .endpoint
+        .grant_capability(
+            team.space,
+            team.alice.endpoint.device_key(),
+            [Right::new("read").unwrap()].into(),
+            DurationMs::from_mins(20),
+        )
+        .await
+        .unwrap();
+    let declaration = rtk_webhooks::records::Declared {
+        registration: rtk_webhooks::registration::Config {
+            id: registration,
+            kind: rtk_webhooks::registration::Kind::MemberDelivery,
+            registrant: team.alice.principal,
+            device: team.alice.device,
+            space: team.space,
+            space_handle: "diagnostics fixture".into(),
+            sink_url: "https://example.org/member-delivery".into(),
+            sink_generation: Generation(1),
+            capability,
+            scope: rtk_webhooks::registration::EffectScope::Notify,
+            stance: rtk_webhooks::registration::Stance::AtMostOnce,
+            selector: "all".into(),
+            expires: team.pki.now().saturating_add(DurationMs::from_mins(20)),
+            signing_mode: rtk_webhooks::SigningMode::Ed25519,
+        },
+        approval_text: "ciphertext delivery to this device".into(),
+        internal_exception: None,
+    };
+    let id = team
+        .alice
+        .endpoint
+        .send(Compose::new(
+            team.space,
+            team.thread,
+            Payload::Control(rtk_proto::ControlPayload::Domain {
+                name: "webhook-declared".into(),
+                body: rtk_codec::to_vec(&declaration).unwrap(),
+            }),
+        ))
+        .await
+        .unwrap();
+    team.a.wait_accepted(id, WAIT).await.unwrap();
+    declaration
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn webhook_removal_checks_owner_and_kind_and_returns_the_durable_head() {
+    let team = Team::native().await;
+    let ServiceBroker::Native { broker, .. } = &team._broker else {
+        unreachable!()
+    };
+    let registration = publish_member_webhook(&team).await.registration.id;
+    let authority = broker.authority();
+    let kind = rtk_proto::RegistrationKind::Webhook;
+    let declared = authority
+        .declare_registration(team.space, registration, kind, team.alice.principal)
+        .await
+        .unwrap();
+    team.settle().await;
+    let (a, b) = team.sockets().await;
+    let lookup = RegistrationRequest { registration };
+    refused(
+        b.call::<ops::WebhookRemove>(&lookup).await,
+        Outcome::PolicyDenied,
+    );
+    let wrong_kind = team
+        .a
+        .request::<_, rtk_broker::wire::NotifyRemoved>(
+            &rtk_broker::wire::NotifyRemove {
+                space: team.space,
+                registration,
+            },
+            WAIT,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        rtk_types::HasOutcome::outcome(&wrong_kind),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(
+        authority
+            .registration_removed(team.space, registration)
+            .await
+            .unwrap(),
+        None
+    );
+    let committed = completed(a.call::<ops::WebhookRemove>(&lookup).await);
+    assert!(committed.seq.0 > declared.position);
+    assert_eq!(
+        authority
+            .registration_removed(team.space, registration)
+            .await
+            .unwrap(),
+        Some(kind)
+    );
+    let head = authority
+        .committed(rtk_proto::Scope::Space(team.space), committed.seq.0 - 1, 1)
+        .await
+        .unwrap();
+    assert_eq!(head[0].head.generation, committed.generation);
+    assert_eq!(head[0].head.position, committed.seq.0);
+    assert_eq!(
+        completed(a.call::<ops::WebhookRemove>(&lookup).await),
+        committed
+    );
+    assert_eq!(
+        completed(b.call::<ops::WebhookGet>(&lookup).await).state,
+        WebhookState::Removed
+    );
+    a.close().await;
+    b.close().await;
+    close_broker_client(team.a).await;
+    close_broker_client(team.b).await;
+    if let ServiceBroker::Native { broker, .. } = team._broker {
+        broker.shutdown().await;
+    }
 }

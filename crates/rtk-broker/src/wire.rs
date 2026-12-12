@@ -150,6 +150,8 @@ pub mod ops {
     /// [`BlobDelete`](crate::blob::BlobDelete).
     pub const BLOB_DELETE: &str = "blob.delete";
     pub const NOTIFY_DECLARE: &str = "authority.notify-declare";
+    pub const WEBHOOK_REMOVE: &str = "authority.webhook-remove";
+    pub const WEBHOOK_REMOVED: &str = "authority.webhook-removed";
     pub const NOTIFY_REMOVE: &str = "authority.notify-remove";
     pub const NOTIFY_GET: &str = "authority.notify-get";
     pub const NOTIFY_STATUS: &str = "authority.notify-status";
@@ -793,6 +795,19 @@ pub struct GrantFence {
     pub applied: Seq,
 }
 frame_body!(GrantFence, AUTHORITY_CAP, ops::GRANT_FENCE);
+
+/// §17.3. Only the principal recorded in the authority journal can remove its webhook.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebhookRemove {
+    pub space: SpaceId,
+    pub registration: rtk_types::RegistrationId,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebhookRemoved {
+    pub head: rtk_proto::JournalHead,
+}
+frame_body!(WebhookRemove, AUTHORITY_CAP, ops::WEBHOOK_REMOVE);
+frame_body!(WebhookRemoved, AUTHORITY_CAP, ops::WEBHOOK_REMOVED);
 
 /// Bind the authenticated recipient to its notify registration before publication.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

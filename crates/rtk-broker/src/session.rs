@@ -2085,29 +2085,28 @@ where
             let value = crate::gateway::diagnostic(shared, input.space, input.link).await?;
             Ok(vec![Frame::wrap(0, &value)?])
         }
-        (AUTHORITY_CAP, wire::ops::NOTIFY_REMOVE) => {
-            let input: wire::NotifyRemove = frame.open()?;
-            member_of(shared, &caller, input.space).await?;
+        (AUTHORITY_CAP, wire::ops::NOTIFY_REMOVE | wire::ops::WEBHOOK_REMOVE) => {
+            use rtk_proto::RegistrationKind;
+            let (space, registration, kind) = if op == wire::ops::WEBHOOK_REMOVE {
+                let input: wire::WebhookRemove = frame.open()?;
+                (input.space, input.registration, RegistrationKind::Webhook)
+            } else {
+                let input: wire::NotifyRemove = frame.open()?;
+                (input.space, input.registration, RegistrationKind::Notify)
+            };
+            member_of(shared, &caller, space).await?;
             let authority = crate::context::authority(shared);
-            match authority
-                .registration_owner(input.space, input.registration)
-                .await?
-            {
-                Some((owner, rtk_proto::RegistrationKind::Notify)) if owner == caller.principal => {
-                }
+            match authority.registration_owner(space, registration).await? {
+                Some(owner) if owner == (caller.principal, kind) => {}
                 Some(_) => return Err(BrokerError::refused(Outcome::PolicyDenied)),
                 None => return Err(BrokerError::not_found()),
             }
             let ack = authority
-                .remove_registration(
-                    input.space,
-                    input.registration,
-                    rtk_proto::RegistrationKind::Notify,
-                )
+                .remove_registration(space, registration, kind)
                 .await?;
             let committed = authority
                 .committed(
-                    rtk_proto::Scope::Space(input.space),
+                    rtk_proto::Scope::Space(space),
                     ack.position.saturating_sub(1),
                     1,
                 )
@@ -2118,7 +2117,11 @@ where
                 .filter(|entry| entry.head.position == ack.position)
                 .ok_or_else(|| BrokerError::refused(Outcome::JournalUnavailable))?
                 .head;
-            Ok(vec![Frame::wrap(0, &wire::NotifyRemoved { head })?])
+            Ok(vec![if kind == RegistrationKind::Webhook {
+                Frame::wrap(0, &wire::WebhookRemoved { head })?
+            } else {
+                Frame::wrap(0, &wire::NotifyRemoved { head })?
+            }])
         }
         (AUTHORITY_CAP, wire::ops::NOTIFY_GET) => {
             let input: wire::NotifyGet = frame.open()?;
@@ -2432,6 +2435,9 @@ where
             frame.open::<wire::NotifyDeclare>().ok()?.space
         }
         (AUTHORITY_CAP, wire::ops::GRANT_FENCE) => frame.open::<wire::GrantFence>().ok()?.space,
+        (AUTHORITY_CAP, wire::ops::WEBHOOK_REMOVE) => {
+            frame.open::<wire::WebhookRemove>().ok()?.space
+        }
         (AUTHORITY_CAP, wire::ops::NOTIFY_REMOVE) => frame.open::<wire::NotifyRemove>().ok()?.space,
         (AUTHORITY_CAP, wire::ops::NOTIFY_GET) => frame.open::<wire::NotifyGet>().ok()?.space,
         (AUTHORITY_CAP, wire::ops::AUTHORITY_HEADS) => {
