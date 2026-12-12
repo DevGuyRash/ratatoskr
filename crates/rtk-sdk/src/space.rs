@@ -14,7 +14,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rtk_crypto::{KeyClass, StatementClass};
-use rtk_identity::{AdmissionRequest, EndpointAdmissionPolicy, MembershipLock as AdmissionLock};
+use rtk_identity::{
+    AdmissionRequest, AdmissionRight, EndpointAdmissionPolicy, MembershipLock as AdmissionLock,
+};
 use rtk_mls::{CommitSummary, Group, GroupPolicy, KeyPackage, MembershipLock};
 use rtk_policy::{
     CapabilityIssuer, CapabilityRoot, Right, SpaceTemplate, TemplateDocument, TemplatePolicy,
@@ -221,6 +223,44 @@ impl<'de> Deserialize<'de> for SpacePolicy {
 }
 
 impl SpacePolicy {
+    // §6.15 narrows §13.2 for Community requests. A direct invitation still needs invite.
+    fn invitation_right(&self, principal: PrincipalId, requested: bool) -> Result<AdmissionRight> {
+        if (!requested || self.template != SpaceTemplate::Community)
+            && self.holds(principal, "invite")
+        {
+            return Ok(AdmissionRight::Invite);
+        }
+        if requested && self.holds(principal, "admit") {
+            return Ok(AdmissionRight::Admit);
+        }
+        Err(Outcome::PolicyDenied.into())
+    }
+
+    // Count new principals on template rights once across all devices and the entire commit.
+    // An explicit sequenced rights assignment takes a member off the default newcomer policy.
+    fn check_newcomers(
+        &self,
+        current: impl Iterator<Item = PrincipalId>,
+        added: impl Iterator<Item = PrincipalId>,
+    ) -> Result<()> {
+        let Some(limit) = self.policy.probationary_member_limit else {
+            return Ok(());
+        };
+        let newcomer = |p: &PrincipalId| {
+            *p != self.creator
+                && !self.authority.get(p).is_some_and(|a| {
+                    !a.statement.rules.revoked && a.statement.rules.rights.is_some()
+                })
+        };
+        let mut members: BTreeSet<_> = current.filter(newcomer).collect();
+        for principal in added.filter(newcomer) {
+            if members.insert(principal) && members.len() > limit as usize {
+                return Err(Outcome::PolicyDenied.into());
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn envelope(&self) -> Result<rtk_retention::policy::Envelope> {
         Ok(rtk_retention::policy::Envelope {
             retention: RetentionClass::new(self.retention_floor, self.retention_ceiling)
@@ -317,6 +357,9 @@ pub(crate) fn expected_rights(policy: &SpacePolicy, principal: PrincipalId) -> B
         return rights(&[MEMBER_RIGHTS, &["invite", "admit"]].concat());
     }
     let mut names: Vec<&str> = MEMBER_RIGHTS.to_vec();
+    if policy.policy.community_reporting {
+        names.push("report");
+    }
     if principal == policy.creator {
         names.extend_from_slice(OWNER_RIGHTS);
         names.extend_from_slice(&LINK_RIGHTS);
@@ -1777,11 +1820,7 @@ pub(crate) fn plan_space(
         // Broker-readable spaces need the broker's plaintext path, search and feeds.
         return Err(SdkError::Outcome(Outcome::CapabilityAbsent));
     }
-    if template.policy.discoverability == Discoverability::Listed
-        || template.policy.join_mode != rtk_proto::JoinMode::InviteOnly
-    {
-        // A listed space needs the broker's directory, its card and the request-to-join flow
-        // (§13.1, §13.9), which this build does not have.
+    if template.policy.join_mode == rtk_proto::JoinMode::AutoAdmit {
         return Err(SdkError::Outcome(Outcome::CapabilityAbsent));
     }
     // A content audit is declared before anyone joins (§8.9); only a general space has one.
@@ -2145,11 +2184,7 @@ fn invite_with_intent(
     let me = identity.certificate.statement.principal;
     let record = load(ctx.tx, space)?;
     require_sendable(&record)?;
-    if !record.policy.holds(me, "invite")
-        && !(join_intent.is_some() && record.policy.holds(me, "admit"))
-    {
-        return Err(SdkError::Outcome(Outcome::PolicyDenied));
-    }
+    record.policy.invitation_right(me, join_intent.is_some())?;
     // `invite` and `admit` are withheld while this principal's recovery window is open (§4.6).
     crate::identity_journal::require_high_risk(ctx)?;
     if record
@@ -2259,6 +2294,9 @@ fn verify_invitation_signature(ctx: &Ctx<'_>, invitation: &Signed<Invitation>) -
         &statement.policy,
         &statement.policy_statement,
     )?;
+    if !crate::join::owner_matches(ctx, statement.space, statement.policy.creator)? {
+        return Err(Outcome::PolicyDenied.into());
+    }
     if let Some(intent) = &statement.join_intent {
         crate::join::verify_intent(
             ctx.tx,
@@ -2269,11 +2307,9 @@ fn verify_invitation_signature(ctx: &Ctx<'_>, invitation: &Signed<Invitation>) -
             statement.invitee,
         )?;
     }
-    if !statement.policy.holds(statement.inviter, "invite")
-        && !(statement.join_intent.is_some() && statement.policy.holds(statement.inviter, "admit"))
-    {
-        return Err(SdkError::Outcome(Outcome::PolicyDenied));
-    }
+    let right = statement
+        .policy
+        .invitation_right(statement.inviter, statement.join_intent.is_some())?;
     if statement.policy.kind == SpaceKind::Group {
         crate::posture::floor(
             ctx.tx,
@@ -2282,7 +2318,11 @@ fn verify_invitation_signature(ctx: &Ctx<'_>, invitation: &Signed<Invitation>) -
             &statement.policy.policy,
             statement.inviter,
             statement.inviter_device,
-            &rights(&["invite"]),
+            &rights(&[if right == AdmissionRight::Admit {
+                "admit"
+            } else {
+                "invite"
+            }]),
         )?;
     }
     Ok(())
@@ -2716,9 +2756,9 @@ pub(crate) fn check_admission(
     )?
     .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
     let right = match authorization.statement.right {
-        rtk_identity::AdmissionRight::Invite => "invite",
-        rtk_identity::AdmissionRight::Admit => "admit",
-        rtk_identity::AdmissionRight::AutoAdmit => return Err(Outcome::PolicyDenied.into()),
+        AdmissionRight::Invite => "invite",
+        AdmissionRight::Admit => "admit",
+        AdmissionRight::AutoAdmit => return Err(Outcome::PolicyDenied.into()),
     };
     if !record.policy.holds(committer.principal, right) {
         return Err(Outcome::PolicyDenied.into());
@@ -2800,7 +2840,10 @@ pub(crate) fn check_admission(
         &rtk_codec::to_vec(&(record.space, key_package_ref))?,
     )? {
         crate::join::verify_intent(tx, now, trust, &intent, record.space, candidate.principal)?;
-        if intent.statement.device != candidate.device {
+        if intent.statement.device != candidate.device
+            || (record.policy.template == SpaceTemplate::Community
+                && request.committer.statement.right != AdmissionRight::Admit)
+        {
             return Err(Outcome::PolicyDenied.into());
         }
         policy
@@ -2811,9 +2854,8 @@ pub(crate) fn check_admission(
     Ok(())
 }
 
-/// Project only locally authenticated rights and MLS membership into check (c). This SDK's
-/// admission flow uses invitations; it has no sealed approval or auto-admit decision to grant
-/// either other path, so those sets remain empty instead of trusting a committer's claim.
+/// Project locally authenticated rights and MLS membership into check (c). Only a verified
+/// signed join intent in check_admission adds an approval for a particular KeyPackage.
 fn admission_policy(record: &SpaceRecord, roster: &[DeviceCertificate]) -> EndpointAdmissionPolicy {
     let holders = |right| {
         roster
@@ -2900,15 +2942,11 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, offer: JoinOffer) -> Result<PendingAdmiss
         return Err(SdkError::Outcome(Outcome::NotAdmitted));
     }
     offer.invitation.verify(&ctx.inner.keys().verifying_key())?;
-    let admission_right = if record.policy.holds(me.principal, "invite") {
-        rtk_identity::AdmissionRight::Invite
-    } else {
-        let intent = offer
-            .invitation
-            .statement
-            .join_intent
-            .as_ref()
-            .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
+    let requested = offer.invitation.statement.join_intent.as_ref();
+    let admission_right = record
+        .policy
+        .invitation_right(me.principal, requested.is_some())?;
+    if let Some(intent) = requested {
         crate::join::verify_intent(
             ctx.tx,
             ctx.now,
@@ -2917,13 +2955,10 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, offer: JoinOffer) -> Result<PendingAdmiss
             space,
             offer.certificate.statement.principal,
         )?;
-        if !record.policy.holds(me.principal, "admit")
-            || intent.statement.device != offer.certificate.statement.device
-        {
+        if intent.statement.device != offer.certificate.statement.device {
             return Err(Outcome::PolicyDenied.into());
         }
-        rtk_identity::AdmissionRight::Admit
-    };
+    }
     // The admission data reaches every current member before the commit that needs it.
     crate::egress::check_join_declaration(
         offer.egress.as_ref(),
@@ -3003,6 +3038,10 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, offer: JoinOffer) -> Result<PendingAdmiss
         let reference = kp.reference();
         let group = Group::from_space(space);
         let policy = admission_policy(&record_for_check, &group.info(p, v)?.members);
+        record_for_check.policy.check_newcomers(
+            policy.members.values().copied(),
+            std::iter::once(offer.certificate.statement.principal),
+        )?;
         Ok(
             group.add_member(p, signer, &header, &consent, v, |candidate| {
                 check_admission(
@@ -3430,6 +3469,13 @@ pub(crate) fn process_commit(
         return Err(Outcome::PolicyInputStale.into());
     }
     let policy = admission_policy(record, roster);
+    record.policy.check_newcomers(
+        roster
+            .iter()
+            .filter(|m| !summary.removes.iter().any(|r| r.device == m.device))
+            .map(|m| m.principal),
+        summary.adds.iter().map(|a| a.certificate.principal),
+    )?;
     let mut consents = Vec::new();
     for added in &summary.adds {
         let data: AdmissionData = tx
@@ -3633,12 +3679,16 @@ pub(crate) fn check_admission_data(
             certificate.principal,
         )?;
     }
-    if !["invite", "space:admin"]
-        .iter()
-        .any(|right| held.policy.holds(claim.committer_principal, right))
-        && !(data.join_intent.is_some() && held.policy.holds(claim.committer_principal, "admit"))
-    {
-        return Err(Outcome::PolicyDenied.into());
+    if data.join_intent.is_some() {
+        let right = held
+            .policy
+            .invitation_right(claim.committer_principal, true)?;
+        if held.policy.template == SpaceTemplate::Community && claim.right != right {
+            return Err(Outcome::PolicyDenied.into());
+        }
+    } else if !held.policy.holds(claim.committer_principal, "space:admin") {
+        held.policy
+            .invitation_right(claim.committer_principal, false)?;
     }
     data.consent.verify(&certificate.device_key)?;
     crate::egress::check_join_declaration(

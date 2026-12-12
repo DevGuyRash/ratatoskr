@@ -94,6 +94,9 @@ fn policy_shape(policy: &SpacePolicy, group: &GroupPolicy) -> Result<()> {
     document.signature = vec![0; 64];
     document.policy = policy.policy.clone();
     document.validate()?;
+    if policy.policy.join_mode == rtk_proto::JoinMode::AutoAdmit {
+        return Err(Outcome::CapabilityAbsent.into());
+    }
     if policy.policy.confidentiality == rtk_types::Confidentiality::Transparent {
         return Err(Outcome::UnsupportedRequirementUnqualified.into());
     }
@@ -194,9 +197,6 @@ fn plan_named(
         planned.policy.kt_max_staleness = age;
     }
     policy_shape(&planned.policy, &planned.group)?;
-    for granted in planned.policy.rights.values_mut() {
-        *granted = BTreeSet::new();
-    }
     let principals: Vec<_> = planned.policy.rights.keys().copied().collect();
     for principal in principals {
         let rights = space::expected_rights(&planned.policy, principal);
@@ -494,7 +494,10 @@ impl Endpoint {
                     .retention_options
                     .as_ref()
                     .is_none_or(|o| o.force_mls_update),
-                reporting_enabled: next.retention_options.as_ref().is_some_and(|o| o.reporting),
+                reporting_enabled: next
+                    .retention_options
+                    .as_ref()
+                    .map_or(next.policy.community_reporting, |o| o.reporting),
             }
             .validate_content_audit(
                 &space::roster(ctx, space)?

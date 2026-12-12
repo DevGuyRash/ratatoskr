@@ -235,12 +235,6 @@ impl Endpoint {
                 .tx
                 .get(kind::JOIN_REQUEST, request.as_bytes())?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            let record = crate::space::load(ctx.tx, pending.space)?;
-            if !record.policy.holds(ctx.principal()?, "admit")
-                && !record.policy.holds(ctx.principal()?, "invite")
-            {
-                return Err(SdkError::Outcome(Outcome::PolicyDenied));
-            }
             if pending.expires <= ctx.now {
                 return Err(SdkError::Outcome(Outcome::NotAdmitted));
             }
@@ -372,37 +366,117 @@ impl crate::BrokerClient {
             .await?;
         let card: Signed<rtk_proto::Card> =
             rtk_codec::from_slice(&accepted.data.ok_or(SdkError::Outcome(Outcome::NotFound))?)?;
+        if card.statement.subject != rtk_proto::CardSubject::Space(space)
+            || card.statement.join_mode != Some(rtk_proto::JoinMode::RequestToJoin)
+        {
+            return Err(Outcome::NotAdmitted.into());
+        }
+        let public = card
+            .statement
+            .admission_key
+            .ok_or(Outcome::PolicyInputStale)?;
         endpoint
-            .run(move |ctx| {
-                let value = &card.statement;
-                if value.subject != rtk_proto::CardSubject::Space(space)
-                    || value.version == 0
-                    || value.join_mode == Some(rtk_proto::JoinMode::InviteOnly)
-                {
-                    return Err(Outcome::NotAdmitted.into());
-                }
-                let facts = crate::facts::load(ctx.tx, value.owner)?
-                    .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
-                if !facts
-                    .device_set_with_trust(ctx.now, &ctx.inner.trust)?
-                    .active_device_keys()
-                    .any(|key| card.verify(&key).is_ok())
-                {
-                    return Err(Outcome::SignatureInvalid.into());
-                }
-                Ok(crate::AdmissionPublicKey {
+            .run(move |ctx| match verify_card(ctx, &card, false) {
+                Ok(true) => Ok(crate::AdmissionPublicKey {
                     space,
-                    generation: rtk_types::Generation(value.version),
-                    public: value
-                        .admission_key
-                        .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?,
-                })
+                    generation: rtk_types::Generation(card.statement.version),
+                    public,
+                }),
+                Ok(false) => Err(Outcome::SignatureInvalid.into()),
+                Err(SdkError::Outcome(Outcome::TargetUnavailable)) => {
+                    Err(Outcome::PolicyInputStale.into())
+                }
+                Err(error) => Err(error),
             })
             .await
     }
 }
 
+// A nonmember has no local space yet. Keep the first authenticated publisher consistent
+// across discovery, key retrieval, and the creator statement in a subsequent invitation.
+pub(crate) fn owner_matches(ctx: &Ctx<'_>, space: SpaceId, owner: PrincipalId) -> Result<bool> {
+    Ok(ctx
+        .tx
+        .get::<PrincipalId>("directory-space-owner", space.as_bytes())?
+        .is_none_or(|p| p == owner))
+}
+
+fn verify_card(ctx: &Ctx<'_>, card: &Signed<rtk_proto::Card>, listed: bool) -> Result<bool> {
+    let value = &card.statement;
+    if value.version == 0 || value.issued_at > ctx.now {
+        return Ok(false);
+    }
+    match value.subject {
+        rtk_proto::CardSubject::Principal(principal) if principal != value.owner => {
+            return Ok(false);
+        }
+        rtk_proto::CardSubject::Space(space) => {
+            if let Some(record) = crate::space::find(ctx.tx, space)? {
+                if record.policy.creator != value.owner
+                    || (listed && record.policy.policy.discoverability != Discoverability::Listed)
+                {
+                    return Ok(false);
+                }
+            } else if !owner_matches(ctx, space, value.owner)? {
+                return Ok(false);
+            }
+        }
+        _ => {}
+    }
+    let owner = crate::facts::load(ctx.tx, value.owner)?
+        .ok_or(SdkError::Outcome(Outcome::TargetUnavailable))?;
+    if owner.credential.statement.expiry <= ctx.now {
+        return Ok(false);
+    }
+    let devices = owner.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+    if !owner.chain.iter().any(|entry| {
+        let certificate = &entry.certificate.statement;
+        certificate.issued_at <= value.issued_at
+            && devices
+                .device(certificate.device)
+                .is_some_and(|device| device.is_active())
+            && card.verify(&certificate.device_key).is_ok()
+    }) {
+        return Ok(false);
+    }
+    let key = rtk_codec::to_vec(&value.subject)?;
+    let digest = rtk_crypto::sha256(&rtk_codec::to_vec(value)?);
+    if let Some((version, old)) = ctx
+        .tx
+        .get::<(u64, [u8; 32])>("directory-card-version", &key)?
+        && (value.version < version || (value.version == version && old != digest))
+    {
+        return Ok(false);
+    }
+    ctx.tx
+        .put("directory-card-version", &key, &(value.version, digest))?;
+
+    if let rtk_proto::CardSubject::Space(space) = value.subject {
+        ctx.tx
+            .put("directory-space-owner", space.as_bytes(), &value.owner)?;
+    }
+    Ok(true)
+}
+
 impl Endpoint {
+    /// Verify listings against authenticated owner/device state before exposing any card.
+    /// Unresolved owners require an authenticated KT/device-set lookup by the transport.
+    pub async fn verify_directory_cards(
+        &self,
+        cards: Vec<Signed<rtk_proto::Card>>,
+    ) -> Result<Vec<rtk_proto::Card>> {
+        self.run(move |ctx| {
+            let mut verified = Vec::new();
+            for card in cards {
+                if verify_card(ctx, &card, true)? {
+                    verified.push(card.statement);
+                }
+            }
+            Ok(verified)
+        })
+        .await
+    }
+
     /// Build a signed space card with its current public admission key. The directory publisher
     /// submits this artifact through the ordinary sequenced listing path; no private key leaves.
     /// The card version is the admission-key generation used by a requester's HPKE envelope.

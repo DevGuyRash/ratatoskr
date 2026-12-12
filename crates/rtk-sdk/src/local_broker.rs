@@ -250,6 +250,11 @@ pub(crate) fn initial_policy(
     record: &crate::space::SpaceRecord,
 ) -> Result<rtk_broker::SpacePolicy> {
     let mut policy = rtk_broker::SpacePolicy::new_private(record.policy.creator);
+    if record.policy.policy.community_reporting {
+        for role in policy.roles.values_mut() {
+            role.extend(crate::space::rights(&["report"]));
+        }
+    }
     if record.policy.kind == crate::SpaceKind::Solo {
         // §6.11 permits the principal's own sealed secrets in note-to-self. Native request
         // revalidation intersects broker rights as well as the stricter MLS policy.

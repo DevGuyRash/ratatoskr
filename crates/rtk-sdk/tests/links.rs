@@ -1248,6 +1248,93 @@ impl World {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn community_only_lists_after_the_signed_join_key_is_available() {
+    let world = world().await;
+    let endpoint = &world.alice.endpoint;
+    let space = bare_space_of(&world, SpaceTemplate::Community).await;
+    let info = endpoint.space_info(space).await.unwrap();
+    assert_eq!(info.discoverability, rtk_types::Discoverability::Listed);
+    assert_eq!(info.confidentiality, rtk_types::Confidentiality::Sealed);
+    let url = format!("{}/v1/directory?q=community", world.origin());
+    let search = || async {
+        let response = world.plain(&url, false).await;
+        assert_eq!(response.status, 200);
+        rtk_codec::from_slice::<Vec<rtk_proto::Signed<rtk_proto::Card>>>(&response.body).unwrap()
+    };
+    assert!(search().await.is_empty());
+    common::eventually(endpoint, || async {
+        endpoint
+            .maintain_admission_keys(&world.client)
+            .await
+            .unwrap();
+        endpoint.admission_public_key(space).await.is_ok()
+    })
+    .await;
+    endpoint
+        .maintain_admission_keys(&world.client)
+        .await
+        .unwrap();
+    let key = endpoint.admission_public_key(space).await.unwrap();
+    let reader = Member::enroll(&world.pki, 7385, PrincipalKind::Human).await;
+    let listings = search().await;
+    assert_eq!(
+        reader
+            .endpoint
+            .verify_directory_cards(listings.clone())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::TargetUnavailable
+    );
+    common::introduce(&world.alice, &reader).await;
+    let cards = reader
+        .endpoint
+        .verify_directory_cards(listings.clone())
+        .await
+        .unwrap();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].subject, rtk_proto::CardSubject::Space(space));
+    assert_eq!(cards[0].join_mode, Some(rtk_proto::JoinMode::RequestToJoin));
+    assert_eq!(cards[0].admission_key, Some(key.public));
+    assert_eq!(
+        world
+            .client
+            .space_join_key(&reader.endpoint, space)
+            .await
+            .unwrap(),
+        key
+    );
+    // An otherwise valid higher version from another known signer cannot replace the publisher.
+    use rtk_crypto::KeyStore;
+    let mut switched = cards[0].clone();
+    switched.version += 1;
+    switched.owner = reader.principal;
+    let signer = reader
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let switched = rtk_proto::Signed::sign(switched, &signer).unwrap();
+    assert!(
+        reader
+            .endpoint
+            .verify_directory_cards(vec![switched])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        reader
+            .endpoint
+            .verify_directory_cards(listings)
+            .await
+            .unwrap(),
+        cards
+    );
+    shutdown(world).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_l0_handle_serves_instructions_and_the_admission_key_to_every_reader_and_never_a_box() {
     let world = world().await;
     // A handle exists only while its space is unlisted or listed (§13.9).
