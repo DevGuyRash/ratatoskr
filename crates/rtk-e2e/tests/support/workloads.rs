@@ -411,12 +411,19 @@ async fn journal_latency(backend: Backend) {
         assert!(!ack.deduplicated);
         assert_eq!(ack.position, i);
     }
+    // xtask inherits stderr, while libtest captures eprintln! on passing runs.
+    // Write only the timing summaries into the CI log.
+    use std::io::Write;
     for (name, mut samples) in [("attempt", attempts), ("authority", authority)] {
         samples.sort_unstable();
-        eprintln!(
+        writeln!(
+            std::io::stderr().lock(),
             "W5 {backend:?} {name} n=100 p50={:?} p99={:?} max={:?}",
-            samples[49], samples[98], samples[99]
-        );
+            samples[49],
+            samples[98],
+            samples[99]
+        )
+        .unwrap();
     }
     client.close().await;
     drop(process);

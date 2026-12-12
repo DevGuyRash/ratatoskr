@@ -263,6 +263,7 @@ async fn promotion_fences_predecessor_and_serializes_duplicate_evidence_writers(
         Ok(c) => c,
         Err(skip) => return skip.report(),
     };
+    // Independent qualification requires both a separate cluster and synchronous quorum.
     let mut independent = match PgCluster::start_replicated().await {
         Ok(c) => c,
         Err(skip) => return skip.report(),
