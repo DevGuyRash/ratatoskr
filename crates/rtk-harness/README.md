@@ -33,6 +33,10 @@ H-CNT-3 and H-RACE-3 exercise skewed clocks, a signed token, its revocation feed
 
 H-LNK-1 fetches one-use and repeatable L1 links twice before the first POST and checks the signed redemption receipt. H-RACE-6 commits revocation during a second POST's lookup and checks that the first receipt survives while further reads and redemptions stop. Both scenarios use the SQLite link store and authority journal. The seed controls the schedule and identifiers. The age library generates fresh ciphertext each run.
 
+H-RACE-5 evaluates a signed broker consent filter, tightens the recipient's private dispatch policy and checks both arrival orders and a stale revocation head. H-RPL-6 passes scoped membership facts to the mention resolver, including a hidden target, denied consent, a missing group right and a flood. H-RPL-17 uses the same ancestor walk as the SDK to check understated depth, higher claims, missing ancestors and the automatic reply limit.
+
+H-LNK-2 checks the native origin pin and models a browser redirect that inherits a fragment. The simulated landing page must be able to decrypt a real L1 box with the inherited key. This case runs locally without launching a browser.
+
 H-RACE-2 uses a signed burn feed to check webhook, mirror and notification deliveries before authorization and at the first byte. Each attempt uses its own signed disclosure path. H-EFF-5 checks that a successful webhook remains acknowledged in the ledger after a burn and the retry is refused. These checks exercise the delivery decisions with a simulated transport response.
 
 H-ADV-1 gives two custodians different winners for the same final slot and compares signed checkpoints and spend ordinals. H-ADV-9 checks a broker-signed change against the witnessed log. H-LNK-3 rejects unsafe box layouts, URL credentials and excessive key derivation costs.

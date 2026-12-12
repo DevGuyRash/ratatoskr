@@ -14,6 +14,7 @@ use rtk_secrets::custody::{
 use rtk_types::{CustodianClass, EnforcementClass, SecretKind};
 
 pub(super) fn run(results: &mut Results, rng: &mut SeededRng, now: Timestamp) -> Result<(), Error> {
+    mentions(results, now)?;
     let key = LocatorKey::generate(rng);
     let target = LocatorTarget {
         space: space(),
@@ -437,6 +438,68 @@ pub(super) fn reply_chain(results: &mut Results) -> Result<(), Error> {
     checks.push(check(
         "missing ancestor keeps the claim and marks depth unverified",
         !gap.verified && gap.depth == 3,
+    ));
+    Ok(())
+}
+
+fn mentions(results: &mut Results, now: Timestamp) -> Result<(), Error> {
+    use rtk_wake::{
+        MentionRateLimiter, MentionRecipient, MentionRequest, MentionResult, MentionStatus,
+        MentionTarget, NotificationLevel, WakeBudget, WakeRequest, resolve_mention,
+    };
+    let checks = results.entry("H-RPL-6").or_default();
+    let wake = WakeRequest::new(WakeLevel::Normal, [p(2)])?;
+    let mut rate = MentionRateLimiter::new(WakeBudget::new(1, DurationMs::from_secs(60)));
+    let mut resolve = |target, in_roster, policy_allows, all| {
+        resolve_mention(
+            now,
+            &MentionRequest {
+                target,
+                mention_all_right: all,
+                multicast_right: true,
+                claimant: None,
+                wake: &wake,
+                recipients: &[MentionRecipient {
+                    principal: p(2),
+                    in_roster,
+                    subscribed: true,
+                    pull_allowed: false,
+                    max_level: NotificationLevel::Wake(WakeLevel::Normal),
+                    policy_allows,
+                }],
+            },
+            &mut rate,
+            1,
+        )
+    };
+    let silent = |result: &rtk_wake::MentionResolution| {
+        result.flag_targets.is_empty()
+            && result.wake_targets.is_empty()
+            && result.statuses.get(&p(2)).is_some_and(|status| {
+                status.outcome() == Some(Outcome::NotNotifiedRecipientPolicy)
+                    && MentionResult::from(*status).outcome() == Some(Outcome::MentionUnresolved)
+            })
+    };
+    let person = MentionTarget::Principal(p(2));
+    let hidden = resolve(person, false, true, false)?;
+    let denied = resolve(person, true, false, false)?;
+    checks.push(check("nonmember and out-of-scope delegate cannot distinguish a hidden roster from recipient refusal",
+        silent(&hidden) && hidden == denied));
+    checks.push(check(
+        "@all requires its own right",
+        refused(
+            resolve(MentionTarget::Group, true, true, false),
+            Outcome::PolicyDenied,
+        ),
+    ));
+    let first = resolve(MentionTarget::Group, true, true, true)?;
+    let flood = resolve(MentionTarget::Group, true, true, true)?;
+    checks.push(check(
+        "one authorized group notification then a silent flood refusal",
+        first.statuses.get(&p(2)) == Some(&MentionStatus::Notified)
+            && first.flag_targets.contains(&p(2))
+            && first.wake_targets.get(&p(2)) == Some(&WakeLevel::Normal)
+            && silent(&flood),
     ));
     Ok(())
 }

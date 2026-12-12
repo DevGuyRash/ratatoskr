@@ -1343,6 +1343,42 @@ impl MentionStatus {
     }
 }
 
+/// What a mention resolves to for the mentioner (§6.8, Appendix C). Every failure cause
+/// (not in the roster, out of scope, the target's consent, a flood limit) is the one uniform
+/// `mention-unresolved`; a roster member who does not follow the thread is `valid, not
+/// delivered`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MentionResult {
+    /// Valid: the target is in the roster at this epoch and its endpoint reported nothing else.
+    Valid,
+    /// `valid, not delivered`: a roster member not subscribed to the thread; the mentioner may
+    /// offer it a subscription request.
+    ValidNotDelivered,
+    /// `mention-unresolved`: plain text that never notifies and never admits.
+    Unresolved,
+}
+
+impl MentionResult {
+    /// The typed outcome the mentioner is shown, if any.
+    pub fn outcome(self) -> Option<Outcome> {
+        match self {
+            MentionResult::Valid => None,
+            MentionResult::ValidNotDelivered => Some(Outcome::ValidNotDelivered),
+            MentionResult::Unresolved => Some(Outcome::MentionUnresolved),
+        }
+    }
+}
+
+impl From<MentionStatus> for MentionResult {
+    fn from(status: MentionStatus) -> Self {
+        match status {
+            MentionStatus::Notified => Self::Valid,
+            MentionStatus::ValidNotDelivered => Self::ValidNotDelivered,
+            MentionStatus::NotNotified => Self::Unresolved,
+        }
+    }
+}
+
 /// Local per-member effects, with any separate wake refusal kept apart from free local flags.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MentionResolution {
