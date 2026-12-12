@@ -294,10 +294,12 @@ fn recovery(results: &mut Results) -> Result<(), Error> {
     let identity = WorkspaceIdentity {
         device: d(1),
         machine_binding: [1; 32],
-        state_counter: 9,
+        state_counter: 7,
         secret_handles: vec![],
     };
-    let copy: WorkspaceIdentity = rtk_codec::from_slice(&rtk_codec::to_vec(&identity)?)?;
+    let backup = rtk_codec::to_vec(&identity)?;
+    let copy: WorkspaceIdentity =
+        rtk_codec::from_slice(&rtk_codec::to_vec(&identity.advance(9)?)?)?;
     let checks = results.entry("H-REST-5").or_default();
     checks.push(check(
         "a copied workspace on another machine requires new enrollment",
@@ -307,7 +309,10 @@ fn recovery(results: &mut Results) -> Result<(), Error> {
         }),
     ));
     let current = copy.load([1; 32], 9)?;
-    let restored = copy.load([1; 32], 7)?;
+    // The workspace reference is the high water mark. The observed endpoint
+    // counter comes from the older backup, not from the hardware counter.
+    let old: WorkspaceIdentity = rtk_codec::from_slice(&backup)?;
+    let restored = copy.load(old.machine_binding, old.state_counter)?;
     let snapshot = SafeRejoinInput {
         local_generation: restored.counter,
         broker_generation: current.counter,
@@ -321,6 +326,7 @@ fn recovery(results: &mut Results) -> Result<(), Error> {
     checks.push(check(
         "the original accepts its queued handshake but a rolled-back copy must rejoin",
         !current.restored
+            && restored.counter == 7
             && restored.restored
             && restored.device == current.device
             && safe_rejoin_decision(SafeRejoinInput {
