@@ -2,7 +2,10 @@
 use super::*;
 use rtk_explain::{
     SnapshotId, diagram,
-    explain::{AttemptTrace, AuthorityTrace, Item, RequestReport, Trace, Visibility, assemble},
+    explain::{
+        AttemptTrace, AuthorityTrace, Item, LifecycleEvent, RequestReport, Stage, Trace,
+        Visibility, assemble,
+    },
 };
 
 impl World {
@@ -42,13 +45,13 @@ impl World {
             if let Some(index) = self.fixtures.effects.iter().position(|e| e.request == id) {
                 // The endpoint keeps the acknowledged positions even when the broker
                 // loses its journal. It cannot infer a successful outcome from them.
-                for (&position, signed) in &self.local_attempts {
+                for (position, signed) in &self.local_attempts {
                     let record = &signed.statement;
                     if record.request_id != id {
                         continue;
                     }
                     trace.attempts.push(AttemptTrace {
-                        position,
+                        position: *position,
                         record: record.clone(),
                         stance: self.schedule.stance,
                         outcome: outcomes.remove(&record.attempt_id),
@@ -78,6 +81,11 @@ impl World {
                             == self.external[index].effects.len().saturating_sub(1) as u64,
                 );
             } else {
+                trace.lifecycle.push(LifecycleEvent {
+                    stage: Stage::Acknowledged,
+                    at: self.store.e1_committed_at(id)?,
+                    outcome: None,
+                });
                 self.check(
                     "explain E1 has one durable commit",
                     self.store.e1_count()? == 1,
@@ -106,7 +114,8 @@ impl World {
                 "explain renders request, duplicates and revocation position",
                 json["detail"]["request"]["id"] == serde_json::json!(id)
                     && json["detail"]["request"]["final_outcome"] == serde_json::json!(recovery)
-                    && json["trace"]["authority"][0]["position"] == 1
+                    && json["trace"]["authority"][0]["position"]
+                        == authority.first().ok_or(Error::Malformed)?.position.0
                     && json["trace"]["authority"][0]["category"] == "revocation"
                     && report
                         .trace()
@@ -123,10 +132,7 @@ impl World {
                 ("explain-text", text.into_bytes()),
                 ("explain-diagram", diagram.into_bytes()),
             ] {
-                self.captures.push(Capture {
-                    sink: sink.into(),
-                    bytes,
-                });
+                self.capture_bytes(sink, bytes);
             }
         }
         Ok(())

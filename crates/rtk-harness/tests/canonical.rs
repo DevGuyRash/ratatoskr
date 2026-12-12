@@ -385,6 +385,11 @@ fn explain_reads_post_restore_journals_and_keeps_endpoint_attempts() {
             reports[0]["detail"]["request"]["state"],
             "OperationallyClosed"
         );
+        assert_eq!(reports[0]["trace"]["lifecycle"][0]["stage"], "acknowledged");
+        assert_eq!(
+            reports[0]["trace"]["lifecycle"].as_array().unwrap().len(),
+            1
+        );
         for (report, effect) in reports[1..].iter().zip(&case.effects) {
             let detail = &report["detail"]["request"];
             assert_eq!(detail["id"], serde_json::json!(effect.request));

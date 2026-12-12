@@ -727,10 +727,20 @@ impl SqliteHarnessStore {
                     encode(&(count + 1))?,
                 )
                 .await?;
-                tx.put_dedup(dedup, vec![1]).await?;
+                tx.put_dedup(dedup, encode(&now)?).await?;
             }
             tx.commit().await?;
             Ok(first)
+        })
+    }
+    pub(crate) fn e1_committed_at(&self, request: RequestId) -> Result<Timestamp, Error> {
+        self.runtime.block_on(async {
+            let mut tx = self.primary.sequenced(self.space()?, self.lease).await?;
+            let bytes = tx
+                .get_dedup(key(request.as_bytes()))
+                .await?
+                .ok_or(Error::Malformed)?;
+            Ok(decode(&bytes)?)
         })
     }
     pub fn e1_count(&self) -> Result<usize, Error> {

@@ -162,7 +162,7 @@ struct World {
     possible: [u64; 2],
     retry_faults_used: bool,
     evidence_fault_used: bool,
-    local_attempts: BTreeMap<Seq, Signed<AttemptRecord>>,
+    local_attempts: Vec<(Seq, Signed<AttemptRecord>)>,
     accepted: BTreeMap<rtk_delivery::SendKey, rtk_delivery::Acceptance>,
     lost_messages: BTreeMap<rtk_delivery::SendKey, Outcome>,
     broker_regressed: bool,
@@ -198,7 +198,7 @@ impl World {
             possible: [0; 2],
             retry_faults_used: false,
             evidence_fault_used: false,
-            local_attempts: BTreeMap::new(),
+            local_attempts: Vec::new(),
             accepted: BTreeMap::new(),
             lost_messages: BTreeMap::new(),
             broker_regressed: false,
@@ -209,11 +209,14 @@ impl World {
         *entry &= yes;
     }
     fn capture(&mut self, sink: &str, value: &impl Serialize) -> Result<(), Error> {
+        self.capture_bytes(sink, rtk_codec::to_vec(value)?);
+        Ok(())
+    }
+    fn capture_bytes(&mut self, sink: &str, bytes: Vec<u8>) {
         self.captures.push(Capture {
             sink: sink.into(),
-            bytes: rtk_codec::to_vec(value)?,
+            bytes,
         });
-        Ok(())
     }
     fn decision(&mut self, input: Input) -> Result<Decision, Error> {
         self.driver
@@ -890,7 +893,7 @@ impl World {
         if let EvidenceEvent::Attempt(attempt) = &event {
             let record = attempt.record().clone();
             self.local_attempts
-                .insert(Seq(head.position), record.clone());
+                .push((Seq(head.position), record.clone()));
             self.capture("local-attempt-log", &record)?;
             let copy = self
                 .driver
@@ -1384,7 +1387,7 @@ impl World {
             .map(|(k, _)| *k)
             .collect();
         let evidence = self.store.applied(JournalKind::Evidence)?;
-        let missing_attempt = self.local_attempts.values().any(|a| !evidence.iter().any(|e| matches!(EvidenceEvent::from_body(e.body()), Ok(EvidenceEvent::Attempt(v)) if v.record() == a)));
+        let missing_attempt = self.local_attempts.iter().any(|(_, a)| !evidence.iter().any(|e| matches!(EvidenceEvent::from_body(e.body()), Ok(EvidenceEvent::Attempt(v)) if v.record() == a)));
         self.broker_regressed = !missing.is_empty() || missing_attempt;
         if self.broker_regressed {
             for index in 0..2 {
@@ -1834,8 +1837,8 @@ impl World {
             );
         }
         self.check("no message lost silently", self.messages_accounted()?);
-        self.opacity()?;
         self.explain_requests()?;
+        self.opacity()?;
         self.capture(
             "endpoint-result-summary",
             &(
