@@ -133,7 +133,7 @@ fn rehearsal_reports_all_102_passes_for_every_requested_seed() {
     assert_eq!(result["passed"], true);
     let rows = result["scenarios"].as_array().unwrap();
     assert_eq!(rows.len(), 306);
-    for (seed, rows) in rows.chunks_exact(102).enumerate() {
+    for (seed, rows) in rows.as_chunks::<102>().0.iter().enumerate() {
         assert!(
             rows.iter()
                 .all(|r| r["passed"] == true && r["seed"] == seed && r["outcome"].is_null())
