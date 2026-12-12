@@ -2,9 +2,6 @@
 //! embedded broker; tests of offline paths create spaces directly without calling `up`.
 #![allow(dead_code)]
 
-#[path = "../../../rtk-testkit/src/bin.rs"]
-mod binaries;
-
 use rtk_api::{
     Operation,
     dto::{Reply, Response},
@@ -39,7 +36,7 @@ impl Daemon {
     }
 
     async fn start_configured(state: tempfile::TempDir, failpoints: Option<&str>) -> Self {
-        let binary = tokio::task::spawn_blocking(|| binaries::bin_path("rtkd", "rtkd"))
+        let binary = tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtkd", "rtkd"))
             .await
             .unwrap();
         let (child, client, authorization, authorization_seed) =
