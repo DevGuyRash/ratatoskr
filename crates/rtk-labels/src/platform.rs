@@ -177,7 +177,7 @@ pub enum ControllerLocation {
     Reachable,
     SeparateDeviceOrService,
 }
-pub fn reported<T>(class: T, label: &'static str, construction_id: &'static str) -> ClassReport<T> {
+fn reported<T>(class: T, label: &'static str, construction_id: &'static str) -> ClassReport<T> {
     ClassReport {
         class,
         basis: Basis::Declared,
@@ -186,94 +186,30 @@ pub fn reported<T>(class: T, label: &'static str, construction_id: &'static str)
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub enum Agent {
-    Unmediated,
-    Mediated,
-    Confined,
-}
-#[derive(Clone, Copy, Debug)]
-pub enum Custody {
-    Local,
-    VerifiedService,
-    RemoteUseApi,
-}
-pub struct Classes {
+/// Baseline for a mediated, same-user agent. Only the daemon, on receipt of
+/// verified placement evidence, can upgrade a confinement or custody class.
+pub struct Unconfined {
     pub row: Option<&'static PlatformRow>,
     pub sc: ClassReport<CustodianClass>,
     pub x: ClassReport<EnforcementClass>,
     pub cc: ClassReport<ControllerSeparation>,
-    pub isolated: bool,
 }
-pub fn classify(
-    platform: Platform,
-    install: InstallType,
-    agent: Agent,
-    custody: Custody,
-    controller: ControllerLocation,
-) -> Classes {
-    let row = PLATFORM_TABLE
-        .iter()
-        .find(|r| r.platform == platform && r.install == install);
-    let confined = row.is_some_and(|r| r.sandbox_built) && matches!(agent, Agent::Confined);
-    let isolated = match row.map(|r| r.custodian) {
-        Some(CustodianConstruction::LinuxConfinement) => confined,
-        Some(CustodianConstruction::LinuxIdentity) => {
-            matches!(custody, Custody::VerifiedService)
-        }
-        _ => false,
-    };
-    let sc = if matches!(custody, Custody::RemoteUseApi) {
-        reported(
-            CustodianClass::Sc1,
-            "remote custodian; use API only",
-            "remote-use-api",
-        )
-    } else if isolated {
-        reported(
-            CustodianClass::Sc2,
-            "same-host custody; conditional on isolation",
-            if install == InstallType::System {
-                "linux-system-service-identity"
-            } else {
-                "linux-userns-landlock-seccomp"
-            },
-        )
-    } else {
-        reported(CustodianClass::Sc3, "secret custody: none", "none")
-    };
-    let x = if confined {
-        reported(
-            EnforcementClass::X2,
-            "enforced-conditional on confinement",
-            "linux-userns-landlock-seccomp",
-        )
-    } else if matches!(agent, Agent::Unmediated) {
-        reported(EnforcementClass::X0, "advisory, no bound", "none")
-    } else {
-        reported(
+
+pub fn unconfined(platform: Platform, install: InstallType) -> Unconfined {
+    Unconfined {
+        row: PLATFORM_TABLE
+            .iter()
+            .find(|r| r.platform == platform && r.install == install),
+        sc: reported(CustodianClass::Sc3, "secret custody: none", "none"),
+        x: reported(
             EnforcementClass::X1,
             "mediated paths only; other paths are unmediated",
             "local-api-gate",
-        )
-    };
-    let cc = match controller {
-        ControllerLocation::SeparateDeviceOrService => reported(
-            ControllerSeparation::Cc1,
-            "separate device or service; declared",
-            "separate-controller-device-or-service",
         ),
-        _ => reported(
+        cc: reported(
             ControllerSeparation::Cc3,
             "controller separation: none",
             "none",
         ),
-    };
-    Classes {
-        row,
-        sc,
-        x,
-        cc,
-        isolated,
     }
 }

@@ -28,16 +28,10 @@ pub(super) fn run(
     rng: &mut SeededRng,
     template: &PublicHeader,
 ) -> Result<(), Error> {
-    use rtk_labels::platform::{self, Agent, ControllerLocation, Custody, InstallType, Platform};
+    use rtk_labels::platform::{self, InstallType, Platform};
     for os in [Platform::Linux, Platform::MacOs, Platform::Windows] {
         for arch in ["x86-64", "AArch64"] {
-            let classes = platform::classify(
-                os,
-                InstallType::User,
-                Agent::Mediated,
-                Custody::Local,
-                ControllerLocation::Reachable,
-            );
+            let classes = platform::unconfined(os, InstallType::User);
             let recipient = rtk_secrets::custody::RecipientPath {
                 mode: rtk_secrets::custody::CarryMode::S2Bound,
                 agent: true,
@@ -70,18 +64,11 @@ pub(super) fn run(
                     r.tier_one && r.sandbox_built == matches!(os, Platform::Linux)
                 }) && classes.sc.class == rtk_types::CustodianClass::Sc3
                     && classes.x.class == rtk_types::EnforcementClass::X1
-                    && classes.cc.class == rtk_types::ControllerSeparation::Cc3
-                    && !classes.isolated,
+                    && classes.cc.class == rtk_types::ControllerSeparation::Cc3,
             ));
         }
     }
-    let local = platform::classify(
-        Platform::Linux,
-        InstallType::User,
-        Agent::Mediated,
-        Custody::Local,
-        ControllerLocation::Reachable,
-    );
+    let local = platform::unconfined(Platform::Linux, InstallType::User);
     results.entry("H-RPL-10").or_default().push(check(
         "member declares controller separation: none",
         local.cc.label == "controller separation: none",
@@ -182,7 +169,12 @@ fn exchange(
         let Processed::Application(reply) = group.process(&pa, &ack, &bh, &v)? else {
             return Err(Error::Malformed);
         };
+        let stranger = DeviceCertificate {
+            principal: p(3),
+            ..replacement_cert.clone()
+        };
         return Ok(members == [a.principal, b.principal]
+            && policy.membership.check(&stranger).is_err()
             && incoming.plaintext.as_slice() == arch.as_bytes()
             && reply.plaintext.as_slice() == b"received");
     }

@@ -207,9 +207,7 @@ fn missing(id: &str) -> &'static [&'static str] {
         "H-SEC-3" => {
             &["This scenario lacks the custodian, secret policy and extraction or issuer fixtures"]
         }
-        "H-RCH-1" => {
-            &["Missing real process exercise through daemon, SDK, gateway or adapter"]
-        }
+        "H-RCH-1" => &["Missing real process exercise through daemon, SDK, gateway or adapter"],
         "H-ADV-8" | "H-CNT-4" | "H-EFF-4" | "H-FED-3" | "H-LNK-5" | "H-REST-1" | "H-REST-6"
         | "H-REST-7" => &[],
         "H-FED-4" | "H-REST-3" | "H-REST-5" => &[],
