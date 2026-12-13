@@ -2,6 +2,7 @@
 #![cfg(unix)]
 
 mod authority;
+pub use authority::bridge;
 pub(crate) use authority::monitored_keys;
 mod witness;
 pub use authority::{

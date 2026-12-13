@@ -37,6 +37,8 @@ pub enum OpaqueOperation {
     },
     /// The frame's secret is the client's finalization.
     Finish(OpaqueLoginId),
+    /// Only finish a bridge login, before any other purpose's private reply is created.
+    FinishBridge(OpaqueLoginId),
     /// The frame's secret is the credential issued by a bridge or gateway `Finish`.
     WebSession(OpaquePurpose),
 }
@@ -50,6 +52,7 @@ fn check_purpose(operation: &OpaqueOperation) -> rtk_authority::Result<()> {
         OpaqueOperation::Upload { authorization, .. } => authorization.statement.purpose,
         OpaqueOperation::Login { purpose, .. } | OpaqueOperation::WebSession(purpose) => *purpose,
         OpaqueOperation::Finish(_) => return Ok(()),
+        OpaqueOperation::FinishBridge(_) => OpaquePurpose::BridgeSession,
     };
     rtk_authority::require_opaque(purpose)?;
     // Other workspace members can enable OPAQUE in the dependency alone.
@@ -76,6 +79,7 @@ const MAX_WEB_SESSIONS: usize = 128;
 #[cfg(feature = "opaque")]
 struct Pending {
     login: rtk_authority::OpaqueLogin,
+    purpose: OpaquePurpose,
     expiry: Timestamp,
 }
 #[cfg(feature = "opaque")]
@@ -166,14 +170,29 @@ impl Sessions {
                     let (login, response) = authority
                         .opaque_login(requester, principal, purpose, request, &mut OsRng)
                         .await?;
-                    self.logins.insert(id, Pending { login, expiry });
+                    self.logins.insert(
+                        id,
+                        Pending {
+                            login,
+                            purpose,
+                            expiry,
+                        },
+                    );
                     AuthorityResponse::OpaqueMessage {
                         login: Some(id),
                         response,
                         label: rtk_authority::OPAQUE_HOST_PATH.into(),
                     }
                 }
-                OpaqueOperation::Finish(id) => {
+                OpaqueOperation::Finish(id) | OpaqueOperation::FinishBridge(id) => {
+                    if matches!(operation, OpaqueOperation::FinishBridge(_))
+                        && !self
+                            .logins
+                            .get(&id)
+                            .is_some_and(|p| p.purpose == OpaquePurpose::BridgeSession)
+                    {
+                        return Err(Error::Refused(Outcome::NotAdmitted));
+                    }
                     // The state is consumed even when the finalization is wrong.
                     let pending = self
                         .logins
@@ -184,6 +203,14 @@ impl Sessions {
                         .finish_opaque_login(pending.login, finalization)
                         .await?;
                     if access.purpose != OpaquePurpose::BackupRetrieval {
+                        let record = authority.principal(access.principal).await?;
+                        let credential = &record.enrollment.credential.statement;
+                        if credential.kind != rtk_proto::PrincipalKind::Human
+                            || record.revoked
+                            || rtk_env::SystemClock.now() >= credential.expiry
+                        {
+                            return Err(Error::Refused(Outcome::NotAdmitted));
+                        }
                         if self.web.len() >= MAX_WEB_SESSIONS {
                             return Err(Error::Overloaded {
                                 retry_after: DurationMs::from_mins(1),

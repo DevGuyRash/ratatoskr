@@ -511,7 +511,7 @@ pub(crate) async fn local_post(
 /// with its headers (an enrollment bearer's frame). A frame that shares hyper's connection read
 /// buffer cannot be made mutable and is only dropped: it stays in that buffer until hyper reuses
 /// or frees it. Frames of a large body, which arrive in several reads, are of this kind.
-async fn read_private(
+pub(crate) async fn read_private(
     mut body: Body,
     limit: usize,
     announced: Option<usize>,

@@ -65,6 +65,9 @@ enum Command {
     },
     Bridge {
         platform: String,
+        /// Serve human web sessions on a private socket beside the local authority API.
+        #[arg(long)]
+        web_session_state: Option<PathBuf>,
     },
     ExtHost,
     /// Compact burned headers after every current member has signed the same checkpoint.
@@ -495,11 +498,24 @@ fn entry() -> Result<()> {
                 install.apply(&root)
             }
         }
-        Command::Bridge { platform } => {
+        Command::Bridge {
+            platform,
+            web_session_state,
+        } => {
             let role = ProcessRole::parse(&["bridge".into(), platform])?;
-            let ProcessRole::Bridge(_) = role else {
+            let ProcessRole::Bridge(platform) = role else {
                 unreachable!("parsed bridge")
             };
+            #[cfg(all(unix, feature = "opaque"))]
+            if let Some(state) = web_session_state {
+                return runtime()?.block_on(rtkd_core::roles::bridge::serve(
+                    &state,
+                    platform,
+                    shutdown_signal(),
+                ));
+            }
+            #[cfg(not(all(unix, feature = "opaque")))]
+            let _ = (platform, web_session_state);
             Err(Error::refused(
                 Outcome::CapabilityAbsent,
                 "bridge process surface is not enabled",

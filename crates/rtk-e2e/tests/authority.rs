@@ -1304,14 +1304,35 @@ async fn store_backup(
     backup: &[u8],
     nonce: u8,
 ) -> Result<(), rtkd_core::roles::AuthorityRefusal> {
-    use rtk_authority::{OpaquePurpose, OpaqueRegistration, OpaqueRegistrationUpload};
+    register_opaque(
+        daemon,
+        org,
+        human,
+        passphrase,
+        rtk_authority::OpaquePurpose::BackupRetrieval,
+        Some(backup),
+        nonce,
+    )
+    .await
+}
+
+async fn register_opaque(
+    daemon: &Daemon,
+    org: &mut Org,
+    human: &support::Human,
+    passphrase: &rtk_crypto::Passphrase,
+    purpose: rtk_authority::OpaquePurpose,
+    backup: Option<&[u8]>,
+    nonce: u8,
+) -> Result<(), rtkd_core::roles::AuthorityRefusal> {
+    use rtk_authority::{OpaqueRegistration, OpaqueRegistrationUpload};
     use rtk_crypto::OpaqueClientRegistration;
     use rtkd_core::roles::OpaqueOperation;
     let expiry = || SystemClock.now().saturating_add(DurationMs::from_mins(5));
     let (client, request) = OpaqueClientRegistration::start(&mut org.rng, passphrase).unwrap();
     let registration = Signed::sign(
         OpaqueRegistration {
-            purpose: OpaquePurpose::BackupRetrieval,
+            purpose,
             principal: human.principal,
             device: human.device,
             request,
@@ -1331,11 +1352,11 @@ async fn store_backup(
     let (upload, _) = client.finish(&mut org.rng, passphrase, &response).unwrap();
     let authorization = Signed::sign(
         OpaqueRegistrationUpload {
-            purpose: OpaquePurpose::BackupRetrieval,
+            purpose,
             principal: human.principal,
             device: human.device,
             record_digest: rtk_crypto::sha256(&upload),
-            backup_digest: Some(rtk_crypto::sha256(backup)),
+            backup_digest: backup.map(rtk_crypto::sha256),
             nonce: [nonce; 16],
             expiry: expiry(),
         },
@@ -1346,12 +1367,202 @@ async fn store_backup(
         .call_with(
             AuthorityRequest::Opaque(OpaqueOperation::Upload {
                 authorization,
-                encrypted_backup: Some(backup.to_vec()),
+                encrypted_backup: backup.map(<[u8]>::to_vec),
             }),
             Some(&upload),
         )
         .await
         .map(drop)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bridge_process_signs_in_a_human_and_rechecks_every_web_session() {
+    use rtk_authority::{OPAQUE_HOST_PATH, OpaquePurpose};
+    use rtk_crypto::{OpaqueClientLogin, Passphrase};
+    use rtkd_core::{
+        process::BridgePlatform,
+        roles::{
+            OpaqueOperation,
+            bridge::{self, SessionRequest},
+        },
+    };
+
+    let mut org = Org::new();
+    let daemon = Daemon::start(org.state.path()).await;
+    let (human, _) = org.enroll_human(&daemon, 2).await;
+    let password = Passphrase::generate(&mut org.rng, 96).unwrap();
+    register_opaque(
+        &daemon,
+        &mut org,
+        &human,
+        &password,
+        OpaquePurpose::BridgeSession,
+        None,
+        11,
+    )
+    .await
+    .unwrap();
+    let socket = bridge::socket(org.state.path(), BridgePlatform::Email);
+    let mut child = tokio::process::Command::new(support::binary())
+        .args(["bridge", "email", "--web-session-state"])
+        .arg(org.state.path())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    wait_for(|| async {
+        tokio::net::UnixStream::connect(&socket)
+            .await
+            .ok()
+            .map(drop)
+    })
+    .await;
+    let call = async |request: SessionRequest, secret: Option<&[u8]>| {
+        bridge::call(&socket, &daemon.token, &request, secret).await
+    };
+    let (client, request) = OpaqueClientLogin::start(&mut org.rng, &password).unwrap();
+    let start = SessionRequest::Start {
+        principal: human.principal,
+        request,
+    };
+    let (_, wrong) = rtkd_core::api::bootstrap_token(zeroize::Zeroizing::new([44; 32])).unwrap();
+    assert_eq!(
+        bridge::call(&socket, &wrong.authorization_header(), &start, None)
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let (
+        AuthorityResponse::OpaqueMessage {
+            login: Some(id),
+            response,
+            label,
+        },
+        None,
+    ) = call(start, None).await.unwrap()
+    else {
+        panic!("expected bridge challenge")
+    };
+    assert_eq!(label, OPAQUE_HOST_PATH);
+    let (proof, _, _) = client.finish(&password, &response).unwrap();
+    let (
+        AuthorityResponse::OpaqueAccess {
+            principal,
+            purpose: OpaquePurpose::BridgeSession,
+            encrypted_backup: None,
+            expiry,
+            label,
+        },
+        Some(credential),
+    ) = call(SessionRequest::Finish(id), Some(&proof))
+        .await
+        .unwrap()
+    else {
+        panic!("expected bridge sign-in")
+    };
+    assert_eq!(principal, human.principal);
+    assert_eq!(label, OPAQUE_HOST_PATH);
+    assert!(
+        expiry > SystemClock.now()
+            && expiry <= SystemClock.now().saturating_add(DurationMs::from_mins(5))
+    );
+    assert_eq!(
+        call(SessionRequest::Finish(id), Some(&proof))
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::NotAdmitted
+    );
+    let (
+        AuthorityResponse::OpaqueAccess {
+            principal: signed_in,
+            purpose: OpaquePurpose::BridgeSession,
+            encrypted_backup: None,
+            expiry: current,
+            ..
+        },
+        None,
+    ) = call(SessionRequest::Current, Some(&credential))
+        .await
+        .unwrap()
+    else {
+        panic!("expected bridge identity")
+    };
+    assert_eq!((signed_in, current), (human.principal, expiry));
+
+    // A valid backup finalization stays with the authority even if presented to the bridge.
+    store_backup(&daemon, &mut org, &human, &password, b"private backup", 12)
+        .await
+        .unwrap();
+    let (client, request) = OpaqueClientLogin::start(&mut org.rng, &password).unwrap();
+    let (
+        AuthorityResponse::OpaqueMessage {
+            login: Some(backup),
+            response,
+            ..
+        },
+        None,
+    ) = daemon
+        .call(AuthorityRequest::Opaque(OpaqueOperation::Login {
+            principal: human.principal,
+            purpose: OpaquePurpose::BackupRetrieval,
+            request,
+        }))
+        .await
+        .unwrap()
+    else {
+        panic!("expected backup challenge")
+    };
+    let (proof, _, _) = client.finish(&password, &response).unwrap();
+    assert_eq!(
+        call(SessionRequest::Finish(backup), Some(&proof))
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::NotAdmitted
+    );
+    let (
+        AuthorityResponse::OpaqueAccess {
+            encrypted_backup: Some(bytes),
+            ..
+        },
+        None,
+    ) = daemon
+        .call_with(
+            AuthorityRequest::Opaque(OpaqueOperation::Finish(backup)),
+            Some(&proof),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected backup")
+    };
+    assert_eq!(bytes, b"private backup");
+    let replacement = Passphrase::generate(&mut org.rng, 96).unwrap();
+    register_opaque(
+        &daemon,
+        &mut org,
+        &human,
+        &replacement,
+        OpaquePurpose::BridgeSession,
+        None,
+        13,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        call(SessionRequest::Current, Some(&credential))
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::NotAdmitted
+    );
+    child.kill().await.unwrap();
+    daemon.stop().await;
 }
 
 /// Retrieve the backup stored under `passphrase` with a fresh OPAQUE login.

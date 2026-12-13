@@ -22,6 +22,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+pub mod bridge;
 mod monitor;
 mod opaque;
 mod protocol;
