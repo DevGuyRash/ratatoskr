@@ -1,14 +1,17 @@
 //! Key stores and the §4.4 key file (T-WS-3; ID-4.4 workspace cloning).
 
 use std::fs;
+#[cfg(unix)]
 use std::path::Path;
 
-use rtk_crypto::rand_core::RngCore;
 use rtk_crypto::{
     Argon2Params, FileKeyStore, KeyClass, KeyStore, KeyStoreError, MachineId, MachineKey,
-    MemoryKeyStore, Passphrase, SeededRng, SigningKey, Unlock, X25519Secret,
+    MemoryKeyStore, Passphrase, SeededRng, SigningKey, Unlock,
 };
+#[cfg(unix)]
+use rtk_crypto::{X25519Secret, rand_core::RngCore};
 use rtk_types::HasOutcome;
+#[cfg(unix)]
 use serde::{Deserialize, Serialize};
 
 /// The cheapest parameters the §3.9 bound allows, to keep tests quick.
@@ -18,6 +21,7 @@ const AT_BOUND: Argon2Params = Argon2Params {
     parallelism: 1,
 };
 
+#[cfg(unix)]
 /// The documented shape of `<file>.params`.
 #[derive(Debug, Serialize, Deserialize)]
 struct RecordedParams {
@@ -29,6 +33,7 @@ fn machine(name: &str) -> MachineId {
     MachineId::from_bytes(name.as_bytes().to_vec())
 }
 
+#[cfg(unix)]
 fn params_path(path: &Path) -> std::path::PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".params");
@@ -41,6 +46,7 @@ fn mode(path: &Path) -> u32 {
     fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
 
+#[cfg(unix)]
 #[test]
 fn a_passphrase_key_file_keeps_keys_and_counter_across_restarts() {
     let dir = tempfile::tempdir().unwrap();
@@ -109,6 +115,7 @@ fn a_passphrase_key_file_keeps_keys_and_counter_across_restarts() {
     assert!(again.agreement_key("custodian").unwrap().is_none());
 }
 
+#[cfg(unix)]
 #[test]
 fn a_copied_key_file_refuses_to_run_on_another_machine() {
     let dir = tempfile::tempdir().unwrap();
@@ -130,6 +137,7 @@ fn a_copied_key_file_refuses_to_run_on_another_machine() {
     assert!(FileKeyStore::open(&path, Unlock::MachineKey(&machine_key), &machine("a")).is_ok());
 }
 
+#[cfg(unix)]
 #[test]
 fn the_machine_key_is_private_and_stable() {
     let dir = tempfile::tempdir().unwrap();
@@ -150,6 +158,7 @@ fn the_machine_key_is_private_and_stable() {
     ));
 }
 
+#[cfg(unix)]
 #[test]
 fn wrong_secrets_tampering_and_open_permissions_are_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -200,6 +209,7 @@ fn wrong_secrets_tampering_and_open_permissions_are_refused() {
     assert!(FileKeyStore::open(&path, Unlock::Passphrase(&passphrase), &here).is_ok());
 }
 
+#[cfg(unix)]
 #[test]
 fn recorded_parameters_outside_the_bound_are_refused_before_stretching() {
     let dir = tempfile::tempdir().unwrap();
@@ -238,6 +248,7 @@ fn recorded_parameters_outside_the_bound_are_refused_before_stretching() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn only_one_store_holds_a_key_file_at_a_time() {
     // A second store would carry its own copy of the counter and entries and could write back a
@@ -263,6 +274,7 @@ fn only_one_store_holds_a_key_file_at_a_time() {
     assert_eq!(second.state_counter(), 1);
 }
 
+#[cfg(unix)]
 #[test]
 fn the_size_limit_holds_for_writes_as_well_as_reads() {
     let dir = tempfile::tempdir().unwrap();
@@ -304,6 +316,7 @@ fn the_size_limit_holds_for_writes_as_well_as_reads() {
     ));
 }
 
+#[cfg(unix)]
 #[test]
 fn a_machine_key_of_the_wrong_length_is_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -359,6 +372,7 @@ fn a_planted_temporary_file_link_is_never_followed() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_restored_snapshot_shows_its_older_counter() {
     // Safe rejoin (§4.6) compares this counter with the broker's record; a restored file must
@@ -402,4 +416,43 @@ fn the_memory_store_behaves_like_a_key_store() {
     assert_eq!(store.state_counter(), 1);
     assert!(store.remove("session").unwrap());
     assert!(store.signing_key("session").unwrap().is_none());
+}
+
+#[cfg(not(unix))]
+#[test]
+fn unsupported_private_files_refuse_before_creating_or_altering_any_files() {
+    fn absent<T>(result: Result<T, KeyStoreError>) {
+        let Err(error @ KeyStoreError::PlatformUnsupported) = result else {
+            panic!("platform must refuse the Unix-only private key file")
+        };
+        assert_eq!(error.outcome(), rtk_types::Outcome::CapabilityAbsent);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("identity.key");
+    let passphrase = Passphrase::new("key file support check".into());
+    let here = machine("machine-a");
+    for exists in [false, true] {
+        if exists {
+            fs::write(&path, b"existing file").unwrap();
+        }
+        absent(MachineKey::load_or_create(&path));
+        absent(FileKeyStore::create(
+            &path,
+            Unlock::Passphrase(&passphrase),
+            AT_BOUND,
+            &here,
+        ));
+        absent(FileKeyStore::open(
+            &path,
+            Unlock::Passphrase(&passphrase),
+            &here,
+        ));
+        assert_eq!(
+            fs::read_dir(dir.path()).unwrap().count(),
+            usize::from(exists)
+        );
+        if exists {
+            assert_eq!(fs::read(&path).unwrap(), b"existing file");
+        }
+    }
 }
