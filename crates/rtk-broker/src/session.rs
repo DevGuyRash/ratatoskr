@@ -836,7 +836,33 @@ where
                     }
                     // The home broker checked the admitter's signature against its KT.
                     None if vouched => Ok(()),
-                    None => Err(refused()),
+                    None => {
+                        // A parent or separate human approved the agent. Its key is not
+                        // a member of the new set and cannot authorize subsequent adds.
+                        let proof = entry
+                            .as_ref()
+                            .and_then(|e| e.sponsored_admission())
+                            .ok_or_else(refused)?;
+                        let anchor = anchor.as_ref().ok_or_else(refused)?;
+                        let root = OrgRoot::new(credential.org, anchor.root);
+                        anchor
+                            .authorities
+                            .iter()
+                            .any(|authority| {
+                                rtk_identity::DeviceSet::from_sponsored(
+                                    certificate.clone(),
+                                    proof,
+                                    authority,
+                                    &root,
+                                    now,
+                                    credential.kind,
+                                    None,
+                                )
+                                .is_ok()
+                            })
+                            .then_some(())
+                            .ok_or_else(refused)
+                    }
                 }
             }
             // The recovery signer's key is not published; the KT listing (or the home broker)

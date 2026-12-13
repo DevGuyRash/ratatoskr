@@ -83,7 +83,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             BindingAuthorization::Controllers(signed) => (&signed.statement, None),
             BindingAuthorization::DeviceAndRecovery { statement, .. } => (
                 statement,
-                Some(self.device_set(&record)?.ok_or_else(missing)?),
+                Some(self.device_set(&record).await?.ok_or_else(missing)?),
             ),
         };
         let ControllerStatementBody::RoleBinding(body) = &statement.body else {

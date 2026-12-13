@@ -616,6 +616,53 @@ async fn device_authentication(env: Env) {
             &[&laptop.certificate, &phone.certificate, &spare.certificate],
         ),
     );
+    // The person signs the first agent certificate. Only the authority may
+    // confirm that this key belonged to the active approving device.
+    let mut agent = env.org.identity();
+    agent.certificate = certificate(
+        agent.principal,
+        agent.device,
+        &agent.key,
+        rtk_proto::Admitter::Device(laptop.device),
+        &laptop_key,
+    );
+    let mut entry = kt_entry_of(agent.principal, &agent.credential, &[&agent.certificate]);
+    let identifier = rtk_kt::LookupIdentifier::Principal(agent.principal);
+    broker.running.kt_append(identifier.clone(), entry.clone());
+    assert_eq!(
+        Client::establish(broker.addr, &env.ca, &agent, Binding::Exporter)
+            .await
+            .err(),
+        Some(Outcome::NotAdmitted)
+    );
+    let confirmation = rtk_proto::SponsoredAdmission::new(
+        env.org.id,
+        agent.credential.statement.kind,
+        laptop_key.verifying_key(),
+        &agent.certificate,
+    )
+    .unwrap();
+    entry
+        .attributes
+        .push(rtk_kt::KtAttribute::SponsoredAdmission(
+            other_org.sign_as_authority(confirmation.clone()),
+        ));
+    broker.running.kt_append(identifier.clone(), entry.clone());
+    assert_eq!(
+        Client::establish(broker.addr, &env.ca, &agent, Binding::Exporter)
+            .await
+            .err(),
+        Some(Outcome::NotAdmitted)
+    );
+    entry.attributes = vec![rtk_kt::KtAttribute::SponsoredAdmission(
+        env.org.sign_as_authority(confirmation),
+    )];
+    broker.running.kt_append(identifier, entry);
+    Client::connect(broker.addr, &env.ca, &agent)
+        .await
+        .close()
+        .await;
+
     let mut laptop_session = Client::connect(broker.addr, &env.ca, &laptop).await;
     let human_space = create_space(&mut laptop_session).await;
     let phone_session = Client::connect(broker.addr, &env.ca, &phone).await;
