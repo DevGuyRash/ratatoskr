@@ -102,7 +102,8 @@ pub(super) async fn views(
         .peers
         .iter()
         .find(|(role, _)| *role == ProcessRole::Authority)
-        && let Some(crate::roles::AuthorityResponse::MonitoredKeys {
+    {
+        if let Some(crate::roles::AuthorityResponse::MonitoredKeys {
             bindings: observed,
             status: poll,
         }) = crate::roles::monitored_keys(
@@ -112,9 +113,10 @@ pub(super) async fn views(
             key,
         )
         .await?
-    {
-        bindings = observed;
-        status = poll.map(|s| *s);
+        {
+            bindings = observed;
+            status = poll.map(|s| *s);
+        }
     } else if context
         .state_dir
         .join("identity-authority/configuration.rce")
