@@ -596,6 +596,58 @@ async fn dispatch<P: JournalApplier, J: JournalStore>(
             };
             Response::MonitoredKeys { bindings, status }
         }
+        Request::ManageHandle(command) => Response::Handle(service.manage_handle(command).await?),
+        Request::RequestHandle {
+            request,
+            signatures,
+        } => Response::Handle(Some(service.request_handle(request, signatures).await?)),
+        Request::PublishForward {
+            request,
+            signatures,
+        } => {
+            service.publish_forward(request, signatures).await?;
+            Response::Done
+        }
+        Request::ResolveHandle(query) => Response::Resolution(service.lookup_handle(query).await?),
+        Request::Reidentify(command) => {
+            let bearer = new_bearer();
+            let (issued, notice) = service.reidentify(*command, &mut bearer.rng()).await?;
+            return Ok((
+                Response::Reidentified {
+                    ticket: Box::new(issued.ticket),
+                    notice,
+                },
+                Some(Zeroizing::new(bearer.as_bytes().to_vec())),
+            ));
+        }
+        Request::ReissueNotice(principal) => {
+            Response::ReissueNotice(service.reissue_notice(principal).await?)
+        }
+        Request::VetoReissue(veto) => {
+            service.veto_reissue(veto).await?;
+            Response::Done
+        }
+        Request::VetoReissueByRecovery(veto) => {
+            service.veto_reissue_by_recovery(veto).await?;
+            Response::Done
+        }
+        Request::FinalizeReissue(principal) => {
+            service.finalize_reissue(principal).await?;
+            Response::Done
+        }
+        Request::ReviewManifest {
+            command,
+            confirmation,
+            authorship,
+        } => Response::ManifestReview(Box::new(
+            service
+                .review_manifest(*command, confirmation, *authorship)
+                .await?,
+        )),
+        Request::ManifestReview(principal) => {
+            Response::ManifestReview(Box::new(service.manifest_review(principal).await?))
+        }
+        Request::Cosign(request) => Response::Cosigned(Box::new(service.cosign(*request).await?)),
         Request::Opaque(operation) => {
             return sessions.call(service, operation, secret, requester).await;
         }

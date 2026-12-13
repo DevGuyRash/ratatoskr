@@ -330,8 +330,30 @@ impl Org {
                 .await
                 .unwrap(),
         );
+        self.redeem_human(n, ticket, bearer)
+    }
+
+    pub fn redeem_human(
+        &mut self,
+        n: u8,
+        ticket: EnrollmentTicket,
+        bearer: EnrollmentBearer,
+    ) -> (Human, Redemption) {
+        let plan = self.human_plan(n);
+        assert_eq!(ticket.principal, Some(plan.principal));
         let device = DeviceId::from_bytes([n; 16]);
         let device_key = SigningKey::generate(&mut self.rng, KeyClass::Device);
+        self.redeem_device(plan, ticket, bearer, device, device_key)
+    }
+
+    pub fn redeem_device(
+        &mut self,
+        plan: EnrollmentPlan,
+        ticket: EnrollmentTicket,
+        bearer: EnrollmentBearer,
+        device: DeviceId,
+        device_key: SigningKey,
+    ) -> (Human, Redemption) {
         let proof =
             EnrollmentProof::sign(&ticket, &bearer.token().unwrap(), device, &device_key).unwrap();
         let working = SigningKey::generate(&mut self.rng, KeyClass::Controller);

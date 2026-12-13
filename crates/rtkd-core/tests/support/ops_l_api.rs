@@ -35,6 +35,17 @@ impl Api {
         path: &std::path::Path,
         runtime: Arc<rtkd_core::endpoint::EndpointRuntime>,
     ) -> Self {
+        Self::start_with_peers(path, runtime, vec![]).await
+    }
+
+    pub async fn start_with_peers(
+        path: &std::path::Path,
+        runtime: Arc<rtkd_core::endpoint::EndpointRuntime>,
+        peers: Vec<(
+            rtkd_core::process::ProcessRole,
+            rtkd_core::supervisor::RoleHandle,
+        )>,
+    ) -> Self {
         let pool = Arc::new(
             rtk_crypto::ComputePool::new(1.try_into().unwrap(), 16.try_into().unwrap()).unwrap(),
         );
@@ -58,7 +69,7 @@ impl Api {
                 unavailable: vec![],
             },
             running: vec![rtk_api::dto::DaemonRole::Endpoint],
-            peers: vec![],
+            peers,
             custodian: None,
             state_dir: path.to_owned(),
             embedded_broker: false,
@@ -146,6 +157,16 @@ pub async fn broker_runtime() -> (
             .await
             .unwrap(),
     );
+    let (endpoint, server) = provision_broker(&state, &runtime).await;
+    let (space, info) = runtime.ensure_solo().await.unwrap();
+    runtime.start_remote_broker(&endpoint).await.unwrap();
+    (state, runtime, server, space, info)
+}
+
+pub async fn provision_broker(
+    state: &tempfile::TempDir,
+    runtime: &rtkd_core::endpoint::EndpointRuntime,
+) -> (String, rtk_sdk::local_broker::LocalSequencer) {
     let directory = state.path().join("broker");
     let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -186,7 +207,5 @@ pub async fn broker_runtime() -> (
         rtk_codec::to_vec(&provision).unwrap(),
     )
     .unwrap();
-    let (space, info) = runtime.ensure_solo().await.unwrap();
-    runtime.start_remote_broker(&endpoint).await.unwrap();
-    (state, runtime, server, space, info)
+    (endpoint, server)
 }

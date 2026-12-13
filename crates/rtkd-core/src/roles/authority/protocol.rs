@@ -103,6 +103,28 @@ pub enum AuthorityRequest {
         principal: PrincipalId,
         key: Option<ControllerKeyId>,
     },
+    ManageHandle(Signed<OperatorCommand<rtk_authority::HandleAction>>),
+    RequestHandle {
+        request: rtk_authority::ControllerHandleRequest,
+        signatures: Vec<(rtk_crypto::VerifyingKey, rtk_crypto::Signature)>,
+    },
+    PublishForward {
+        request: rtk_authority::ForwardRequest,
+        signatures: Vec<(rtk_crypto::VerifyingKey, rtk_crypto::Signature)>,
+    },
+    ResolveHandle(Signed<rtk_authority::HandleLookup>),
+    Reidentify(Box<Signed<OperatorCommand<rtk_authority::Reidentification>>>),
+    ReissueNotice(PrincipalId),
+    VetoReissue(Signed<rtk_authority::ReissueVeto>),
+    VetoReissueByRecovery(Signed<rtk_authority::RecoveryReissueVeto>),
+    FinalizeReissue(PrincipalId),
+    ReviewManifest {
+        command: Box<Signed<OperatorCommand<rtk_authority::ReviewedManifest>>>,
+        confirmation: Signed<CeremonyConfirmation>,
+        authorship: Box<Signed<rtk_authority::ManifestAuthorship>>,
+    },
+    ManifestReview(PrincipalId),
+    Cosign(Box<rtk_authority::CosignRequest>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -152,6 +174,15 @@ pub enum AuthorityResponse {
         bindings: Vec<(RoleBinding, bool, Option<Timestamp>)>,
         status: Option<Box<ExternalStatus>>,
     },
+    Handle(Option<rtk_authority::HandleEvent>),
+    Resolution(rtk_authority::Resolution),
+    Reidentified {
+        ticket: Box<EnrollmentTicket>,
+        notice: rtk_authority::ReissueNotice,
+    },
+    ReissueNotice(Option<rtk_authority::ReissueNotice>),
+    ManifestReview(Box<Signed<rtk_authority::ManifestReview>>),
+    Cosigned(Box<rtk_proto::SignedControllerStatement>),
 }
 
 #[derive(Serialize, Deserialize)]

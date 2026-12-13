@@ -1,6 +1,8 @@
 //! The identity authority as a shipped role of `rtkd run` (PRD §4.2, §4.11, §17.5; spec 02):
 //! every call goes through the daemon's authenticated local API into the supervised process.
 #![cfg(unix)]
+#[path = "../../rtkd-core/tests/support/ops_l_api.rs"]
+mod api;
 #[path = "support/authority.rs"]
 mod support;
 use rtk_authority::{EnrollmentBearer, IssueTicket};
@@ -395,10 +397,13 @@ async fn org_managed_enrollment_is_admitted_by_the_org_and_says_so() {
         operator_separation: rtk_types::ControllerSeparation::Cc1,
         keys_on_agent_host: false,
     });
-    daemon
+    let (AuthorityResponse::ApprovalKey(service), None) = daemon
         .call(AuthorityRequest::ProvisionApprovalKey(provision))
         .await
-        .unwrap();
+        .unwrap()
+    else {
+        panic!("provisioned approval key")
+    };
     let (AuthorityResponse::Controllers(controllers), None) = daemon
         .call(AuthorityRequest::OrgManagedControllers(agent))
         .await
@@ -482,7 +487,131 @@ async fn org_managed_enrollment_is_admitted_by_the_org_and_says_so() {
         org.kt_devices(&daemon, agent).await,
         vec![result.certificate.statement.clone()]
     );
+    check_approval_service(&mut org, &daemon, &operator, agent, service).await;
     daemon.stop().await;
+}
+
+async fn check_approval_service(
+    org: &mut Org,
+    daemon: &Daemon,
+    operator: &support::Human,
+    agent: rtk_types::PrincipalId,
+    service: rtk_crypto::VerifyingKey,
+) {
+    use rtk_authority::{
+        CosignRequest, ManifestAuthorship, ReviewedManifest, approval_proposal, render_approval,
+    };
+    use rtk_proto::{
+        CeremonyChannel, CeremonyConfirmation, CeremonyDecision, ConsentManifest,
+        ControllerStatement, ControllerStatementBody, SignedControllerStatement, rendered_digest,
+    };
+    let (reviewer, _) = org.enroll_human(daemon, 82).await;
+    let now = SystemClock.now();
+    let body = ControllerStatementBody::Reveal {
+        secret: rtk_types::SecretHandleId::from_bytes([18; 16]),
+    };
+    let manifest = ConsentManifest {
+        principal: agent,
+        version: 1,
+        base_version: None,
+        rules: vec![],
+        issued_at: now,
+    };
+    let version = ReviewedManifest {
+        org: org.org,
+        manifest: manifest.clone(),
+        author: operator.principal,
+        reviewer: reviewer.principal,
+        reviewed_at: now,
+        permitted_bodies: vec![body.clone()],
+        approvers: vec![reviewer.principal],
+    };
+    let confirm = |principal: &support::Human, proposal: rtk_proto::Proposal, render: String| {
+        Signed::sign(
+            CeremonyConfirmation {
+                proposal: proposal.id,
+                class: proposal.class,
+                decision: CeremonyDecision::Confirm,
+                rendered: rendered_digest(&proposal, &render).unwrap(),
+                channel: CeremonyChannel::SeparateDevice,
+                device: principal.device,
+                confirmed_at: SystemClock.now(),
+            },
+            &principal.device_key,
+        )
+        .unwrap()
+    };
+    let confirmation = confirm(
+        &reviewer,
+        version.proposal().unwrap(),
+        version.render().unwrap(),
+    );
+    let authorship = Signed::sign(
+        ManifestAuthorship {
+            author: operator.principal,
+            device: operator.device,
+            manifest,
+        },
+        &operator.device_key,
+    )
+    .unwrap();
+    let (AuthorityResponse::ManifestReview(receipt), None) = daemon
+        .call(AuthorityRequest::ReviewManifest {
+            command: Box::new(org.command(version.clone())),
+            confirmation,
+            authorship: Box::new(authorship),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("manifest receipt")
+    };
+    let authority = &org.configuration.organization.statement.authority.key;
+    assert_eq!(receipt.verify(authority).unwrap().version, version);
+    let (AuthorityResponse::ManifestReview(saved), None) = daemon
+        .call(AuthorityRequest::ManifestReview(agent))
+        .await
+        .unwrap()
+    else {
+        panic!("retained receipt")
+    };
+    assert_eq!(saved.verify(authority).unwrap(), &receipt.statement);
+    let statement = ControllerStatement {
+        principal: agent,
+        body,
+        signed_at: SystemClock.now(),
+    };
+    let working = &operator.controllers[0];
+    let mut request = CosignRequest {
+        statement: SignedControllerStatement::sign_ed25519(statement.clone(), &[working]).unwrap(),
+        operator: operator.principal,
+        confirmation: None,
+        exception: None,
+    };
+    assert_eq!(
+        daemon
+            .call(AuthorityRequest::Cosign(Box::new(request.clone())))
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::CeremonyRequired
+    );
+    request.confirmation = Some(confirm(
+        operator,
+        approval_proposal(&statement, operator.principal).unwrap(),
+        render_approval(&statement).unwrap(),
+    ));
+    let (AuthorityResponse::Cosigned(signed), None) = daemon
+        .call(AuthorityRequest::Cosign(Box::new(request)))
+        .await
+        .unwrap()
+    else {
+        panic!("co-signed controller statement")
+    };
+    assert_eq!(signed.statement, statement);
+    assert!(signed.verify_ed25519(&service).unwrap());
+    assert!(signed.verify_ed25519(&working.verifying_key()).unwrap());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1265,6 +1394,19 @@ async fn a_restored_local_journal_fails_closed_and_never_claims_independence() {
         panic!("a status")
     };
     assert!(fail_closed && !independent);
+    assert_eq!(
+        daemon
+            .call(AuthorityRequest::MonitoredKeys {
+                authority: Box::new(org.configuration.organization.statement.authority.clone()),
+                principal: org.human_plan(9).principal,
+                key: None,
+            })
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
     let plan = org.human_plan(9);
     let command = org.invitation(&plan);
     assert_eq!(
@@ -2015,4 +2157,318 @@ async fn a_parent_issues_a_single_use_ticket_for_its_agent_with_its_own_device()
             .is_err()
     );
     daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signed_handle_lookups_follow_retirement_and_reissue_respects_a_device_veto() {
+    use rtk_authority::{
+        HandleAction, HandleLookup, Reidentification, ReidentificationCheck,
+        ReidentificationMethod, ReissueVeto, Resolution,
+    };
+    let mut org = Org::new();
+    let daemon = Daemon::start(org.state.path()).await;
+    let (owner, _) = org.enroll_human(&daemon, 2).await;
+    let (reader, _) = org.enroll_human(&daemon, 3).await;
+    let name = "oak@roles.invalid";
+    let issue = org.command(HandleAction::Issue {
+        principal: owner.principal,
+        handle: name.into(),
+    });
+    let (AuthorityResponse::Handle(Some(event)), None) = daemon
+        .call(AuthorityRequest::ManageHandle(issue))
+        .await
+        .unwrap()
+    else {
+        panic!("an issued handle")
+    };
+    assert_eq!(event.new.as_deref(), Some(name));
+    let org_id = org.org;
+    let lookup = |expiry| {
+        Signed::sign(
+            HandleLookup {
+                org: org_id,
+                device: reader.device,
+                handle: name.into(),
+                expiry,
+            },
+            &reader.device_key,
+        )
+        .unwrap()
+    };
+    let valid = || lookup(SystemClock.now().saturating_add(DurationMs::from_secs(30)));
+    let mut changed = valid();
+    changed.statement.handle = "pine@roles.invalid".into();
+    assert_eq!(
+        daemon
+            .call(AuthorityRequest::ResolveHandle(changed))
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::SignatureInvalid
+    );
+    assert_eq!(
+        daemon
+            .call(AuthorityRequest::ResolveHandle(lookup(SystemClock.now())))
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    assert!(
+        matches!(daemon.call(AuthorityRequest::ResolveHandle(valid())).await.unwrap(),
+        (AuthorityResponse::Resolution(Resolution::Principal(id)), None) if id == owner.principal)
+    );
+    let retire = org.command(HandleAction::Retire {
+        principal: owner.principal,
+    });
+    daemon
+        .call(AuthorityRequest::ManageHandle(retire))
+        .await
+        .unwrap();
+    assert!(matches!(
+        daemon
+            .call(AuthorityRequest::ResolveHandle(valid()))
+            .await
+            .unwrap(),
+        (
+            AuthorityResponse::Resolution(Resolution::Retired { forward: None }),
+            None
+        )
+    ));
+
+    let replacement = org.human_plan(4);
+    let check = Signed::sign(
+        ReidentificationCheck {
+            operator: org.operator.verifying_key(),
+            old: owner.principal,
+            new: replacement.principal,
+            method: ReidentificationMethod::OutOfBandHumanCheck,
+            checked_at: SystemClock.now(),
+            expiry: SystemClock.now().saturating_add(DurationMs::from_hours(1)),
+        },
+        &org.operator,
+    )
+    .unwrap();
+    let command = org.command(Reidentification {
+        old: owner.principal,
+        replacement,
+        procedure_evidence: vec![check],
+    });
+    let (AuthorityResponse::Reidentified { ticket, notice }, Some(bytes)) = daemon
+        .call(AuthorityRequest::Reidentify(Box::new(command)))
+        .await
+        .unwrap()
+    else {
+        panic!("a replacement ticket and private bearer")
+    };
+    assert_eq!(notice.ticket, ticket.id);
+    assert_eq!(notice.old, owner.principal);
+    assert!(!notice.inherits_membership());
+    let (successor, redemption) =
+        org.redeem_human(4, *ticket, EnrollmentBearer::from_bytes(&bytes).unwrap());
+    let result = enrolled(
+        daemon
+            .call_with(redemption.request, Some(redemption.bearer.as_bytes()))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        result.credential.statement.principal_id,
+        successor.principal
+    );
+    let veto = Signed::sign(
+        ReissueVeto {
+            old: owner.principal,
+            new: successor.principal,
+            device: owner.device,
+        },
+        &owner.device_key,
+    )
+    .unwrap();
+    daemon
+        .call(AuthorityRequest::VetoReissue(veto))
+        .await
+        .unwrap();
+    daemon.stop().await;
+    let daemon = Daemon::start(org.state.path()).await;
+    let (AuthorityResponse::ReissueNotice(Some(saved)), None) = daemon
+        .call(AuthorityRequest::ReissueNotice(successor.principal))
+        .await
+        .unwrap()
+    else {
+        panic!("a durable veto")
+    };
+    assert!(saved.vetoed && !saved.finalized);
+    assert_eq!(saved.ticket, notice.ticket);
+    assert_eq!(
+        daemon
+            .call(AuthorityRequest::FinalizeReissue(successor.principal))
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn installed_endpoint_reads_role_monitor_without_claiming_witnessed_kt() {
+    use rtk_api::{
+        dto::{ExplainRequest, ExplainTarget, PrincipalPageRequest, Reply},
+        ops,
+    };
+    use rtk_crypto::{KeyClass, KeyStore, MemoryKeyStore, SigningKey};
+    use rtkd_core::{
+        endpoint::EndpointRuntime,
+        process::ProcessRole,
+        supervisor::{ChildSpec, RestartPolicy, Supervisor, SupervisorPlan},
+    };
+    use std::sync::Arc;
+    let state = tempfile::tempdir().unwrap();
+    let mut org = Org::new();
+    let source = support::StatusSource::start().await;
+    org.trust_status_origin(&source.ca, &source.origin, source.address);
+    let daemon = Daemon::start(org.state.path()).await;
+    let keys = Arc::new(MemoryKeyStore::new());
+    let release = SigningKey::generate(&mut org.rng, KeyClass::ReleaseSigner);
+    let endpoint = rtk_sdk::Endpoint::create(
+        rtk_store::EndpointStore::in_memory().unwrap(),
+        rtk_sdk::EndpointConfig {
+            keystore: keys.clone(),
+            clock: Arc::new(SystemClock),
+            rng: Box::new(rtk_crypto::OsRng),
+            pool: Arc::new(
+                rtk_crypto::ComputePool::new(2.try_into().unwrap(), 32.try_into().unwrap())
+                    .unwrap(),
+            ),
+            profiles: rtkd_core::endpoint::approved_profiles(&release).unwrap(),
+            trust: rtk_sdk::TrustAnchors {
+                kt: rtkd_core::endpoint::local_kt_trust(),
+                org_roots: vec![rtk_identity::OrgRoot::new(org.org, org.configuration.root)],
+                broker: rtk_sdk::local_broker::key(&state.path().join("broker")).unwrap(),
+                release_signers: vec![release.verifying_key()],
+            },
+            operations: rtk_policy::OperationRegistry::core(),
+            wake: rtk_sdk::WakeLimits::default(),
+        },
+    )
+    .await
+    .unwrap();
+    let plan = org.human_plan(2);
+    let (ticket, bearer) = issued(
+        daemon
+            .call(AuthorityRequest::IssueTicket(org.invitation(&plan)))
+            .await
+            .unwrap(),
+    );
+    let (human, redemption) = org.redeem_device(
+        plan,
+        ticket,
+        bearer,
+        endpoint.device(),
+        keys.signing_key(rtk_sdk::DEVICE_KEY).unwrap().unwrap(),
+    );
+    let result = enrolled(
+        daemon
+            .call_with(redemption.request, Some(redemption.bearer.as_bytes()))
+            .await
+            .unwrap(),
+    );
+    endpoint
+        .install_identity(rtk_sdk::Identity {
+            certificate: result.certificate,
+            credential: result.credential,
+            certificate_signer: endpoint.device_key(),
+            authority: org.configuration.organization.statement.authority.clone(),
+        })
+        .await
+        .unwrap();
+    let (good, registration) = org.monitor_binding(
+        &human,
+        vec![format!("{}/good", source.origin)],
+        DurationMs::from_secs(60),
+    );
+    daemon.call(registration).await.unwrap();
+    let poll = wait_for(|| async {
+        org.external_status(&daemon, human.principal, good)
+            .await
+            .high_water
+    })
+    .await;
+    daemon.stop().await;
+    let runtime = Arc::new(
+        EndpointRuntime::from_endpoint(
+            endpoint,
+            release,
+            org.configuration.root,
+            state.path().to_owned(),
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    let (url, broker) = api::provision_broker(&state, &runtime).await;
+    runtime.start_remote_broker(&url).await.unwrap();
+    let supervisor = Supervisor::start_in(
+        SupervisorPlan {
+            executable: support::binary(),
+            children: vec![ChildSpec {
+                role: ProcessRole::Authority,
+                required: false,
+            }],
+        },
+        RestartPolicy::default(),
+        Arc::new(SystemClock),
+        org.state.path().to_owned(),
+    )
+    .unwrap();
+    let mut peer = supervisor.role(ProcessRole::Authority).unwrap();
+    peer.wait_running().await.unwrap();
+    let api = api::Api::start_with_peers(
+        state.path(),
+        runtime.clone(),
+        vec![(ProcessRole::Authority, peer)],
+    )
+    .await;
+    let list = PrincipalPageRequest {
+        principal: human.principal,
+        cursor: None,
+        limit: 20,
+    };
+    let listed = api::completed(api.call::<ops::KeyList>(&list).await);
+    let view = listed
+        .items
+        .iter()
+        .find(|item| item.key == good.into())
+        .unwrap();
+    assert_eq!(
+        view.external_status_checked_at,
+        Some(poll.statement.polled_at)
+    );
+    assert!(!view.revoked);
+    let explanation = api
+        .call::<ops::Explain>(&ExplainRequest {
+            target: ExplainTarget::Key(good.into()),
+            diagram: false,
+        })
+        .await;
+    let Reply::Reported {
+        outcome: Outcome::PolicyInputStale,
+        result: Some(report),
+        ..
+    } = explanation.reply
+    else {
+        panic!("polling alone does not certify KT acceptance")
+    };
+    assert_eq!(report.key.as_ref(), Some(view));
+    assert_eq!(report.detail.unwrap()["external_status_stale"], false);
+    supervisor.shutdown().await.unwrap();
+    let offline = api::completed(api.call::<ops::KeyList>(&list).await);
+    assert!(!offline.items.iter().any(|item| item.key == good.into()));
+    api.close().await;
+    runtime.stop_monitoring().await;
+    broker.shutdown().await;
 }
