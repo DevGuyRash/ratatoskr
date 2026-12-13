@@ -2622,3 +2622,22 @@ async fn provisioned_verifier_keeps_a_single_receipt_across_restart_and_fences_o
     );
     daemon.stop().await;
 }
+
+#[test]
+fn neither_half_of_a_verifier_store_can_be_silently_reprovisioned() {
+    let org = Org::new();
+    let directory = org.directory().join("verifier");
+    std::fs::create_dir(&directory).unwrap();
+    for file in ["keys.rce", "machine.key"] {
+        let half = directory.join(file);
+        std::fs::write(&half, []).unwrap();
+        assert_eq!(
+            rtkd_core::roles::authority_provisioning(org.state.path())
+                .unwrap_err()
+                .outcome(),
+            Outcome::TargetUnavailable
+        );
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+        std::fs::remove_file(half).unwrap();
+    }
+}

@@ -15,6 +15,7 @@ use std::{num::NonZeroUsize, sync::Arc};
 pub struct Fixture {
     pub root_signer: SigningKey,
     pub keys: Arc<MemoryKeyStore>,
+    pub verifier_keys: Arc<MemoryKeyStore>,
     pub root: OrgRoot,
     pub config: Signed<OrgConfiguration>,
     pub operator: SigningKey,
@@ -84,6 +85,7 @@ impl Fixture {
         .unwrap();
         Self {
             keys,
+            verifier_keys: Arc::new(MemoryKeyStore::new()),
             root: OrgRoot::new(org, root_key.verifying_key()),
             root_signer: root_key,
             config,
@@ -142,6 +144,7 @@ impl Fixture {
         )
         .await
         .unwrap()
+        .with_verifier_store(Some(self.verifier_keys.clone()))
     }
     pub fn feed_request(&self, from: u64, max: usize) -> Signed<AuthorityFeedRequest> {
         Signed::sign(

@@ -45,7 +45,9 @@ async fn verifier<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
     let a = f.open(p.clone(), j.clone()).await;
     let (principal, device) = f.enroll(&a, 2, PrincipalKind::Agent).await;
     let vkey = SigningKey::generate(&mut f.rng, KeyClass::Verifier);
-    f.keys.put_signing_key(VERIFIER_KEY, &vkey).unwrap();
+    f.verifier_keys
+        .put_signing_key(VERIFIER_KEY, &vkey)
+        .unwrap();
     let config = configuration(&vkey);
     let init = a
         .configure_verifier(f.command(config.clone()))
@@ -188,7 +190,7 @@ async fn verifier<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
             .outcome(),
         Outcome::Fenced
     );
-    f.keys.advance_state_counter().unwrap();
+    f.verifier_keys.advance_state_counter().unwrap();
     assert_eq!(
         a.verifier_epoch().await.unwrap_err().outcome(),
         Outcome::BrokerRecordRegressed
@@ -327,7 +329,9 @@ async fn prepare_handover<P: JournalApplier, J: JournalStore>(
     let a = f.open(p, j).await;
     let (principal, device) = f.enroll(&a, 2, PrincipalKind::Agent).await;
     let vkey = SigningKey::generate(&mut f.rng, KeyClass::Verifier);
-    f.keys.put_signing_key(VERIFIER_KEY, &vkey).unwrap();
+    f.verifier_keys
+        .put_signing_key(VERIFIER_KEY, &vkey)
+        .unwrap();
     let epoch = a
         .configure_verifier(f.command(configuration(&vkey)))
         .await
@@ -532,14 +536,19 @@ async fn handover_round_trip<P: JournalApplier, J: JournalStore>(
 ) {
     let mut h = prepare_handover(p.clone(), j.clone(), false).await;
     let old_epoch = h.pending.statement.authorization.epoch;
-    let old_configuration = configuration(&h.f.keys.signing_key(VERIFIER_KEY).unwrap().unwrap());
+    let old_configuration = configuration(
+        &h.f.verifier_keys
+            .signing_key(VERIFIER_KEY)
+            .unwrap()
+            .unwrap(),
+    );
     // A separate member has the same authenticated devices, but no old verifier journal
     // or shared keystore. All successor signatures come from its real public endpoints.
     let mut fresh = Fixture::new();
     let second = fresh.open(fresh_p.clone(), fresh_j.clone()).await;
     fresh.enroll(&second, 2, PrincipalKind::Agent).await;
     fresh
-        .keys
+        .verifier_keys
         .put_signing_key(VERIFIER_KEY, &h.keys[1])
         .unwrap();
     let before_import = second.journal_head().await.unwrap();
@@ -601,7 +610,9 @@ async fn handover_round_trip<P: JournalApplier, J: JournalStore>(
         .accept_verifier_transition(h.evidence.clone())
         .await
         .unwrap();
-    h.f.keys.put_signing_key(VERIFIER_KEY, &h.keys[0]).unwrap();
+    h.f.verifier_keys
+        .put_signing_key(VERIFIER_KEY, &h.keys[0])
+        .unwrap();
     let accepted =
         h.a.accept_verifier_transition(h.evidence.clone())
             .await
@@ -881,7 +892,12 @@ async fn conflicting_witnessed_freezes_halt_persistently() {
             authorization: durable.authorization.clone(),
             anchor: durable.anchor,
         },
-        &first.f.keys.signing_key(VERIFIER_KEY).unwrap().unwrap(),
+        &first
+            .f
+            .verifier_keys
+            .signing_key(VERIFIER_KEY)
+            .unwrap()
+            .unwrap(),
     )
     .unwrap();
     first
@@ -911,7 +927,7 @@ async fn conflicting_witnessed_freezes_halt_persistently() {
     );
     first
         .f
-        .keys
+        .verifier_keys
         .put_signing_key(VERIFIER_KEY, &first.keys[0])
         .unwrap();
     let acceptances = first.keys[..2]
@@ -971,7 +987,7 @@ async fn independent_old_members_sign_the_same_state_and_freeze_at_quorum() {
             )
             .await;
         let (human, device) = f.enroll(&a, 2, PrincipalKind::Human).await;
-        f.keys.put_signing_key(VERIFIER_KEY, key).unwrap();
+        f.verifier_keys.put_signing_key(VERIFIER_KEY, key).unwrap();
         let epoch = a
             .configure_verifier(f.command(config.clone()))
             .await
@@ -1063,7 +1079,9 @@ async fn single_member_can_abort_an_uncommitted_transition_vote() {
         )
         .await;
     let vkey = SigningKey::generate(&mut f.rng, KeyClass::Verifier);
-    f.keys.put_signing_key(VERIFIER_KEY, &vkey).unwrap();
+    f.verifier_keys
+        .put_signing_key(VERIFIER_KEY, &vkey)
+        .unwrap();
     let epoch = a
         .configure_verifier(f.command(configuration(&vkey)))
         .await
@@ -1139,7 +1157,7 @@ async fn three_members_cannot_use_a_transition_vote_and_keep_an_old_quorum() {
             )
             .await;
         let (human, device) = f.enroll(&a, 2, PrincipalKind::Human).await;
-        f.keys.put_signing_key(VERIFIER_KEY, key).unwrap();
+        f.verifier_keys.put_signing_key(VERIFIER_KEY, key).unwrap();
         let epoch = a
             .configure_verifier(f.command(config.clone()))
             .await
@@ -1231,7 +1249,7 @@ async fn three_members_cannot_use_a_transition_vote_and_keep_an_old_quorum() {
                 )
                 .await;
             fresh
-                .keys
+                .verifier_keys
                 .put_signing_key(VERIFIER_KEY, &template.keys[1])
                 .unwrap();
             let cmd = fresh.command(config.clone());
@@ -1352,7 +1370,7 @@ async fn three_members(
             )
             .await;
         let (human, device) = f.enroll(&a, 2, PrincipalKind::Human).await;
-        f.keys.put_signing_key(VERIFIER_KEY, key).unwrap();
+        f.verifier_keys.put_signing_key(VERIFIER_KEY, key).unwrap();
         let epoch = a
             .configure_verifier(f.command(config.clone()))
             .await
@@ -1476,7 +1494,7 @@ async fn probe_r4_nonvoter_redeems_after_durable_freeze() {
         )
         .await;
     fresh
-        .keys
+        .verifier_keys
         .put_signing_key(VERIFIER_KEY, &template.keys[1])
         .unwrap();
     let cmd = fresh.command(config.clone());

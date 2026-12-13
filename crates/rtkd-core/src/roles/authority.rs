@@ -204,6 +204,7 @@ pub fn authority_provisioning(state: &Path) -> Result<Option<AuthorityRoleConfig
             "authority keys unprovisioned",
         ));
     }
+    verifier::provisioned(&directory.join("verifier"))?;
     Ok(Some(configuration))
 }
 
@@ -328,12 +329,19 @@ async fn provisioned(
         let keys = crate::custody::key_store(&directory)?;
         let seeds = seeds(&keys, &namespace)?;
         let store = directory.join("verifier");
-        let verifier =
-            if store.join("keys.rce").try_exists()? && store.join("machine.key").try_exists()? {
-                Some(crate::custody::key_store(&store)?)
-            } else {
-                None
-            };
+        let verifier = if verifier::provisioned(&store)? {
+            let keys = crate::custody::key_store(&store)?;
+            if keys
+                .signing_key(rtk_authority::VERIFIER_KEY)
+                .map_err(domain)?
+                .is_none()
+            {
+                return Err(Error::denied("missing verifier signing key"));
+            }
+            Some(keys)
+        } else {
+            None
+        };
         Ok(Provisioned {
             verifier,
             keys,

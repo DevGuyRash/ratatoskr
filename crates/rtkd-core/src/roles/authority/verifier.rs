@@ -20,6 +20,21 @@ pub struct VerifierProvisioning {
     pub availability_commitment: String,
 }
 
+/// A partial installation is distinct from a deployment that never opted in.
+pub(super) fn provisioned(directory: &Path) -> Result<bool> {
+    match (
+        directory.join("keys.rce").try_exists()?,
+        directory.join("machine.key").try_exists()?,
+    ) {
+        (true, true) => Ok(true),
+        (false, false) => Ok(false),
+        _ => Err(Error::refused(
+            rtk_types::Outcome::TargetUnavailable,
+            "incomplete verifier store",
+        )),
+    }
+}
+
 /// Offline provisioning. The declaration is public. Only the verifier store
 /// holds the signing key. Never replace an existing store's missing key.
 pub async fn verifier_declaration(
@@ -34,7 +49,7 @@ pub async fn verifier_declaration(
     let directory = state.join("authority/verifier");
     crate::custody::pool()?
         .submit(move || -> Result<_> {
-            let existing = directory.join("keys.rce").try_exists()?;
+            let existing = provisioned(&directory)?;
             let keys = crate::custody::key_store(&directory)?;
             let signer = match keys.signing_key(VERIFIER_KEY).map_err(super::domain)? {
                 Some(signer) => signer,
