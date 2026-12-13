@@ -688,7 +688,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.device.rotate/3"
+    "schema": "cli.json.device.rotate/4"
   },
   "directory.search": {
     "operation": "directory.search",
@@ -734,7 +734,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.enroll/3"
+    "schema": "cli.json.enroll/4"
   },
   "evidence": {
     "operation": "evidence",

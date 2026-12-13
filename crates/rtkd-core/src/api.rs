@@ -986,11 +986,21 @@ pub fn reported(
     proposal: Option<rtk_types::ProposalId>,
     reason: Option<&str>,
 ) -> Result<Value> {
+    reported_with_retry(operation, outcome, proposal, reason, None)
+}
+
+pub(crate) fn reported_with_retry(
+    operation: OperationId,
+    outcome: Outcome,
+    proposal: Option<rtk_types::ProposalId>,
+    reason: Option<&str>,
+    retry: Option<rtk_types::DurationMs>,
+) -> Result<Value> {
     let value = serde_json::json!({
         "operation": operation, "schema": operation.spec().schema_id(),
         "reply": { "status": "reported", "outcome": outcome,
             "result": null, "proposal_id": proposal,
-            "retry_after": if outcome == Outcome::Overloaded { Some(rtk_types::DurationMs::from_millis(100)) } else { None },
+            "retry_after": if outcome == Outcome::Overloaded { Some(retry.unwrap_or(rtk_types::DurationMs::from_millis(100))) } else { None },
             "reason": reason }
     });
     validate(operation, &value)?;

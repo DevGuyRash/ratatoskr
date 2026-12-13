@@ -765,11 +765,11 @@ catalogue! {
     Interrupt: "interrupt", 2, InterruptRequest => Committed, Send, false, "Request a cooperative interrupt with its deadline.";
     Burn: "burn", 2, BurnRequest => Committed, Send, false, "Request an authorized burn without asserting third-party deletion.";
     Checkpoint: "checkpoint", 2, CheckpointRequest => CheckpointResult, Write, false, "Create a signed chain checkpoint.";
-    Enroll: "enroll", 3, EnrollRequest => EnrollmentResult, Identity, false, "Prepare enrollment and link a new device out of band, with separated secret-material handling.";
+    Enroll: "enroll", 4, EnrollRequest => EnrollmentResult, Identity, false, "Prepare enrollment, begin or poll a headless device code, or link a new device out of band.";
     DeviceList: "device.list", 2, PrincipalPageRequest => Page<DeviceView>, Read, false, "List canonical signed device certificates.";
     DeviceGet: "device.get", 2, DeviceRequest => DeviceView, Read, false, "Read a signed device certificate.";
     DeviceRevoke: "device.revoke", 2, DeviceRequest => Committed, Identity, false, "Revoke a device journal-first.";
-    DeviceRotate: "device.rotate", 3, DeviceRequest => EnrollmentResult, Identity, false, "Prepare a device-key rotation without exposing private keys.";
+    DeviceRotate: "device.rotate", 4, DeviceRequest => EnrollmentResult, Identity, false, "Prepare a device-key rotation without exposing private keys.";
     KeyList: "key.list", 2, PrincipalPageRequest => Page<KeyView>, Read, false, "List public key material and role bindings.";
     KeyBind: "key.bind", 3, KeyBindRequest => Committed, Identity, false, "Bind an external key to a role with its two-way attestation through the required ceremony.";
     KeyRevoke: "key.revoke", 3, KeyRequest => Committed, Identity, false, "Revoke an external key's role binding in its exact authority scope.";

@@ -49,7 +49,15 @@ pub(super) async fn dispatch(
                     peer.start().await?;
                 }
                 rtk_api::dto::DaemonRole::Broker => {
-                    context.endpoint()?.start_embedded_broker().await?
+                    if let Some((_, peer)) = context
+                        .peers
+                        .iter()
+                        .find(|(role, _)| *role == ProcessRole::Broker)
+                    {
+                        peer.clone().start().await?;
+                    } else {
+                        context.endpoint()?.start_embedded_broker().await?;
+                    }
                 }
                 _ => return Err(Error::refused(Outcome::NotFound, "configured daemon role")),
             }
@@ -74,7 +82,15 @@ pub(super) async fn dispatch(
                     peer.stop().await?;
                 }
                 rtk_api::dto::DaemonRole::Broker => {
-                    context.endpoint()?.stop_embedded_broker().await?;
+                    if let Some((_, peer)) = context
+                        .peers
+                        .iter()
+                        .find(|(role, _)| *role == ProcessRole::Broker)
+                    {
+                        peer.clone().stop().await?;
+                    } else {
+                        context.endpoint()?.stop_embedded_broker().await?;
+                    }
                 }
                 _ => return Err(Error::refused(Outcome::NotFound, "configured daemon role")),
             }
@@ -189,10 +205,18 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
             }
         }
     }
-    running.retain(|role| *role != rtk_api::dto::DaemonRole::Broker);
+    if !context
+        .peers
+        .iter()
+        .any(|(role, _)| *role == ProcessRole::Broker)
+    {
+        running.retain(|role| *role != rtk_api::dto::DaemonRole::Broker);
+    }
     let mut held = None;
     if let Some(endpoint) = &context.endpoint {
-        if endpoint.sequencer().await.is_ok() {
+        if !running.contains(&rtk_api::dto::DaemonRole::Broker)
+            && endpoint.sequencer().await.is_ok()
+        {
             running.push(rtk_api::dto::DaemonRole::Broker);
         }
         // A broker client that stopped at something it could not handle, a delivery it could not

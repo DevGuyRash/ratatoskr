@@ -76,6 +76,7 @@ pub(super) async fn dispatch(
             crate::api::completed(
                 operation,
                 rtk_api::dto::EnrollmentResult {
+                    pending_device_code: None,
                     proposal: Some(proposal),
                     device: runtime.device(),
                     credential: Some(

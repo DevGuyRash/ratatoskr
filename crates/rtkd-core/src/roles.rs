@@ -3,6 +3,8 @@
 
 mod authority;
 pub use authority::bridge;
+pub(crate) use authority::enrollment;
+pub use authority::enrollment::{approve_device_code, enrollment_broker};
 pub(crate) use authority::monitored_keys;
 mod witness;
 pub use authority::{

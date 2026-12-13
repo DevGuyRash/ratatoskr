@@ -21358,7 +21358,7 @@
   },
   {
     "name": "enroll",
-    "description": "Prepare enrollment and link a new device out of band, with separated secret-material handling.",
+    "description": "Prepare enrollment, begin or poll a headless device code, or link a new device out of band.",
     "inputSchema": {
       "$defs": {
         "DurationMs": {
@@ -21368,8 +21368,40 @@
           "type": "integer"
         },
         "EnrollLink": {
-          "description": "One step of an out-of-band device link (§4.3). Each artifact is shown on one device and\ncarried to the other as a QR code or typed text, never through the broker.",
+          "description": "Headless enrollment (§4.2) or a native handoff. Device-link artifacts (§4.3)\nare carried out of band, never through the broker.",
           "oneOf": [
+            {
+              "additionalProperties": false,
+              "description": "Prove a fresh device key and show a short code for a human approver.",
+              "properties": {
+                "step": {
+                  "const": "device-code",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Retrieve a separate device's approval with the original device signing key.",
+              "properties": {
+                "step": {
+                  "const": "poll-device-code",
+                  "type": "string"
+                },
+                "ticket": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "ticket"
+              ],
+              "type": "object"
+            },
             {
               "additionalProperties": false,
               "description": "On a device of the principal: the invitation to show the new device.",
@@ -21722,7 +21754,7 @@
                   "type": "null"
                 }
               ],
-              "description": "One step of linking a new device over a channel that does not pass through the broker."
+              "description": "An enrollment step, including native device-code requests to the org broker."
             },
             "new_device": {
               "type": "boolean"
@@ -21789,7 +21821,7 @@
           ]
         }
       },
-      "$id": "urn:ratatoskr:cli.json.enroll/3:request",
+      "$id": "urn:ratatoskr:cli.json.enroll/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Prepare enrollment. Sensitive recovery/enrollment material travels on a separate authenticated channel.",
@@ -21806,7 +21838,7 @@
               "type": "null"
             }
           ],
-          "description": "One step of linking a new device over a channel that does not pass through the broker."
+          "description": "An enrollment step, including native device-code requests to the org broker."
         },
         "new_device": {
           "type": "boolean"
@@ -22012,7 +22044,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.device.rotate/3:request",
+      "$id": "urn:ratatoskr:cli.json.device.rotate/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Address a device by its existing tier-0 ID.",

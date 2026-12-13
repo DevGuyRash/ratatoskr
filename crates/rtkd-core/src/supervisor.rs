@@ -459,9 +459,18 @@ mod unix {
                 return Err(Error::malformed("duplicate or recursive child role"));
             }
             let cancel = CancellationToken::new();
-            let mut handles = BTreeMap::new();
+            let mut handles: BTreeMap<ProcessRole, (bool, RoleHandle)> = BTreeMap::new();
             let mut tasks = JoinSet::new();
-            for spec in plan.children {
+            let mut children = plan.children;
+            children.sort_by_key(|spec| spec.role == ProcessRole::Broker);
+            for spec in children {
+                let authority = if spec.role == ProcessRole::Broker && state_directory.is_some() {
+                    handles
+                        .get(&ProcessRole::Authority)
+                        .map(|(_, role)| role.clone())
+                } else {
+                    None
+                };
                 let (enabled, desired) = watch::channel(true);
                 let (publish, state) = watch::channel(RoleState::Starting);
                 let (calls, receiver) = mpsc::channel(8);
@@ -489,6 +498,7 @@ mod unix {
                     receiver,
                     state_directory.clone(),
                     desired,
+                    authority,
                 ));
             }
             Ok(Self {
@@ -586,6 +596,7 @@ mod unix {
         deadline: Duration,
         cancel: &CancellationToken,
         state_directory: Option<&std::path::Path>,
+        enrollment: bool,
     ) -> Result<Incarnation> {
         let directory = tempfile::Builder::new().prefix("rtkd-role-").tempdir()?;
         let socket = directory.path().join("peer.sock");
@@ -606,6 +617,9 @@ mod unix {
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .process_group(0);
+        if enrollment {
+            command.arg("--enrollment-child");
+        }
         let spawned = command.spawn()?;
         let pid = spawned
             .id()
@@ -696,6 +710,7 @@ mod unix {
         mut calls: mpsc::Receiver<Call>,
         state_directory: Option<PathBuf>,
         mut enabled: watch::Receiver<bool>,
+        authority: Option<RoleHandle>,
     ) -> Result<()> {
         let mut attempt = 0;
         let mut generation: u32 = 0;
@@ -717,6 +732,7 @@ mod unix {
                 restart.start_timeout,
                 &cancel,
                 state_directory.as_deref(),
+                authority.is_some(),
             )
             .await
             {
@@ -735,22 +751,39 @@ mod unix {
                 // a child exit, timeout or shutdown are discarded together with their stream.
                 let monitor = session.monitor.recv();
                 tokio::pin!(monitor);
-                loop {
-                    tokio::select! {biased;
-                        _=cancel.cancelled()=>break,
-                        changed = enabled.changed() => { if changed.is_err() || !*enabled.borrow() { break; } },
-                        _=session.child.0.wait()=>break,
-                        _=&mut monitor=>break,
-                        call=calls.recv()=>{
-                            let Some(call)=call else {break};
-                            let request=async {
-                                let exchange=async {session.application.send(&call.payload).await?;session.application.recv_secret(rtk_ipc::MAX_FRAME_SIZE).await};
-                                exchange.await.map_err(|_|Error::refused(Outcome::OutcomeUnknown {reason:None},"role request lost its reply"))
-                            };
-                            let result=tokio::select! {biased;_=cancel.cancelled()=>Err(Error::refused(Outcome::OutcomeUnknown {reason:None},"role stopped during request")),_= &mut monitor=>Err(Error::refused(Outcome::OutcomeUnknown {reason:None},"role monitor lost during request")),r=tokio::time::timeout(restart.call_timeout,request)=>r.unwrap_or_else(|_|Err(Error::refused(Outcome::TimedOut,"role call deadline")))};
-                            if let Err(error) = &result { last_outcome = rtk_types::HasOutcome::outcome(error); }
-                            let failed=result.is_err();if failed {publish.send_replace(RoleState::Backoff {attempt,at:clock.now()});}
-                            let _=call.reply.send(result);if failed {break}
+                if let Some(authority) = &authority {
+                    // The enrollment broker initiates requests on its authenticated
+                    // stream. Only the two private enrollment messages may cross it.
+                    tokio::select! {
+                        _ = cancel.cancelled() => {},
+                        _ = enabled.wait_for(|on| !*on) => {},
+                        _ = async {
+                            while let Some(call) = calls.recv().await {
+                                let _ = call.reply.send(Err(Error::absent("broker initiates the enrollment channel")));
+                            }
+                        } => {},
+                        _ = session.child.0.wait() => {},
+                        _ = &mut monitor => {},
+                        _ = crate::roles::enrollment::relay(authority, &mut session.application) => {},
+                    }
+                } else {
+                    loop {
+                        tokio::select! {biased;
+                            _=cancel.cancelled()=>break,
+                            changed = enabled.changed() => { if changed.is_err() || !*enabled.borrow() { break; } },
+                            _=session.child.0.wait()=>break,
+                            _=&mut monitor=>break,
+                            call=calls.recv()=>{
+                                let Some(call)=call else {break};
+                                let request=async {
+                                    let exchange=async {session.application.send(&call.payload).await?;session.application.recv_secret(rtk_ipc::MAX_FRAME_SIZE).await};
+                                    exchange.await.map_err(|_|Error::refused(Outcome::OutcomeUnknown {reason:None},"role request lost its reply"))
+                                };
+                                let result=tokio::select! {biased;_=cancel.cancelled()=>Err(Error::refused(Outcome::OutcomeUnknown {reason:None},"role stopped during request")),_= &mut monitor=>Err(Error::refused(Outcome::OutcomeUnknown {reason:None},"role monitor lost during request")),r=tokio::time::timeout(restart.call_timeout,request)=>r.unwrap_or_else(|_|Err(Error::refused(Outcome::TimedOut,"role call deadline")))};
+                                if let Err(error) = &result { last_outcome = rtk_types::HasOutcome::outcome(error); }
+                                let failed=result.is_err();if failed {publish.send_replace(RoleState::Backoff {attempt,at:clock.now()});}
+                                let _=call.reply.send(result);if failed {break}
+                            }
                         }
                     }
                 }

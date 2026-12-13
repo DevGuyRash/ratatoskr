@@ -51,6 +51,7 @@ const ORG_FILE: &str = "daemon.org";
 pub struct EndpointRuntime {
     endpoint: Endpoint,
     principal: PrincipalId,
+    enrollment: Option<Arc<RemoteBrokerProvision>>,
     device: DeviceId,
     release: SigningKey,
     state_dir: PathBuf,
@@ -215,10 +216,28 @@ impl EndpointRuntime {
             release_signers: vec![release.verifying_key()],
         };
         let remote = load_remote_provision(state_dir)?;
+        let pins = state_dir.join("kt-trust.rce");
+        let enrollment = if remote
+            .as_ref()
+            .is_some_and(|p| p.anchor.root != root.verifying_key())
+            && pins.try_exists()?
+        {
+            let kt = crate::read_trust_bundle(&pins)
+                .map_err(|o| Error::refused(o, "enrollment KT pins"))?;
+            if monitoring.as_ref().is_some_and(|config| config.kt != kt) {
+                return Err(Error::refused(
+                    Outcome::PolicyDenied,
+                    "conflicting remote KT pins",
+                ));
+            }
+            Some(kt)
+        } else {
+            None
+        };
         let trust = remote.as_ref().map_or_else(
             || local_trust.clone(),
             |provision| TrustAnchors {
-                kt: local_trust.kt.clone(),
+                kt: enrollment.as_ref().unwrap_or(&local_trust.kt).clone(),
                 org_roots: vec![OrgRoot::new(provision.anchor.org, provision.anchor.root)],
                 broker: provision.broker,
                 release_signers: local_trust.release_signers.clone(),
@@ -314,23 +333,6 @@ impl EndpointRuntime {
         let bootstrap_root = remote
             .as_ref()
             .map_or(root.verifying_key(), |provision| provision.anchor.root);
-        if let Ok(identity) = endpoint.identity().await {
-            let bootstrap = PublicBootstrap {
-                identity: identity.clone(),
-                anchor: rtk_sdk::local_broker::TrustAnchor {
-                    org: identity.credential.statement.org,
-                    root: bootstrap_root,
-                    authorities: vec![identity.authority.clone()],
-                    namespace: None,
-                    probationary: false,
-                },
-            };
-            std::fs::write(
-                state_dir.join("endpoint-bootstrap.rce"),
-                rtk_codec::to_vec(&bootstrap)
-                    .map_err(|_| Error::malformed("endpoint bootstrap"))?,
-            )?;
-        }
         let mut runtime = Self::from_endpoint(
             endpoint,
             release,
@@ -340,6 +342,12 @@ impl EndpointRuntime {
         )
         .await?;
         runtime.keystore = Some(keystore);
+        if let Ok(identity) = runtime.endpoint.identity().await {
+            runtime.save_bootstrap(identity)?;
+        }
+        if enrollment.is_some() {
+            runtime.enrollment = remote.map(Arc::new);
+        }
         if let Some(config) = monitoring {
             *runtime.monitor.lock().await = Some(crate::monitoring::Monitor::start(
                 runtime.endpoint.clone(),
@@ -358,7 +366,8 @@ impl EndpointRuntime {
         state_dir: PathBuf,
         client: Option<Arc<rtk_sdk::BrokerClient>>,
     ) -> Result<Self> {
-        // Before its enrollment a device stands for no principal; this placeholder names none.
+        // The provisional ID binds a headless request to this device across restarts.
+        // It represents no admitted principal until the SDK installs the certificate.
         let principal = match endpoint.identity().await {
             Ok(identity) => identity.certificate.statement.principal,
             Err(_) => PrincipalId::from_bytes(
@@ -372,6 +381,7 @@ impl EndpointRuntime {
         let session = client.map(|client| BrokerSession::new(&endpoint, client, None, None, None));
         Ok(Self {
             principal,
+            enrollment: None,
             device: endpoint.device(),
             endpoint,
             release,
@@ -407,6 +417,14 @@ impl EndpointRuntime {
             )
         })
     }
+    pub(crate) fn enrollment(&self) -> Result<&RemoteBrokerProvision> {
+        self.enrollment.as_deref().ok_or_else(|| {
+            Error::refused(
+                Outcome::PolicyInputStale,
+                "remote broker and KT pins required",
+            )
+        })
+    }
     pub fn principal(&self) -> PrincipalId {
         self.principal
     }
@@ -432,16 +450,46 @@ impl EndpointRuntime {
         Ok(())
     }
 
+    pub(crate) fn save_bootstrap(&self, identity: Identity) -> Result<()> {
+        let bootstrap = PublicBootstrap {
+            anchor: self.anchor(&identity),
+            identity,
+        };
+        self.save_public(
+            "endpoint-bootstrap.rce",
+            &rtk_codec::to_vec(&bootstrap).map_err(|_| Error::malformed("endpoint bootstrap"))?,
+        )
+    }
+
+    pub(crate) fn remember_ticket(&self, reference: &str) -> Result<()> {
+        self.save_public("device-code-ticket", reference.as_bytes())
+    }
+
+    fn save_public(&self, file: &str, contents: &[u8]) -> Result<()> {
+        use std::io::Write;
+        let mut pending = tempfile::NamedTempFile::new_in(&self.state_dir)?;
+        pending.write_all(contents)?;
+        pending.as_file().sync_all()?;
+        pending
+            .persist(self.state_dir.join(file))
+            .map_err(|e| e.error)?;
+        Ok(())
+    }
+
     /// Public local enrollment trust for a broker role; no endpoint key material is shared.
     pub async fn broker_anchor(&self) -> Result<rtk_sdk::local_broker::TrustAnchor> {
         let identity = self.endpoint.identity().await.map_err(domain)?;
-        Ok(rtk_sdk::local_broker::TrustAnchor {
+        Ok(self.anchor(&identity))
+    }
+
+    fn anchor(&self, identity: &Identity) -> rtk_sdk::local_broker::TrustAnchor {
+        rtk_sdk::local_broker::TrustAnchor {
             org: identity.credential.statement.org,
             root: self.root,
-            authorities: vec![identity.authority],
+            authorities: vec![identity.authority.clone()],
             namespace: None,
             probationary: false,
-        })
+        }
     }
 
     /// Public HTTPS origin of the attached sequencer, for its static locator pages.
@@ -926,11 +974,28 @@ pub fn remote_connector(
     if destination.protocol() != rtk_net::Protocol::Wss || path != "/v1/ws" {
         return Err(Error::malformed("remote broker endpoint"));
     }
+    let network = pinned_network(&destination, ca, addresses)?;
+    Ok(rtk_sdk::WssConnector::new(
+        network,
+        destination,
+        rtk_net::Limits {
+            request_bytes: rtk_proto::MAX_FRAME_LEN,
+            response_bytes: rtk_proto::MAX_FRAME_LEN,
+            ..Default::default()
+        },
+    ))
+}
+
+pub(crate) fn pinned_network(
+    destination: &rtk_net::Destination,
+    ca: Vec<u8>,
+    addresses: Vec<IpAddr>,
+) -> Result<rtk_net::Network> {
     let mut policy = rtk_net::NetworkPolicy::default();
     policy.allowed_ports.clear();
     policy
         .allowed_ports
-        .insert((rtk_net::Protocol::Wss, destination.port()));
+        .insert((destination.protocol(), destination.port()));
     policy
         .internal_destinations
         .push(rtk_net::InternalDestination {
@@ -952,15 +1017,7 @@ pub fn remote_connector(
         }),
         tls,
     );
-    Ok(rtk_sdk::WssConnector::new(
-        network,
-        destination,
-        rtk_net::Limits {
-            request_bytes: rtk_proto::MAX_FRAME_LEN,
-            response_bytes: rtk_proto::MAX_FRAME_LEN,
-            ..Default::default()
-        },
-    ))
+    Ok(network)
 }
 
 fn load_remote_provision(state_dir: &Path) -> Result<Option<RemoteBrokerProvision>> {
@@ -974,6 +1031,7 @@ fn load_remote_provision(state_dir: &Path) -> Result<Option<RemoteBrokerProvisio
         .map_err(|_| Error::malformed("remote broker provisioning"))?;
     if provision.endpoint.len() > 2048
         || provision.ca.is_empty()
+        || provision.ca.len() > 64 * 1024
         || provision.addresses.is_empty()
         || provision.addresses.len() > 16
     {

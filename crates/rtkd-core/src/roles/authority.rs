@@ -23,6 +23,7 @@ use std::{
 use zeroize::Zeroizing;
 
 pub mod bridge;
+pub(crate) mod enrollment;
 mod monitor;
 mod opaque;
 mod protocol;
@@ -437,6 +438,19 @@ async fn answer<P: JournalApplier, J: JournalStore>(
     requester: RequesterKey,
     request: Zeroizing<Vec<u8>>,
 ) -> (Reply, Option<Secret>) {
+    if let Some(query) = request.strip_prefix(&[enrollment::STANDING]) {
+        let reply = match enrollment::standing(service, query).await {
+            Ok(()) => Reply::Completed(AuthorityResponse::Done),
+            Err(error) => Reply::Refused(error),
+        };
+        return (reply, None);
+    }
+    if let Some(remote) = request.strip_prefix(&[enrollment::BROKER]) {
+        return match enrollment::answer(service, sessions, remote).await {
+            Ok((reply, secret)) => (Reply::Completed(reply), secret),
+            Err(error) => (Reply::Refused(error), None),
+        };
+    }
     let decoded = match unframe::<AuthorityRequest>(&request) {
         Ok(decoded) => decoded,
         Err(error) => return (Reply::Refused(AuthorityFailure::from(error)), None),

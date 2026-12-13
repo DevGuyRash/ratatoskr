@@ -58,6 +58,9 @@ enum Command {
         config: Option<PathBuf>,
         #[arg(long)]
         restored: bool,
+        /// Internal authenticated enrollment broker role.
+        #[arg(long, hide = true, conflicts_with_all = ["config", "restored"])]
+        enrollment_child: bool,
         /// Internal lifetime binding for the daemon's embedded broker child.
         #[cfg(target_os = "linux")]
         #[arg(long, hide = true)]
@@ -187,6 +190,28 @@ fn entry() -> Result<()> {
     } = &cli.command
     {
         rtkd_core::process::prepare_managed_child(*parent)?;
+    }
+    #[cfg(unix)]
+    if matches!(
+        cli.command,
+        Command::Broker {
+            enrollment_child: true,
+            ..
+        }
+    ) {
+        #[cfg(feature = "broker")]
+        {
+            let bootstrap = rtkd_core::supervisor::read_child_bootstrap(ProcessRole::Broker)?;
+            return runtime()?.block_on(rtkd_core::supervisor::run_child(
+                bootstrap,
+                rtkd_core::roles::enrollment_broker,
+            ));
+        }
+        #[cfg(not(feature = "broker"))]
+        return Err(Error::refused(
+            Outcome::CapabilityAbsent,
+            "broker feature is disabled",
+        ));
     }
     #[cfg(unix)]
     if matches!(cli.command, Command::Authority) {
@@ -619,6 +644,10 @@ impl rtkd_core::api::ApiExecutor for Control {
                     "authority role is not configured",
                 )
             })?;
+        // Only the direct TLS listener can supply a remote peer quota identity.
+        if !matches!(frame.first(), Some(0 | 1)) {
+            return Err(Error::refused(Outcome::Malformed, "local authority frame"));
+        }
         role.call_private(frame).await
     }
     async fn apply_authority_feeds(
@@ -686,6 +715,22 @@ async fn run(
             Err(error.outcome())
         }
     };
+    let enrollment = state_dir
+        .join("authority/enrollment-broker.toml")
+        .try_exists()
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "cannot inspect optional enrollment broker configuration");
+            false
+        });
+    let enrollment_enabled = enrollment && cfg!(feature = "broker") && authority == Ok(true);
+    if enrollment_enabled {
+        plan.children.push(rtkd_core::supervisor::ChildSpec {
+            role: ProcessRole::Broker,
+            required: false,
+        });
+    } else if enrollment {
+        tracing::warn!(outcome = %Outcome::CapabilityAbsent, "enrollment broker requires broker support and a provisioned authority");
+    }
     let supervisor = Supervisor::start_in(
         plan,
         RestartPolicy {
@@ -752,6 +797,9 @@ async fn run(
                 ProcessRole::Authority,
                 supervisor.role(ProcessRole::Authority)?,
             ));
+        }
+        if enrollment_enabled {
+            peers.push((ProcessRole::Broker, supervisor.role(ProcessRole::Broker)?));
         }
         // Only up can bootstrap a local installation. Missing stores must not be recreated
         // when a caller is just opening an existing endpoint for a single command.

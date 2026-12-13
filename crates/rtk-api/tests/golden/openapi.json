@@ -2527,8 +2527,40 @@
         "type": "string"
       },
       "EnrollLink": {
-        "description": "One step of an out-of-band device link (§4.3). Each artifact is shown on one device and\ncarried to the other as a QR code or typed text, never through the broker.",
+        "description": "Headless enrollment (§4.2) or a native handoff. Device-link artifacts (§4.3)\nare carried out of band, never through the broker.",
         "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "Prove a fresh device key and show a short code for a human approver.",
+            "properties": {
+              "step": {
+                "const": "device-code",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Retrieve a separate device's approval with the original device signing key.",
+            "properties": {
+              "step": {
+                "const": "poll-device-code",
+                "type": "string"
+              },
+              "ticket": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "ticket"
+            ],
+            "type": "object"
+          },
           {
             "additionalProperties": false,
             "description": "On a device of the principal: the invitation to show the new device.",
@@ -2881,7 +2913,7 @@
                 "type": "null"
               }
             ],
-            "description": "One step of linking a new device over a channel that does not pass through the broker."
+            "description": "An enrollment step, including native device-code requests to the org broker."
           },
           "new_device": {
             "type": "boolean"
@@ -2980,6 +3012,16 @@
               }
             ],
             "description": "Canonical RCE artifact: Signed<LinkOffer>, to carry to the inviting device."
+          },
+          "pending_device_code": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PendingDeviceCode"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "presentation": {
             "anyOf": [
@@ -6470,6 +6512,22 @@
           "content",
           "once",
           "expiry"
+        ],
+        "type": "object"
+      },
+      "PendingDeviceCode": {
+        "description": "Public reference to a pending headless enrollment. Polling requires the device key.",
+        "properties": {
+          "principal": {
+            "$ref": "#/components/schemas/PrincipalId"
+          },
+          "ticket": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "principal",
+          "ticket"
         ],
         "type": "object"
       },
@@ -26259,7 +26317,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.device.rotate/3"
+                          "const": "cli.json.device.rotate/4"
                         }
                       }
                     }
@@ -26284,7 +26342,7 @@
         },
         "summary": "Prepare a device-key rotation without exposing private keys.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.device.rotate/3",
+        "x-rtk-json-capability": "cli.json.device.rotate/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -27449,7 +27507,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.enroll/3"
+                          "const": "cli.json.enroll/4"
                         }
                       }
                     }
@@ -27472,9 +27530,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Prepare enrollment and link a new device out of band, with separated secret-material handling.",
+        "summary": "Prepare enrollment, begin or poll a headless device code, or link a new device out of band.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.enroll/3",
+        "x-rtk-json-capability": "cli.json.enroll/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",

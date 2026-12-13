@@ -87,10 +87,9 @@ impl DispatchContext {
     }
     pub fn endpoint(&self) -> Result<Arc<EndpointRuntime>> {
         self.lifecycle.require_endpoint()?;
-        // The identity authority serves enrollment and status monitoring; the endpoint's own
-        // operations never depend on it, so its absence refuses only authority calls.
+        // The optional authority and enrollment broker do not gate local endpoint operations.
         for (role, peer) in &self.peers {
-            if *role != ProcessRole::Authority {
+            if !matches!(role, ProcessRole::Authority | ProcessRole::Broker) {
                 peer.check()?;
             }
         }
