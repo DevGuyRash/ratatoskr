@@ -300,6 +300,8 @@ pub(super) fn run(
         request.certificate = Signed::sign(device, &member)?;
         request.device_set =
             DeviceSet::from_initial(request.certificate.clone(), &member.verifying_key(), None)?;
+        // Keep the invitation live while crossing the KT freshness boundary.
+        request.kt_max_staleness = DurationMs::from_secs(1);
         for (criterion, allowed, denied) in [
             (
                 direct,
@@ -330,12 +332,44 @@ pub(super) fn run(
                 rejected(&request, now, AdmissionCheck::ClientClass)
             };
             request.label = ConfidentialityLabel::Sealed;
-            let sealed = validate_add_commit(&request, &policy, now).is_ok();
+            let edge = request.kt.head_at.saturating_add(request.kt_max_staleness);
+            let sealed = validate_add_commit(&request, &policy, edge).is_ok();
+            let stale = validate_add_commit(
+                &request,
+                &policy,
+                edge.saturating_add(DurationMs::from_millis(1)),
+            );
+            let mut relaxed = request.clone();
+            relaxed.witness_k = 1;
+            let witness = validate_add_commit(&relaxed, &policy, now);
+            relaxed.witness_k = request.witness_k;
+            relaxed.kt_max_staleness =
+                DurationMs::from_hours(24).saturating_add(DurationMs::from_millis(1));
+            let age = validate_add_commit(&relaxed, &policy, now);
             request.lock = denied;
             checks.push(check(
                 criterion,
                 confidential
                     && sealed
+                    && matches!(
+                        &stale,
+                        Err(IdentityError::AdmissionRejected {
+                            check: AdmissionCheck::KeyTransparency
+                        })
+                    )
+                    && refused(stale, Outcome::NotAdmitted)
+                    && refused(
+                        witness,
+                        Outcome::BoundViolated {
+                            parameter: rtk_types::Param::KtWitnessK,
+                        },
+                    )
+                    && refused(
+                        age,
+                        Outcome::BoundViolated {
+                            parameter: rtk_types::Param::KtMaxStaleness,
+                        },
+                    )
                     && rejected(&request, now, AdmissionCheck::MembershipCriteria),
             ));
         }

@@ -722,6 +722,41 @@ fn projections(
         ));
     }
     let checks = results.entry("H-RPL-14").or_default();
+    let limit = DurationMs::from_hours(24);
+    let beyond = limit.saturating_add(DurationMs::from_millis(1));
+    for (criterion, age, fresh) in [
+        (crate::coverage::OPT_IN_FRESH, limit, true),
+        (crate::coverage::OPT_IN_STALE, beyond, false),
+    ] {
+        let export = |attachment, freshness| {
+            evaluate_derivative_export_kind(
+                now.saturating_add(age),
+                p(1),
+                space(),
+                &policy,
+                &projections,
+                platform.clone(),
+                attachment,
+                freshness,
+            )
+        };
+        let granted = export(Some(registration), limit);
+        let expected = if fresh {
+            granted == Ok(Decision::Allowed) && export(None, limit) == Ok(Decision::Withheld)
+        } else {
+            refused(granted, Outcome::PolicyStaleSyncRequired)
+        };
+        checks.push(check(
+            criterion,
+            expected
+                && refused(
+                    export(Some(registration), beyond),
+                    Outcome::BoundViolated {
+                        parameter: rtk_types::Param::ConsentFreshness,
+                    },
+                ),
+        ));
+    }
     for (name, author, time) in [("stale", p(1), expired), ("unknown", p(4), now)] {
         let gate = |kind| {
             decide(&projections, author, time, kind, Some(registration))

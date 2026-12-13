@@ -124,6 +124,9 @@ pub(crate) const BRIDGE_BURN: &str =
     "linked account consent does not cover a late author or a burned mirror retry";
 pub(crate) const FEDERATED_JOIN: &str =
     "federated witnessed key and confirmed join admit only the matching member";
+pub(crate) const OPT_IN_FRESH: &str = "bridge opt-in is attachment-specific at the consent freshness limit and refuses a looser bound";
+pub(crate) const OPT_IN_STALE: &str =
+    "expired bridge opt-in requires synchronization and cannot be revived by relaxing the bound";
 pub(crate) const DIRECT_NATIVE: &str = "native direct admission enforces the pair lock";
 pub(crate) const DIRECT_HOST: &str =
     "host-trusting direct admission enforces confidentiality and the pair lock";
@@ -243,10 +246,30 @@ pub fn combination_report(build_hash: [u8; 32], seed: u64) -> Result<Combination
             observed("H-RCH-1", R2_PASSPHRASE),
         ),
         (
+            "H-RPL-14/bridge/fresh",
+            &[
+                ("consent.bridge-opt-in", "fresh"),
+                ("core.security-bounds", "default"),
+                ("core.typed-outcomes", "default"),
+            ],
+            observed("H-RPL-14", OPT_IN_FRESH),
+        ),
+        (
+            "H-RPL-14/bridge/stale",
+            &[
+                ("consent.bridge-opt-in", "stale"),
+                ("core.security-bounds", "default"),
+                ("core.typed-outcomes", "default"),
+            ],
+            observed("H-RPL-14", OPT_IN_STALE),
+        ),
+        (
             "H-ADM-7/direct/native",
             &[
                 ("core.admission-validation", "native"),
                 ("space.direct", "default"),
+                ("core.security-bounds", "default"),
+                ("core.typed-outcomes", "default"),
             ],
             observed("H-ADM-7", DIRECT_NATIVE),
         ),
@@ -255,6 +278,8 @@ pub fn combination_report(build_hash: [u8; 32], seed: u64) -> Result<Combination
             &[
                 ("core.admission-validation", "host-trusting"),
                 ("space.direct", "default"),
+                ("core.security-bounds", "default"),
+                ("core.typed-outcomes", "default"),
             ],
             observed("H-ADM-7", DIRECT_HOST),
         ),
@@ -263,6 +288,8 @@ pub fn combination_report(build_hash: [u8; 32], seed: u64) -> Result<Combination
             &[
                 ("core.admission-validation", "native"),
                 ("space.bridged-pair", "default"),
+                ("core.security-bounds", "default"),
+                ("core.typed-outcomes", "default"),
             ],
             observed("H-ADM-7", BRIDGED_NATIVE),
         ),
@@ -271,6 +298,8 @@ pub fn combination_report(build_hash: [u8; 32], seed: u64) -> Result<Combination
             &[
                 ("core.admission-validation", "host-trusting"),
                 ("space.bridged-pair", "default"),
+                ("core.security-bounds", "default"),
+                ("core.typed-outcomes", "default"),
             ],
             observed("H-ADM-7", BRIDGED_HOST),
         ),

@@ -20,7 +20,10 @@ fn covering_array_reaches_every_registered_parameter_pair_without_claiming_execu
             );
         }
     }
-    assert!(report.manifest.pairs.iter().any(|p| p.covered));
+    assert_eq!(
+        report.manifest.pairs.iter().filter(|p| p.covered).count(),
+        26
+    );
     assert!(report.manifest.pairs.iter().any(|p| !p.covered));
     assert_eq!(report.manifest.groups.len(), NAMED_GROUPS.len());
     assert_eq!(NAMED_GROUPS.len(), 21);
@@ -50,6 +53,15 @@ fn covering_array_reaches_every_registered_parameter_pair_without_claiming_execu
             ("journal.authority.first", "secret.budget.partitioned"),
             ("journal.evidence", "secret.budget.partitioned"),
             ("bridge.notify.fixed", "space.direct"),
+            ("consent.bridge-opt-in", "core.security-bounds"),
+            ("consent.bridge-opt-in", "core.typed-outcomes"),
+            ("core.admission-validation", "core.security-bounds"),
+            ("core.admission-validation", "core.typed-outcomes"),
+            ("core.security-bounds", "core.typed-outcomes"),
+            ("core.security-bounds", "space.direct"),
+            ("core.security-bounds", "space.bridged-pair"),
+            ("core.typed-outcomes", "space.direct"),
+            ("core.typed-outcomes", "space.bridged-pair"),
             ("core.admission-validation", "space.direct"),
             ("core.admission-validation", "space.bridged-pair"),
             ("secret.budget.partitioned", "secret.budget.sequenced"),
@@ -76,6 +88,10 @@ fn covering_array_reaches_every_registered_parameter_pair_without_claiming_execu
     assert_eq!(
         admission,
         [
+            ("native", "core.security-bounds", "default"),
+            ("native", "core.typed-outcomes", "default"),
+            ("host-trusting", "core.security-bounds", "default"),
+            ("host-trusting", "core.typed-outcomes", "default"),
             ("native", "space.direct", "default"),
             ("native", "space.bridged-pair", "default"),
             ("host-trusting", "space.direct", "default"),
@@ -94,14 +110,30 @@ fn covering_array_reaches_every_registered_parameter_pair_without_claiming_execu
         else {
             continue;
         };
-        let admission;
-        let source = match first.as_str() {
-            "core.admission-validation" => {
-                admission = format!(
-                    "H-ADM-7/{}/{first_class}",
-                    second.as_str().strip_prefix("space.").unwrap()
-                );
-                &admission
+        let source: &str = match first.as_str() {
+            "consent.bridge-opt-in" => &format!("H-RPL-14/bridge/{first_class}"),
+            "core.admission-validation" | "core.security-bounds" | "core.typed-outcomes" => {
+                let path = record.run().case.strip_prefix("combination/").unwrap();
+                let (source, _) = path.split_once("/seed/").unwrap();
+                if matches!(source, "H-RPL-14/bridge/fresh" | "H-RPL-14/bridge/stale") {
+                    assert_eq!(first.as_str(), "core.security-bounds");
+                    assert_eq!(second.as_str(), "core.typed-outcomes");
+                } else {
+                    let (space, client) = source
+                        .strip_prefix("H-ADM-7/")
+                        .unwrap()
+                        .split_once('/')
+                        .unwrap();
+                    assert!(matches!(space, "direct" | "bridged-pair"));
+                    assert!(matches!(client, "native" | "host-trusting"));
+                    if let Some(lock) = second.as_str().strip_prefix("space.") {
+                        assert_eq!(lock, space);
+                    }
+                    if first.as_str() == "core.admission-validation" {
+                        assert_eq!(first_class, client);
+                    }
+                }
+                source
             }
             "bridge.notify.fixed" => "H-LNK-9/NG-16",
             "secret.budget.partitioned" => "H-SEC-8/NG-13",
@@ -152,7 +184,7 @@ proptest! {
 #[test]
 fn plans_do_not_grant_evidence_to_unobserved_capabilities() {
     let report = combination_report([9; 32], 3).unwrap();
-    for name in ["store.postgres.fenced", "core.typed-outcomes"] {
+    for name in ["store.postgres.fenced", "core.signature-binding"] {
         let id = rtk_types::capabilities::lookup(name)
             .unwrap()
             .capability_id();
