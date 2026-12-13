@@ -71,7 +71,7 @@ impl KtEntry {
             .attributes
             .iter()
             .filter_map(|attribute| match attribute {
-                KtAttribute::SponsoredAdmission(proof) => Some(proof),
+                KtAttribute::SponsoredAdmission(proof) => Some(proof.as_ref()),
                 _ => None,
             });
         let proof = proofs.next()?;
@@ -84,7 +84,7 @@ impl KtEntry {
 #[serde(rename_all = "kebab-case")]
 pub enum KtAttribute {
     /// The authority authenticated the first certificate's external admitting device (§4.2).
-    SponsoredAdmission(rtk_proto::Signed<rtk_proto::SponsoredAdmission>),
+    SponsoredAdmission(Box<rtk_proto::Signed<rtk_proto::SponsoredAdmission>>),
     /// A handle binding, live or retired.
     Handle(HandleBinding),
     /// An external key's role binding.

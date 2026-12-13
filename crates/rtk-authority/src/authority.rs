@@ -1031,7 +1031,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             )?;
             entry
                 .attributes
-                .push(rtk_kt::KtAttribute::SponsoredAdmission(admission));
+                .push(rtk_kt::KtAttribute::SponsoredAdmission(Box::new(admission)));
         }
         self.stage_kt(
             tx,

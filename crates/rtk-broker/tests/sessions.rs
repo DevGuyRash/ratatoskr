@@ -645,9 +645,9 @@ async fn device_authentication(env: Env) {
     .unwrap();
     entry
         .attributes
-        .push(rtk_kt::KtAttribute::SponsoredAdmission(
+        .push(rtk_kt::KtAttribute::SponsoredAdmission(Box::new(
             other_org.sign_as_authority(confirmation.clone()),
-        ));
+        )));
     broker.running.kt_append(identifier.clone(), entry.clone());
     assert_eq!(
         Client::establish(broker.addr, &env.ca, &agent, Binding::Exporter)
@@ -657,11 +657,12 @@ async fn device_authentication(env: Env) {
     );
     let mut changed = confirmation.clone();
     changed.certificate_digest[0] ^= 1;
-    let approved = rtk_kt::KtAttribute::SponsoredAdmission(env.org.sign_as_authority(confirmation));
+    let approved =
+        rtk_kt::KtAttribute::SponsoredAdmission(Box::new(env.org.sign_as_authority(confirmation)));
     for invalid in [
-        vec![rtk_kt::KtAttribute::SponsoredAdmission(
+        vec![rtk_kt::KtAttribute::SponsoredAdmission(Box::new(
             env.org.sign_as_authority(changed),
-        )],
+        ))],
         vec![approved.clone(), approved.clone()],
     ] {
         entry.attributes = invalid;

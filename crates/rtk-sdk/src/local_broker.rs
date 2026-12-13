@@ -90,7 +90,9 @@ pub async fn provision_endpoint(directory: &Path, endpoint: &crate::Endpoint) ->
     {
         let facts = endpoint.identity_facts(certificate.principal).await?;
         if let Some(proof) = facts.sponsored_admission() {
-            attributes.push(rtk_kt::KtAttribute::SponsoredAdmission(proof.clone()));
+            attributes.push(rtk_kt::KtAttribute::SponsoredAdmission(Box::new(
+                proof.clone(),
+            )));
         }
     }
     provision(directory, &identity, attributes).await
