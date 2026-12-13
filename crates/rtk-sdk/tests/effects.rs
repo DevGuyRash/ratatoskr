@@ -765,32 +765,16 @@ async fn takeover_at<P, J>(
         .unwrap();
     if transient_lookup {
         b.close().await;
-        let dir = common::process::snapshot(&bob, pki.now());
-        std::fs::write(dir.path().join("ca.der"), ca.cert_der()).unwrap();
-        std::fs::write(
-            dir.path().join("effect"),
-            rtk_codec::to_vec(&(space, request, port, fake.effect_url())).unwrap(),
+        crash_executor(
+            (&bob, pki.now()),
+            (space, request),
+            (&ca, port),
+            &target,
+            &broker.evidence_entries(space).await,
+            "executor.pb3",
+            false,
         )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("lookup"),
-            target.lookup_url.as_ref().unwrap(),
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("evidence"),
-            rtk_codec::to_vec(&broker.evidence_entries(space).await).unwrap(),
-        )
-        .unwrap();
-        let child =
-            common::process::child("effect_attempt_process_child", dir.path(), "executor.pb3")
-                .await;
-        assert!(!child.status.success());
-        assert!(
-            String::from_utf8_lossy(&child.stderr).contains("executor.pb3"),
-            "{}",
-            String::from_utf8_lossy(&child.stderr)
-        );
+        .await;
         broker.replay_evidence(&carol.endpoint, space).await;
     } else {
         failpoints::set("executor.pb3", Action::Error);
@@ -1318,6 +1302,48 @@ impl rtk_sdk::ExternalSystem for CrashBeforeRetry {
     }
 }
 
+async fn crash_executor(
+    (member, now): (&Member, Timestamp),
+    (space, request): (SpaceId, RequestId),
+    (ca, port): (&TestCa, u16),
+    target: &EffectTarget,
+    evidence: &[rtk_proto::JournalEntry],
+    boundary: &str,
+    on_retry: bool,
+) -> tempfile::TempDir {
+    let dir = common::process::snapshot(member, now);
+    std::fs::write(dir.path().join("ca.der"), ca.cert_der()).unwrap();
+    std::fs::write(
+        dir.path().join("evidence"),
+        rtk_codec::to_vec(evidence).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("effect"),
+        rtk_codec::to_vec(&(
+            space,
+            request,
+            port,
+            &target.effect_url,
+            &target.lookup_url,
+            target.declaration.duplicate_tolerant,
+            on_retry,
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let child = common::process::child("effect_attempt_process_child", dir.path(), boundary).await;
+    assert!(!child.status.success());
+    let stderr = String::from_utf8_lossy(&child.stderr);
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line == format!("rtk failpoint {boundary}: crash")),
+        "expected crash at {boundary}: {stderr}"
+    );
+    dir
+}
+
 #[tokio::test]
 async fn effect_attempt_process_child() {
     let Some(dir) = std::env::var_os("RTK_SDK_PROCESS_FIXTURE") else {
@@ -1325,8 +1351,15 @@ async fn effect_attempt_process_child() {
     };
     let dir = std::path::PathBuf::from(dir);
     let (endpoint, pki) = common::process::open(&dir).await;
-    let (space, request, broker_port, effect_url): (SpaceId, RequestId, u16, String) =
-        rtk_codec::from_slice(&std::fs::read(dir.join("effect")).unwrap()).unwrap();
+    let (space, request, broker_port, effect_url, lookup_url, duplicate_tolerant, on_retry): (
+        SpaceId,
+        RequestId,
+        u16,
+        String,
+        Option<String>,
+        bool,
+        bool,
+    ) = rtk_codec::from_slice(&std::fs::read(dir.join("effect")).unwrap()).unwrap();
     let entries = rtk_codec::from_slice(&std::fs::read(dir.join("evidence")).unwrap()).unwrap();
     let nonce = endpoint.begin_evidence_replay(space).await.unwrap();
     let head = endpoint.replay_evidence(space, entries).await.unwrap();
@@ -1360,13 +1393,9 @@ async fn effect_attempt_process_child() {
     );
     let client = BrokerClient::start(endpoint.clone(), connector);
     client.connected(WAIT).await.unwrap();
-    let lookup_url = dir
-        .join("lookup")
-        .exists()
-        .then(|| std::fs::read_to_string(dir.join("lookup")).unwrap());
     let e2 = lookup_url.is_some();
     let point = std::env::var("RTK_SDK_PROCESS_FAILPOINT").unwrap();
-    if point != "executor.pb1" {
+    if !on_retry {
         failpoints::set(&point, Action::Crash);
     }
     let system = CrashBeforeRetry(
@@ -1384,17 +1413,128 @@ async fn effect_attempt_process_child() {
                     } else {
                         DurationMs::ZERO
                     },
-                    duplicate_tolerant: !e2,
+                    duplicate_tolerant,
                 },
             },
         ),
-        point == "executor.pb1",
+        on_retry,
     );
     EffectRunner::new(endpoint)
         .run(&client, space, request, &system)
         .await
         .unwrap();
-    panic!("the retry must crash at PB1");
+    panic!("effect did not crash");
+}
+
+// §21.3. A fresh executor process dies at the actual write boundary. Keep the
+// service and its observation counters alive across both crash and recovery.
+async fn process_boundaries<P, J>(pki: Pki, broker: common::TestBroker<P, J>)
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
+    J: rtk_store::JournalStore + Send + Sync + 'static,
+{
+    let ca = TestCa::new();
+    let port = broker.listen_wss(&ca).await;
+    for (kind, op) in [CHARGE_E2, NOTIFY_E3, PING_E3].into_iter().enumerate() {
+        for (index, &boundary) in BOUNDARIES.iter().enumerate() {
+            let seed = 12000 + (kind * 100 + index * 2) as u64;
+            let p = pair_at(Pki::new(pki.clock.clone()), broker.clone(), op, seed).await;
+            let mode = if op == CHARGE_E2 {
+                ExternalMode::Conforming {
+                    retention: Duration::from_secs(30 * 24 * 3600),
+                }
+            } else {
+                ExternalMode::NonConforming
+            };
+            let fake = ExternalFake::start(&ca, mode).await;
+            let target = match op {
+                CHARGE_E2 => e2_target(&fake),
+                NOTIFY_E3 => e3_target(&fake),
+                PING_E3 => e3_tolerant_target(&fake),
+                _ => unreachable!(),
+            };
+            p.b.close().await;
+            let dir = crash_executor(
+                (&p.bob, p.pki.now()),
+                (p.space, p.request),
+                (&ca, port),
+                &target,
+                &broker.evidence_entries(p.space).await,
+                boundary,
+                false,
+            )
+            .await;
+            // PB1 precedes the journal, PB2 precedes the external request, PB3
+            // precedes the durable result. PB4 and PB5 have the result already.
+            let called = index >= 2;
+            let ambiguous = matches!(boundary, "executor.pb2" | "executor.pb3");
+            assert_eq!(
+                fake.counts().performed,
+                u64::from(called),
+                "{op} {boundary}"
+            );
+            let (endpoint, _) = common::process::open(dir.path()).await;
+            broker.replay_evidence(&endpoint, p.space).await;
+            endpoint.complete_resync().await.unwrap();
+            let b = BrokerClient::start(endpoint.clone(), broker.connector());
+            b.connected(WAIT).await.unwrap();
+            let system = HttpSystem::new(
+                loopback_network(&ca, pki.clock.clone(), &[port_of(&fake.effect_url())]),
+                Limits::default(),
+                target,
+            );
+            let runner = EffectRunner::new(endpoint);
+            let unknown = ambiguous && op == NOTIFY_E3;
+            let retry = ambiguous && op == PING_E3;
+            for _ in 0..2 {
+                let outcome = runner.run(&b, p.space, p.request, &system).await.unwrap();
+                if unknown {
+                    assert_eq!(
+                        outcome,
+                        EffectOutcome::OutcomeUnknown { reason: None },
+                        "{op} {boundary}"
+                    );
+                } else {
+                    assert!(
+                        matches!(outcome, EffectOutcome::Done { .. }),
+                        "{op} {boundary}: {outcome:?}"
+                    );
+                }
+                let expected = if unknown {
+                    u64::from(called)
+                } else {
+                    1 + u64::from(retry && called)
+                };
+                assert_eq!(fake.counts().performed, expected, "{op} {boundary}");
+                assert_eq!(fake.counts().requests, expected, "{op} {boundary}");
+                assert_eq!(
+                    runner.duplicates(p.space, p.request).await.unwrap(),
+                    u64::from(retry),
+                    "{op} {boundary}"
+                );
+            }
+            b.close().await;
+            p.a.close().await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn executor_process_boundaries_sqlite() {
+    let _serial = FAILPOINTS.lock().await;
+    let pki = Pki::new(Arc::new(ManualClock::new(SystemClock.now())));
+    let broker = pki.sqlite_broker();
+    Box::pin(process_boundaries(pki, broker)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn executor_process_boundaries_postgres() {
+    let _serial = FAILPOINTS.lock().await;
+    let pki = Pki::new(Arc::new(ManualClock::new(SystemClock.now())));
+    let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+        return;
+    };
+    Box::pin(process_boundaries(pki, broker)).await;
 }
 
 async fn repeated_duplicates<P, J>(p: Pair<P, J>)
@@ -1408,26 +1548,16 @@ where
     fake.queue(Disposition::FailAfter(503));
     let port = p.broker.listen_wss(&ca).await;
     p.b.close().await;
-    let dir = common::process::snapshot(&p.bob, p.pki.now());
-    std::fs::write(dir.path().join("ca.der"), ca.cert_der()).unwrap();
-    std::fs::write(
-        dir.path().join("evidence"),
-        rtk_codec::to_vec(&p.broker.evidence_entries(p.space).await).unwrap(),
+    let dir = crash_executor(
+        (&p.bob, p.pki.now()),
+        (p.space, p.request),
+        (&ca, port),
+        &e3_tolerant_target(&fake),
+        &p.broker.evidence_entries(p.space).await,
+        "executor.pb1",
+        true,
     )
-    .unwrap();
-    std::fs::write(
-        dir.path().join("effect"),
-        rtk_codec::to_vec(&(p.space, p.request, port, fake.effect_url())).unwrap(),
-    )
-    .unwrap();
-    let child =
-        common::process::child("effect_attempt_process_child", dir.path(), "executor.pb1").await;
-    assert!(!child.status.success());
-    assert!(
-        String::from_utf8_lossy(&child.stderr).contains("executor.pb1"),
-        "{}",
-        String::from_utf8_lossy(&child.stderr)
-    );
+    .await;
     assert_eq!(fake.counts().performed, 1);
     let (endpoint, pki) = common::process::open(dir.path()).await;
     p.broker.replay_evidence(&endpoint, p.space).await;
