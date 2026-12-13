@@ -215,5 +215,9 @@ fn args_commitment_is_keyed_so_keyless_digests_never_match() {
 #[test]
 fn effect_hash_state_is_zeroized_on_drop() {
     fn requires_wipe<T: zeroize::ZeroizeOnDrop>() {}
+    use sha2::digest::block_api::{Buffer, CoreProxy};
+    // HmacCore holds the two keyed SHA-256 cores. Its wrapper buffers message blocks.
+    requires_wipe::<<sha2::Sha256 as CoreProxy>::Core>();
+    requires_wipe::<Buffer<<hmac::Hmac<sha2::Sha256> as CoreProxy>::Core>>();
     requires_wipe::<sha2::Sha256>();
 }

@@ -214,7 +214,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Why:** HMAC-SHA-256 for `ext_key` and `args_commitment` (§10.3) and franking commitments.
 - **Alternatives considered:** `ring::hmac` (would add a second crypto library for one primitive).
 - **Attack surface:** privileged position — keyed with `effect_key` and other secrets; unsafe/native — none; reachable code — small; publishers — 19 crates beneath it; maintenance — active; ownership — RustCrypto organization.
-- The workspace disables default features and enables `zeroize` for the SHA-256 state used by HMAC and HKDF.
+- **Features:** Default features are disabled. The workspace enables `zeroize` for the HMAC block buffer and the SHA-256 cores. The HMAC wrapper has no `ZeroizeOnDrop` marker.
 
 ### `sha2`
 
@@ -222,7 +222,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Why:** SHA-256 for hashes, hash chains and `effect_id` (§10.3), `rtk-net`'s SPKI and OHTTP configuration hashes, and `rtk-broker`'s streaming check that an attachment's stored chunks hash to its name (§7.9).
 - **Alternatives considered:** `ring::digest` (second crypto library); `aws-lc-rs` digest (native code for a pure-Rust-available primitive).
 - **Attack surface:** privileged position — hashes untrusted input; unsafe/native — 53 `unsafe` sites (CPU-feature-dispatched assembly-like intrinsics); reachable code — compression function; publishers — 20 crates beneath it; maintenance — active; ownership — RustCrypto organization.
-- The workspace disables default features and enables `zeroize` for the SHA-256 state used by HMAC and HKDF.
+- **Features:** Default features are disabled. The workspace enables `zeroize` for the SHA-256 state used by HMAC and HKDF.
 
 ### `argon2`
 
