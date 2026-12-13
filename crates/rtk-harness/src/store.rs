@@ -276,7 +276,7 @@ fn decode<T: serde::de::DeserializeOwned + Serialize>(bytes: &[u8]) -> StoreResu
     rtk_codec::from_slice(bytes).map_err(|e| StoreError::Invalid(e.to_string()))
 }
 /// Domain application only. The protocol owns chain verification, progress and transactions.
-fn apply_entry<'a, T: ApplyTxn>(
+pub(crate) fn apply_entry<'a, T: ApplyTxn>(
     kind: JournalKind,
     tx: &'a mut T,
     entry: &'a JournalEntry,

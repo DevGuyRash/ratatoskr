@@ -242,7 +242,7 @@ pub(super) fn run(
     Ok(())
 }
 
-fn locate(reference: MessageRef, rng: &mut SeededRng) -> Result<MessageRef, Error> {
+pub(super) fn locate(reference: MessageRef, rng: &mut SeededRng) -> Result<MessageRef, Error> {
     use rtk_links::locator::{
         LocatorKey, LocatorKind, LocatorTarget, Resolution, TargetState, native, parse, resolve,
     };

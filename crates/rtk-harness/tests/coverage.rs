@@ -1,15 +1,17 @@
+#[path = "../examples/support/mod.rs"]
+mod support;
 use proptest::prelude::*;
 use rtk_harness::coverage::{combination_report, covering_array};
 use rtk_labels::evidence::{EvidenceManifest, NAMED_GROUPS, ResultTarget};
 #[test]
-fn covering_array_reaches_every_registered_parameter_pair_without_claiming_execution() {
-    let report = combination_report([1; 32], 17).unwrap();
+fn signed_requirements_cover_each_pair_without_granting_implementation_status() {
+    let (report, postgres) = support::run([1; 32], 17).unwrap();
     // 41 classes, excluding six same-capability SC pairs and three other same-axis pairs.
     assert_eq!(report.manifest.pairs.len(), 41 * 40 / 2 - 9);
     assert!(report.manifest.pairs.iter().any(|p| {
         p.first.as_str() == "ceremony.cli"
             && p.second.as_str() == "identity.device-code"
-            && !p.covered
+            && p.covered
     }));
     for pair in &report.manifest.pairs {
         assert!(
@@ -19,18 +21,19 @@ fn covering_array_reaches_every_registered_parameter_pair_without_claiming_execu
                 .any(|row| row.get(&pair.first) == Some(&pair.first_class)
                     && row.get(&pair.second) == Some(&pair.second_class))
         );
-        if pair.covered {
-            assert!(
-                report.observed_capabilities.contains(&pair.first)
-                    && report.observed_capabilities.contains(&pair.second)
-            );
-        }
+        let needs_pg = pair.first.as_str() == "store.postgres.fenced"
+            || pair.second.as_str() == "store.postgres.fenced";
+        assert_eq!(pair.covered, postgres || !needs_pg, "{pair:?}");
     }
-    assert_eq!(
-        report.manifest.pairs.iter().filter(|p| p.covered).count(),
-        183
-    );
-    assert!(report.manifest.pairs.iter().any(|p| !p.covered));
+    let plan = EvidenceManifest::new([1; 32], report.manifest.configuration.clone());
+    assert!(plan.pairs.iter().all(|p| !p.covered));
+    for id in report.manifest.parameter_partitions.keys() {
+        assert_eq!(
+            report.observed_capabilities.contains(id),
+            postgres || id.as_str() != "store.postgres.fenced"
+        );
+        assert!(!report.manifest.capabilities[id].meets_requirement());
+    }
     assert_eq!(report.manifest.groups.len(), NAMED_GROUPS.len());
     assert_eq!(NAMED_GROUPS.len(), 21);
     assert_eq!(
@@ -46,7 +49,7 @@ fn covering_array_reaches_every_registered_parameter_pair_without_claiming_execu
             "NG-11", "NG-12", "NG-13", "NG-14", "NG-15", "NG-16", "NG-17", "NG-18", "NG-20"
         ]
     );
-    check_observations(&report.manifest);
+    check_observations(&report.manifest, postgres);
     let records = &report.manifest.results;
     // A single failed link preparation invalidates the cell, even when
     // another reader of that level has a passing end-to-end record.
@@ -75,7 +78,10 @@ fn covering_array_reaches_every_registered_parameter_pair_without_claiming_execu
             && p.second.as_str() == "reach.r2"
             && !p.covered)
     );
-    assert_eq!(manifest.pairs.iter().filter(|p| p.covered).count(), 182);
+    assert_eq!(
+        manifest.pairs.iter().filter(|p| p.covered).count(),
+        if postgres { 810 } else { 770 }
+    );
     assert!(report.manifest.signature.is_none());
     assert!(!report.observed_capabilities.is_empty());
     for id in &report.observed_capabilities {
@@ -236,7 +242,7 @@ fn expected_paths(mut row: impl FnMut(&str, &[Axis<'_>])) {
     }
 }
 
-fn check_observations(manifest: &EvidenceManifest) {
+fn check_observations(manifest: &EvidenceManifest, postgres: bool) {
     use std::collections::{BTreeMap, BTreeSet};
     let mut expected = BTreeMap::new();
     expected_paths(|source, inputs| {
@@ -268,14 +274,39 @@ fn check_observations(manifest: &EvidenceManifest) {
         .filter(|t| matches!(t, ResultTarget::Pair { .. }))
         .cloned()
         .collect::<BTreeSet<_>>();
+    assert_eq!(cells.len(), 183);
     for p in &manifest.pairs {
+        if !postgres
+            && (p.first.as_str() == "store.postgres.fenced"
+                || p.second.as_str() == "store.postgres.fenced")
+        {
+            continue;
+        }
         let pair = ResultTarget::Pair {
             first: p.first.clone(),
             first_class: p.first_class.clone(),
             second: p.second.clone(),
             second_class: p.second_class.clone(),
         };
-        assert_eq!(p.covered, cells.contains(&pair), "{pair:?}");
+        let case = format!(
+            "combination/joint/{}/{}/{}/{}/seed/17",
+            p.first, p.first_class, p.second, p.second_class
+        );
+        for id in [&p.first, &p.second] {
+            assert!(
+                expected
+                    .insert(
+                        format!("{case}/capability/{id}"),
+                        ResultTarget::Capability(id.clone())
+                    )
+                    .is_none()
+            );
+        }
+        assert!(
+            expected
+                .insert(format!("{case}/pair/{}/{}", p.first, p.second), pair)
+                .is_none()
+        );
     }
     for record in &manifest.results {
         let run = record.run();
@@ -308,14 +339,21 @@ proptest! {
 }
 
 #[test]
-fn plans_do_not_grant_evidence_to_unobserved_capabilities() {
-    let report = combination_report([9; 32], 3).unwrap();
-    for name in ["store.postgres.fenced", "identity.device-code"] {
-        let id = rtk_types::capabilities::lookup(name)
-            .unwrap()
-            .capability_id();
-        assert!(!report.observed_capabilities.contains(&id), "{name}");
-    }
+fn canonical_rehearsal_does_not_upgrade_implementation_status() {
+    let limited = combination_report([9; 32], 3).unwrap();
+    assert_eq!(
+        limited.manifest.pairs.iter().filter(|p| p.covered).count(),
+        183
+    );
+    assert!(
+        limited
+            .manifest
+            .pairs
+            .iter()
+            .filter(|p| p.first.as_str() == "call.sframe"
+                || p.second.as_str() == "store.postgres.fenced")
+            .all(|p| !p.covered)
+    );
     let canonical = rtk_harness::canonical_scenario();
     assert_eq!(
         canonical.evidence,

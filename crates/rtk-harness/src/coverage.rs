@@ -198,7 +198,50 @@ pub(crate) const SNAPSHOTS: [(LinkLevel, ReachClass); 4] = [
 /// Record only joint observations from a single execution. The manifest is unsigned
 /// input to the evidence publisher, never a release attestation.
 pub fn combination_report(build_hash: [u8; 32], seed: u64) -> Result<CombinationRun, Error> {
-    let configuration = "rtk-harness SQLite and simulated services. Admission, consent, link and S2 cases include gate refusals. Custody classes are declared. No native isolation or PostgreSQL claim";
+    report(build_hash, seed, None)
+}
+
+/// A live two-member exchange for the dev-only PostgreSQL and media drivers.
+pub struct PairSession<'a> {
+    pub group: &'a rtk_mls::Group,
+    pub snapshot: &'a rtk_mls::GroupSnapshot,
+    pub origin: &'a rtk_mls::Provider<'a, &'a rtk_mls::MemoryKv>,
+    pub destination: &'a rtk_mls::Provider<'a, &'a rtk_mls::MemoryKv>,
+    pub validation: &'a rtk_mls::Validation<'a>,
+    pub sender: rtk_types::DeviceId,
+    pub receiver: rtk_types::DeviceId,
+    pub request: &'a [u8],
+}
+/// The PostgreSQL store is isolated for one run. Media uses the example’s
+/// test-only SFrame provider so it cannot enable calls in the shipped CLI.
+pub struct PairServices<'a> {
+    pub runtime: &'a tokio::runtime::Runtime,
+    pub store: Option<&'a rtk_store_pg::PostgresPrimaryStore>,
+    pub enrollment: fn(&tokio::runtime::Runtime, [u8; 32]) -> Result<(), Error>,
+    pub media: fn(&PairSession<'_>) -> Result<[u8; 32], Error>,
+}
+
+/// Run the complete matrix with the native service driver in the coverage example.
+pub fn combination_report_with_services(
+    build_hash: [u8; 32],
+    seed: u64,
+    services: &PairServices<'_>,
+) -> Result<CombinationRun, Error> {
+    report(build_hash, seed, Some(services))
+}
+
+fn report(
+    build_hash: [u8; 32],
+    seed: u64,
+    services: Option<&PairServices<'_>>,
+) -> Result<CombinationRun, Error> {
+    let configuration = if services.is_some_and(|s| s.store.is_none()) {
+        "rtk-harness paired policy and MLS exchanges, test-gated SFrame and declared custody. PostgreSQL skipped. No native isolation or production media claim"
+    } else if services.is_some() {
+        "rtk-harness paired policy and MLS exchanges, PostgreSQL fencing, test-gated SFrame, declared custody and simulated services. No native isolation or production media claim"
+    } else {
+        "rtk-harness SQLite and simulated services. Admission, consent, link and S2 cases include gate refusals. Custody classes are declared. No native isolation or PostgreSQL claim"
+    };
     let manifest = EvidenceManifest::new(build_hash, configuration);
     let planned_rows = covering_array(&manifest.parameter_partitions)?;
     let schedule = FaultSchedule {
@@ -570,6 +613,38 @@ pub fn combination_report(build_hash: [u8; 32], seed: u64) -> Result<Combination
                     )?;
                 }
             }
+        }
+    }
+    if let Some(services) = services {
+        for pair in &manifest.pairs {
+            if services.store.is_none()
+                && [&pair.first, &pair.second]
+                    .iter()
+                    .any(|id| id.as_str() == "store.postgres.fenced")
+            {
+                continue;
+            }
+            let mut passed = crate::suite::exercise_pair(seed, pair, services).unwrap_or(false);
+            // An SC-3 refusal is a budget observation only if the actual signed
+            // use attempt on that budget left the one remaining use untouched.
+            if pair.first.as_str().starts_with("secret.budget.") && pair.second_class == "SC-3" {
+                let contained = pair.second.as_str() == "secret.s2.contained";
+                passed &= observed(
+                    if contained { "H-SEC-3" } else { "H-SEC-5" },
+                    &spend_check(contained, rtk_types::CustodianClass::Sc3, &pair.first_class),
+                );
+            }
+            observe(
+                &format!(
+                    "joint/{}/{}/{}/{}",
+                    pair.first, pair.first_class, pair.second, pair.second_class
+                ),
+                &[
+                    (pair.first.as_str(), &pair.first_class),
+                    (pair.second.as_str(), &pair.second_class),
+                ],
+                passed,
+            )?;
         }
     }
     for (group, passed) in [

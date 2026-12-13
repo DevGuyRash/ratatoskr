@@ -1,5 +1,7 @@
 //! §§4.6, 7.1 and 21.2. Competing MLS commits, retry after epoch change and fresh-leaf readmission.
 use super::*;
+use crate::coverage::{PairServices, PairSession};
+use rtk_labels::evidence::PairCoverage;
 use rtk_mls::{DeviceSigner, Group, MemoryKv, Processed, Provider, RustCrypto, Validation};
 use rtk_proto::{Admitter, DeviceCertificate, JoinConsent, PublicHeader};
 use rtk_types::{ClientClass, KeyCustody};
@@ -54,7 +56,7 @@ pub(super) fn run(
                 creator_declares_minting: false,
                 production: false,
             };
-            let (dm, _) = exchange(results, rng, template, Some(arch))?;
+            let (dm, _) = exchange(results, rng, template, Exchange::Platform(arch))?;
             results.entry("H-RCH-4").or_default().push(check(
                 &format!("{os:?} {arch} simulated user startup and direct exchange"),
                 dm && refused(
@@ -73,15 +75,78 @@ pub(super) fn run(
         "member declares controller separation: none",
         local.cc.label == "controller separation: none",
     ));
-    let (_, joined) = exchange(results, rng, template, None)?;
+    let (_, joined) = exchange(results, rng, template, Exchange::Competing)?;
     Ok(joined)
+}
+
+enum Exchange<'a> {
+    Competing,
+    Platform(&'a str),
+    Requirements(&'a PairCoverage, &'a PairServices<'a>),
+}
+
+pub(crate) fn exercise_pair(
+    seed: u64,
+    pair: &PairCoverage,
+    services: &PairServices<'_>,
+) -> Result<bool, Error> {
+    let digest = rtk_crypto::sha256(&rtk_codec::to_vec(&(seed, pairs::axes(pair)))?);
+    if pair.first.as_str() == "space.bridged-pair" && pair.second.as_str() == "space.direct" {
+        // §6.11 forbids presenting a bridged pair as direct. Refuse before creating a group.
+        let bridge = rtk_sdk::SpaceKind::BridgedPair {
+            bridge: p(1),
+            platform: "chat".into(),
+            platform_user: "member".into(),
+            linked_principal: None,
+            counterpart: p(2),
+        };
+        let direct = rtk_sdk::SpaceKind::Direct { peer: p(2) };
+        let (bridged, _) = bridge.initial_group(p(1), true)?;
+        let (locked, _) = direct.initial_group(p(1), true)?;
+        let facts = rtk_labels::combinations::ConfigFacts {
+            bridge_pair_described_direct: true,
+            ..Default::default()
+        };
+        return Ok(refused(
+            direct.verify_membership(p(1), &bridged),
+            Outcome::HeaderMismatch,
+        ) && refused(
+            bridge.verify_membership(p(1), &locked),
+            Outcome::HeaderMismatch,
+        ) && refused(
+            rtk_labels::combinations::reject(&facts),
+            Outcome::ProhibitedCombination {
+                rule: "PC-28".parse().map_err(|_| Error::Malformed)?,
+            },
+        ));
+    }
+    let mut rng = SeededRng::from_seed(digest);
+    let mut header = super::retention::request_header(&mut rng, Timestamp::UNIX_EPOCH)?;
+    header.effect_class = Some(
+        if pairs::axes(pair)
+            .iter()
+            .any(|(id, _)| id.as_str() == "journal.evidence")
+        {
+            EffectClass::E3
+        } else {
+            EffectClass::E1
+        },
+    );
+    header.validate()?;
+    let (passed, _) = exchange(
+        &mut Results::new(),
+        &mut rng,
+        &header,
+        Exchange::Requirements(pair, services),
+    )?;
+    Ok(passed)
 }
 
 fn exchange(
     results: &mut Results,
     rng: &mut SeededRng,
     template: &PublicHeader,
-    arch: Option<&str>,
+    mode: Exchange<'_>,
 ) -> Result<(bool, rtk_mls::GroupSnapshot), Error> {
     let alice = DeviceSigner::generate(rng)?;
     let bob = DeviceSigner::generate(rng)?;
@@ -100,17 +165,23 @@ fn exchange(
     };
     let replacement_signer = DeviceSigner::generate(rng)?;
     let a = cert(1, &alice)?;
-    let b = cert(2, &bob)?;
+    let mut b = cert(2, &bob)?;
+    let supported = if let Exchange::Requirements(pair, _) = mode {
+        b.client_class = pairs::client(pair)?;
+        pairs::session(pair, &bob, rng, now)?
+    } else {
+        rtk_types::capabilities::all()
+            .filter(|c| !c.is_withdrawn())
+            .map(|c| c.capability_id())
+            .collect()
+    };
     let replacement_cert = DeviceCertificate {
         principal: b.principal,
         ..cert(3, &replacement_signer)?
     };
     let v = Validation {
         now,
-        supported: &rtk_types::capabilities::all()
-            .filter(|c| !c.is_withdrawn())
-            .map(|c| c.capability_id())
-            .collect(),
+        supported: &supported,
         profiles: &profiles(rng)?,
         verify_certificate: &|c| {
             if c == &a || c == &b || c == &replacement_cert {
@@ -124,9 +195,36 @@ fn exchange(
     let db = MemoryKv::default();
     let mut bob_rng = SeededRng::from_u64(207);
     let pa = Provider::new(&crypto, rng, &db);
-    let direct = rtk_sdk::SpaceKind::Direct { peer: b.principal };
-    let (policy, members) = direct.initial_group(a.principal, true)?;
-    direct.verify_membership(a.principal, &policy)?;
+    let kind = match mode {
+        Exchange::Requirements(pair, _)
+            if pairs::axes(pair)
+                .iter()
+                .any(|(id, _)| id.as_str() == "space.bridged-pair") =>
+        {
+            rtk_sdk::SpaceKind::BridgedPair {
+                bridge: a.principal,
+                platform: "chat".into(),
+                platform_user: "member".into(),
+                linked_principal: None,
+                counterpart: b.principal,
+            }
+        }
+        Exchange::Requirements(pair, _)
+            if !pairs::axes(pair)
+                .iter()
+                .any(|(id, _)| id.as_str() == "space.direct") =>
+        {
+            rtk_sdk::SpaceKind::Group
+        }
+        _ => rtk_sdk::SpaceKind::Direct { peer: b.principal },
+    };
+    let (mut policy, members) = kind.initial_group(a.principal, true)?;
+    if let Exchange::Requirements(pair, _) = mode {
+        policy
+            .required
+            .extend([pair.first.clone(), pair.second.clone()]);
+    }
+    kind.verify_membership(a.principal, &policy)?;
     let group = Group::create(&pa, space(), &alice, &a, policy.clone(), &v)?;
     let ah = alice.sign_statement(template.clone())?;
     let bh = bob.sign_statement(PublicHeader {
@@ -154,6 +252,22 @@ fn exchange(
             }
         })?;
         group.merge_pending(&pa, &alice, &[add.consent], &v, |_| Ok(()))?;
+        if let Exchange::Requirements(pair, _) = mode {
+            for (id, _) in pairs::axes(pair) {
+                let mut reduced = supported.clone();
+                reduced.remove(id);
+                let missing = Validation {
+                    supported: &reduced,
+                    ..v
+                };
+                if !refused(
+                    Group::join(pb, &add.welcome, &proof, &policy, &missing, |_| Ok(())),
+                    Outcome::UnsupportedRequirement { id: id.clone() },
+                ) {
+                    return Err(Error::Malformed);
+                }
+            }
+        }
         Group::join(pb, &add.welcome, &proof, &policy, &v, |_| Ok(()))?;
         Ok(package.reference())
     };
@@ -161,7 +275,59 @@ fn exchange(
     let pb = Provider::new(&crypto, &mut bob_rng, &old);
     let previous = join(&pb, &bob, &b)?;
     let joined = group.info(&pb, &v)?;
-    if let Some(arch) = arch {
+    if let Exchange::Requirements(pair, services) = mode {
+        let mut passed = joined.policy == policy
+            && joined.members.contains(&b)
+            && group.epoch_authenticator(&pa)? == group.epoch_authenticator(&pb)?;
+        for (id, _) in pairs::axes(pair) {
+            let mut reduced = supported.clone();
+            reduced.remove(id);
+            let missing = Validation {
+                supported: &reduced,
+                ..v
+            };
+            passed &= refused(
+                group.encrypt(&pb, &bob, &bh, b"absent", &missing),
+                Outcome::UnsupportedRequirement { id: id.clone() },
+            );
+        }
+        let request = rtk_codec::to_vec(&pairs::axes(pair))?;
+        let wire = group.encrypt(&pa, &alice, &ah, &request, &v)?;
+        let wire = if policy
+            .required
+            .iter()
+            .any(|id| id.as_str() == "store.postgres.fenced")
+        {
+            pairs::persist(services, &request, wire)?
+        } else {
+            wire
+        };
+        let Processed::Application(incoming) = group.process(&pb, &wire, &ah, &v)? else {
+            return Err(Error::Malformed);
+        };
+        let decisions = pairs::dispatch(&incoming.plaintext, &joined, now, &bob, services)?;
+        pairs::services(
+            services,
+            PairSession {
+                group: &group,
+                snapshot: &joined,
+                origin: &pa,
+                destination: &pb,
+                validation: &v,
+                sender: a.device,
+                receiver: b.device,
+                request: &incoming.plaintext,
+            },
+        )?;
+        let wire = group.encrypt(&pb, &bob, &bh, &rtk_codec::to_vec(&decisions)?, &v)?;
+        let Processed::Application(reply) = group.process(&pa, &wire, &bh, &v)? else {
+            return Err(Error::Malformed);
+        };
+        let received: Vec<Option<Outcome>> = rtk_codec::from_slice(&reply.plaintext)?;
+        passed &= incoming.plaintext.as_slice() == request && received == pairs::expected(pair);
+        return Ok((passed, joined));
+    }
+    if let Exchange::Platform(arch) = mode {
         let wire = group.encrypt(&pa, &alice, &ah, arch.as_bytes(), &v)?;
         let Processed::Application(incoming) = group.process(&pb, &wire, &ah, &v)? else {
             return Err(Error::Malformed);

@@ -1,11 +1,12 @@
 //! §23.3. Export the unsigned coverage evidence for this exact rehearsal executable.
 #![forbid(unsafe_code)]
+mod support;
 use rtk_labels::evidence::{EvidenceManifest, RunOutcome};
 use std::{env, fs, io};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let binary = fs::read(env::current_exe()?)?;
-    let run = rtk_harness::coverage::combination_report(rtk_crypto::sha256(&binary), 17)?;
+    let (run, _) = support::run(rtk_crypto::sha256(&binary), 17)?;
     write_report(&run.manifest, io::stdout().lock())
 }
 

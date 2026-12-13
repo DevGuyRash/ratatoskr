@@ -58,6 +58,12 @@ zeroize.workspace = true
 data-encoding.workspace = true
 
 [dev-dependencies]
+rtk-authority.workspace = true
+rtk-testkit.workspace = true
+rtk-calls = { workspace = true, features = ["test-support"] }
+tokio-postgres.workspace = true
+deadpool-postgres.workspace = true
+rustls.workspace = true
 proptest.workspace = true
 
 [lints]

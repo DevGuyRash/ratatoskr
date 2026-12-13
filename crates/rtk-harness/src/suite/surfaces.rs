@@ -88,25 +88,8 @@ pub(super) fn run(results: &mut Results, rng: &mut SeededRng) -> Result<(), Erro
 // PRD §17.6, H-LNK-10. Observe the production MIME boundary for an initial send
 // and its reply. The fixture contains only the public recipient certificate.
 fn relay_sealed_mail(results: &mut Results, rng: &mut SeededRng) -> Result<(), Error> {
-    use rtk_bridges::email::{BoundEncryptionKey, protect};
-    let cert = include_str!("../../../rtk-crypto/tests/fixtures/openpgp-cert.asc");
-    let fingerprints = include_str!("../../../rtk-crypto/tests/fixtures/openpgp-fingerprints.txt");
-    let fingerprint = data_encoding::HEXUPPER
-        .decode(
-            fingerprints
-                .lines()
-                .nth(2)
-                .ok_or(Error::Malformed)?
-                .as_bytes(),
-        )
-        .map_err(|_| Error::Malformed)?;
-    let now = Timestamp::from_millis(1_750_000_000_000);
-    let key = BoundEncryptionKey::parse(
-        cert,
-        &fingerprint,
-        p(2),
-        now.saturating_add(DurationMs::from_hours(1)),
-    )?;
+    use rtk_bridges::email::protect;
+    let (key, now) = mail_recipient()?;
     let mut send = |at, parent: Option<&rtk_bridges::email::MailThread>| {
         protect(
             "bridge@example.test",
@@ -210,4 +193,28 @@ fn relay_sealed_mail(results: &mut Results, rng: &mut SeededRng) -> Result<(), E
         ));
     }
     Ok(())
+}
+
+pub(super) fn mail_recipient() -> Result<(rtk_bridges::email::BoundEncryptionKey, Timestamp), Error>
+{
+    use rtk_bridges::email::BoundEncryptionKey;
+    let cert = include_str!("../../../rtk-crypto/tests/fixtures/openpgp-cert.asc");
+    let fingerprints = include_str!("../../../rtk-crypto/tests/fixtures/openpgp-fingerprints.txt");
+    let fingerprint = data_encoding::HEXUPPER
+        .decode(
+            fingerprints
+                .lines()
+                .nth(2)
+                .ok_or(Error::Malformed)?
+                .as_bytes(),
+        )
+        .map_err(|_| Error::Malformed)?;
+    let now = Timestamp::from_millis(1_750_000_000_000);
+    let key = BoundEncryptionKey::parse(
+        cert,
+        &fingerprint,
+        p(2),
+        now.saturating_add(DurationMs::from_hours(1)),
+    )?;
+    Ok((key, now))
 }
