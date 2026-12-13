@@ -482,24 +482,13 @@ pub(crate) fn record(
         // removes its private proof without changing authority. The sealed transport form
         // has a different registry hash, so recipients cannot use it as HTTPS identity.
         // Authority decisions here and at receipt remain owned by rtk-policy.
-        let bytes = zeroize::Zeroizing::new(delegate.token.to_bytes());
         let root = crate::space::load(ctx.tx, compose.space)?
             .policy
             .capability_root;
-        let key = biscuit_auth::PublicKey::from_bytes(
-            root.as_bytes(),
-            biscuit_auth::builder::Algorithm::Ed25519,
-        )
-        .map_err(|_| SdkError::from(Outcome::PolicyDenied))?;
-        let biscuit = biscuit_auth::Biscuit::from(&bytes, key)
+        let sealed = delegate
+            .token
+            .sealed_bytes(root)
             .map_err(|_| SdkError::from(Outcome::PolicyDenied))?;
-        let sealed = biscuit
-            .seal()
-            .and_then(|b| b.to_vec())
-            .map_err(|_| SdkError::from(Outcome::PolicyDenied))?;
-        if sealed.as_slice() == bytes.as_slice() {
-            return Err(Outcome::PolicyDenied.into());
-        }
         CapabilityRef(sealed)
     } else {
         delegate.capability()

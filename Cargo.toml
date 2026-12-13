@@ -69,11 +69,10 @@ schemars = { version = "1.2.2", default-features = false, features = ["derive", 
 jsonschema = { version = "0.58.6", default-features = false }
 thiserror = { version = "2", default-features = false, features = ["std"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
-tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "env-filter", "json"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "env-filter"] }
 # MLS and the crypto stack it fixes (align direct primitives with openmls_rust_crypto 0.6).
 openmls = { version = "0.9", default-features = false }
 openmls_rust_crypto = { version = "0.6", default-features = false }
-openmls_basic_credential = "0.6"
 openmls_traits = { version = "0.6", default-features = false }
 hpke-rs = { version = "0.7", default-features = false }
 hpke-rs-crypto = { version = "0.7", default-features = false }
@@ -96,7 +95,7 @@ zeroize = { version = "1", default-features = false, features = ["alloc", "deriv
 subtle = { version = "2", default-features = false }
 rand_core = { version = "0.6", default-features = false, features = ["getrandom"] }
 rand_chacha = { version = "0.3", default-features = false }
-biscuit-auth = { version = "6.0.0", default-features = false, features = ["datalog-macro"] }
+biscuit-auth = { version = "7.0.0", default-features = false }
 age = { version = "0.11", default-features = false }
 bech32 = { version = "0.9", default-features = false }
 pgp = { version = "0.21", default-features = false }
@@ -112,12 +111,11 @@ axum = { version = "0.8", default-features = false }
 hyper = { version = "1", default-features = false }
 h2 = { version = "0.4.20", default-features = false }
 hyper-util = { version = "0.1", default-features = false }
-tower = "0.5"
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "logging"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 http = { version = "1", default-features = false, features = ["std"] }
 http-body-util = { version = "0.1", default-features = false }
 url = { version = "2.5", default-features = false, features = ["std"] }
@@ -127,7 +125,6 @@ webpki-roots = { version = "1.0.10", default-features = false }
 x509-parser = { version = "0.18", default-features = false }
 instant-acme = { version = "0.8", default-features = false, features = ["aws-lc-rs"] }
 bhttp = { version = "0.8", default-features = false }
-lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "tokio1", "tokio1-rustls", "builder", "aws-lc-rs", "rustls-native-certs"] }
 ohttp = { version = "0.8", default-features = false, features = ["rust-hpke", "server", "client"] }
 opus-pure = { version = "=0.2.2", default-features = false }
 str0m = { version = "0.24", default-features = false, features = ["aws-lc-rs"] }
@@ -161,7 +158,6 @@ time = { version = "0.3", default-features = false, features = ["formatting", "p
 signed_note = { version = "=0.2.0", default-features = false }
 ct-merkle = { version = "0.3", default-features = false }
 vrf-rfc9381 = { version = "=0.0.7", default-features = false, features = ["edwards25519"] }
-qrcode = { version = "0.14", default-features = false }
 proptest = { version = "1", default-features = false, features = ["std"] }
 tempfile = { version = "3", default-features = false }
 vt100 = { version = "0.16", default-features = false }

@@ -381,9 +381,8 @@ impl Network {
     /// SMTP over implicit TLS (`smtps`, port 465) or mandatory STARTTLS (`smtp`,
     /// default port 25, or explicit submission port 587); ports require operator grants.
     /// STARTTLS consumes the cleartext negotiation and replays the original SMTP greeting on
-    /// the returned TLS stream, so lettre's `connect_with_transport` can consume its expected
-    /// `220` response without a synthetic line. The caller must issue a fresh EHLO inside TLS
-    /// before AUTH.
+    /// the returned TLS stream. The custodian reads this original `220` response and must
+    /// issue a fresh EHLO inside TLS before AUTH.
     /// AUTH secrets and mail delivery belong to the custodian, never to negotiation.
     pub async fn connect_smtp(
         &self,
