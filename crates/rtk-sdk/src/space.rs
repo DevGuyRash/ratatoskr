@@ -2108,7 +2108,7 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
     let label = earned_label(ctx, record.space, &record.policy, &roster, epoch)?;
     let (shown_label, label_text) = match bridged_label(&record.group.membership) {
         Some((shown, mut text)) => {
-            label.append_enrollment(&mut text);
+            label.append_device_disclosures(&mut text);
             (shown, text)
         }
         None => {

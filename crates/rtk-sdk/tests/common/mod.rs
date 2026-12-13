@@ -444,7 +444,7 @@ impl Member {
         )
         .await
     }
-    async fn enroll_mode(
+    pub(crate) async fn enroll_mode(
         pki: &Pki,
         seed: u64,
         kind: PrincipalKind,

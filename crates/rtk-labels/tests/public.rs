@@ -485,7 +485,21 @@ fn enrollment_stays_visible_on_short_labels_without_repeating_the_sealed_path() 
     let assert_note = |input: &LabelInputs, expected| {
         let decision = labels::evaluate(input, Timestamp::UNIX_EPOCH);
         assert_eq!(decision.label, expected);
-        assert_eq!(decision.render().matches(&note).count(), 1);
+        let lines = decision.render_lines(
+            &LabelHistory::new(),
+            &inventory::PlaintextInventory {
+                destinations: vec![],
+                notify: vec![],
+                members: vec![],
+            },
+            &ledger::ExportedObjects {
+                live: BTreeMap::new(),
+                historical: BTreeMap::new(),
+                revoked: BTreeMap::new(),
+                host_readable_disclosures: 0,
+            },
+        );
+        assert_eq!(lines.label.matches(&note).count(), 1);
     };
     assert_note(&input, ConfidentialityLabel::Sealed);
     input.member_embedded_sequencer = true;

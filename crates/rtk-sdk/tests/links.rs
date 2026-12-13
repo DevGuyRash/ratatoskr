@@ -1378,6 +1378,25 @@ async fn broker_accepts_a_private_platform_only_pair_without_a_native_user_leaf(
         rtk_types::KeyCustody::OperatedBy("bridge-operator".parse().unwrap()),
     )
     .await;
+    check_bridged_pair(world, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn managed_bridge_discloses_its_org_alongside_the_platform() {
+    let pki = broker_pki();
+    let bridge = Member::enroll_mode(
+        &pki,
+        314,
+        PrincipalKind::Service,
+        pki.feeds(1),
+        rtk_types::KeyCustody::OperatedBy("bridge-operator".parse().unwrap()),
+        true,
+    )
+    .await;
+    check_bridged_pair(connect_world(pki, bridge).await, true).await;
+}
+
+async fn check_bridged_pair(world: World, managed: bool) {
     let endpoint = &world.alice.endpoint;
     let counterpart = rtk_types::PrincipalId::from_bytes([42; 16]);
     let kind = SpaceKind::BridgedPair {
@@ -1404,6 +1423,11 @@ async fn broker_accepts_a_private_platform_only_pair_without_a_native_user_leaf(
     world.client.register_endpoint_state().await.unwrap();
     world.client.flush();
     let info = endpoint.space_info(space).await.unwrap();
+    assert_eq!(
+        info.label_text
+            .contains(&format!("admitted by {} enrollment", world.pki.org)),
+        managed
+    );
     assert_eq!(info.kind, kind);
     assert_eq!(info.discoverability, rtk_types::Discoverability::Private);
     assert!(

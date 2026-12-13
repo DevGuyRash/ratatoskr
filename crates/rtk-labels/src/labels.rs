@@ -152,13 +152,13 @@ impl LabelDecision {
             || self.bound_unavailable_for_label()
             || self.member_embedded_without_witnesses
         {
-            self.append_enrollment(&mut rendered);
+            self.append_device_disclosures(&mut rendered);
         }
         rendered
     }
 
     /// Short labels, including bridged conversations, omit the ordinary sealed path list.
-    pub fn append_enrollment(&self, rendered: &mut String) {
+    pub fn append_device_disclosures(&self, rendered: &mut String) {
         for path in &self.open_paths {
             if path.path == Some(DisclosurePath::FraudulentDevice) {
                 rendered.push_str(&format!(" {}.", path.description));
