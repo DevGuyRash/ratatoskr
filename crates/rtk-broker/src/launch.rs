@@ -201,6 +201,20 @@ fn trust(config: &BrokerConfig) -> BrokerResult<Vec<TrustAnchor>> {
 /// Start a broker from `config`. `restored` marks a start after loading the primary from a
 /// backup (§19).
 pub async fn launch(config: &BrokerConfig, restored: bool) -> BrokerResult<Launched> {
+    launch_with_enrollment(config, restored, None).await
+}
+
+/// Start the ordinary broker with an optional supervised device-code service (§4.2).
+pub async fn launch_with_enrollment(
+    config: &BrokerConfig,
+    restored: bool,
+    enrollment: Option<Arc<dyn crate::DeviceCodeService>>,
+) -> BrokerResult<Launched> {
+    if enrollment.is_some() && config.server.proxy_ca.is_some() {
+        return Err(BrokerError::Config(
+            "device codes require direct TLS".into(),
+        ));
+    }
     #[cfg(not(feature = "acme"))]
     if config.acme.is_some() {
         return Err(BrokerError::refused(rtk_types::Outcome::CapabilityAbsent));
@@ -230,7 +244,10 @@ pub async fn launch(config: &BrokerConfig, restored: bool) -> BrokerResult<Launc
                 open_sqlite(config.state_path(a), |path| SqliteJournalStore::open(path)).await?;
             let evidence =
                 open_sqlite(config.state_path(e), |path| SqliteJournalStore::open(path)).await?;
-            start(config, primary, authority, evidence, false, restored).await
+            start(
+                config, primary, authority, evidence, false, restored, enrollment,
+            )
+            .await
         }
         #[cfg(feature = "postgres")]
         (StoreConfig::Postgres { conninfo, ca }, journals_a, journals_e) => {
@@ -239,7 +256,10 @@ pub async fn launch(config: &BrokerConfig, restored: bool) -> BrokerResult<Launc
             match (journals_a, journals_e) {
                 (JournalTarget::Postgres { .. }, JournalTarget::Postgres { .. }) => {
                     let (authority, evidence) = pg_journals(config, &primary).await?;
-                    start(config, primary, authority, evidence, true, restored).await
+                    start(
+                        config, primary, authority, evidence, true, restored, enrollment,
+                    )
+                    .await
                 }
                 (JournalTarget::Sqlite { path: a }, JournalTarget::Sqlite { path: e }) => {
                     let authority =
@@ -248,7 +268,10 @@ pub async fn launch(config: &BrokerConfig, restored: bool) -> BrokerResult<Launc
                     let evidence =
                         open_sqlite(config.state_path(e), |path| SqliteJournalStore::open(path))
                             .await?;
-                    start(config, primary, authority, evidence, true, restored).await
+                    start(
+                        config, primary, authority, evidence, true, restored, enrollment,
+                    )
+                    .await
                 }
                 _ => Err(BrokerError::Config(
                     "both journals must use the same backend".into(),
@@ -326,6 +349,7 @@ async fn start<P, J>(
     evidence: J,
     postgres: bool,
     restored: bool,
+    enrollment: Option<Arc<dyn crate::DeviceCodeService>>,
 ) -> BrokerResult<Launched>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -473,7 +497,8 @@ where
     .behind_proxy(config.server.proxy_ca.is_some())
     .kt_origin(KT_ORIGIN)
     .restored(restored)
-    .postgres(postgres);
+    .postgres(postgres)
+    .enrollment(enrollment);
     #[cfg(feature = "acme")]
     let broker = match renewal {
         Some(owner) => broker.certificate_renewal(owner),

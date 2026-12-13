@@ -705,6 +705,44 @@ impl Sessions {
         }
     }
 
+    /// Action checks consult the authority directly. Idle connections also end
+    /// on revocation, without waiting for the remote device to send another frame.
+    pub(crate) async fn watch_authority<P, J>(self: Arc<Self>, shared: Arc<Shared<P, J>>)
+    where
+        P: PrimaryStore + JournalApplier + Clone + 'static,
+        J: JournalStore + Clone + 'static,
+    {
+        let Some(service) = &shared.enrollment else {
+            return;
+        };
+        let watch = async {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                let live: Vec<_> = self
+                    .live
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .values()
+                    .cloned()
+                    .collect();
+                for session in live {
+                    if session.ended(shared.now()).is_some() {
+                        continue;
+                    }
+                    match service
+                        .active(session.caller.principal, session.caller.device)
+                        .await
+                    {
+                        Ok(true) => continue,
+                        Ok(false) => session.closer.close(Outcome::PolicyDenied),
+                        Err(_) => session.closer.close(Outcome::TargetUnavailable),
+                    };
+                }
+            }
+        };
+        tokio::select! { () = shared.cancel.cancelled() => {}, () = watch => {} }
+    }
+
     /// The live sessions of `principal`'s devices.
     pub(crate) fn devices_of(&self, principal: PrincipalId) -> Vec<DeviceId> {
         self.live

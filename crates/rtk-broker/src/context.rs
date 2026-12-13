@@ -44,6 +44,7 @@ pub struct Caller {
 
 /// Broker-wide state.
 pub(crate) struct Shared<P, J> {
+    pub(crate) enrollment: Option<Arc<dyn crate::DeviceCodeService>>,
     pub(crate) journals: Journals<P, J>,
     pub(crate) keys: Arc<BrokerKeys>,
     pub(crate) limits: Limits,
@@ -120,6 +121,11 @@ where
             {
                 return Ok(true);
             }
+        }
+        if let Some(service) = &self.enrollment
+            && !service.active(principal, device).await?
+        {
+            return Ok(true);
         }
         let revoked = self.journals.is_revoked(principal, device).await?;
         if revoked {

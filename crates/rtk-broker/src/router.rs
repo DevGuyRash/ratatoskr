@@ -31,6 +31,32 @@ use crate::wire::AuthorityAck;
 /// A boxed future the seams return.
 pub type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// The supervised org authority serves only pre-admission device-code frames (§4.2).
+pub trait DeviceCodeService: Send + Sync {
+    /// Check standing with the issuing authority, including after broker restarts.
+    fn active(
+        &self,
+        principal: rtk_types::PrincipalId,
+        device: DeviceId,
+    ) -> Pending<'_, BrokerResult<bool>>;
+    fn exchange(
+        &self,
+        address: std::net::IpAddr,
+        body: Bytes,
+    ) -> Pending<'_, BrokerResult<DeviceCodeReply>>;
+}
+
+/// Only an approved poll has an admission to publish. The authority supplies the
+/// current entry independently of the requesting device.
+pub struct DeviceCodeReply {
+    pub body: zeroize::Zeroizing<Vec<u8>>,
+    pub admission: Option<(
+        rtk_identity::IdentityAuthorityKeyCertificate,
+        rtk_types::DeviceId,
+        rtk_kt::KtEntry,
+    )>,
+}
+
 /// The secret owner/custodian's authority check (§7.11, §18.6). The broker cannot infer
 /// entitlement from a public principal credential: secret ownership and policy are sealed.
 /// The assembler supplies the service that holds that policy. Absence or failure denies.

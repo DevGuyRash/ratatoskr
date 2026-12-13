@@ -105,7 +105,7 @@ pub use error::{BrokerError, BrokerResult};
 pub use journal::{RestoreReport, ServingMode, WitnessedHeads};
 pub use keys::BrokerKeys;
 pub use kt::KtLog;
-pub use launch::{launch, operator_statement};
+pub use launch::{launch, launch_with_enrollment, operator_statement};
 pub use lease::Leases;
 pub use peer_trust::PeerKt;
 pub use policy::SpacePolicy;
@@ -114,8 +114,9 @@ pub use push::{
     APNS_ENDPOINT, Apns, FCM_ENDPOINT, Fcm, ProviderPush, PushDispatcher, PushPing, RecordingPush,
 };
 pub use router::{
-    AddressClass, Authority, AuthorityChange, CommittedAuthority, FrameService, FrameSink,
-    LinkRequest, LinkResponse, LinkService, Pending, Router, SecretRevocations, ServiceRequest,
+    AddressClass, Authority, AuthorityChange, CommittedAuthority, DeviceCodeReply,
+    DeviceCodeService, FrameService, FrameSink, LinkRequest, LinkResponse, LinkService, Pending,
+    Router, SecretRevocations, ServiceRequest,
 };
 pub use server::{EXPORTER_LABEL, PROOF_HEADER};
 pub use session::{refusal, refusal_floor};

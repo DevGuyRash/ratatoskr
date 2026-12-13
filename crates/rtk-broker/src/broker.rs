@@ -58,6 +58,7 @@ pub struct BrokerBuilder<P, J> {
     postgres: bool,
     behind_proxy: bool,
     federation: Option<crate::federation::FederationSettings>,
+    enrollment: Option<Arc<dyn crate::DeviceCodeService>>,
     links: Option<Arc<dyn crate::router::LinkService>>,
     witnessed: Option<crate::journal::WitnessedHeads>,
     inclusion: Option<OperatorInclusion>,
@@ -130,11 +131,17 @@ where
             postgres: false,
             behind_proxy: false,
             federation: None,
+            enrollment: None,
             links: None,
             witnessed: None,
             inclusion: None,
             witnessing: None,
         }
+    }
+
+    pub(crate) fn enrollment(mut self, service: Option<Arc<dyn crate::DeviceCodeService>>) -> Self {
+        self.enrollment = service;
+        self
     }
 
     /// Serve anonymous fetches through the same handlers as direct reads (§5, A4).
@@ -398,6 +405,7 @@ where
             None => None,
         };
         let shared = Arc::new(Shared {
+            enrollment: self.enrollment,
             secret_revocations: self.secret_revocations,
             journals,
             keys: Arc::new(self.keys),
@@ -521,6 +529,11 @@ where
             statement,
             inclusion,
         });
+        if shared.enrollment.is_some() {
+            shared
+                .tracker
+                .spawn(sessions.clone().watch_authority(shared.clone()));
+        }
         shared.tracker.spawn(serve(server, listener));
         let federation_addr = match peer_listener {
             Some((peer_listener, addr)) => {
