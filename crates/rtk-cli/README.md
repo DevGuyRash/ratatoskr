@@ -14,6 +14,10 @@ After decryption exposes only creator/device hints, the opener posts canonical R
 
 Human output writes the verified content. Native JSON output identifies `cli.json.native-link-box/1` and the existing `link.l1` or `link.l2` capability. Its completed reply contains `content` as an array of byte values and `provenance` as the signed `rtk-links::linkbox::Provenance` record. This schema preserves opaque box content and its authenticated provenance. Typed refusals retain the catalogue operation's reported envelope and canonical exit code.
 
+## Enrolling a headless agent
+
+Follow the [operator and device setup](../rtkd-core/README.md#headless-enrollment) before opening a fresh agent state directory. Run `rtk enroll` or `rtk enroll --device-code` and show the code, principal, device and public ticket to the human approver. On a separate trusted human device use `rtk enroll --approve-device-code TICKET --args @approval.json`. On the agent use `rtk enroll --poll-device-code TICKET` with the public `pending_device_code.ticket` value. The CLI binds the workspace only when it receives the installed credential.
+
 ## Working with the local API
 
 Set `space` to the space ID returned by `rtk up`. Run `rtk thread list --args "{\"space\":\"$space\",\"limit\":10}"` to find threads, or `rtk message search --args '{"query":"handoff","page":{"limit":10}}'` to search local history. Grouped commands such as `rtk request submit`, `rtk handling report`, `rtk inbox watch` and `rtk consent publish-derivatives` accept the same JSON argument objects as the local API. Pass `--args @file.json` to read one from a file. Use `--help` on a command group to see its actions. An action still needs the caller's authority and a configured service.

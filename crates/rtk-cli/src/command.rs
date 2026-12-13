@@ -22,6 +22,7 @@ use rtk_types::{
     EnforcementClass, HasOutcome, MessageRef, Outcome, PrincipalId, RequestId, SecretHandleId,
     WakeLevel,
 };
+use rtkd_core::read_trust_bundle;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::{
@@ -339,6 +340,16 @@ pub struct LinkCreateArgs {
 
 #[derive(Args, Debug)]
 pub struct EnrollArgs {
+    /// Confirm the agent's public ticket on a separately enrolled human device.
+    /// Supply the expected device and enrollment plan via --args @FILE.
+    #[arg(long, value_name="TICKET", requires="args", conflicts_with_all=["device_code", "poll_device_code", "new_device", "issue_ticket", "ticket", "api_token_stdin", "start_daemon", "socket"])]
+    pub approve_device_code: Option<String>,
+    /// Show a short code for separate human approval at the provisioned org broker.
+    #[arg(long, conflicts_with_all = ["poll_device_code", "new_device", "issue_ticket", "ticket", "args"])]
+    pub device_code: bool,
+    /// Check approval and install this device using the public ticket from --device-code.
+    #[arg(long, value_name="TICKET", conflicts_with_all = ["new_device", "issue_ticket", "ticket", "args"])]
+    pub poll_device_code: Option<String>,
     /// Enroll this workspace as a new device of an existing principal (§4.4); `--args` carries
     /// the step of the out-of-band device link.
     #[arg(long)]
@@ -696,6 +707,27 @@ fn generated_request_id() -> RequestId {
 /// `--issue-ticket` and `--ticket` run the native-client half of enrollment by ticket.
 fn enroll_invocation(args: &EnrollArgs) -> Result<Invocation, SurfaceError> {
     let bytes = json_arguments(args.args.as_deref())?;
+    let bare =
+        args.args.is_none() && !args.new_device && !args.issue_ticket && args.ticket.is_none();
+    if bare || args.device_code || args.poll_device_code.is_some() {
+        let link = match &args.poll_device_code {
+            Some(ticket) => EnrollLink::PollDeviceCode {
+                ticket: ticket.clone(),
+            },
+            None => EnrollLink::DeviceCode,
+        };
+        let request = EnrollRequest {
+            new_device: false,
+            principal: None,
+            display_name: String::new(),
+            org: None,
+            link: Some(link),
+        };
+        return Ok(Invocation::new(
+            OperationId::Enroll,
+            serde_json::to_vec(&request).map_err(|_| SurfaceError::Malformed)?,
+        ));
+    }
     if !args.new_device && !args.issue_ticket && args.ticket.is_none() {
         return Ok(Invocation::new(OperationId::Enroll, bytes));
     }
@@ -1100,41 +1132,6 @@ fn load_native_kt_trust(state_dir: Option<&Path>) -> Result<rtk_sdk::KtTrust, Ou
         .or_else(|| state_dir.map(|dir| dir.join("kt-trust.rce")))
         .unwrap_or_else(|| crate::default_state_dir().join("kt-trust.rce"));
     read_trust_bundle(&path)
-}
-
-fn read_trust_bundle(path: &Path) -> Result<rtk_sdk::KtTrust, Outcome> {
-    use std::io::Read;
-    let mut bytes = Vec::new();
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(nix::libc::O_NONBLOCK);
-    }
-    let file = options.open(path).map_err(|_| Outcome::PolicyInputStale)?;
-    if !file.metadata().is_ok_and(|m| m.is_file()) {
-        return Err(Outcome::Malformed);
-    }
-    file.take(rtk_codec::Limits::DEFAULT.max_size as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| Outcome::PolicyInputStale)?;
-    let trust: rtk_sdk::KtTrust = rtk_codec::from_slice(&bytes).map_err(|_| Outcome::Malformed)?;
-    rtk_kt::LogHead::empty(trust.origin.clone()).map_err(|_| Outcome::Malformed)?;
-    rtk_kt::VrfPublicKey::from_bytes(trust.vrf.to_bytes()).map_err(|_| Outcome::Malformed)?;
-    trust
-        .witnesses
-        .validate_pins()
-        .map_err(|_| Outcome::PolicyDenied)?;
-    if trust
-        .witnesses
-        .witnesses
-        .iter()
-        .any(|w| w.public_key.to_bytes() == trust.log_key.to_bytes())
-    {
-        return Err(Outcome::PolicyDenied);
-    }
-    Ok(trust)
 }
 
 fn install_native_kt_trust(state: &Path, source: &Path) -> Result<(), Outcome> {
@@ -2365,6 +2362,10 @@ where
         emit_line(render(&value, cli.json));
         return response_exit_code(&value);
     }
+    let approval = match &cli.command {
+        Command::Enroll(args) => args.approve_device_code.clone(),
+        _ => None,
+    };
     let mut invocation = match invocation(cli.command) {
         Ok(Some(invocation)) => invocation,
         Ok(None) => return 0,
@@ -2409,6 +2410,14 @@ where
             emit_line(render(&value, cli.json));
             return response_exit_code(&value);
         }
+    }
+    if let Some(ticket) = approval {
+        let state = cli.state_dir.unwrap_or_else(crate::default_state_dir);
+        let value = rtkd_core::roles::approve_device_code(&state, &ticket, &invocation.arguments)
+            .await
+            .unwrap_or_else(|e| reported(operation, e.outcome(), Some("separate-device approval")));
+        emit_line(render(&value, cli.json));
+        return response_exit_code(&value);
     }
     if let Some(source) = invocation.trust_bundle {
         let state = cli.state_dir.unwrap_or_else(crate::default_state_dir);

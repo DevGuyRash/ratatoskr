@@ -3344,3 +3344,428 @@ async fn neither_half_of_a_verifier_store_can_be_silently_reprovisioned() {
         std::fs::remove_file(half).unwrap();
     }
 }
+
+async fn start_enrollment_host(org: &Org) -> Daemon {
+    use rtk_api::dto::{DaemonRole, Empty, Reply};
+    let daemon = Daemon::start(org.state.path()).await;
+    let client = daemon.client();
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            if let Reply::Completed { result } = client
+                .call::<rtk_api::ops::DaemonStatus>(&Empty {}, std::time::Duration::from_secs(5))
+                .await
+                .unwrap()
+                .reply
+                && result.running.contains(&DaemonRole::Broker)
+                && result.running.contains(&DaemonRole::Authority)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("enrollment broker and authority ready");
+    daemon
+}
+
+async fn enroll_approver(
+    org: &mut Org,
+    daemon: &Daemon,
+    state: &std::path::Path,
+) -> support::Human {
+    use rtk_crypto::{FileKeyStore, KeyStore, MachineId, MachineKey, Unlock};
+    let endpoint = rtkd_core::endpoint::EndpointRuntime::open(state)
+        .await
+        .unwrap();
+    let device = endpoint.device();
+    drop(endpoint);
+    let directory = state.join("endpoint");
+    let machine = MachineId::detect().unwrap();
+    let machine_key = MachineKey::load_or_create(&directory.join("machine.key")).unwrap();
+    let keys = FileKeyStore::open(
+        &directory.join("keys.rce"),
+        Unlock::MachineKey(&machine_key),
+        &machine,
+    )
+    .unwrap();
+    let plan = org.human_plan(2);
+    let (ticket, bearer) = issued(
+        daemon
+            .call(AuthorityRequest::IssueTicket(org.invitation(&plan)))
+            .await
+            .unwrap(),
+    );
+    let (human, redemption) = org.redeem_device(
+        plan,
+        ticket,
+        bearer,
+        device,
+        keys.signing_key(rtk_sdk::DEVICE_KEY).unwrap().unwrap(),
+    );
+    drop(keys);
+    let endpoint = rtkd_core::endpoint::EndpointRuntime::open(state)
+        .await
+        .unwrap();
+    let result = enrolled(
+        daemon
+            .call_with(redemption.request, Some(redemption.bearer.as_bytes()))
+            .await
+            .unwrap(),
+    );
+    endpoint
+        .endpoint()
+        .install_identity(rtk_sdk::Identity {
+            certificate: result.certificate,
+            credential: result.credential,
+            certificate_signer: endpoint.endpoint().device_key(),
+            authority: org.configuration.organization.statement.authority.clone(),
+        })
+        .await
+        .unwrap();
+    human
+}
+
+/// T-ENR-5 across three independent state directories, authenticated local APIs, TLS,
+/// separate approval, an authority restart, then an ordinary signed broker session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn headless_cli_joins_the_provisioned_org_after_separate_approval() {
+    use rtk_authority::{CodeSelection, DeviceCodeDecision};
+    use rtk_proto::rendered_digest;
+    use rtkd_core::endpoint::{PublicBootstrap, RemoteBrokerProvision};
+    let mut org = Org::new();
+    let broker = org.directory().join("broker");
+    let pins = &org.configuration.organization.statement;
+    let anchor = rtk_sdk::local_broker::TrustAnchor {
+        org: org.org,
+        root: org.configuration.root,
+        authorities: vec![pins.authority.clone()],
+        namespace: None,
+        probationary: false,
+    };
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    rtk_sdk::local_broker::prepare(&broker, anchor.clone(), port).unwrap();
+    std::fs::copy(
+        broker.join("broker.toml"),
+        org.directory().join("enrollment-broker.toml"),
+    )
+    .unwrap();
+    let provision = RemoteBrokerProvision {
+        endpoint: format!("wss://127.0.0.1:{port}/v1/ws"),
+        ca: std::fs::read(broker.join("tls.der")).unwrap(),
+        broker: rtk_sdk::local_broker::key(&broker).unwrap(),
+        anchor,
+        addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+    };
+    let kt = rtk_sdk::KtTrust {
+        origin: format!("rtk.{}/kt/1", pins.namespace),
+        log_key: pins.kt_log.clone(),
+        vrf: pins.kt_vrf,
+        ..rtkd_core::endpoint::local_kt_trust()
+    };
+    let state = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let bootstrap = state.path().join("endpoint-bootstrap.rce");
+    let binding = workspace.path().join(".ratatoskr/identity");
+    let daemon_bin = support::binary();
+    let cli = rtk_testkit::bin_path("rtk-cli", "rtk");
+    let run = |args: &[&str]| {
+        let output = std::process::Command::new(&cli)
+            .current_dir(workspace.path())
+            .env_clear()
+            .env("RTKD_BIN", &daemon_bin)
+            .args(["--json", "--start-daemon", "--state-dir"])
+            .arg(state.path())
+            .args(args)
+            .output()
+            .unwrap();
+        let value: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("CLI envelope");
+        value["reply"].clone()
+    };
+    std::fs::write(
+        state.path().join("remote-broker.rce"),
+        rtk_codec::to_vec(&provision).unwrap(),
+    )
+    .unwrap();
+    let begin = ["enroll"];
+    assert_eq!(run(&begin)["outcome"], "policy-input-stale");
+    let bundle = org.directory().join("public-kt.rce");
+    std::fs::write(&bundle, rtk_codec::to_vec(&kt).unwrap()).unwrap();
+    assert_eq!(
+        run(&["install", "--kt-trust", bundle.to_str().unwrap()])["status"],
+        "completed"
+    );
+    let daemon = start_enrollment_host(&org).await;
+    let trusted = tempfile::tempdir().unwrap();
+    for file in ["kt-trust.rce", "remote-broker.rce"] {
+        std::fs::copy(state.path().join(file), trusted.path().join(file)).unwrap();
+    }
+    let human = enroll_approver(&mut org, &daemon, trusted.path()).await;
+    // A valid local authority request has no remote representation. Even native
+    // requests from a browser origin must be refused before reaching the role.
+    let origin = format!("https://127.0.0.1:{port}");
+    let url = format!("{origin}/v1/enrollment/device-code");
+    let network = rtk_net::Network::https(
+        std::slice::from_ref(&url),
+        std::slice::from_ref(&provision.ca),
+        &[(origin, provision.addresses.clone())],
+        std::sync::Arc::new(SystemClock),
+    )
+    .unwrap();
+    for browser in [true, false] {
+        let mut bytes = vec![0];
+        bytes.extend(rtk_codec::to_vec(&AuthorityRequest::Status).unwrap());
+        let mut request = rtk_net::HttpRequest::new(
+            http::Method::POST,
+            rtk_net::Destination::parse(&url).unwrap(),
+            zeroize::Zeroizing::new(bytes),
+        );
+        request.headers.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/octet-stream"),
+        );
+        if browser {
+            request.headers.insert(
+                http::header::ORIGIN,
+                http::HeaderValue::from_static("https://example.invalid"),
+            );
+        }
+        let response = network
+            .send(
+                request,
+                rtk_net::Limits::default(),
+                rtk_net::SendProgress::default(),
+            )
+            .await
+            .unwrap();
+        if browser {
+            assert_eq!(response.status, http::StatusCode::NOT_FOUND);
+        } else {
+            assert_eq!(response.status, http::StatusCode::OK);
+            assert_eq!(response.body.first(), Some(&0));
+            #[derive(serde::Serialize, serde::Deserialize)]
+            enum Refusal {
+                Refused(rtkd_core::roles::AuthorityRefusal),
+            }
+            let Refusal::Refused(failure) = rtk_codec::from_slice(&response.body[1..]).unwrap();
+            assert_eq!(failure.outcome, Outcome::Malformed);
+        }
+    }
+    let start = run(&begin);
+    assert_eq!(
+        start["status"], "completed",
+        "begin refused: {}",
+        start["outcome"]
+    );
+    let start = &start["result"];
+    let pending = &start["pending_device_code"];
+    let reference = pending["ticket"].as_str().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(state.path().join("device-code-ticket")).unwrap(),
+        reference
+    );
+    let ticket = rtk_identity::EnrollmentTicketId(
+        data_encoding::HEXLOWER
+            .decode(reference.as_bytes())
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    );
+    let principal: rtk_types::PrincipalId =
+        serde_json::from_value(pending["principal"].clone()).unwrap();
+    let device: DeviceId = serde_json::from_value(start["device"].clone()).unwrap();
+    let code = start["code"].as_str().unwrap();
+    assert_eq!(code.len(), 10);
+    assert!(start["credential"].is_null() && start["ticket"].is_null());
+    let poll = ["enroll", "--poll-device-code", reference];
+    let waiting = run(&poll);
+    assert_eq!(waiting["result"]["pending_device_code"], *pending);
+    assert!(waiting["result"]["code"].is_null());
+    assert!(!bootstrap.exists() && !binding.exists());
+
+    // The private enrollment token never appears in the agent response. The
+    // same address has four starts left, then the exact quota delay is returned.
+    let quota = Daemon::start(state.path()).await;
+    let request = rtk_api::dto::EnrollRequest {
+        new_device: false,
+        principal: None,
+        display_name: String::new(),
+        org: None,
+        link: Some(rtk_api::dto::EnrollLink::DeviceCode),
+    };
+    for _ in 0..4 {
+        let reply = quota
+            .client()
+            .call::<rtk_api::ops::Enroll>(&request, std::time::Duration::from_secs(15))
+            .await
+            .unwrap()
+            .reply;
+        assert!(matches!(reply, rtk_api::dto::Reply::Completed { .. }));
+    }
+    let limit = quota
+        .client()
+        .call::<rtk_api::ops::Enroll>(&request, std::time::Duration::from_secs(15))
+        .await
+        .unwrap();
+    assert!(matches!(limit.reply, rtk_api::dto::Reply::Reported {
+        outcome: Outcome::Overloaded, retry_after: Some(delay), ..
+    } if delay > DurationMs::from_millis(100) && delay <= DurationMs::from_mins(10)));
+    quota.stop().await;
+    let controllers = org.controllers();
+    let mut plan = org.agent_plan(5, controllers);
+    plan.principal = principal;
+    let plan_file = trusted.path().join("approval.json");
+    std::fs::write(
+        &plan_file,
+        serde_json::to_vec(&serde_json::json!({"device":device,"plan":plan})).unwrap(),
+    )
+    .unwrap();
+    let approve = |reply: &str| {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new(&cli)
+            .current_dir(trusted.path())
+            .env_clear()
+            .args(["--json", "--state-dir"])
+            .arg(trusted.path())
+            .args([
+                "enroll",
+                "--approve-device-code",
+                reference,
+                "--args",
+                "@approval.json",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "{code}\n{reply}").unwrap();
+        let output = child.wait_with_output().unwrap();
+        let value: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("approver CLI envelope");
+        (
+            value["reply"].clone(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    };
+    let (refused, shown) = approve("NO");
+    assert_eq!(refused["outcome"], "ceremony-required", "{refused}");
+    assert!(shown.contains(code));
+    let selection = Signed::sign(
+        CodeSelection {
+            code_digest: rtk_crypto::sha256(code.as_bytes()),
+            plan,
+            approver: human.device,
+            expiry: SystemClock.now().saturating_add(DurationMs::from_mins(5)),
+        },
+        &human.device_key,
+    )
+    .unwrap();
+    let (AuthorityResponse::Proposal(proposal), None) = daemon
+        .call(AuthorityRequest::DeviceCodeProposal(selection))
+        .await
+        .unwrap()
+    else {
+        panic!("trusted device did not receive a proposal");
+    };
+    let decision: DeviceCodeDecision = rtk_codec::from_slice(&proposal.decision).unwrap();
+    assert_eq!(decision.certificate.device, device);
+    assert_eq!(decision.certificate.principal, principal);
+    assert_eq!(
+        decision.certificate.admitted_by,
+        Admitter::Device(human.device)
+    );
+    assert_eq!(refused["proposal_id"], serde_json::json!(proposal.id));
+    let unsigned = daemon
+        .call(AuthorityRequest::ApproveDeviceCode {
+            ticket,
+            confirmation: None,
+            certificate: None,
+        })
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(unsigned.outcome, Outcome::CeremonyRequired);
+    assert_eq!(unsigned.proposal, Some(proposal.id));
+    assert_eq!(run(&poll)["result"]["pending_device_code"], *pending);
+    let rendering = decision.render().unwrap();
+    assert!(shown.contains(&rendering));
+    let digest = rendered_digest(&proposal, &rendering).unwrap();
+    let (approved, confirmed) = approve(&format!(
+        "CONFIRM {}",
+        data_encoding::HEXLOWER.encode(&digest.0)
+    ));
+    assert_eq!(approved["status"], "completed", "{approved}");
+    assert!(confirmed.contains(&rendering));
+    daemon.stop().await;
+
+    let daemon = start_enrollment_host(&org).await;
+    let installed = run(&poll);
+    assert_eq!(installed["status"], "completed", "{installed}");
+    assert!(installed["result"]["credential"].is_string() && binding.exists());
+    let saved: PublicBootstrap =
+        rtk_codec::from_slice(&std::fs::read(&bootstrap).unwrap()).unwrap();
+    assert_eq!(
+        saved
+            .identity
+            .certificate
+            .verify(&human.device_key.verifying_key())
+            .unwrap(),
+        &decision.certificate
+    );
+    assert_eq!(
+        saved.identity.certificate_signer,
+        human.device_key.verifying_key()
+    );
+    assert_eq!(
+        installed["result"]["credential"],
+        approved["result"]["credential"]
+    );
+    assert_eq!(run(&begin)["outcome"], "policy-denied");
+    assert_eq!(
+        run(&poll)["result"]["credential"],
+        installed["result"]["credential"]
+    );
+    let connected = run(&["up", "--broker", &provision.endpoint]);
+    assert_eq!(connected["status"], "completed", "{connected}");
+    assert_eq!(connected["result"]["principal"], pending["principal"]);
+    assert_eq!(connected["result"]["device"], start["device"]);
+    assert_eq!(connected["result"]["embedded_broker"], false);
+    let live = rtkd_core::endpoint::EndpointRuntime::open(state.path())
+        .await
+        .unwrap();
+    live.start_remote_broker(&provision.endpoint).await.unwrap();
+    assert!(matches!(
+        live.broker_status().await,
+        Some(rtk_sdk::ClientStatus::Connected { .. })
+    ));
+    let revoke = org.command(rtk_authority::Revoke {
+        id: rtk_proto::RevocationId::from_bytes([31; 16]),
+        target: rtk_proto::RevocationTarget::Principal(principal),
+        compromised_since: None,
+    });
+    daemon.call(AuthorityRequest::Revoke(revoke)).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while matches!(
+            live.broker_status().await,
+            Some(rtk_sdk::ClientStatus::Connected { .. })
+        ) {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("revocation ends an idle session");
+    drop(live);
+    daemon.stop().await;
+    let daemon = start_enrollment_host(&org).await;
+    assert_eq!(run(&poll)["outcome"], "not-admitted");
+    let reconnect = run(&["up", "--broker", &provision.endpoint]);
+    assert_eq!(reconnect["status"], "reported", "{reconnect}");
+    daemon.stop().await;
+}
