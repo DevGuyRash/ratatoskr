@@ -2623,8 +2623,8 @@ async fn provisioned_verifier_keeps_a_single_receipt_across_restart_and_fences_o
     daemon.stop().await;
 }
 
-#[test]
-fn neither_half_of_a_verifier_store_can_be_silently_reprovisioned() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn neither_half_of_a_verifier_store_can_be_silently_reprovisioned() {
     let org = Org::new();
     let directory = org.directory().join("verifier");
     std::fs::create_dir(&directory).unwrap();
@@ -2637,6 +2637,24 @@ fn neither_half_of_a_verifier_store_can_be_silently_reprovisioned() {
                 .outcome(),
             Outcome::TargetUnavailable
         );
+        let input = rtkd_core::roles::VerifierProvisioning {
+            independence: rtk_kt::IndependenceStatement {
+                controlling_entity: "owner".into(),
+                administrators: vec!["admin".into()],
+                hosting_account: "host".into(),
+                state_backend: "backend".into(),
+                infrastructure: vec!["server".into()],
+            },
+            availability_commitment: "operator-run".into(),
+        };
+        assert_eq!(
+            rtkd_core::roles::verifier_declaration(org.state.path(), input)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::TargetUnavailable
+        );
+        assert_eq!(std::fs::metadata(&half).unwrap().len(), 0);
         assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
         std::fs::remove_file(half).unwrap();
     }
