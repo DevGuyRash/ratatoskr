@@ -115,7 +115,7 @@ async fn measure(env: Env) {
             assert_eq!(refused(&reply), Outcome::NotFound);
         }
     }
-    inseparable("a cursor read", &wss[0], &wss[1]);
+    inseparable(&format!("{:?} cursor read", env.backend), &wss[0], &wss[1]);
 
     let https = Https::new(broker.addr, &env.ca);
     rtk_testkit::with_paused_time(async {
