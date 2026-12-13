@@ -287,6 +287,21 @@ async fn attempt_boundaries(backend: Backend) {
                 rtk_codec::to_vec(&Scope::Space(space)).unwrap(),
             )];
             let count = "SELECT count(*) FROM journal_entries WHERE scope = $1";
+            let assert_applied = async |applied: bool| {
+                for sql in [
+                    "SELECT count(*) FROM journal_state WHERE kind = 'evidence' AND scope = $1",
+                    "SELECT count(*) FROM journal_progress WHERE kind = 'evidence' AND scope = $1 AND position = 1",
+                ] {
+                    assert_eq!(
+                        env.query_count(Db::Primary, sql, &scope).await,
+                        i64::from(applied),
+                        "{class:?} {boundary}: {sql}"
+                    );
+                }
+            };
+            // The summary and cursor share a transaction, which is still open
+            // at after_domain_write and committed at after_apply.
+            assert_applied(boundary == "journal.after_apply").await;
             let durable = boundary != "journal.before_append";
             assert_eq!(
                 env.query_count(Db::Evidence, count, &scope).await,
@@ -306,6 +321,7 @@ async fn attempt_boundaries(backend: Backend) {
             b.close().await;
             drop(process);
             assert_eq!(env.query_count(Db::Evidence, count, &scope).await, 1);
+            assert_applied(true).await;
         }
     }
 }
