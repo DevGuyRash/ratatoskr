@@ -41,53 +41,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{BrokerError, BrokerResult};
 use crate::policy::SpacePolicy;
 
-/// Encodings that gained a field after records and frames without it were written
-/// (architecture §4.2, §19). The newer field is written only when it holds a value, so a record
-/// or frame without one keeps the shape written before the field existed (both shapes read back
-/// byte for byte, and earlier readers still read it); a signature over the earlier shape still
-/// verifies. RCE's strict struct decoder needs the exact field count, so these are read as a
-/// map of their fields, which keeps its canonical key order, unique keys and limits; a newer
-/// field written with its default value is not canonical and is refused.
-pub mod compat {
-    use serde::{Deserialize, Deserializer, de::Error as _};
-
-    /// `T`, the derived shape of a versioned encoding (its newer fields [`Newer`], defaulted),
-    /// read from its fields.
-    pub fn fields<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
-        deserializer: D,
-    ) -> Result<T, D::Error> {
-        struct Fields<T>(std::marker::PhantomData<T>);
-        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Fields<T> {
-            type Value = T;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("the fields of a versioned encoding")
-            }
-            fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<T, M::Error> {
-                T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
-            }
-        }
-        deserializer.deserialize_map(Fields(std::marker::PhantomData))
-    }
-
-    /// A newer field as read: absent (its default), or present with any other value.
-    #[derive(Default)]
-    pub struct Newer<T>(pub T);
-
-    impl<'de, T: Deserialize<'de> + Default + PartialEq> Deserialize<'de> for Newer<T> {
-        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            let value = T::deserialize(deserializer)?;
-            if value == T::default() {
-                return Err(D::Error::custom("a newer field written with its default"));
-            }
-            Ok(Newer(value))
-        }
-    }
-
-    /// Whether a newer counter holds its default.
-    pub fn is_zero(value: &u64) -> bool {
-        *value == 0
-    }
-}
+pub use rtk_proto::compat;
 
 /// The broker's operation names.
 pub mod ops {

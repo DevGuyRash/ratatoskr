@@ -108,6 +108,7 @@ fn forged_result(
     };
     let body = SealedBody::new(
         Payload::Result(ResultPayload {
+            possible_duplicates: 0,
             request,
             status: ResultStatus::Completed,
             output: Vec::new(),

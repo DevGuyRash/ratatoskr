@@ -44,6 +44,7 @@ pub(crate) fn queue_result(
     request: RequestId,
     status: ResultStatus,
     output: Vec<u8>,
+    possible_duplicates: u64,
 ) -> Result<OutboxId> {
     let held = crate::request::require(ctx.tx, space, request)?;
     let claim = held
@@ -54,6 +55,7 @@ pub(crate) fn queue_result(
         space,
         thread,
         Payload::Result(ResultPayload {
+            possible_duplicates,
             request,
             status,
             output,
@@ -1652,7 +1654,7 @@ impl Endpoint {
         status: ResultStatus,
         output: Vec<u8>,
     ) -> Result<OutboxId> {
-        self.run_changed(move |ctx| queue_result(ctx, space, thread, request, status, output))
+        self.run_changed(move |ctx| queue_result(ctx, space, thread, request, status, output, 0))
             .await
     }
 

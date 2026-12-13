@@ -92,6 +92,7 @@ impl World {
                 );
             }
             let item = Item::Request(RequestReport {
+                possible_duplicates: duplicates,
                 id,
                 state: if recovery.is_some() {
                     rtk_delivery::RequestState::Submitted

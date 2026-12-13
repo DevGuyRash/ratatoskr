@@ -1320,16 +1320,7 @@ async fn crash_executor(
     .unwrap();
     std::fs::write(
         dir.path().join("effect"),
-        rtk_codec::to_vec(&(
-            space,
-            request,
-            port,
-            &target.effect_url,
-            &target.lookup_url,
-            target.declaration.duplicate_tolerant,
-            on_retry,
-        ))
-        .unwrap(),
+        rtk_codec::to_vec(&(space, request, port, target, on_retry)).unwrap(),
     )
     .unwrap();
     let child = common::process::child("effect_attempt_process_child", dir.path(), boundary).await;
@@ -1351,13 +1342,11 @@ async fn effect_attempt_process_child() {
     };
     let dir = std::path::PathBuf::from(dir);
     let (endpoint, pki) = common::process::open(&dir).await;
-    let (space, request, broker_port, effect_url, lookup_url, duplicate_tolerant, on_retry): (
+    let (space, request, broker_port, target, on_retry): (
         SpaceId,
         RequestId,
         u16,
-        String,
-        Option<String>,
-        bool,
+        EffectTarget,
         bool,
     ) = rtk_codec::from_slice(&std::fs::read(dir.join("effect")).unwrap()).unwrap();
     let entries = rtk_codec::from_slice(&std::fs::read(dir.join("evidence")).unwrap()).unwrap();
@@ -1384,7 +1373,7 @@ async fn effect_attempt_process_child() {
     let network = common::loopback_network_cert(
         std::fs::read(dir.join("ca.der")).unwrap().into(),
         pki.clock.clone(),
-        &[broker_port, port_of(&effect_url)],
+        &[broker_port, port_of(&target.effect_url)],
     );
     let connector = rtk_sdk::WssConnector::new(
         network.clone(),
@@ -1393,30 +1382,12 @@ async fn effect_attempt_process_child() {
     );
     let client = BrokerClient::start(endpoint.clone(), connector);
     client.connected(WAIT).await.unwrap();
-    let e2 = lookup_url.is_some();
     let point = std::env::var("RTK_SDK_PROCESS_FAILPOINT").unwrap();
     if !on_retry {
         failpoints::set(&point, Action::Crash);
     }
     let system = CrashBeforeRetry(
-        HttpSystem::new(
-            network,
-            Limits::default(),
-            EffectTarget {
-                effect_url,
-                lookup_url,
-                declaration: ExternalDeclaration {
-                    durable_external_keys: e2,
-                    external_lookup: e2,
-                    external_retention: if e2 {
-                        DurationMs::from_days(30)
-                    } else {
-                        DurationMs::ZERO
-                    },
-                    duplicate_tolerant,
-                },
-            },
-        ),
+        HttpSystem::new(network, Limits::default(), target),
         on_retry,
     );
     EffectRunner::new(endpoint)
@@ -1483,7 +1454,7 @@ where
                 Limits::default(),
                 target,
             );
-            let runner = EffectRunner::new(endpoint);
+            let runner = EffectRunner::new(endpoint.clone());
             let unknown = ambiguous && op == NOTIFY_E3;
             let retry = ambiguous && op == PING_E3;
             for _ in 0..2 {
@@ -1512,6 +1483,62 @@ where
                     u64::from(retry),
                     "{op} {boundary}"
                 );
+            }
+            // The conforming fake returns Found only for the original external key.
+            // A blind repeat would issue a second POST, even if the fake deduplicated it.
+            if op == CHARGE_E2 {
+                assert_eq!(fake.counts().lookups, u64::from(ambiguous), "{boundary}");
+            }
+            assert_eq!(
+                fake.counts().duplicates,
+                u64::from(retry && called),
+                "{op} {boundary}"
+            );
+            // A PB2 retry is a possible duplicate to the executor even when this fake
+            // knows the first call never reached it.
+            let pending = endpoint.unknown_effects().await.unwrap();
+            assert_eq!(
+                pending,
+                if unknown {
+                    vec![(p.space, p.request, false)]
+                } else {
+                    vec![]
+                },
+                "{op} {boundary}"
+            );
+            let explain = |endpoint: rtk_sdk::Endpoint| async move {
+                let message = endpoint.request_trace_message(p.request).await.unwrap();
+                let report = endpoint
+                    .explain_message(message, false, Some(p.request))
+                    .await
+                    .unwrap();
+                let Some(rtk_explain::explain::Item::Request(detail)) = report.detail() else {
+                    panic!("request detail missing")
+                };
+                assert_eq!(
+                    detail.possible_duplicates,
+                    u64::from(retry),
+                    "{op} {boundary}"
+                );
+                assert_eq!(
+                    detail.final_outcome,
+                    unknown.then_some(Outcome::OutcomeUnknown { reason: None }),
+                    "{op} {boundary}"
+                );
+            };
+            explain(endpoint.clone()).await;
+            if !unknown {
+                eventually(&p.alice.endpoint, || async {
+                    p.alice
+                        .endpoint
+                        .request_result(p.space, p.request)
+                        .await
+                        .unwrap()
+                        == Some(ResultStatus::Completed)
+                })
+                .await;
+                // The requester has only the delivered result, not the executor's local log.
+                explain(p.alice.endpoint.clone()).await;
             }
             b.close().await;
             p.a.close().await;

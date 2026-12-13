@@ -608,6 +608,9 @@ fn persist_log(ctx: &Ctx<'_>, log: &mut AttemptLog) -> Result<()> {
         .revision
         .checked_add(1)
         .ok_or(SdkError::Outcome(Outcome::Fenced))?;
+    if tx.exists(RECONCILE_PENDING, &key)? {
+        tx.delete(RECONCILE_PENDING, &key)?;
+    }
     tx.put(kind::ATTEMPT, &key, log)?;
     if log.record_acked
         && let Some(record) = &log.record
@@ -2258,6 +2261,27 @@ impl<S: ExternalSystem> Run<'_, S> {
             RecoveryAction::Lookup(ext_key) => self.lookup(log, machine, ext_key).await,
             RecoveryAction::RetrySameKey => self.retry(log),
             RecoveryAction::Reconcile => {
+                // PB2/PB3 have no outcome record. Publish the handoff only after
+                // recovery decided against retrying, never during a live call.
+                let key = log_key(log.space, log.request);
+                let revision = log.revision;
+                let gap = machine.has_evidence_gap() || log.evidence_gap;
+                self.endpoint()
+                    .run_changed(move |ctx| {
+                        let mut current = read_log(ctx, &key)?
+                            .ok_or_else(|| crate::store::missing("attempt log"))?;
+                        if current.revision != revision {
+                            return Err(Outcome::CasConflict.into());
+                        }
+                        // Complete journal replay may have cleared the restore gap in
+                        // memory. Commit that change atomically with the inbox entry.
+                        if current.evidence_gap != gap {
+                            current.evidence_gap = gap;
+                            persist_log(ctx, &mut current)?;
+                        }
+                        ctx.tx.put(RECONCILE_PENDING, &key, &current.revision)
+                    })
+                    .await?;
                 tracing::warn!(target: "rtk_sdk", "effect outcome unknown; handed to the reconciler");
                 Ok(std::ops::ControlFlow::Break(EffectOutcome::unknown(
                     machine.has_evidence_gap() || log.evidence_gap,
@@ -2393,6 +2417,7 @@ impl<S: ExternalSystem> Run<'_, S> {
                             log.request,
                             status,
                             receipt.body,
+                            log.duplicates,
                         )?;
                         log.result = Some(id);
                         persist_log(ctx, &mut log)?;
@@ -2411,23 +2436,79 @@ impl<S: ExternalSystem> Run<'_, S> {
     }
 }
 
+const RECONCILE_PENDING: &str = "effect-reconcile-pending";
+
+fn pending_reconciliation(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<Option<bool>> {
+    if log.result.is_some()
+        || log.resolutions.last().is_some_and(|resolution| {
+            log.record
+                .as_ref()
+                .is_none_or(|record| resolution.statement.attempt_id == record.statement.attempt_id)
+        })
+    {
+        return Ok(None);
+    }
+    if log.evidence_gap {
+        return Ok(Some(true));
+    }
+    let pending: Option<u64> = ctx
+        .tx
+        .get(RECONCILE_PENDING, &log_key(log.space, log.request))?;
+    if pending == Some(log.revision) {
+        return Ok(Some(false));
+    }
+    Ok(log
+        .outcome
+        .as_ref()
+        .is_some_and(|o| o.statement.status == OutcomeStatus::Unknown)
+        .then_some(false))
+}
+
+pub(crate) fn execution_summary(
+    ctx: &Ctx<'_>,
+    held: &RequestRecord,
+) -> Result<(u64, Option<Outcome>)> {
+    let local = read_log(ctx, &log_key(held.space, held.request_id()))?;
+    let mut duplicates = local.as_ref().map_or(0, |log| log.duplicates);
+    if let Some((_, reference)) = held.result.as_ref() {
+        if let Some(message) = crate::receive::message(ctx.tx, held.space, reference.seq)?
+            && message.has_content()
+        {
+            let body = crate::receive::held_body(ctx.tx, &message)?;
+            let Payload::Result(result) = &body.payload else {
+                return Err(crate::store::corrupt("request result"));
+            };
+            if result.request != held.request_id() {
+                return Err(crate::store::corrupt("request result id"));
+            }
+            duplicates = duplicates.max(result.possible_duplicates);
+        }
+        return Ok((duplicates, None));
+    }
+    let unknown = match local {
+        Some(log) => pending_reconciliation(ctx, &log)?,
+        None => None,
+    };
+    Ok((
+        duplicates,
+        unknown.map(|gap| Outcome::OutcomeUnknown {
+            reason: gap.then_some(UnknownReason::EvidenceGap),
+        }),
+    ))
+}
+
 impl Endpoint {
     /// Every effect this endpoint executed whose outcome is unknown, for the reconciliation
     /// inbox (§20 UX-17): `(space, request, evidence gap)`.
     pub async fn unknown_effects(&self) -> Result<Vec<(SpaceId, RequestId, bool)>> {
         self.run(|ctx| {
-            let logs: Vec<(Vec<u8>, AttemptLog)> = ctx.tx.scan(kind::ATTEMPT, &[])?;
-            Ok(logs
-                .into_iter()
-                .filter(|(_, log)| {
-                    log.evidence_gap
-                        || log
-                            .outcome
-                            .as_ref()
-                            .is_some_and(|o| o.statement.status == OutcomeStatus::Unknown)
-                })
-                .map(|(_, log)| (log.space, log.request, log.evidence_gap))
-                .collect())
+            let mut unknown = Vec::new();
+            for (_, log) in ctx.tx.scan::<AttemptLog>(kind::ATTEMPT, &[])? {
+                if let Some(gap) = pending_reconciliation(ctx, &log)? {
+                    unknown.push((log.space, log.request, gap));
+                }
+            }
+            Ok(unknown)
         })
         .await
     }
