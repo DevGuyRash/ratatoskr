@@ -131,6 +131,16 @@ mod enabled {
         owner: PrincipalId,
         registration: RegistrationId,
     ) -> Result<crate::roles::AuthorityResponse> {
+        use crate::process::BridgePlatform as B;
+        let requested = match bridge {
+            B::Email => Platform::Email,
+            B::Slack => Platform::Slack,
+            B::Github => Platform::Github,
+            B::Discord => Platform::Discord,
+            B::Sms => Platform::Sms,
+            B::Teams => Platform::Teams,
+            B::Voice => Platform::Voice,
+        };
         let view = records(state)
             .await?
             .into_iter()
@@ -138,7 +148,7 @@ mod enabled {
                 record.owner == owner
                     && !record.removed
                     && record.view.registration == registration
-                    && platform(record.view.platform).name() == bridge.as_str()
+                    && record.view.platform == requested
             })
             .ok_or_else(|| Error::refused(Outcome::NotFound, "notify registration"))?
             .view;

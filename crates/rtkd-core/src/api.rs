@@ -594,6 +594,11 @@ pub type SignedAuthorityFeeds = rtk_proto::Signed<rtk_sdk::AuthorityFeeds>;
 // loosening requires fresh inputs. A protective retention hold can execute without this feed.
 
 pub trait ApiExecutor: Send + Sync + 'static {
+    /// Only the serving daemon knows which endpoint owns the local notification index.
+    fn bridge_state(&self) -> Option<&FsPath> {
+        None
+    }
+
     /// The identity authority service's private frame (`/v1/authority`). The transport has
     /// authenticated the caller before the body is read; the frame may carry a bearer secret.
     fn authority_call(
@@ -1303,13 +1308,27 @@ async fn bridge_redeem<E: ApiExecutor>(
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let frame = match crate::roles::bridge::authority_frame(&body) {
-        Ok(frame) => frame,
+    let call = match crate::roles::bridge::authority_frame(&body) {
+        Ok(call) => call,
         Err(_) => return StatusCode::BAD_REQUEST.into_response(),
     };
-    match state.shared.executor.authority_call(caller, frame).await {
+    let executor = &state.shared.executor;
+    let Ok(wire) = executor.authority_call(caller, call.frame).await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Some((platform, registration)) = call.preferences else {
+        return private_response(wire);
+    };
+    match crate::roles::bridge::preferences_reply(
+        executor.bridge_state(),
+        platform,
+        registration,
+        &wire,
+    )
+    .await
+    {
         Ok(reply) => private_response(reply),
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 

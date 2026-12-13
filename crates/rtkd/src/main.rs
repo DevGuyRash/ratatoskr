@@ -587,6 +587,9 @@ impl rtkd_core::api::ApiExecutor for Control {
         )
         .await
     }
+    fn bridge_state(&self) -> Option<&std::path::Path> {
+        Some(&self.context.state_dir)
+    }
     async fn authority_call(
         &self,
         caller: rtkd_core::api::ApiCaller,

@@ -133,9 +133,9 @@ pub async fn call(
 }
 
 #[cfg(feature = "opaque")]
-pub(crate) use server::authority_frame;
-#[cfg(feature = "opaque")]
 pub use server::serve;
+#[cfg(feature = "opaque")]
+pub(crate) use server::{authority_frame, preferences_reply};
 
 #[cfg(feature = "opaque")]
 mod server {
@@ -157,8 +157,14 @@ mod server {
     use std::{os::unix::fs::MetadataExt, time::Duration};
     use zeroize::Zeroizing;
 
-    pub(crate) fn authority_frame(frame: &[u8]) -> Result<AuthoritySecret, AuthorityRefusal> {
+    pub(crate) struct BridgeCall {
+        pub frame: AuthoritySecret,
+        pub preferences: Option<(BridgePlatform, rtk_types::RegistrationId)>,
+    }
+
+    pub(crate) fn authority_frame(frame: &[u8]) -> Result<BridgeCall, AuthorityRefusal> {
         let (operation, secret) = protocol::unframe::<SessionRequest>(frame)?;
+        let mut preferences = None;
         let op = match operation {
             SessionRequest::Start { principal, request } if secret.is_none() => {
                 OpaqueOperation::Login {
@@ -168,9 +174,14 @@ mod server {
                 }
             }
             SessionRequest::Finish(id) if secret.is_some() => OpaqueOperation::FinishBridge(id),
-            SessionRequest::Current | SessionRequest::NotificationPreferences { .. }
-                if secret.as_ref().is_some_and(|s| s.len() == 32) =>
-            {
+            SessionRequest::NotificationPreferences {
+                platform,
+                registration,
+            } if secret.as_ref().is_some_and(|s| s.len() == 32) => {
+                preferences = Some((platform, registration));
+                OpaqueOperation::WebSession(BridgeSession)
+            }
+            SessionRequest::Current if secret.as_ref().is_some_and(|s| s.len() == 32) => {
                 OpaqueOperation::WebSession(BridgeSession)
             }
             SessionRequest::SignOut if secret.as_ref().is_some_and(|s| s.len() == 32) => {
@@ -178,14 +189,30 @@ mod server {
             }
             _ => return Err(AuthorityRefusal::of(Outcome::Malformed)),
         };
-        Ok(protocol::frame(
-            &AuthorityRequest::Opaque(op),
-            secret.as_ref().map(|s| s.as_slice()),
-        )?)
+        Ok(BridgeCall {
+            frame: protocol::frame(
+                &AuthorityRequest::Opaque(op),
+                secret.as_ref().map(|s| s.as_slice()),
+            )?,
+            preferences,
+        })
+    }
+
+    pub(crate) async fn preferences_reply(
+        state: Option<&Path>,
+        platform: BridgePlatform,
+        registration: rtk_types::RegistrationId,
+        wire: &[u8],
+    ) -> crate::Result<AuthoritySecret> {
+        let reply = match preferences(state, platform, registration, wire).await {
+            Ok(view) => protocol::Reply::Completed(view),
+            Err(error) => protocol::Reply::Refused(error),
+        };
+        protocol::reply_frame(&reply, None)
     }
 
     async fn preferences(
-        state: &Path,
+        state: Option<&Path>,
         platform: BridgePlatform,
         registration: rtk_types::RegistrationId,
         wire: &[u8],
@@ -203,7 +230,10 @@ mod server {
             return Err(AuthorityRefusal::of(Outcome::NotAdmitted));
         };
         #[cfg(feature = "notify")]
-        return Ok(crate::ops::saved_preferences(state, platform, principal, registration).await?);
+        {
+            let root = state.ok_or_else(|| AuthorityRefusal::of(Outcome::CapabilityAbsent))?;
+            Ok(crate::ops::saved_preferences(root, platform, principal, registration).await?)
+        }
         #[cfg(not(feature = "notify"))]
         {
             let _ = (state, platform, registration, principal);
@@ -236,20 +266,17 @@ mod server {
         let Some(frame) = crate::api::read_private(request.into_body(), LIMIT, None).await else {
             return StatusCode::BAD_REQUEST.into_response();
         };
-        let registration = match protocol::unframe::<SessionRequest>(&frame) {
+        match protocol::unframe::<SessionRequest>(&frame) {
             Ok((
                 SessionRequest::NotificationPreferences {
                     platform: requested,
-                    registration,
+                    ..
                 },
                 _,
-            )) if requested == platform => Some(registration),
-            Ok((SessionRequest::NotificationPreferences { .. }, _)) => {
-                return StatusCode::FORBIDDEN.into_response();
-            }
-            Ok(_) => None,
+            )) if requested != platform => return StatusCode::FORBIDDEN.into_response(),
             Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-        };
+            _ => {}
+        }
         // The daemon checks the permit and constructs the scoped authority operation.
         match crate::api::local_post(
             &root.join("api/rtkd.sock"),
@@ -262,19 +289,7 @@ mod server {
         )
         .await
         {
-            Ok((status, true, wire)) if status.is_success() => {
-                let Some(registration) = registration else {
-                    return crate::api::private_response(wire);
-                };
-                let reply = match preferences(&root, platform, registration, &wire).await {
-                    Ok(view) => protocol::Reply::Completed(view),
-                    Err(error) => protocol::Reply::Refused(error),
-                };
-                match protocol::reply_frame(&reply, None) {
-                    Ok(wire) => crate::api::private_response(wire),
-                    Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-                }
-            }
+            Ok((status, true, wire)) if status.is_success() => crate::api::private_response(wire),
             Ok((status, _, _)) if !status.is_success() => status.into_response(),
             _ => StatusCode::BAD_GATEWAY.into_response(),
         }
@@ -343,6 +358,34 @@ mod server {
                     prop_assert!(encoded.as_slice() == bytes.as_slice());
                 }
             }
+        }
+
+        #[cfg(not(feature = "notify"))]
+        #[tokio::test]
+        async fn preferences_need_notify_even_after_a_successful_session_check() {
+            let wire = protocol::reply_frame(
+                &protocol::Reply::Completed(AuthorityResponse::OpaqueAccess {
+                    principal: PrincipalId::from_bytes([1; 16]),
+                    purpose: BridgeSession,
+                    expiry: rtk_types::Timestamp::from_millis(500),
+                    encrypted_backup: None,
+                    label: rtk_authority::OPAQUE_HOST_PATH.into(),
+                }),
+                None,
+            )
+            .unwrap();
+            let reply = preferences_reply(
+                Some(Path::new(".")),
+                BridgePlatform::Email,
+                rtk_types::RegistrationId::from_bytes([1; 16]),
+                &wire,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                protocol::decode_reply(&reply).err().unwrap().outcome,
+                Outcome::CapabilityAbsent
+            );
         }
 
         #[tokio::test]

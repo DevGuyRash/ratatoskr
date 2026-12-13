@@ -1375,50 +1375,138 @@ async fn register_opaque(
         .map(drop)
 }
 
-/// Saved local preferences are independent of live broker delivery state.
-fn saved_bridge_choices(
-    root: &std::path::Path,
-    owner: rtk_types::PrincipalId,
-) -> rtk_types::RegistrationId {
-    use rtk_api::dto::{DigestCadence, NotifySpace, NotifyView, Platform};
-    use rtk_types::{PrincipalId, RegistrationId, SpaceId};
-
-    #[derive(serde::Serialize)]
-    struct Saved {
-        owner: PrincipalId,
-        view: NotifyView,
-        removed: bool,
-    }
-    let records = (1..=4)
-        .map(|n| Saved {
-            owner: if n == 2 {
-                PrincipalId::from_bytes([37; 16])
-            } else {
-                owner
-            },
-            removed: n == 3,
-            view: NotifyView {
-                registration: RegistrationId::from_bytes([n; 16]),
-                platform: if n == 4 {
-                    Platform::Slack
-                } else {
-                    Platform::Email
-                },
-                destinations: vec![NotifySpace {
-                    space: SpaceId::from_bytes([9; 16]),
-                    space_alias: "private workspace".into(),
-                }],
-                mentions: true,
-                replies: false,
-                sender_alias: false,
-                cadence: DigestCadence::Hourly,
-            },
+async fn installed_human(
+    org: &mut Org,
+    daemon: &Daemon,
+    state: &tempfile::TempDir,
+    number: u8,
+) -> (
+    support::Human,
+    std::sync::Arc<rtkd_core::endpoint::EndpointRuntime>,
+) {
+    use rtk_crypto::KeyStore;
+    use rtkd_core::endpoint::EndpointRuntime;
+    use std::sync::Arc;
+    let (endpoint, keys, release) = enrollment_endpoint(org, state.path()).await;
+    let plan = org.human_plan(number);
+    let (ticket, bearer) = issued(
+        daemon
+            .call(AuthorityRequest::IssueTicket(org.invitation(&plan)))
+            .await
+            .unwrap(),
+    );
+    let (human, redemption) = org.redeem_device(
+        plan,
+        ticket,
+        bearer,
+        endpoint.device(),
+        keys.signing_key(rtk_sdk::DEVICE_KEY).unwrap().unwrap(),
+    );
+    let result = enrolled(
+        daemon
+            .call_with(redemption.request, Some(redemption.bearer.as_bytes()))
+            .await
+            .unwrap(),
+    );
+    endpoint
+        .install_identity(rtk_sdk::Identity {
+            certificate: result.certificate,
+            credential: result.credential,
+            certificate_signer: endpoint.device_key(),
+            authority: org.configuration.organization.statement.authority.clone(),
         })
-        .collect::<Vec<_>>();
-    let dir = root.join("notify");
-    rtk_ipc::ensure_secure_socket_dir(&dir).unwrap();
-    std::fs::write(dir.join("index.rce"), rtk_codec::to_vec(&records).unwrap()).unwrap();
-    records[0].view.registration
+        .await
+        .unwrap();
+    let runtime = Arc::new(
+        EndpointRuntime::from_endpoint(
+            endpoint,
+            release,
+            org.configuration.root,
+            state.path().to_owned(),
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    (human, runtime)
+}
+
+/// Register through the endpoint's public API. The broker is gone before the bridge reads.
+async fn saved_bridge_choices(
+    org: &mut Org,
+    daemon: &Daemon,
+    number: u8,
+) -> (
+    support::Human,
+    rtk_types::RegistrationId,
+    rtk_types::RegistrationId,
+) {
+    use rtk_api::{
+        dto::{
+            DigestCadence, DigestChoice, NotifyAddRequest, NotifySpace, Platform,
+            RegistrationRequest,
+        },
+        ops,
+    };
+    let state = tempfile::tempdir().unwrap();
+    let (human, runtime) = installed_human(org, daemon, &state, number).await;
+    let (url, broker) = api::provision_broker(&state, &runtime).await;
+    let (space, _) = runtime.ensure_solo().await.unwrap();
+    runtime.start_remote_broker(&url).await.unwrap();
+    let endpoint = runtime.endpoint();
+    let now = endpoint.now();
+    endpoint
+        .configure_consent(
+            Some(rtk_proto::ConsentManifest {
+                principal: human.principal,
+                version: 1,
+                base_version: None,
+                issued_at: now,
+                rules: vec![
+                    rtk_proto::ConsentRule::new(
+                        rtk_proto::ConsentSubject::Anyone,
+                        rtk_proto::ConsentAction::SpacePosture,
+                        rtk_proto::ConsentDecision::Allow,
+                        None,
+                        rtk_proto::ConsentScope::Global,
+                        Some(now.saturating_add(DurationMs::from_days(1))),
+                        false,
+                        None,
+                        None,
+                    )
+                    .unwrap(),
+                ],
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let api = api::Api::start(org.state.path(), runtime.clone()).await;
+    let input = NotifyAddRequest {
+        platform: Platform::Email,
+        destinations: vec![NotifySpace {
+            space,
+            space_alias: "private workspace".into(),
+        }],
+        mentions: true,
+        replies: false,
+        sender_alias: false,
+        choice: DigestChoice::MentionsAndReplies,
+        cadence: DigestCadence::Hourly,
+        credential: Some(rtk_types::SecretHandleId::from_bytes([93; 16])),
+    };
+    let removed = api::completed(api.call::<ops::NotifyAdd>(&input).await).registration;
+    api::completed(
+        api.call::<ops::NotifyRemove>(&RegistrationRequest {
+            registration: removed,
+        })
+        .await,
+    );
+    let saved = api::completed(api.call::<ops::NotifyAdd>(&input).await).registration;
+    api.close().await;
+    runtime.stop_monitoring().await;
+    broker.shutdown().await;
+    (human, saved, removed)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1435,7 +1523,8 @@ async fn bridge_process_signs_in_a_human_and_rechecks_every_web_session() {
 
     let mut org = Org::new();
     let daemon = Daemon::start(org.state.path()).await;
-    let (human, _) = org.enroll_human(&daemon, 2).await;
+    let (human, registration, removed) = saved_bridge_choices(&mut org, &daemon, 2).await;
+    let (_, other_owner, _) = saved_bridge_choices(&mut org, &daemon, 3).await;
     let password = Passphrase::generate(&mut org.rng, 96).unwrap();
     register_opaque(
         &daemon,
@@ -1552,22 +1641,36 @@ async fn bridge_process_signs_in_a_human_and_rechecks_every_web_session() {
     };
     assert_eq!((signed_in, current), (human.principal, expiry));
 
-    let registration = saved_bridge_choices(&root, human.principal);
-    let preferences = |number| SessionRequest::NotificationPreferences {
+    let preferences = |registration| SessionRequest::NotificationPreferences {
         platform: BridgePlatform::Email,
-        registration: rtk_types::RegistrationId::from_bytes([number; 16]),
+        registration,
     };
     assert!(matches!(
-        call(preferences(1), Some(&credential)).await.unwrap(),
+        call(preferences(registration), Some(&credential)).await.unwrap(),
         (AuthorityResponse::NotificationPreferences {
             registration: id, mentions: true, replies: false, sender_alias: false,
             cadence: rtk_api::dto::DigestCadence::Hourly,
         }, None) if id == registration
     ));
-    // Other principal, removed, different platform, absent.
-    for number in [2, 3, 4, 5] {
+    let mismatch = SessionRequest::NotificationPreferences {
+        platform: BridgePlatform::Slack,
+        registration,
+    };
+    assert_eq!(
+        call(mismatch, Some(&credential))
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    for unavailable in [
+        other_owner,
+        removed,
+        rtk_types::RegistrationId::from_bytes([8; 16]),
+    ] {
         assert_eq!(
-            call(preferences(number), Some(&credential))
+            call(preferences(unavailable), Some(&credential))
                 .await
                 .err()
                 .unwrap()
@@ -1670,7 +1773,7 @@ async fn bridge_process_signs_in_a_human_and_rechecks_every_web_session() {
     for op in [
         SessionRequest::Current,
         SessionRequest::SignOut,
-        preferences(1),
+        preferences(registration),
     ] {
         assert_eq!(
             call(op, Some(&gateway)).await.err().unwrap().outcome(),
@@ -1745,7 +1848,7 @@ async fn bridge_process_signs_in_a_human_and_rechecks_every_web_session() {
     );
 
     assert_eq!(
-        call(preferences(1), Some(&other))
+        call(preferences(registration), Some(&other))
             .await
             .err()
             .unwrap()
@@ -2968,9 +3071,7 @@ async fn installed_endpoint_reads_role_monitor_without_claiming_witnessed_kt() {
         dto::{ExplainRequest, ExplainTarget, PrincipalPageRequest, Reply},
         ops,
     };
-    use rtk_crypto::KeyStore;
     use rtkd_core::{
-        endpoint::EndpointRuntime,
         process::ProcessRole,
         supervisor::{ChildSpec, RestartPolicy, Supervisor, SupervisorPlan},
     };
@@ -2980,36 +3081,7 @@ async fn installed_endpoint_reads_role_monitor_without_claiming_witnessed_kt() {
     let source = support::StatusSource::start().await;
     org.trust_status_origin(&source.ca, &source.origin, source.address);
     let daemon = Daemon::start(org.state.path()).await;
-    let (endpoint, keys, release) = enrollment_endpoint(&mut org, state.path()).await;
-    let plan = org.human_plan(2);
-    let (ticket, bearer) = issued(
-        daemon
-            .call(AuthorityRequest::IssueTicket(org.invitation(&plan)))
-            .await
-            .unwrap(),
-    );
-    let (human, redemption) = org.redeem_device(
-        plan,
-        ticket,
-        bearer,
-        endpoint.device(),
-        keys.signing_key(rtk_sdk::DEVICE_KEY).unwrap().unwrap(),
-    );
-    let result = enrolled(
-        daemon
-            .call_with(redemption.request, Some(redemption.bearer.as_bytes()))
-            .await
-            .unwrap(),
-    );
-    endpoint
-        .install_identity(rtk_sdk::Identity {
-            certificate: result.certificate,
-            credential: result.credential,
-            certificate_signer: endpoint.device_key(),
-            authority: org.configuration.organization.statement.authority.clone(),
-        })
-        .await
-        .unwrap();
+    let (human, runtime) = installed_human(&mut org, &daemon, &state, 2).await;
     let (good, registration) = org.monitor_binding(
         &human,
         vec![format!("{}/good", source.origin)],
@@ -3023,17 +3095,6 @@ async fn installed_endpoint_reads_role_monitor_without_claiming_witnessed_kt() {
     })
     .await;
     daemon.stop().await;
-    let runtime = Arc::new(
-        EndpointRuntime::from_endpoint(
-            endpoint,
-            release,
-            org.configuration.root,
-            state.path().to_owned(),
-            None,
-        )
-        .await
-        .unwrap(),
-    );
     let (url, broker) = api::provision_broker(&state, &runtime).await;
     runtime.start_remote_broker(&url).await.unwrap();
     let supervisor = Supervisor::start_in(
