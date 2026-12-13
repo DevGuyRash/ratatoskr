@@ -157,6 +157,127 @@ fn screen(
     ))
 }
 
+/// Exercise §13.6 creation through both the advisory and the live preparation
+/// path. The last millisecond applies to requested lifetime, not redemption.
+fn reader_policy(
+    checks: &mut Checks,
+    now: Timestamp,
+    spec: &CreateSpec,
+    authority: &CreationAuthority,
+) -> Result<(), Error> {
+    use rtk_explain::preflight::{ActionKind, Decision};
+    use rtk_policy::LinkRequest;
+    use rtk_types::Param;
+    let registry = OperationRegistry::core();
+    for (level, lifetime, days, allowed) in [
+        (
+            LinkLevel::L0,
+            Param::LinkL0Lifetime,
+            365,
+            [true, true, true],
+        ),
+        (
+            LinkLevel::L1,
+            Param::LinkL1Lifetime,
+            30,
+            [false, false, true],
+        ),
+        (
+            LinkLevel::L2,
+            Param::LinkL2Lifetime,
+            30,
+            [false, false, true],
+        ),
+        (LinkLevel::L3, Param::LinkL3Lifetime, 1, [false, true, true]),
+    ] {
+        let deadline = now.saturating_add(DurationMs::from_days(days));
+        for (reader, can_open) in [ReachClass::R0, ReachClass::R1, ReachClass::R2]
+            .into_iter()
+            .zip(allowed)
+        {
+            let mut create = spec.clone();
+            create.reader = reader;
+            create.level = level;
+            create.expiry = Some(deadline);
+            create.mode = Some(RetrievalMode::Repeatable);
+            if level != LinkLevel::L0 {
+                create.admission_key = None;
+            }
+            if level == LinkLevel::L3 {
+                create.gateway = Some(NamedGateway {
+                    principal: p(4),
+                    origin: "https://gateway.example".into(),
+                    declaration: gateway_declaration(),
+                });
+            }
+            let preview = |create: &CreateSpec| {
+                super::super::preflight::preview(
+                    now,
+                    ActionKind::Link(LinkRequest {
+                        level,
+                        reader,
+                        now,
+                        expiry: create.expiry,
+                        author_allows: true,
+                        retrieval: create.mode.unwrap_or(RetrievalMode::Repeatable),
+                        gateway: create.gateway.as_ref().map(|g| g.declaration.clone()),
+                        ..Default::default()
+                    }),
+                    None,
+                )
+            };
+            let attempt = |create: &CreateSpec| {
+                prepare(create.clone(), authority, now, &registry)
+                    .map(|_| ())
+                    .map_err(|e| e.outcome())
+            };
+            let expected = if can_open {
+                Ok(())
+            } else {
+                Err(Outcome::UnsupportedForReachClass)
+            };
+            let action = if can_open {
+                Decision::Allowed
+            } else {
+                Decision::Refused(Outcome::UnsupportedForReachClass)
+            };
+            let report = preview(&create)?;
+            let mut passed = report.action == action && attempt(&create) == expected;
+            if can_open && level == LinkLevel::L3 {
+                passed &= report.link.is_some_and(|link| {
+                    link.result.is_ok_and(|d| {
+                        matches!(d.verdict, rtk_policy::LinkVerdict::LabeledDowngrade(_))
+                            && d.label.as_deref() == Some("transparent")
+                    })
+                });
+            }
+            if level != LinkLevel::L0 {
+                create.mode = Some(RetrievalMode::Once);
+                passed &= preview(&create)?.action == action && attempt(&create) == expected;
+            }
+            create.expiry = Some(deadline.saturating_add(DurationMs::from_millis(1)));
+            let refusal = Outcome::BoundViolated {
+                parameter: lifetime,
+            };
+            checks.push(check(
+                &crate::coverage::reader_check(level, reader),
+                passed
+                    && attempt(&create) == Err(refusal.clone())
+                    && preview(&create)?.action == Decision::Refused(refusal),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn gateway_declaration() -> GatewayDeclaration {
+    GatewayDeclaration {
+        operator: Some("operator".into()),
+        infrastructure: Some("operator infrastructure".into()),
+        host_independent: false,
+    }
+}
+
 pub(super) async fn run(
     checks: &mut Checks,
     rng: &mut SeededRng,
@@ -200,23 +321,6 @@ pub(super) async fn run(
                 Outcome::Fenced,
             ),
     ));
-    let preview = super::super::preflight::preview(
-        now,
-        rtk_explain::preflight::ActionKind::Link(rtk_policy::LinkRequest {
-            level: LinkLevel::L2,
-            reader: ReachClass::R1,
-            now,
-            expiry: Some(now.saturating_add(DurationMs::from_hours(1))),
-            author_allows: true,
-            ..Default::default()
-        }),
-        None,
-    )?;
-    checks.push(check(
-        "R1 cannot open L2 without local decryption",
-        preview.action
-            == rtk_explain::preflight::Decision::Refused(Outcome::UnsupportedForReachClass),
-    ));
     let gateway_id = p(4);
     let gateway_cert = DeviceCertificate {
         principal: gateway_id,
@@ -225,36 +329,6 @@ pub(super) async fn run(
     let receiver = age::x25519::Identity::generate();
     let uri = http::Uri::from_static("/r/opaque");
     let page = pages::serve_locator(&http::Method::GET, &uri).ok_or(Error::Malformed)?;
-    let mut locator = spec.clone();
-    locator.id = new_link_id(rng);
-    locator.level = LinkLevel::L0;
-    locator.mode = None;
-    locator.ledger = rtk_links::machine::handle_ledger(locator.id);
-    locator.admission_key = Some(rtk_crypto::X25519Secret::generate(rng).public_key());
-    let plan = prepare(locator.clone(), &authority, now, &registry)?;
-    let create =
-        NewLink::new(plan.activate_handle()?, None, None)?.into_handle_request(vec![1], signer)?;
-    store
-        .create_handle(create, certificate(signer, now), &broker.compute)
-        .await?;
-    let mut public_facts = facts.clone();
-    public_facts.admission_key = locator.admission_key;
-    let fetch = async |method| {
-        store
-            .serve(
-                ServeRequest {
-                    link: locator.id,
-                    method,
-                    authorization: None,
-                    gateway: None,
-                    ip: IpClass::Public,
-                },
-                ready(Ok(public_facts.clone())),
-                broker,
-            )
-            .await
-    };
-    let instructions = fetch(Method::Get).await?;
     let upgrade = |bytes: &[u8]| {
         std::str::from_utf8(bytes)
             .is_ok_and(|t| t.contains("header-capable HTTP tool") && t.contains("Once needs POST."))
@@ -263,25 +337,65 @@ pub(super) async fn run(
     let denied =
         rtk_net::NetworkPolicy::default().validate(url.destination()?, &[[10, 0, 0, 1].into()]);
     checks.push(check(
-        crate::coverage::R0_LOCATOR,
-        page.status() == 200
-            && page.headers()["cache-control"] == "no-store"
-            && String::from_utf8_lossy(page.body()).contains("rtk open")
-            && instructions.status() == 200
-            && upgrade(instructions.body())
-            && instructions
-                .body()
-                .get(..32)
-                .is_some_and(|short| !upgrade(short))
-            && fetch(Method::Get).await?.body() == instructions.body()
-            && store.inspect(locator.id).await?.redemptions() == 0
-            && instructions.headers()["cache-control"] == "no-store"
-            && !pages::supports(ReachClass::R0, LinkLevel::L0, LinkVerb::Post),
-    ));
-    checks.push(check(
         "R0 loses no content to a stripped fragment and stops on domain refusal",
         OpenUrl::parse(url.as_str()).is_err() && denied.is_err(),
     ));
+    for reader in [ReachClass::R0, ReachClass::R1, ReachClass::R2] {
+        let mut locator = spec.clone();
+        locator.reader = reader;
+        locator.id = new_link_id(rng);
+        locator.level = LinkLevel::L0;
+        locator.mode = None;
+        locator.ledger = rtk_links::machine::handle_ledger(locator.id);
+        locator.admission_key = Some(rtk_crypto::X25519Secret::generate(rng).public_key());
+        if reader == ReachClass::R0 {
+            reader_policy(checks, now, &locator, &authority)?;
+        }
+        let plan = prepare(locator.clone(), &authority, now, &registry)?;
+        let create = NewLink::new(plan.activate_handle()?, None, None)?
+            .into_handle_request(vec![1], signer)?;
+        store
+            .create_handle(create, certificate(signer, now), &broker.compute)
+            .await?;
+        let mut public_facts = facts.clone();
+        public_facts.admission_key = locator.admission_key;
+        let fetch = async |method| {
+            store
+                .serve(
+                    ServeRequest {
+                        link: locator.id,
+                        method,
+                        authorization: None,
+                        gateway: None,
+                        ip: IpClass::Public,
+                    },
+                    ready(Ok(public_facts.clone())),
+                    broker,
+                )
+                .await
+        };
+        let instructions = fetch(Method::Get).await?;
+        checks.push(check(
+            match reader {
+                ReachClass::R0 => crate::coverage::R0_LOCATOR,
+                ReachClass::R1 => "R1 receives only L0 instructions on repeated GETs",
+                _ => "R2 receives only L0 instructions on repeated GETs",
+            },
+            page.status() == 200
+                && page.headers()["cache-control"] == "no-store"
+                && String::from_utf8_lossy(page.body()).contains("rtk open")
+                && instructions.status() == 200
+                && upgrade(instructions.body())
+                && instructions
+                    .body()
+                    .get(..32)
+                    .is_some_and(|short| !upgrade(short))
+                && fetch(Method::Get).await?.body() == instructions.body()
+                && store.inspect(locator.id).await?.redemptions() == 0
+                && instructions.headers()["cache-control"] == "no-store"
+                && !pages::supports(ReachClass::R0, LinkLevel::L0, LinkVerb::Post),
+        ));
+    }
     for (n, level, verb, mode) in [
         (
             31,
@@ -292,21 +406,28 @@ pub(super) async fn run(
         (32, LinkLevel::L3, LinkVerb::View, Some(RetrievalMode::Once)),
         (33, LinkLevel::L3, LinkVerb::Post, None),
         (34, LinkLevel::L1, LinkVerb::Post, None),
+        (
+            35,
+            LinkLevel::L3,
+            LinkVerb::View,
+            Some(RetrievalMode::Repeatable),
+        ),
     ] {
         let link = new_link_id(rng);
         spec.id = link;
         spec.ledger = LedgerId([n; 16]);
         spec.level = level;
+        spec.reader = if n == 35 || level == LinkLevel::L1 {
+            ReachClass::R2
+        } else {
+            ReachClass::R1
+        };
         spec.verb = verb;
         spec.mode = mode;
         spec.gateway = (level == LinkLevel::L3).then(|| NamedGateway {
             principal: gateway_id,
             origin: "https://gateway.example".into(),
-            declaration: GatewayDeclaration {
-                operator: Some("operator".into()),
-                infrastructure: Some("operator infrastructure".into()),
-                host_independent: false,
-            },
+            declaration: gateway_declaration(),
         });
         spec.receiver = (verb == LinkVerb::Post).then(|| DropReceiver {
             principal: p(1),
@@ -539,7 +660,11 @@ pub(super) async fn run(
             let retry = read(&gateway, method, Some(header.as_str()), retry_lid, facts).await?;
             let received = ok.body().get(..4).ok_or(Error::Malformed)?;
             checks.push(check(
-                crate::coverage::R1_GATEWAY,
+                if spec.reader == ReachClass::R2 {
+                    "R2 reads through a declared L3 gateway"
+                } else {
+                    crate::coverage::R1_GATEWAY
+                },
                 serde_json::from_slice::<serde_json::Value>(received).is_err()
                     && serde_json::from_slice::<serde_json::Value>(ok.body())
                         .is_ok_and(|v| v["text"] == "gateway-only text")
@@ -557,7 +682,7 @@ pub(super) async fn run(
                 header.trim_start_matches("Bearer ")
             );
             let rejected = PublicLinkUrl::parse(&wrong);
-            checks.push(check(&format!("R1 {method:?} authenticates only the header and withholds duplicate disclosures after truncation"),
+            checks.push(check(&format!("{} {method:?} authenticates only the header and withholds duplicate disclosures after truncation", spec.reader),
                 invalid.status()==404 && ok.body().as_slice()==body.as_slice()
                 && duplicate.status()==404 && rejected.is_err_and(|e| !format!("{e:?}").contains(header.trim_start_matches("Bearer ")))));
         } else {

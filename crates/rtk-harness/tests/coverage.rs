@@ -28,7 +28,7 @@ fn covering_array_reaches_every_registered_parameter_pair_without_claiming_execu
     }
     assert_eq!(
         report.manifest.pairs.iter().filter(|p| p.covered).count(),
-        26
+        41
     );
     assert!(report.manifest.pairs.iter().any(|p| !p.covered));
     assert_eq!(report.manifest.groups.len(), NAMED_GROUPS.len());
@@ -71,10 +71,25 @@ fn covering_array_reaches_every_registered_parameter_pair_without_claiming_execu
             ("core.admission-validation", "space.direct"),
             ("core.admission-validation", "space.bridged-pair"),
             ("secret.budget.partitioned", "secret.budget.sequenced"),
+            ("core.typed-outcomes", "link.l0"),
+            ("core.typed-outcomes", "link.l1"),
+            ("core.typed-outcomes", "link.l2"),
+            ("core.typed-outcomes", "link.l3"),
+            ("core.typed-outcomes", "reach.r0"),
+            ("core.typed-outcomes", "reach.r1"),
+            ("core.typed-outcomes", "reach.r2"),
             ("link.l0", "reach.r0"),
+            ("link.l0", "reach.r1"),
+            ("link.l0", "reach.r2"),
+            ("link.l1", "reach.r0"),
+            ("link.l1", "reach.r1"),
             ("link.l1", "reach.r2"),
+            ("link.l2", "reach.r0"),
+            ("link.l2", "reach.r1"),
             ("link.l2", "reach.r2"),
+            ("link.l3", "reach.r0"),
             ("link.l3", "reach.r1"),
+            ("link.l3", "reach.r2"),
         ]
         .into()
     );
@@ -115,6 +130,14 @@ fn covering_array_reaches_every_registered_parameter_pair_without_claiming_execu
     for pair in report.manifest.pairs.iter().filter(|pair| pair.covered) {
         let (first, second) = (&pair.first, &pair.second);
         let sources: Vec<String> = match first.as_str() {
+            "core.typed-outcomes" if second.as_str().starts_with("link.") => ["R0", "R1", "R2"]
+                .map(|r| format!("H-RCH-1/creation/{}/{r}", pair.second_class))
+                .to_vec(),
+            "core.typed-outcomes" if second.as_str().starts_with("reach.") => {
+                ["L0", "L1", "L2", "L3"]
+                    .map(|l| format!("H-RCH-1/creation/{l}/{}", pair.second_class))
+                    .to_vec()
+            }
             "consent.bridge-opt-in" => vec![format!("H-RPL-14/bridge/{}", pair.first_class)],
             "core.admission-validation" | "core.security-bounds" | "core.typed-outcomes" => {
                 let mut sources = Vec::new();
@@ -143,10 +166,14 @@ fn covering_array_reaches_every_registered_parameter_pair_without_claiming_execu
             }
             "bridge.notify.fixed" => vec!["H-LNK-9/NG-16".into()],
             "secret.budget.partitioned" => vec!["H-SEC-8/NG-13".into()],
-            "link.l0" => vec!["H-RCH-1/L0".into()],
-            "link.l1" => vec!["H-RCH-1/L1".into()],
-            "link.l2" => vec!["H-RCH-1/L2".into()],
-            "link.l3" => vec!["H-RCH-1/L3".into()],
+            "link.l0" | "link.l1" | "link.l2" | "link.l3" => {
+                let (l, r) = (pair.first_class.as_str(), pair.second_class.as_str());
+                let mut sources = vec![format!("H-RCH-1/creation/{l}/{r}")];
+                if matches!((l, r), ("L0", "R0") | ("L1" | "L2", "R2") | ("L3", "R1")) {
+                    sources.push(format!("H-RCH-1/{l}"));
+                }
+                sources
+            }
             _ => vec!["canonical/PB3/after-append/evidence-lost".into()],
         };
         let target = ResultTarget::Pair {
@@ -177,6 +204,34 @@ fn covering_array_reaches_every_registered_parameter_pair_without_claiming_execu
         expected.sort();
         assert_eq!(actual, expected);
     }
+    // A single failed link preparation invalidates the cell, even when
+    // another reader of that level has a passing end-to-end record.
+    let mut failed = records
+        .iter()
+        .find(|r| {
+            r.run().case == "combination/H-RCH-1/creation/L0/R2/seed/17/pair/link.l0/reach.r2"
+        })
+        .unwrap()
+        .run()
+        .clone();
+    failed.outcome = rtk_labels::evidence::RunOutcome::Failed;
+    let mut changed = records.to_vec();
+    changed.push(
+        rtk_labels::evidence::ResultRecord::from_artifact(
+            "rerun/L0/R2",
+            &rtk_codec::to_vec(&failed).unwrap(),
+        )
+        .unwrap(),
+    );
+    let manifest =
+        EvidenceManifest::from_results([1; 32], report.manifest.configuration.clone(), changed)
+            .unwrap();
+    assert!(
+        manifest.pairs.iter().any(|p| p.first.as_str() == "link.l0"
+            && p.second.as_str() == "reach.r2"
+            && !p.covered)
+    );
+    assert_eq!(manifest.pairs.iter().filter(|p| p.covered).count(), 40);
     assert!(report.manifest.signature.is_none());
     assert!(!report.observed_capabilities.is_empty());
     for id in &report.observed_capabilities {

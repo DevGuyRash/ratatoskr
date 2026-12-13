@@ -159,10 +159,16 @@ pub(crate) const REFLECT_REDIRECT: &str =
 pub(crate) const DISCLOSURE_RESTORE: &str =
     "restored authority and attempt journals account for disclosure ledger";
 
+pub(crate) fn reader_check(level: rtk_types::LinkLevel, reader: rtk_types::ReachClass) -> String {
+    format!(
+        "{reader} {level} preflight and link preparation at and beyond the maximum creation lifetime"
+    )
+}
+
 /// Record only joint observations from a single execution. The manifest is unsigned
 /// input to the evidence publisher, never a release attestation.
 pub fn combination_report(build_hash: [u8; 32], seed: u64) -> Result<CombinationRun, Error> {
-    let configuration = "rtk-harness canonical and standing rehearsals with SQLite, simulated services and local fixtures. PostgreSQL unproven";
+    let configuration = "rtk-harness rehearsals with SQLite, simulated services and local fixtures. H-RCH-1/creation checks reader preflight and preparation including refusals. PostgreSQL unproven";
     let manifest = EvidenceManifest::new(build_hash, configuration);
     let planned_rows = covering_array(&manifest.parameter_partitions)?;
     let schedule = FaultSchedule {
@@ -326,7 +332,7 @@ pub fn combination_report(build_hash: [u8; 32], seed: u64) -> Result<Combination
         Ok(())
     };
     let mut observed_capabilities = BTreeSet::new();
-    for &(source, names, passed) in observations {
+    let mut observe = |source: &str, names: &[(&str, &str)], passed: bool| -> Result<(), Error> {
         for &(name, class) in names {
             let id = rtk_types::capabilities::lookup(name)
                 .ok_or(Error::Malformed)?
@@ -364,6 +370,26 @@ pub fn combination_report(build_hash: [u8; 32], seed: u64) -> Result<Combination
                     passed,
                 )?;
             }
+        }
+        Ok(())
+    };
+    for &(source, names, passed) in observations {
+        observe(source, names, passed)?;
+    }
+    use rtk_types::{LinkLevel, ReachClass};
+    for level in [LinkLevel::L0, LinkLevel::L1, LinkLevel::L2, LinkLevel::L3] {
+        let link = format!("link.{}", level.as_str().to_ascii_lowercase());
+        for reader in [ReachClass::R0, ReachClass::R1, ReachClass::R2] {
+            let reach = format!("reach.{}", reader.as_str().to_ascii_lowercase());
+            observe(
+                &format!("H-RCH-1/creation/{level}/{reader}"),
+                &[
+                    (&link, level.as_str()),
+                    (&reach, reader.as_str()),
+                    ("core.typed-outcomes", "default"),
+                ],
+                observed("H-RCH-1", &reader_check(level, reader)),
+            )?;
         }
     }
     for (group, passed) in [
