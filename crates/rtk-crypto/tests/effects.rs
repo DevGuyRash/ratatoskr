@@ -211,3 +211,9 @@ fn args_commitment_is_keyed_so_keyless_digests_never_match() {
         assert_eq!(commitment, hmac_sha256(key.expose_secret(), &tagged));
     }
 }
+
+#[test]
+fn effect_hash_state_is_zeroized_on_drop() {
+    fn requires_wipe<T: zeroize::ZeroizeOnDrop>() {}
+    requires_wipe::<sha2::Sha256>();
+}

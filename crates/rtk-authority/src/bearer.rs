@@ -26,13 +26,9 @@ pub struct EnrollmentBearer(Zeroizing<[u8; 32]>);
 /// bearer. Unlike a general-purpose generator it keeps nothing but the key and one block, and
 /// wipes both when dropped.
 ///
-/// That is all this type can promise. Each block is derived inside the `hkdf`, `hmac` and `sha2`
-/// crates, and this workspace builds `hmac` and `sha2` without their `zeroize` features (`hkdf`
-/// has none), so the keyed hash states `hmac` builds from the key, and the stack a derivation
-/// ran on, hold key-derived bytes in memory that this code neither owns nor can reach. The
-/// bearer is a single-use credential redeemed against a stored digest and a proof of
-/// possession, and that residue is what every HKDF call in the workspace leaves; closing it
-/// belongs to the crypto owner (`docs/FOLLOWUPS.md`, rtk-authority).
+/// Workspace HMAC and SHA-2 enable zeroization of their hash state on drop.
+/// Temporary copies in HKDF and compiler-generated stack storage are outside
+/// this type's control.
 #[derive(ZeroizeOnDrop)]
 pub struct BearerRng {
     key: Zeroizing<[u8; 32]>,

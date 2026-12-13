@@ -84,11 +84,11 @@ passkey-auth = { version = "0.1.3", default-features = false }
 ciborium = { version = "0.2.2", default-features = false, features = ["std"] }
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc", "stream"] }
 hkdf = { version = "0.13", default-features = false }
-hmac = { version = "0.13", default-features = false }
+hmac = { version = "0.13", default-features = false, features = ["zeroize"] }
 sha1 = { version = "0.11", default-features = false }
 mailparse = { version = "0.16.1", default-features = false }
 pulldown-cmark = { version = "0.13", default-features = false }
-sha2 = { version = "0.11", default-features = false }
+sha2 = { version = "0.11", default-features = false, features = ["zeroize"] }
 precis-profiles = { version = "0.2", default-features = false }
 unicode-security = { version = "0.1", default-features = false }
 argon2 = { version = "0.5", default-features = false, features = ["zeroize"] }
