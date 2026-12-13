@@ -1313,7 +1313,7 @@ async fn bridge_redeem<E: ApiExecutor>(
     }
 }
 
-fn private_response(reply: zeroize::Zeroizing<Vec<u8>>) -> Response {
+pub(crate) fn private_response(reply: zeroize::Zeroizing<Vec<u8>>) -> Response {
     (
         [
             (header::CONTENT_TYPE, "application/octet-stream"),

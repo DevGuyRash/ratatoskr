@@ -1375,6 +1375,52 @@ async fn register_opaque(
         .map(drop)
 }
 
+/// Saved local preferences are independent of live broker delivery state.
+fn saved_bridge_choices(
+    root: &std::path::Path,
+    owner: rtk_types::PrincipalId,
+) -> rtk_types::RegistrationId {
+    use rtk_api::dto::{DigestCadence, NotifySpace, NotifyView, Platform};
+    use rtk_types::{PrincipalId, RegistrationId, SpaceId};
+
+    #[derive(serde::Serialize)]
+    struct Saved {
+        owner: PrincipalId,
+        view: NotifyView,
+        removed: bool,
+    }
+    let records = (1..=4)
+        .map(|n| Saved {
+            owner: if n == 2 {
+                PrincipalId::from_bytes([37; 16])
+            } else {
+                owner
+            },
+            removed: n == 3,
+            view: NotifyView {
+                registration: RegistrationId::from_bytes([n; 16]),
+                platform: if n == 4 {
+                    Platform::Slack
+                } else {
+                    Platform::Email
+                },
+                destinations: vec![NotifySpace {
+                    space: SpaceId::from_bytes([9; 16]),
+                    space_alias: "private workspace".into(),
+                }],
+                mentions: true,
+                replies: false,
+                sender_alias: false,
+                cadence: DigestCadence::Hourly,
+            },
+        })
+        .collect::<Vec<_>>();
+    let dir = root.join("notify");
+    rtk_ipc::ensure_secure_socket_dir(&dir).unwrap();
+    std::fs::write(dir.join("index.rce"), rtk_codec::to_vec(&records).unwrap()).unwrap();
+    records[0].view.registration
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bridge_process_signs_in_a_human_and_rechecks_every_web_session() {
     use rtk_authority::{OPAQUE_HOST_PATH, OpaquePurpose};
@@ -1506,6 +1552,30 @@ async fn bridge_process_signs_in_a_human_and_rechecks_every_web_session() {
     };
     assert_eq!((signed_in, current), (human.principal, expiry));
 
+    let registration = saved_bridge_choices(&root, human.principal);
+    let preferences = |number| SessionRequest::NotificationPreferences {
+        platform: BridgePlatform::Email,
+        registration: rtk_types::RegistrationId::from_bytes([number; 16]),
+    };
+    assert!(matches!(
+        call(preferences(1), Some(&credential)).await.unwrap(),
+        (AuthorityResponse::NotificationPreferences {
+            registration: id, mentions: true, replies: false, sender_alias: false,
+            cadence: rtk_api::dto::DigestCadence::Hourly,
+        }, None) if id == registration
+    ));
+    // Other principal, removed, different platform, absent.
+    for number in [2, 3, 4, 5] {
+        assert_eq!(
+            call(preferences(number), Some(&credential))
+                .await
+                .err()
+                .unwrap()
+                .outcome(),
+            Outcome::NotFound
+        );
+    }
+
     // A valid backup finalization stays with the authority even if presented to the bridge.
     store_backup(&daemon, &mut org, &human, &password, b"private backup", 12)
         .await
@@ -1597,7 +1667,11 @@ async fn bridge_process_signs_in_a_human_and_rechecks_every_web_session() {
     else {
         panic!("expected gateway session")
     };
-    for op in [SessionRequest::Current, SessionRequest::SignOut] {
+    for op in [
+        SessionRequest::Current,
+        SessionRequest::SignOut,
+        preferences(1),
+    ] {
         assert_eq!(
             call(op, Some(&gateway)).await.err().unwrap().outcome(),
             Outcome::NotAdmitted
@@ -1670,6 +1744,14 @@ async fn bridge_process_signs_in_a_human_and_rechecks_every_web_session() {
             .is_ok()
     );
 
+    assert_eq!(
+        call(preferences(1), Some(&other))
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::NotAdmitted
+    );
     let replacement = Passphrase::generate(&mut org.rng, 96).unwrap();
     register_opaque(
         &daemon,

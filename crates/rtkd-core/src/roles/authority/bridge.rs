@@ -1,7 +1,6 @@
 //! Private HTTP bridge web sessions (PRD §4.11, spec 02 T-PW-3).
 //! Only the daemon receives the local API authorization. The bridge receives a
-//! one-use grant bound to one request body. Only the
-//! finalization and the resulting session credential use the frame's private field.
+//! one-use grant bound to one request body. Only the finalization and the resulting session credential use the frame's private field.
 use super::{AuthorityRefusal, AuthorityResponse, AuthoritySecret, OpaqueLoginId, protocol};
 use crate::process::BridgePlatform;
 use rtk_types::{Outcome, PrincipalId};
@@ -23,6 +22,11 @@ pub enum SessionRequest {
     },
     Finish(OpaqueLoginId),
     Current,
+    /// §17.6 local choices, without destinations or delivery status.
+    NotificationPreferences {
+        platform: BridgePlatform,
+        registration: rtk_types::RegistrationId,
+    },
     SignOut,
 }
 
@@ -111,6 +115,19 @@ pub async fn call(
             ),
         )
         | (SessionRequest::SignOut, (AuthorityResponse::Done, None)) => Ok(result),
+        (
+            SessionRequest::NotificationPreferences {
+                platform: expected,
+                registration,
+            },
+            (
+                AuthorityResponse::NotificationPreferences {
+                    registration: returned,
+                    ..
+                },
+                None,
+            ),
+        ) if expected == &platform && registration == returned => Ok(result),
         _ => Err(AuthorityRefusal::of(Outcome::Malformed)),
     }
 }
@@ -151,7 +168,9 @@ mod server {
                 }
             }
             SessionRequest::Finish(id) if secret.is_some() => OpaqueOperation::FinishBridge(id),
-            SessionRequest::Current if secret.as_ref().is_some_and(|s| s.len() == 32) => {
+            SessionRequest::Current | SessionRequest::NotificationPreferences { .. }
+                if secret.as_ref().is_some_and(|s| s.len() == 32) =>
+            {
                 OpaqueOperation::WebSession(BridgeSession)
             }
             SessionRequest::SignOut if secret.as_ref().is_some_and(|s| s.len() == 32) => {
@@ -165,7 +184,37 @@ mod server {
         )?)
     }
 
-    async fn session(State(daemon): State<PathBuf>, request: Request) -> Response {
+    async fn preferences(
+        state: &Path,
+        platform: BridgePlatform,
+        registration: rtk_types::RegistrationId,
+        wire: &[u8],
+    ) -> Result<AuthorityResponse, AuthorityRefusal> {
+        let (
+            AuthorityResponse::OpaqueAccess {
+                principal,
+                purpose: BridgeSession,
+                encrypted_backup: None,
+                ..
+            },
+            None,
+        ) = protocol::decode_reply(wire)?
+        else {
+            return Err(AuthorityRefusal::of(Outcome::NotAdmitted));
+        };
+        #[cfg(feature = "notify")]
+        return Ok(crate::ops::saved_preferences(state, platform, principal, registration).await?);
+        #[cfg(not(feature = "notify"))]
+        {
+            let _ = (state, platform, registration, principal);
+            Err(AuthorityRefusal::of(Outcome::CapabilityAbsent))
+        }
+    }
+
+    async fn session(
+        State((root, platform)): State<(PathBuf, BridgePlatform)>,
+        request: Request,
+    ) -> Response {
         let headers = request.headers();
         if request.uri().query().is_some()
             || headers.contains_key(header::ORIGIN)
@@ -187,9 +236,23 @@ mod server {
         let Some(frame) = crate::api::read_private(request.into_body(), LIMIT, None).await else {
             return StatusCode::BAD_REQUEST.into_response();
         };
+        let registration = match protocol::unframe::<SessionRequest>(&frame) {
+            Ok((
+                SessionRequest::NotificationPreferences {
+                    platform: requested,
+                    registration,
+                },
+                _,
+            )) if requested == platform => Some(registration),
+            Ok((SessionRequest::NotificationPreferences { .. }, _)) => {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            Ok(_) => None,
+            Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+        };
         // The daemon checks the permit and constructs the scoped authority operation.
         match crate::api::local_post(
-            &daemon,
+            &root.join("api/rtkd.sock"),
             nix::unistd::geteuid().as_raw(),
             &token,
             REDEEM,
@@ -199,14 +262,19 @@ mod server {
         )
         .await
         {
-            Ok((status, true, wire)) if status.is_success() => (
-                [
-                    (header::CONTENT_TYPE, "application/octet-stream"),
-                    (header::CACHE_CONTROL, "no-store"),
-                ],
-                bytes::Bytes::from_owner(wire),
-            )
-                .into_response(),
+            Ok((status, true, wire)) if status.is_success() => {
+                let Some(registration) = registration else {
+                    return crate::api::private_response(wire);
+                };
+                let reply = match preferences(&root, platform, registration, &wire).await {
+                    Ok(view) => protocol::Reply::Completed(view),
+                    Err(error) => protocol::Reply::Refused(error),
+                };
+                match protocol::reply_frame(&reply, None) {
+                    Ok(wire) => crate::api::private_response(wire),
+                    Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                }
+            }
             Ok((status, _, _)) if !status.is_success() => status.into_response(),
             _ => StatusCode::BAD_GATEWAY.into_response(),
         }
@@ -222,7 +290,7 @@ mod server {
         let inode = std::fs::symlink_metadata(&path)?;
         let router = Router::new()
             .route(ROUTE, post(session))
-            .with_state(state.join("api/rtkd.sock"));
+            .with_state((state.to_owned(), platform));
         let mut tasks = tokio::task::JoinSet::new();
         tokio::pin!(shutdown);
         let result = loop {
@@ -312,7 +380,9 @@ mod server {
                 }
                 let request = builder.body(axum::body::Body::empty()).unwrap();
                 assert_eq!(
-                    session(State(PathBuf::new()), request).await.status(),
+                    session(State((PathBuf::new(), BridgePlatform::Email)), request)
+                        .await
+                        .status(),
                     StatusCode::FORBIDDEN
                 );
             }

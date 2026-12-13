@@ -170,6 +170,14 @@ pub enum AuthorityResponse {
         expiry: Timestamp,
         label: String,
     },
+    /// The bridge supplies only the signed-in recipient's saved opt-ins (§17.6).
+    NotificationPreferences {
+        registration: rtk_types::RegistrationId,
+        mentions: bool,
+        replies: bool,
+        sender_alias: bool,
+        cadence: rtk_api::dto::DigestCadence,
+    },
     Done,
     MonitoredKeys {
         bindings: Vec<(RoleBinding, bool, Option<Timestamp>)>,

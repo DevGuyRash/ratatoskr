@@ -25,6 +25,8 @@ pub mod link;
 pub mod message;
 pub mod notification;
 mod notify;
+#[cfg(all(feature = "opaque", feature = "notify"))]
+pub(crate) use notify::saved_preferences;
 mod reminder;
 pub mod request;
 pub mod secret;

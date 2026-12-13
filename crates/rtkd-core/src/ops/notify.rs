@@ -1,6 +1,9 @@
 //! Recipient-owned registration assembly (§17.6, §25 E3).
 use super::*;
 
+#[cfg(all(feature = "opaque", feature = "notify"))]
+pub(crate) use enabled::saved_preferences;
+
 pub(super) fn bridge_milestone_present() -> bool {
     #[cfg(feature = "notify")]
     {
@@ -111,8 +114,8 @@ mod enabled {
             Platform::Telegram => rtk_bridges::Platform::Telegram,
         }
     }
-    async fn records(context: &DispatchContext) -> Result<Vec<Record>> {
-        match tokio::fs::read(context.state_dir.join("notify/index.rce")).await {
+    async fn records(state: &std::path::Path) -> Result<Vec<Record>> {
+        match tokio::fs::read(state.join("notify/index.rce")).await {
             Ok(bytes) => {
                 rtk_codec::from_slice(&bytes).map_err(|_| Error::malformed("notify index"))
             }
@@ -120,12 +123,40 @@ mod enabled {
             Err(error) => Err(error.into()),
         }
     }
+    /// Local opt-ins only. Live removal and delivery status still require the sequencer.
+    #[cfg(feature = "opaque")]
+    pub(crate) async fn saved_preferences(
+        state: &std::path::Path,
+        bridge: crate::process::BridgePlatform,
+        owner: PrincipalId,
+        registration: RegistrationId,
+    ) -> Result<crate::roles::AuthorityResponse> {
+        let view = records(state)
+            .await?
+            .into_iter()
+            .find(|record| {
+                record.owner == owner
+                    && !record.removed
+                    && record.view.registration == registration
+                    && platform(record.view.platform).name() == bridge.as_str()
+            })
+            .ok_or_else(|| Error::refused(Outcome::NotFound, "notify registration"))?
+            .view;
+        Ok(crate::roles::AuthorityResponse::NotificationPreferences {
+            registration,
+            mentions: view.mentions,
+            replies: view.replies,
+            sender_alias: view.sender_alias,
+            cadence: view.cadence,
+        })
+    }
+
     pub(super) async fn diagnostic(
         context: &DispatchContext,
         id: RegistrationId,
     ) -> Result<(NotifyView, bool)> {
         let runtime = context.endpoint()?;
-        let record = records(context)
+        let record = records(&context.state_dir)
             .await?
             .into_iter()
             .find(|record| record.owner == runtime.principal() && record.view.registration == id)
@@ -291,7 +322,7 @@ mod enabled {
             }
             Request::NotifyList(page) => list(operation, page, &context, owner, &runtime).await,
             Request::NotifyRemove(input) => {
-                let mut records = records(&context).await?;
+                let mut records = records(&context.state_dir).await?;
                 let record = records
                     .iter_mut()
                     .find(|record| {
@@ -396,7 +427,7 @@ mod enabled {
                 .await
                 .map_err(domain)?;
         }
-        let mut records = records(context).await?;
+        let mut records = records(&context.state_dir).await?;
         if records
             .iter()
             .filter(|record| !record.removed && record.owner == owner)
@@ -517,7 +548,7 @@ mod enabled {
     ) -> Result<Value> {
         super::super::thread::offset(&page)?;
         let mut items = Vec::new();
-        for record in records(context)
+        for record in records(&context.state_dir)
             .await?
             .into_iter()
             .filter(|record| record.owner == owner && !record.removed)
