@@ -750,3 +750,64 @@ async fn device_code_pending_capacity_is_per_authenticated_requester() {
         .unwrap();
     assert_eq!(a.journal_head().await.unwrap(), before);
 }
+
+#[tokio::test]
+async fn a_proved_code_cannot_add_to_an_existing_principal_or_outlive_its_deadline() {
+    let mut f = Fixture::new();
+    let a = f
+        .open(
+            Arc::new(SqlitePrimaryStore::in_memory().unwrap()),
+            Arc::new(SqliteJournalStore::in_memory().unwrap()),
+        )
+        .await;
+    let (human, human_key) = f.enroll(&a, 2, PrincipalKind::Human).await;
+    let (existing, _) = f.enroll(&a, 3, PrincipalKind::Agent).await;
+    let requester = crate::support::requester(human.credential.statement.principal_id);
+    let original = a.journal_head().await.unwrap();
+    for (n, expected) in [(3, Outcome::PolicyDenied), (4, Outcome::NotAdmitted)] {
+        let plan = f.plan(n, PrincipalKind::Agent);
+        let code = a
+            .begin_device_code(requester, plan.principal, &mut f.rng)
+            .await
+            .unwrap();
+        let agent = SigningKey::generate(&mut f.rng, KeyClass::Device);
+        let proof = EnrollmentProof::sign(
+            &code.ticket,
+            &code.token,
+            DeviceId::from_bytes([n + 10; 16]),
+            &agent,
+        )
+        .unwrap();
+        a.prove_device_code(code.ticket.id, code.token, proof)
+            .await
+            .unwrap();
+        if n == 4 {
+            f.clock.advance(DEVICE_CODE_LIFETIME);
+        }
+        let selection = Signed::sign(
+            CodeSelection {
+                code_digest: rtk_crypto::sha256(code.user_code.as_bytes()),
+                plan,
+                approver: human.certificate.statement.device,
+                expiry: f.clock.now().saturating_add(DurationMs::from_secs(60)),
+            },
+            &human_key,
+        )
+        .unwrap();
+        assert_eq!(
+            a.device_code_proposal(selection)
+                .await
+                .unwrap_err()
+                .outcome(),
+            expected
+        );
+    }
+    assert_eq!(
+        a.principal(existing.credential.statement.principal_id)
+            .await
+            .unwrap()
+            .devices,
+        vec![existing.certificate]
+    );
+    assert_eq!(a.journal_head().await.unwrap(), original);
+}

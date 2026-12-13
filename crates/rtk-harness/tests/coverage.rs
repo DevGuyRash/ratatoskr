@@ -4,7 +4,13 @@ use rtk_labels::evidence::{EvidenceManifest, NAMED_GROUPS, ResultTarget};
 #[test]
 fn covering_array_reaches_every_registered_parameter_pair_without_claiming_execution() {
     let report = combination_report([1; 32], 17).unwrap();
-    assert_eq!(report.manifest.pairs.len(), 771);
+    // 41 classes, excluding six same-capability SC pairs and three other same-axis pairs.
+    assert_eq!(report.manifest.pairs.len(), 41 * 40 / 2 - 9);
+    assert!(report.manifest.pairs.iter().any(|p| {
+        p.first.as_str() == "ceremony.cli"
+            && p.second.as_str() == "identity.device-code"
+            && !p.covered
+    }));
     for pair in &report.manifest.pairs {
         assert!(
             report

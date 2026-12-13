@@ -174,6 +174,7 @@ pub const REVIEW_GATED: &[&str] = &[
     "secret.s2.contained",
     "bridge.email.relay-sealed.hp",
     "ceremony.cli",
+    "identity.device-code",
     "consent.manifest",
     "consent.bridge-opt-in",
     "space.direct",
@@ -355,6 +356,7 @@ const OPTIONAL_SECURITY_RELEVANT: &[&str] = &[
     "consent.manifest",
     "consent.bridge-opt-in",
     "ceremony.cli",
+    "identity.device-code",
     "call.sframe",
     "store.postgres.fenced",
 ];
