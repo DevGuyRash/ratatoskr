@@ -3443,11 +3443,7 @@ async fn headless_cli_joins_the_provisioned_org_after_separate_approval() {
         namespace: None,
         probationary: false,
     };
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = rtk_testkit::free_port();
     rtk_sdk::local_broker::prepare(&broker, anchor.clone(), port).unwrap();
     std::fs::copy(
         broker.join("broker.toml"),
@@ -3706,6 +3702,14 @@ async fn headless_cli_joins_the_provisioned_org_after_separate_approval() {
     daemon.stop().await;
 
     let daemon = start_enrollment_host(&org).await;
+    // Even the device that approved the ticket cannot poll in the agent's place.
+    let other = Signed::sign(rtk_authority::DeviceCodePoll { ticket }, &human.device_key).unwrap();
+    let denied = daemon
+        .call(AuthorityRequest::PollDeviceCode(other))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(denied.outcome, Outcome::SignatureInvalid);
     let installed = run(&poll);
     assert_eq!(installed["status"], "completed", "{installed}");
     assert!(installed["result"]["credential"].is_string() && binding.exists());

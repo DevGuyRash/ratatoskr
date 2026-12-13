@@ -5,6 +5,44 @@ use common::*;
 #[cfg(any(not(feature = "acme"), not(feature = "ohttp")))]
 use rtk_types::{HasOutcome, Outcome};
 
+#[tokio::test]
+async fn proxy_tls_and_direct_device_code_enrollment_cannot_share_a_listener() {
+    use rtk_broker::{BrokerResult, DeviceCodeReply, DeviceCodeService, Pending};
+
+    struct Unused;
+    impl DeviceCodeService for Unused {
+        fn active(
+            &self,
+            _: rtk_types::PrincipalId,
+            _: rtk_types::DeviceId,
+        ) -> Pending<'_, BrokerResult<bool>> {
+            panic!("a rejected listener must never check a session")
+        }
+        fn exchange(
+            &self,
+            _: std::net::IpAddr,
+            _: bytes::Bytes,
+        ) -> Pending<'_, BrokerResult<DeviceCodeReply>> {
+            panic!("a rejected listener must never forward a request")
+        }
+    }
+
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let state = env.path("proxy");
+    let path = write_config(&env, &state, "");
+    let mut config = rtk_broker::BrokerConfig::load(&path).unwrap();
+    config.server.proxy_ca = Some("ca.pem".into());
+    assert!(matches!(
+        rtk_broker::launch_with_enrollment(&config, false, Some(std::sync::Arc::new(Unused))).await,
+        Err(rtk_broker::BrokerError::Config(_))
+    ));
+    rtk_broker::launch(&config, false)
+        .await
+        .unwrap()
+        .shutdown()
+        .await;
+}
+
 #[cfg(feature = "ohttp")]
 fn encapsulate(
     config: &[u8],
