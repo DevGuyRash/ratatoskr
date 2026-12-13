@@ -234,3 +234,88 @@ async fn lost_authority_and_evidence_fail_closed_postgres() {
     journal_loss(Backend::Postgres, true).await;
     journal_loss(Backend::Postgres, false).await;
 }
+
+async fn attempt_boundaries(backend: Backend) {
+    let env = Env::new(backend).await.expect("PostgreSQL is required");
+    let config = write_config(&env, &env.path("broker"), "");
+    let captures = env.path("captures");
+    let alice = env.org.identity();
+    let bob = env.org.identity();
+    for class in [EffectClass::E2, EffectClass::E3] {
+        for boundary in [
+            "journal.before_append",
+            "journal.after_append",
+            "journal.after_domain_write",
+            "journal.after_apply",
+        ] {
+            // Only arm the crash once setup, membership and the claim have committed.
+            let (process, address, mode) =
+                support::Process::broker(&config, &captures, None, false).await;
+            assert_eq!(mode, "Serving");
+            let mut a = Client::connect(address, &env.ca, &alice).await;
+            let mut b = Client::connect(address, &env.ca, &bob).await;
+            let (space, _) = space_with(&mut a, &mut [&mut b]).await;
+            let request = request_and_claim(&mut b, space, class).await;
+            let append = attempt(&bob, space, request, Generation(1), class);
+            let rtk_proto::EvidenceEvent::Attempt(event) = &append.event else {
+                unreachable!()
+            };
+            let expected = event.record().statement.attempt_id;
+            a.close().await;
+            b.close().await;
+            drop(process);
+
+            let (mut process, address, mode) = support::Process::broker(
+                &config,
+                &captures,
+                Some(&format!("{boundary}=crash")),
+                false,
+            )
+            .await;
+            assert_eq!(mode, "Serving");
+            let mut b = Client::connect(address, &env.ca, &bob).await;
+            assert!(b.try_call(&append).await.is_none(), "{class:?} {boundary}");
+            assert!(!process.wait().await.success());
+            assert!(
+                String::from_utf8_lossy(&process.stderr())
+                    .contains(&format!("rtk failpoint {boundary}: crash"))
+            );
+            drop(b);
+            drop(process);
+
+            let scope = [SqlParam::Bytes(
+                rtk_codec::to_vec(&Scope::Space(space)).unwrap(),
+            )];
+            let count = "SELECT count(*) FROM journal_entries WHERE scope = $1";
+            let durable = boundary != "journal.before_append";
+            assert_eq!(
+                env.query_count(Db::Evidence, count, &scope).await,
+                i64::from(durable),
+                "{class:?} {boundary}"
+            );
+            let (process, address, mode) =
+                support::Process::broker(&config, &captures, None, false).await;
+            assert_eq!(mode, "Serving");
+            let mut b = Client::connect(address, &env.ca, &bob).await;
+            for deduplicated in [durable, true] {
+                let ack: AttemptAck = open_or_refusal(&b.call(&append).await).unwrap();
+                assert_eq!(ack.attempt_id, expected);
+                assert_eq!(ack.position, 1);
+                assert_eq!(ack.deduplicated, deduplicated, "{class:?} {boundary}");
+            }
+            b.close().await;
+            drop(process);
+            assert_eq!(env.query_count(Db::Evidence, count, &scope).await, 1);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attempt_crash_boundaries_sqlite() {
+    attempt_boundaries(Backend::Sqlite).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attempt_crash_boundaries_postgres() {
+    attempt_boundaries(Backend::Postgres).await;
+}

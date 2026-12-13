@@ -24,7 +24,7 @@ To run one suite, add `--test` and the name in the first column. For example, `c
 
 ## Interpreting the results
 
-The [canonical scenarios](tests/support/daemon.rs) use one broker. The [journal tests](tests/support/journals.rs) cover crashes and lost evidence. Full cross-principal execution of E1, E2 and E3 under every restoration schedule still needs separate evidence. The [rehearsal harness](../rtk-harness/README.md) describes which failures it can reproduce deterministically.
+The [canonical scenarios](tests/support/daemon.rs) use one broker. The [journal tests](tests/support/journals.rs) cover crashes and lost evidence. For both SQLite and PostgreSQL, E2 and E3 attempts are interrupted before append, after append, after the domain write and after apply. The tests inspect durable rows before restart and check both retries against the original attempt ID and the single retained position. Full cross-principal execution of E1, E2 and E3 under every restoration schedule still needs separate evidence. The [rehearsal harness](../rtk-harness/README.md) describes which failures it can reproduce deterministically.
 
 The secret tests use provisioned policies, a confirming device and controlled services for successful uses. They also check refusal on an unconfined installation and refusal of relay without authenticated recipient custody. The gateway tests check authorized plaintext and scan broker storage and captures for a canary. Those scans cover the exercised paths only.
 
