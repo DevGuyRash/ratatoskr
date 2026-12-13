@@ -275,6 +275,7 @@ pub struct Authority<P, J, K> {
     pub(crate) kt_cache: Arc<std::sync::Mutex<Option<crate::transparency::CachedLog>>>,
     pub(crate) kt_guard: Arc<tokio::sync::Mutex<()>>,
     pub(crate) writer_guard: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) verifier_keys: Option<Arc<K>>,
     pub(crate) verifier_guard: tokio::sync::Mutex<()>,
 }
 impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, K> {
@@ -406,6 +407,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             config,
             configuration_signature,
             root,
+            verifier_keys: Some(keys.clone()),
             keys,
             authority_key,
             clock,

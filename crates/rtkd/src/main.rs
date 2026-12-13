@@ -137,6 +137,12 @@ enum Command {
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
+    /// Provision V offline and sign the public independence and availability facts on stdin.
+    #[cfg(unix)]
+    VerifierKey {
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
     Verifier,
     /// Generate reviewable files, or explicitly install/uninstall as root.
     Install {
@@ -320,6 +326,23 @@ fn entry() -> Result<()> {
                 runtime()?.block_on(rtkd_core::release::refresh(&state_dir, &channel, &install))?;
             serde_json::to_writer(std::io::stdout().lock(), &accepted)
                 .map_err(|_| Error::refused(Outcome::Failed, "release acceptance output"))
+        }
+        #[cfg(unix)]
+        Command::VerifierKey { state_dir } => {
+            let mut bytes = Vec::new();
+            std::io::stdin()
+                .lock()
+                .take(65537)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > 65536 {
+                return Err(Error::refused(Outcome::Overloaded, "verifier declaration"));
+            }
+            let input = serde_json::from_slice(&bytes)
+                .map_err(|_| Error::refused(Outcome::Malformed, "verifier declaration"))?;
+            let declaration =
+                runtime()?.block_on(rtkd_core::roles::verifier_declaration(&state_dir, input))?;
+            serde_json::to_writer(std::io::stdout().lock(), &declaration)
+                .map_err(|_| Error::refused(Outcome::Failed, "verifier declaration output"))
         }
         #[cfg(unix)]
         Command::AuthorityKey {

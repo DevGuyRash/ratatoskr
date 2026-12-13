@@ -7,7 +7,8 @@ mod witness;
 pub use authority::{
     AuthorityDatabase, AuthorityMonitorNetwork, AuthorityPostgres, AuthorityPublicKeys,
     AuthorityRefusal, AuthorityRequest, AuthorityResponse, AuthorityRoleConfiguration,
-    AuthoritySecret, InternalSource, OpaqueLoginId, OpaqueOperation, authority,
-    authority_provisioning, authority_public_keys, call_local_authority,
+    AuthoritySecret, InternalSource, OpaqueLoginId, OpaqueOperation, VerifierProvisioning,
+    VerifierRequest, VerifierResponse, authority, authority_provisioning, authority_public_keys,
+    call_local_authority, verifier_declaration,
 };
 pub use witness::{WitnessConfiguration, WitnessLogRegistration, witness, witness_public_key};

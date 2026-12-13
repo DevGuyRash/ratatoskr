@@ -125,6 +125,7 @@ pub enum AuthorityRequest {
     },
     ManifestReview(PrincipalId),
     Cosign(Box<rtk_authority::CosignRequest>),
+    Verifier(Box<super::VerifierRequest>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -183,6 +184,7 @@ pub enum AuthorityResponse {
     ReissueNotice(Option<rtk_authority::ReissueNotice>),
     ManifestReview(Box<Signed<rtk_authority::ManifestReview>>),
     Cosigned(Box<rtk_proto::SignedControllerStatement>),
+    Verifier(Box<super::VerifierResponse>),
 }
 
 #[derive(Serialize, Deserialize)]

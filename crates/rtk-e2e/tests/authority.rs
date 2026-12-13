@@ -2472,3 +2472,153 @@ async fn installed_endpoint_reads_role_monitor_without_claiming_witnessed_kt() {
     runtime.stop_monitoring().await;
     broker.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn provisioned_verifier_keeps_a_single_receipt_across_restart_and_fences_old_epochs() {
+    use rtk_authority::{
+        CellId, CommitAuthorization, CommitRequest, LogicalReleaseId, TakeoverCell,
+        VerifierConfiguration, VerifierDeclaration,
+    };
+    use rtkd_core::roles::{VerifierRequest as Q, VerifierResponse as A};
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    async fn call(daemon: &Daemon, request: Q) -> A {
+        let (AuthorityResponse::Verifier(answer), None) = daemon
+            .call(AuthorityRequest::Verifier(Box::new(request)))
+            .await
+            .unwrap()
+        else {
+            panic!("a verifier reply")
+        };
+        *answer
+    }
+    let mut org = Org::new();
+    let facts = |name: &str| rtk_kt::IndependenceStatement {
+        controlling_entity: name.into(),
+        administrators: vec![name.into()],
+        hosting_account: name.into(),
+        state_backend: name.into(),
+        infrastructure: vec![name.into()],
+    };
+    let provision = || {
+        let mut child = Command::new(support::binary())
+            .args(["verifier-key", "--state-dir"])
+            .arg(org.state.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(
+                &serde_json::to_vec(&serde_json::json!({
+                    "independence": facts("operator"), "availability_commitment": "operator-run"
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        serde_json::from_slice::<Signed<VerifierDeclaration>>(&output.stdout).unwrap()
+    };
+    let declaration = provision();
+    let key = declaration.statement.key;
+    declaration.verify(&key).unwrap();
+    assert_eq!(provision().statement.key, key);
+    assert_ne!(org.configuration.organization.statement.authority.key, key);
+    let config = VerifierConfiguration {
+        members: vec![declaration],
+        quorum: 1,
+        witnesses: Vec::new(),
+        release_log: None,
+        release_witness_quorum: 2,
+        host: facts("operator"),
+        custodian: facts("custodian"),
+        bootstrap: true,
+        trusted_clock: true,
+    };
+    let daemon = Daemon::start(org.state.path()).await;
+    let (device, _) = org.enroll_human(&daemon, 2).await;
+    let A::Epoch(beacon) = call(&daemon, Q::Configure(Box::new(org.command(config.clone())))).await
+    else {
+        panic!("initial epoch")
+    };
+    let epoch = beacon.verify(&key).unwrap().epoch;
+    assert_eq!(epoch.config, config.id().unwrap());
+    assert_eq!(epoch.counter, 0);
+    assert!(beacon.statement.bootstrap);
+    let cell = CellId([23; 32]);
+    let A::Lease(lease) = call(
+        &daemon,
+        Q::Takeover(org.command(TakeoverCell {
+            cell,
+            device: device.device,
+            expected_token: rtk_types::Generation(0),
+            ttl_epochs: 3,
+            wall_expiry: Some(SystemClock.now().saturating_add(DurationMs::from_hours(1))),
+        })),
+    )
+    .await
+    else {
+        panic!("cell lease")
+    };
+    let token = lease.verify(&key).unwrap().token;
+    assert_eq!(token, rtk_types::Generation(1));
+    let auth = CommitAuthorization {
+        epoch,
+        cell,
+        device: device.device,
+        token,
+        release: LogicalReleaseId([42; 32]),
+        predecessor: [0; 32],
+        commitment: [7; 32],
+    };
+    let sign =
+        |authorization| Signed::sign(CommitRequest { authorization }, &device.device_key).unwrap();
+    let A::Authorization(vote) = call(&daemon, Q::Authorize(sign(auth.clone()))).await else {
+        panic!("commit vote")
+    };
+    assert_eq!(vote.verify(&key).unwrap(), &auth);
+    let redeem = || Q::Redeem(sign(auth.clone()), vec![vote.clone()]);
+    let A::Receipt(first) = call(&daemon, redeem()).await else {
+        panic!("receipt")
+    };
+    assert_eq!(first.verify(&key).unwrap().authorization, auth);
+    assert!(first.statement.bootstrap);
+    daemon.stop().await;
+    let daemon = Daemon::start(org.state.path()).await;
+    let before = head(daemon.call(AuthorityRequest::Status).await.unwrap().0);
+    let A::Receipt(retry) = call(&daemon, redeem()).await else {
+        panic!("retained receipt")
+    };
+    assert_eq!(first, retry);
+    assert_eq!(
+        before,
+        head(daemon.call(AuthorityRequest::Status).await.unwrap().0)
+    );
+    let A::Epoch(next) = call(&daemon, Q::Advance(org.command(epoch))).await else {
+        panic!("next epoch")
+    };
+    assert_eq!(next.verify(&key).unwrap().epoch.counter, 1);
+    let stale = CommitAuthorization {
+        release: LogicalReleaseId([43; 32]),
+        predecessor: auth.commitment,
+        ..auth
+    };
+    assert_eq!(
+        daemon
+            .call(AuthorityRequest::Verifier(Box::new(Q::Authorize(sign(
+                stale
+            )))))
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::Fenced
+    );
+    daemon.stop().await;
+}

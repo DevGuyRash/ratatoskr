@@ -25,6 +25,8 @@ use zeroize::Zeroizing;
 mod monitor;
 mod opaque;
 mod protocol;
+mod verifier;
+pub use verifier::{VerifierProvisioning, VerifierRequest, VerifierResponse, verifier_declaration};
 
 pub use monitor::{AuthorityMonitorNetwork, InternalSource};
 pub use opaque::{OpaqueLoginId, OpaqueOperation};
@@ -310,6 +312,7 @@ pub async fn authority(context: RoleContext) -> Result<()> {
 
 /// The role's own secrets and operator network policy, read before any store exists.
 struct Provisioned {
+    verifier: Option<Arc<FileKeyStore>>,
     keys: Arc<FileKeyStore>,
     seeds: Seeds,
     network: rtk_net::Network,
@@ -324,7 +327,15 @@ async fn provisioned(
     pool.submit(move || -> Result<_> {
         let keys = crate::custody::key_store(&directory)?;
         let seeds = seeds(&keys, &namespace)?;
+        let store = directory.join("verifier");
+        let verifier =
+            if store.join("keys.rce").try_exists()? && store.join("machine.key").try_exists()? {
+                Some(crate::custody::key_store(&store)?)
+            } else {
+                None
+            };
         Ok(Provisioned {
+            verifier,
             keys,
             seeds,
             network: monitor::network(&directory)?,
@@ -341,6 +352,7 @@ async fn serve<P: JournalApplier + 'static, J: JournalStore + 'static>(
     journal: Arc<J>,
     configuration: AuthorityRoleConfiguration,
     Provisioned {
+        verifier,
         keys,
         seeds,
         network,
@@ -365,7 +377,7 @@ async fn serve<P: JournalApplier + 'static, J: JournalStore + 'static>(
     )
     .await
     .map_err(domain)?;
-    let service = Arc::new(service);
+    let service = Arc::new(service.with_verifier_store(verifier));
     // One authenticated supervisor account is one requester for rate limits: naming another
     // account or reconnecting cannot multiply the allowance.
     let requester =
@@ -648,6 +660,9 @@ async fn dispatch<P: JournalApplier, J: JournalStore>(
             Response::ManifestReview(Box::new(service.manifest_review(principal).await?))
         }
         Request::Cosign(request) => Response::Cosigned(Box::new(service.cosign(*request).await?)),
+        Request::Verifier(request) => {
+            Response::Verifier(Box::new(verifier::dispatch(service, *request).await?))
+        }
         Request::Opaque(operation) => {
             return sessions.call(service, operation, secret, requester).await;
         }
