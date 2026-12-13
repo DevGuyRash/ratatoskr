@@ -130,6 +130,19 @@ pub(super) async fn run(
     )
     .await?;
     let locator = Locator::parse("ratatoskr:loc/key.sealed".into())?;
+    let gates = rtk_delivery::BridgeAuthorization {
+        attachment: Ok(()),
+        approval: Ok(()),
+        operator_declared: true,
+        direct_space: false,
+        secret: false,
+        per_principal_burn: false,
+        consent: Ok(()),
+        burn: Ok(()),
+        authority: Ok(()),
+        network: Ok(()),
+        relay_header_protection: true,
+    };
     let placeholder = Delivery::mirror(
         &mirror,
         MirrorInput {
@@ -141,19 +154,7 @@ pub(super) async fn run(
             content: Content::Secret,
             locator: locator.clone(),
         },
-        rtk_delivery::BridgeAuthorization {
-            attachment: Ok(()),
-            approval: Ok(()),
-            operator_declared: true,
-            direct_space: false,
-            secret: false,
-            per_principal_burn: false,
-            consent: Ok(()),
-            burn: Ok(()),
-            authority: Ok(()),
-            network: Ok(()),
-            relay_header_protection: true,
-        },
+        gates.clone(),
         &Default::default(),
         now,
     )?;
@@ -180,7 +181,7 @@ pub(super) async fn run(
     ]);
     let notified = direct_notice(
         source,
-        locator,
+        locator.clone(),
         config.clone(),
         store.clone(),
         &milestones,
@@ -259,6 +260,79 @@ pub(super) async fn run(
         .linked(&incoming.account)
         .await?
         .ok_or(Error::Malformed)?;
+    // NG-15. A linked account's opt-in cannot authorize a later author.
+    let later = now.saturating_add(DurationMs::from_secs(1));
+    let late = p(2);
+    let mut projections = rtk_policy::ProjectionStore::default();
+    let project = |principal, published_at| rtk_policy::ConsentProjection {
+        principal,
+        space: space(),
+        cg: 1,
+        value: rtk_proto::DerivativeValue::Allow,
+        bridge_attachments: [id].into(),
+        published_at,
+    };
+    projections.accept(project(linked.principal, linked.linked_at))?;
+    let target = MessageRef {
+        seq: Seq(2),
+        header_digest: HeaderDigest::from_bytes([2; 32]),
+        ..message()
+    };
+    let render = |author, projections: &rtk_policy::ProjectionStore, burn| -> Result<_, Error> {
+        let mut checks = gates.clone();
+        checks.burn = burn;
+        let delivery = Delivery::mirror(
+            &mirror,
+            MirrorInput {
+                message: target,
+                author,
+                policy: rtk_proto::DerivativePolicy {
+                    cross_post: rtk_proto::DerivativeValue::Allow,
+                    bridge_platforms: ["slack".to_owned()].into(),
+                    ..Default::default()
+                },
+                per_principal_burn: false,
+                origin: MessageOrigin::Native,
+                content: Content::Text {
+                    text: "late author".into(),
+                    files: Vec::new(),
+                },
+                locator: locator.clone(),
+            },
+            checks,
+            projections,
+            later,
+        )?;
+        let Request::Post { text, files, .. } = decode(&delivery)? else {
+            return Err(Error::Malformed);
+        };
+        Ok((text, files.is_empty()))
+    };
+    let before = render(late, &projections, Ok(()))?;
+    projections.accept(project(late, later))?;
+    let allowed = render(late, &projections, Ok(()))?;
+    store
+        .remember_post(
+            Platform::Slack,
+            "team".into(),
+            "late-post".into(),
+            id,
+            target,
+            later,
+        )
+        .await?;
+    let delete = Delivery::burn_delete(&mirror, target, later).await?;
+    let retry = render(late, &projections, Err(Outcome::PolicyDenied))?;
+    let withheld = format!(
+        "{} {}",
+        rtk_bridges::outbound::WITHHELD_PLACEHOLDER,
+        locator.as_str()
+    );
+    results.entry("H-RPL-15").or_default().push(check(crate::coverage::BRIDGE_BURN,
+        linked.principal != late && before == (withheld.clone(), true)
+        && allowed == ("late author".into(), true)
+        && matches!(decode(&delete)?, Request::Delete {target, post} if target=="channel" && post=="late-post")
+        && retry == (withheld, true)));
     let operation = incoming.operation.ok_or(Error::Malformed)?;
     let proposal = ids
         .propose_operation(Some(linked.principal), operation.clone(), now, rng)

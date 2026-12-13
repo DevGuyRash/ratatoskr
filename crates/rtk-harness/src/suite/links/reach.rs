@@ -372,8 +372,10 @@ pub(super) async fn run(
                 vec![n],
             )
             .await?;
+        let scratch = tempfile::tempdir().map_err(|_| Error::Worker)?;
+        let database = scratch.path().join("gateway.db");
         let gateway = GatewayStore::new(
-            rtk_store::EndpointStore::in_memory()?,
+            rtk_store::EndpointStore::open(&database)?,
             NewLink::new(other, None, Some(credential.verifier()))?,
             gateway_id,
             broker.key.verifying_key(),
@@ -408,11 +410,11 @@ pub(super) async fn run(
                 Seq(3),
                 &mut LabelHistory::new(),
             )?;
-            let read = async |method, auth, lid| {
+            let read = async |gateway: &GatewayStore, method, auth, lid, current: &ActionFacts| {
                 gateway
                     .serve(
                         serve(method, auth),
-                        ready(Ok(facts.clone())),
+                        ready(Ok(current.clone())),
                         || {
                             ready(GatewayRead::authorized(
                                 &decl,
@@ -430,7 +432,7 @@ pub(super) async fn run(
                                 .authorize_gateway(
                                     Signed::sign(claim, signer)?,
                                     gateway_cert.clone(),
-                                    ready(Ok(facts.clone())),
+                                    ready(Ok(current.clone())),
                                     broker,
                                 )
                                 .await
@@ -441,16 +443,68 @@ pub(super) async fn run(
             let once = mode == Some(RetrievalMode::Once);
             let method = if once { Method::Post } else { Method::Get };
             if once {
-                let instructions = read(Method::Get, None, lid).await?;
+                let instructions = read(&gateway, Method::Get, None, lid, facts).await?;
                 checks.push(check(
                     "R1 once GET is instructions only",
                     upgrade(instructions.body()) && store.inspect(link).await?.redemptions() == 0,
                 ));
             }
-            let invalid = read(method, None, lid).await?;
-            let ok = read(method, Some(header.as_str()), lid).await?;
-            let duplicate = read(method, Some(header.as_str()), lid).await?;
-            let retry = read(method, Some(header.as_str()), retry_lid).await?;
+            let invalid = read(&gateway, method, None, lid, facts).await?;
+            let ok = read(&gateway, method, Some(header.as_str()), lid, facts).await?;
+            drop(gateway);
+            // NG-12. Reopen the gateway's durable disclosure reservations and
+            // reconstruct its verified declaration, without restoring authority.
+            let restored =
+                prepare(spec.clone(), &authority, now, &registry)?.activate(&ledger, &key, now)?;
+            let gateway = GatewayStore::new(
+                rtk_store::EndpointStore::open(&database)?,
+                NewLink::new(restored, None, Some(credential.verifier()))?,
+                gateway_id,
+                broker.key.verifying_key(),
+            )?;
+            if !once {
+                let mut delegated = rtk_policy::Delegate {
+                    principal: gateway_id,
+                    parent: spec.creator,
+                    class: rtk_types::DelegateClass::D1,
+                    token_ids: authority.creator_revocation_ids.clone(),
+                    active: true,
+                };
+                let mut revoked = facts.clone();
+                revoked.revoked_capabilities.extend(delegated.teardown());
+                let mut inactive = facts.clone();
+                inactive.delegate_authorized = delegated.active;
+                let retry = async |current: &ActionFacts| {
+                    read(&gateway, method, Some(header.as_str()), retry_lid, current).await
+                };
+                let withheld = retry(&revoked).await?;
+                let stopped = retry(&inactive).await?;
+                let mut snapshot = spec.clone();
+                snapshot.sources.push(rtk_links::machine::SnapshotSource {
+                    message: message(),
+                    kind: rtk_types::Kind::Text,
+                    derivative_allowed: true,
+                    per_principal_burn: false,
+                    burn_at: None,
+                    ceiling_at: None,
+                });
+                let ordinary = prepare(snapshot.clone(), &authority, now, &registry).is_ok();
+                snapshot.sources[0].kind = rtk_types::Kind::Secret;
+                checks.push(check(
+                    crate::coverage::RESTORED_GATEWAY,
+                    ordinary
+                        && refused(
+                            prepare(snapshot, &authority, now, &registry),
+                            Outcome::PolicyDenied,
+                        )
+                        && withheld.status() == 404
+                        && stopped.status() == 404
+                        && withheld.body() == invalid.body()
+                        && stopped.body() == invalid.body(),
+                ));
+            }
+            let duplicate = read(&gateway, method, Some(header.as_str()), lid, facts).await?;
+            let retry = read(&gateway, method, Some(header.as_str()), retry_lid, facts).await?;
             let received = ok.body().get(..4).ok_or(Error::Malformed)?;
             checks.push(check(
                 crate::coverage::R1_GATEWAY,

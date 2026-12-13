@@ -16,6 +16,7 @@ pub(super) fn run(
     results: &mut Results,
     rng: &mut SeededRng,
     now: Timestamp,
+    rights: &rtk_wake::WakeRights,
 ) -> Result<(rtk_delivery::Anchor, rtk_sdk::KtTrust), Error> {
     let keys: Vec<_> = (0..3)
         .map(|_| SigningKey::generate(rng, KeyClass::Device))
@@ -63,6 +64,11 @@ pub(super) fn run(
             })
         })
         .collect::<Result<Vec<_>, Error>>()?;
+    let pairs = recovered_pair_quorums(rng, now, &keys[0], &statement, &votes, &policy)?;
+    results
+        .entry("H-FED-1")
+        .or_default()
+        .push(check(crate::coverage::PAIR_RECOVERY, pairs));
     let mut partitioned = true;
     for mask in 0..8 {
         let (left, right): (Vec<_>, Vec<_>) = votes
@@ -166,17 +172,30 @@ pub(super) fn run(
     let vrf_public = vrf.public_key();
     let mut remote = TransparencyLog::open(remote_origin, vrf, MemoryStore::new())?;
     let handle = LookupIdentifier::Handle("member@remote.invalid".into());
+    let member = SigningKey::generate(rng, KeyClass::Device);
+    let candidate = Signed::sign(
+        rtk_proto::DeviceCertificate {
+            principal: p(2),
+            device: d(2),
+            device_key: member.verifying_key(),
+            client_class: rtk_types::ClientClass::Native,
+            key_custody: rtk_types::KeyCustody::PrincipalHeld,
+            admitted_by: rtk_proto::Admitter::Device(d(2)),
+            issued_at: now,
+        },
+        &member,
+    )?;
     remote.append(
         handle.clone(),
         KtEntry {
-            principal: p(7),
-            devices: vec![],
+            principal: p(2),
+            devices: vec![candidate.statement.clone()],
             custodian_keys: vec![],
             credentials: vec![],
             controller_set: None,
             attributes: vec![KtAttribute::Handle(HandleBinding {
                 handle: "member@remote.invalid".into(),
-                principal: p(7),
+                principal: p(2),
                 status: HandleStatus::Active,
                 kt_position: 1,
                 forward_until: None,
@@ -278,7 +297,7 @@ pub(super) fn run(
     results.entry("H-ADM-9").or_default().push(check(
         crate::coverage::REMOTE_TRUST,
         lookup.identifier == handle
-            && lookup.entry.principal == p(7)
+            && lookup.entry.principal == p(2)
             && matches!(
                 verify_lookup(&changed_response, vrf_public),
                 Err(KtError::SignatureInvalid)
@@ -306,6 +325,43 @@ pub(super) fn run(
             && prior.require_fresh(later)?.head() != &newer.head
             && mismatch != ConfidentialityLabel::HostConfidential,
     ));
+    // NG-20 consumes the device and operator set from this exact federated reply.
+    let witnessed = accepted.require_fresh(now)?;
+    let [device] = lookup.entry.devices.as_slice() else {
+        return Err(Error::Malformed);
+    };
+    if lookup.identifier != handle
+        || lookup.entry.principal != candidate.statement.principal
+        || *device != candidate.statement
+        || witnessed.head() != &lookup.head
+        || witnessed.counted() != policy.witnesses.len()
+        || current != ConfidentialityLabel::HostConfidential
+    {
+        return Err(Error::Refused(Outcome::NotAdmitted));
+    }
+    results.entry("H-FED-1").or_default().push(check(
+        crate::coverage::REMOTE_ANYCAST,
+        super::authority::federated_anycast(lookup.entry.principal, rights, now)?,
+    ));
+    super::membership::run(
+        results,
+        rng,
+        now,
+        member,
+        candidate,
+        rtk_identity::KtAdmissionEvidence {
+            device: device.device,
+            device_key: device.device_key,
+            head_at: now,
+            witness_operators: policy
+                .witnesses
+                .iter()
+                .map(|w| w.declared_operator.clone())
+                .collect(),
+            host_operator: Some(policy.host_operator.controlling_entity.clone()),
+            identity_authority_operator: None,
+        },
+    )?;
     let fresh = evaluate_freshness(
         &note,
         None,
@@ -526,4 +582,165 @@ fn partition(
         matches!(retry, SequencerDecision::Accepted(a) if a.seq == Seq(2) && a.generation == Generation(2)),
     ));
     view.anchor().ok_or(Error::Malformed)
+}
+
+// §23.3 NG-17. A replacement device can represent its existing principal.
+// A reissued principal must earn membership again, even with a valid vote.
+fn recovered_pair_quorums(
+    rng: &mut SeededRng,
+    now: Timestamp,
+    first: &SigningKey,
+    statement: &rtk_delivery::SuccessionStatement,
+    votes: &[rtk_delivery::SuccessionVote],
+    original: &rtk_delivery::SuccessionPolicy,
+) -> Result<bool, Error> {
+    use rtk_delivery::{SequencerView, SuccessionQuorum, SuccessionSigner, SuccessionVote};
+    use rtk_identity::{
+        DeviceSet, MembershipLock, RecoveryCode, RecoveryDecision, RecoveryEventKind,
+        evaluate_recovery, recovery_event,
+    };
+    use rtk_proto::{Admitter, DeviceCertificate};
+    use rtk_types::{ClientClass, KeyCustody};
+    let code = RecoveryCode::generate(rng);
+    let certificate = DeviceCertificate {
+        principal: p(1),
+        device: d(0),
+        device_key: first.verifying_key(),
+        client_class: ClientClass::Native,
+        key_custody: KeyCustody::PrincipalHeld,
+        admitted_by: Admitter::Device(d(0)),
+        issued_at: now,
+    };
+    let mut devices = DeviceSet::from_initial(
+        Signed::sign(certificate.clone(), first)?,
+        &first.verifying_key(),
+        Some(code.verifying_key()),
+    )?;
+    let replacement = SigningKey::generate(rng, KeyClass::Device);
+    let recovered = DeviceCertificate {
+        device: d(3),
+        device_key: replacement.verifying_key(),
+        admitted_by: Admitter::RecoverySigner(p(1)),
+        ..certificate
+    };
+    devices.admit_certificate(
+        Signed {
+            signature: code.sign(&recovered)?,
+            statement: recovered,
+        },
+        &code.verifying_key(),
+        now,
+    )?;
+    let window = rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW;
+    let recovery = recovery_event(
+        p(1),
+        RecoveryEventKind::RecoveredWithRecoveryKey,
+        Some(d(3)),
+        None,
+        now,
+        now,
+        window,
+    )?;
+    let end = recovery.window_ends();
+    if !matches!(
+        evaluate_recovery(recovery.clone(), now, &[], &[], &devices)?,
+        RecoveryDecision::WindowOpen(_)
+    ) || !matches!(
+        evaluate_recovery(recovery, end, &[], &[], &devices)?,
+        RecoveryDecision::Applied(_)
+    ) {
+        return Ok(false);
+    }
+    let reissued = recovery_event(
+        p(4),
+        RecoveryEventKind::IdentityReissued,
+        Some(d(4)),
+        Some(rtk_types::OrgId::from_bytes([1; 16])),
+        now,
+        now,
+        window,
+    )?;
+    let new_key = SigningKey::generate(rng, KeyClass::Device);
+    let mut policy = original.clone();
+    policy.devices.insert(
+        d(3),
+        SuccessionSigner {
+            principal: devices.principal(),
+            key: devices.device(d(3)).ok_or(Error::Malformed)?.current_key(),
+            verified_anchor: statement.anchor,
+        },
+    );
+    policy.devices.insert(
+        d(4),
+        SuccessionSigner {
+            principal: reissued.principal,
+            key: new_key.verifying_key(),
+            verified_anchor: statement.anchor,
+        },
+    );
+    let recovered_vote = SuccessionVote {
+        device: d(3),
+        statement: Signed::sign(statement.clone(), &replacement)?,
+    };
+    let reissued_vote = SuccessionVote {
+        device: d(4),
+        statement: Signed::sign(statement.clone(), &new_key)?,
+    };
+    for (lock, quorum) in [
+        (
+            MembershipLock::Pair {
+                first: p(1),
+                second: p(2),
+            },
+            SuccessionQuorum::Direct {
+                first: p(1),
+                second: p(2),
+            },
+        ),
+        (
+            MembershipLock::BridgedPair {
+                parties: [p(1), p(2), p(3)].into(),
+            },
+            SuccessionQuorum::Bridged {
+                counterpart: p(1),
+                represented: Some(p(2)),
+                bridge: p(3),
+            },
+        ),
+    ] {
+        policy.quorum = quorum;
+        let mut view = SequencerView::new(space(), Generation(1), BrokerId([1; 32]));
+        if !lock.permits(devices.principal())
+            || lock.permits(reissued.principal)
+            || reissued.principal_marking()
+                != Some(rtk_identity::IdentityMarking::ReissuedNoContinuity)
+            || !refused(
+                view.succeed(
+                    statement,
+                    &[votes[1].clone(), votes[2].clone(), reissued_vote.clone()],
+                    &policy,
+                ),
+                Outcome::PolicyDenied,
+            )
+            || !refused(
+                view.succeed(
+                    statement,
+                    &[votes[0].clone(), recovered_vote.clone()],
+                    &policy,
+                ),
+                Outcome::PolicyDenied,
+            )
+        {
+            return Ok(false);
+        }
+        view.succeed(
+            statement,
+            &[recovered_vote.clone(), votes[1].clone()],
+            &policy,
+        )?;
+        if !view.accepts(statement.new_broker, statement.generation) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }

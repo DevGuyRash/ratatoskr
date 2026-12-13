@@ -17,10 +17,16 @@ use rtk_policy::{
 use rtk_proto::{Admitter, DeviceCertificate, JoinConsent, JoinMode, KeyPackageRef};
 use rtk_types::{ClientClass, Confidentiality, Discoverability, KeyCustody, LinkLevel, ReachClass};
 
-pub(super) fn run(results: &mut Results, rng: &mut SeededRng, now: Timestamp) -> Result<(), Error> {
+pub(super) fn run(
+    results: &mut Results,
+    rng: &mut SeededRng,
+    now: Timestamp,
+    member: SigningKey,
+    candidate: Signed<DeviceCertificate>,
+    kt: KtAdmissionEvidence,
+) -> Result<(), Error> {
     recovery(results)?;
     let inviter = SigningKey::generate(rng, KeyClass::Device);
-    let member = SigningKey::generate(rng, KeyClass::Device);
     let certificate = |principal, device, key: &SigningKey, key_custody| {
         Signed::sign(
             DeviceCertificate {
@@ -36,7 +42,6 @@ pub(super) fn run(results: &mut Results, rng: &mut SeededRng, now: Timestamp) ->
         )
     };
     let committer_certificate = certificate(p(1), d(1), &inviter, KeyCustody::PrincipalHeld)?;
-    let candidate = certificate(p(2), d(2), &member, KeyCustody::PrincipalHeld)?;
     let package = KeyPackageRef([2; 32]);
     let expiry = now.saturating_add(DurationMs::from_mins(15));
     let signed = sign_join_consent(
@@ -63,14 +68,7 @@ pub(super) fn run(results: &mut Results, rng: &mut SeededRng, now: Timestamp) ->
         device_set: DeviceSet::from_initial(candidate.clone(), &member.verifying_key(), None)?,
         certificate: candidate,
         certificate_signer: member.verifying_key(),
-        kt: KtAdmissionEvidence {
-            device: d(2),
-            device_key: member.verifying_key(),
-            head_at: now,
-            witness_operators: vec!["east".into(), "west".into()],
-            host_operator: None,
-            identity_authority_operator: None,
-        },
+        kt,
         kt_max_staleness: DurationMs::from_hours(1),
         witness_k: 2,
         committer: Signed::sign(
@@ -135,11 +133,63 @@ pub(super) fn run(results: &mut Results, rng: &mut SeededRng, now: Timestamp) ->
         &Default::default(),
     )?;
 
+    use rtk_links::admission::{AdmissionContext, render_ceremony, verify_ceremony};
+    use rtk_proto::{
+        CeremonyChannel, CeremonyClass, CeremonyConfirmation, CeremonyDecision, Proposal,
+        rendered_digest,
+    };
+    let context = AdmissionContext::Request {
+        request: request(),
+        space: space(),
+        requester: p(2),
+        key: add.kt.device_key.to_bytes(),
+        key_package: package,
+    };
+    let proposal = Proposal {
+        id: rtk_types::ProposalId::from_bytes([42; 16]),
+        class: CeremonyClass::HostConfidentialJoin,
+        principal: p(1),
+        decision: rtk_codec::to_vec(&context)?,
+        created_at: now,
+        expiry,
+    };
+    let confirmation = Signed::sign(
+        CeremonyConfirmation {
+            proposal: proposal.id,
+            class: proposal.class,
+            device: d(1),
+            decision: CeremonyDecision::Confirm,
+            channel: CeremonyChannel::SeparateDevice,
+            confirmed_at: now,
+            rendered: rendered_digest(&proposal, &render_ceremony(&context)?)?,
+        },
+        &inviter,
+    )?;
+    let ceremony = verify_ceremony(
+        &proposal,
+        Some(&confirmation),
+        &add.committer_device_set,
+        &context,
+        now,
+    )?;
+    let mut federated = airlock.clone();
+    let mut wrong = add.clone();
+    wrong.kt.device_key = inviter.verifying_key();
+    let federated_join = refused(
+        federated.approve(&opened, &wrong, &policy, Some(&ceremony), now),
+        Outcome::NotAdmitted,
+    ) && federated.state(now) == AirlockState::Pending
+        && federated
+            .approve(&opened, &add, &policy, Some(&ceremony), now)
+            .is_ok()
+        && federated.state(now) == AirlockState::Admitted
+        && federated.validate_commit(&add, &policy, now).is_ok();
     let mut ordinary = add.clone();
     ordinary.label = ConfidentialityLabel::Sealed;
     results.insert(
         "H-ADM-8",
         vec![
+            check(crate::coverage::FEDERATED_JOIN, federated_join),
             check(
                 "valid Add requires a host-confidential join ceremony",
                 valid
@@ -232,6 +282,64 @@ pub(super) fn run(results: &mut Results, rng: &mut SeededRng, now: Timestamp) ->
         "pair admits the principal-held device",
         validate_add_commit(&add, &policy, now).is_ok(),
     ));
+    for (class, direct, bridged) in [
+        (
+            ClientClass::Native,
+            crate::coverage::DIRECT_NATIVE,
+            crate::coverage::BRIDGED_NATIVE,
+        ),
+        (
+            ClientClass::HostTrusting,
+            crate::coverage::DIRECT_HOST,
+            crate::coverage::BRIDGED_HOST,
+        ),
+    ] {
+        let mut request = add.clone();
+        let mut device = request.certificate.statement.clone();
+        device.client_class = class;
+        request.certificate = Signed::sign(device, &member)?;
+        request.device_set =
+            DeviceSet::from_initial(request.certificate.clone(), &member.verifying_key(), None)?;
+        for (criterion, allowed, denied) in [
+            (
+                direct,
+                MembershipLock::Pair {
+                    first: p(1),
+                    second: p(2),
+                },
+                MembershipLock::Pair {
+                    first: p(1),
+                    second: p(3),
+                },
+            ),
+            (
+                bridged,
+                MembershipLock::BridgedPair {
+                    parties: [p(1), p(2), p(3)].into(),
+                },
+                MembershipLock::BridgedPair {
+                    parties: [p(1), p(3), p(4)].into(),
+                },
+            ),
+        ] {
+            request.label = ConfidentialityLabel::HostConfidential;
+            request.lock = allowed;
+            let confidential = if class == ClientClass::Native {
+                validate_add_commit(&request, &policy, now).is_ok()
+            } else {
+                rejected(&request, now, AdmissionCheck::ClientClass)
+            };
+            request.label = ConfidentialityLabel::Sealed;
+            let sealed = validate_add_commit(&request, &policy, now).is_ok();
+            request.lock = denied;
+            checks.push(check(
+                criterion,
+                confidential
+                    && sealed
+                    && rejected(&request, now, AdmissionCheck::MembershipCriteria),
+            ));
+        }
+    }
     for operator in ["gateway", "bridge"] {
         let custody = KeyCustody::OperatedBy(operator.parse().map_err(|_| Error::Malformed)?);
         add.certificate = certificate(p(2), d(2), &member, custody)?;

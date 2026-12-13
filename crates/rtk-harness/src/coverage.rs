@@ -110,6 +110,28 @@ pub struct CombinationRun {
     pub planned_rows: Vec<Configuration>,
     pub observed_capabilities: BTreeSet<CapabilityId>,
 }
+pub(crate) const RESTORED_GATEWAY: &str =
+    "reopened gateway refuses revoked delegation and forbids secret snapshots";
+pub(crate) const ROTATED_BURN: &str =
+    "succession after device rotation retains the burn and refuses a regressed feed";
+pub(crate) const REMOTE_ANYCAST: &str =
+    "remote principal consent restricts anycast selection and wake level";
+pub(crate) const PAIR_RECOVERY: &str =
+    "direct and bridged succession accept the recovered party but not its reissued replacement";
+pub(crate) const DELEGATE_RESUME: &str =
+    "delegate teardown prevents a replacement claimant resuming a persisted step";
+pub(crate) const BRIDGE_BURN: &str =
+    "linked account consent does not cover a late author or a burned mirror retry";
+pub(crate) const EXTERNAL_CONSENT: &str =
+    "external controller revocation removes the suspect consent loosening";
+pub(crate) const FEDERATED_JOIN: &str =
+    "federated witnessed key and confirmed join admit only the matching member";
+pub(crate) const DIRECT_NATIVE: &str = "native direct admission enforces the pair lock";
+pub(crate) const DIRECT_HOST: &str =
+    "host-trusting direct admission enforces confidentiality and the pair lock";
+pub(crate) const BRIDGED_NATIVE: &str = "native bridged admission enforces the three-party lock";
+pub(crate) const BRIDGED_HOST: &str =
+    "host-trusting bridged admission enforces confidentiality and the three-party lock";
 pub(crate) const R0_LOCATOR: &str =
     "R0 locator and instructions give an upgrade path, truncated and cached pages grant nothing";
 pub(crate) const R1_GATEWAY: &str =
@@ -175,45 +197,84 @@ pub fn combination_report(build_hash: [u8; 32], seed: u64) -> Result<Combination
         .all(|criterion| case.criteria.get(*criterion) == Some(&true));
     // Each row is one joint observation. Even two observations in the same
     // scenario cannot establish the cross-product of their capabilities.
-    let observations: &[(&str, &[&str], bool)] = &[
+    type Observation = (&'static str, &'static [(&'static str, &'static str)], bool);
+    let observations: &[Observation] = &[
         (
             "canonical/PB3/after-append/evidence-lost",
             &[
-                "journal.evidence",
-                "journal.authority.first",
-                "secret.budget.partitioned",
+                ("journal.evidence", "default"),
+                ("journal.authority.first", "default"),
+                ("secret.budget.partitioned", "partitioned"),
             ],
             canonical,
         ),
         (
             "H-SEC-8/NG-13",
-            &["secret.budget.sequenced", "secret.budget.partitioned"],
+            &[
+                ("secret.budget.sequenced", "sequenced"),
+                ("secret.budget.partitioned", "partitioned"),
+            ],
             observed("H-SEC-8", RELAY_FORK),
         ),
         (
             "H-LNK-9/NG-16",
-            &["space.direct", "bridge.notify.fixed"],
+            &[
+                ("space.direct", "default"),
+                ("bridge.notify.fixed", "notify"),
+            ],
             observed("H-LNK-9", DIRECT_NOTIFY),
         ),
         (
             "H-RCH-1/L0",
-            &["reach.r0", "link.l0"],
+            &[("reach.r0", "R0"), ("link.l0", "L0")],
             observed("H-RCH-1", R0_LOCATOR),
         ),
         (
             "H-RCH-1/L3",
-            &["reach.r1", "link.l3"],
+            &[("reach.r1", "R1"), ("link.l3", "L3")],
             observed("H-RCH-1", R1_GATEWAY),
         ),
         (
             "H-RCH-1/L1",
-            &["reach.r2", "link.l1"],
+            &[("reach.r2", "R2"), ("link.l1", "L1")],
             observed("H-RCH-1", R2_REPEATABLE),
         ),
         (
             "H-RCH-1/L2",
-            &["reach.r2", "link.l2"],
+            &[("reach.r2", "R2"), ("link.l2", "L2")],
             observed("H-RCH-1", R2_PASSPHRASE),
+        ),
+        (
+            "H-ADM-7/direct/native",
+            &[
+                ("core.admission-validation", "native"),
+                ("space.direct", "default"),
+            ],
+            observed("H-ADM-7", DIRECT_NATIVE),
+        ),
+        (
+            "H-ADM-7/direct/host-trusting",
+            &[
+                ("core.admission-validation", "host-trusting"),
+                ("space.direct", "default"),
+            ],
+            observed("H-ADM-7", DIRECT_HOST),
+        ),
+        (
+            "H-ADM-7/bridged-pair/native",
+            &[
+                ("core.admission-validation", "native"),
+                ("space.bridged-pair", "default"),
+            ],
+            observed("H-ADM-7", BRIDGED_NATIVE),
+        ),
+        (
+            "H-ADM-7/bridged-pair/host-trusting",
+            &[
+                ("core.admission-validation", "host-trusting"),
+                ("space.bridged-pair", "default"),
+            ],
+            observed("H-ADM-7", BRIDGED_HOST),
         ),
     ];
     let mut results = Vec::new();
@@ -239,10 +300,17 @@ pub fn combination_report(build_hash: [u8; 32], seed: u64) -> Result<Combination
     };
     let mut observed_capabilities = BTreeSet::new();
     for &(source, names, passed) in observations {
-        for name in names {
+        for &(name, class) in names {
             let id = rtk_types::capabilities::lookup(name)
                 .ok_or(Error::Malformed)?
                 .capability_id();
+            if !manifest
+                .parameter_partitions
+                .get(&id)
+                .is_some_and(|classes| classes.iter().any(|c| c == class))
+            {
+                return Err(Error::Malformed);
+            }
             if passed {
                 observed_capabilities.insert(id.clone());
             }
@@ -253,16 +321,9 @@ pub fn combination_report(build_hash: [u8; 32], seed: u64) -> Result<Combination
                 passed,
             )?;
         }
-        let singleton = |id: &CapabilityId, class: &str| {
-            names.contains(&id.as_str())
-                && manifest
-                    .parameter_partitions
-                    .get(id)
-                    .is_some_and(|classes| classes.len() == 1 && classes[0] == class)
-        };
         for pair in &manifest.pairs {
-            if singleton(&pair.first, &pair.first_class)
-                && singleton(&pair.second, &pair.second_class)
+            if names.contains(&(pair.first.as_str(), pair.first_class.as_str()))
+                && names.contains(&(pair.second.as_str(), pair.second_class.as_str()))
             {
                 record(
                     source,
@@ -279,9 +340,12 @@ pub fn combination_report(build_hash: [u8; 32], seed: u64) -> Result<Combination
         }
     }
     for (group, passed) in [
+        ("NG-01", observed("H-FED-1", ROTATED_BURN)),
+        ("NG-03", observed("H-RACE-3", DELEGATE_RESUME)),
         ("NG-04", observed("H-FED-2", SWAP_EFFECT)),
         ("NG-05", observed("H-ADM-9", REMOTE_TRUST)),
         ("NG-07", observed("H-EFF-7", WEBHOOK_RETRY)),
+        ("NG-08", observed("H-FED-1", REMOTE_ANYCAST)),
         ("NG-09", observed("H-RPL-5", OFFLINE_REPLY)),
         ("NG-10", observed("H-OFF-2", STALE_BUNDLE)),
         (
@@ -290,9 +354,17 @@ pub fn combination_report(build_hash: [u8; 32], seed: u64) -> Result<Combination
                 .iter()
                 .all(|c| c.passed() && c.criteria.get(DISCLOSURE_RESTORE) == Some(&true)),
         ),
+        ("NG-12", observed("H-RCH-1", RESTORED_GATEWAY)),
         ("NG-13", observed("H-SEC-8", RELAY_FORK)),
         ("NG-14", observed("H-SEC-4", REFLECT_REDIRECT)),
+        ("NG-15", observed("H-RPL-15", BRIDGE_BURN)),
         ("NG-16", observed("H-LNK-9", DIRECT_NOTIFY)),
+        ("NG-17", observed("H-FED-1", PAIR_RECOVERY)),
+        ("NG-18", observed("H-RPL-11", EXTERNAL_CONSENT)),
+        (
+            "NG-20",
+            observed("H-ADM-8", FEDERATED_JOIN) && observed("H-ADM-9", REMOTE_TRUST),
+        ),
     ] {
         record(
             group,

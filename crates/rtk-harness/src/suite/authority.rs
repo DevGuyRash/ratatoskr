@@ -64,6 +64,23 @@ pub(super) fn run(
             Err(PolicyError::TokenRevoked)
         ),
     ));
+    // NG-03. The workflow survives the executor. Its replacement must
+    // recheck the delegated token even though it holds the next claim.
+    let mut delegate = rtk_policy::Delegate {
+        principal: p(1),
+        parent: p(3),
+        class: rtk_types::DelegateClass::D1,
+        token_ids: token.revocation_ids(root)?,
+        active: true,
+    };
+    race.push(check(
+        crate::coverage::DELEGATE_RESUME,
+        durable_resume(now, &mut delegate, |at, revoked| {
+            verify(at, at, revoked)
+                .map(|_| ())
+                .map_err(|error| error.outcome())
+        })?,
+    ));
     for boundary in [
         Boundary::Dispatch,
         Boundary::Injection,
@@ -203,6 +220,87 @@ pub(super) fn run(
     Ok(())
 }
 
+fn durable_resume(
+    now: Timestamp,
+    delegate: &mut rtk_policy::Delegate,
+    authorize: impl Fn(Timestamp, &[Vec<u8>]) -> Result<(), Outcome>,
+) -> Result<bool, Error> {
+    use rtk_delivery::{ClaimCoordinator, Workflow, WorkflowStep, WorkflowStepState};
+    use std::io::Write;
+    let id = request();
+    let mut claims = ClaimCoordinator::new(id);
+    claims.set_quorum(rtk_delivery::QuorumStatus::Established);
+    let lease = DurationMs::from_secs(30);
+    let first = claims.acquire(d(1), now, lease)?;
+    let compensation = RequestId::from_bytes([2; 16]);
+    let mut workflow = Workflow::new(vec![
+        WorkflowStep {
+            request: id,
+            effect_class: EffectClass::E2,
+            dependencies: BTreeSet::new(),
+            compensation: Some(compensation),
+        },
+        WorkflowStep {
+            request: compensation,
+            effect_class: EffectClass::E1,
+            dependencies: [id].into(),
+            compensation: None,
+        },
+    ])?;
+    workflow.begin(
+        id,
+        authorize(now, &[]),
+        &claims,
+        d(1),
+        first.claim_generation,
+        now,
+    )?;
+    let io = |_| Error::Worker;
+    let mut saved = tempfile::NamedTempFile::new().map_err(io)?;
+    saved
+        .write_all(&rtk_codec::to_vec(&workflow)?)
+        .map_err(io)?;
+    saved.as_file().sync_all().map_err(io)?;
+    let path = saved.into_temp_path();
+    let revoked = delegate.teardown();
+    let at = first.lease_expires_at;
+    let next = claims.acquire(d(2), at, lease)?;
+    let mut restored: Workflow = rtk_codec::from_slice(&std::fs::read(path).map_err(io)?)?;
+    let mut control = restored.clone();
+    control.resume(
+        id,
+        authorize(at, &[]),
+        &claims,
+        d(2),
+        next.claim_generation,
+        at,
+    )?;
+    let denied = restored.resume(
+        id,
+        authorize(at, &revoked),
+        &claims,
+        d(2),
+        next.claim_generation,
+        at,
+    );
+    Ok(!delegate.active
+        && !revoked.is_empty()
+        && delegate.teardown().is_empty()
+        && refused(denied, Outcome::PolicyDenied)
+        && restored.state(id) == Some(WorkflowStepState::Executing)
+        && refused(
+            restored.check_execution(id, &claims, d(2), next.claim_generation, at),
+            Outcome::Fenced,
+        )
+        && refused(
+            restored.check_execution(id, &claims, d(1), first.claim_generation, at),
+            Outcome::Fenced,
+        )
+        && control
+            .check_execution(id, &claims, d(2), next.claim_generation, at)
+            .is_ok())
+}
+
 fn privacy(
     results: &mut Results,
     rng: &mut SeededRng,
@@ -304,4 +402,112 @@ fn privacy(
         uniform(resolve("private@org.example"), 31)?,
     ));
     Ok(())
+}
+
+// NG-08 uses the principal authenticated by the remote home lookup.
+// Dispatch eligibility and the permitted wake level are separate decisions.
+pub(super) fn federated_anycast(
+    remote: PrincipalId,
+    rights: &rtk_wake::WakeRights,
+    now: Timestamp,
+) -> Result<bool, Error> {
+    use rtk_policy::{ConsentWorld, combine_executor_results, evaluate_private_consent};
+    use rtk_proto::{
+        ConsentAction, ConsentDecision, ConsentManifest, ConsentRule, ConsentScope, ConsentSubject,
+        PrincipalKind,
+    };
+    let world = ConsentWorld {
+        sender: Some(remote),
+        operation: Some("send".into()),
+        ..Default::default()
+    };
+    let expires = now.saturating_add(DurationMs::from_mins(5));
+    let mut eligible = BTreeSet::new();
+    let mut decisions = Vec::new();
+    let mut grants = Vec::new();
+    let mut budgets = rtk_wake::WakeBudgetLedger::new(
+        rtk_wake::WakeBudget::new(2, DurationMs::from_secs(1)),
+        rtk_wake::WakeBudget::new(2, DurationMs::from_secs(1)),
+    );
+    let mut coalescer = rtk_wake::WakeCoalescer::new(DurationMs::from_secs(1));
+    let cycles = rtk_wake::WakeCycleDetector::new(DurationMs::from_secs(1), 16, 4);
+    for (id, decision) in [(3, ConsentDecision::Deny), (4, ConsentDecision::Allow)] {
+        let recipient = p(id);
+        let rule = |action, ceiling| {
+            ConsentRule::new(
+                ConsentSubject::Principal(p(2)),
+                action,
+                decision,
+                ceiling,
+                ConsentScope::Global,
+                Some(expires),
+                false,
+                None,
+                None,
+            )
+        };
+        let manifest = ConsentManifest {
+            principal: recipient,
+            version: 1,
+            base_version: None,
+            issued_at: now,
+            rules: vec![
+                rule(ConsentAction::Dispatch, None)?,
+                rule(ConsentAction::Wake, Some(WakeLevel::Normal))?,
+            ],
+        };
+        let consent = |action| {
+            evaluate_private_consent(
+                now,
+                Some(&manifest),
+                action,
+                &world,
+                PrincipalKind::Human,
+                None,
+            )
+        };
+        let dispatch = consent(ConsentAction::Dispatch);
+        if dispatch.is_allow() {
+            eligible.insert(d(id as u8));
+        }
+        decisions.push(dispatch);
+        let ceiling = match consent(ConsentAction::Wake) {
+            ConsentResult::Allow {
+                ceiling: Some(level),
+            } => level,
+            _ => WakeLevel::None,
+        };
+        let wake = rtk_wake::WakeRequest::new(WakeLevel::Urgent, [recipient])?;
+        grants.push(rtk_wake::grant_wake(rtk_wake::WakeGrantInput {
+            now,
+            sender: remote,
+            recipient,
+            request: &wake,
+            rights,
+            consent_ceiling: ceiling,
+            quiet_hours_ceiling: WakeLevel::Urgent,
+            budgets: &mut budgets,
+            coalescer: &mut coalescer,
+            group: None,
+            role: None,
+            message_seq: None,
+            cycles: &cycles,
+        })?);
+    }
+    combine_executor_results(&decisions)?;
+    let mut claims = rtk_delivery::ClaimCoordinator::anycast(request(), eligible)?;
+    claims.set_quorum(rtk_delivery::QuorumStatus::Established);
+    let lease = DurationMs::from_secs(10);
+    Ok(refused(
+        combine_executor_results(&decisions[..1]),
+        Outcome::NoWillingExecutor,
+    ) && refused(
+        claims.acquire(d(3), now, lease),
+        Outcome::DeclinedByExecutor,
+    ) && claims.acquire(d(4), now, lease)?.holder == d(4)
+        && grants[0].outcome()
+            == Some(Outcome::WakeDenied {
+                reason: Some(rtk_types::WakeReason::RecipientPolicy),
+            })
+        && grants[1].granted == WakeLevel::Normal)
 }

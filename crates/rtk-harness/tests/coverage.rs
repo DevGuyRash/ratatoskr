@@ -32,7 +32,8 @@ fn covering_array_reaches_every_registered_parameter_pair_without_claiming_execu
             .map(|g| g.id.as_str())
             .collect::<Vec<_>>(),
         [
-            "NG-04", "NG-05", "NG-07", "NG-09", "NG-10", "NG-11", "NG-13", "NG-14", "NG-16"
+            "NG-01", "NG-03", "NG-04", "NG-05", "NG-07", "NG-08", "NG-09", "NG-10", "NG-11",
+            "NG-12", "NG-13", "NG-14", "NG-15", "NG-16", "NG-17", "NG-18", "NG-20"
         ]
     );
     assert_eq!(
@@ -48,6 +49,8 @@ fn covering_array_reaches_every_registered_parameter_pair_without_claiming_execu
             ("journal.authority.first", "secret.budget.partitioned"),
             ("journal.evidence", "secret.budget.partitioned"),
             ("bridge.notify.fixed", "space.direct"),
+            ("core.admission-validation", "space.direct"),
+            ("core.admission-validation", "space.bridged-pair"),
             ("secret.budget.partitioned", "secret.budget.sequenced"),
             ("link.l0", "reach.r0"),
             ("link.l1", "reach.r2"),
@@ -56,12 +59,49 @@ fn covering_array_reaches_every_registered_parameter_pair_without_claiming_execu
         ]
         .into()
     );
+    let admission: std::collections::BTreeSet<_> = report
+        .manifest
+        .pairs
+        .iter()
+        .filter(|pair| pair.covered && pair.first.as_str() == "core.admission-validation")
+        .map(|pair| {
+            (
+                pair.first_class.as_str(),
+                pair.second.as_str(),
+                pair.second_class.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        admission,
+        [
+            ("native", "space.direct", "default"),
+            ("native", "space.bridged-pair", "default"),
+            ("host-trusting", "space.direct", "default"),
+            ("host-trusting", "space.bridged-pair", "default"),
+        ]
+        .into()
+    );
     let records = &report.manifest.results;
     for record in records {
-        let ResultTarget::Pair { first, second, .. } = &record.run().target else {
+        let ResultTarget::Pair {
+            first,
+            first_class,
+            second,
+            ..
+        } = &record.run().target
+        else {
             continue;
         };
+        let admission;
         let source = match first.as_str() {
+            "core.admission-validation" => {
+                admission = format!(
+                    "H-ADM-7/{}/{first_class}",
+                    second.as_str().strip_prefix("space.").unwrap()
+                );
+                &admission
+            }
             "bridge.notify.fixed" => "H-LNK-9/NG-16",
             "secret.budget.partitioned" => "H-SEC-8/NG-13",
             "link.l0" => "H-RCH-1/L0",

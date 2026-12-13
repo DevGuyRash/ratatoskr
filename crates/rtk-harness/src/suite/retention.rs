@@ -528,6 +528,10 @@ pub(super) fn run(
     );
     let stale_quote = render(&withheld, &managed, &quote, true, target.source, stale_at)?;
     feed.finish_sync(&checkpoint, &f.broker_key, stale_at)?;
+    results.entry("H-FED-1").or_default().push(check(
+        crate::coverage::ROTATED_BURN,
+        succession_after_burn(&f, &feed, &checkpoint, target.source, rng, now)?,
+    ));
     results.insert(
         "H-ADV-5",
         vec![
@@ -774,4 +778,127 @@ pub(super) fn request_header(rng: &mut SeededRng, now: Timestamp) -> Result<Publ
     header.kind = Kind::Request;
     header.op_class = OpClass::Act;
     Ok(header)
+}
+
+// §23.3 NG-01. Both parties sign the retained burn checkpoint. After
+// device rotation the previous key no longer contributes a succession vote.
+fn succession_after_burn(
+    message: &Message,
+    feed: &BurnFeed,
+    checkpoint: &Signed<BurnFeedHead>,
+    target: MessageRef,
+    rng: &mut SeededRng,
+    now: Timestamp,
+) -> Result<bool, Error> {
+    use rtk_delivery::{
+        Anchor, SequencerView, SuccessionPolicy, SuccessionQuorum, SuccessionSigner,
+        SuccessionStatement, SuccessionVote,
+    };
+    let head = checkpoint.verify(&message.broker_key)?;
+    let anchor = Anchor {
+        seq: head.through,
+        hash: rtk_crypto::sha256(&rtk_codec::to_vec(checkpoint)?),
+    };
+    let certificate = Signed::sign(
+        DeviceCertificate {
+            principal: p(1),
+            device: d(1),
+            device_key: message.sender.verifying_key(),
+            client_class: ClientClass::Native,
+            key_custody: KeyCustody::PrincipalHeld,
+            admitted_by: Admitter::Device(d(1)),
+            issued_at: now,
+        },
+        &message.sender,
+    )?;
+    let mut devices =
+        rtk_identity::DeviceSet::from_initial(certificate, &message.sender.verifying_key(), None)?;
+    let rotated = SigningKey::generate(rng, KeyClass::Device);
+    devices.apply_device_key_rotation(rtk_identity::DeviceKeyRotation::sign(
+        d(1),
+        &message.sender,
+        rotated.verifying_key(),
+        head.at,
+    )?)?;
+    let successor = SigningKey::generate(rng, KeyClass::Broker);
+    let statement = SuccessionStatement {
+        space: space(),
+        new_broker: BrokerId([8; 32]),
+        generation: Generation(2),
+        anchor,
+    };
+    let policy = SuccessionPolicy {
+        space: space(),
+        generation: Generation(1),
+        eligible_brokers: [statement.new_broker].into(),
+        quorum: SuccessionQuorum::Direct {
+            first: p(1),
+            second: p(2),
+        },
+        devices: [
+            (
+                d(1),
+                SuccessionSigner {
+                    principal: p(1),
+                    key: devices.device(d(1)).ok_or(Error::Malformed)?.current_key(),
+                    verified_anchor: anchor,
+                },
+            ),
+            (
+                d(2),
+                SuccessionSigner {
+                    principal: p(2),
+                    key: message.recipient.verifying_key(),
+                    verified_anchor: anchor,
+                },
+            ),
+        ]
+        .into(),
+    };
+    let vote = |device, key: &SigningKey| -> Result<_, Error> {
+        Ok(SuccessionVote {
+            device,
+            statement: Signed::sign(statement.clone(), key)?,
+        })
+    };
+    let mut view = SequencerView::new(space(), Generation(1), BrokerId([1; 32]));
+    let other = vote(d(2), &message.recipient)?;
+    let fenced = refused(
+        view.succeed(
+            &statement,
+            &[vote(d(1), &message.sender)?, other.clone()],
+            &policy,
+        ),
+        Outcome::PolicyDenied,
+    );
+    let votes = vec![vote(d(1), &rotated)?, other];
+    view.succeed(
+        &statement,
+        &rtk_delivery::decode_succession(&rtk_codec::to_vec(&votes)?)?,
+        &policy,
+    )?;
+    let mut restored = BurnFeed::resume(rtk_codec::from_slice(&rtk_codec::to_vec(feed)?)?)?;
+    let mut regressed = head.clone();
+    regressed.journal.position = 0;
+    let missing = refused(
+        restored.finish_sync(
+            &Signed::sign(regressed, &successor)?,
+            &successor.verifying_key(),
+            head.at,
+        ),
+        Outcome::PolicyInputStale,
+    );
+    let blocked = !restored.catch_up_ready();
+    restored.finish_sync(
+        &Signed::sign(head.clone(), &successor)?,
+        &successor.verifying_key(),
+        head.at,
+    )?;
+    Ok(fenced
+        && view.anchor() == Some(anchor)
+        && view.accepts(statement.new_broker, statement.generation)
+        && missing
+        && blocked
+        && restored.catch_up_ready()
+        && restored.notice(&target).is_some())
 }
