@@ -78,6 +78,29 @@ pub fn prepare(directory: &Path, anchor: TrustAnchor, port: u16) -> Result<()> {
 /// Record the local enrollment in the broker's real KT store before its serving process
 /// starts. This uses the broker's authority API, including its ordinary startup/restore checks.
 pub async fn provision_identity(directory: &Path, identity: &crate::Identity) -> Result<()> {
+    provision(directory, identity, Vec::new()).await
+}
+
+/// Preserve the authority's confirmation for agents approved by an external device (§4.2).
+pub async fn provision_endpoint(directory: &Path, endpoint: &crate::Endpoint) -> Result<()> {
+    let identity = endpoint.identity().await?;
+    let certificate = &identity.certificate.statement;
+    let mut attributes = Vec::new();
+    if matches!(certificate.admitted_by, rtk_proto::Admitter::Device(id) if id != certificate.device)
+    {
+        let facts = endpoint.identity_facts(certificate.principal).await?;
+        if let Some(proof) = facts.sponsored_admission() {
+            attributes.push(rtk_kt::KtAttribute::SponsoredAdmission(proof.clone()));
+        }
+    }
+    provision(directory, &identity, attributes).await
+}
+
+async fn provision(
+    directory: &Path,
+    identity: &crate::Identity,
+    attributes: Vec<rtk_kt::KtAttribute>,
+) -> Result<()> {
     // Bootstrap is not an identity-authority update. In particular, restarting an endpoint
     // must not replace a device set that may have acquired other devices or revocations.
     let enrollment = directory.join("enrollment.rce");
@@ -110,7 +133,7 @@ pub async fn provision_identity(directory: &Path, identity: &crate::Identity) ->
                 custodian_keys: vec![],
                 credentials: vec![identity.credential.statement.clone()],
                 controller_set: identity.credential.statement.controller_set.clone(),
-                attributes: vec![],
+                attributes,
             },
             clock.now(),
         )

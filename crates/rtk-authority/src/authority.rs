@@ -1016,6 +1016,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                     self.config.org,
                     plan.kind,
                     signer,
+                    result.credential.statement.issued_at,
                     first,
                 )?)
                 .await?;

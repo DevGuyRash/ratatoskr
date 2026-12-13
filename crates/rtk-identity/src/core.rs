@@ -254,20 +254,29 @@ impl DeviceSet {
         kind: PrincipalKind,
         recovery_key: Option<VerifyingKey>,
     ) -> Result<Self, IdentityError> {
-        authority.verify(root, now)?;
+        // The approval is historical. The caller verifies the live principal
+        // credential independently, including its current expiration and standing.
+        authority.verify(root, admission.statement.confirmed_at)?;
         let proof = admission
             .verify(&authority.key)
             .map_err(|_| IdentityError::SignatureInvalid)?;
         let cert = &signed.statement;
         if !matches!(kind, PrincipalKind::Agent | PrincipalKind::Service)
             || !matches!(cert.admitted_by, Admitter::Device(id) if id != cert.device)
-            || cert.issued_at > now
+            || cert.issued_at > proof.confirmed_at
+            || proof.confirmed_at > now
             || proof.signer == cert.device_key
         {
             return Err(IdentityError::NotAdmitted);
         }
-        let expected = rtk_proto::SponsoredAdmission::new(root.org(), kind, proof.signer, &signed)
-            .map_err(|_| IdentityError::SignatureInvalid)?;
+        let expected = rtk_proto::SponsoredAdmission::new(
+            root.org(),
+            kind,
+            proof.signer,
+            proof.confirmed_at,
+            &signed,
+        )
+        .map_err(|_| IdentityError::SignatureInvalid)?;
         if proof != &expected {
             return Err(IdentityError::NotAdmitted);
         }

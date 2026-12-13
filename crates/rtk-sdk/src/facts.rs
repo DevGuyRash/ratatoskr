@@ -170,6 +170,21 @@ impl PrincipalFacts {
         self.credential.statement.principal_id
     }
 
+    pub(crate) fn sponsored_admission(&self) -> Option<&Signed<rtk_proto::SponsoredAdmission>> {
+        let first = self.chain.first()?;
+        self.kt
+            .iter()
+            .filter(|proof| {
+                proof.lookup.identifier == rtk_kt::LookupIdentifier::Principal(self.principal())
+                    && proof
+                        .lookup
+                        .entry
+                        .devices
+                        .contains(&first.certificate.statement)
+            })
+            .find_map(|proof| proof.lookup.entry.sponsored_admission())
+    }
+
     /// Rebuild the authenticated device set, verifying every signature in the chain.
     pub(crate) fn device_set_with_trust(
         &self,
@@ -234,17 +249,7 @@ impl PrincipalFacts {
         {
             let trust = trust.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
             let admission = self
-                .kt
-                .iter()
-                .filter(|proof| {
-                    proof.lookup.identifier == rtk_kt::LookupIdentifier::Principal(self.principal())
-                        && proof
-                            .lookup
-                            .entry
-                            .devices
-                            .contains(&first.certificate.statement)
-                })
-                .find_map(|proof| proof.lookup.entry.sponsored_admission())
+                .sponsored_admission()
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
             if admission.statement.signer != first.signer {
                 return Err(Outcome::NotAdmitted.into());
@@ -508,7 +513,6 @@ pub(crate) fn record(
     }
     let credential =
         crate::trust::verify_credential(tx, trust, &facts.credential, &facts.authority, now)?;
-    facts.device_set_with_trust(now, trust)?;
     for proof in &facts.kt {
         if proof.checkpoint.head().origin != trust.kt.origin
             || proof.checkpoint.head() != &proof.lookup.head
@@ -520,6 +524,9 @@ pub(crate) fn record(
         if entry.principal != credential.principal_id {
             return Err(SdkError::Outcome(Outcome::NotAdmitted));
         }
+    }
+    facts.device_set_with_trust(now, trust)?;
+    for proof in &facts.kt {
         if let Some((left, right)) =
             crate::verification::kt_conflict(tx, &trust.kt, &proof.checkpoint, now)?
         {

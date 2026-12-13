@@ -182,6 +182,7 @@ fn sponsored_enrollment_binds_the_signed_first_device_without_admitting_its_spon
             org,
             PrincipalKind::Agent,
             sponsor.verifying_key(),
+            now,
             &first,
         )
         .unwrap(),
@@ -195,8 +196,17 @@ fn sponsored_enrollment_binds_the_signed_first_device_without_admitting_its_spon
     assert_eq!(set.active_devices().collect::<Vec<_>>(), vec![device]);
     assert!(set.device(approver).is_none());
     assert!(start(first.clone(), PrincipalKind::Human, now).is_err());
+    // An agent approval cannot be relabeled as a service approval.
     assert!(start(first.clone(), PrincipalKind::Service, now).is_err());
-    assert!(start(first.clone(), PrincipalKind::Agent, authority.expiry).is_err());
+    assert!(
+        start(
+            first.clone(),
+            PrincipalKind::Agent,
+            Timestamp::from_millis(9)
+        )
+        .is_err()
+    );
+    assert!(start(first.clone(), PrincipalKind::Agent, authority.expiry).is_ok());
     let mut another = first.statement;
     another.device = DeviceId::from_bytes([34; 16]);
     another.device_key = SigningKey::generate(&mut rng, KeyClass::Device).verifying_key();

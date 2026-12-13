@@ -173,12 +173,9 @@ pub async fn provision_broker(
     rtk_sdk::local_broker::prepare(&directory, runtime.broker_anchor().await.unwrap(), port)
         .unwrap();
     drop(listener);
-    rtk_sdk::local_broker::provision_identity(
-        &directory,
-        &runtime.endpoint().identity().await.unwrap(),
-    )
-    .await
-    .unwrap();
+    rtk_sdk::local_broker::provision_endpoint(&directory, runtime.endpoint())
+        .await
+        .unwrap();
     let ca = std::fs::read(directory.join("tls.der")).unwrap();
     let tls = rtk_net::tls::TlsIdentity::from_pkcs8(
         vec![ca.clone().into()],

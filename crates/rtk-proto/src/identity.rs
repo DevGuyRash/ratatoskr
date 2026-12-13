@@ -61,6 +61,7 @@ pub struct SponsoredAdmission {
     pub org: OrgId,
     pub kind: PrincipalKind,
     pub signer: VerifyingKey,
+    pub confirmed_at: Timestamp,
     pub certificate_digest: [u8; 32],
 }
 
@@ -70,6 +71,7 @@ impl SponsoredAdmission {
         org: OrgId,
         kind: PrincipalKind,
         signer: VerifyingKey,
+        confirmed_at: Timestamp,
         certificate: &crate::Signed<DeviceCertificate>,
     ) -> Result<Self, ProtoError> {
         certificate.verify(&signer)?;
@@ -77,6 +79,7 @@ impl SponsoredAdmission {
             org,
             kind,
             signer,
+            confirmed_at,
             certificate_digest: tagged_digest(
                 "ratatoskr.authority.device-certificate",
                 certificate,

@@ -235,6 +235,31 @@ async fn tickets_enroll_a_human_and_an_agent_once_and_publish_both_in_kt() {
     daemon.stop().await;
 }
 
+async fn enrollment_proof(daemon: &Daemon, agent: rtk_types::PrincipalId) -> rtk_sdk::KtProof {
+    let AuthorityResponse::Lookup(lookup) = daemon
+        .call(AuthorityRequest::Lookup(
+            rtk_kt::LookupIdentifier::Principal(agent),
+        ))
+        .await
+        .unwrap()
+        .0
+    else {
+        panic!("agent lookup");
+    };
+    let rtk_kt::LookupResult::Found(found) = *lookup else {
+        panic!("admission persisted")
+    };
+    let AuthorityResponse::Checkpoint(Some(note)) =
+        daemon.call(AuthorityRequest::Checkpoint).await.unwrap().0
+    else {
+        panic!("signed checkpoint")
+    };
+    rtk_sdk::KtProof {
+        lookup: *found,
+        checkpoint: *note,
+    }
+}
+
 async fn enrollment_endpoint(
     org: &mut Org,
     state: &std::path::Path,
@@ -303,7 +328,7 @@ async fn device_code_enrollment_needs_a_human_ceremony_on_a_separate_device() {
     let bearer = EnrollmentBearer::from_bytes(&secret).unwrap();
     use rtk_crypto::KeyStore;
     let state = tempfile::tempdir().unwrap();
-    let (endpoint, keys, _) = enrollment_endpoint(&mut org, state.path()).await;
+    let (endpoint, keys, release) = enrollment_endpoint(&mut org, state.path()).await;
     let device = endpoint.device();
     let key = keys.signing_key(rtk_sdk::DEVICE_KEY).unwrap().unwrap();
     let proof = endpoint
@@ -433,36 +458,52 @@ async fn device_code_enrollment_needs_a_human_ceremony_on_a_separate_device() {
     assert!(daemon.call(approve()).await.is_err());
     daemon.stop().await;
     let daemon = Daemon::start(org.state.path()).await;
-    let AuthorityResponse::Lookup(lookup) = daemon
-        .call(AuthorityRequest::Lookup(
-            rtk_kt::LookupIdentifier::Principal(agent),
-        ))
+    let issue = org.command(rtk_authority::HandleAction::Issue {
+        principal: agent,
+        handle: "headless@roles.invalid".into(),
+    });
+    daemon
+        .call(AuthorityRequest::ManageHandle(issue))
         .await
-        .unwrap()
-        .0
-    else {
-        panic!("agent lookup");
-    };
-    let rtk_kt::LookupResult::Found(found) = *lookup else {
-        panic!("admission persisted")
-    };
-    let AuthorityResponse::Checkpoint(Some(note)) =
-        daemon.call(AuthorityRequest::Checkpoint).await.unwrap().0
-    else {
-        panic!("signed checkpoint")
-    };
-    let evidence = rtk_sdk::KtProof {
-        lookup: *found,
-        checkpoint: *note,
-    };
+        .unwrap();
+    let evidence = enrollment_proof(&daemon, agent).await;
+    assert!(
+        evidence
+            .lookup
+            .entry
+            .attributes
+            .iter()
+            .any(|attribute| matches!(attribute, rtk_kt::KtAttribute::Handle(_)))
+    );
+    assert!(evidence.lookup.entry.sponsored_admission().is_some());
+    let authority = org.configuration.organization.statement.authority.clone();
     let install = |proof| {
         endpoint.install_sponsored_identity(
             polled.certificate.clone(),
             polled.credential.clone(),
-            org.configuration.organization.statement.authority.clone(),
+            authority.clone(),
             proof,
         )
     };
+    // Issuing a handle replaced the credential. The old credential must not
+    // install until KT again publishes that exact identity after retirement.
+    assert_eq!(
+        install(evidence).await.unwrap_err().outcome(),
+        Outcome::NotAdmitted
+    );
+    let retire = org.command(rtk_authority::HandleAction::Retire { principal: agent });
+    daemon
+        .call(AuthorityRequest::ManageHandle(retire))
+        .await
+        .unwrap();
+    let evidence = enrollment_proof(&daemon, agent).await;
+    assert!(
+        evidence
+            .lookup
+            .entry
+            .credentials
+            .contains(&polled.credential.statement)
+    );
     let mut omitted = evidence.clone();
     omitted.lookup.entry.attributes.clear();
     assert_eq!(
@@ -489,6 +530,24 @@ async fn device_code_enrollment_needs_a_human_ceremony_on_a_separate_device() {
             .device,
         device
     );
+    let runtime = rtkd_core::endpoint::EndpointRuntime::from_endpoint(
+        endpoint,
+        release,
+        org.configuration.root,
+        state.path().to_owned(),
+        None,
+    )
+    .await
+    .unwrap();
+    let (url, broker) = api::provision_broker(&state, &runtime).await;
+    runtime.start_remote_broker(&url).await.unwrap();
+    assert!(matches!(
+        runtime.broker_status().await,
+        Some(rtk_sdk::ClientStatus::Connected { .. })
+    ));
+    runtime.stop_monitoring().await;
+    drop(runtime);
+    broker.shutdown().await;
     daemon.stop().await;
 }
 
@@ -2223,13 +2282,14 @@ async fn a_parent_issues_a_single_use_ticket_for_its_agent_with_its_own_device()
     // A ticket request names its nonce once.
     assert!(daemon.call(request(&parent.device_key, 1)).await.is_err());
 
-    let device = DeviceId::from_bytes([6; 16]);
-    let key = rtk_crypto::SigningKey::generate(&mut org.rng, rtk_crypto::KeyClass::Device);
+    let state = tempfile::tempdir().unwrap();
+    let (endpoint, _, _) = enrollment_endpoint(&mut org, state.path()).await;
+    let device = endpoint.device();
     let certificate = Signed::sign(
         DeviceCertificate {
             device,
             principal: plan.principal,
-            device_key: key.verifying_key(),
+            device_key: endpoint.device_key(),
             client_class: plan.client_class,
             key_custody: plan.key_custody.clone(),
             admitted_by: Admitter::Device(parent.device),
@@ -2238,7 +2298,9 @@ async fn a_parent_issues_a_single_use_ticket_for_its_agent_with_its_own_device()
         &parent.device_key,
     )
     .unwrap();
-    let proof = EnrollmentProof::sign(&ticket, &bearer.token().unwrap(), device, &key).unwrap();
+    let proof = endpoint
+        .enrollment_proof(&ticket, &bearer.token().unwrap())
+        .unwrap();
     let redeem = AuthorityRequest::Enroll {
         ticket: ticket.id,
         proof,
@@ -2256,13 +2318,26 @@ async fn a_parent_issues_a_single_use_ticket_for_its_agent_with_its_own_device()
     );
     assert_eq!(
         org.kt_devices(&daemon, plan.principal).await,
-        vec![agent.certificate.statement]
+        vec![agent.certificate.statement.clone()]
     );
     assert!(
         daemon
             .call_with(redeem, Some(bearer.as_bytes()))
             .await
             .is_err()
+    );
+    endpoint
+        .install_sponsored_identity(
+            agent.certificate,
+            agent.credential,
+            org.configuration.organization.statement.authority.clone(),
+            enrollment_proof(&daemon, plan.principal).await,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        endpoint.identity().await.unwrap().certificate_signer,
+        parent.device_key.verifying_key()
     );
     daemon.stop().await;
 }

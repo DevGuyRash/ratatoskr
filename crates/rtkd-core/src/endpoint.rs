@@ -654,7 +654,7 @@ impl EndpointRuntime {
             port,
         )
         .map_err(|error| assembly(error, "embedded broker provisioning"))?;
-        rtk_sdk::local_broker::provision_identity(&directory, &identity)
+        rtk_sdk::local_broker::provision_endpoint(&directory, &self.endpoint)
             .await
             .map_err(|error| assembly(error, "embedded broker identity"))?;
         let connector =

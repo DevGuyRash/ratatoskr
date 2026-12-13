@@ -639,6 +639,7 @@ async fn device_authentication(env: Env) {
         env.org.id,
         agent.credential.statement.kind,
         laptop_key.verifying_key(),
+        agent.credential.statement.issued_at,
         &agent.certificate,
     )
     .unwrap();
@@ -654,9 +655,25 @@ async fn device_authentication(env: Env) {
             .err(),
         Some(Outcome::NotAdmitted)
     );
-    entry.attributes = vec![rtk_kt::KtAttribute::SponsoredAdmission(
-        env.org.sign_as_authority(confirmation),
-    )];
+    let mut changed = confirmation.clone();
+    changed.certificate_digest[0] ^= 1;
+    let approved = rtk_kt::KtAttribute::SponsoredAdmission(env.org.sign_as_authority(confirmation));
+    for invalid in [
+        vec![rtk_kt::KtAttribute::SponsoredAdmission(
+            env.org.sign_as_authority(changed),
+        )],
+        vec![approved.clone(), approved.clone()],
+    ] {
+        entry.attributes = invalid;
+        broker.running.kt_append(identifier.clone(), entry.clone());
+        assert_eq!(
+            Client::establish(broker.addr, &env.ca, &agent, Binding::Exporter)
+                .await
+                .err(),
+            Some(Outcome::NotAdmitted)
+        );
+    }
+    entry.attributes = vec![approved];
     broker.running.kt_append(identifier, entry);
     Client::connect(broker.addr, &env.ca, &agent)
         .await
