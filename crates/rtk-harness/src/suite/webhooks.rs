@@ -187,7 +187,7 @@ pub(super) async fn run(
     let trusted = [TrustedKey::Ed25519(pin)];
     let unrelated = [TrustedKey::Ed25519(current_pin)];
     results.entry("H-ADV-4").or_default().push(check(
-        "acting on a signed activity ping alone trusts the broker's assertion",
+        crate::coverage::PING_PIN,
         verify_ping(&trusted).await?.webhook_id == ping.id().as_str()
             && refused(verify_ping(&unrelated).await, Outcome::SignatureInvalid),
     ));

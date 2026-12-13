@@ -270,7 +270,7 @@ fn reader_policy(
     Ok(())
 }
 
-fn gateway_declaration() -> GatewayDeclaration {
+pub(in crate::suite) fn gateway_declaration() -> GatewayDeclaration {
     GatewayDeclaration {
         operator: Some("operator".into()),
         infrastructure: Some("operator infrastructure".into()),

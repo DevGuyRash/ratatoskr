@@ -5,6 +5,7 @@ mod approvals;
 mod authority;
 mod bridge;
 mod controllers;
+mod exports;
 mod external_binding;
 mod links;
 mod membership;
@@ -17,6 +18,7 @@ mod recovery;
 mod relay;
 mod retention;
 mod secrecy;
+mod spending;
 mod surfaces;
 mod swap;
 mod trust;
@@ -544,6 +546,16 @@ pub(crate) fn run(seed: u64) -> Result<Results, Error> {
                 )
                 .map_err(|_| Error::Worker)?,
             );
+            Box::pin(links::run(
+                &mut results,
+                &mut rng,
+                &device_key,
+                &broker_key,
+                now,
+                pool.clone(),
+                &notice,
+            ))
+            .await?;
             offline::run(
                 &mut results,
                 &mut rng,
@@ -555,8 +567,7 @@ pub(crate) fn run(seed: u64) -> Result<Results, Error> {
             )
             .await?;
             recovery::storage(&mut results).await?;
-            webhooks::run(&mut results, &mut rng, &device_key, now, &pool).await?;
-            links::run(&mut results, &mut rng, &device_key, &broker_key, now, pool).await
+            webhooks::run(&mut results, &mut rng, &device_key, now, &pool).await
         })?;
     external_binding::run(&mut results, &mut rng)?;
     Ok(results)

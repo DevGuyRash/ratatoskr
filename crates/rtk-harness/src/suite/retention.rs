@@ -275,53 +275,100 @@ pub(super) fn compare_winners(
             at: now.saturating_add(DurationMs::from_hours(1)),
         },
     )?;
-    let mut checkpoint = |device,
-                          key: &SigningKey,
-                          winner: &rtk_secrets::budget::WonReservation|
-     -> Result<Signed<Checkpoint>, Error> {
-        let body = SealedBody::new(
-            Payload::State(RegisterWrite {
-                register: "spend".into(),
-                value: rtk_codec::to_vec(winner)?,
-                if_seq: None,
-            }),
-            FrankingKey::generate(rng),
-        );
-        let mut h = f.header.statement.clone();
-        h.kind = Kind::State;
-        h.sender_device = device;
-        h.wake_requested = WakeLevel::None;
-        h.wake_targets.clear();
-        h.content_commitment =
-            rtk_crypto::commit(&body.franking_key, &h.commitment_input()?, &body.encode()?);
-        let header = Signed::sign(h, key)?;
-        let mut annotation = f.annotation.statement.clone();
-        annotation.header_digest = header.digest()?;
-        annotation.wake_granted = WakeLevel::None;
-        let annotation = Signed::sign(annotation, &f.broker)?;
-        let mut chain = SenderChain::new(space(), device);
-        chain.append(
-            SequencedHeader {
-                header: &header,
-                annotation: &annotation,
-            },
-            &f.devices,
-            &f.broker_key,
-        )?;
-        Ok(Signed::sign(
-            Checkpoint {
-                space: space(),
-                position: Seq(1),
-                chain_heads: vec![chain.head()],
-                epoch: 1,
-                epoch_authenticator: [4; 32],
-                signer: device,
-            },
-            key,
-        )?)
+    let mut checkpoint =
+        |device,
+         key: &SigningKey,
+         winner: &rtk_secrets::budget::WonReservation|
+         -> Result<(Signed<Checkpoint>, SignedAnnotation, RegisterWrite), Error> {
+            let body = SealedBody::new(
+                Payload::State(RegisterWrite {
+                    register: "spend".into(),
+                    value: rtk_codec::to_vec(winner)?,
+                    if_seq: None,
+                }),
+                FrankingKey::generate(rng),
+            );
+            let mut h = f.header.statement.clone();
+            let (bucket, plaintext) = body.to_plaintext(&[])?;
+            h.size_bucket = bucket;
+            h.kind = Kind::State;
+            h.sender_device = device;
+            h.wake_requested = WakeLevel::None;
+            h.wake_targets.clear();
+            h.content_commitment =
+                rtk_crypto::commit(&body.franking_key, &h.commitment_input()?, &body.encode()?);
+            let header = Signed::sign(h, key)?;
+            let mut annotation = f.annotation.statement.clone();
+            annotation.header_digest = header.digest()?;
+            annotation.wake_granted = WakeLevel::None;
+            let annotation = Signed::sign(annotation, &f.broker)?;
+            let mut chain = SenderChain::new(space(), device);
+            chain.append(
+                SequencedHeader {
+                    header: &header,
+                    annotation: &annotation,
+                },
+                &f.devices,
+                &f.broker_key,
+            )?;
+            let signed = UnvalidatedMessage::new(annotation.clone(), header.clone(), vec![]);
+            let opened = signed.open(
+                &f.broker_key,
+                &key.verifying_key(),
+                &header.aad()?,
+                &plaintext,
+            )?;
+            let Payload::State(write) = &opened.body().payload else {
+                return Err(Error::Malformed);
+            };
+            Ok((
+                Signed::sign(
+                    Checkpoint {
+                        space: space(),
+                        position: Seq(1),
+                        chain_heads: vec![chain.head()],
+                        epoch: 1,
+                        epoch_authenticator: [4; 32],
+                        signer: device,
+                    },
+                    key,
+                )?,
+                annotation,
+                write.clone(),
+            ))
+        };
+    let (a, left, initial) = checkpoint(d(1), &f.sender, &first)?;
+    let (b, right, conflict) = checkpoint(d(2), &f.recipient, &second)?;
+    let mut register = rtk_delivery::Register::new("spend");
+    let version = register.apply(left.statement.seq, initial, Ok(()))?;
+    let expected = rtk_codec::to_vec(&first)?;
+    let fenced = refused(
+        register.apply(right.statement.seq, conflict, Ok(())),
+        Outcome::CasConflict,
+    ) && register
+        .current()
+        .is_some_and(|current| current.value == version.value && current.value == expected);
+    use rtk_kt::{
+        ContradictionEvidence, VerificationState, gate_send, record_contradiction, refresh_state,
     };
-    let a = checkpoint(d(1), &f.sender, &first)?;
-    let b = checkpoint(d(2), &f.recipient, &second)?;
+    let max_age = DurationMs::from_secs(1);
+    let late = now.saturating_add(DurationMs::from_secs(2));
+    let mut state = VerificationState::Verified { at: now };
+    let verified = gate_send(&state, now, Some(max_age)).is_ok()
+        && refused(
+            gate_send(&VerificationState::Unchecked, now, Some(max_age)),
+            Outcome::PolicyDenied,
+        )
+        && matches!(
+            refresh_state(&state, late, max_age),
+            VerificationState::Stale { .. }
+        );
+    let fork = ContradictionEvidence::broker_sequences(&left, &right, &f.broker_key)?;
+    record_contradiction(&mut state, fork);
+    let closed = matches!(
+        gate_send(&refresh_state(&state, late, max_age), late, None),
+        Err(rtk_kt::KtError::Contradicted)
+    );
     let same = Signed::sign(
         Checkpoint {
             signer: d(2),
@@ -336,7 +383,10 @@ pub(super) fn compare_winners(
         matches!(
             compare_checkpoints(&a, &b, &f.devices),
             Err(rtk_retention::Error::Contradicted(_))
-        ) && audit.observe(second.stamp()).is_err()
+        ) && verified
+            && closed
+            && fenced
+            && audit.observe(second.stamp()).is_err()
             && audit.contradicted(),
     ))
 }
@@ -769,6 +819,66 @@ fn tier_c(f: &Message, results: &mut Results, rng: &mut SeededRng) -> Result<(),
         ],
     );
     Ok(())
+}
+
+/// A signed text message from the member admitted by the paired-space fixture (§6.4).
+pub(super) fn export_source(
+    rng: &mut SeededRng,
+    now: Timestamp,
+    sender: &SigningKey,
+    cert: &DeviceCertificate,
+) -> Result<Opened, Error> {
+    let mut f = Message::new(
+        rng,
+        now,
+        BurnTrigger::AtTime {
+            at: now.saturating_add(DurationMs::from_days(1)),
+        },
+    )?;
+    f.body.derivative_policy = DerivativePolicy {
+        snapshot: DerivativeValue::Allow,
+        cross_post: DerivativeValue::Allow,
+        bridge_platforms: ["slack".into()].into(),
+        ..Default::default()
+    };
+    let (bucket, plaintext) = f.body.to_plaintext(&[])?;
+    let mut header = f.header.statement;
+    header.sender_device = cert.device;
+    header.wake_targets = [p(1)].into();
+    header.size_bucket = bucket;
+    header.content_commitment = rtk_crypto::commit(
+        &f.body.franking_key,
+        &header.commitment_input()?,
+        &f.body.encode()?,
+    );
+    let header = Signed::sign(header, sender)?;
+    let annotation = Signed::sign(
+        DeliveryAnnotation {
+            header_digest: header.digest()?,
+            ..f.annotation.statement
+        },
+        &f.broker,
+    )?;
+    let open = |aad: &[u8], key: &VerifyingKey| {
+        UnvalidatedMessage::new(annotation.clone(), header.clone(), vec![]).open(
+            &f.broker_key,
+            key,
+            aad,
+            &plaintext,
+        )
+    };
+    let aad = header.aad()?;
+    if open(&[], &cert.device_key).is_ok()
+        || !refused(
+            open(&aad, &f.sender.verifying_key()),
+            Outcome::SignatureInvalid,
+        )
+    {
+        return Err(Error::Malformed);
+    }
+    let opened = open(&aad, &cert.device_key)?;
+    HeaderHonest::check(&opened, None, false)?;
+    Ok(opened)
 }
 
 pub(super) fn request_header(rng: &mut SeededRng, now: Timestamp) -> Result<PublicHeader, Error> {

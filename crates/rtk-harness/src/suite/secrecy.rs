@@ -28,6 +28,7 @@ pub(super) fn projections(
         rtk_crypto::FrankingKey::generate(rng),
     );
     let view = rtk_sdk::SealedBodyView::of(&body, None, None);
+    let projected_kind = view.payload.kind();
     let Payload::Secret(projected) = view.payload else {
         return Err(Error::Malformed);
     };
@@ -151,24 +152,19 @@ pub(super) fn projections(
         canary.scan(&rtk_codec::to_vec(&report)?).is_ok()
             && report.secret.is_some_and(|r| r.requested.handle == id),
     ));
-    let link = rtk_policy::LinkRequest {
-        level: rtk_types::LinkLevel::L1,
-        reader: rtk_types::ReachClass::R3,
-        contains_secret: matches!(body.payload, Payload::Secret(_)),
-        now,
-        expiry: Some(deadline),
-        author_allows: true,
-        ..Default::default()
-    };
-    checks.push(check(
-        "link snapshot refuses secret content before encryption",
-        matches!(
-            rtk_policy::evaluate_link(&rtk_policy::OperationRegistry::core(), &link),
-            Err(rtk_policy::PolicyError::LinkForbidden(
-                rtk_policy::LinkForbiddenReason::SecretSnapshot
-            ))
-        ),
-    ));
+    for level in [
+        rtk_types::LinkLevel::L1,
+        rtk_types::LinkLevel::L2,
+        rtk_types::LinkLevel::L3,
+    ] {
+        checks.push(check(
+            &format!("projected secret cannot enter {level} snapshot"),
+            projected.handle.id() == id
+                && projected.envelopes.is_empty()
+                && projected.policy.is_empty()
+                && snapshot_blocked(projected_kind.clone(), level, now)?,
+        ));
+    }
     let log = format!("{projected:?}");
     checks.push(check(
         "projected diagnostics omit value and policy",
@@ -549,6 +545,9 @@ pub(super) fn pass_through(
             release: ReleaseId([2; 16]),
             gate_minted_lifetime: rtk_types::defaults::GATE_MINTED_AUTHORITY_LIFETIME,
         };
+        if form == HttpHeader {
+            super::spending::run(checks, rng, used, &test, &passport, &ctx, &ledger)?;
+        }
         let admission = state.admit(&verify(used)?, &passport, &ctx, &mut ledger, used)?;
         checks.push(check(
             &format!(
@@ -586,4 +585,36 @@ pub(super) fn pass_through(
         ));
     }
     Ok(())
+}
+
+fn snapshot_blocked(
+    kind: rtk_types::Kind,
+    level: rtk_types::LinkLevel,
+    now: Timestamp,
+) -> Result<bool, Error> {
+    use rtk_policy::{
+        LinkForbiddenReason, LinkRequest, LinkVerdict, OperationRegistry, PolicyError,
+        evaluate_link,
+    };
+    let registry = OperationRegistry::core();
+    let mut link = LinkRequest {
+        level,
+        reader: rtk_types::ReachClass::R2,
+        now,
+        author_allows: true,
+        expiry: Some(now.saturating_add(DurationMs::from_hours(1))),
+        gateway: (level == rtk_types::LinkLevel::L3).then(super::links::reach::gateway_declaration),
+        ..Default::default()
+    };
+    let control = evaluate_link(&registry, &link)?;
+    link.contains_secret = kind == rtk_types::Kind::Secret;
+    Ok(matches!(
+        control.verdict,
+        LinkVerdict::SafeOnOpeningPath | LinkVerdict::LabeledDowngrade(_)
+    ) && matches!(
+        evaluate_link(&registry, &link),
+        Err(PolicyError::LinkForbidden(
+            LinkForbiddenReason::SecretSnapshot
+        ))
+    ))
 }

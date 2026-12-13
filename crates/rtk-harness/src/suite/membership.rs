@@ -350,6 +350,7 @@ pub(super) fn run(
             let at_limit = validate_add_commit(&relaxed, &policy, now).is_ok();
             relaxed.kt_max_staleness = max_age.saturating_add(DurationMs::from_millis(1));
             let age = validate_add_commit(&relaxed, &policy, now);
+            super::exports::run(checks, &request, &policy, &member, rng, now)?;
             request.lock = denied;
             checks.push(check(
                 criterion,

@@ -110,6 +110,17 @@ pub struct CombinationRun {
     pub planned_rows: Vec<Configuration>,
     pub observed_capabilities: BTreeSet<CapabilityId>,
 }
+pub(crate) const SPEND_FORK: &str = "competing signed winners expose equivocation and stop sends while the register fences the repeated position";
+pub(crate) const S1_CARRY: &str =
+    "S1 can carry the sealed envelope but only its custodian opens it";
+pub(crate) const MAIL_EXPIRY: &str = "relay-sealed replies stop when the recipient binding expires";
+pub(crate) const EXTERNAL_ROLLBACK: &str =
+    "revoking an external controller removes its consent loosening from export decisions";
+pub(crate) const LOCATOR_BURN: &str = "current member sees only a tombstone after burn";
+pub(crate) const PING_PIN: &str =
+    "acting on a signed activity ping alone trusts the broker's assertion";
+pub(crate) const CACHED_BURN: &str =
+    "a cached shortener destination stops serving after burn without erasing browser copies";
 pub(crate) const RESTORED_GATEWAY: &str =
     "reopened gateway refuses revoked delegation and forbids secret snapshots";
 pub(crate) const ROTATED_BURN: &str =
@@ -159,16 +170,35 @@ pub(crate) const REFLECT_REDIRECT: &str =
 pub(crate) const DISCLOSURE_RESTORE: &str =
     "restored authority and attempt journals account for disclosure ledger";
 
+pub(crate) fn spend_check(
+    contained: bool,
+    class: rtk_types::CustodianClass,
+    budget: &str,
+) -> String {
+    let form = if contained { "contained" } else { "bound" };
+    format!(
+        "{form} {class} {budget} use projects only a handle and enforces the count and custody floor"
+    )
+}
+
 pub(crate) fn reader_check(level: rtk_types::LinkLevel, reader: rtk_types::ReachClass) -> String {
     format!(
         "{reader} {level} preflight and link preparation at and beyond the maximum creation lifetime"
     )
 }
 
+use rtk_types::{LinkLevel, ReachClass};
+pub(crate) const SNAPSHOTS: [(LinkLevel, ReachClass); 4] = [
+    (LinkLevel::L1, ReachClass::R2),
+    (LinkLevel::L2, ReachClass::R2),
+    (LinkLevel::L3, ReachClass::R1),
+    (LinkLevel::L3, ReachClass::R2),
+];
+
 /// Record only joint observations from a single execution. The manifest is unsigned
 /// input to the evidence publisher, never a release attestation.
 pub fn combination_report(build_hash: [u8; 32], seed: u64) -> Result<CombinationRun, Error> {
-    let configuration = "rtk-harness rehearsals with SQLite, simulated services and local fixtures. H-RCH-1/creation checks reader preflight and preparation including refusals. PostgreSQL unproven";
+    let configuration = "rtk-harness SQLite and simulated services. Admission, consent, link and S2 cases include gate refusals. Custody classes are declared. No native isolation or PostgreSQL claim";
     let manifest = EvidenceManifest::new(build_hash, configuration);
     let planned_rows = covering_array(&manifest.parameter_partitions)?;
     let schedule = FaultSchedule {
@@ -204,8 +234,45 @@ pub fn combination_report(build_hash: [u8; 32], seed: u64) -> Result<Combination
         .all(|criterion| case.criteria.get(*criterion) == Some(&true));
     // Each row is one joint observation. Even two observations in the same
     // scenario cannot establish the cross-product of their capabilities.
-    type Observation = (&'static str, &'static [(&'static str, &'static str)], bool);
-    let observations: &[Observation] = &[
+    type FixedObservation = (&'static str, &'static [(&'static str, &'static str)], bool);
+    let observations: &[FixedObservation] = &[
+        (
+            "H-ADV-1/winners",
+            &[
+                ("register", "default"),
+                ("secret.budget.sequenced", "sequenced"),
+                ("core.signature-binding", "default"),
+                ("core.verification-states", "default"),
+                ("core.typed-outcomes", "default"),
+            ],
+            observed("H-ADV-1", SPEND_FORK),
+        ),
+        (
+            "H-SEC-8/carry",
+            &[("secret.s1", "default"), ("core.typed-outcomes", "default")],
+            observed("H-SEC-8", S1_CARRY),
+        ),
+        (
+            "H-LNK-10/mail",
+            &[
+                ("bridge.email.relay-sealed.hp", "relay-sealed"),
+                ("core.typed-outcomes", "default"),
+            ],
+            observed("H-LNK-10", MAIL_EXPIRY),
+        ),
+        (
+            "H-RPL-7/locator",
+            &[("locator", "default"), ("core.typed-outcomes", "default")],
+            observed("H-RPL-7", LOCATOR_BURN),
+        ),
+        (
+            "H-ADV-4/ping",
+            &[
+                ("webhook.ping", "default"),
+                ("core.typed-outcomes", "default"),
+            ],
+            observed("H-ADV-4", PING_PIN),
+        ),
         (
             "canonical/PB3/after-append/evidence-lost",
             &[
@@ -376,7 +443,69 @@ pub fn combination_report(build_hash: [u8; 32], seed: u64) -> Result<Combination
     for &(source, names, passed) in observations {
         observe(source, names, passed)?;
     }
-    use rtk_types::{LinkLevel, ReachClass};
+    let typed = ("core.typed-outcomes", "default");
+    let gate = ("core.secret-handle-gate", "default");
+    let controller = ("controller.set", "default");
+    let signed = ("core.signature-binding", "default");
+    let consent = ("consent.manifest", "fresh");
+    for (lock, space) in [
+        ("direct", "space.direct"),
+        ("bridged-pair", "space.bridged-pair"),
+    ] {
+        for class in ["native", "host-trusting"] {
+            let base = format!("H-ADM-7/{lock}/{class}");
+            let admission = ("core.admission-validation", class);
+            let owner = (space, "default");
+            for age in ["fresh", "stale"] {
+                let case = format!("{base}/mirror/{age}");
+                observe(
+                    &case,
+                    &[
+                        owner,
+                        admission,
+                        signed,
+                        controller,
+                        typed,
+                        ("consent.manifest", age),
+                        ("consent.bridge-opt-in", age),
+                        ("core.security-bounds", "default"),
+                    ],
+                    observed("H-ADM-7", &case),
+                )?;
+            }
+            for (level, reader) in SNAPSHOTS {
+                let link = format!("link.{}", level.as_str().to_ascii_lowercase());
+                let reach = format!("reach.{}", reader.as_str().to_ascii_lowercase());
+                let case = format!("{base}/{level}/{reader}/fresh");
+                observe(
+                    &case,
+                    &[
+                        owner,
+                        admission,
+                        signed,
+                        controller,
+                        typed,
+                        consent,
+                        ("locator", "default"),
+                        (&link, level.as_str()),
+                        (&reach, reader.as_str()),
+                    ],
+                    observed("H-ADM-7", &case),
+                )?;
+            }
+        }
+    }
+    for level in [LinkLevel::L1, LinkLevel::L2, LinkLevel::L3] {
+        let link = format!("link.{}", level.as_str().to_ascii_lowercase());
+        observe(
+            &format!("H-SEC-11/{level}"),
+            &[(&link, level.as_str()), gate, typed],
+            observed(
+                "H-SEC-11",
+                &format!("projected secret cannot enter {level} snapshot"),
+            ),
+        )?;
+    }
     for level in [LinkLevel::L0, LinkLevel::L1, LinkLevel::L2, LinkLevel::L3] {
         let link = format!("link.{}", level.as_str().to_ascii_lowercase());
         for reader in [ReachClass::R0, ReachClass::R1, ReachClass::R2] {
@@ -392,11 +521,63 @@ pub fn combination_report(build_hash: [u8; 32], seed: u64) -> Result<Combination
             )?;
         }
     }
+    for (scenario, form) in [
+        ("H-SEC-3", "secret.s2.contained"),
+        ("H-SEC-5", "secret.s2.bound"),
+    ] {
+        use rtk_types::CustodianClass;
+        for class in [
+            CustodianClass::Sc1,
+            CustodianClass::Sc2,
+            CustodianClass::Sc3,
+        ] {
+            // The recipient check depends on private consent and custody. The
+            // admitted device and the lock do not participate in this decision.
+            let delivery = ["direct", "bridged-pair"].iter().all(|lock| {
+                ["native", "host-trusting"].iter().all(|client| {
+                    observed(
+                        "H-ADM-7",
+                        &format!("H-ADM-7/{lock}/{client}/delivery/{form}/{class}"),
+                    )
+                })
+            });
+            observe(
+                &format!("H-ADM-7/delivery/{form}/{class}"),
+                &[controller, consent, (form, class.as_str()), typed],
+                delivery,
+            )?;
+            let spend = |budget| {
+                observed(
+                    scenario,
+                    &spend_check(form == "secret.s2.contained", class, budget),
+                )
+            };
+            let source = format!("{scenario}/{form}/{class}");
+            let mode = (form, class.as_str());
+            if class == CustodianClass::Sc3 {
+                observe(
+                    &source,
+                    &[mode, typed, gate],
+                    spend("partitioned") && spend("sequenced"),
+                )?;
+            } else {
+                for budget in ["partitioned", "sequenced"] {
+                    let budget_id = format!("secret.budget.{budget}");
+                    observe(
+                        &format!("{source}/{budget}"),
+                        &[mode, typed, gate, (&budget_id, budget)],
+                        spend(budget),
+                    )?;
+                }
+            }
+        }
+    }
     for (group, passed) in [
         ("NG-01", observed("H-FED-1", ROTATED_BURN)),
         ("NG-03", observed("H-RACE-3", DELEGATE_RESUME)),
         ("NG-04", observed("H-FED-2", SWAP_EFFECT)),
         ("NG-05", observed("H-ADM-9", REMOTE_TRUST)),
+        ("NG-06", observed("H-LNK-2", CACHED_BURN)),
         ("NG-07", observed("H-EFF-7", WEBHOOK_RETRY)),
         ("NG-08", observed("H-FED-1", REMOTE_ANYCAST)),
         ("NG-09", observed("H-RPL-5", OFFLINE_REPLY)),
@@ -413,6 +594,7 @@ pub fn combination_report(build_hash: [u8; 32], seed: u64) -> Result<Combination
         ("NG-15", observed("H-RPL-15", BRIDGE_BURN)),
         ("NG-16", observed("H-LNK-9", DIRECT_NOTIFY)),
         ("NG-17", observed("H-FED-1", PAIR_RECOVERY)),
+        ("NG-18", observed("H-ADM-7", EXTERNAL_ROLLBACK)),
         (
             "NG-20",
             observed("H-ADM-8", FEDERATED_JOIN) && observed("H-ADM-9", REMOTE_TRUST),

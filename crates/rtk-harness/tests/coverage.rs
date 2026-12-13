@@ -28,7 +28,7 @@ fn covering_array_reaches_every_registered_parameter_pair_without_claiming_execu
     }
     assert_eq!(
         report.manifest.pairs.iter().filter(|p| p.covered).count(),
-        41
+        183
     );
     assert!(report.manifest.pairs.iter().any(|p| !p.covered));
     assert_eq!(report.manifest.groups.len(), NAMED_GROUPS.len());
@@ -42,168 +42,12 @@ fn covering_array_reaches_every_registered_parameter_pair_without_claiming_execu
             .map(|g| g.id.as_str())
             .collect::<Vec<_>>(),
         [
-            "NG-01", "NG-03", "NG-04", "NG-05", "NG-07", "NG-08", "NG-09", "NG-10", "NG-11",
-            "NG-12", "NG-13", "NG-14", "NG-15", "NG-16", "NG-17", "NG-20"
+            "NG-01", "NG-03", "NG-04", "NG-05", "NG-06", "NG-07", "NG-08", "NG-09", "NG-10",
+            "NG-11", "NG-12", "NG-13", "NG-14", "NG-15", "NG-16", "NG-17", "NG-18", "NG-20"
         ]
     );
-    assert_eq!(
-        report
-            .manifest
-            .pairs
-            .iter()
-            .filter(|p| p.covered)
-            .map(|p| (p.first.as_str(), p.second.as_str()))
-            .collect::<std::collections::BTreeSet<_>>(),
-        [
-            ("journal.authority.first", "journal.evidence"),
-            ("journal.authority.first", "secret.budget.partitioned"),
-            ("journal.evidence", "secret.budget.partitioned"),
-            ("bridge.notify.fixed", "space.direct"),
-            ("consent.bridge-opt-in", "core.security-bounds"),
-            ("consent.bridge-opt-in", "core.typed-outcomes"),
-            ("core.admission-validation", "core.security-bounds"),
-            ("core.admission-validation", "core.typed-outcomes"),
-            ("core.security-bounds", "core.typed-outcomes"),
-            ("core.security-bounds", "space.direct"),
-            ("core.security-bounds", "space.bridged-pair"),
-            ("core.typed-outcomes", "space.direct"),
-            ("core.typed-outcomes", "space.bridged-pair"),
-            ("core.admission-validation", "space.direct"),
-            ("core.admission-validation", "space.bridged-pair"),
-            ("secret.budget.partitioned", "secret.budget.sequenced"),
-            ("core.typed-outcomes", "link.l0"),
-            ("core.typed-outcomes", "link.l1"),
-            ("core.typed-outcomes", "link.l2"),
-            ("core.typed-outcomes", "link.l3"),
-            ("core.typed-outcomes", "reach.r0"),
-            ("core.typed-outcomes", "reach.r1"),
-            ("core.typed-outcomes", "reach.r2"),
-            ("link.l0", "reach.r0"),
-            ("link.l0", "reach.r1"),
-            ("link.l0", "reach.r2"),
-            ("link.l1", "reach.r0"),
-            ("link.l1", "reach.r1"),
-            ("link.l1", "reach.r2"),
-            ("link.l2", "reach.r0"),
-            ("link.l2", "reach.r1"),
-            ("link.l2", "reach.r2"),
-            ("link.l3", "reach.r0"),
-            ("link.l3", "reach.r1"),
-            ("link.l3", "reach.r2"),
-        ]
-        .into()
-    );
-    let admission: std::collections::BTreeSet<_> = report
-        .manifest
-        .pairs
-        .iter()
-        .filter(|pair| pair.covered && pair.first.as_str() == "core.admission-validation")
-        .map(|pair| {
-            (
-                pair.first_class.as_str(),
-                pair.second.as_str(),
-                pair.second_class.as_str(),
-            )
-        })
-        .collect();
-    assert_eq!(
-        admission,
-        [
-            ("native", "core.security-bounds", "default"),
-            ("native", "core.typed-outcomes", "default"),
-            ("host-trusting", "core.security-bounds", "default"),
-            ("host-trusting", "core.typed-outcomes", "default"),
-            ("native", "space.direct", "default"),
-            ("native", "space.bridged-pair", "default"),
-            ("host-trusting", "space.direct", "default"),
-            ("host-trusting", "space.bridged-pair", "default"),
-        ]
-        .into()
-    );
+    check_observations(&report.manifest);
     let records = &report.manifest.results;
-    let admissions = [
-        ("direct", "native"),
-        ("direct", "host-trusting"),
-        ("bridged-pair", "native"),
-        ("bridged-pair", "host-trusting"),
-    ];
-    for pair in report.manifest.pairs.iter().filter(|pair| pair.covered) {
-        let (first, second) = (&pair.first, &pair.second);
-        let sources: Vec<String> = match first.as_str() {
-            "core.typed-outcomes" if second.as_str().starts_with("link.") => ["R0", "R1", "R2"]
-                .map(|r| format!("H-RCH-1/creation/{}/{r}", pair.second_class))
-                .to_vec(),
-            "core.typed-outcomes" if second.as_str().starts_with("reach.") => {
-                ["L0", "L1", "L2", "L3"]
-                    .map(|l| format!("H-RCH-1/creation/{l}/{}", pair.second_class))
-                    .to_vec()
-            }
-            "consent.bridge-opt-in" => vec![format!("H-RPL-14/bridge/{}", pair.first_class)],
-            "core.admission-validation" | "core.security-bounds" | "core.typed-outcomes" => {
-                let mut sources = Vec::new();
-                for (space, client) in admissions {
-                    if first.as_str() == "core.admission-validation" && pair.first_class != client {
-                        continue;
-                    }
-                    if second
-                        .as_str()
-                        .strip_prefix("space.")
-                        .is_some_and(|lock| lock != space)
-                    {
-                        continue;
-                    }
-                    sources.push(format!("H-ADM-7/{space}/{client}"));
-                }
-                if first.as_str() == "core.security-bounds"
-                    && second.as_str() == "core.typed-outcomes"
-                {
-                    sources.extend([
-                        "H-RPL-14/bridge/fresh".into(),
-                        "H-RPL-14/bridge/stale".into(),
-                    ]);
-                }
-                sources
-            }
-            "bridge.notify.fixed" => vec!["H-LNK-9/NG-16".into()],
-            "secret.budget.partitioned" => vec!["H-SEC-8/NG-13".into()],
-            "link.l0" | "link.l1" | "link.l2" | "link.l3" => {
-                let (l, r) = (pair.first_class.as_str(), pair.second_class.as_str());
-                let mut sources = vec![format!("H-RCH-1/creation/{l}/{r}")];
-                if matches!((l, r), ("L0", "R0") | ("L1" | "L2", "R2") | ("L3", "R1")) {
-                    sources.push(format!("H-RCH-1/{l}"));
-                }
-                sources
-            }
-            _ => vec!["canonical/PB3/after-append/evidence-lost".into()],
-        };
-        let target = ResultTarget::Pair {
-            first: first.clone(),
-            first_class: pair.first_class.clone(),
-            second: second.clone(),
-            second_class: pair.second_class.clone(),
-        };
-        let mut actual: Vec<_> = records
-            .iter()
-            .filter(|r| r.run().target == target)
-            .map(|r| r.run().case.clone())
-            .collect();
-        let mut expected = Vec::new();
-        for source in sources {
-            let prefix = format!("combination/{source}/seed/17");
-            expected.push(format!("{prefix}/pair/{first}/{second}"));
-            for id in [first, second] {
-                assert!(
-                    records
-                        .iter()
-                        .any(|r| r.run().case == format!("{prefix}/capability/{id}")
-                            && r.run().target == ResultTarget::Capability(id.clone()))
-                );
-            }
-        }
-        actual.sort();
-        expected.sort();
-        assert_eq!(actual, expected);
-    }
     // A single failed link preparation invalidates the cell, even when
     // another reader of that level has a passing end-to-end record.
     let mut failed = records
@@ -231,7 +75,7 @@ fn covering_array_reaches_every_registered_parameter_pair_without_claiming_execu
             && p.second.as_str() == "reach.r2"
             && !p.covered)
     );
-    assert_eq!(manifest.pairs.iter().filter(|p| p.covered).count(), 40);
+    assert_eq!(manifest.pairs.iter().filter(|p| p.covered).count(), 182);
     assert!(report.manifest.signature.is_none());
     assert!(!report.observed_capabilities.is_empty());
     for id in &report.observed_capabilities {
@@ -249,6 +93,210 @@ fn covering_array_reaches_every_registered_parameter_pair_without_claiming_execu
         report.planned_rows
     );
 }
+type Axis<'a> = (&'a str, &'a str);
+
+// Independent list of the inputs that met in each fixture. An axis never
+// implies a combination with an input from a different fixture.
+fn expected_paths(mut row: impl FnMut(&str, &[Axis<'_>])) {
+    let outcome = ("core.typed-outcomes", "default");
+    let bounds = ("core.security-bounds", "default");
+    let signed = ("core.signature-binding", "default");
+    let handle = ("core.secret-handle-gate", "default");
+    let controllers = ("controller.set", "default");
+    let fresh = ("consent.manifest", "fresh");
+    let locator = ("locator", "default");
+    let partitioned = ("secret.budget.partitioned", "partitioned");
+    let sequenced = ("secret.budget.sequenced", "sequenced");
+    row(
+        "canonical/PB3/after-append/evidence-lost",
+        &[
+            ("journal.evidence", "default"),
+            ("journal.authority.first", "default"),
+            partitioned,
+        ],
+    );
+    row("H-SEC-8/NG-13", &[partitioned, sequenced]);
+    row("H-SEC-8/carry", &[("secret.s1", "default"), outcome]);
+    row(
+        "H-ADV-1/winners",
+        &[
+            ("register", "default"),
+            ("core.verification-states", "default"),
+            sequenced,
+            signed,
+            outcome,
+        ],
+    );
+    row("H-ADV-4/ping", &[("webhook.ping", "default"), outcome]);
+    row(
+        "H-LNK-9/NG-16",
+        &[
+            ("bridge.notify.fixed", "notify"),
+            ("space.direct", "default"),
+        ],
+    );
+    row(
+        "H-LNK-10/mail",
+        &[("bridge.email.relay-sealed.hp", "relay-sealed"), outcome],
+    );
+    row("H-RPL-7/locator", &[locator, outcome]);
+    let [l0, l1, l2, l3] = [
+        ("link.l0", "L0"),
+        ("link.l1", "L1"),
+        ("link.l2", "L2"),
+        ("link.l3", "L3"),
+    ];
+    let [r0, r1, r2] = [("reach.r0", "R0"), ("reach.r1", "R1"), ("reach.r2", "R2")];
+    for (link, reader) in [(l0, r0), (l1, r2), (l2, r2), (l3, r1)] {
+        row(&format!("H-RCH-1/{}", link.1), &[link, reader]);
+    }
+    for link in [l0, l1, l2, l3] {
+        for reader in [r0, r1, r2] {
+            row(
+                &format!("H-RCH-1/creation/{}/{}", link.1, reader.1),
+                &[link, reader, outcome],
+            );
+        }
+    }
+    for age in ["fresh", "stale"] {
+        row(
+            &format!("H-RPL-14/bridge/{age}"),
+            &[("consent.bridge-opt-in", age), bounds, outcome],
+        );
+    }
+    for (lock, owner) in [
+        ("direct", ("space.direct", "default")),
+        ("bridged-pair", ("space.bridged-pair", "default")),
+    ] {
+        for client in ["native", "host-trusting"] {
+            let admission = ("core.admission-validation", client);
+            row(
+                &format!("H-ADM-7/{lock}/{client}"),
+                &[admission, owner, bounds, outcome],
+            );
+            let base = format!("H-ADM-7/{lock}/{client}");
+            for age in ["fresh", "stale"] {
+                row(
+                    &format!("{base}/mirror/{age}"),
+                    &[
+                        admission,
+                        owner,
+                        signed,
+                        controllers,
+                        ("consent.manifest", age),
+                        ("consent.bridge-opt-in", age),
+                        bounds,
+                        outcome,
+                    ],
+                );
+            }
+            for (link, reader) in [(l1, r2), (l2, r2), (l3, r1), (l3, r2)] {
+                row(
+                    &format!("{base}/{}/{}/fresh", link.1, reader.1),
+                    &[
+                        admission,
+                        owner,
+                        signed,
+                        controllers,
+                        fresh,
+                        locator,
+                        link,
+                        reader,
+                        outcome,
+                    ],
+                );
+            }
+        }
+    }
+    for link in [l1, l2, l3] {
+        row(&format!("H-SEC-11/{}", link.1), &[link, handle, outcome]);
+    }
+    for (scenario, form) in [
+        ("H-SEC-3", "secret.s2.contained"),
+        ("H-SEC-5", "secret.s2.bound"),
+    ] {
+        for sc in ["SC-1", "SC-2", "SC-3"] {
+            row(
+                &format!("H-ADM-7/delivery/{form}/{sc}"),
+                &[controllers, fresh, (form, sc), outcome],
+            );
+        }
+        row(
+            &format!("{scenario}/{form}/SC-3"),
+            &[(form, "SC-3"), handle, outcome],
+        );
+        for budget in [partitioned, sequenced] {
+            for sc in ["SC-1", "SC-2"] {
+                row(
+                    &format!("{scenario}/{form}/{sc}/{}", budget.1),
+                    &[(form, sc), budget, handle, outcome],
+                );
+            }
+        }
+    }
+}
+
+fn check_observations(manifest: &EvidenceManifest) {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut expected = BTreeMap::new();
+    expected_paths(|source, inputs| {
+        let mut axes = inputs.to_vec();
+        axes.sort();
+        let case = format!("combination/{source}/seed/17");
+        for (i, &(first, a)) in axes.iter().enumerate() {
+            expected.insert(
+                format!("{case}/capability/{first}"),
+                ResultTarget::Capability(first.parse().unwrap()),
+            );
+            for &(second, b) in &axes[i + 1..] {
+                let target = ResultTarget::Pair {
+                    first: first.parse().unwrap(),
+                    first_class: a.into(),
+                    second: second.parse().unwrap(),
+                    second_class: b.into(),
+                };
+                assert!(
+                    expected
+                        .insert(format!("{case}/pair/{first}/{second}"), target)
+                        .is_none()
+                );
+            }
+        }
+    });
+    let cells = expected
+        .values()
+        .filter(|t| matches!(t, ResultTarget::Pair { .. }))
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    for p in &manifest.pairs {
+        let pair = ResultTarget::Pair {
+            first: p.first.clone(),
+            first_class: p.first_class.clone(),
+            second: p.second.clone(),
+            second_class: p.second_class.clone(),
+        };
+        assert_eq!(p.covered, cells.contains(&pair), "{pair:?}");
+    }
+    for record in &manifest.results {
+        let run = record.run();
+        assert_eq!(
+            run.outcome,
+            rtk_labels::evidence::RunOutcome::Passed,
+            "{}",
+            run.case
+        );
+        if !matches!(run.target, ResultTarget::Group(_)) {
+            assert_eq!(
+                expected.remove(&run.case).as_ref(),
+                Some(&run.target),
+                "{}",
+                run.case
+            );
+        }
+    }
+    assert!(expected.is_empty(), "missing {:?}", expected.keys().next());
+}
+
 proptest! {
     #[test]
     fn pairwise_rows_are_complete_for_unequal_class_counts(counts in prop::collection::vec(1usize..5,1..12)){
@@ -262,7 +310,7 @@ proptest! {
 #[test]
 fn plans_do_not_grant_evidence_to_unobserved_capabilities() {
     let report = combination_report([9; 32], 3).unwrap();
-    for name in ["store.postgres.fenced", "core.signature-binding"] {
+    for name in ["store.postgres.fenced", "identity.device-code"] {
         let id = rtk_types::capabilities::lookup(name)
             .unwrap()
             .capability_id();

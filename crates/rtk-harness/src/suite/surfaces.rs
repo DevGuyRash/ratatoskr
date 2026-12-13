@@ -107,7 +107,7 @@ fn relay_sealed_mail(results: &mut Results, rng: &mut SeededRng) -> Result<(), E
         p(2),
         now.saturating_add(DurationMs::from_hours(1)),
     )?;
-    let mut send = |parent: Option<&rtk_bridges::email::MailThread>| {
+    let mut send = |at, parent: Option<&rtk_bridges::email::MailThread>| {
         protect(
             "bridge@example.test",
             "reader@example.test",
@@ -120,14 +120,22 @@ fn relay_sealed_mail(results: &mut Results, rng: &mut SeededRng) -> Result<(), E
                 bytes: b"first draft of the reading list".to_vec(),
             }],
             &key,
-            now,
+            at,
             rng,
             parent,
         )
     };
-    let first = send(None)?;
-    let reply = send(Some(first.thread()))?;
+    let first = send(now, None)?;
+    let reply = send(now, Some(first.thread()))?;
+    let expired = send(
+        now.saturating_add(DurationMs::from_hours(1)),
+        Some(reply.thread()),
+    );
     let checks = results.entry("H-LNK-10").or_default();
+    checks.push(check(
+        crate::coverage::MAIL_EXPIRY,
+        refused(expired, Outcome::PolicyInputStale),
+    ));
     checks.push(check(
         "reply uses a distinct random Message-ID",
         first.thread().id() != reply.thread().id(),

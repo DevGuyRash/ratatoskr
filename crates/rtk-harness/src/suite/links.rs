@@ -1,5 +1,5 @@
 //! Prefetch, one-use redemption and journaled revocation in both orders (PRD §13.4, §13.8, §21.2).
-mod reach;
+pub(super) mod reach;
 use super::*;
 use rtk_crypto::ComputePool;
 use rtk_env::ManualClock;
@@ -26,6 +26,7 @@ pub(super) async fn run(
     broker_key: &SigningKey,
     now: Timestamp,
     compute: Arc<ComputePool>,
+    notice: &super::retention::NoticeSource,
 ) -> Result<(), Error> {
     let safe = LinkRequest {
         level: LinkLevel::L2,
@@ -144,7 +145,12 @@ pub(super) async fn run(
     };
     let mut ledger = DisclosureLedger::new(space());
     let effect_key = EffectKey::generate(rng);
-    for (n, mode) in [(1u8, RetrievalMode::Once), (2, RetrievalMode::Repeatable)] {
+    let shortener = super::origin::Loopback::new().await?;
+    for (n, mode) in [
+        (1u8, RetrievalMode::Once),
+        (2, RetrievalMode::Repeatable),
+        (3, RetrievalMode::Repeatable),
+    ] {
         let link = new_link_id(rng);
         let spec = CreateSpec {
             id: link,
@@ -157,9 +163,20 @@ pub(super) async fn run(
             mode: Some(mode),
             expiry: None,
             uses: None,
-            sources: vec![],
+            sources: if n == 3 {
+                vec![rtk_links::machine::SnapshotSource {
+                    message: notice.target.source,
+                    kind: rtk_types::Kind::Text,
+                    derivative_allowed: true,
+                    per_principal_burn: false,
+                    burn_at: Some(notice.burned_at),
+                    ceiling_at: None,
+                }]
+            } else {
+                vec![]
+            },
             gateway: None,
-            shortener: None,
+            shortener: (n == 3).then(|| shortener.origin.clone()),
             approve_on_redeem: false,
             join_target: None,
             guest_threads: BTreeSet::new(),
@@ -226,7 +243,7 @@ pub(super) async fn run(
             signer,
             rng,
         )?;
-        if mode == RetrievalMode::Repeatable {
+        if n == 2 {
             let short = "https://short.invalid/example";
             let shared = fragment.share(short)?;
             let mut native = OpenUrl::parse(&shared)?;
@@ -279,6 +296,99 @@ pub(super) async fn run(
                 } else {
                     reply.body().as_slice() == ciphertext
                 };
+        }
+        if n == 3 {
+            // Resolve a loopback HTTPS alias once. The browser model retains
+            // the destination after the alias service stops responding.
+            let shared = fragment.share(&format!("{}/cached", shortener.origin))?;
+            let mut cached = OpenUrl::parse(&shared)?;
+            let fetch = |request: rtk_net::HttpRequest, _| {
+                let store = &store;
+                let broker = &broker;
+                let facts = facts.clone();
+                async move {
+                    let target = PublicLinkUrl::parse(request.destination.url())?;
+                    let reply = store
+                        .serve(
+                            ServeRequest {
+                                link: target.id(),
+                                method: Method::Get,
+                                authorization: None,
+                                gateway: None,
+                                ip: IpClass::Public,
+                            },
+                            ready(Ok(facts)),
+                            broker,
+                        )
+                        .await?;
+                    let (parts, body) = reply.into_parts();
+                    Ok(rtk_net::HttpResponse {
+                        status: parts.status,
+                        headers: parts.headers,
+                        body,
+                        first_byte_written: true,
+                        internal_exception: None,
+                    })
+                }
+            };
+            let resolve = async {
+                Ok::<_, Error>(
+                    rtk_links::client::fetch_box_with(
+                        &shortener.network,
+                        &mut cached,
+                        false,
+                        fetch,
+                    )
+                    .await?,
+                )
+            };
+            let (_, copy) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                tokio::try_join!(
+                    shortener.redirect("GET /cached HTTP/1.1", url.as_str()),
+                    resolve
+                )
+            })
+            .await
+            .map_err(|_| Error::Worker)??;
+            let target = PublicLinkUrl::parse(cached.destination().url())?;
+            let before = store.inspect(target.id()).await?;
+            let source = notice.target.source;
+            clock.set(notice.burned_at);
+            let mut denied = true;
+            for method in [Method::Get, Method::Post] {
+                let reply = store
+                    .serve(
+                        ServeRequest {
+                            link: target.id(),
+                            ..request(method)
+                        },
+                        ready(Ok(facts.clone())),
+                        &broker,
+                    )
+                    .await?;
+                denied &= reply.status() == 404 && reply.body().as_slice() != copy.as_slice();
+            }
+            results.entry("H-LNK-2").or_default().push(check(
+                crate::coverage::CACHED_BURN,
+                prefetched
+                    && target == url
+                    && cached.verify_final_origin().is_ok()
+                    && notice.before.notice(&source).is_none()
+                    && notice.after.notice(&source).is_some()
+                    && before.declaration().scope
+                        == rtk_proto::ApprovalScope::Resolved(vec![(
+                            source.seq,
+                            source.header_digest,
+                        )])
+                    && before.state(now) == State::Live
+                    && before.declaration().expiry == notice.burned_at
+                    && before.state(notice.burned_at) == State::Expired
+                    && denied
+                    && store.redemption_receipt(link, 1).await?.is_none()
+                    && linkbox::decrypt(&copy, &cached.fragment, None)?.creator_hint()
+                        == (p(1), d(1)),
+            ));
+            continue;
         }
         let preflight = super::preflight::preview(
             now,

@@ -60,32 +60,11 @@ pub(super) fn run(results: &mut Results, rng: &mut SeededRng, now: Timestamp) ->
     ));
     state.visible = true;
     checks.push(check(
-        "current member sees only a tombstone after burn",
+        crate::coverage::LOCATOR_BURN,
         refused(resolve(&locator, keys, &state), Outcome::TargetBurned),
     ));
 
-    let evidence = CapabilityEvidence {
-        kind: SecretKind::Token,
-        recognized_kind: None,
-        policy_decrypts: false,
-        policy_mints: false,
-        destination_mints: false,
-        issuer_scope_mints: false,
-        creator_declares_minting: false,
-        production: false,
-    };
-    let capable = RecipientPath {
-        mode: CarryMode::S2Bound,
-        agent: true,
-        enforcement: EnforcementClass::X1,
-        custody: Custody {
-            class: CustodianClass::Sc2,
-            basis: ClassBasis::Declared,
-        },
-        veiled: false,
-        signed_same_host_ack: false,
-        require_attested: false,
-    };
+    let (evidence, capable) = recipient();
     let checks = results.entry("H-SEC-1").or_default();
     checks.push(check(
         "X1 with SC-2 can receive this S2 token",
@@ -391,10 +370,7 @@ fn spend_rules(
                 "two members agreeing about the same signed chain do not flag a fork",
                 consistent,
             ),
-            check(
-                "competing signed winners at the same position contradict the space",
-                contradicted,
-            ),
+            check(crate::coverage::SPEND_FORK, contradicted),
         ],
     );
     super::relay::run(results, rng, now, before_sharing, path)
@@ -515,4 +491,30 @@ fn mentions(results: &mut Results, now: Timestamp) -> Result<(), Error> {
             && silent(&flood),
     ));
     Ok(())
+}
+
+pub(super) fn recipient() -> (CapabilityEvidence, RecipientPath) {
+    let evidence = CapabilityEvidence {
+        kind: SecretKind::Token,
+        recognized_kind: None,
+        policy_decrypts: false,
+        policy_mints: false,
+        destination_mints: false,
+        issuer_scope_mints: false,
+        creator_declares_minting: false,
+        production: false,
+    };
+    let capable = RecipientPath {
+        mode: CarryMode::S2Bound,
+        agent: true,
+        enforcement: EnforcementClass::X1,
+        custody: Custody {
+            class: CustodianClass::Sc2,
+            basis: ClassBasis::Declared,
+        },
+        veiled: false,
+        signed_same_host_ack: false,
+        require_attested: false,
+    };
+    (evidence, capable)
 }

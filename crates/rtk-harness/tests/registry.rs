@@ -169,7 +169,11 @@ fn standing_rehearsals_cover_the_crash_and_restore_axes_and_admission_rules() {
         ("H-ADM-2", &["admission", "history"][..]),
         (
             "H-ADV-1",
-            &["same signed chain", "competing signed winners"][..],
+            &[
+                "same signed chain",
+                "competing signed winners",
+                "fences the repeated position",
+            ][..],
         ),
         (
             "H-ADV-9",

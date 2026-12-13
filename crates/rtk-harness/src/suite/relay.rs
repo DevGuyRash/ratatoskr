@@ -134,6 +134,15 @@ pub(super) fn run(
     ledger.allocate(source.id, source.custodian, 48)?;
     let initial = UseState::new(&policy, now)?;
     initial.check_retry(&valid, &passport, &context, &ledger, now)?;
+    super::spending::run(
+        results.entry("H-SEC-5").or_default(),
+        rng,
+        now,
+        &policy,
+        &passport,
+        &context,
+        &ledger,
+    )?;
     super::secrecy::adapters(results, now, &policy.uses[0])?;
     let denied = Outcome::SecretUseDenied { reason: None };
     let network = rtk_net::NetworkPolicy::default();
@@ -471,7 +480,7 @@ pub(super) fn run(
     let sentinel = zeroize::Zeroizing::new([9; 32]);
     let envelope = hpke_seal(&custodian.public_key(), info, aad, sentinel.as_slice())?;
     checks.push(check(
-        "S1 can carry the sealed envelope but only its custodian opens it",
+        crate::coverage::S1_CARRY,
         hpke_open(&custodian, info, aad, &envelope)?.as_slice() == sentinel.as_slice()
             && refused(
                 hpke_open(&carrier, info, aad, &envelope),

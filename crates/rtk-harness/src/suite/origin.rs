@@ -45,40 +45,90 @@ impl RegistrationJournal for Inventory {
     }
 }
 
+pub(super) struct Loopback {
+    pub origin: String,
+    pub network: Network,
+    listener: tokio::net::TcpListener,
+    acceptor: tokio_rustls::TlsAcceptor,
+    clock: Arc<rtk_env::ManualClock>,
+}
+
+impl Loopback {
+    pub async fn new() -> Result<Self, Error> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|_| Error::Worker)?;
+        let addr = listener.local_addr().map_err(|_| Error::Worker)?;
+        let origin = format!("https://{addr}");
+        let mut params =
+            rcgen::CertificateParams::new(vec!["test root".into()]).map_err(|_| Error::Worker)?;
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let key = || rcgen::KeyPair::generate().map_err(|_| Error::Worker);
+        let ca = rcgen::CertifiedIssuer::self_signed(params, key()?).map_err(|_| Error::Worker)?;
+        let server_key = key()?;
+        let cert = rcgen::CertificateParams::new(vec![addr.ip().to_string()])
+            .map_err(|_| Error::Worker)?
+            .signed_by(&server_key, &ca)
+            .map_err(|_| Error::Worker)?;
+        let tls = TlsIdentity::from_pkcs8(
+            vec![cert.der().clone()],
+            Zeroizing::new(server_key.serialize_der()),
+        )?;
+        let now = Timestamp::from_millis(1_791_000_000_000);
+        let clock = Arc::new(rtk_env::ManualClock::new(now));
+        let acceptor = tokio_rustls::TlsAcceptor::from(server_config(&tls, None, clock.clone())?);
+        let network = Network::https(
+            std::slice::from_ref(&origin),
+            &[ca.der().to_vec()],
+            &[(origin.clone(), vec![addr.ip()])],
+            clock.clone(),
+        )?;
+        Ok(Self {
+            origin,
+            network,
+            listener,
+            acceptor,
+            clock,
+        })
+    }
+
+    pub async fn redirect(&self, expected: &str, destination: &str) -> Result<(), Error> {
+        let (socket, _) = self.listener.accept().await.map_err(|_| Error::Worker)?;
+        let mut stream = self
+            .acceptor
+            .accept(socket)
+            .await
+            .map_err(|_| Error::Worker)?;
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") && request.len() < 16384 {
+            request.push(stream.read_u8().await.map_err(|_| Error::Worker)?);
+        }
+        if request.split(|c| *c == b'\r').next() != Some(expected.as_bytes()) {
+            return Err(Error::Malformed);
+        }
+        let reply = format!(
+            "HTTP/1.1 307 Temporary Redirect\r\nLocation: {destination}\r\nCache-Control: max-age=600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        stream
+            .write_all(reply.as_bytes())
+            .await
+            .map_err(|_| Error::Worker)?;
+        stream.flush().await.map_err(|_| Error::Worker)
+    }
+}
+
 pub(super) async fn redirects(
     results: &mut Results,
     rng: &mut SeededRng,
     signer: &SigningKey,
     mut config: rtk_webhooks::registration::Config,
 ) -> Result<(), Error> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .map_err(|_| Error::Worker)?;
-    let addr = listener.local_addr().map_err(|_| Error::Worker)?;
-    let origin = format!("https://{addr}");
-    let mut params =
-        rcgen::CertificateParams::new(vec!["test root".into()]).map_err(|_| Error::Worker)?;
-    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    let key = || rcgen::KeyPair::generate().map_err(|_| Error::Worker);
-    let ca = rcgen::CertifiedIssuer::self_signed(params, key()?).map_err(|_| Error::Worker)?;
-    let server_key = key()?;
-    let cert = rcgen::CertificateParams::new(vec![addr.ip().to_string()])
-        .map_err(|_| Error::Worker)?
-        .signed_by(&server_key, &ca)
-        .map_err(|_| Error::Worker)?;
-    let tls = TlsIdentity::from_pkcs8(
-        vec![cert.der().clone()],
-        Zeroizing::new(server_key.serialize_der()),
-    )?;
-    let now = Timestamp::from_millis(1_791_000_000_000);
-    let clock = Arc::new(rtk_env::ManualClock::new(now));
-    let acceptor = tokio_rustls::TlsAcceptor::from(server_config(&tls, None, clock.clone())?);
-    let network = Network::https(
-        std::slice::from_ref(&origin),
-        &[ca.der().to_vec()],
-        &[(origin.clone(), vec![addr.ip()])],
-        clock.clone(),
-    )?;
+    use rtk_env::Clock;
+    let server = Loopback::new().await?;
+    let clock = &server.clock;
+    let network = &server.network;
+    let now = clock.now();
+    let origin = &server.origin;
     config.sink_url = format!("{origin}/hook");
     config.expires = now.saturating_add(DurationMs::from_days(1));
     let url = Destination::parse(&config.sink_url)?;
@@ -92,7 +142,7 @@ pub(super) async fn redirects(
             scope_right_and_approval: Ok(()),
             own_device: true,
         },
-        &network,
+        network,
         now,
     )
     .await?;
@@ -113,19 +163,9 @@ pub(super) async fn redirects(
             "POST /hook HTTP/1.1".to_owned(),
             format!("GET /.well-known/ratatoskr-sink/{id} HTTP/1.1"),
         ] {
-            let (socket, _) = listener.accept().await.map_err(|_| Error::Worker)?;
-            let mut stream = acceptor.accept(socket).await.map_err(|_| Error::Worker)?;
-            let mut request = Vec::new();
-            while !request.ends_with(b"\r\n\r\n") && request.len() < 16384 {
-                request.push(stream.read_u8().await.map_err(|_| Error::Worker)?);
-            }
-            if request.split(|c| *c == b'\r').next() != Some(expected.as_bytes()) {
-                return Err(Error::Malformed);
-            }
-            stream.write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /unexpected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.map_err(|_|Error::Worker)?;
-            stream.flush().await.map_err(|_| Error::Worker)?;
+            server.redirect(&expected, "/unexpected").await?;
         }
-        Ok(())
+        Ok::<(), Error>(())
     };
     let client = async {
         let post = network
@@ -136,7 +176,7 @@ pub(super) async fn redirects(
             )
             .await;
         let verify = registration
-            .verify_challenge(&network, &workers, clock.as_ref())
+            .verify_challenge(network, &workers, clock.as_ref())
             .await;
         results.entry("H-LNK-5").or_default().push(check(
             "TLS POST and signed GET challenge reject a redirect and leave delivery disabled",
