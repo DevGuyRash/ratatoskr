@@ -165,64 +165,6 @@ mod server {
         )?)
     }
 
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        use proptest::prelude::*;
-
-        proptest! {
-            #[test]
-            fn session_frames_are_canonical(bytes in proptest::collection::vec(any::<u8>(),0..1024)) {
-                if authority_frame(&bytes).is_ok() {
-                    let (value, secret) = protocol::unframe::<SessionRequest>(&bytes).unwrap();
-                    let encoded = protocol::frame(&value, secret.as_ref().map(|s| s.as_slice())).unwrap();
-                    prop_assert!(encoded.as_slice() == bytes.as_slice());
-                }
-            }
-        }
-
-        #[tokio::test]
-        async fn restricted_http_requests_stop_before_the_daemon() {
-            let tokens = rtk_ipc::TokenRegistry::new();
-            let token = tokens
-                .mint(&mut rand_core::OsRng)
-                .unwrap()
-                .authorization_header();
-            for index in 0..5 {
-                let mut builder = Request::builder()
-                    .uri(if index == 0 { "/?query" } else { "/" })
-                    .header(header::AUTHORIZATION, token.as_str())
-                    .header(
-                        header::HOST,
-                        if index == 1 {
-                            "example.invalid"
-                        } else {
-                            "localhost"
-                        },
-                    )
-                    .header(
-                        header::CONTENT_TYPE,
-                        if index == 2 {
-                            "text/plain"
-                        } else {
-                            "application/octet-stream"
-                        },
-                    );
-                if index == 3 {
-                    builder = builder.header(header::ORIGIN, "https://example.invalid");
-                }
-                if index == 4 {
-                    builder = builder.header(header::AUTHORIZATION, token.as_str());
-                }
-                let request = builder.body(axum::body::Body::empty()).unwrap();
-                assert_eq!(
-                    session(State(PathBuf::new()), request).await.status(),
-                    StatusCode::FORBIDDEN
-                );
-            }
-        }
-    }
-
     async fn session(State(daemon): State<PathBuf>, request: Request) -> Response {
         let headers = request.headers();
         if request.uri().query().is_some()
@@ -317,5 +259,63 @@ mod server {
             let _ = std::fs::remove_file(path);
         }
         result
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn session_frames_are_canonical(bytes in proptest::collection::vec(any::<u8>(),0..1024)) {
+                if authority_frame(&bytes).is_ok() {
+                    let (value, secret) = protocol::unframe::<SessionRequest>(&bytes).unwrap();
+                    let encoded = protocol::frame(&value, secret.as_ref().map(|s| s.as_slice())).unwrap();
+                    prop_assert!(encoded.as_slice() == bytes.as_slice());
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn restricted_http_requests_stop_before_the_daemon() {
+            let tokens = rtk_ipc::TokenRegistry::new();
+            let token = tokens
+                .mint(&mut rand_core::OsRng)
+                .unwrap()
+                .authorization_header();
+            for index in 0..5 {
+                let mut builder = Request::builder()
+                    .uri(if index == 0 { "/?query" } else { "/" })
+                    .header(header::AUTHORIZATION, token.as_str())
+                    .header(
+                        header::HOST,
+                        if index == 1 {
+                            "example.invalid"
+                        } else {
+                            "localhost"
+                        },
+                    )
+                    .header(
+                        header::CONTENT_TYPE,
+                        if index == 2 {
+                            "text/plain"
+                        } else {
+                            "application/octet-stream"
+                        },
+                    );
+                if index == 3 {
+                    builder = builder.header(header::ORIGIN, "https://example.invalid");
+                }
+                if index == 4 {
+                    builder = builder.header(header::AUTHORIZATION, token.as_str());
+                }
+                let request = builder.body(axum::body::Body::empty()).unwrap();
+                assert_eq!(
+                    session(State(PathBuf::new()), request).await.status(),
+                    StatusCode::FORBIDDEN
+                );
+            }
+        }
     }
 }
