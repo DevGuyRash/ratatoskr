@@ -159,6 +159,15 @@ fn link_creation_refusals_match_reader_capability_and_driver_contract() {
         (
             LinkRequest {
                 level: LinkLevel::L3,
+                reader: ReachClass::R1,
+                gateway: None,
+                ..link()
+            },
+            Outcome::PolicyDenied,
+        ),
+        (
+            LinkRequest {
+                level: LinkLevel::L3,
                 holder_bound: true,
                 ..link()
             },

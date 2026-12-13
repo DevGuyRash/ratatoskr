@@ -368,6 +368,16 @@ pub fn evaluate_link(
     {
         return Err(PolicyError::UnsupportedForReachClass);
     }
+    // A tool can be more restricted than its class. R0 itself never supports POST.
+    if request.retrieval == RetrievalMode::Once
+        && (request.reader == ReachClass::R0 || request.get_only_reader)
+    {
+        return Ok(LinkDecision {
+            verdict: LinkVerdict::NotAvailable,
+            label: None,
+        });
+    }
+
     if request.level == LinkLevel::L2 && request.passphrase_checked_by_server {
         return Ok(LinkDecision {
             verdict: LinkVerdict::LabeledDowngrade("access control only".to_owned()),
@@ -397,13 +407,6 @@ pub fn evaluate_link(
             label: Some("transparent".to_owned()),
         });
     }
-    if request.retrieval == RetrievalMode::Once && request.get_only_reader {
-        return Ok(LinkDecision {
-            verdict: LinkVerdict::NotAvailable,
-            label: None,
-        });
-    }
-
     match request.level {
         LinkLevel::L0 => Ok(LinkDecision {
             verdict: LinkVerdict::SafeOnOpeningPath,

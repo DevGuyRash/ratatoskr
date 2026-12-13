@@ -797,6 +797,12 @@ fn evaluate_kind(snapshot: &PolicySnapshot, action: &Action) -> KindResult {
             let result = evaluated.map_err(|e| e.outcome());
             let decision = match &result {
                 Ok(v) => match &v.verdict {
+                    // L3 requires a named gateway regardless of the reader's abilities.
+                    rtk_policy::LinkVerdict::NotHostProof
+                        if request.level == rtk_types::LinkLevel::L3 =>
+                    {
+                        Decision::Refused(Outcome::PolicyDenied)
+                    }
                     rtk_policy::LinkVerdict::NotAvailable
                     | rtk_policy::LinkVerdict::NotHostProof => {
                         Decision::Refused(Outcome::UnsupportedForReachClass)

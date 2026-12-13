@@ -1214,6 +1214,26 @@ fn link_verdicts_and_template_floor() {
 }
 
 #[test]
+fn a_bare_url_reader_cannot_redeem_once_even_without_a_tool_restriction() {
+    let registry = OperationRegistry::core();
+    for level in [LinkLevel::L1, LinkLevel::L2, LinkLevel::L3] {
+        let request = LinkRequest {
+            level,
+            reader: ReachClass::R0,
+            retrieval: RetrievalMode::Once,
+            get_only_reader: false,
+            author_allows: true,
+            expiry: Some(Timestamp::from_millis(60_000)),
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_link(&registry, &request).unwrap().verdict,
+            LinkVerdict::NotAvailable
+        );
+    }
+}
+
+#[test]
 fn membership_links_require_r3_while_r2_can_open_and_post_boxes() {
     let registry = OperationRegistry::core();
     for level in [LinkLevel::L1, LinkLevel::L2] {
