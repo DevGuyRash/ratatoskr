@@ -97,6 +97,12 @@ pub enum AuthorityRequest {
     },
     KeyBindings(PrincipalId),
     Opaque(OpaqueOperation),
+    /// Read both views against the same supervised authority instance (§4.11).
+    MonitoredKeys {
+        authority: Box<rtk_identity::IdentityAuthorityKeyCertificate>,
+        principal: PrincipalId,
+        key: Option<ControllerKeyId>,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -142,6 +148,10 @@ pub enum AuthorityResponse {
         label: String,
     },
     Done,
+    MonitoredKeys {
+        bindings: Vec<(RoleBinding, bool, Option<Timestamp>)>,
+        status: Option<Box<ExternalStatus>>,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -257,7 +267,7 @@ pub(super) fn unframe<T: DeserializeOwned + Serialize>(
 }
 
 /// The service's reply as a caller reads it: the response with its secret, or the refusal.
-fn decode_reply(
+pub(super) fn decode_reply(
     bytes: &[u8],
 ) -> std::result::Result<(AuthorityResponse, Option<Secret>), AuthorityFailure> {
     match unframe::<Reply>(bytes)? {

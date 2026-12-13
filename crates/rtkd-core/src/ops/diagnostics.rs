@@ -1025,26 +1025,9 @@ async fn external_key_metadata(
     context: &Arc<DispatchContext>,
 ) -> Result<Option<Value>> {
     let runtime = context.endpoint()?;
-    let response = super::key::dispatch(
-        OperationId::KeyList,
-        Request::KeyList(rtk_api::dto::PrincipalPageRequest {
-            principal: runtime.principal(),
-            cursor: None,
-            limit: rtk_api::dto::MAX_PAGE_ITEMS,
-        }),
-        context.clone(),
-    )
-    .await?;
-    let response: rtk_api::dto::Response<rtk_api::dto::Page<rtk_api::dto::KeyView>> =
-        serde_json::from_value(response).map_err(|_| Error::malformed("key owner response"))?;
-    let rtk_api::dto::Reply::Completed { result: page } = response.reply else {
-        return Err(Error::refused(
-            Outcome::TargetUnavailable,
-            "key observations",
-        ));
-    };
-    let mut key = page
-        .items
+    let (items, status) =
+        super::key::views(context, &runtime, runtime.principal(), Some(id.into())).await?;
+    let mut key = items
         .into_iter()
         .find(|key| key.key == id)
         .ok_or_else(|| Error::refused(Outcome::NotFound, "key"))?;
@@ -1071,25 +1054,6 @@ async fn external_key_metadata(
             .key_binding_kt_is_live(id.into())
             .await
             .map_err(domain)?;
-    let status = if context
-        .state_dir
-        .join("identity-authority/configuration.rce")
-        .try_exists()?
-    {
-        let (authority, _) = crate::identity_authority::open(&runtime, &context.state_dir).await?;
-        match authority
-            .external_status(runtime.principal(), id.into())
-            .await
-        {
-            Ok(status) => Some(status),
-            Err(error) if matches!(error.outcome(), Outcome::NotFound | Outcome::PolicyDenied) => {
-                None
-            }
-            Err(error) => return Err(domain(error)),
-        }
-    } else {
-        None
-    };
     let status_current = status.as_ref().is_some_and(|s| {
         !s.stale
             && s.high_water

@@ -2,6 +2,7 @@
 #![cfg(unix)]
 
 mod authority;
+pub(crate) use authority::monitored_keys;
 mod witness;
 pub use authority::{
     AuthorityDatabase, AuthorityMonitorNetwork, AuthorityPostgres, AuthorityPublicKeys,

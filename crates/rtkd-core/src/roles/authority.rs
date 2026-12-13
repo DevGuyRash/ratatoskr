@@ -572,9 +572,69 @@ async fn dispatch<P: JournalApplier, J: JournalStore>(
         Request::KeyBindings(principal) => {
             Response::KeyBindings(service.key_bindings(principal).await?)
         }
+        Request::MonitoredKeys {
+            authority,
+            principal,
+            key,
+        } => {
+            if *authority != service.configuration().authority || service.is_fail_closed() {
+                return Err(rtk_authority::Error::Refused(Outcome::PolicyDenied));
+            }
+            let bindings = service.key_bindings(principal).await?;
+            let status = if let Some(key) = key {
+                match service.external_status(principal, key).await {
+                    Ok(status) => Some(Box::new(status)),
+                    Err(error)
+                        if matches!(error.outcome(), Outcome::NotFound | Outcome::PolicyDenied) =>
+                    {
+                        None
+                    }
+                    Err(error) => return Err(error),
+                }
+            } else {
+                None
+            };
+            Response::MonitoredKeys { bindings, status }
+        }
         Request::Opaque(operation) => {
             return sessions.call(service, operation, secret, requester).await;
         }
     };
     Ok((response, None))
+}
+
+/// Read-only observations. A disconnected or differently provisioned optional role
+/// cannot supply evidence for this endpoint.
+pub(crate) async fn monitored_keys(
+    peer: &crate::supervisor::RoleHandle,
+    authority: rtk_identity::IdentityAuthorityKeyCertificate,
+    principal: rtk_types::PrincipalId,
+    key: Option<rtk_proto::ControllerKeyId>,
+) -> Result<Option<AuthorityResponse>> {
+    let frame = protocol::frame(
+        &AuthorityRequest::MonitoredKeys {
+            authority: Box::new(authority),
+            principal,
+            key,
+        },
+        None,
+    )?;
+    let reply = match peer.call_private(frame).await {
+        Ok(bytes) => bytes,
+        Err(error) if error.outcome() == Outcome::TargetUnavailable => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    match protocol::decode_reply(&reply) {
+        Ok((response @ AuthorityResponse::MonitoredKeys { .. }, None)) => Ok(Some(response)),
+        Ok(_) => Err(Error::malformed("monitored keys response")),
+        Err(error)
+            if matches!(
+                error.outcome(),
+                Outcome::PolicyDenied | Outcome::NotFound | Outcome::TargetUnavailable
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(Error::refused(error.outcome(), "monitored keys")),
+    }
 }

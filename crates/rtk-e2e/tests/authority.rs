@@ -565,6 +565,53 @@ async fn the_status_monitor_polls_registered_bindings_and_one_failing_source_sta
     };
     assert_eq!(bindings.len(), 2);
     assert!(bindings.iter().all(|(_, revoked, _)| !revoked));
+
+    let observed = |authority, key| AuthorityRequest::MonitoredKeys {
+        authority: Box::new(authority),
+        principal: human.principal,
+        key,
+    };
+    let certificate = &org.configuration.organization.statement.authority;
+    let (
+        AuthorityResponse::MonitoredKeys {
+            bindings: listed,
+            status: None,
+        },
+        None,
+    ) = daemon
+        .call(observed(certificate.clone(), None))
+        .await
+        .unwrap()
+    else {
+        panic!("key list does not request an individual poll")
+    };
+    assert_eq!(listed, bindings);
+    let (
+        AuthorityResponse::MonitoredKeys {
+            bindings: explained,
+            status: Some(poll),
+        },
+        None,
+    ) = daemon
+        .call(observed(certificate.clone(), Some(good)))
+        .await
+        .unwrap()
+    else {
+        panic!("expected the supervised key observation")
+    };
+    assert_eq!(explained, bindings);
+    assert_eq!(*poll, status);
+    let mut foreign = certificate.clone();
+    foreign.key = human.device_key.verifying_key();
+    assert_eq!(
+        daemon
+            .call(observed(foreign, Some(good)))
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
     daemon.stop().await;
 }
 
