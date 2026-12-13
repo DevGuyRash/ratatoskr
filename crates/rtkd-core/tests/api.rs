@@ -501,3 +501,94 @@ async fn a_frontend_origin_is_refused_on_the_authority_route_even_over_the_unix_
     cancel.cancel();
     task.await.unwrap().unwrap();
 }
+
+#[cfg(feature = "opaque")]
+#[tokio::test]
+async fn bridge_grants_authorize_one_exact_session_call_and_expire_with_the_caller() {
+    use rtkd_core::roles::bridge::SessionRequest;
+    use zeroize::Zeroizing;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("rtkd.sock");
+    let tokens = rtk_ipc::TokenRegistry::new();
+    let token = tokens.mint(&mut rand_core::OsRng).unwrap();
+    let (changes, _) = watch::channel(0);
+    let authority = Arc::new(Authority {
+        changes,
+        frames: Mutex::new(Vec::new()),
+    });
+    let server = LocalApi::bind(
+        &path,
+        nix::unistd::geteuid().as_raw(),
+        tokens.clone(),
+        authority.clone(),
+        &LoopbackConfig::default(),
+    )
+    .await
+    .unwrap();
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    let task = tokio::spawn(async move { server.run(stop.cancelled()).await });
+    let post = async |route: &str, auth: &str, body: &[u8]| {
+        let header = Zeroizing::new(format!(
+            "POST /v1/{route} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nAuthorization: {auth}\r\nConnection: close\r\n\r\n",
+            body.len()
+        ));
+        let mut wire = Zeroizing::new(Vec::with_capacity(header.len() + body.len()));
+        wire.extend_from_slice(header.as_bytes());
+        wire.extend_from_slice(body);
+        Zeroizing::new(raw(tokio::net::UnixStream::connect(&path).await.unwrap(), &wire).await)
+    };
+    let start = SessionRequest::Start {
+        principal: rtk_types::PrincipalId::from_bytes([1; 16]),
+        request: vec![1, 2],
+    };
+    let frame = [&[0u8][..], &rtk_codec::to_vec(&start).unwrap()].concat();
+    let issue = async || {
+        let grant = post(
+            "bridge/grant",
+            token.authorization_header().as_str(),
+            &rtk_crypto::sha256(&frame),
+        )
+        .await;
+        assert!(grant.starts_with(b"HTTP/1.1 200"));
+        let offset = grant.windows(4).position(|s| s == b"\r\n\r\n").unwrap() + 4;
+        Zeroizing::new(std::str::from_utf8(&grant[offset..]).unwrap().to_owned())
+    };
+    let permit = issue().await;
+    assert!(
+        post("authority", &permit, &frame)
+            .await
+            .starts_with(b"HTTP/1.1 401")
+    );
+    assert!(
+        post("bridge/redeem", &permit, b"different")
+            .await
+            .starts_with(b"HTTP/1.1 403")
+    );
+    assert!(
+        post("bridge/redeem", &permit, &frame)
+            .await
+            .starts_with(b"HTTP/1.1 401")
+    );
+    let permit = issue().await;
+    assert!(
+        post("bridge/redeem", &permit, &frame)
+            .await
+            .ends_with(b"reply")
+    );
+    assert!(
+        post("bridge/redeem", &permit, &frame)
+            .await
+            .starts_with(b"HTTP/1.1 401")
+    );
+    let permit = issue().await;
+    tokens.revoke(token.id());
+    assert!(
+        post("bridge/redeem", &permit, &frame)
+            .await
+            .starts_with(b"HTTP/1.1 403")
+    );
+    assert_eq!(authority.frames.lock().unwrap().len(), 1);
+    cancel.cancel();
+    task.await.unwrap().unwrap();
+}

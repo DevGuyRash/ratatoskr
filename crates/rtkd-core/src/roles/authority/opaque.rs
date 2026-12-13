@@ -41,6 +41,7 @@ pub enum OpaqueOperation {
     FinishBridge(OpaqueLoginId),
     /// The frame's secret is the credential issued by a bridge or gateway `Finish`.
     WebSession(OpaquePurpose),
+    EndBridgeSession,
 }
 
 /// The purpose gate, ahead of everything else. A password never authenticates to the broker and
@@ -52,7 +53,9 @@ fn check_purpose(operation: &OpaqueOperation) -> rtk_authority::Result<()> {
         OpaqueOperation::Upload { authorization, .. } => authorization.statement.purpose,
         OpaqueOperation::Login { purpose, .. } | OpaqueOperation::WebSession(purpose) => *purpose,
         OpaqueOperation::Finish(_) => return Ok(()),
-        OpaqueOperation::FinishBridge(_) => OpaquePurpose::BridgeSession,
+        OpaqueOperation::FinishBridge(_) | OpaqueOperation::EndBridgeSession => {
+            OpaquePurpose::BridgeSession
+        }
     };
     rtk_authority::require_opaque(purpose)?;
     // Other workspace members can enable OPAQUE in the dependency alone.
@@ -84,9 +87,23 @@ struct Pending {
 }
 #[cfg(feature = "opaque")]
 struct WebSession {
+    label: &'static str,
     principal: PrincipalId,
     purpose: OpaquePurpose,
     expiry: Timestamp,
+}
+
+#[cfg(feature = "opaque")]
+fn require_live_human(
+    kind: rtk_proto::PrincipalKind,
+    revoked: bool,
+    expiry: Timestamp,
+    now: Timestamp,
+) -> rtk_authority::Result<()> {
+    if kind != rtk_proto::PrincipalKind::Human || revoked || now >= expiry {
+        return Err(rtk_authority::Error::Refused(Outcome::NotAdmitted));
+    }
+    Ok(())
 }
 
 impl Sessions {
@@ -185,15 +202,23 @@ impl Sessions {
                     }
                 }
                 OpaqueOperation::Finish(id) | OpaqueOperation::FinishBridge(id) => {
+                    let pending = self
+                        .logins
+                        .get(&id)
+                        .ok_or(Error::Refused(Outcome::NotAdmitted))?;
                     if matches!(operation, OpaqueOperation::FinishBridge(_))
-                        && !self
-                            .logins
-                            .get(&id)
-                            .is_some_and(|p| p.purpose == OpaquePurpose::BridgeSession)
+                        && pending.purpose != OpaquePurpose::BridgeSession
                     {
                         return Err(Error::Refused(Outcome::NotAdmitted));
                     }
-                    // The state is consumed even when the finalization is wrong.
+                    if pending.purpose != OpaquePurpose::BackupRetrieval
+                        && self.web.len() >= MAX_WEB_SESSIONS
+                    {
+                        return Err(Error::Overloaded {
+                            retry_after: DurationMs::from_mins(1),
+                        });
+                    }
+                    // Only a finalization attempt consumes the exchange.
                     let pending = self
                         .logins
                         .remove(&id)
@@ -205,17 +230,12 @@ impl Sessions {
                     if access.purpose != OpaquePurpose::BackupRetrieval {
                         let record = authority.principal(access.principal).await?;
                         let credential = &record.enrollment.credential.statement;
-                        if credential.kind != rtk_proto::PrincipalKind::Human
-                            || record.revoked
-                            || rtk_env::SystemClock.now() >= credential.expiry
-                        {
-                            return Err(Error::Refused(Outcome::NotAdmitted));
-                        }
-                        if self.web.len() >= MAX_WEB_SESSIONS {
-                            return Err(Error::Overloaded {
-                                retry_after: DurationMs::from_mins(1),
-                            });
-                        }
+                        require_live_human(
+                            credential.kind,
+                            record.revoked,
+                            credential.expiry,
+                            now,
+                        )?;
                         // The credential is bound to this exchange through its session key.
                         let mut credential = Zeroizing::new(vec![0; 32]);
                         rtk_crypto::hkdf_sha256(
@@ -227,6 +247,7 @@ impl Sessions {
                         self.web.insert(
                             rtk_crypto::sha256(&credential),
                             WebSession {
+                                label: access.label,
                                 principal: access.principal,
                                 purpose: access.purpose,
                                 expiry,
@@ -242,24 +263,33 @@ impl Sessions {
                         label: access.label.into(),
                     }
                 }
-                OpaqueOperation::WebSession(purpose) => {
+                OpaqueOperation::EndBridgeSession | OpaqueOperation::WebSession(_) => {
                     let credential = secret.ok_or(Error::Refused(Outcome::NotAdmitted))?;
+                    let digest = rtk_crypto::sha256(&credential);
+                    let purpose = if let OpaqueOperation::WebSession(purpose) = operation {
+                        purpose
+                    } else {
+                        OpaquePurpose::BridgeSession
+                    };
                     let session = self
                         .web
-                        .get(&rtk_crypto::sha256(&credential))
+                        .get(&digest)
                         .filter(|session| session.purpose == purpose)
                         .ok_or(Error::Refused(Outcome::NotAdmitted))?;
                     // A session ends with its principal.
                     let record = authority.principal(session.principal).await?;
-                    if record.revoked || now >= record.enrollment.credential.statement.expiry {
-                        return Err(Error::Refused(Outcome::NotAdmitted));
+                    let credential = &record.enrollment.credential.statement;
+                    require_live_human(credential.kind, record.revoked, credential.expiry, now)?;
+                    if matches!(operation, OpaqueOperation::EndBridgeSession) {
+                        self.web.remove(&digest);
+                        return Ok((AuthorityResponse::Done, None));
                     }
                     AuthorityResponse::OpaqueAccess {
                         principal: session.principal,
                         purpose,
                         encrypted_backup: None,
                         expiry: session.expiry,
-                        label: rtk_authority::OPAQUE_HOST_PATH.into(),
+                        label: session.label.into(),
                     }
                 }
             };
@@ -273,6 +303,30 @@ mod tests {
     use super::*;
     use rtk_crypto::{KeyClass, SigningKey};
     use rtk_types::{DeviceId, DurationMs, HasOutcome};
+
+    #[cfg(feature = "opaque")]
+    #[test]
+    fn web_access_requires_an_unexpired_active_human() {
+        use rtk_proto::PrincipalKind::*;
+        let now = Timestamp::from_millis(42);
+        let future = Timestamp::from_millis(43);
+        assert!(require_live_human(Human, false, future, now).is_ok());
+        for (kind, revoked, expiry) in [
+            (Agent, false, future),
+            (ExtensionHost, false, future),
+            (Service, false, future),
+            (Human, true, future),
+            (Human, false, now),
+            (Human, false, Timestamp::UNIX_EPOCH),
+        ] {
+            assert_eq!(
+                require_live_human(kind, revoked, expiry, now)
+                    .unwrap_err()
+                    .outcome(),
+                Outcome::NotAdmitted
+            );
+        }
+    }
 
     fn every_operation(purpose: OpaquePurpose) -> Vec<OpaqueOperation> {
         let key = SigningKey::generate(&mut rtk_crypto::SeededRng::from_u64(1), KeyClass::Device);

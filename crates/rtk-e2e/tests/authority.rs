@@ -1416,8 +1416,16 @@ async fn bridge_process_signs_in_a_human_and_rechecks_every_web_session() {
             .map(drop)
     })
     .await;
+    let root = org.state.path().to_owned();
     let call = async |request: SessionRequest, secret: Option<&[u8]>| {
-        bridge::call(&socket, &daemon.token, &request, secret).await
+        bridge::call(
+            &root,
+            BridgePlatform::Email,
+            &daemon.token,
+            &request,
+            secret,
+        )
+        .await
     };
     let (client, request) = OpaqueClientLogin::start(&mut org.rng, &password).unwrap();
     let start = SessionRequest::Start {
@@ -1426,11 +1434,17 @@ async fn bridge_process_signs_in_a_human_and_rechecks_every_web_session() {
     };
     let (_, wrong) = rtkd_core::api::bootstrap_token(zeroize::Zeroizing::new([44; 32])).unwrap();
     assert_eq!(
-        bridge::call(&socket, &wrong.authorization_header(), &start, None)
-            .await
-            .err()
-            .unwrap()
-            .outcome(),
+        bridge::call(
+            &root,
+            BridgePlatform::Email,
+            &wrong.authorization_header(),
+            &start,
+            None
+        )
+        .await
+        .err()
+        .unwrap()
+        .outcome(),
         Outcome::PolicyDenied
     );
     let (
@@ -1541,6 +1555,121 @@ async fn bridge_process_signs_in_a_human_and_rechecks_every_web_session() {
         panic!("expected backup")
     };
     assert_eq!(bytes, b"private backup");
+    // The session authorizes its own sign-out only. A gateway session cannot be closed here.
+    register_opaque(
+        &daemon,
+        &mut org,
+        &human,
+        &password,
+        OpaquePurpose::GatewaySession,
+        None,
+        14,
+    )
+    .await
+    .unwrap();
+    let (client, request) = OpaqueClientLogin::start(&mut org.rng, &password).unwrap();
+    let (
+        AuthorityResponse::OpaqueMessage {
+            login: Some(gateway),
+            response,
+            ..
+        },
+        None,
+    ) = daemon
+        .call(AuthorityRequest::Opaque(OpaqueOperation::Login {
+            principal: human.principal,
+            purpose: OpaquePurpose::GatewaySession,
+            request,
+        }))
+        .await
+        .unwrap()
+    else {
+        panic!("expected gateway challenge")
+    };
+    let (proof, _, _) = client.finish(&password, &response).unwrap();
+    let (_, Some(gateway)) = daemon
+        .call_with(
+            AuthorityRequest::Opaque(OpaqueOperation::Finish(gateway)),
+            Some(&proof),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected gateway session")
+    };
+    for op in [SessionRequest::Current, SessionRequest::SignOut] {
+        assert_eq!(
+            call(op, Some(&gateway)).await.err().unwrap().outcome(),
+            Outcome::NotAdmitted
+        );
+    }
+    daemon
+        .call_with(
+            AuthorityRequest::Opaque(OpaqueOperation::WebSession(OpaquePurpose::GatewaySession)),
+            Some(&gateway),
+        )
+        .await
+        .unwrap();
+
+    let challenge = async |rng: &mut rtk_crypto::SeededRng| {
+        let (client, request) = OpaqueClientLogin::start(rng, &password).unwrap();
+        let (
+            AuthorityResponse::OpaqueMessage {
+                login: Some(id),
+                response,
+                ..
+            },
+            None,
+        ) = call(
+            SessionRequest::Start {
+                principal: human.principal,
+                request,
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("expected bridge challenge")
+        };
+        let (proof, _, _) = client.finish(&password, &response).unwrap();
+        (id, proof)
+    };
+    let (id, proof) = challenge(&mut org.rng).await;
+    assert!(call(SessionRequest::Finish(id), Some(&[0])).await.is_err());
+    assert_eq!(
+        call(SessionRequest::Finish(id), Some(&proof))
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::NotAdmitted
+    );
+    let (id, proof) = challenge(&mut org.rng).await;
+    let (_, Some(other)) = call(SessionRequest::Finish(id), Some(&proof))
+        .await
+        .unwrap()
+    else {
+        panic!("expected another session")
+    };
+    assert!(matches!(
+        call(SessionRequest::SignOut, Some(&other)).await,
+        Ok((AuthorityResponse::Done, None))
+    ));
+    assert_eq!(
+        call(SessionRequest::Current, Some(&other))
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::NotAdmitted
+    );
+    assert!(
+        call(SessionRequest::Current, Some(&credential))
+            .await
+            .is_ok()
+    );
+
     let replacement = Passphrase::generate(&mut org.rng, 96).unwrap();
     register_opaque(
         &daemon,
@@ -1559,6 +1688,49 @@ async fn bridge_process_signs_in_a_human_and_rechecks_every_web_session() {
             .err()
             .unwrap()
             .outcome(),
+        Outcome::NotAdmitted
+    );
+    let (client, request) = OpaqueClientLogin::start(&mut org.rng, &replacement).unwrap();
+    let (
+        AuthorityResponse::OpaqueMessage {
+            login: Some(id),
+            response,
+            ..
+        },
+        None,
+    ) = call(
+        SessionRequest::Start {
+            principal: human.principal,
+            request,
+        },
+        None,
+    )
+    .await
+    .unwrap()
+    else {
+        panic!("expected new challenge")
+    };
+    let (proof, _, _) = client.finish(&replacement, &response).unwrap();
+    let (_, Some(live)) = call(SessionRequest::Finish(id), Some(&proof))
+        .await
+        .unwrap()
+    else {
+        panic!("expected replacement session")
+    };
+    daemon.stop().await;
+    let daemon = Daemon::start(&root).await;
+    assert_eq!(
+        bridge::call(
+            &root,
+            BridgePlatform::Email,
+            &daemon.token,
+            &SessionRequest::Current,
+            Some(&live)
+        )
+        .await
+        .err()
+        .unwrap()
+        .outcome(),
         Outcome::NotAdmitted
     );
     child.kill().await.unwrap();

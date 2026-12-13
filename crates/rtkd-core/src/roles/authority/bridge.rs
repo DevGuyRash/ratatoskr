@@ -1,5 +1,6 @@
 //! Private HTTP bridge web sessions (PRD §4.11, spec 02 T-PW-3).
-//! A native caller supplies its local API authorization on every request. Only the
+//! Only the daemon receives the local API authorization. The bridge receives a
+//! one-use grant bound to one request body. Only the
 //! finalization and the resulting session credential use the frame's private field.
 use super::{AuthorityRefusal, AuthorityResponse, AuthoritySecret, OpaqueLoginId, protocol};
 use crate::process::BridgePlatform;
@@ -8,7 +9,10 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 const ROUTE: &str = "/v1/bridge/session";
-const LIMIT: usize = 8192;
+pub(crate) const GRANT: &str = "/v1/bridge/grant";
+#[cfg(feature = "opaque")]
+pub(crate) const REDEEM: &str = "/v1/bridge/redeem";
+pub(crate) const LIMIT: usize = 8192;
 
 #[derive(Serialize, Deserialize)]
 pub enum SessionRequest {
@@ -19,6 +23,7 @@ pub enum SessionRequest {
     },
     Finish(OpaqueLoginId),
     Current,
+    SignOut,
 }
 
 pub fn socket(state: &Path, platform: BridgePlatform) -> PathBuf {
@@ -28,7 +33,8 @@ pub fn socket(state: &Path, platform: BridgePlatform) -> PathBuf {
 }
 
 pub async fn call(
-    socket: &Path,
+    state: &Path,
+    platform: BridgePlatform,
     token: &rtk_ipc::BearerToken,
     request: &SessionRequest,
     secret: Option<&[u8]>,
@@ -37,10 +43,35 @@ pub async fn call(
     if body.len() > LIMIT {
         return Err(AuthorityRefusal::of(Outcome::Malformed));
     }
-    let (status, binary, reply) = crate::api::local_post(
-        socket,
-        nix::unistd::geteuid().as_raw(),
+    let uid = nix::unistd::geteuid().as_raw();
+    let (status, binary, grant) = crate::api::local_post(
+        &state.join("api/rtkd.sock"),
+        uid,
         token,
+        GRANT,
+        "application/octet-stream",
+        zeroize::Zeroizing::new(rtk_crypto::sha256(&body).to_vec()),
+        128,
+    )
+    .await?;
+    if !status.is_success() || !binary {
+        return Err(AuthorityRefusal::of(
+            if status == http::StatusCode::TOO_MANY_REQUESTS {
+                Outcome::Overloaded
+            } else {
+                Outcome::PolicyDenied
+            },
+        ));
+    }
+    let grant =
+        std::str::from_utf8(&grant).map_err(|_| AuthorityRefusal::of(Outcome::Malformed))?;
+    let permit =
+        rtk_ipc::BearerToken::from_authorization(zeroize::Zeroizing::new(grant.to_owned()))
+            .map_err(|_| AuthorityRefusal::of(Outcome::Malformed))?;
+    let (status, binary, reply) = crate::api::local_post(
+        &socket(state, platform),
+        uid,
+        &permit,
         ROUTE,
         "application/octet-stream",
         body,
@@ -50,15 +81,48 @@ pub async fn call(
     if !status.is_success() || !binary {
         return Err(AuthorityRefusal::of(Outcome::PolicyDenied));
     }
-    protocol::decode_reply(&reply)
+    let result = protocol::decode_reply(&reply)?;
+    use rtk_authority::OpaquePurpose::BridgeSession;
+    match (request, &result) {
+        (
+            SessionRequest::Start { .. },
+            (AuthorityResponse::OpaqueMessage { login: Some(_), .. }, None),
+        )
+        | (
+            SessionRequest::Finish(_),
+            (
+                AuthorityResponse::OpaqueAccess {
+                    purpose: BridgeSession,
+                    encrypted_backup: None,
+                    ..
+                },
+                Some(_),
+            ),
+        )
+        | (
+            SessionRequest::Current,
+            (
+                AuthorityResponse::OpaqueAccess {
+                    purpose: BridgeSession,
+                    encrypted_backup: None,
+                    ..
+                },
+                None,
+            ),
+        )
+        | (SessionRequest::SignOut, (AuthorityResponse::Done, None)) => Ok(result),
+        _ => Err(AuthorityRefusal::of(Outcome::Malformed)),
+    }
 }
 
+#[cfg(feature = "opaque")]
+pub(crate) use server::authority_frame;
 #[cfg(feature = "opaque")]
 pub use server::serve;
 
 #[cfg(feature = "opaque")]
 mod server {
-    use super::super::{AuthorityRequest, OpaqueOperation, call_local_authority};
+    use super::super::{AuthorityRequest, OpaqueOperation};
     use super::*;
     use axum::{
         Router,
@@ -76,11 +140,7 @@ mod server {
     use std::{os::unix::fs::MetadataExt, time::Duration};
     use zeroize::Zeroizing;
 
-    async fn dispatch(
-        daemon: &Path,
-        token: &BearerToken,
-        frame: &[u8],
-    ) -> Result<(AuthorityResponse, Option<AuthoritySecret>), AuthorityRefusal> {
+    pub(crate) fn authority_frame(frame: &[u8]) -> Result<AuthoritySecret, AuthorityRefusal> {
         let (operation, secret) = protocol::unframe::<SessionRequest>(frame)?;
         let op = match operation {
             SessionRequest::Start { principal, request } if secret.is_none() => {
@@ -94,27 +154,72 @@ mod server {
             SessionRequest::Current if secret.as_ref().is_some_and(|s| s.len() == 32) => {
                 OpaqueOperation::WebSession(BridgeSession)
             }
+            SessionRequest::SignOut if secret.as_ref().is_some_and(|s| s.len() == 32) => {
+                OpaqueOperation::EndBridgeSession
+            }
             _ => return Err(AuthorityRefusal::of(Outcome::Malformed)),
         };
-        let reply = call_local_authority(
-            daemon,
-            nix::unistd::geteuid().as_raw(),
-            token,
+        Ok(protocol::frame(
             &AuthorityRequest::Opaque(op),
             secret.as_ref().map(|s| s.as_slice()),
-        )
-        .await?;
-        match &reply {
-            (AuthorityResponse::OpaqueMessage { login: Some(_), .. }, None)
-            | (
-                AuthorityResponse::OpaqueAccess {
-                    purpose: BridgeSession,
-                    encrypted_backup: None,
-                    ..
-                },
-                _,
-            ) => Ok(reply),
-            _ => Err(AuthorityRefusal::of(Outcome::NotAdmitted)),
+        )?)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn session_frames_are_canonical(bytes in proptest::collection::vec(any::<u8>(),0..1024)) {
+                if authority_frame(&bytes).is_ok() {
+                    let (value, secret) = protocol::unframe::<SessionRequest>(&bytes).unwrap();
+                    let encoded = protocol::frame(&value, secret.as_ref().map(|s| s.as_slice())).unwrap();
+                    prop_assert!(encoded.as_slice() == bytes.as_slice());
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn restricted_http_requests_stop_before_the_daemon() {
+            let tokens = rtk_ipc::TokenRegistry::new();
+            let token = tokens
+                .mint(&mut rand_core::OsRng)
+                .unwrap()
+                .authorization_header();
+            for index in 0..5 {
+                let mut builder = Request::builder()
+                    .uri(if index == 0 { "/?query" } else { "/" })
+                    .header(header::AUTHORIZATION, token.as_str())
+                    .header(
+                        header::HOST,
+                        if index == 1 {
+                            "example.invalid"
+                        } else {
+                            "localhost"
+                        },
+                    )
+                    .header(
+                        header::CONTENT_TYPE,
+                        if index == 2 {
+                            "text/plain"
+                        } else {
+                            "application/octet-stream"
+                        },
+                    );
+                if index == 3 {
+                    builder = builder.header(header::ORIGIN, "https://example.invalid");
+                }
+                if index == 4 {
+                    builder = builder.header(header::AUTHORIZATION, token.as_str());
+                }
+                let request = builder.body(axum::body::Body::empty()).unwrap();
+                assert_eq!(
+                    session(State(PathBuf::new()), request).await.status(),
+                    StatusCode::FORBIDDEN
+                );
+            }
         }
     }
 
@@ -140,12 +245,19 @@ mod server {
         let Some(frame) = crate::api::read_private(request.into_body(), LIMIT, None).await else {
             return StatusCode::BAD_REQUEST.into_response();
         };
-        let (reply, private) = match dispatch(&daemon, &token, &frame).await {
-            Ok((value, secret)) => (protocol::Reply::Completed(value), secret),
-            Err(err) => (protocol::Reply::Refused(err), None),
-        };
-        match protocol::reply_frame(&reply, private.as_ref().map(|s| s.as_slice())) {
-            Ok(wire) => (
+        // The daemon checks the permit and constructs the scoped authority operation.
+        match crate::api::local_post(
+            &daemon,
+            nix::unistd::geteuid().as_raw(),
+            &token,
+            REDEEM,
+            "application/octet-stream",
+            frame,
+            LIMIT,
+        )
+        .await
+        {
+            Ok((status, true, wire)) if status.is_success() => (
                 [
                     (header::CONTENT_TYPE, "application/octet-stream"),
                     (header::CACHE_CONTROL, "no-store"),
@@ -153,7 +265,8 @@ mod server {
                 bytes::Bytes::from_owner(wire),
             )
                 .into_response(),
-            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            Ok((status, _, _)) if !status.is_success() => status.into_response(),
+            _ => StatusCode::BAD_GATEWAY.into_response(),
         }
     }
 
@@ -176,7 +289,7 @@ mod server {
                 done = &mut shutdown => break done.map_err(crate::Error::from),
                 Some(done) = tasks.join_next(), if !tasks.is_empty() => {
                     if done.is_err() {
-                        break Err(crate::Error::refused(Outcome::Failed, "bridge HTTP connection"));
+                        tracing::warn!("bridge connection task failed");
                     }
                 }
                 accepted = listener.accept(), if tasks.len() < 8 => {

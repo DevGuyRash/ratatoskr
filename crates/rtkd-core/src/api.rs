@@ -640,7 +640,16 @@ pub trait ApiExecutor: Send + Sync + 'static {
     }
 }
 
+#[cfg(feature = "opaque")]
+#[derive(Default)]
+struct BridgeGrants {
+    tokens: TokenRegistry,
+    pending: std::collections::BTreeMap<TokenId, (ApiCaller, [u8; 32], tokio::time::Instant)>,
+}
+
 struct Shared<E> {
+    #[cfg(feature = "opaque")]
+    bridge: tokio::sync::Mutex<BridgeGrants>,
     executor: Arc<E>,
     tokens: TokenRegistry,
     shutdown: CancellationToken,
@@ -696,6 +705,8 @@ impl<E: ApiExecutor> LocalApi<E> {
             loopback: tcp,
             loopback_label,
             shared: Arc::new(Shared {
+                #[cfg(feature = "opaque")]
+                bridge: Default::default(),
                 executor,
                 tokens,
                 shutdown: CancellationToken::new(),
@@ -777,8 +788,12 @@ async fn connection<
         .route("/v1/authority-feeds", post(authority_feeds::<E>))
         .route("/v1/authority", post(authority_call::<E>))
         .route("/v1/agents/{principal}/revoke", post(revoke_agent::<E>))
-        .route("/v1/operations/{operation}", post(operation::<E>))
-        .with_state(state);
+        .route("/v1/operations/{operation}", post(operation::<E>));
+    #[cfg(feature = "opaque")]
+    let router = router
+        .route(crate::roles::bridge::GRANT, post(bridge_grant::<E>))
+        .route(crate::roles::bridge::REDEEM, post(bridge_redeem::<E>));
+    let router = router.with_state(state);
     let mut builder = hyper::server::conn::http1::Builder::new();
     builder
         .timer(TokioTimer::new())
@@ -1208,6 +1223,107 @@ async fn authority_feeds<E: ApiExecutor>(
     }
 }
 
+/// A separate registry makes a bridge grant unusable as a daemon client credential.
+#[cfg(feature = "opaque")]
+async fn bridge_grant<E: ApiExecutor>(
+    State(state): State<Connection<E>>,
+    request: Request,
+) -> Response {
+    let Ok((caller, _)) = authorize(&state, request.headers()) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if state.guard.is_some() || caller.frontend.is_some() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Ok(Some(body)) = tokio::time::timeout(
+        REQUEST_DEADLINE,
+        read_private(request.into_body(), 32, None),
+    )
+    .await
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Ok(digest) = <[u8; 32]>::try_from(body.as_slice()) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let mut grants = state.shared.bridge.lock().await;
+    let BridgeGrants { tokens, pending } = &mut *grants;
+    let now = tokio::time::Instant::now();
+    pending.retain(|id, (_, _, expiry)| {
+        if *expiry > now {
+            return true;
+        }
+        tokens.revoke(*id);
+        false
+    });
+    if pending.len() >= MAX_CONNECTIONS {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    let Ok(token) = tokens.mint(&mut rtk_crypto::OsRng) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    pending.insert(token.id(), (caller, digest, now + REQUEST_DEADLINE));
+    let bytes = zeroize::Zeroizing::new(token.authorization_header().as_str().as_bytes().to_vec());
+    private_response(bytes)
+}
+
+#[cfg(feature = "opaque")]
+async fn bridge_redeem<E: ApiExecutor>(
+    State(state): State<Connection<E>>,
+    request: Request,
+) -> Response {
+    if state.guard.is_some() || request.headers().contains_key(header::ORIGIN) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Ok(Some(value)) = one_header(request.headers(), "authorization") else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let (caller, digest, expires) = {
+        let mut grants = state.shared.bridge.lock().await;
+        let Ok(id) = grants.tokens.verify_authorization(value) else {
+            return StatusCode::UNAUTHORIZED.into_response();
+        };
+        grants.tokens.revoke(id);
+        let Some(grant) = grants.pending.remove(&id) else {
+            return StatusCode::UNAUTHORIZED.into_response();
+        };
+        grant
+    };
+    let Ok(Some(body)) = tokio::time::timeout_at(
+        expires,
+        read_private(request.into_body(), crate::roles::bridge::LIMIT, None),
+    )
+    .await
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if tokio::time::Instant::now() >= expires
+        || !state.shared.tokens.is_active(caller.token)
+        || rtk_crypto::sha256(&body) != digest
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let frame = match crate::roles::bridge::authority_frame(&body) {
+        Ok(frame) => frame,
+        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    match state.shared.executor.authority_call(caller, frame).await {
+        Ok(reply) => private_response(reply),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+fn private_response(reply: zeroize::Zeroizing<Vec<u8>>) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "application/octet-stream"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        Bytes::from_owner(reply),
+    )
+        .into_response()
+}
+
 /// The authority service takes binary frames that can carry enrollment bearers and OPAQUE
 /// messages, so it is served only to the UID-checked socket and never to browser code.
 async fn authority_call<E: ApiExecutor>(
@@ -1243,14 +1359,7 @@ async fn authority_call<E: ApiExecutor>(
         _ => return StatusCode::BAD_REQUEST.into_response(),
     };
     match state.shared.executor.authority_call(caller, frame).await {
-        Ok(reply) => (
-            [
-                (header::CONTENT_TYPE, "application/octet-stream"),
-                (header::CACHE_CONTROL, "no-store"),
-            ],
-            Bytes::from_owner(reply),
-        )
-            .into_response(),
+        Ok(reply) => private_response(reply),
         Err(error) => json_response(serde_json::json!({ "outcome": error.outcome() })),
     }
 }
