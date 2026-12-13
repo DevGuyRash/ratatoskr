@@ -313,6 +313,27 @@ pub(super) async fn run(
             age_recipient: receiver.to_public().to_string(),
             secret: false,
         });
+        spec.sources.clear();
+        let secret = MessageRef {
+            seq: Seq(2),
+            header_digest: HeaderDigest::from_bytes([2; 32]),
+            ..message()
+        };
+        if level == LinkLevel::L3 && verb == LinkVerb::View {
+            for (source, kind, allowed) in [
+                (message(), rtk_types::Kind::Text, true),
+                (secret, rtk_types::Kind::Secret, false),
+            ] {
+                spec.sources.push(rtk_links::machine::SnapshotSource {
+                    message: source,
+                    kind,
+                    derivative_allowed: allowed,
+                    per_principal_burn: false,
+                    burn_at: None,
+                    ceiling_at: None,
+                });
+            }
+        }
         let plan = prepare(spec.clone(), &authority, now, &registry)?;
         let mut ledger = DisclosureLedger::new(space());
         let event = plan.disclosure_event(attempt(n, now), &key, signer)?;
@@ -452,26 +473,37 @@ pub(super) async fn run(
             let invalid = read(&gateway, method, None, lid, facts).await?;
             let ok = read(&gateway, method, Some(header.as_str()), lid, facts).await?;
             drop(gateway);
-            // NG-12. Reopen the gateway's durable disclosure reservations and
-            // reconstruct its verified declaration, without restoring authority.
+            // NG-12. Recover the pre-revocation backup into a different database.
+            let restored_path = scratch.path().join("restored.db");
+            let backup = restored_path.clone();
+            tokio::task::spawn_blocking(move || {
+                rusqlite::Connection::open_with_flags(
+                    database,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )?
+                .backup("main", backup, None::<fn(rusqlite::backup::Progress)>)
+            })
+            .await
+            .map_err(|_| Error::Worker)?
+            .map_err(|_| Error::Worker)?;
+            let mut delegated = rtk_policy::Delegate {
+                principal: gateway_id,
+                parent: spec.creator,
+                class: rtk_types::DelegateClass::D1,
+                token_ids: decl.creator_revocation_ids.clone(),
+                active: true,
+            };
+            let mut revoked = facts.clone();
+            revoked.revoked_capabilities.extend(delegated.teardown());
             let restored =
                 prepare(spec.clone(), &authority, now, &registry)?.activate(&ledger, &key, now)?;
             let gateway = GatewayStore::new(
-                rtk_store::EndpointStore::open(&database)?,
+                rtk_store::EndpointStore::open(&restored_path)?,
                 NewLink::new(restored, None, Some(credential.verifier()))?,
                 gateway_id,
                 broker.key.verifying_key(),
             )?;
             if !once {
-                let mut delegated = rtk_policy::Delegate {
-                    principal: gateway_id,
-                    parent: spec.creator,
-                    class: rtk_types::DelegateClass::D1,
-                    token_ids: authority.creator_revocation_ids.clone(),
-                    active: true,
-                };
-                let mut revoked = facts.clone();
-                revoked.revoked_capabilities.extend(delegated.teardown());
                 let mut inactive = facts.clone();
                 inactive.delegate_authorized = delegated.active;
                 let retry = async |current: &ActionFacts| {
@@ -480,19 +512,19 @@ pub(super) async fn run(
                 let withheld = retry(&revoked).await?;
                 let stopped = retry(&inactive).await?;
                 let mut snapshot = spec.clone();
-                snapshot.sources.push(rtk_links::machine::SnapshotSource {
-                    message: message(),
-                    kind: rtk_types::Kind::Text,
-                    derivative_allowed: true,
-                    per_principal_burn: false,
-                    burn_at: None,
-                    ceiling_at: None,
-                });
-                let ordinary = prepare(snapshot.clone(), &authority, now, &registry).is_ok();
-                snapshot.sources[0].kind = rtk_types::Kind::Secret;
+                let Some(excluded) = snapshot.sources.iter_mut().find(|s| s.message == secret)
+                else {
+                    return Err(Error::Malformed);
+                };
+                excluded.derivative_allowed = true;
                 checks.push(check(
                     crate::coverage::RESTORED_GATEWAY,
-                    ordinary
+                    decl.skipped == [secret]
+                        && decl.scope
+                            == rtk_proto::ApprovalScope::Resolved(vec![(
+                                message().seq,
+                                message().header_digest,
+                            )])
                         && refused(
                             prepare(snapshot, &authority, now, &registry),
                             Outcome::PolicyDenied,

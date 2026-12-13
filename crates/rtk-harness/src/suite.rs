@@ -518,6 +518,7 @@ pub(crate) fn run(seed: u64) -> Result<Results, Error> {
             && matches!(downgraded.outcome(), Some(Outcome::WakeDowngraded { .. })),
     ));
     access::reply_chain(&mut results)?;
+    // Membership consumes the witnessed lookup inside trust::run.
     let (anchor, kt) = trust::run(&mut results, &mut rng, now, &rights)?;
     effect_cases(&mut results, &mut rng, now, &device_key, anchor)?;
     let notice = retention::run(&mut results, &mut rng, now, &rights, &cycles)?;

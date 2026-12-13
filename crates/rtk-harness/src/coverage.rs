@@ -122,8 +122,6 @@ pub(crate) const DELEGATE_RESUME: &str =
     "delegate teardown prevents a replacement claimant resuming a persisted step";
 pub(crate) const BRIDGE_BURN: &str =
     "linked account consent does not cover a late author or a burned mirror retry";
-pub(crate) const EXTERNAL_CONSENT: &str =
-    "external controller revocation removes the suspect consent loosening";
 pub(crate) const FEDERATED_JOIN: &str =
     "federated witnessed key and confirmed join admit only the matching member";
 pub(crate) const DIRECT_NATIVE: &str = "native direct admission enforces the pair lock";
@@ -360,7 +358,6 @@ pub fn combination_report(build_hash: [u8; 32], seed: u64) -> Result<Combination
         ("NG-15", observed("H-RPL-15", BRIDGE_BURN)),
         ("NG-16", observed("H-LNK-9", DIRECT_NOTIFY)),
         ("NG-17", observed("H-FED-1", PAIR_RECOVERY)),
-        ("NG-18", observed("H-RPL-11", EXTERNAL_CONSENT)),
         (
             "NG-20",
             observed("H-ADM-8", FEDERATED_JOIN) && observed("H-ADM-9", REMOTE_TRUST),

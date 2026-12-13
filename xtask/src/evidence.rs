@@ -257,6 +257,12 @@ const CASES: &[(&str, &str, &str, &str)] = &[
         "NG-06",
     ),
     (
+        "rtkd-core",
+        "ops_identity_controller",
+        "a_compromised_keys_loosening_is_reverted_and_explained",
+        "NG-18",
+    ),
+    (
         "rtk-store-pg",
         "topology",
         "promotion_fences_predecessor_and_serializes_duplicate_evidence_writers",

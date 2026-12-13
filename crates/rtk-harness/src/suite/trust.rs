@@ -266,6 +266,9 @@ pub(super) fn run(
     }
     let policy = WitnessPolicy::new(2, witnesses, independence(0))?;
     let bound = DurationMs::from_hours(1);
+    let head_time = |expires: Timestamp| {
+        Timestamp::from_millis(expires.as_millis().saturating_sub(bound.as_millis()))
+    };
     let remote_label = |policy: &WitnessPolicy, at, proof: &LookupResponse| -> Result<_, Error> {
         let freshness = evaluate_freshness(
             &checkpoint,
@@ -282,7 +285,7 @@ pub(super) fn run(
             .require_fresh(at)
             .ok()
             .filter(|verified| verified.head() == &proof.head);
-        input.kt.head_at = fresh.map(|_| now);
+        input.kt.head_at = fresh.map(|h| head_time(h.expires_at()));
         input.kt.independent_witnesses = fresh.map_or(0, |h| h.counted() as u64);
         Ok((rtk_labels::labels::evaluate(&input, at).label, freshness))
     };
@@ -327,41 +330,47 @@ pub(super) fn run(
     ));
     // NG-20 consumes the device and operator set from this exact federated reply.
     let witnessed = accepted.require_fresh(now)?;
-    let [device] = lookup.entry.devices.as_slice() else {
-        return Err(Error::Malformed);
-    };
-    if lookup.identifier != handle
-        || lookup.entry.principal != candidate.statement.principal
-        || *device != candidate.statement
-        || witnessed.head() != &lookup.head
-        || witnessed.counted() != policy.witnesses.len()
-        || current != ConfidentialityLabel::HostConfidential
+    if let [device] = lookup.entry.devices.as_slice()
+        && lookup.identifier == handle
+        && lookup.entry.principal == candidate.statement.principal
+        && *device == candidate.statement
+        && witnessed.head() == &lookup.head
+        && witnessed.counted() == policy.witnesses.len()
+        && current == ConfidentialityLabel::HostConfidential
     {
-        return Err(Error::Refused(Outcome::NotAdmitted));
+        results.entry("H-FED-1").or_default().push(check(
+            crate::coverage::REMOTE_ANYCAST,
+            super::authority::federated_anycast(lookup.entry.principal, rights, now)?,
+        ));
+        super::membership::run(
+            results,
+            rng,
+            now,
+            member,
+            candidate,
+            rtk_identity::KtAdmissionEvidence {
+                device: device.device,
+                device_key: device.device_key,
+                head_at: head_time(witnessed.expires_at()),
+                witness_operators: policy
+                    .witnesses
+                    .iter()
+                    .map(|w| w.declared_operator.clone())
+                    .collect(),
+                host_operator: Some(policy.host_operator.controlling_entity.clone()),
+                identity_authority_operator: None,
+            },
+        )?;
+    } else {
+        results
+            .entry("H-FED-1")
+            .or_default()
+            .push(check(crate::coverage::REMOTE_ANYCAST, false));
+        results
+            .entry("H-ADM-8")
+            .or_default()
+            .push(check(crate::coverage::FEDERATED_JOIN, false));
     }
-    results.entry("H-FED-1").or_default().push(check(
-        crate::coverage::REMOTE_ANYCAST,
-        super::authority::federated_anycast(lookup.entry.principal, rights, now)?,
-    ));
-    super::membership::run(
-        results,
-        rng,
-        now,
-        member,
-        candidate,
-        rtk_identity::KtAdmissionEvidence {
-            device: device.device,
-            device_key: device.device_key,
-            head_at: now,
-            witness_operators: policy
-                .witnesses
-                .iter()
-                .map(|w| w.declared_operator.clone())
-                .collect(),
-            host_operator: Some(policy.host_operator.controlling_entity.clone()),
-            identity_authority_operator: None,
-        },
-    )?;
     let fresh = evaluate_freshness(
         &note,
         None,
@@ -623,14 +632,6 @@ fn recovered_pair_quorums(
         admitted_by: Admitter::RecoverySigner(p(1)),
         ..certificate
     };
-    devices.admit_certificate(
-        Signed {
-            signature: code.sign(&recovered)?,
-            statement: recovered,
-        },
-        &code.verifying_key(),
-        now,
-    )?;
     let window = rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW;
     let recovery = recovery_event(
         p(1),
@@ -651,6 +652,14 @@ fn recovered_pair_quorums(
     ) {
         return Ok(false);
     }
+    devices.admit_certificate(
+        Signed {
+            signature: code.sign(&recovered)?,
+            statement: recovered,
+        },
+        &code.verifying_key(),
+        end,
+    )?;
     let reissued = recovery_event(
         p(4),
         RecoveryEventKind::IdentityReissued,
@@ -662,14 +671,6 @@ fn recovered_pair_quorums(
     )?;
     let new_key = SigningKey::generate(rng, KeyClass::Device);
     let mut policy = original.clone();
-    policy.devices.insert(
-        d(3),
-        SuccessionSigner {
-            principal: devices.principal(),
-            key: devices.device(d(3)).ok_or(Error::Malformed)?.current_key(),
-            verified_anchor: statement.anchor,
-        },
-    );
     policy.devices.insert(
         d(4),
         SuccessionSigner {
@@ -708,8 +709,34 @@ fn recovered_pair_quorums(
             },
         ),
     ] {
+        let mut policy = policy.clone();
+        let impersonation = SuccessionVote {
+            device: d(0),
+            statement: reissued_vote.statement.clone(),
+        };
         policy.quorum = quorum;
         let mut view = SequencerView::new(space(), Generation(1), BrokerId([1; 32]));
+        if !refused(
+            view.succeed(
+                statement,
+                &[recovered_vote.clone(), votes[1].clone()],
+                &policy,
+            ),
+            Outcome::PolicyDenied,
+        ) || !refused(
+            view.succeed(statement, &[impersonation, votes[1].clone()], &policy),
+            Outcome::PolicyDenied,
+        ) {
+            return Ok(false);
+        }
+        policy.devices.insert(
+            d(3),
+            SuccessionSigner {
+                principal: devices.principal(),
+                key: devices.device(d(3)).ok_or(Error::Malformed)?.current_key(),
+                verified_anchor: statement.anchor,
+            },
+        );
         if !lock.permits(devices.principal())
             || lock.permits(reissued.principal)
             || reissued.principal_marking()

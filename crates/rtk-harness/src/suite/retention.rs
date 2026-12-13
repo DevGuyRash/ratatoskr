@@ -823,7 +823,7 @@ fn succession_after_burn(
     let successor = SigningKey::generate(rng, KeyClass::Broker);
     let statement = SuccessionStatement {
         space: space(),
-        new_broker: BrokerId([8; 32]),
+        new_broker: BrokerId::from_key(&successor.verifying_key()),
         generation: Generation(2),
         anchor,
     };
@@ -861,7 +861,8 @@ fn succession_after_burn(
             statement: Signed::sign(statement.clone(), key)?,
         })
     };
-    let mut view = SequencerView::new(space(), Generation(1), BrokerId([1; 32]));
+    let home = BrokerId::from_key(&message.broker_key);
+    let mut view = SequencerView::new(space(), Generation(1), home);
     let other = vote(d(2), &message.recipient)?;
     let fenced = refused(
         view.succeed(
@@ -877,23 +878,87 @@ fn succession_after_burn(
         &rtk_delivery::decode_succession(&rtk_codec::to_vec(&votes)?)?,
         &policy,
     )?;
+    use rtk_broker::{
+        burn_feed::{Page, Query},
+        federation::{PeerHello, PeerMessage},
+    };
+    let peers = BTreeMap::from([
+        (home, message.broker_key),
+        (statement.new_broker, successor.verifying_key()),
+    ]);
+    let peer_key = peers
+        .iter()
+        .find_map(|(id, key)| view.accepts(*id, statement.generation).then_some(key))
+        .ok_or(Error::Refused(Outcome::Fenced))?;
+    let hello = PeerMessage::Hello(Signed::sign(
+        PeerHello {
+            from: statement.new_broker,
+            to: home,
+            exporter: [19; 32],
+            at: head.at,
+        },
+        &successor,
+    )?);
+    let PeerMessage::Hello(greeting) = PeerMessage::decode(&hello.encode()?)? else {
+        return Err(Error::Malformed);
+    };
+    let remote = greeting.verify(peer_key)?;
+    if remote.from != BrokerId::from_key(peer_key)
+        || remote.to != home
+        || view.accepts(home, statement.generation)
+        || greeting.verify(&message.broker_key).is_ok()
+    {
+        return Ok(false);
+    }
+    let query = Query {
+        space: target.space,
+        after: head.journal.position,
+        nonce: [71; 32],
+    };
+    let page = Signed::sign(
+        Page {
+            query: query.clone(),
+            entries: vec![],
+            head: Signed::sign(head.clone(), &successor)?,
+        },
+        &successor,
+    )?;
+    let response = PeerMessage::Response {
+        id: 7,
+        frames: vec![Frame {
+            cap: rtk_proto::caps::SIGNATURE_BINDING
+                .parse()
+                .map_err(|_| Error::Malformed)?,
+            op: "burn.sync".into(),
+            corr: 7,
+            body: rtk_codec::to_vec(&page)?,
+        }],
+    };
+    let PeerMessage::Response { id: 7, frames } = PeerMessage::decode(&response.encode()?)? else {
+        return Err(Error::Malformed);
+    };
+    let [frame] = frames.as_slice() else {
+        return Err(Error::Malformed);
+    };
+    let reply: Signed<Page> = rtk_codec::from_slice(&frame.body)?;
+    let verified = reply.verify(peer_key)?;
+    if verified.query.nonce != query.nonce
+        || verified.query.space != target.space
+        || verified.query.after != head.journal.position
+        || !verified.entries.is_empty()
+        || reply.verify(&message.broker_key).is_ok()
+    {
+        return Ok(false);
+    }
     let mut restored = BurnFeed::resume(rtk_codec::from_slice(&rtk_codec::to_vec(feed)?)?)?;
     let mut regressed = head.clone();
     regressed.journal.position = 0;
     let missing = refused(
-        restored.finish_sync(
-            &Signed::sign(regressed, &successor)?,
-            &successor.verifying_key(),
-            head.at,
-        ),
+        restored.finish_sync(&Signed::sign(regressed, &successor)?, peer_key, head.at),
         Outcome::PolicyInputStale,
     );
     let blocked = !restored.catch_up_ready();
-    restored.finish_sync(
-        &Signed::sign(head.clone(), &successor)?,
-        &successor.verifying_key(),
-        head.at,
-    )?;
+    restored.finish_sync(&verified.head, peer_key, head.at)?;
     Ok(fenced
         && view.anchor() == Some(anchor)
         && view.accepts(statement.new_broker, statement.generation)

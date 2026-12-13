@@ -228,9 +228,26 @@ fn durable_resume(
     use rtk_delivery::{ClaimCoordinator, Workflow, WorkflowStep, WorkflowStepState};
     use std::io::Write;
     let id = request();
-    let mut claims = ClaimCoordinator::new(id);
+    let roster = [
+        (d(1), delegate.principal),
+        (d(2), delegate.principal),
+        (d(3), delegate.parent),
+    ];
+    let mut claims = ClaimCoordinator::anycast(
+        id,
+        roster
+            .into_iter()
+            .filter_map(|(device, principal)| (principal == delegate.principal).then_some(device))
+            .collect(),
+    )?;
     claims.set_quorum(rtk_delivery::QuorumStatus::Established);
     let lease = DurationMs::from_secs(30);
+    if !refused(
+        claims.acquire(d(3), now, lease),
+        Outcome::DeclinedByExecutor,
+    ) {
+        return Ok(false);
+    }
     let first = claims.acquire(d(1), now, lease)?;
     let compensation = RequestId::from_bytes([2; 16]);
     let mut workflow = Workflow::new(vec![
@@ -435,7 +452,7 @@ pub(super) fn federated_anycast(
         let recipient = p(id);
         let rule = |action, ceiling| {
             ConsentRule::new(
-                ConsentSubject::Principal(p(2)),
+                ConsentSubject::Principal(remote),
                 action,
                 decision,
                 ceiling,
@@ -466,6 +483,22 @@ pub(super) fn federated_anycast(
                 None,
             )
         };
+        let other = ConsentWorld {
+            sender: Some(p(9)),
+            ..world.clone()
+        };
+        if evaluate_private_consent(
+            now,
+            Some(&manifest),
+            ConsentAction::Dispatch,
+            &other,
+            PrincipalKind::Human,
+            None,
+        )
+        .is_allow()
+        {
+            return Ok(false);
+        }
         let dispatch = consent(ConsentAction::Dispatch);
         if dispatch.is_allow() {
             eligible.insert(d(id as u8));

@@ -4,6 +4,7 @@ use rtk_labels::evidence::{EvidenceManifest, NAMED_GROUPS, ResultTarget};
 #[test]
 fn covering_array_reaches_every_registered_parameter_pair_without_claiming_execution() {
     let report = combination_report([1; 32], 17).unwrap();
+    assert_eq!(report.manifest.pairs.len(), 771);
     for pair in &report.manifest.pairs {
         assert!(
             report
@@ -33,7 +34,7 @@ fn covering_array_reaches_every_registered_parameter_pair_without_claiming_execu
             .collect::<Vec<_>>(),
         [
             "NG-01", "NG-03", "NG-04", "NG-05", "NG-07", "NG-08", "NG-09", "NG-10", "NG-11",
-            "NG-12", "NG-13", "NG-14", "NG-15", "NG-16", "NG-17", "NG-18", "NG-20"
+            "NG-12", "NG-13", "NG-14", "NG-15", "NG-16", "NG-17", "NG-20"
         ]
     );
     assert_eq!(
