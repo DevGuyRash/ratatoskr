@@ -19,7 +19,8 @@ mod transparency;
 pub use transparency::STORAGE_KEY;
 mod handles;
 pub use handles::{
-    ControllerHandleRequest, Forward, ForwardRequest, HandleAction, HandleEvent, Resolution,
+    ControllerHandleRequest, Forward, ForwardRequest, HandleAction, HandleEvent, HandleLookup,
+    Resolution,
 };
 mod revocation;
 pub use revocation::*;
