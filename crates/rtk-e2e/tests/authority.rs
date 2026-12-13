@@ -235,6 +235,51 @@ async fn tickets_enroll_a_human_and_an_agent_once_and_publish_both_in_kt() {
     daemon.stop().await;
 }
 
+async fn enrollment_endpoint(
+    org: &mut Org,
+    state: &std::path::Path,
+) -> (
+    rtk_sdk::Endpoint,
+    std::sync::Arc<rtk_crypto::MemoryKeyStore>,
+    rtk_crypto::SigningKey,
+) {
+    use rtk_crypto::{KeyClass, MemoryKeyStore, SigningKey};
+    use std::sync::Arc;
+    let pins = &org.configuration.organization.statement;
+    let kt = rtk_sdk::KtTrust {
+        origin: format!("rtk.{}/kt/1", pins.namespace),
+        log_key: pins.kt_log.clone(),
+        vrf: pins.kt_vrf,
+        ..rtkd_core::endpoint::local_kt_trust()
+    };
+    let keys = Arc::new(MemoryKeyStore::new());
+    let release = SigningKey::generate(&mut org.rng, KeyClass::ReleaseSigner);
+    let endpoint = rtk_sdk::Endpoint::create(
+        rtk_store::EndpointStore::in_memory().unwrap(),
+        rtk_sdk::EndpointConfig {
+            keystore: keys.clone(),
+            clock: Arc::new(SystemClock),
+            rng: Box::new(rtk_crypto::OsRng),
+            pool: Arc::new(
+                rtk_crypto::ComputePool::new(2.try_into().unwrap(), 32.try_into().unwrap())
+                    .unwrap(),
+            ),
+            profiles: rtkd_core::endpoint::approved_profiles(&release).unwrap(),
+            trust: rtk_sdk::TrustAnchors {
+                kt,
+                org_roots: vec![rtk_identity::OrgRoot::new(org.org, org.configuration.root)],
+                broker: rtk_sdk::local_broker::key(&state.join("broker")).unwrap(),
+                release_signers: vec![release.verifying_key()],
+            },
+            operations: rtk_policy::OperationRegistry::core(),
+            wake: rtk_sdk::WakeLimits::default(),
+        },
+    )
+    .await
+    .unwrap();
+    (endpoint, keys, release)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn device_code_enrollment_needs_a_human_ceremony_on_a_separate_device() {
     use rtk_authority::{CodeSelection, DeviceCodeDecision, DeviceCodePoll};
@@ -256,9 +301,14 @@ async fn device_code_enrollment_needs_a_human_ceremony_on_a_separate_device() {
         panic!("a device code and its bearer")
     };
     let bearer = EnrollmentBearer::from_bytes(&secret).unwrap();
-    let device = DeviceId::from_bytes([5; 16]);
-    let key = SigningKey::generate(&mut org.rng, KeyClass::Device);
-    let proof = EnrollmentProof::sign(&ticket, &bearer.token().unwrap(), device, &key).unwrap();
+    use rtk_crypto::KeyStore;
+    let state = tempfile::tempdir().unwrap();
+    let (endpoint, keys, _) = enrollment_endpoint(&mut org, state.path()).await;
+    let device = endpoint.device();
+    let key = keys.signing_key(rtk_sdk::DEVICE_KEY).unwrap().unwrap();
+    let proof = endpoint
+        .enrollment_proof(&ticket, &bearer.token().unwrap())
+        .unwrap();
     daemon
         .call_with(
             AuthorityRequest::ProveDeviceCode {
@@ -381,6 +431,64 @@ async fn device_code_enrollment_needs_a_human_ceremony_on_a_separate_device() {
         Outcome::SignatureInvalid
     );
     assert!(daemon.call(approve()).await.is_err());
+    daemon.stop().await;
+    let daemon = Daemon::start(org.state.path()).await;
+    let AuthorityResponse::Lookup(lookup) = daemon
+        .call(AuthorityRequest::Lookup(
+            rtk_kt::LookupIdentifier::Principal(agent),
+        ))
+        .await
+        .unwrap()
+        .0
+    else {
+        panic!("agent lookup");
+    };
+    let rtk_kt::LookupResult::Found(found) = *lookup else {
+        panic!("admission persisted")
+    };
+    let AuthorityResponse::Checkpoint(Some(note)) =
+        daemon.call(AuthorityRequest::Checkpoint).await.unwrap().0
+    else {
+        panic!("signed checkpoint")
+    };
+    let evidence = rtk_sdk::KtProof {
+        lookup: *found,
+        checkpoint: *note,
+    };
+    let install = |proof| {
+        endpoint.install_sponsored_identity(
+            polled.certificate.clone(),
+            polled.credential.clone(),
+            org.configuration.organization.statement.authority.clone(),
+            proof,
+        )
+    };
+    let mut omitted = evidence.clone();
+    omitted.lookup.entry.attributes.clear();
+    assert_eq!(
+        install(omitted).await.unwrap_err().outcome(),
+        Outcome::NotAdmitted
+    );
+    let mut changed = evidence.clone();
+    changed.lookup.entry.controller_set = None;
+    assert!(install(changed).await.is_err());
+    assert!(endpoint.identity().await.is_err());
+    install(evidence.clone()).await.unwrap();
+    install(evidence).await.unwrap();
+    let facts = endpoint.identity_facts(agent).await.unwrap();
+    assert_eq!(facts.chain.len(), 1);
+    assert_eq!(facts.chain[0].signer, human.device_key.verifying_key());
+    assert_eq!(facts.chain[0].certificate, certificate);
+    assert_eq!(
+        endpoint
+            .identity()
+            .await
+            .unwrap()
+            .certificate
+            .statement
+            .device,
+        device
+    );
     daemon.stop().await;
 }
 
@@ -2320,7 +2428,7 @@ async fn installed_endpoint_reads_role_monitor_without_claiming_witnessed_kt() {
         dto::{ExplainRequest, ExplainTarget, PrincipalPageRequest, Reply},
         ops,
     };
-    use rtk_crypto::{KeyClass, KeyStore, MemoryKeyStore, SigningKey};
+    use rtk_crypto::KeyStore;
     use rtkd_core::{
         endpoint::EndpointRuntime,
         process::ProcessRole,
@@ -2332,31 +2440,7 @@ async fn installed_endpoint_reads_role_monitor_without_claiming_witnessed_kt() {
     let source = support::StatusSource::start().await;
     org.trust_status_origin(&source.ca, &source.origin, source.address);
     let daemon = Daemon::start(org.state.path()).await;
-    let keys = Arc::new(MemoryKeyStore::new());
-    let release = SigningKey::generate(&mut org.rng, KeyClass::ReleaseSigner);
-    let endpoint = rtk_sdk::Endpoint::create(
-        rtk_store::EndpointStore::in_memory().unwrap(),
-        rtk_sdk::EndpointConfig {
-            keystore: keys.clone(),
-            clock: Arc::new(SystemClock),
-            rng: Box::new(rtk_crypto::OsRng),
-            pool: Arc::new(
-                rtk_crypto::ComputePool::new(2.try_into().unwrap(), 32.try_into().unwrap())
-                    .unwrap(),
-            ),
-            profiles: rtkd_core::endpoint::approved_profiles(&release).unwrap(),
-            trust: rtk_sdk::TrustAnchors {
-                kt: rtkd_core::endpoint::local_kt_trust(),
-                org_roots: vec![rtk_identity::OrgRoot::new(org.org, org.configuration.root)],
-                broker: rtk_sdk::local_broker::key(&state.path().join("broker")).unwrap(),
-                release_signers: vec![release.verifying_key()],
-            },
-            operations: rtk_policy::OperationRegistry::core(),
-            wake: rtk_sdk::WakeLimits::default(),
-        },
-    )
-    .await
-    .unwrap();
+    let (endpoint, keys, release) = enrollment_endpoint(&mut org, state.path()).await;
     let plan = org.human_plan(2);
     let (ticket, bearer) = issued(
         daemon

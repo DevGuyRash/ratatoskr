@@ -103,7 +103,7 @@ impl Statement for RecoveryBinding {
 }
 
 /// What the endpoint knows, authenticated, about one principal: its credential, its
-/// device-set chain in order (the first entry a self-admitted first device), and KT inclusion
+/// device-set chain in order (starting with the verified enrollment), and KT inclusion
 /// evidence for its devices.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PrincipalFacts {
@@ -223,6 +223,35 @@ impl PrincipalFacts {
             }
             DeviceSet::from_initial_org(
                 first.certificate.clone(),
+                &self.authority,
+                trust.root(self.credential.statement.org)?,
+                now,
+                self.credential.statement.kind,
+                self.recovery_key,
+            )?
+        } else if let rtk_proto::Admitter::Device(id) = first.certificate.statement.admitted_by
+            && id != first.certificate.statement.device
+        {
+            let trust = trust.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+            let admission = self
+                .kt
+                .iter()
+                .filter(|proof| {
+                    proof.lookup.identifier == rtk_kt::LookupIdentifier::Principal(self.principal())
+                        && proof
+                            .lookup
+                            .entry
+                            .devices
+                            .contains(&first.certificate.statement)
+                })
+                .find_map(|proof| proof.lookup.entry.sponsored_admission())
+                .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+            if admission.statement.signer != first.signer {
+                return Err(Outcome::NotAdmitted.into());
+            }
+            DeviceSet::from_sponsored(
+                first.certificate.clone(),
+                admission,
                 &self.authority,
                 trust.root(self.credential.statement.org)?,
                 now,

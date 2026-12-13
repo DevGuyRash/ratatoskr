@@ -682,6 +682,46 @@ impl Endpoint {
     /// principal's credential. Both are checked against this device's key and the pinned roots,
     /// and the principal's own device set is recorded as authenticated facts.
     pub async fn install_identity(&self, identity: Identity) -> Result<()> {
+        self.install_enrollment(identity, None).await
+    }
+
+    /// Install a device-code or parent-ticket certificate (§4.2). The authority
+    /// confirmation travels with the exact principal lookup and pinned log checkpoint.
+    pub async fn install_sponsored_identity(
+        &self,
+        certificate: Signed<DeviceCertificate>,
+        credential: Signed<PrincipalCredential>,
+        authority: IdentityAuthorityKeyCertificate,
+        proof: facts::KtProof,
+    ) -> Result<()> {
+        let entry = &proof.lookup.entry;
+        if !matches!(certificate.statement.admitted_by, Admitter::Device(id) if id != certificate.statement.device)
+            || !entry.credentials.contains(&credential.statement)
+        {
+            return Err(Outcome::NotAdmitted.into());
+        }
+        let signer = entry
+            .sponsored_admission()
+            .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
+            .statement
+            .signer;
+        self.install_enrollment(
+            Identity {
+                certificate,
+                credential,
+                certificate_signer: signer,
+                authority,
+            },
+            Some(proof),
+        )
+        .await
+    }
+
+    async fn install_enrollment(
+        &self,
+        identity: Identity,
+        proof: Option<facts::KtProof>,
+    ) -> Result<()> {
         let device = self.inner.device;
         let key = self.device_key();
         self.run_changed(move |ctx| {
@@ -702,6 +742,13 @@ impl Endpoint {
             if credential.principal_id != certificate.principal {
                 return Err(SdkError::Outcome(Outcome::NotAdmitted));
             }
+            if proof.is_some() && ctx.tx.exists(kind::SINGLETON, IDENTITY)? {
+                let existing = ctx.identity()?;
+                if existing != identity {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+            }
+            let sponsored = proof.is_some();
             let facts = PrincipalFacts {
                 credential: identity.credential.clone(),
                 authority: identity.authority.clone(),
@@ -712,13 +759,13 @@ impl Endpoint {
                 recovery_key: None,
                 recovery_binding: None,
                 recovery_changes: Vec::new(),
-                kt: Vec::new(),
+                kt: proof.into_iter().collect(),
                 removals: Vec::new(),
                 rotations: Vec::new(),
             };
             match facts::load(ctx.tx, credential.principal_id)? {
-                Some(_) => {}
-                None => facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts)?,
+                Some(_) if !sponsored => {}
+                _ => facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts)?,
             }
             ctx.tx.put(kind::SINGLETON, IDENTITY, &identity)?;
             Ok(())
