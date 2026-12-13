@@ -79,6 +79,13 @@ fn message() -> MessageRef {
 fn check(name: &str, value: bool) -> (String, bool) {
     (name.into(), value)
 }
+fn freshness_limit(param: rtk_types::Param) -> Result<DurationMs, Error> {
+    use rtk_types::defaults::{Bound, Value};
+    match param.spec().bound {
+        Bound::AtMost(Value::Duration(limit)) => Ok(limit),
+        _ => Err(Error::Malformed),
+    }
+}
 fn refused<T, E: HasOutcome>(result: Result<T, E>, outcome: Outcome) -> bool {
     result.is_err_and(|e| e.outcome() == outcome)
 }

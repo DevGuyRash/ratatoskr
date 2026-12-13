@@ -100,59 +100,76 @@ fn covering_array_reaches_every_registered_parameter_pair_without_claiming_execu
         .into()
     );
     let records = &report.manifest.results;
-    for record in records {
-        let ResultTarget::Pair {
-            first,
-            first_class,
-            second,
-            ..
-        } = &record.run().target
-        else {
-            continue;
-        };
-        let source: &str = match first.as_str() {
-            "consent.bridge-opt-in" => &format!("H-RPL-14/bridge/{first_class}"),
+    let admissions = [
+        ("direct", "native"),
+        ("direct", "host-trusting"),
+        ("bridged-pair", "native"),
+        ("bridged-pair", "host-trusting"),
+    ];
+    for pair in report.manifest.pairs.iter().filter(|pair| pair.covered) {
+        let (first, second) = (&pair.first, &pair.second);
+        let sources: Vec<String> = match first.as_str() {
+            "consent.bridge-opt-in" => vec![format!("H-RPL-14/bridge/{}", pair.first_class)],
             "core.admission-validation" | "core.security-bounds" | "core.typed-outcomes" => {
-                let path = record.run().case.strip_prefix("combination/").unwrap();
-                let (source, _) = path.split_once("/seed/").unwrap();
-                if matches!(source, "H-RPL-14/bridge/fresh" | "H-RPL-14/bridge/stale") {
-                    assert_eq!(first.as_str(), "core.security-bounds");
-                    assert_eq!(second.as_str(), "core.typed-outcomes");
-                } else {
-                    let (space, client) = source
-                        .strip_prefix("H-ADM-7/")
-                        .unwrap()
-                        .split_once('/')
-                        .unwrap();
-                    assert!(matches!(space, "direct" | "bridged-pair"));
-                    assert!(matches!(client, "native" | "host-trusting"));
-                    if let Some(lock) = second.as_str().strip_prefix("space.") {
-                        assert_eq!(lock, space);
+                let mut sources = Vec::new();
+                for (space, client) in admissions {
+                    if first.as_str() == "core.admission-validation" && pair.first_class != client {
+                        continue;
                     }
-                    if first.as_str() == "core.admission-validation" {
-                        assert_eq!(first_class, client);
+                    if second
+                        .as_str()
+                        .strip_prefix("space.")
+                        .is_some_and(|lock| lock != space)
+                    {
+                        continue;
                     }
+                    sources.push(format!("H-ADM-7/{space}/{client}"));
                 }
-                source
+                if first.as_str() == "core.security-bounds"
+                    && second.as_str() == "core.typed-outcomes"
+                {
+                    sources.extend([
+                        "H-RPL-14/bridge/fresh".into(),
+                        "H-RPL-14/bridge/stale".into(),
+                    ]);
+                }
+                sources
             }
-            "bridge.notify.fixed" => "H-LNK-9/NG-16",
-            "secret.budget.partitioned" => "H-SEC-8/NG-13",
-            "link.l0" => "H-RCH-1/L0",
-            "link.l1" => "H-RCH-1/L1",
-            "link.l2" => "H-RCH-1/L2",
-            "link.l3" => "H-RCH-1/L3",
-            _ => "canonical/PB3/after-append/evidence-lost",
+            "bridge.notify.fixed" => vec!["H-LNK-9/NG-16".into()],
+            "secret.budget.partitioned" => vec!["H-SEC-8/NG-13".into()],
+            "link.l0" => vec!["H-RCH-1/L0".into()],
+            "link.l1" => vec!["H-RCH-1/L1".into()],
+            "link.l2" => vec!["H-RCH-1/L2".into()],
+            "link.l3" => vec!["H-RCH-1/L3".into()],
+            _ => vec!["canonical/PB3/after-append/evidence-lost".into()],
         };
-        let prefix = format!("combination/{source}/seed/17");
-        assert_eq!(record.run().case, format!("{prefix}/pair/{first}/{second}"));
-        for id in [first, second] {
-            assert!(
-                records
-                    .iter()
-                    .any(|r| r.run().case == format!("{prefix}/capability/{id}")
-                        && r.run().target == ResultTarget::Capability(id.clone()))
-            );
+        let target = ResultTarget::Pair {
+            first: first.clone(),
+            first_class: pair.first_class.clone(),
+            second: second.clone(),
+            second_class: pair.second_class.clone(),
+        };
+        let mut actual: Vec<_> = records
+            .iter()
+            .filter(|r| r.run().target == target)
+            .map(|r| r.run().case.clone())
+            .collect();
+        let mut expected = Vec::new();
+        for source in sources {
+            let prefix = format!("combination/{source}/seed/17");
+            expected.push(format!("{prefix}/pair/{first}/{second}"));
+            for id in [first, second] {
+                assert!(
+                    records
+                        .iter()
+                        .any(|r| r.run().case == format!("{prefix}/capability/{id}")
+                            && r.run().target == ResultTarget::Capability(id.clone()))
+                );
+            }
         }
+        actual.sort();
+        expected.sort();
+        assert_eq!(actual, expected);
     }
     assert!(report.manifest.signature.is_none());
     assert!(!report.observed_capabilities.is_empty());

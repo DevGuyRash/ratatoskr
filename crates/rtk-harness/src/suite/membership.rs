@@ -282,6 +282,7 @@ pub(super) fn run(
         "pair admits the principal-held device",
         validate_add_commit(&add, &policy, now).is_ok(),
     ));
+    let max_age = freshness_limit(rtk_types::Param::KtMaxStaleness)?;
     for (class, direct, bridged) in [
         (
             ClientClass::Native,
@@ -333,7 +334,9 @@ pub(super) fn run(
             };
             request.label = ConfidentialityLabel::Sealed;
             let edge = request.kt.head_at.saturating_add(request.kt_max_staleness);
-            let sealed = validate_add_commit(&request, &policy, edge).is_ok();
+            let sealed = request.witness_k == 2
+                && request.kt.witness_operators.len() == 2
+                && validate_add_commit(&request, &policy, edge).is_ok();
             let stale = validate_add_commit(
                 &request,
                 &policy,
@@ -343,14 +346,16 @@ pub(super) fn run(
             relaxed.witness_k = 1;
             let witness = validate_add_commit(&relaxed, &policy, now);
             relaxed.witness_k = request.witness_k;
-            relaxed.kt_max_staleness =
-                DurationMs::from_hours(24).saturating_add(DurationMs::from_millis(1));
+            relaxed.kt_max_staleness = max_age;
+            let at_limit = validate_add_commit(&relaxed, &policy, now).is_ok();
+            relaxed.kt_max_staleness = max_age.saturating_add(DurationMs::from_millis(1));
             let age = validate_add_commit(&relaxed, &policy, now);
             request.lock = denied;
             checks.push(check(
                 criterion,
                 confidential
                     && sealed
+                    && at_limit
                     && matches!(
                         &stale,
                         Err(IdentityError::AdmissionRejected {

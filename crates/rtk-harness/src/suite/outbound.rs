@@ -722,7 +722,16 @@ fn projections(
         ));
     }
     let checks = results.entry("H-RPL-14").or_default();
-    let limit = DurationMs::from_hours(24);
+    let mut projections = ProjectionStore::default();
+    projections.accept(ConsentProjection {
+        principal: p(1),
+        space: space(),
+        cg: 1,
+        value: DerivativeValue::Allow,
+        bridge_attachments: [registration].into(),
+        published_at: now,
+    })?;
+    let limit = freshness_limit(rtk_types::Param::ConsentFreshness)?;
     let beyond = limit.saturating_add(DurationMs::from_millis(1));
     for (criterion, age, fresh) in [
         (crate::coverage::OPT_IN_FRESH, limit, true),
