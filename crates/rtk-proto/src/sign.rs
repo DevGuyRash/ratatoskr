@@ -108,6 +108,11 @@ pub mod classes {
         "ratatoskr.device-certificate.org",
         KeyClass::IdentityAuthority,
     );
+    /// Authority confirmation of a parent or device-code admission (§4.2).
+    pub const SPONSORED_ADMISSION: StatementClass = StatementClass::new(
+        "ratatoskr.identity.sponsored-admission",
+        KeyClass::IdentityAuthority,
+    );
     /// A custodian key certified by its device (§4.1, §7.11).
     pub const CUSTODIAN_KEY: StatementClass =
         StatementClass::new("ratatoskr.custodian-key", KeyClass::Device);
@@ -200,6 +205,7 @@ pub mod classes {
         DEVICE_CERTIFICATE,
         DEVICE_CERTIFICATE_RECOVERY,
         DEVICE_CERTIFICATE_ORG,
+        SPONSORED_ADMISSION,
         CUSTODIAN_KEY,
         PRINCIPAL_CREDENTIAL,
         JOIN_CONSENT,

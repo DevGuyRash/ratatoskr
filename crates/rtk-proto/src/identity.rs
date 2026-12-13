@@ -17,7 +17,7 @@ use crate::sign::{Statement, classes, tagged_digest};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Admitter {
-    /// A device already in the principal's set.
+    /// An existing device, including a first agent device's approving human (§4.2).
     Device(DeviceId),
     /// The principal's recovery signer.
     RecoverySigner(PrincipalId),
@@ -51,6 +51,43 @@ impl Statement for DeviceCertificate {
             Admitter::RecoverySigner(_) => classes::DEVICE_CERTIFICATE_RECOVERY,
             Admitter::OrgEnrollment(_) => classes::DEVICE_CERTIFICATE_ORG,
         }
+    }
+}
+
+/// Authority confirmation of the approving key for an agent's first certificate (§4.2).
+/// The digest covers the approving device's signed certificate, including both device IDs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SponsoredAdmission {
+    pub org: OrgId,
+    pub kind: PrincipalKind,
+    pub signer: VerifyingKey,
+    pub certificate_digest: [u8; 32],
+}
+
+impl SponsoredAdmission {
+    /// Bind the exact signature as well as the admitted device and key.
+    pub fn new(
+        org: OrgId,
+        kind: PrincipalKind,
+        signer: VerifyingKey,
+        certificate: &crate::Signed<DeviceCertificate>,
+    ) -> Result<Self, ProtoError> {
+        certificate.verify(&signer)?;
+        Ok(Self {
+            org,
+            kind,
+            signer,
+            certificate_digest: tagged_digest(
+                "ratatoskr.authority.device-certificate",
+                certificate,
+            )?,
+        })
+    }
+}
+
+impl Statement for SponsoredAdmission {
+    fn statement_class(&self) -> StatementClass {
+        classes::SPONSORED_ADMISSION
     }
 }
 
