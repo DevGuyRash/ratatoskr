@@ -1,5 +1,9 @@
 //! §23.3. Export the unsigned coverage evidence for this exact rehearsal executable.
 #![forbid(unsafe_code)]
+#[path = "../../rtk-sdk/tests/common/archive.rs"]
+mod archive;
+#[path = "../../rtk-sdk/tests/common/mod.rs"]
+mod common;
 mod support;
 use rtk_labels::evidence::{EvidenceManifest, RunOutcome};
 use std::{env, fs, io};

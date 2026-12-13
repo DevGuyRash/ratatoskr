@@ -31,44 +31,43 @@ pub(super) fn run(
     template: &PublicHeader,
 ) -> Result<rtk_mls::GroupSnapshot, Error> {
     use rtk_labels::platform::{self, InstallType, Platform};
-    for os in [Platform::Linux, Platform::MacOs, Platform::Windows] {
-        for arch in ["x86-64", "AArch64"] {
-            let classes = platform::unconfined(os, InstallType::User);
-            let recipient = rtk_secrets::custody::RecipientPath {
-                mode: rtk_secrets::custody::CarryMode::S2Bound,
-                agent: true,
-                enforcement: classes.x.class,
-                custody: rtk_secrets::custody::Custody {
-                    class: classes.sc.class,
-                    basis: rtk_secrets::custody::ClassBasis::Declared,
-                },
-                veiled: false,
-                signed_same_host_ack: false,
-                require_attested: false,
-            };
-            let evidence = rtk_secrets::custody::CapabilityEvidence {
-                kind: rtk_types::SecretKind::Token,
-                recognized_kind: None,
-                policy_decrypts: false,
-                policy_mints: false,
-                destination_mints: false,
-                issuer_scope_mints: false,
-                creator_declares_minting: false,
-                production: false,
-            };
-            let (dm, _) = exchange(results, rng, template, Exchange::Platform(arch))?;
-            results.entry("H-RCH-4").or_default().push(check(
-                &format!("{os:?} {arch} simulated user startup and direct exchange"),
-                dm && refused(
-                    rtk_secrets::custody::check_recipient(&evidence, recipient),
-                    Outcome::UnsupportedForRecipient,
-                ) && classes.row.is_some_and(|r| {
-                    r.tier_one && r.sandbox_built == matches!(os, Platform::Linux)
-                }) && classes.sc.class == rtk_types::CustodianClass::Sc3
-                    && classes.x.class == rtk_types::EnforcementClass::X1
-                    && classes.cc.class == rtk_types::ControllerSeparation::Cc3,
-            ));
-        }
+    for (os, arch) in super::platforms::targets() {
+        let classes = platform::unconfined(os, InstallType::User);
+        let recipient = rtk_secrets::custody::RecipientPath {
+            mode: rtk_secrets::custody::CarryMode::S2Bound,
+            agent: true,
+            enforcement: classes.x.class,
+            custody: rtk_secrets::custody::Custody {
+                class: classes.sc.class,
+                basis: rtk_secrets::custody::ClassBasis::Declared,
+            },
+            veiled: false,
+            signed_same_host_ack: false,
+            require_attested: false,
+        };
+        let evidence = rtk_secrets::custody::CapabilityEvidence {
+            kind: rtk_types::SecretKind::Token,
+            recognized_kind: None,
+            policy_decrypts: false,
+            policy_mints: false,
+            destination_mints: false,
+            issuer_scope_mints: false,
+            creator_declares_minting: false,
+            production: false,
+        };
+        let (dm, _) = exchange(results, rng, template, Exchange::Platform(arch))?;
+        results.entry("H-RCH-4").or_default().push(check(
+            &format!("{os:?} {arch} simulated user startup and direct exchange"),
+            dm && refused(
+                rtk_secrets::custody::check_recipient(&evidence, recipient),
+                Outcome::UnsupportedForRecipient,
+            ) && classes
+                .row
+                .is_some_and(|r| r.tier_one && r.sandbox_built == matches!(os, Platform::Linux))
+                && classes.sc.class == rtk_types::CustodianClass::Sc3
+                && classes.x.class == rtk_types::EnforcementClass::X1
+                && classes.cc.class == rtk_types::ControllerSeparation::Cc3,
+        ));
     }
     let local = platform::unconfined(Platform::Linux, InstallType::User);
     results.entry("H-RPL-10").or_default().push(check(

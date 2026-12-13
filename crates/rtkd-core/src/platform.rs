@@ -278,55 +278,31 @@ pub fn classify(host: &HostProbe, context: ClassContext<'_>) -> PlatformReport {
     } else {
         context.install
     };
-    let baseline = platform::unconfined(host.platform, install);
-    let row = baseline.row;
-    let confined = row.is_some_and(|r| r.sandbox_built)
-        && matches!(context.agent, AgentPlacement::Confined(_));
-    let isolated = match row.map(|r| r.custodian) {
-        Some(CustodianConstruction::LinuxConfinement) => confined,
-        Some(CustodianConstruction::LinuxIdentity) => {
-            matches!(context.custody, Custody::VerifiedService(_))
-        }
-        _ => false,
-    };
-    let sc = if matches!(context.custody, Custody::RemoteUseApi) {
-        reported(
-            CustodianClass::Sc1,
-            "remote custodian; use API only",
-            "remote-use-api",
-        )
-    } else if isolated {
-        reported(
-            CustodianClass::Sc2,
-            "same-host custody; conditional on isolation",
-            if install == InstallType::System {
-                "linux-system-service-identity"
-            } else {
-                "linux-userns-landlock-seccomp"
-            },
-        )
-    } else {
-        baseline.sc
-    };
-    let x = if confined {
-        reported(
-            EnforcementClass::X2,
-            "enforced-conditional on confinement",
-            "linux-userns-landlock-seccomp",
-        )
-    } else if matches!(context.agent, AgentPlacement::Unmediated) {
-        reported(EnforcementClass::X0, "advisory, no bound", "none")
-    } else {
-        baseline.x
-    };
-    let cc = match context.controller {
-        ControllerLocation::SeparateDeviceOrService => reported(
-            ControllerSeparation::Cc1,
-            "separate device or service; declared",
-            "separate-controller-device-or-service",
-        ),
-        _ => baseline.cc,
-    };
+    let platform::Placement {
+        sc,
+        x,
+        cc,
+        local_isolation: isolated,
+        row,
+    } = platform::classify(
+        host.platform,
+        install,
+        match context.custody {
+            Custody::RemoteUseApi => CustodianClass::Sc1,
+            Custody::VerifiedService(_) => CustodianClass::Sc2,
+            Custody::Local => CustodianClass::Sc3,
+        },
+        match context.agent {
+            AgentPlacement::Confined(_) => EnforcementClass::X2,
+            AgentPlacement::Mediated => EnforcementClass::X1,
+            AgentPlacement::Unmediated => EnforcementClass::X0,
+        },
+        match context.controller {
+            ControllerLocation::SeparateDeviceOrService => ControllerSeparation::Cc1,
+            ControllerLocation::Reachable => ControllerSeparation::Cc3,
+        },
+    );
+    let confined = x.class == EnforcementClass::X2;
     let delegate = match context.delegate {
         DelegatePlacement::Member => reported(
             DelegateClass::D3,

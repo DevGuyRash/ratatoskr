@@ -213,3 +213,79 @@ pub fn unconfined(platform: Platform, install: InstallType) -> Unconfined {
         ),
     }
 }
+
+/// §17.5. Labels for a placement, never proof of the underlying construction.
+/// Only the daemon can supply live service or confinement receipts.
+pub struct Placement {
+    pub sc: ClassReport<CustodianClass>,
+    pub x: ClassReport<EnforcementClass>,
+    pub cc: ClassReport<ControllerSeparation>,
+    pub local_isolation: bool,
+    pub row: Option<&'static PlatformRow>,
+}
+
+/// Inputs denote the strongest construction observed by the caller. A platform
+/// that lacks it must still reduce the corresponding label. Outside simulated
+/// rehearsals the caller must hold the live service or confinement receipt for
+/// SC-2 or X2. These declared labels cannot substitute for those receipts.
+pub fn classify(
+    platform: Platform,
+    install: InstallType,
+    custody: CustodianClass,
+    agent: EnforcementClass,
+    controller: ControllerSeparation,
+) -> Placement {
+    let baseline = unconfined(platform, install);
+    let row = baseline.row;
+    let confined = row.is_some_and(|r| r.sandbox_built) && agent == EnforcementClass::X2;
+    let isolated = match row.map(|r| r.custodian) {
+        Some(CustodianConstruction::LinuxConfinement) => confined,
+        Some(CustodianConstruction::LinuxIdentity) => custody == CustodianClass::Sc2,
+        _ => false,
+    };
+    let sc = if custody == CustodianClass::Sc1 {
+        reported(
+            CustodianClass::Sc1,
+            "remote custodian; use API only",
+            "remote-use-api",
+        )
+    } else if isolated {
+        reported(
+            CustodianClass::Sc2,
+            "same-host custody; conditional on isolation",
+            if install == InstallType::System {
+                "linux-system-service-identity"
+            } else {
+                "linux-userns-landlock-seccomp"
+            },
+        )
+    } else {
+        baseline.sc
+    };
+    let x = if confined {
+        reported(
+            EnforcementClass::X2,
+            "enforced-conditional on confinement",
+            "linux-userns-landlock-seccomp",
+        )
+    } else if agent == EnforcementClass::X0 {
+        reported(EnforcementClass::X0, "advisory, no bound", "none")
+    } else {
+        baseline.x
+    };
+    let cc = match controller {
+        ControllerSeparation::Cc1 => reported(
+            ControllerSeparation::Cc1,
+            "separate device or service; declared",
+            "separate-controller-device-or-service",
+        ),
+        _ => baseline.cc,
+    };
+    Placement {
+        sc,
+        x,
+        cc,
+        local_isolation: isolated,
+        row,
+    }
+}

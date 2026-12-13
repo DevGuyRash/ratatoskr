@@ -218,6 +218,8 @@ pub struct PairServices<'a> {
     pub runtime: &'a tokio::runtime::Runtime,
     pub store: Option<&'a rtk_store_pg::PostgresPrimaryStore>,
     pub enrollment: fn(&tokio::runtime::Runtime, [u8; 32]) -> Result<(), Error>,
+    pub archive: fn(&tokio::runtime::Runtime) -> bool,
+    pub promotion: fn(&tokio::runtime::Runtime) -> bool,
     pub media: fn(&PairSession<'_>) -> Result<[u8; 32], Error>,
 }
 
@@ -236,9 +238,9 @@ fn report(
     services: Option<&PairServices<'_>>,
 ) -> Result<CombinationRun, Error> {
     let configuration = if services.is_some_and(|s| s.store.is_none()) {
-        "rtk-harness paired policy and MLS exchanges, test-gated SFrame and declared custody. PostgreSQL skipped. No native isolation or production media claim"
+        "rtk-harness simulated tier-one class matrix, archive recovery, paired policy and MLS exchanges, test-gated SFrame and declared custody. PostgreSQL skipped. No native isolation or production media claim"
     } else if services.is_some() {
-        "rtk-harness paired policy and MLS exchanges, PostgreSQL fencing, test-gated SFrame, declared custody and simulated services. No native isolation or production media claim"
+        "rtk-harness simulated tier-one class matrix, archive recovery, paired policy and MLS exchanges, PostgreSQL fencing and promotion, test-gated SFrame, declared custody and simulated services. No native isolation or production media claim"
     } else {
         "rtk-harness SQLite and simulated services. Admission, consent, link and S2 cases include gate refusals. Custody classes are declared. No native isolation or PostgreSQL claim"
     };
@@ -645,6 +647,25 @@ fn report(
                 ],
                 passed,
             )?;
+        }
+    }
+    if let Some(services) = services {
+        record(
+            "NG-02",
+            "sqlite-archive-burn-rotation-restore".into(),
+            ResultTarget::Group("NG-02".into()),
+            (services.archive)(services.runtime),
+        )?;
+        if services.store.is_some() {
+            record(
+                "NG-19",
+                "postgres-promotion-duplicate-writers".into(),
+                ResultTarget::Group("NG-19".into()),
+                (services.promotion)(services.runtime),
+            )?;
+        }
+        for (case, passed) in crate::suite::platforms::matrix(seed)? {
+            record("NG-21", case, ResultTarget::Group("NG-21".into()), passed)?;
         }
     }
     for (group, passed) in [

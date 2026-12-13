@@ -48,6 +48,28 @@ pub fn run(
             runtime: &runtime,
             store: store.as_ref(),
             enrollment: |runtime, digest| runtime.block_on(enrollment::run(digest)),
+            archive: |rt| {
+                rt.block_on(async {
+                    tokio::spawn(async {
+                        let pki = crate::common::system_pki();
+                        crate::archive::archives(&pki, &pki.sqlite_broker(), false).await;
+                    })
+                    .await
+                    .is_ok()
+                })
+            },
+            promotion: |rt| {
+                rt.block_on(async {
+                    match tokio::spawn(tls::promotion::run()).await {
+                        Ok(Ok(())) => true,
+                        Ok(Err(skip)) => {
+                            skip.report();
+                            false
+                        }
+                        Err(_) => false,
+                    }
+                })
+            },
             media: |session| media(session).map_err(|error| Error::Refused(error.outcome())),
         },
     )?;

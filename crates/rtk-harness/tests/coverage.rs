@@ -1,3 +1,7 @@
+#[path = "../../rtk-sdk/tests/common/archive.rs"]
+mod archive;
+#[path = "../../rtk-sdk/tests/common/mod.rs"]
+mod common;
 #[path = "../examples/support/mod.rs"]
 mod support;
 use proptest::prelude::*;
@@ -36,19 +40,46 @@ fn signed_requirements_cover_each_pair_without_granting_implementation_status() 
     }
     assert_eq!(report.manifest.groups.len(), NAMED_GROUPS.len());
     assert_eq!(NAMED_GROUPS.len(), 21);
-    assert_eq!(
-        report
-            .manifest
-            .groups
-            .iter()
-            .filter(|g| g.covered)
-            .map(|g| g.id.as_str())
-            .collect::<Vec<_>>(),
-        [
-            "NG-01", "NG-03", "NG-04", "NG-05", "NG-06", "NG-07", "NG-08", "NG-09", "NG-10",
-            "NG-11", "NG-12", "NG-13", "NG-14", "NG-15", "NG-16", "NG-17", "NG-18", "NG-20"
-        ]
-    );
+    for group in &report.manifest.groups {
+        assert_eq!(
+            group.covered,
+            postgres || group.id != "NG-19",
+            "{}",
+            group.id
+        );
+    }
+    let mut classes = std::collections::BTreeSet::new();
+    for os in ["Linux", "MacOs", "Windows"] {
+        for arch in ["x86-64", "AArch64"] {
+            for install in ["User", "System", "Container"] {
+                for sc in 1..=3 {
+                    for x in 0..=2 {
+                        for cc in 1..=3 {
+                            classes.insert(format!("combination/NG-21/seed/17/simulated/{os}/{arch}/{install}/SC-{sc}/X{x}/CC-{cc}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(classes.len(), 486);
+    for record in &report.manifest.results {
+        if let ResultTarget::Group(id) = &record.run().target {
+            match id.as_str() {
+                "NG-21" => assert!(classes.remove(&record.run().case), "{}", record.run().case),
+                "NG-02" => assert_eq!(
+                    record.run().case,
+                    "combination/NG-02/seed/17/sqlite-archive-burn-rotation-restore"
+                ),
+                "NG-19" => assert_eq!(
+                    record.run().case,
+                    "combination/NG-19/seed/17/postgres-promotion-duplicate-writers"
+                ),
+                _ => {}
+            }
+        }
+    }
+    assert!(classes.is_empty());
     check_observations(&report.manifest, postgres);
     let records = &report.manifest.results;
     // A single failed link preparation invalidates the cell, even when

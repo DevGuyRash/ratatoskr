@@ -1,4 +1,5 @@
 #![allow(dead_code)]
+pub mod promotion;
 use deadpool_postgres::{Manager, Pool, Runtime};
 use rtk_testkit::{PgCluster, TestCa};
 use std::future::Future;

@@ -15,6 +15,7 @@ mod offline;
 mod origin;
 mod outbound;
 mod pairs;
+pub(crate) mod platforms;
 mod preflight;
 mod recovery;
 mod relay;

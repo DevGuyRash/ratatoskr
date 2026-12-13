@@ -58,6 +58,11 @@ zeroize.workspace = true
 data-encoding.workspace = true
 
 [dev-dependencies]
+futures = { workspace = true, features = ["std", "async-await"] }
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["server", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+tokio-tungstenite.workspace = true
 rtk-authority.workspace = true
 rtk-testkit.workspace = true
 rtk-calls = { workspace = true, features = ["test-support"] }
