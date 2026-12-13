@@ -2107,7 +2107,10 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
     };
     let label = earned_label(ctx, record.space, &record.policy, &roster, epoch)?;
     let (shown_label, label_text) = match bridged_label(&record.group.membership) {
-        Some(label) => label,
+        Some((shown, mut text)) => {
+            label.append_enrollment(&mut text);
+            (shown, text)
+        }
         None => {
             let inventories = crate::label_state::inventories(ctx, space)?;
             let lines = label.render_lines(

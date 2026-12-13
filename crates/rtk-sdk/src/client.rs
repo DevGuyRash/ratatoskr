@@ -615,6 +615,22 @@ impl BrokerClient {
             .run(move |ctx| {
                 let identity = ctx.identity()?;
                 let principal = identity.credential.statement.principal_id;
+                // A linked device still publishes the enrollment of the principal's first device.
+                let facts = crate::facts::load(ctx.tx, principal)?
+                    .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+                let first = facts
+                    .chain
+                    .first()
+                    .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+                let description = match first.certificate.statement.admitted_by {
+                    by @ rtk_proto::Admitter::OrgEnrollment(_) => {
+                        format!(
+                            "Ratatoskr native endpoint, {}",
+                            rtk_labels::labels::enrollment_disclosure(by)
+                        )
+                    }
+                    _ => "Ratatoskr native endpoint".into(),
+                };
                 let previous: Option<Signed<Card>> =
                     ctx.tx.get(kind::SINGLETON, b"principal-card")?;
                 if let Some(previous) = &previous {
@@ -628,6 +644,7 @@ impl BrokerClient {
                 }
                 if let Some(previous) = &previous
                     && previous.statement.name == display_name
+                    && previous.statement.description == description
                 {
                     return Ok(previous.clone());
                 }
@@ -640,7 +657,7 @@ impl BrokerClient {
                     subject: rtk_proto::CardSubject::Principal(principal),
                     version,
                     name: display_name,
-                    description: "Ratatoskr native endpoint".into(),
+                    description,
                     capabilities: Vec::new(),
                     accepted_operations: Vec::new(),
                     join_mode: None,

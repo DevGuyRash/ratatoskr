@@ -59,6 +59,12 @@ async fn world() -> World {
 }
 
 async fn broker_world(kind: PrincipalKind, custody: rtk_types::KeyCustody) -> World {
+    let pki = broker_pki();
+    let alice = Member::enroll_with_custody(&pki, 311, kind, pki.feeds(1), custody).await;
+    connect_world(pki, alice).await
+}
+
+fn broker_pki() -> common::Pki {
     let mut pki = common::system_pki();
     // The endpoint pins the broker's key: derive both from one seed.
     let mut seed = [0u8; 32];
@@ -70,7 +76,10 @@ async fn broker_world(kind: PrincipalKind, custody: rtk_types::KeyCustody) -> Wo
     )
     .unwrap();
     pki.broker = SigningKey::generate(&mut SeededRng::from_seed(seed), KeyClass::Broker);
-    let alice = Member::enroll_with_custody(&pki, 311, kind, pki.feeds(1), custody).await;
+    pki
+}
+
+async fn connect_world(pki: common::Pki, alice: Member) -> World {
     let dir = tempfile::tempdir().unwrap();
     let ca = TestCa::new();
     let keys = BrokerKeys::from_seed(&[31; 32], "sdk-links-test").unwrap();
@@ -1419,6 +1428,46 @@ async fn broker_accepts_a_private_platform_only_pair_without_a_native_user_leaf(
         Outcome::PolicyDenied
     );
     shutdown(world).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn published_cards_disclose_org_enrollment_only_for_managed_agents() {
+    for managed in [false, true] {
+        let pki = broker_pki();
+        let member = if managed {
+            Member::enroll_org_managed(&pki, 312).await
+        } else {
+            Member::enroll(&pki, 313, PrincipalKind::Agent).await
+        };
+        let world = connect_world(pki, member).await;
+        for (version, name) in [(1, "Worker"), (1, "Worker"), (2, "Worker renamed")] {
+            let ack = world
+                .client
+                .publish_display_name(name.into())
+                .await
+                .unwrap();
+            assert_eq!(ack.version, version);
+            let response = world
+                .plain(&format!("{}/v1/directory?q=Worker", world.origin()), false)
+                .await;
+            assert_eq!(response.status, 200);
+            let cards: Vec<rtk_proto::Signed<rtk_proto::Card>> =
+                rtk_codec::from_slice(&response.body).unwrap();
+            assert_eq!(cards.len(), 1);
+            let card = cards[0].verify(&world.alice.endpoint.device_key()).unwrap();
+            assert_eq!(card.owner, world.alice.principal);
+            assert_eq!(card.name, name);
+            if managed {
+                assert!(
+                    card.description
+                        .contains(&format!("admitted by {} enrollment", world.pki.org))
+                );
+            } else {
+                assert_eq!(card.description, "Ratatoskr native endpoint");
+            }
+        }
+        shutdown(world).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -471,6 +471,35 @@ fn reattestation_clears_provenance_without_an_epoch_advance_but_removal_does_not
 }
 
 #[test]
+fn enrollment_stays_visible_on_short_labels_without_repeating_the_sealed_path() {
+    let org = rtk_types::OrgId::from_bytes([29; 16]);
+    let mut input = base_input();
+    let mut certificate = unsafe_cert();
+    certificate.admitted_by = rtk_proto::Admitter::OrgEnrollment(org);
+    input.roster.push(inventory::Member {
+        certificate,
+        custodian_class: rtk_types::CustodianClass::Sc1,
+        admission: AdmissionProvenance::new(Epoch(1), "org enrollment".into(), true, true),
+    });
+    let note = format!("admitted by {org} enrollment");
+    let assert_note = |input: &LabelInputs, expected| {
+        let decision = labels::evaluate(input, Timestamp::UNIX_EPOCH);
+        assert_eq!(decision.label, expected);
+        assert_eq!(decision.render().matches(&note).count(), 1);
+    };
+    assert_note(&input, ConfidentialityLabel::Sealed);
+    input.member_embedded_sequencer = true;
+    input.kt.independent_witnesses = 0;
+    assert_note(&input, ConfidentialityLabel::Sealed);
+    input.violated_bounds.insert(Param::KtWitnessK);
+    assert_note(&input, ConfidentialityLabel::Sealed);
+    input.admission = AdmissionPolicy::Open;
+    assert_note(&input, ConfidentialityLabel::OpenSealed);
+    input.broker_readable = true;
+    assert_note(&input, ConfidentialityLabel::Transparent);
+}
+
+#[test]
 fn removing_a_host_operated_enrollment_service_requires_a_new_epoch() {
     let mut input = base_input();
     input.roster = vec![inventory::Member {
