@@ -30,7 +30,7 @@ use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
 use rtk_proto::BrokerId;
-use rtk_types::{DeviceId, DurationMs, Outcome, Timestamp};
+use rtk_types::{DeviceId, DurationMs, HasOutcome, Outcome, Timestamp};
 
 use crate::error::{BrokerError, BrokerResult};
 use crate::wire::PushPlatform;
@@ -112,6 +112,11 @@ pub struct Fcm {
     token: tokio::sync::Mutex<Option<(Zeroizing<String>, Timestamp)>>,
 }
 
+fn provider_pool() -> BrokerResult<rtk_crypto::ComputePool> {
+    rtk_crypto::ComputePool::new(NonZeroUsize::MIN, crate::broker::PUSH_WORKERS)
+        .map_err(|_| BrokerError::Config("push provider worker unavailable".into()))
+}
+
 impl Fcm {
     /// From a service account key (the JSON Google issues), sending through `network` to
     /// `endpoint` ([`FCM_ENDPOINT`] in production).
@@ -147,11 +152,7 @@ impl Fcm {
             endpoint: endpoint.trim_end_matches('/').to_owned(),
             network,
             clock,
-            compute: rtk_crypto::ComputePool::new(
-                NonZeroUsize::MIN,
-                NonZeroUsize::MIN.saturating_add(3),
-            )
-            .map_err(|_| config("no compute thread"))?,
+            compute: provider_pool()?,
             token: tokio::sync::Mutex::new(None),
         })
     }
@@ -192,9 +193,9 @@ impl Fcm {
                 key.choose_scheme(&[rustls::SignatureScheme::RSA_PKCS1_SHA256])
                     .and_then(|signer| signer.sign(&message).ok())
             })
-            .map_err(|_| Outcome::Overloaded)?
+            .map_err(|error| error.outcome())?
             .await
-            .map_err(|_| Outcome::Failed)?
+            .map_err(|error| error.outcome())?
             .ok_or(Outcome::Failed)?;
         Ok(format!(
             "{input}.{}",
@@ -311,6 +312,7 @@ pub const APNS_ENDPOINT: &str = "https://api.push.apple.com";
 /// Content-free background APNs notifications over the checked HTTP/2 network profile.
 /// Configuration retains only the provider-token file handle and the public application topic.
 pub struct Apns {
+    reader: rtk_crypto::ComputePool,
     provider_token_file: std::path::PathBuf,
     topic: HeaderValue,
     network: rtk_net::Network,
@@ -334,6 +336,7 @@ impl Apns {
         let topic = HeaderValue::from_str(topic).map_err(|_| invalid())?;
         rtk_net::Destination::parse(endpoint).map_err(|_| invalid())?;
         Ok(Self {
+            reader: provider_pool()?,
             provider_token_file,
             topic,
             network,
@@ -342,22 +345,26 @@ impl Apns {
     }
 
     async fn send(&self, registration: &[u8], broker: BrokerId) -> Result<(), Outcome> {
-        use tokio::io::AsyncReadExt;
+        use std::io::Read;
         let device_token = std::str::from_utf8(registration).map_err(|_| Outcome::Malformed)?;
         if !apns_registration(registration) {
             return Err(Outcome::Malformed);
         }
         let path = self.provider_token_file.clone();
-        let file = tokio::task::spawn_blocking(move || rtk_crypto::private_fs::open(path))
+        let token = self
+            .reader
+            .submit(move || {
+                let file =
+                    rtk_crypto::private_fs::open(path).map_err(|_| Outcome::CapabilityAbsent)?;
+                let mut bytes = Zeroizing::new(Vec::with_capacity(8193));
+                file.take(8193)
+                    .read_to_end(&mut bytes)
+                    .map_err(|_| Outcome::TargetUnavailable)?;
+                Ok::<_, Outcome>(bytes)
+            })
+            .map_err(|error| error.outcome())?
             .await
-            .map_err(|_| Outcome::TargetUnavailable)?
-            .map_err(|_| Outcome::CapabilityAbsent)?;
-        let file = tokio::fs::File::from_std(file);
-        let mut token = Zeroizing::new(Vec::new());
-        file.take(8193)
-            .read_to_end(&mut token)
-            .await
-            .map_err(|_| Outcome::TargetUnavailable)?;
+            .map_err(|error| error.outcome())??;
         if token.len() > 8192 {
             return Err(Outcome::Malformed);
         }

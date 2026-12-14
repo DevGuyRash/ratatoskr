@@ -1344,6 +1344,31 @@ async fn push_apns(env: Env) {
         broker: broker.id,
         at: now(),
     };
+    private_file(&path, &[b'x'; 8193]);
+    let reader = push.clone();
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                // A saturated Tokio blocking pool must not delay validation of a rotated file.
+                let (started, running) = tokio::sync::oneshot::channel();
+                let (release, blocked) = std::sync::mpsc::channel::<()>();
+                let task = tokio::task::spawn_blocking(move || {
+                    started.send(()).unwrap();
+                    let _ = blocked.recv();
+                });
+                running.await.unwrap();
+                let result = tokio::time::timeout(WAIT, reader.ping(ping)).await;
+                drop(release);
+                task.await.unwrap();
+                assert_eq!(result.unwrap(), Err(Outcome::Malformed));
+            });
+    })
+    .join()
+    .unwrap();
     let rotated = data_encoding::HEXLOWER.encode(&random16());
     fake.rotate(rotated.clone());
     private_file(&path, rotated.as_bytes());

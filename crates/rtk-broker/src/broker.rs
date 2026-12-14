@@ -485,7 +485,7 @@ where
             sessions.clone(),
         ));
         let push_rx = Arc::new(tokio::sync::Mutex::new(push_rx));
-        for _ in 0..PUSH_WORKERS {
+        for _ in 0..PUSH_WORKERS.get() {
             shared
                 .tracker
                 .spawn(push_worker(shared.clone(), push_rx.clone()));
@@ -576,7 +576,7 @@ where
 }
 
 /// Push workers: provider calls never run on a space actor or a connection task (§15.1).
-const PUSH_WORKERS: usize = 4;
+pub(crate) const PUSH_WORKERS: std::num::NonZeroUsize = std::num::NonZeroUsize::new(4).unwrap();
 /// Pings waiting for a worker.
 const PUSH_QUEUE: usize = 1_024;
 
