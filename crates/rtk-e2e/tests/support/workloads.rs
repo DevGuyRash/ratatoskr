@@ -116,20 +116,7 @@ async fn hot_space(backend: Backend) {
             quiet_latencies.push(start.elapsed());
         }
     }
-    let pointers = env
-        .query_count(
-            Db::Primary,
-            "SELECT count(*) FROM queue_pointers WHERE space_id = $1 AND recipient = $2",
-            &[
-                SqlParam::Bytes(space.as_bytes().to_vec()),
-                SqlParam::Bytes(laggard.device.as_bytes().to_vec()),
-            ],
-        )
-        .await;
-    assert!(
-        pointers <= 8,
-        "lag cannot grow queued pointers past the configured bound: {pointers}"
-    );
+    super::scale::check_hot_queues(&env, space, &owner.id, &[laggard], 8).await;
     let mut received = Vec::new();
     tokio::time::timeout(WAIT, async {
         while received.len() < 40 {

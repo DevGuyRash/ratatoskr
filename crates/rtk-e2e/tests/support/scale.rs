@@ -25,6 +25,55 @@ async fn connect(env: &Env, address: SocketAddr, identities: &[Identity]) -> Vec
         .await
 }
 
+/// Both the CI and full W2 cases leave the laggards without receipts.
+pub(super) async fn check_hot_queues(
+    env: &Env,
+    space: SpaceId,
+    sender: &Identity,
+    laggards: &[Identity],
+    limit: i64,
+) {
+    let space_param = || SqlParam::Bytes(space.as_bytes().to_vec());
+    let sender_param = || SqlParam::Bytes(sender.device.as_bytes().to_vec());
+    // Sequence one is the founding policy notice. All later sends are the founder's own.
+    let echoes = env
+        .query_count(
+            Db::Primary,
+            "SELECT count(*) FROM queue_pointers WHERE space_id=$1 AND recipient=$2 AND seq>1",
+            &[space_param(), sender_param()],
+        )
+        .await;
+    assert_eq!(echoes, 0, "the sender must not queue its own messages");
+    for (i, member) in laggards.iter().enumerate() {
+        let pointers = env
+            .query_count(
+                Db::Primary,
+                "SELECT count(*) FROM queue_pointers WHERE space_id=$1 AND recipient=$2",
+                &[
+                    space_param(),
+                    SqlParam::Bytes(member.device.as_bytes().to_vec()),
+                ],
+            )
+            .await;
+        assert_eq!(
+            pointers, limit,
+            "laggard {i} queue must stop at recipient_queue_limit"
+        );
+    }
+    let total = env
+        .query_count(
+            Db::Primary,
+            "SELECT count(*) FROM queue_pointers WHERE space_id=$1 AND recipient<>$2",
+            &[space_param(), sender_param()],
+        )
+        .await;
+    assert_eq!(
+        total,
+        laggards.len() as i64 * limit,
+        "acknowledged queues must drain"
+    );
+}
+
 fn check_payload(item: &Item, space: SpaceId, first: u64, index: u64) {
     assert_eq!(item.space(), space);
     assert_eq!(item.seq(), first + index);
@@ -228,27 +277,7 @@ async fn w2_hot_space() {
         )
         .await;
     assert_eq!(live_cursors, 269);
-    let queues = env
-        .query_count(
-            Db::Primary,
-            "SELECT count(*) FROM queue_pointers WHERE space_id=$1",
-            &[space_param()],
-        )
-        .await;
-    assert_eq!(queues, 30 * 128);
-    for member in &members[..30] {
-        let pointers = env
-            .query_count(
-                Db::Primary,
-                "SELECT count(*) FROM queue_pointers WHERE space_id = $1 AND recipient = $2",
-                &[
-                    space_param(),
-                    SqlParam::Bytes(member.device.as_bytes().to_vec()),
-                ],
-            )
-            .await;
-        assert_eq!(pointers, 128);
-    }
+    check_hot_queues(&env, space, &sender.id, &members[..30], 128).await;
     let catch_up = async {
         stream::iter(slow)
             .for_each_concurrent(8, |lag| async move {
