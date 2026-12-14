@@ -858,3 +858,37 @@ The workspace declaration of `rtk-broker` disables its default features so embed
 ### `rtk-ffi` surface reuse
 
 The C ABI reuses the workspace's `serde`/`serde_json` for a closed, size-bounded frontend grammar and `tokio` with `rt-multi-thread` for one owned runtime per endpoint. Operation outcomes come directly from `rtk-api`; cryptography, key custody, storage, identity, network policy and protocol decisions remain in their existing crates. No additional external dependency or generator is introduced. `include/rtk.h` is handwritten and checked by a compiled C client and a C++ header compilation; using the installed C compiler in tests avoids shipping a binding generator or C build dependency. The FFI's unsafe surface is limited to exported symbols, borrowed input/output byte ranges and synchronous callbacks; it does not construct handles from raw pointers or expose Rust allocation ownership.
+
+## Windows local transport (§4.9 and §17.5)
+
+### `interprocess`
+
+- **Version · license:** 2.4.11 · 0BSD OR Apache-2.0.
+- **Why:** Creates local named pipes with an explicit security descriptor at creation, exposes peer process IDs and integrates with Tokio.
+- **Alternatives considered:** Direct calls to the Windows pipe creation API would require unsafe Rust in the IPC crate. Tokio's safe listener constructor lacks an ACL parameter.
+- **Attack surface:** Windows handle ownership, security descriptor conversion and overlapped I/O. The listener rejects remote clients. The client opens its handle with identification-only impersonation rights.
+- **Features:** Only `tokio`, on Windows. Defaults disabled.
+
+### `windows-permissions`
+
+- **Version · license:** 0.2.4 · MIT.
+- **Why:** Reads the current process user SID and the security descriptor on an already open handle.
+- **Alternatives considered:** Looking up a process owner by process ID can race exit and reuse. Looking up a pipe by name could inspect a replacement instance.
+- **Attack surface:** Windows access-token and ACL bindings through the existing winapi and bitflags 1 packages. Owner, DACL and length accessors expect a well-formed OS descriptor and can panic if the OS breaks that contract. Use the full SID and reject unreadable or unexpected descriptors before sending credentials.
+- **Features:** Windows only. Defaults disabled.
+
+### `widestring`
+
+- **Version · license:** 1.2.1 · MIT OR Apache-2.0.
+- **Why:** Supplies the checked NUL-terminated UTF-16 security descriptor accepted by `interprocess`.
+- **Alternatives considered:** A manual terminator and pointer conversion would duplicate validation.
+- **Attack surface:** Encodes the locally built access policy. OS-provided SID text is the only variable part.
+- **Features:** Only `alloc`, on Windows. Defaults disabled.
+
+### `windows-sys`
+
+- **Version · license:** 0.61.2 · MIT OR Apache-2.0.
+- **Why:** Supplies the Windows file flags and pipe error constants for the standard library's open options.
+- **Alternatives considered:** Literal numeric flags obscure which impersonation level, I/O mode and retry condition apply.
+- **Attack surface:** The IPC crate imports constants only. No direct foreign function calls.
+- **Features:** `Win32_Foundation` and `Win32_Storage_FileSystem` on Windows, with defaults disabled.

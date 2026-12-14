@@ -724,6 +724,10 @@ criteria = "safe-to-deploy"
 version = "0.2.7"
 criteria = "safe-to-deploy"
 
+[[exemptions.doctest-file]]
+version = "1.1.1"
+criteria = "safe-to-deploy"
+
 [[exemptions.downcast-rs]]
 version = "1.2.1"
 criteria = "safe-to-deploy"
@@ -1214,6 +1218,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.instant-acme]]
 version = "0.8.5"
+criteria = "safe-to-deploy"
+
+[[exemptions.interprocess]]
+version = "2.4.11"
 criteria = "safe-to-deploy"
 
 [[exemptions.intl-memoizer]]
@@ -1994,6 +2002,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.rcgen]]
 version = "0.14.10"
+criteria = "safe-to-deploy"
+
+[[exemptions.recvmsg]]
+version = "1.0.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.redox_syscall]]
@@ -3006,6 +3018,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.windows-numerics]]
 version = "0.3.1"
+criteria = "safe-to-deploy"
+
+[[exemptions.windows-permissions]]
+version = "0.2.4"
 criteria = "safe-to-deploy"
 
 [[exemptions.windows-registry]]

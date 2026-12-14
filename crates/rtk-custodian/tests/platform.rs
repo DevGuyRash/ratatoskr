@@ -1,5 +1,5 @@
 #![cfg(all(
-    unix,
+    any(unix, windows),
     feature = "adapter-platform-email",
     feature = "adapter-platform-slack",
     feature = "adapter-platform-discord",
@@ -118,11 +118,10 @@ impl Drop for Gate {
 }
 impl Gate {
     async fn start(env: &Env, c: Custodian) -> Self {
-        use std::os::unix::fs::MetadataExt;
         let tokens = rtk_ipc::TokenRegistry::new();
         let token = tokens.mint(&mut rtk_crypto::OsRng).unwrap();
         let socket = env.dir.path().join("ipc/use.sock");
-        let uid = std::fs::metadata(env.dir.path()).unwrap().uid();
+        let uid = rtk_ipc::current_user_id();
         let config = rtk_custodian::serve::ServeConfig {
             ingest_socket: env.dir.path().join("ipc/ingest.sock"),
             use_socket: socket.clone(),
@@ -138,7 +137,7 @@ impl Gate {
         }));
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
-                if rtk_ipc::connect_unix(&socket, &token).await.is_ok() {
+                if rtk_ipc::connect_local(&socket, &token).await.is_ok() {
                     break;
                 }
                 assert!(!task.is_finished());

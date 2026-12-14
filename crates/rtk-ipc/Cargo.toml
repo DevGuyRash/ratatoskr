@@ -19,6 +19,14 @@ zeroize = { workspace = true, features = ["alloc"] }
 [target.'cfg(unix)'.dependencies]
 nix.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+data-encoding.workspace = true
+interprocess.workspace = true
+sha2.workspace = true
+widestring.workspace = true
+windows-permissions.workspace = true
+windows-sys.workspace = true
+
 [dev-dependencies]
 bytes.workspace = true
 http-body-util.workspace = true

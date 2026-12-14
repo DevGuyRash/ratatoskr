@@ -1,4 +1,4 @@
-//! Pass-2 paths: real Unix IPC, HTTPS origins, CONNECT/TLS proxy sessions and mTLS remote
+//! Pass-2 paths: real local IPC, HTTPS origins, CONNECT/TLS proxy sessions and mTLS remote
 //! custody. Expected results come from the AWS SigV4 algorithm, provider wire contracts,
 //! git's own object format, and the PRD's admission and crash/retry rules.
 mod common;
@@ -61,7 +61,6 @@ impl Drop for Gate {
 }
 impl Gate {
     async fn start(env: &Env, custodian: Custodian, creator: &Creator) -> Self {
-        use std::os::unix::fs::MetadataExt;
         let tokens = rtk_ipc::TokenRegistry::new();
         let token = tokens.mint(&mut rtk_crypto::OsRng).unwrap();
         let ingest_tokens = rtk_ipc::TokenRegistry::new();
@@ -69,7 +68,7 @@ impl Gate {
         let creators = rtk_custodian::serve::CreatorTokens::default();
         creators.bind(ingest_token.id(), creator.principal);
         let path = env.dir.path().join("ipc/use.sock");
-        let uid = std::fs::metadata(env.dir.path()).unwrap().uid();
+        let uid = rtk_ipc::current_user_id();
         let config = rtk_custodian::serve::ServeConfig {
             ingest_socket: env.dir.path().join("ipc/ingest.sock"),
             use_socket: path.clone(),
@@ -85,7 +84,7 @@ impl Gate {
         }));
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
-                if rtk_ipc::connect_unix(&path, &token).await.is_ok() {
+                if rtk_ipc::connect_local(&path, &token).await.is_ok() {
                     break;
                 }
                 assert!(
@@ -4852,6 +4851,7 @@ async fn a_tier_l_ssh_use_checks_stderr_and_the_output_of_a_failed_command() {
 #[cfg(feature = "adapter-postgres")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn postgres_sasl_authenticates_against_postgres_18_and_never_returns_a_password() {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     let mut pg = rtk_testkit::PgCluster::start().await.unwrap();
     let password = data_encoding::HEXLOWER.encode(&random32());
@@ -4868,6 +4868,7 @@ async fn postgres_sasl_authenticates_against_postgres_18_and_never_returns_a_pas
     let data_dir = pg.primary().data_dir().to_path_buf();
     std::fs::write(data_dir.join("custodian.crt"), cert.cert_pem()).unwrap();
     std::fs::write(data_dir.join("custodian.key"), cert.key_pem()).unwrap();
+    #[cfg(unix)]
     std::fs::set_permissions(
         data_dir.join("custodian.key"),
         std::fs::Permissions::from_mode(0o600),

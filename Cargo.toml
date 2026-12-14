@@ -147,6 +147,10 @@ syn = { version = "2.0.119", default-features = false, features = ["full", "pars
 # Platform (Linux confinement), CLI, formats, tests.
 landlock = { version = "0.4", default-features = false }
 seccompiler = { version = "0.5", default-features = false }
+interprocess = { version = "2.4.11", default-features = false, features = ["tokio"] }
+windows-permissions = { version = "0.2.4", default-features = false }
+windows-sys = { version = "0.61.2", default-features = false, features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+widestring = { version = "1.2.1", default-features = false, features = ["alloc"] }
 nix = { version = "0.30", default-features = false, features = ["user", "socket"] }
 rustix = { version = "1.1.5", default-features = false, features = ["std", "net"] }
 clap = { version = "4", default-features = false, features = ["std", "derive", "env", "help", "usage", "error-context"] }
