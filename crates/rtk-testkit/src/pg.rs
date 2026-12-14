@@ -553,10 +553,7 @@ impl PgNode {
                 let latest = log.get(log_offset as usize..).unwrap_or_default();
                 // PostgreSQL cannot inherit our listener. Cover the small release/exec
                 // gap without retrying arbitrary configuration or recovery failures.
-                if latest.contains("could not bind IPv4 address")
-                    && latest.contains("Address already in use")
-                    && latest.contains("could not create any TCP/IP sockets")
-                {
+                if port_collision(latest) {
                     self.running = false;
                     let (port, reservation) = reserve_port();
                     self.port = port;
@@ -628,6 +625,33 @@ impl PgNode {
         let tail = lines[lines.len().saturating_sub(30)..].join("\n");
         format!("--- {} log ({}) ---\n{tail}", self.name, self.log.display())
     }
+}
+
+fn port_collision(startup: &str) -> bool {
+    // PostgreSQL emits this hint only for EADDRINUSE. initdb uses --no-locale,
+    // but the OS-specific socket error text can still vary.
+    startup.contains("could not bind IPv4 address")
+        && startup.contains("Is another postmaster already running on port ")
+        && startup.contains("could not create any TCP/IP sockets")
+}
+
+#[test]
+fn only_retry_a_fatal_bind_collision() {
+    let fatal = "FATAL:  could not create any TCP/IP sockets";
+    let bind = "LOG:  could not bind IPv4 address \"127.0.0.1\": ";
+    let hint = "HINT:  Is another postmaster already running on port 59167?";
+    for reason in [
+        "Address already in use",
+        "Only one usage of each socket address (protocol/network address/port) is normally permitted.",
+    ] {
+        assert!(port_collision(&format!(
+            "{bind}{reason}\r\n{hint}\r\n{fatal}"
+        )));
+        assert!(!port_collision(&format!("{bind}{reason}\n{hint}")));
+    }
+    assert!(!port_collision(&format!(
+        "{bind}Permission denied\n{fatal}"
+    )));
 }
 
 fn bind_port(port: u16) -> std::io::Result<TcpSocket> {
