@@ -191,13 +191,16 @@ async fn curl_and_stock_age_fetch_descriptor_and_deposit_armored_ciphertext() {
             .arg(public.as_str());
         command
     };
+    let check_curl = |response: &std::process::Output| {
+        assert!(
+            response.status.success(),
+            "curl {:?}: {}",
+            response.status.code(),
+            String::from_utf8_lossy(&response.stderr)
+        );
+    };
     let response = curl().output().await.unwrap();
-    assert!(
-        response.status.success(),
-        "curl {:?}: {}",
-        response.status.code(),
-        String::from_utf8_lossy(&response.stderr)
-    );
+    check_curl(&response);
     let mut file = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
     file.write_all(&response.stdout).unwrap();
     let opened = Command::new("age")
@@ -241,7 +244,7 @@ async fn curl_and_stock_age_fetch_descriptor_and_deposit_armored_ciphertext() {
             .output()
             .await
             .unwrap();
-        assert!(response.status.success());
+        check_curl(&response);
         assert_eq!(response.stdout, expected);
     }
     server.await.unwrap();

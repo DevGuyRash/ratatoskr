@@ -26,7 +26,7 @@ impl Ca {
         Self::at(NOW)
     }
     pub fn at(now: Timestamp) -> Self {
-        let mut params = CertificateParams::new(vec!["test root".to_owned()]).unwrap();
+        let mut params = CertificateParams::default();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         let ca =
             Arc::new(CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap());

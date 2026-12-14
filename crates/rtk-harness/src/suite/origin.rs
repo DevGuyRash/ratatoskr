@@ -60,8 +60,7 @@ impl Loopback {
             .map_err(|_| Error::Worker)?;
         let addr = listener.local_addr().map_err(|_| Error::Worker)?;
         let origin = format!("https://{addr}");
-        let mut params =
-            rcgen::CertificateParams::new(vec!["test root".into()]).map_err(|_| Error::Worker)?;
+        let mut params = rcgen::CertificateParams::default();
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         let key = || rcgen::KeyPair::generate().map_err(|_| Error::Worker);
         let ca = rcgen::CertifiedIssuer::self_signed(params, key()?).map_err(|_| Error::Worker)?;
