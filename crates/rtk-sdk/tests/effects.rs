@@ -1444,7 +1444,10 @@ where
                 u64::from(called),
                 "{op} {boundary}"
             );
-            let (endpoint, _) = common::process::open(dir.path()).await;
+            // A send admitted before the crash can be due after the snapshot time.
+            // A frozen recovery clock would leave that send queued indefinitely.
+            let (endpoint, _) =
+                common::process::open_with_pki(dir.path(), Pki::new(pki.clock.clone())).await;
             broker.replay_evidence(&endpoint, p.space).await;
             endpoint.complete_resync().await.unwrap();
             let b = BrokerClient::start(endpoint.clone(), broker.connector());
@@ -1458,7 +1461,10 @@ where
             let unknown = ambiguous && op == NOTIFY_E3;
             let retry = ambiguous && op == PING_E3;
             for _ in 0..2 {
-                let outcome = runner.run(&b, p.space, p.request, &system).await.unwrap();
+                let outcome = runner
+                    .run(&b, p.space, p.request, &system)
+                    .await
+                    .unwrap_or_else(|error| panic!("{op} {boundary}: {}", error.outcome()));
                 if unknown {
                     assert_eq!(
                         outcome,
@@ -1549,7 +1555,7 @@ where
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn executor_process_boundaries_sqlite() {
     let _serial = FAILPOINTS.lock().await;
-    let pki = Pki::new(Arc::new(ManualClock::new(SystemClock.now())));
+    let pki = common::system_pki();
     let broker = pki.sqlite_broker();
     Box::pin(process_boundaries(pki, broker)).await;
 }
@@ -1557,7 +1563,7 @@ async fn executor_process_boundaries_sqlite() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn executor_process_boundaries_postgres() {
     let _serial = FAILPOINTS.lock().await;
-    let pki = Pki::new(Arc::new(ManualClock::new(SystemClock.now())));
+    let pki = common::system_pki();
     let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
         return;
     };

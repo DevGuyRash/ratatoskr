@@ -47,7 +47,10 @@ pub fn snapshot(member: &Member, now: Timestamp) -> tempfile::TempDir {
 
 pub async fn open(dir: &Path) -> (rtk_sdk::Endpoint, Pki) {
     let now = rtk_codec::from_slice(&std::fs::read(dir.join("now")).unwrap()).unwrap();
-    let pki = Pki::new(Arc::new(rtk_env::ManualClock::new(now)));
+    open_with_pki(dir, Pki::new(Arc::new(rtk_env::ManualClock::new(now)))).await
+}
+
+pub async fn open_with_pki(dir: &Path, pki: Pki) -> (rtk_sdk::Endpoint, Pki) {
     let unlock = rtk_crypto::MachineKey::load_or_create(&dir.join("machine-key")).unwrap();
     let keys = rtk_crypto::FileKeyStore::open(
         &dir.join("keys"),
