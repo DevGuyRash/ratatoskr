@@ -35,6 +35,8 @@ use std::{
 use tokio::{net::TcpListener, sync::watch, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
+pub mod mcp;
+
 const MAX_CONNECTIONS: usize = 64;
 const REQUEST_DEADLINE: Duration = Duration::from_secs(60);
 const STREAM_HEARTBEAT: Duration = Duration::from_secs(10);
@@ -653,6 +655,7 @@ struct BridgeGrants {
 }
 
 struct Shared<E> {
+    mcp_pool: std::sync::OnceLock<Option<rtk_crypto::ComputePool>>,
     #[cfg(feature = "opaque")]
     bridge: tokio::sync::Mutex<BridgeGrants>,
     executor: Arc<E>,
@@ -661,6 +664,7 @@ struct Shared<E> {
     uid: u32,
 }
 struct Connection<E> {
+    mcp: Arc<tokio::sync::Mutex<Option<mcp::Grant>>>,
     shared: Arc<Shared<E>>,
     guard: Option<Arc<LoopbackHttpGuard>>,
 }
@@ -668,6 +672,7 @@ impl<E> Clone for Connection<E> {
     fn clone(&self) -> Self {
         Self {
             shared: self.shared.clone(),
+            mcp: self.mcp.clone(),
             guard: self.guard.clone(),
         }
     }
@@ -710,6 +715,7 @@ impl<E: ApiExecutor> LocalApi<E> {
             loopback: tcp,
             loopback_label,
             shared: Arc::new(Shared {
+                mcp_pool: Default::default(),
                 #[cfg(feature = "opaque")]
                 bridge: Default::default(),
                 executor,
@@ -746,7 +752,7 @@ impl<E: ApiExecutor> LocalApi<E> {
                 accepted = self.local.accept(), if tasks.len() < MAX_CONNECTIONS => {
                     match accepted {
                         Ok((socket, _peer)) => {
-                            tasks.spawn(connection(socket, Connection { shared: self.shared.clone(), guard: None }));
+                            tasks.spawn(connection(socket, Connection { shared: self.shared.clone(), mcp: Default::default(), guard: None }));
                         }
                         Err(rtk_ipc::IpcError::PeerUidMismatch { .. } | rtk_ipc::IpcError::PeerCredentials(_)) => {},
                         Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
@@ -754,7 +760,7 @@ impl<E: ApiExecutor> LocalApi<E> {
                 },
                 accepted = async { match &self.loopback { Some((listener, guard)) => listener.accept().await.map(|(socket, _)| (socket, guard.clone())), None => std::future::pending().await } }, if tasks.len() < MAX_CONNECTIONS => {
                     match accepted {
-                        Ok((socket, guard)) => { tasks.spawn(connection(socket, Connection { shared: self.shared.clone(), guard: Some(guard) })); },
+                        Ok((socket, guard)) => { tasks.spawn(connection(socket, Connection { shared: self.shared.clone(), mcp: Default::default(), guard: Some(guard) })); },
                         Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
                     }
                 }
@@ -787,6 +793,10 @@ async fn connection<
 ) {
     let shutdown = state.shared.shutdown.clone();
     let router = Router::new()
+        .route(
+            &format!("{}/{{operation}}", mcp::PREFIX),
+            post(mcp::issue::<E>),
+        )
         .route("/openapi.json", get(document::<E>))
         .route("/v1/agents", post(mint_agent::<E>))
         .route("/v1/agents/{principal}/token", post(issue_agent::<E>))
@@ -1068,9 +1078,16 @@ async fn operation<E: ApiExecutor>(
     Path(name): Path<String>,
     request: Request,
 ) -> Response {
-    let caller = match authorize(&state, request.headers()) {
-        Ok(caller) => caller,
+    let invocation = match mcp::Invocation::take(&state, request.headers()).await {
+        Ok(value) => value,
         Err(status) => return status.into_response(),
+    };
+    let caller = match &invocation {
+        Some(grant) => grant.caller(),
+        None => match authorize(&state, request.headers()) {
+            Ok(caller) => caller,
+            Err(status) => return status.into_response(),
+        },
     };
     let spec = match rtk_api::operation(&name) {
         Ok(spec) => spec,
@@ -1105,6 +1122,14 @@ async fn operation<E: ApiExecutor>(
         Ok(Err(_)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
         Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
     };
+    let grant_expires = if let Some(grant) = invocation {
+        match grant.verify(&state, name, bytes.clone()).await {
+            Ok(expiry) => Some(expiry),
+            Err(status) => return status.into_response(),
+        }
+    } else {
+        None
+    };
     let request = match spec.decode_request(&bytes) {
         Ok(request) => request,
         Err(error) if matches!(error.outcome(), Outcome::BoundViolated { .. }) => {
@@ -1133,21 +1158,44 @@ async fn operation<E: ApiExecutor>(
             if ended {
                 return None;
             }
-            let value = if let Some(value) = initial {
+            let active = || {
+                state.shared.tokens.is_active(caller.0.token)
+                    && grant_expires
+                        .is_none_or(|end| rtk_env::Clock::now(&rtk_env::SystemClock) < end)
+            };
+            let value = if !active() {
+                Ok(None)
+            } else if let Some(value) = initial {
                 Ok(Some(value))
             } else {
+                let expiry = async {
+                    if let Some(end) = grant_expires {
+                        let left = end.saturating_since(rtk_env::Clock::now(&rtk_env::SystemClock));
+                        tokio::time::sleep(Duration::from_millis(left.as_millis())).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                };
+                tokio::pin!(expiry);
                 tokio::select! {
+                    biased;
                     _ = state.shared.shutdown.cancelled() => Ok(None),
+                    _ = &mut expiry => Ok(None),
                     changed = changes.changed() => {
-                        if changed.is_err() { Ok(None) } else if state.shared.tokens.is_active(caller.0.token) {
-                            match spec.decode_request(&arguments) {
-                                Ok(request) => execute(&state, caller, request).await.map(Some),
-                                Err(_) => Err(Error::malformed("SSE request contract")),
+                        if changed.is_err() || !active() {
+                            Ok(None)
+                        } else if let Ok(request) = spec.decode_request(&arguments) {
+                            tokio::select! {
+                                _ = state.shared.shutdown.cancelled() => Ok(None),
+                                _ = &mut expiry => Ok(None),
+                                result = execute(&state, caller, request) => result.map(|value| active().then_some(value)),
                             }
-                        } else { Ok(None) }
+                        } else {
+                            Err(Error::malformed("SSE request contract"))
+                        }
                     },
                     _ = tokio::time::sleep(STREAM_HEARTBEAT) => {
-                        if state.shared.tokens.is_active(caller.0.token) {
+                        if active() {
                             return Some((Ok::<_, Error>(Bytes::from_static(b": keepalive\n\n")), (state, changes, None, arguments, caller, false)));
                         }
                         Ok(None)

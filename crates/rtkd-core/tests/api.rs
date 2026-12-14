@@ -592,3 +592,85 @@ async fn bridge_grants_authorize_one_exact_session_call_and_expire_with_the_call
     cancel.cancel();
     task.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn a_grant_requires_its_original_connection_and_a_live_parent_token() {
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, Full};
+    use hyper_util::rt::TokioIo;
+    use rtk_env::{Clock, SystemClock};
+    use rtkd_core::api::mcp::{Holder, PREFIX};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("api.sock");
+    let tokens = rtk_ipc::TokenRegistry::new();
+    let token = tokens.mint(&mut rand_core::OsRng).unwrap();
+    let inbox = Arc::new(Inbox {
+        changes: watch::channel(0).0,
+        callers: Mutex::new(vec![]),
+    });
+    let server = LocalApi::bind(
+        &path,
+        nix::unistd::geteuid().as_raw(),
+        tokens.clone(),
+        inbox.clone(),
+        &LoopbackConfig::default(),
+    )
+    .await
+    .unwrap();
+    let stop = CancellationToken::new();
+    let cancel = stop.clone();
+    let task = tokio::spawn(async move { server.run(cancel.cancelled()).await });
+    let connect = async || {
+        let stream = tokio::net::UnixStream::connect(&path).await.unwrap();
+        let (sender, driver) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .unwrap();
+        (sender, tokio::spawn(driver))
+    };
+    let (mut first, driver) = connect().await;
+    let (mut second, other) = connect().await;
+    let (holder, payload) = Holder::prepare(
+        b"{}",
+        SystemClock.now().saturating_add(DurationMs::from_secs(30)),
+    );
+    let grant = first
+        .send_request(
+            http::Request::post(format!("{PREFIX}/daemon.status"))
+                .header("host", "localhost")
+                .header("authorization", token.authorization_header().as_str())
+                .body(Full::new(Bytes::from(payload)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(grant.status(), 200);
+    let grant = holder
+        .present(zeroize::Zeroizing::new(
+            grant
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        ))
+        .unwrap();
+    let invoke = || {
+        http::Request::post("/v1/operations/daemon.status")
+            .header("host", "localhost")
+            .header("authorization", &grant)
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from_static(b"{}")))
+            .unwrap()
+    };
+    assert_eq!(second.send_request(invoke()).await.unwrap().status(), 401);
+    tokens.revoke(token.id());
+    first.ready().await.unwrap();
+    assert_eq!(first.send_request(invoke()).await.unwrap().status(), 401);
+    assert!(inbox.callers.lock().unwrap().is_empty());
+    drop((first, second));
+    driver.await.unwrap().unwrap();
+    other.await.unwrap().unwrap();
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}
