@@ -4,15 +4,15 @@ use super::{
     TYPED_FEATURES,
     common::Backend,
     secret::Fixture,
-    support::{completed, measure},
+    support::{WAIT, completed, measure},
 };
 use futures::future::join_all;
 use rtk_api::{
-    dto::{RunRequest, SecretMount},
+    dto::{Reply, RunRequest, SecretMount},
     ops,
 };
 use rtk_testkit::{canary::Canary, credential_api::PublicReference};
-use rtk_types::{EnforcementClass, SecretHandleId};
+use rtk_types::{EnforcementClass, HasOutcome, SecretHandleId, Timestamp};
 use serde_json::json;
 use std::{
     collections::BTreeMap,
@@ -40,6 +40,7 @@ enum Form {
 struct Agent {
     endpoint: usize,
     handle: SecretHandleId,
+    expires: Timestamp,
     form: Form,
     budget: Budget,
 }
@@ -50,7 +51,7 @@ async fn authorize(
     form: Form,
     budget: Budget,
     count: usize,
-) -> SecretHandleId {
+) -> (SecretHandleId, Timestamp) {
     let (handle, proposal) = fixture.import_with(canary, |metadata| {
         let policy = &mut metadata["policy"];
         policy["budget"] = match budget {
@@ -78,12 +79,26 @@ async fn authorize(
             .call::<ops::Confirm>(&fixture.confirm(&proposal).await)
             .await,
     );
-    handle
+    let policy: rtk_secrets::policy::UsePolicy = rtk_codec::from_slice(&proposal.decision).unwrap();
+    (handle, policy.expires)
 }
 
 struct Sample {
     total: Duration,
     lag: Duration,
+}
+
+fn now_us() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_micros()
+        .try_into()
+        .unwrap()
+}
+
+fn first_due(start: u64, index: usize, agents: usize) -> u64 {
+    start + PERIOD_US * index as u64 / agents as u64
 }
 
 fn command(form: Form, start: u64, uses: usize, origin: String) -> Vec<String> {
@@ -111,6 +126,16 @@ async fn run_agent(
     uses: usize,
     reference: Option<&PublicReference>,
 ) -> Vec<Sample> {
+    let context = || {
+        format!(
+            "endpoint={} form={:?} budget={:?} authorized={} elapsed_from_first_due_us={}",
+            agent.endpoint,
+            agent.form,
+            agent.budget,
+            fixture.api.authorized(),
+            i128::from(now_us()) - i128::from(start),
+        )
+    };
     let out = if let Some(api) = reference {
         let args = command(agent.form, start, uses, api.origin());
         let output = tokio::process::Command::new(&args[0])
@@ -124,10 +149,12 @@ async fn run_agent(
             .unwrap();
         assert!(
             output.status.success(),
-            "reference transport failed: {}",
+            "W8 reference failed {} {}",
+            context(),
             String::from_utf8_lossy(&output.stderr)
         );
-        String::from_utf8(output.stdout).unwrap()
+        String::from_utf8(output.stdout)
+            .unwrap_or_else(|_| panic!("W8 invalid reference output {}", context()))
     } else {
         let origin = fixture.api.origin();
         let destination = if agent.form == Form::Bound {
@@ -140,24 +167,32 @@ async fn run_agent(
             handle: agent.handle,
             destination,
         };
-        let result = completed(
-            fixture
-                .daemon
-                .call::<ops::Run>(&RunRequest {
-                    command: command(agent.form, start, uses, origin),
-                    secrets: vec![mount],
-                    enforcement: EnforcementClass::X2,
-                })
-                .await,
-        );
+        let request = RunRequest {
+            command: command(agent.form, start, uses, origin),
+            secrets: vec![mount],
+            enforcement: EnforcementClass::X2,
+        };
+        let response = fixture
+            .daemon
+            .client
+            .call::<ops::Run>(&request, WAIT)
+            .await
+            .unwrap_or_else(|error| {
+                panic!("W8 Run client {} outcome={}", context(), error.outcome())
+            });
+        let result = match response.reply {
+            Reply::Completed { result } => result,
+            Reply::Reported {
+                outcome,
+                retry_after,
+                ..
+            } => panic!(
+                "W8 Run reported {} outcome={outcome} retry_after={retry_after:?}",
+                context()
+            ),
+        };
         assert_eq!(result.enforcement, EnforcementClass::X2);
-        assert_eq!(
-            result.exit,
-            Some(0),
-            "confined {:?} {:?} tool exited before completion",
-            agent.form,
-            agent.budget
-        );
+        assert!(result.exit == Some(0), "W8 Run tool failed {}", context());
         result.output
     };
     let samples: Vec<_> = out
@@ -166,7 +201,7 @@ async fn run_agent(
         .map(|(i, line)| {
             let fields: Vec<_> = line.split_whitespace().collect();
             assert_eq!(fields.len(), 5);
-            assert_eq!(fields[0], "200");
+            assert!(fields[0] == "200", "unexpected W8 response status");
             let received: usize = fields[1].parse().unwrap();
             let bytes = SIZES[i % SIZES.len()];
             if reference.is_none() && agent.form == Form::Bound {
@@ -202,7 +237,7 @@ async fn phase(
     start: u64,
 ) -> (Results, Duration) {
     let all = join_all(agents.iter().enumerate().map(|(i, &agent)| {
-        let due = start + PERIOD_US * i as u64 / agents.len() as u64;
+        let due = first_due(start, i, agents.len());
         run_agent(
             &fixtures[agent.endpoint],
             agent,
@@ -309,12 +344,13 @@ async fn workload(full: bool) {
                     } else {
                         [Budget::Sequenced, Budget::None, Budget::Partitioned][i / 2]
                     };
-                    let handle = authorize(fixture, canary, form, budget, uses).await;
+                    let (handle, expires) = authorize(fixture, canary, form, budget, uses).await;
                     group.push(Agent {
                         endpoint,
                         form,
                         budget,
                         handle,
+                        expires,
                     });
                 }
                 group
@@ -340,9 +376,17 @@ async fn workload(full: bool) {
         "period_us":PERIOD_US,"enforcement":"X2"
     });
     eprintln!("W8 config {config}");
-    let origin = SystemTime::now().duration_since(UNIX_EPOCH).unwrap()
-        + Duration::from_secs(if full { 14 } else { 5 });
-    let start = u64::try_from(origin.as_micros()).unwrap();
+    let earliest = agents.iter().map(|agent| agent.expires).min().unwrap();
+    let now = now_us();
+    let start = now + if full { 14_000_000 } else { 5_000_000 };
+    let last_due = first_due(start, agents.len() - 1, agents.len()) + (uses - 1) as u64 * PERIOD_US;
+    let remaining = i128::from(earliest.as_millis()) * 1_000 - i128::from(now);
+    let required = last_due + PERIOD_US - now;
+    eprintln!("W8 min_policy_remaining_us={remaining} required_us={required}");
+    assert!(
+        remaining > i128::from(required),
+        "W8 policy must remain valid through the final response window ({remaining} us left, must exceed {required} us)"
+    );
     let ((mut baseline, baseline_lag), (measured, lag)) = tokio::join!(
         phase(&fixtures, &agents, uses, Some(&controls), start),
         phase(&fixtures, &agents, uses, None, start),
