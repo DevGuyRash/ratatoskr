@@ -111,6 +111,12 @@ rtk-mcp --https --listen "$LISTEN_ADDR" --tls-cert "$CHAIN" --tls-key "$KEY" \
 
 Require active tokens with matching issuer and audience, an unexpired `exp` and scopes for the exact allowed tool names. For a private introspection service, use its literal IP and `--oauth-ca` with a DER root. Check [MCP transports](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports), [MCP authorization](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization) and [OAuth introspection](https://www.rfc-editor.org/rfc/rfc7662.html) for protocol details.
 
+## Connect a webhook
+
+Use the [member-delivery setup](crates/rtk-cli/README.md#receive-encrypted-member-deliveries) to register an HTTPS receiver for encrypted frames. Serve the challenge at the exact URL returned by the broker. Check the registration with `webhook get` after verification and use `webhook remove` to stop future deliveries.
+
+The daemon currently returns `target-unavailable` for ping, egress and ingest registration, key rotation and manual redrive. A saved email notification preference does not confirm mail delivery. Bridge operations return `capability-absent` until the [platform milestones](crates/rtkd-core/bridge-milestones.json) record ingest and mirror support.
+
 ## Verify the build
 
 ```sh
