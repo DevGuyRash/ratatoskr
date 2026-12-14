@@ -53,41 +53,64 @@ impl Fixture {
         failpoints: Option<&str>,
         features: &[&'static str],
     ) -> Self {
+        Self::fleet(
+            backend,
+            &[std::slice::from_ref(canary)],
+            failpoints,
+            features,
+        )
+        .await
+        .pop()
+        .unwrap()
+    }
+
+    /// Independent daemon installations connected to the same broker (§15.3 W8).
+    /// The first installation owns that process and is stopped last.
+    pub async fn fleet(
+        backend: Backend,
+        canaries: &[&[Canary]],
+        failpoints: Option<&str>,
+        features: &[&'static str],
+    ) -> Vec<Self> {
         let env = Env::new(backend).await.expect("PostgreSQL is required");
-        let api = CredentialApi::start(&env.ca, canary.value()).await;
-        let other = CredentialApi::start(&env.ca, canary.value()).await;
-        let state = tempfile::tempdir().unwrap();
-        let second = tempfile::tempdir().unwrap();
-        let (bootstrap, keys) = devices::enroll(state.path(), second.path()).await;
         let broker_state = env.path("secret-broker");
         std::fs::create_dir_all(&broker_state).unwrap();
-        let cert = rtk_codec::from_slice::<rtkd_core::endpoint::PublicBootstrap>(
-            &std::fs::read(second.path().join("endpoint-bootstrap.rce")).unwrap(),
-        )
-        .unwrap()
-        .identity
-        .certificate
-        .statement;
-        let importing = bootstrap.identity.certificate.statement.device;
-        let confirming = cert.device;
-        let entry = rtk_kt::KtEntry {
-            principal: bootstrap.identity.credential.statement.principal_id,
-            devices: vec![bootstrap.identity.certificate.statement.clone(), cert],
-            custodian_keys: Vec::new(),
-            credentials: vec![bootstrap.identity.credential.statement.clone()],
-            controller_set: bootstrap
-                .identity
-                .credential
-                .statement
-                .controller_set
-                .clone(),
-            attributes: Vec::new(),
-        };
-        std::fs::write(
-            broker_state.join("kt-bootstrap-0.rce"),
-            rtk_codec::to_vec(&entry).unwrap(),
-        )
-        .unwrap();
+        let mut endpoints = Vec::new();
+        let mut anchors = Vec::new();
+        for index in 0..canaries.len() {
+            let state = tempfile::tempdir().unwrap();
+            let second = tempfile::tempdir().unwrap();
+            let (bootstrap, keys) = devices::enroll(state.path(), second.path()).await;
+            let cert = rtk_codec::from_slice::<rtkd_core::endpoint::PublicBootstrap>(
+                &std::fs::read(second.path().join("endpoint-bootstrap.rce")).unwrap(),
+            )
+            .unwrap()
+            .identity
+            .certificate
+            .statement;
+            let importing = bootstrap.identity.certificate.statement.device;
+            let confirming = cert.device;
+            let entry = rtk_kt::KtEntry {
+                principal: bootstrap.identity.credential.statement.principal_id,
+                devices: vec![bootstrap.identity.certificate.statement.clone(), cert],
+                custodian_keys: Vec::new(),
+                credentials: vec![bootstrap.identity.credential.statement.clone()],
+                controller_set: bootstrap
+                    .identity
+                    .credential
+                    .statement
+                    .controller_set
+                    .clone(),
+                attributes: Vec::new(),
+            };
+            std::fs::write(
+                broker_state.join(format!("kt-bootstrap-{index}.rce")),
+                rtk_codec::to_vec(&entry).unwrap(),
+            )
+            .unwrap();
+            anchors.push(bootstrap.anchor);
+            endpoints.push((state, second, keys, importing, confirming));
+        }
         let broker_key = rtk_broker::BrokerKeys::load_or_create(&broker_state, "rtk.broker.kt")
             .unwrap()
             .verifying_key();
@@ -95,46 +118,12 @@ impl Fixture {
             &env,
             &broker_state,
             &Stores::main(&env),
-            &[&bootstrap.anchor],
+            &anchors.iter().collect::<Vec<_>>(),
             "",
         );
         let (broker, address, mode) =
             Process::broker(&config, &env.path("captures"), None, false).await;
         assert_eq!(mode, "Serving");
-        let remote = rtkd_core::endpoint::RemoteBrokerProvision {
-            endpoint: format!("wss://{address}/v1/ws"),
-            ca: env.ca.cert_der().to_vec(),
-            broker: broker_key,
-            anchor: bootstrap.anchor,
-            addresses: vec![address.ip()],
-        };
-        for directory in [state.path(), second.path()] {
-            std::fs::write(
-                directory.join("remote-broker.rce"),
-                rtk_codec::to_vec(&remote).unwrap(),
-            )
-            .unwrap();
-        }
-        let postgres = if let Some(pg) = &env.pg {
-            let db = pg.cluster.create_database().await;
-            Some(pg.conninfo(&db))
-        } else {
-            None
-        };
-        let network = rtkd_core::custody::NetworkProvision {
-            ca: env.ca.cert_der().to_vec(),
-            destinations: vec![rtkd_core::custody::PinnedDestination {
-                origin: api.origin(),
-                addresses: vec!["127.0.0.1".parse().unwrap()],
-                spki: api.spki(),
-            }],
-            postgres,
-        };
-        std::fs::write(
-            state.path().join("custodian-network.rce"),
-            rtk_codec::to_vec(&network).unwrap(),
-        )
-        .unwrap();
         let mut features = features.to_vec();
         features.push("postgres");
         let binary = tokio::task::spawn_blocking(move || {
@@ -142,29 +131,84 @@ impl Fixture {
         })
         .await
         .unwrap();
-        let daemon = Daemon::resume_binary_with_failpoints(state, binary.clone(), failpoints).await;
-        let up = completed(
-            daemon
-                .call::<ops::Up>(&UpRequest {
-                    broker: Some(remote.endpoint.clone()),
-                    display_name: None,
-                })
-                .await,
-        );
-        Self {
-            daemon,
-            second,
-            env,
-            broker: Some(broker),
-            api,
-            other,
-            up,
-            binary,
-            keys,
-            importing,
-            confirming,
-            remote: remote.endpoint,
+        let ca = env.ca.cert_der().to_vec();
+        let mut owner = Some((env, broker));
+        let mut ready = Vec::new();
+        for ((canary, anchor), (state, second, keys, importing, confirming)) in
+            canaries.iter().zip(anchors).zip(endpoints)
+        {
+            let (env, broker) = match owner.take() {
+                Some((env, broker)) => (env, Some(broker)),
+                None => (Env::new(backend).await.unwrap(), None),
+            };
+            let (canary, more) = canary.split_first().unwrap();
+            let api = CredentialApi::with_bearers(
+                &env.ca,
+                canary.value(),
+                &more.iter().map(Canary::value).collect::<Vec<_>>(),
+            )
+            .await;
+            let other = CredentialApi::start(&env.ca, canary.value()).await;
+            let remote = rtkd_core::endpoint::RemoteBrokerProvision {
+                endpoint: format!("wss://{address}/v1/ws"),
+                ca: ca.clone(),
+                broker: broker_key,
+                anchor,
+                addresses: vec![address.ip()],
+            };
+            for directory in [state.path(), second.path()] {
+                std::fs::write(
+                    directory.join("remote-broker.rce"),
+                    rtk_codec::to_vec(&remote).unwrap(),
+                )
+                .unwrap();
+            }
+            let postgres = if let Some(pg) = &env.pg {
+                let db = pg.cluster.create_database().await;
+                Some(pg.conninfo(&db))
+            } else {
+                None
+            };
+            let network = rtkd_core::custody::NetworkProvision {
+                ca: env.ca.cert_der().to_vec(),
+                destinations: vec![rtkd_core::custody::PinnedDestination {
+                    origin: api.origin(),
+                    addresses: vec!["127.0.0.1".parse().unwrap()],
+                    spki: api.spki(),
+                }],
+                postgres,
+            };
+            std::fs::write(
+                state.path().join("custodian-network.rce"),
+                rtk_codec::to_vec(&network).unwrap(),
+            )
+            .unwrap();
+            let daemon =
+                Daemon::resume_binary_with_failpoints(state, binary.clone(), failpoints).await;
+            let up = completed(
+                daemon
+                    .call::<ops::Up>(&UpRequest {
+                        broker: Some(remote.endpoint.clone()),
+                        display_name: None,
+                    })
+                    .await,
+            );
+            ready.push(Self {
+                daemon,
+                second,
+                env,
+                broker,
+                api,
+                other,
+                up,
+                binary: binary.clone(),
+                keys,
+                importing,
+                confirming,
+                remote: remote.endpoint,
+            });
         }
+        ready
     }
     /// Raise the controller set's use threshold to two keys (§12.9): a `controller:change`
     /// signed by both keys of the set, which meets its change threshold.

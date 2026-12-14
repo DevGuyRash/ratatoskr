@@ -1,7 +1,7 @@
 //! Durable, value-free creator authority for §7.11. The policy issuer seed is HPKE-wrapped to
 //! a key-store key; provider values and the custodian's private keys never enter this store.
 use crate::{Error, Result};
-use rtk_crypto::{HpkeEnvelope, KeyStore, OsRng, X25519Secret};
+use rtk_crypto::{FileKeyStore, HpkeEnvelope, KeyStore, OsRng, X25519Secret};
 use rtk_custodian::protocol::{CreatorContext, GrantFacts};
 use rtk_proto::{CeremonyConfirmation, Proposal, SecretEnvelope, SecretPayload, Signed};
 use rtk_secrets::policy::{PolicyCredential, UsePolicy};
@@ -94,41 +94,54 @@ pub(crate) fn save(state: &Path, record: &Record) -> Result<()> {
     rtk_crypto::private_fs::sync_directory(directory)?;
     Ok(())
 }
-/// The policy-issuer key store holds an exclusive lock while open: uses running at once in this
-/// process take turns opening it, rather than finding it in use.
-static AUTHORITY: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-pub(crate) fn wrap(state: &Path, handle: SecretHandleId, seed: &[u8; 32]) -> Result<HpkeEnvelope> {
-    let _authority = AUTHORITY
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let keys = super::custody::key_store(&state.join("secret-authority"))?;
-    let key = match keys.agreement_key(WRAP).map_err(super::custody::domain)? {
-        Some(key) => key,
-        None => {
-            let key = X25519Secret::generate(&mut OsRng);
-            keys.put_agreement_key(WRAP, &key)
-                .map_err(super::custody::domain)?;
-            key
+pub(crate) fn open_keys(path: &Path, create: bool) -> Result<Arc<FileKeyStore>> {
+    if !create
+        && (!path.join("keys.rce").try_exists()? || !path.join("machine.key").try_exists()?)
+    {
+        return Err(Error::refused(Outcome::NotFound, "secret policy issuer"));
+    }
+    let keys = super::custody::key_store(path)?;
+    if keys
+        .agreement_key(WRAP)
+        .map_err(super::custody::domain)?
+        .is_none()
+    {
+        if !create {
+            return Err(Error::refused(Outcome::NotFound, "secret policy issuer"));
         }
-    };
-    rtk_crypto::hpke_seal(&key.public_key(), INFO, handle.as_bytes(), seed)
-        .map_err(super::custody::domain)
+        keys.put_agreement_key(WRAP, &X25519Secret::generate(&mut OsRng))
+            .map_err(super::custody::domain)?;
+    }
+    Ok(keys)
 }
+
+fn wrapping_key(keys: &FileKeyStore) -> Result<X25519Secret> {
+    keys.agreement_key(WRAP)
+        .map_err(super::custody::domain)?
+        .ok_or_else(|| Error::refused(Outcome::NotFound, "secret policy issuer"))
+}
+
+pub(crate) fn wrap(
+    keys: &FileKeyStore,
+    handle: SecretHandleId,
+    seed: &[u8; 32],
+) -> Result<HpkeEnvelope> {
+    rtk_crypto::hpke_seal(
+        &wrapping_key(keys)?.public_key(),
+        INFO,
+        handle.as_bytes(),
+        seed,
+    )
+    .map_err(super::custody::domain)
+}
+
 pub(crate) fn credential(
-    state: &Path,
+    keys: &FileKeyStore,
     record: &Record,
     holder: [u8; 32],
     now: Timestamp,
 ) -> Result<Vec<u8>> {
-    let _authority = AUTHORITY
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let keys = super::custody::key_store(&state.join("secret-authority"))?;
-    let key = keys
-        .agreement_key(WRAP)
-        .map_err(super::custody::domain)?
-        .ok_or_else(|| Error::refused(Outcome::NotFound, "secret policy issuer"))?;
+    let key = wrapping_key(keys)?;
     let seed = rtk_crypto::hpke_open(&key, INFO, record.policy.handle.as_bytes(), &record.issuer)
         .map_err(super::custody::domain)?;
     let bytes: &[u8; 32] = seed

@@ -4,6 +4,9 @@
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
 #[cfg(target_os = "linux")]
+#[path = "support/custody_scale.rs"]
+mod custody_scale;
+#[cfg(target_os = "linux")]
 #[path = "support/secret.rs"]
 mod secret;
 mod support;

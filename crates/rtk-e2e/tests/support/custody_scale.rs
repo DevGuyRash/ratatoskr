@@ -1,0 +1,398 @@
+//! PRD §15.3 W8. Launch actual X2 agent processes against the shipped daemon,
+//! sidecar, custodian and broker. Only the public HTTPS destination is a fake.
+use super::{
+    TYPED_FEATURES,
+    common::Backend,
+    secret::Fixture,
+    support::{completed, measure},
+};
+use futures::future::join_all;
+use rtk_api::{
+    dto::{RunRequest, SecretMount},
+    ops,
+};
+use rtk_testkit::{canary::Canary, credential_api::PublicReference};
+use rtk_types::{EnforcementClass, SecretHandleId};
+use serde_json::json;
+use std::{
+    collections::BTreeMap,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+const SIZES: [usize; 3] = [256, 4096, 16_384];
+const PROGRAM: &str = include_str!("credential-load.bash");
+const PERIOD_US: u64 = 200_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Budget {
+    None,
+    Partitioned,
+    Sequenced,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Form {
+    Bound,
+    Contained,
+}
+
+#[derive(Clone, Copy)]
+struct Agent {
+    endpoint: usize,
+    handle: SecretHandleId,
+    form: Form,
+    budget: Budget,
+}
+
+async fn authorize(
+    fixture: &Fixture,
+    canary: &Canary,
+    form: Form,
+    budget: Budget,
+    count: usize,
+) -> SecretHandleId {
+    let (handle, proposal) = fixture.import_with(canary, |metadata| {
+        let policy = &mut metadata["policy"];
+        policy["budget"] = match budget {
+            Budget::None => json!({"mode":"none"}),
+            Budget::Partitioned => json!({"mode":"partitioned","uses":count,"slices":[{"recipient":fixture.up.principal,"size":count}]}),
+            Budget::Sequenced => json!({"mode":"sequenced","uses":count}),
+        };
+        let rate = json!({"uses":count,"per":60_000});
+        if form == Form::Bound {
+            policy["contained_uses"] = json!([]);
+            policy["bound_uses"] = json!([{
+                "adapter":"acme-http","operation":"get_order",
+                "parameters":{"order":{"kind":"text","max_bytes":32}},
+                "charged":false,"twin":null,
+                "destination":{"kind":"origin","origin":fixture.api.origin(),"method":null,"path_prefix":null},
+                "rate":rate
+            }]);
+        } else {
+            policy["contained_uses"][0]["rate"] = rate;
+        }
+    }).await;
+    completed(
+        fixture
+            .daemon
+            .call::<ops::Confirm>(&fixture.confirm(&proposal).await)
+            .await,
+    );
+    handle
+}
+
+struct Sample {
+    total: Duration,
+    lag: Duration,
+}
+
+fn command(form: Form, start: u64, uses: usize, origin: String) -> Vec<String> {
+    let name = if form == Form::Bound {
+        "bound"
+    } else {
+        "contained"
+    };
+    vec![
+        "/usr/bin/bash".into(),
+        "-c".into(),
+        PROGRAM.into(),
+        "w8".into(),
+        start.to_string(),
+        uses.to_string(),
+        name.into(),
+        origin,
+    ]
+}
+
+async fn run_agent(
+    fixture: &Fixture,
+    agent: Agent,
+    start: u64,
+    uses: usize,
+    reference: Option<&PublicReference>,
+) -> Vec<Sample> {
+    let out = if let Some(api) = reference {
+        let args = command(agent.form, start, uses, api.origin());
+        let output = tokio::process::Command::new(&args[0])
+            .args(&args[1..])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("CURL_CA_BUNDLE", fixture.env.path("reference.pem"))
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "reference transport failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    } else {
+        let origin = fixture.api.origin();
+        let destination = if agent.form == Form::Bound {
+            "acme-http".to_owned()
+        } else {
+            origin.clone()
+        };
+        let mount = SecretMount {
+            environment_name: "SERVICE".to_owned(),
+            handle: agent.handle,
+            destination,
+        };
+        let result = completed(
+            fixture
+                .daemon
+                .call::<ops::Run>(&RunRequest {
+                    command: command(agent.form, start, uses, origin),
+                    secrets: vec![mount],
+                    enforcement: EnforcementClass::X2,
+                })
+                .await,
+        );
+        assert_eq!(result.enforcement, EnforcementClass::X2);
+        assert_eq!(
+            result.exit,
+            Some(0),
+            "confined {:?} {:?} tool exited before completion",
+            agent.form,
+            agent.budget
+        );
+        result.output
+    };
+    let samples: Vec<_> = out
+        .lines()
+        .enumerate()
+        .map(|(i, line)| {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            assert_eq!(fields.len(), 5);
+            assert_eq!(fields[0], "200");
+            let received: usize = fields[1].parse().unwrap();
+            let bytes = SIZES[i % SIZES.len()];
+            if reference.is_none() && agent.form == Form::Bound {
+                assert!(
+                    received > 0 && received < bytes,
+                    "bound reply should be projected"
+                );
+            } else {
+                assert_eq!(received, bytes);
+            }
+            let time = Duration::from_secs_f64(fields[2].parse().unwrap());
+            let begin: u64 = fields[3].parse().unwrap();
+            let end: u64 = fields[4].parse().unwrap();
+            let due = start + i as u64 * PERIOD_US;
+            assert!(begin >= due && end >= begin);
+            Sample {
+                total: time,
+                lag: Duration::from_micros(end - due),
+            }
+        })
+        .collect();
+    assert_eq!(samples.len(), uses);
+    samples
+}
+
+type Results = BTreeMap<(Form, Budget, usize), Vec<Duration>>;
+
+async fn phase(
+    fixtures: &[Fixture],
+    agents: &[Agent],
+    uses: usize,
+    controls: Option<&[PublicReference]>,
+    start: u64,
+) -> (Results, Duration) {
+    let all = join_all(agents.iter().enumerate().map(|(i, &agent)| {
+        let due = start + PERIOD_US * i as u64 / agents.len() as u64;
+        run_agent(
+            &fixtures[agent.endpoint],
+            agent,
+            due,
+            uses,
+            controls.map(|refs| &refs[agent.endpoint]),
+        )
+    }))
+    .await;
+    let mut results = Results::new();
+    let mut lag = Vec::new();
+    for (agent, samples) in agents.iter().zip(all) {
+        for (i, sample) in samples.into_iter().enumerate() {
+            lag.push(sample.lag);
+            results
+                .entry((agent.form, agent.budget, SIZES[i % SIZES.len()]))
+                .or_default()
+                .push(sample.total);
+        }
+    }
+    assert_eq!(lag.len(), agents.len() * uses);
+    let label = if controls.is_some() {
+        "reference"
+    } else {
+        "confined"
+    };
+    measure(&format!("W8 {label} scheduled to response"), &mut lag);
+    (results, *lag.last().unwrap())
+}
+
+// The vectors have identical agent and request order before measure sorts them.
+fn paired_overhead(direct: &[Duration], secret: &[Duration]) -> Vec<Duration> {
+    assert_eq!(direct.len(), secret.len());
+    direct
+        .iter()
+        .zip(secret)
+        .map(|(a, b)| b.saturating_sub(*a))
+        .collect()
+}
+
+#[test]
+fn unrelated_slow_requests_do_not_cancel_the_overhead_tail() {
+    let mut direct = vec![Duration::from_millis(1); 450];
+    let mut secret = direct.clone();
+    direct[..5].fill(Duration::from_millis(12));
+    secret[5..10].fill(Duration::from_millis(12));
+    let mut overhead = paired_overhead(&direct, &secret);
+    assert_eq!(
+        measure("matched overhead", &mut overhead),
+        Duration::from_millis(11)
+    );
+}
+
+async fn workload(full: bool) {
+    let endpoints = if full { 200 } else { 1 };
+    let uses = if full { 30 } else { 3 };
+    let policies = if full { 1 } else { 6 };
+    let canaries: Vec<_> = (0..endpoints)
+        .map(|_| {
+            (0..policies)
+                .map(|_| Canary::generate(&mut rand_core::OsRng))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let mut fixtures = Fixture::fleet(
+        Backend::Sqlite,
+        &canaries.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+        None,
+        TYPED_FEATURES,
+    )
+    .await;
+    let principals: std::collections::BTreeSet<_> =
+        fixtures.iter().map(|f| f.up.principal).collect();
+    assert_eq!(principals.len(), endpoints);
+    let mut controls = Vec::new();
+    for fixture in &fixtures {
+        std::fs::write(fixture.env.path("reference.pem"), fixture.env.ca.cert_pem()).unwrap();
+        controls.push(PublicReference::start(&fixture.env.ca).await);
+    }
+    let mut agents = Vec::new();
+    // Limit simultaneous key-store unlocks during provisioning. The timed
+    // phase starts after every endpoint has its own authorized handle.
+    for first in (0..endpoints).step_by(4) {
+        let group = join_all((first..(first + 4).min(endpoints)).map(|endpoint| {
+            let fixture = &fixtures[endpoint];
+            let keys = &canaries[endpoint];
+            async move {
+                let mut group = Vec::new();
+                for (i, canary) in keys.iter().enumerate() {
+                    let index = endpoint * policies + i;
+                    let form = if index % 2 == 0 {
+                        Form::Bound
+                    } else {
+                        Form::Contained
+                    };
+                    let budget = match (index / 2) % 10 {
+                        0 => Budget::Sequenced,
+                        1..=4 => Budget::None,
+                        5 if index / 20 % 2 == 0 => Budget::None,
+                        _ => Budget::Partitioned,
+                    };
+                    let budget = if full {
+                        budget
+                    } else {
+                        [Budget::Sequenced, Budget::None, Budget::Partitioned][i / 2]
+                    };
+                    let handle = authorize(fixture, canary, form, budget, uses).await;
+                    group.push(Agent {
+                        endpoint,
+                        form,
+                        budget,
+                        handle,
+                    });
+                }
+                group
+            }
+        }))
+        .await;
+        agents.extend(group.into_iter().flatten());
+    }
+    let sequenced = agents
+        .iter()
+        .filter(|a| a.budget == Budget::Sequenced)
+        .count();
+    assert_eq!(sequenced, if full { 20 } else { 2 });
+    if !full {
+        fixtures[0].restart(None).await;
+    }
+    let digest = rtk_crypto::sha256(&std::fs::read(&fixtures[0].binary).unwrap());
+    let config = json!({
+        "rtkd_sha256": digest.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+        "debug":cfg!(debug_assertions),"features":[TYPED_FEATURES, &["postgres"][..]],
+        "cpus":std::thread::available_parallelism().unwrap().get(), "backend":"sqlite",
+        "agents":agents.len(),"principals":endpoints,"sequenced":sequenced,"uses":uses,
+        "period_us":PERIOD_US,"enforcement":"X2"
+    });
+    eprintln!("W8 config {config}");
+    let origin = SystemTime::now().duration_since(UNIX_EPOCH).unwrap()
+        + Duration::from_secs(if full { 14 } else { 5 });
+    let start = u64::try_from(origin.as_micros()).unwrap();
+    let ((mut baseline, baseline_lag), (measured, lag)) = tokio::join!(
+        phase(&fixtures, &agents, uses, Some(&controls), start),
+        phase(&fixtures, &agents, uses, None, start),
+    );
+    for fixture in fixtures.iter_mut().rev() {
+        assert_eq!(fixture.api.additional_counts(), vec![uses; policies - 1]);
+        assert_eq!(fixture.api.authorized(), policies * uses);
+        assert_eq!(fixture.api.refused(), 0);
+        fixture.stop().await;
+    }
+    let mut report = Vec::new();
+    assert_eq!(measured.len(), 2 * 3 * SIZES.len());
+    let mut ok = true;
+    for (key, mut samples) in measured {
+        let matched = baseline.get_mut(&key).unwrap();
+        let mut deltas = paired_overhead(matched, &samples);
+        measure(&format!("W8 {key:?} direct"), matched);
+        measure(&format!("W8 {key:?} secret"), &mut samples);
+        let overhead = measure(&format!("W8 {key:?} paired overhead"), &mut deltas);
+        let rank = (samples.len() * 99).div_ceil(100);
+        let stats = |values: &[Duration]| json!({"p50_ns": values[values.len().div_ceil(2)-1].as_nanos(),"p99_ns":values[rank-1].as_nanos()});
+        report.push(json!({"form":format!("{:?}",key.0),"budget":format!("{:?}",key.1),"bytes":key.2,"n":samples.len(),"rank":rank,"reference":stats(matched),"secret":stats(&samples),"overhead":stats(&deltas)}));
+        if key.1 != Budget::Sequenced && overhead >= Duration::from_millis(5) {
+            ok = false;
+        }
+    }
+    eprintln!(
+        "{}",
+        json!({"workload":"W8","config":config,"samples":report,"max_lag_us":lag.as_micros(),"reference_max_lag_us":baseline_lag.as_micros()})
+    );
+    if full {
+        assert!(
+            baseline_lag <= Duration::from_micros(PERIOD_US)
+                && lag <= Duration::from_micros(PERIOD_US),
+            "could not sustain five uses per agent per second"
+        );
+        assert!(ok, "non-sequenced use overhead reached 5 ms");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn both_mounts_reach_the_pinned_api_through_all_three_budget_modes() {
+    workload(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "PRD §15.3 W8 requires a dedicated Linux host and X2 confinement"]
+async fn w8_secret_uses() {
+    if cfg!(debug_assertions) {
+        panic!("W8 requires --release");
+    }
+    workload(true).await;
+}

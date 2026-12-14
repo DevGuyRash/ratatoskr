@@ -108,7 +108,7 @@ mod implementation {
     struct Binding {
         endpoint: rtk_sdk::Endpoint,
         peer: crate::custody::CustodianPeer,
-        state: PathBuf,
+        policy_keys: Arc<rtk_crypto::FileKeyStore>,
         record: crate::secret_state::Record,
         /// The mounted clauses: the mount's own, or every allowed operation of a typed mount's
         /// adapter. A request names one of them.
@@ -183,7 +183,7 @@ mod implementation {
             )
             .map_err(domain)?;
             let token = crate::secret_state::credential(
-                &self.state,
+                &self.policy_keys,
                 &self.record,
                 self.key.verifying_key().to_bytes(),
                 self.endpoint.now(),
@@ -812,6 +812,7 @@ mod implementation {
             );
         };
         let (clauses, origin, parameters) = mount_clauses(&record.policy, &mount.destination)?;
+        let policy_keys = endpoint.policy_keys(false).await?;
         if clauses
             .iter()
             .any(|clause| clause.class != UseClass::Mediated(MraClass::Mra4))
@@ -928,7 +929,7 @@ mod implementation {
         let run_id = random_id();
         let result = async {
             peer.accept_in_cell(payload, AcceptFacts { creator_root: record.creator.root, space: record.space, sequencer: Some(endpoint.endpoint().secret_sequencer_key()), twin_of: None, origin: rtk_proto::IngestOrigin::Import, relay_signers: Vec::new(), activation: None }, cell).await?;
-            let binding = Binding { endpoint: endpoint.endpoint().clone(), peer: peer.clone(), state: context.state_dir.clone(), record, clauses, key, attestation, parameters, enforcement: report.x.class };
+            let binding = Binding { endpoint: endpoint.endpoint().clone(), peer: peer.clone(), policy_keys, record, clauses, key, attestation, parameters, enforcement: report.x.class };
             // D4: each mounted clause's pass-through grant is recorded before any use.
             for clause in &binding.clauses {
                 let grant_call = binding.call(random_id(), UseEffect::Internal, &clause.name, None, None).await?;

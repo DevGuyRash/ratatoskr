@@ -1171,13 +1171,7 @@ async fn import_preparation_rejects_excessive_ceiling_and_wrong_recipient() {
         )
         .await
         .unwrap();
-    assert!(matches!(
-        response.reply,
-        Reply::Reported {
-            outcome: Outcome::NotAdmitted,
-            ..
-        }
-    ));
+    assert_eq!(response.reply.outcome(), Some(&Outcome::NotAdmitted));
     daemon.stop().await;
 }
 

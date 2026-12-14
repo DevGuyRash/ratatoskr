@@ -335,7 +335,11 @@ async fn prepare_put(
         space: request.space,
         creator: creator.clone(),
         policy: policy.clone(),
-        issuer: crate::secret_state::wrap(&context.state_dir, policy.handle, &issuer_seed)?,
+        issuer: crate::secret_state::wrap(
+            endpoint.policy_keys(true).await?.as_ref(),
+            policy.handle,
+            &issuer_seed,
+        )?,
         proposal: proposal.clone(),
         payload: None,
         activation: None,
@@ -1645,7 +1649,12 @@ async fn confirm_reveal(
     };
     // The reveal credential is held by the confirming device the value is sealed to.
     let holder = key.to_bytes();
-    let token = crate::secret_state::credential(&context.state_dir, &record, holder, now)?;
+    let token = crate::secret_state::credential(
+        endpoint.policy_keys(false).await?.as_ref(),
+        &record,
+        holder,
+        now,
+    )?;
     let answer = peer(context)?
         .gate(rtk_custodian::protocol::GateCall::Reveal(Box::new(
             rtk_custodian::protocol::RevealCall {

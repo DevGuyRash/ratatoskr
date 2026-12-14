@@ -59,6 +59,7 @@ pub struct EndpointRuntime {
     broker: Arc<Mutex<Option<BrokerSession>>>,
     monitor: Arc<Mutex<Option<crate::monitoring::Monitor>>>,
     keystore: Option<Arc<FileKeyStore>>,
+    policy_keys: Arc<Mutex<Option<Arc<FileKeyStore>>>>,
     pub(crate) identity_authority: Arc<
         tokio::sync::OnceCell<(
             Arc<crate::identity_authority::LocalAuthority>,
@@ -392,9 +393,29 @@ impl EndpointRuntime {
             root,
             broker: Arc::new(Mutex::new(session)),
             keystore: None,
+            policy_keys: Default::default(),
             monitor: Default::default(),
             identity_authority: Default::default(),
         })
+    }
+
+    /// PRD §§4.4 and 7.11. Like the endpoint keys, the separate policy store
+    /// is unlocked once per installation and shared only by that runtime.
+    pub(crate) async fn policy_keys(&self, create: bool) -> Result<Arc<FileKeyStore>> {
+        let mut keys = self.policy_keys.clone().lock_owned().await;
+        if let Some(store) = keys.as_ref() {
+            return Ok(store.clone());
+        }
+        let dir = self.state_dir.join("secret-authority");
+        // Keep the guard through publication even when the initiating API
+        // call times out. The blocking open holds an exclusive file lock.
+        tokio::task::spawn_blocking(move || {
+            let store = crate::secret_state::open_keys(&dir, create)?;
+            *keys = Some(store.clone());
+            Ok(store)
+        })
+        .await
+        .map_err(|_| Error::refused(Outcome::Failed, "policy key store task"))?
     }
 
     pub fn endpoint(&self) -> &Endpoint {
