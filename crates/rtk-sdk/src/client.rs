@@ -1694,27 +1694,27 @@ async fn handle_frame(
                 }
             }
         }
-    } else if frame.is::<Refused>() {
-        let refused: Refused = frame.open()?;
+    } else if frame.is::<Refused>() || frame.is::<Overloaded>() {
+        let outcome = if frame.is::<Overloaded>() {
+            Outcome::Overloaded
+        } else {
+            frame.open::<Refused>()?.outcome
+        };
         if let Some(id) = inflight.sends.remove(&frame.corr) {
-            match refuse(endpoint, inflight, id, refused.outcome).await {
-                Ok(true) => sends.settled(id),
-                // The message goes again and nothing was recorded: the failures to record an
-                // earlier refusal of it still count.
-                Ok(false) => {}
+            match refuse(endpoint, id, outcome).await {
+                Ok(true) => {
+                    inflight.ids.remove(&id);
+                    sends.settled(id);
+                }
+                // Keep the ID reserved until maintenance consumes the retry. Otherwise
+                // that tick can release a new transmission still awaiting its reply.
+                Ok(false) => {
+                    inflight.retry.insert(id);
+                }
                 Err(error) => return sends.unsettled(id, error),
             }
         } else if let Some(reply) = inflight.evidence.remove(&frame.corr) {
-            let _ = reply.send(Err(SdkError::Outcome(refused.outcome)));
-        }
-    } else if frame.is::<Overloaded>() {
-        if let Some(id) = inflight.sends.remove(&frame.corr) {
-            endpoint
-                .run(move |ctx| crate::transmission::definite_refusal(ctx, id))
-                .await?;
-            inflight.retry.insert(id);
-        } else if let Some(reply) = inflight.evidence.remove(&frame.corr) {
-            let _ = reply.send(Err(SdkError::Outcome(Outcome::Overloaded)));
+            let _ = reply.send(Err(SdkError::Outcome(outcome)));
         }
     } else if frame.is::<AttemptAck>() {
         let ack: AttemptAck = frame.open()?;
@@ -1784,13 +1784,7 @@ async fn handle_frame(
 
 /// Act on the broker's refusal of a message. Whether the refusal was recorded: the message is
 /// failed, or gone, and will not be sent again. A message that goes again was not settled.
-async fn refuse(
-    endpoint: &Endpoint,
-    inflight: &mut Inflight,
-    id: OutboxId,
-    outcome: Outcome,
-) -> Result<bool> {
-    inflight.ids.remove(&id);
+async fn refuse(endpoint: &Endpoint, id: OutboxId, outcome: Outcome) -> Result<bool> {
     match outcome {
         Outcome::Overloaded | Outcome::OutcomeUnknown { reason: None } => {
             if outcome == Outcome::Overloaded {
@@ -1800,14 +1794,13 @@ async fn refuse(
             }
             // The broker may already have sequenced it. Preserve its signed header, MLS bytes
             // and idempotency key so the retry resolves the original send or pending commit.
-            inflight.retry.insert(id);
             Ok(false)
         }
         Outcome::EpochStale => {
             endpoint
                 .run(move |ctx| crate::transmission::definite_refusal(ctx, id))
                 .await?;
-            let settled = endpoint
+            endpoint
                 .run_changed(move |ctx| {
                     let Some(entry) = outbox::load(ctx.tx, id)? else {
                         return Ok(false);
@@ -1825,12 +1818,7 @@ async fn refuse(
                     }
                     outbox::mark_stale(ctx, entry)
                 })
-                .await?;
-            if !settled {
-                inflight.ids.insert(id);
-                inflight.retry.insert(id);
-            }
-            Ok(settled)
+                .await
         }
         other => {
             // The broker proved this send was refused. Its network attempt is settled even
