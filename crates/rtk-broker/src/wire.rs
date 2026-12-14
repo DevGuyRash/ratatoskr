@@ -53,10 +53,10 @@ pub mod ops {
     pub const COMMIT: &str = "space.commit";
     /// Upgrade an existing admitted leaf with audience-bound journal permission.
     pub const IDENTITY_MEMBERSHIP: &str = "identity.membership";
-    /// [`WelcomeDeliver`](super::WelcomeDeliver).
-    pub const WELCOME: &str = "space.welcome";
     /// [`NoticeDeliver`](super::NoticeDeliver).
-    pub const NOTICE: &str = "space.notice";
+    pub use rtk_proto::ops::NOTICE;
+    /// [`WelcomeDeliver`](super::WelcomeDeliver).
+    pub use rtk_proto::ops::WELCOME;
     /// [`PolicyChange`](super::PolicyChange).
     pub const POLICY: &str = "space.policy";
     /// [`JoinRequestSubmit`](super::JoinRequestSubmit).
@@ -104,6 +104,8 @@ pub mod ops {
     /// [`BlobDelete`](crate::blob::BlobDelete).
     pub const BLOB_DELETE: &str = "blob.delete";
     pub const NOTIFY_DECLARE: &str = "authority.notify-declare";
+    pub const MEMBER_HOOK: &str = "authority.member-hook";
+    pub const MEMBER_HOOK_STATUS: &str = "authority.member-hook-status";
     pub const WEBHOOK_REMOVE: &str = "authority.webhook-remove";
     pub const WEBHOOK_REMOVED: &str = "authority.webhook-removed";
     pub const NOTIFY_REMOVE: &str = "authority.notify-remove";
@@ -749,6 +751,41 @@ pub struct GrantFence {
     pub applied: Seq,
 }
 frame_body!(GrantFence, AUTHORITY_CAP, ops::GRANT_FENCE);
+
+/// §17.3. Only the authenticated device can access its transport.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct MemberHook {
+    pub space: SpaceId,
+    pub action: MemberHookAction,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub enum MemberHookAction {
+    Declare {
+        sink_url: String,
+        expires: Timestamp,
+    },
+    Inspect,
+    Verify(rtk_types::RegistrationId),
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct MemberHookStatus {
+    pub registration: rtk_types::RegistrationId,
+    pub sink_url: String,
+    pub expires: Timestamp,
+    pub state: rtk_webhooks::registration::State,
+    pub internal_exception: Option<String>,
+    pub challenge: Option<OriginChallenge>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct OriginChallenge {
+    pub url: String,
+    pub token: String,
+}
+frame_body!(MemberHook, AUTHORITY_CAP, ops::MEMBER_HOOK);
+frame_body!(MemberHookStatus, AUTHORITY_CAP, ops::MEMBER_HOOK_STATUS);
 
 /// §17.3. Only the principal recorded in the authority journal can remove its webhook.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

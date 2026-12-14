@@ -390,6 +390,10 @@ impl Team {
     }
 
     async fn native() -> Self {
+        Self::native_with_network(None).await
+    }
+
+    async fn native_with_network(network: Option<rtk_net::Network>) -> Self {
         let mut pki = common::system_pki();
         let seed = [188; 32];
         let keys = rtk_broker::BrokerKeys::from_seed(&seed, "diagnostics-test").unwrap();
@@ -439,17 +443,22 @@ impl Team {
             statement,
             Arc::new(rtk_broker::ProviderPush::new(None, None)),
             directory.path().join("state"),
-        )
-        .trust(vec![rtk_broker::TrustAnchor {
-            org: pki.org,
-            root: pki.root.verifying_key(),
-            authorities: vec![pki.authority_cert.clone()],
-            namespace: None,
-            probationary: false,
-        }])
-        .start()
-        .await
-        .unwrap();
+        );
+        let broker = match network {
+            Some(network) => broker.member_network(network),
+            None => broker,
+        };
+        let broker = broker
+            .trust(vec![rtk_broker::TrustAnchor {
+                org: pki.org,
+                root: pki.root.verifying_key(),
+                authorities: vec![pki.authority_cert.clone()],
+                namespace: None,
+                probationary: false,
+            }])
+            .start()
+            .await
+            .unwrap();
         let alice = Member::enroll(&pki, 6501, PrincipalKind::Human).await;
         let bob = Member::enroll(&pki, 6502, PrincipalKind::Human).await;
         introduce(&alice, &bob).await;
@@ -2182,6 +2191,152 @@ async fn webhook_removal_checks_owner_and_kind_and_returns_the_durable_head() {
     a.close().await;
     b.close().await;
     close_broker_client(team.a).await;
+    close_broker_client(team.b).await;
+    if let ServiceBroker::Native { broker, .. } = team._broker {
+        broker.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verified_member_transport_receives_the_offline_devices_signed_frame() {
+    use rtk_webhooks::member::{DeliveryProof, SessionBinding, verify_request};
+    let ca = rtk_testkit::TestCa::new();
+    let sink = rtk_testkit::WebhookSink::start(&ca).await;
+    let network = common::loopback_network(
+        &ca,
+        Arc::new(rtk_env::SystemClock),
+        &[common::port_of(&sink.url())],
+    );
+    let team = Team::native_with_network(Some(network)).await;
+    let (a, b) = team.sockets().await;
+    let mut request = WebhookRegisterRequest {
+        space: team.space,
+        kind: WebhookKind::MemberDelivery,
+        sink_url: Some(sink.url()),
+        device: Some(team.bob.device),
+        selector: None,
+        expiry: None,
+        scope: ExternalEffectScope::Notify,
+        stance: WebhookStance::E3AtMostOnce,
+        signing: WebhookSigning::Ed25519,
+        ingest: None,
+        approval: None,
+        age_recipient: None,
+    };
+    refused(
+        a.call::<ops::WebhookRegister>(&request).await,
+        Outcome::PolicyDenied,
+    );
+    assert!(sink.deliveries().is_empty());
+    request.device = Some(team.alice.device);
+    let first = completed(a.call::<ops::WebhookRegister>(&request).await);
+    assert_eq!(first.state, WebhookState::PendingChallenge);
+    let challenge = first.challenge.unwrap();
+    let lookup = RegistrationRequest {
+        registration: first.registration,
+    };
+    team.settle().await;
+    refused(b.call::<ops::WebhookGet>(&lookup).await, Outcome::NotFound);
+    refused(
+        b.call::<ops::WebhookVerify>(&lookup).await,
+        Outcome::NotFound,
+    );
+    refused(
+        a.call::<ops::WebhookRegister>(&request).await,
+        Outcome::CasConflict,
+    );
+    let listed = completed(a.call::<ops::WebhookList>(&page(team.space)).await);
+    assert_eq!(listed.items.len(), 1);
+    assert_eq!(listed.items[0].challenge.as_ref(), Some(&challenge));
+    assert!(sink.deliveries().is_empty());
+    refused(
+        a.call::<ops::WebhookVerify>(&lookup).await,
+        Outcome::SignatureInvalid,
+    );
+    let probe = sink.wait_for(1, WAIT).await;
+    let path = format!("/.well-known/ratatoskr-sink/{}", first.registration);
+    assert_eq!(probe[0].path, path);
+    assert_eq!(probe[0].method, "GET");
+    assert!(probe[0].body.is_empty());
+    assert_eq!(
+        challenge.url,
+        format!("{}{path}", sink.url().trim_end_matches("/hook"))
+    );
+    sink.install_challenge(path, challenge.token);
+    let verified = completed(a.call::<ops::WebhookVerify>(&lookup).await);
+    assert_eq!(verified.state, WebhookState::Verified);
+    assert!(verified.challenge.is_none());
+    assert_eq!(
+        completed(a.call::<ops::WebhookGet>(&lookup).await),
+        verified
+    );
+    a.close().await;
+    close_broker_client(team.a).await;
+    let id = team
+        .bob
+        .endpoint
+        .send_text(team.space, team.thread, "offline delivery".into())
+        .await
+        .unwrap();
+    let expected = team.b.wait_accepted(id, WAIT).await.unwrap();
+
+    let mut count = 2;
+    let mut replay = rtk_webhooks::http_signatures::ReplayCache::new(100).unwrap();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let requests = sink.wait_for(count, WAIT).await;
+            let delivered = &requests[count - 1];
+
+            assert_eq!(delivered.method, "POST");
+            assert_eq!(delivered.path, "/hook");
+            let batch: rtk_proto::FrameBatch = rtk_codec::from_slice(&delivered.body).unwrap();
+            let encoded = data_encoding::BASE64
+                .decode(delivered.headers["ratatoskr-request-proof"].as_bytes())
+                .unwrap();
+            let proof: rtk_proto::Signed<DeliveryProof> = rtk_codec::from_slice(&encoded).unwrap();
+            let binding = SessionBinding {
+                principal: team.alice.principal,
+                device: team.alice.device,
+                session: batch.session,
+                broker_key: team.pki.broker.verifying_key(),
+                expires: team.pki.now().saturating_add(DurationMs::from_secs(30)),
+            };
+            verify_request(
+                &proof,
+                &binding,
+                "POST",
+                "/hook",
+                &delivered.body,
+                team.pki.now(),
+                &mut replay,
+            )
+            .unwrap();
+            for frame in batch.frames {
+                if frame.is::<rtk_broker::wire::NoticeDeliver>() {
+                    let notice=frame.open::<rtk_broker::wire::NoticeDeliver>().unwrap();
+                    assert_eq!(notice.annotation.verify(&binding.broker_key).unwrap().space,team.space);
+                    team.alice.endpoint.apply_initial_broker_notice(notice).await.unwrap();
+                    continue;
+                }
+                let message: rtk_proto::Deliver = frame.open().unwrap();
+                let annotation = message.annotation.verify(&binding.broker_key).unwrap();
+                team.alice.endpoint.process_delivery(message.clone()).await.unwrap();
+                assert_eq!(annotation.space, team.space);
+                if annotation.seq == expected {
+                    assert_eq!(message.header.statement.sender_device, team.bob.device);
+                    assert_eq!(annotation.header_digest, message.header.digest().unwrap());
+                    let received=team.alice.endpoint.visible_message(annotation.message_ref()).await.unwrap();
+                    assert_eq!(received.author,team.bob.principal);
+                    assert!(matches!(received.payload,Payload::Text(body) if body.text=="offline delivery"));
+                    return;
+                }
+            }
+            count += 1;
+        }
+    })
+    .await
+    .unwrap();
+    b.close().await;
     close_broker_client(team.b).await;
     if let ServiceBroker::Native { broker, .. } = team._broker {
         broker.shutdown().await;

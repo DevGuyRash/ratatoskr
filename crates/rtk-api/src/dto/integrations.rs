@@ -301,8 +301,21 @@ pub struct WebhookView {
     #[schemars(with = "Via<Generation>")]
     pub generation: Generation,
     pub state: WebhookState,
+    /// Only the device that registered the transport receives the origin proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub challenge: Option<WebhookChallenge>,
+    /// Operator-approved private origin, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internal_exception: Option<String>,
     pub scope: ExternalEffectScope,
     pub stance: WebhookStance,
+}
+
+/// Serve the signed token verbatim at the HTTPS well-known URL (§17.3).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WebhookChallenge {
+    pub url: String,
+    pub token: String,
 }
 
 /// Deliberate redrive rechecks authority and burn; never an automatic retry.

@@ -3,16 +3,20 @@ use super::*;
 use rtk_api::dto::{
     ExternalEffectScope, Page, PageRequest, WebhookKind, WebhookStance, WebhookState, WebhookView,
 };
+use rtk_api::dto::{WebhookChallenge, WebhookRegisterRequest, WebhookSigning};
+use rtk_broker::wire::{MemberHook, MemberHookAction, MemberHookStatus};
 use rtk_types::{MessageRef, RegistrationId, SpaceId, Timestamp};
 use rtk_webhooks::registration::{EffectScope, Kind, Stance};
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 pub(super) struct Observed {
-    pub message: MessageRef,
+    pub message: Option<MessageRef>,
     pub view: WebhookView,
     pub origin: String,
     pub expires: Timestamp,
     pub revoked: bool,
+    own_transport: bool,
 }
 
 pub(super) async fn get(context: &DispatchContext, id: RegistrationId) -> Result<Observed> {
@@ -25,7 +29,7 @@ pub(super) async fn get(context: &DispatchContext, id: RegistrationId) -> Result
     if let Some(frontend) = context.caller.and_then(|caller| caller.frontend) {
         let info = runtime
             .endpoint()
-            .space_info(entry.message.space)
+            .space_info(entry.view.space)
             .await
             .map_err(domain)?;
         frontend.require_space(info.label)?;
@@ -43,7 +47,7 @@ pub(super) async fn remove(
     let committed: rtk_broker::wire::WebhookRemoved = client
         .request(
             &rtk_broker::wire::WebhookRemove {
-                space: entry.message.space,
+                space: entry.view.space,
                 registration,
             },
             std::time::Duration::from_secs(30),
@@ -129,6 +133,8 @@ async fn declarations(
             }
         };
         let view = WebhookView {
+            challenge: None,
+            internal_exception: declaration.internal_exception,
             registration: config.id,
             space: config.space,
             kind: match config.kind {
@@ -155,20 +161,66 @@ async fn declarations(
         };
         let key = (config.space, config.id, sender);
         if entries.get(&key).is_some_and(|old: &Observed| {
-            (old.view.generation, old.message.seq) >= (view.generation, message.seq)
+            (
+                old.view.generation,
+                old.message.map_or(rtk_types::Seq(0), |m| m.seq),
+            ) >= (view.generation, message.seq)
         }) {
             continue;
         }
         entries.insert(
             key,
             Observed {
-                message,
+                message: Some(message),
                 view,
                 origin: destination.origin().as_str().to_owned(),
                 expires: config.expires,
                 revoked: false,
+                own_transport: false,
             },
         );
+    }
+    // Member transports are private to their registering device. Resolve
+    // from durable broker state, independently of MLS history and burns.
+    let spaces = match space {
+        Some(s) => vec![s],
+        None => endpoint.spaces().await.map_err(domain)?,
+    };
+    if !spaces.is_empty() {
+        let client = runtime.sequencer().await?;
+        for space in spaces {
+            let journal =
+                super::diagnostics::authority_pages(&client, rtk_proto::Scope::Space(space))
+                    .await?;
+            if !journal.iter().any(|(_,event)|matches!(event,Some(rtk_proto::AuthorityEvent::RegistrationDeclared{registrant,registration,kind:rtk_proto::RegistrationKind::Webhook,..}) if *registrant==runtime.principal() && id.is_none_or(|i|i==*registration))) {
+                continue;
+            }
+            match client
+                .request::<_, MemberHookStatus>(
+                    &MemberHook {
+                        space,
+                        action: MemberHookAction::Inspect,
+                    },
+                    Duration::from_secs(30),
+                )
+                .await
+            {
+                Ok(status) if id.is_none_or(|i| i == status.registration) => {
+                    let entry = transport(space, status)?;
+                    entries.insert((space, entry.view.registration, runtime.principal()), entry);
+                }
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.outcome(),
+                        Outcome::NotFound
+                            | Outcome::CapabilityAbsent
+                            | Outcome::NotAdmitted
+                            | Outcome::PolicyDenied
+                    ) => {}
+                Err(error) => return Err(domain(error)),
+            }
+        }
     }
     Ok(entries.into_values().collect())
 }
@@ -178,8 +230,8 @@ async fn removals(runtime: &EndpointRuntime, entries: &mut [Observed]) -> Result
         return Ok(());
     }
     let client = runtime.sequencer().await?;
-    for group in entries.chunk_by_mut(|a, b| a.message.space == b.message.space) {
-        let space = group[0].message.space;
+    for group in entries.chunk_by_mut(|a, b| a.view.space == b.view.space) {
+        let space = group[0].view.space;
         let events =
             super::diagnostics::authority_pages(&client, rtk_proto::Scope::Space(space)).await?;
         let removed: BTreeSet<_> = events
@@ -197,8 +249,155 @@ async fn removals(runtime: &EndpointRuntime, entries: &mut [Observed]) -> Result
             if removed.contains(&entry.view.registration) {
                 entry.revoked = true;
                 entry.view.state = WebhookState::Removed;
+                entry.view.challenge = None;
             }
         }
     }
     Ok(())
+}
+
+fn transport(space: SpaceId, status: MemberHookStatus) -> Result<Observed> {
+    use rtk_webhooks::registration::State;
+    let origin = rtk_net::Destination::parse(&status.sink_url)
+        .map_err(domain)?
+        .origin()
+        .as_str()
+        .to_owned();
+    let id = status.registration;
+    let state = match status.state {
+        State::Proposed => WebhookState::Proposed,
+        State::PendingChallenge => WebhookState::PendingChallenge,
+        State::Verified => WebhookState::Verified,
+        State::Lapsed => WebhookState::Lapsed,
+        State::Removed => WebhookState::Removed,
+    };
+    let challenge = match status.challenge {
+        Some(rtk_broker::wire::OriginChallenge { url, token }) => {
+            if url != format!("{origin}/.well-known/ratatoskr-sink/{id}")
+                || token.is_empty()
+                || token.len() > 8192
+                || !token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                return Err(Error::malformed("member transport challenge"));
+            }
+            Some(WebhookChallenge { url, token })
+        }
+        None => None,
+    };
+    let view = WebhookView {
+        registration: id,
+        space,
+        kind: WebhookKind::MemberDelivery,
+        sink_url: Some(status.sink_url),
+        generation: rtk_types::Generation(1),
+        state,
+        challenge,
+        scope: ExternalEffectScope::Notify,
+        stance: WebhookStance::E3AtMostOnce,
+        internal_exception: status.internal_exception,
+    };
+    Ok(Observed {
+        message: None,
+        view,
+        origin,
+        expires: status.expires,
+        revoked: false,
+        own_transport: true,
+    })
+}
+
+pub(super) fn member_destination(
+    input: &WebhookRegisterRequest,
+    device: rtk_types::DeviceId,
+    now: Timestamp,
+) -> Result<&str> {
+    if input.device.is_some_and(|id| id != device)
+        || input.expiry.is_some_and(|expires| expires <= now)
+        || input.approval.is_some()
+        || input.age_recipient.is_some()
+        || input.ingest.is_some()
+        || input
+            .selector
+            .as_deref()
+            .is_some_and(|value| value != "all")
+        || input.scope != ExternalEffectScope::Notify
+        || input.stance != WebhookStance::E3AtMostOnce
+        || input.signing != WebhookSigning::Ed25519
+    {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "member transport profile",
+        ));
+    }
+    let url = input
+        .sink_url
+        .as_deref()
+        .ok_or_else(|| Error::malformed("member transport URL"))?;
+    let destination = rtk_net::Destination::parse(url).map_err(domain)?;
+    if destination.protocol() != rtk_net::Protocol::Https {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "member transport requires HTTPS",
+        ));
+    }
+    Ok(url)
+}
+
+pub(super) async fn register_member(
+    context: &DispatchContext,
+    input: WebhookRegisterRequest,
+) -> Result<WebhookView> {
+    let runtime = context.endpoint()?;
+    let now = runtime.endpoint().now();
+    let sink_url = member_destination(&input, runtime.device(), now)?.to_owned();
+    let space = input.space;
+    let expires = input
+        .expiry
+        .unwrap_or_else(|| now.saturating_add(rtk_types::DurationMs::from_days(30)));
+    let client = runtime.sequencer().await?;
+    let status: MemberHookStatus = client
+        .request(
+            &MemberHook {
+                space,
+                action: MemberHookAction::Declare {
+                    sink_url: sink_url.clone(),
+                    expires,
+                },
+            },
+            Duration::from_secs(30),
+        )
+        .await
+        .map_err(domain)?;
+    if status.sink_url != sink_url || status.expires != expires {
+        return Err(Error::malformed("member transport mismatch"));
+    }
+    Ok(transport(space, status)?.view)
+}
+
+pub(super) async fn verify(context: &DispatchContext, id: RegistrationId) -> Result<WebhookView> {
+    let entry = get(context, id).await?;
+    if !entry.own_transport || entry.revoked || entry.view.state == WebhookState::Removed {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "member transport owner",
+        ));
+    }
+    let space = entry.view.space;
+    let client = context.endpoint()?.sequencer().await?;
+    let status: MemberHookStatus = client
+        .request(
+            &MemberHook {
+                space,
+                action: MemberHookAction::Verify(id),
+            },
+            Duration::from_secs(30),
+        )
+        .await
+        .map_err(domain)?;
+    if status.registration != id || entry.view.sink_url.as_ref() != Some(&status.sink_url) {
+        return Err(Error::malformed("member transport mismatch"));
+    }
+    Ok(transport(space, status)?.view)
 }

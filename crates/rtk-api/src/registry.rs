@@ -275,6 +275,9 @@ impl OperationSpec {
             // A caller retry key may name only one intent in the SDK's durable outbox.
             result.push(F::CasConflict);
         }
+        if matches!(self.id, WebhookRegister | WebhookVerify) {
+            result.push(F::CasConflict);
+        }
         if self.id == MessageEdit {
             result.extend([F::TargetBurned, F::NotVisible]);
         }
@@ -726,12 +729,12 @@ catalogue! {
     SecretPolicy: "secret.policy", 2, SecretPolicyRequest => Committed, Secret, false, "Change secret policy using a signed controller statement.";
     SecretRevoke: "secret.revoke", 2, SecretRequest => Committed, Secret, false, "Revoke future secret use journal-first.";
     SecretReveal: "secret.reveal", 3, SecretRevealRequest => SecretRevealView, Secret, false, "Propose a separated reveal; after the confirming device's ceremony, return the value sealed to that device's key only.";
-    WebhookRegister: "webhook.register", 2, WebhookRegisterRequest => WebhookView, Registration, false, "Register a webhook with its origin, effect stance and approval.";
-    WebhookGet: "webhook.get", 2, RegistrationRequest => WebhookView, Read, false, "Read a webhook declaration and verification state.";
-    WebhookList: "webhook.list", 2, PageRequest => Page<WebhookView>, Read, false, "List visible webhook registrations.";
+    WebhookRegister: "webhook.register", 3, WebhookRegisterRequest => WebhookView, Registration, false, "Register a webhook with its origin, effect stance and approval.";
+    WebhookGet: "webhook.get", 3, RegistrationRequest => WebhookView, Read, false, "Read a webhook declaration and verification state.";
+    WebhookList: "webhook.list", 3, PageRequest => Page<WebhookView>, Read, false, "List visible webhook registrations.";
     WebhookRemove: "webhook.remove", 2, RegistrationRequest => Committed, Registration, false, "Remove a webhook registration journal-first.";
-    WebhookVerify: "webhook.verify", 2, RegistrationRequest => WebhookView, Registration, false, "Reverify sink control at its origin under network policy.";
-    WebhookRotate: "webhook.rotate", 3, WebhookRotateRequest => WebhookView, Registration, false, "Rotate signing material with queued-event overlap and origin revalidation.";
+    WebhookVerify: "webhook.verify", 3, RegistrationRequest => WebhookView, Registration, false, "Reverify sink control at its origin under network policy.";
+    WebhookRotate: "webhook.rotate", 4, WebhookRotateRequest => WebhookView, Registration, false, "Rotate signing material with queued-event overlap and origin revalidation.";
     WebhookRedrive: "webhook.redrive", 2, WebhookRedriveRequest => Committed, Registration, false, "Deliberately redrive a dead-lettered event after all gates are rechecked.";
     BridgeAttach: "bridge.attach", 2, BridgeAttachRequest => BridgeView, Registration, false, "Attach a declared bridge; this never grants author opt-in.";
     BridgeDetach: "bridge.detach", 2, RegistrationRequest => Committed, Registration, false, "Detach a bridge journal-first.";

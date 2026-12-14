@@ -51,6 +51,7 @@ pub struct BrokerBuilder<P, J> {
     listen: SocketAddr,
     allowed_origins: Vec<String>,
     push: Arc<dyn PushDispatcher>,
+    member_network: Option<rtk_net::Network>,
     router: Router,
     state_dir: PathBuf,
     kt_origin: String,
@@ -123,6 +124,7 @@ where
             listen,
             allowed_origins: Vec::new(),
             push,
+            member_network: None,
             router: Router::default(),
             secret_revocations: None,
             state_dir,
@@ -137,6 +139,12 @@ where
             inclusion: None,
             witnessing: None,
         }
+    }
+
+    /// Supply operator-pinned roots and network policy for §17.3 member transport.
+    pub fn member_network(mut self, network: rtk_net::Network) -> Self {
+        self.member_network = Some(network);
+        self
     }
 
     pub(crate) fn enrollment(mut self, service: Option<Arc<dyn crate::DeviceCodeService>>) -> Self {
@@ -417,6 +425,11 @@ where
             registry: crate::policy::registry(),
             directory: Directory::default(),
             push: self.push,
+            member_hooks: crate::member_hook::Service::new(
+                self.member_network,
+                self.limits,
+                &sessions,
+            )?,
             push_queue,
             push_registrations: Registrations::default(),
             limiter: RateLimiter::new(100_000),

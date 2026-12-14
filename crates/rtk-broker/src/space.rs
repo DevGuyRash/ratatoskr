@@ -98,6 +98,11 @@ pub(crate) enum Command {
         seqs: Vec<Seq>,
         reply: oneshot::Sender<BrokerResult<Vec<bool>>>,
     },
+    MemberTransport {
+        device: DeviceId,
+        operation: crate::member_hook::Operation,
+        reply: oneshot::Sender<BrokerResult<Seq>>,
+    },
     DeliveryState {
         target: rtk_types::MessageRef,
         device: DeviceId,
@@ -465,6 +470,7 @@ fn refuse(command: Command, error: BrokerError) {
         Command::RetentionTick => {}
         Command::BudgetSettle { reply, .. } => drop(reply.send(Err(error))),
         Command::Deliver { reply, .. } => drop(reply.send(Err(error))),
+        Command::MemberTransport { reply, .. } => drop(reply.send(Err(error))),
         Command::DeliveryState { reply, .. } => drop(reply.send(Err(error))),
         Command::Session { command, .. } => refuse(*command, error),
         Command::IdentityMembership { reply, .. } => drop(reply.send(Err(error))),
@@ -1046,6 +1052,30 @@ where
             } => {
                 let requests: Vec<_> = seqs.into_iter().map(|seq| (recipient, seq)).collect();
                 let result = self.deliver_batch(&requests).await;
+                let _ = reply.send(self.fenced(result).await);
+            }
+            Command::MemberTransport {
+                device,
+                operation,
+                reply,
+            } => {
+                let result = async {
+                    self.shared.journals.require_not_fail_closed()?;
+                    if self.shared.journals.needs_repair(Scope::Space(self.space)) {
+                        self.refresh().await?;
+                    }
+                    let lease = self.writable().await?;
+                    let declaration = operation.declaration(&self.shared, self.space).await?;
+                    let tx = self.begin(lease).await?;
+                    let seq = operation
+                        .apply(tx, device, self.now(), self.shared.limits.max_connections)
+                        .await?;
+                    if let Some(event) = declaration {
+                        self.hosted_event(event).await?;
+                    }
+                    Ok(seq)
+                }
+                .await;
                 let _ = reply.send(self.fenced(result).await);
             }
             Command::DeliveryState {

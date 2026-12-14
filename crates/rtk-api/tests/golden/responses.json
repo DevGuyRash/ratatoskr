@@ -8778,7 +8778,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.webhook.get/2"
+    "schema": "cli.json.webhook.get/3"
   },
   "webhook.list": {
     "operation": "webhook.list",
@@ -8802,7 +8802,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.webhook.list/2"
+    "schema": "cli.json.webhook.list/3"
   },
   "webhook.redrive": {
     "operation": "webhook.redrive",
@@ -8832,7 +8832,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.webhook.register/2"
+    "schema": "cli.json.webhook.register/3"
   },
   "webhook.remove": {
     "operation": "webhook.remove",
@@ -8862,7 +8862,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.webhook.rotate/3"
+    "schema": "cli.json.webhook.rotate/4"
   },
   "webhook.verify": {
     "operation": "webhook.verify",
@@ -8881,7 +8881,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.webhook.verify/2"
+    "schema": "cli.json.webhook.verify/3"
   },
   "admission.reattest": {
     "operation": "admission.reattest",

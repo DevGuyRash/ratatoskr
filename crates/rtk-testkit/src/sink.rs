@@ -63,6 +63,7 @@ impl WebhookSink {
             inner: Mutex::new(Inner {
                 deliveries: Vec::new(),
                 default: Reply::Ok,
+                challenge: None,
                 queued: VecDeque::new(),
             }),
             count,
@@ -90,6 +91,11 @@ impl WebhookSink {
     /// Answers the next delivery with `reply`; queued replies are used in order, once each.
     pub fn queue_reply(&self, reply: Reply) {
         self.shared.lock().queued.push_back(reply);
+    }
+
+    /// Serve one explicitly installed origin challenge, never echo the request.
+    pub fn install_challenge(&self, path: String, token: String) {
+        self.shared.lock().challenge = Some((path, token));
     }
 
     /// Every delivery received so far, in arrival order.
@@ -121,6 +127,7 @@ struct Shared {
 }
 
 struct Inner {
+    challenge: Option<(String, String)>,
     deliveries: Vec<Delivery>,
     default: Reply,
     queued: VecDeque<Reply>,
@@ -141,6 +148,12 @@ async fn receive(
 ) -> Response {
     let reply = {
         let mut inner = shared.lock();
+        if method == Method::GET
+            && let Some((path, token)) = &inner.challenge
+            && uri.path() == path
+        {
+            return token.clone().into_response();
+        }
         inner.deliveries.push(Delivery {
             method,
             path: uri

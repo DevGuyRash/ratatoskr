@@ -452,6 +452,7 @@ async fn explain(
                 origin,
                 expires,
                 revoked,
+                ..
             } = super::webhook::get(context, *id).await?;
             let kind = view.kind;
             let mut result = metadata_result(input.target.clone());
@@ -1534,15 +1535,9 @@ async fn preflight_other(
                     "webhook registration authority",
                 ));
             }
-            if webhook.kind == WebhookKind::MemberDelivery
-                && webhook.device != Some(endpoint.device())
-            {
-                return Err(Error::refused(
-                    Outcome::PolicyDenied,
-                    "member delivery ownership",
-                ));
-            }
-            if let Some(url) = &webhook.sink_url {
+            if webhook.kind == WebhookKind::MemberDelivery {
+                super::webhook::member_destination(webhook, endpoint.device(), endpoint.now())?;
+            } else if let Some(url) = &webhook.sink_url {
                 let destination = rtk_net::Destination::parse(url).map_err(domain)?;
                 if destination.protocol() != rtk_net::Protocol::Https {
                     return Err(Error::refused(

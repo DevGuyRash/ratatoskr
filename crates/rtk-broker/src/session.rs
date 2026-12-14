@@ -2097,6 +2097,18 @@ where
                 },
             )?])
         }
+        (AUTHORITY_CAP, wire::ops::MEMBER_HOOK) => {
+            let input: wire::MemberHook = frame.open()?;
+            let rights = member_of(shared, &caller, input.space).await?;
+            if !crate::policy::holds(&rights, crate::policy::rights::READ)
+                || session.origin.is_some()
+                || caller.probationary
+            {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
+            let status = crate::member_hook::request(shared, &caller, input).await?;
+            Ok(vec![Frame::wrap(0, &status)?])
+        }
         (AUTHORITY_CAP, wire::ops::NOTIFY_DECLARE) => {
             let input: wire::NotifyDeclare = frame.open()?;
             // This mutating RPC reaches only an applied, writable authority scope. Current
@@ -2505,6 +2517,7 @@ where
         (caps::EVIDENCE_JOURNAL, wire::ops::APPROVAL_CONSUMPTION) => {
             frame.open::<wire::ApprovalConsumptionQuery>().ok()?.space
         }
+        (AUTHORITY_CAP, wire::ops::MEMBER_HOOK) => frame.open::<wire::MemberHook>().ok()?.space,
         (AUTHORITY_CAP, wire::ops::NOTIFY_DECLARE) => {
             frame.open::<wire::NotifyDeclare>().ok()?.space
         }
@@ -2553,7 +2566,7 @@ where
 }
 
 /// The caller's rights in `space`, refusing a non-member with the uniform not-found.
-async fn member_of<P, J>(
+pub(crate) async fn member_of<P, J>(
     shared: &Arc<Shared<P, J>>,
     caller: &Caller,
     space: SpaceId,

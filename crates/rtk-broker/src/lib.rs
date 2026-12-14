@@ -78,6 +78,7 @@ mod lease;
 mod limits;
 #[cfg(feature = "gateway-links")]
 mod links;
+mod member_hook;
 pub mod mls;
 mod peer_trust;
 #[cfg(feature = "postgres")]

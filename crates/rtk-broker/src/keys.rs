@@ -13,6 +13,7 @@
 
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 use rtk_crypto::{
     BrokerFrankingKey, KeyClass, OsRng, SeededRng, SigningKey, VerifyingKey, hkdf_sha256,
@@ -29,7 +30,7 @@ const SALT: &[u8] = b"ratatoskr.broker.keys/1";
 
 /// The broker's keys.
 pub struct BrokerKeys {
-    signing: SigningKey,
+    signing: Arc<SigningKey>,
     franking: BrokerFrankingKey,
     member_journal: Zeroizing<[u8; 32]>,
     kt_vrf: Zeroizing<[u8; 32]>,
@@ -54,7 +55,7 @@ impl BrokerKeys {
         let kt_log =
             TransparencySigningKey::from_seed(log_name, NoteRole::Log, &*derive(seed, b"kt-log")?)?;
         Ok(Self {
-            signing,
+            signing: Arc::new(signing),
             franking,
             member_journal: derive(seed, b"member-journal-anchor")?,
             kt_vrf,
@@ -76,7 +77,7 @@ impl BrokerKeys {
         self.kt_log.public_key()
     }
 
-    pub(crate) fn signing(&self) -> &SigningKey {
+    pub(crate) fn signing(&self) -> &Arc<SigningKey> {
         &self.signing
     }
 
