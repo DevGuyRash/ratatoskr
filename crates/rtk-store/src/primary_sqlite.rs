@@ -256,27 +256,37 @@ impl SequencedTxn for SqliteSequencedTxn {
         self.session
             .call(move |db| {
                 let seq = u64_i64(seq.0, "sequence")?;
-                let query = "SELECT EXISTS(SELECT 1 FROM space_log
-                         WHERE space_id=?1 AND seq=?2 AND burned=0)";
-                let exists: bool = db
+                let query = "SELECT (SELECT MAX(seq) FROM space_log WHERE space_id=?1)
+                             FROM space_log WHERE space_id=?1 AND seq=?2 AND burned=0";
+                let latest: Option<i64> = db
                     .query_row(query, params![space.as_bytes(), seq], |r| r.get(0))
+                    .optional()
                     .map_err(sqlite_error)?;
-                if !exists {
+                let Some(latest) = latest else {
                     return Err(StoreError::Invalid(
                         "queue pointer has no ciphertext".into(),
                     ));
-                }
+                };
+                // One pointer per sequence. If the whole unacknowledged range fits,
+                // an insert cannot exceed the limit, even during out-of-order replay.
                 let sql = "INSERT INTO queue_pointers SELECT ?1,?2,?3
                        FROM (SELECT COALESCE((SELECT cursor FROM cursors
                              WHERE space_id=?1 AND recipient=?2), 0) AS acknowledged)
-                       WHERE ?3 > acknowledged AND ?4 > (SELECT count(*) FROM queue_pointers
-                             WHERE space_id=?1 AND recipient=?2 AND seq>acknowledged)
+                       WHERE ?3 > acknowledged AND (?5 - acknowledged <= ?4
+                             OR ?4 > (SELECT count(*) FROM queue_pointers
+                             WHERE space_id=?1 AND recipient=?2 AND seq>acknowledged))
                        ON CONFLICT DO NOTHING";
                 let mut insert = db.prepare(sql).map_err(sqlite_error)?;
                 let mut queued = Vec::new();
                 for recipient in recipients {
                     if insert
-                        .execute(params![space.as_bytes(), recipient.as_bytes(), seq, limit])
+                        .execute(params![
+                            space.as_bytes(),
+                            recipient.as_bytes(),
+                            seq,
+                            limit,
+                            latest
+                        ])
                         .map_err(sqlite_error)?
                         != 0
                     {
@@ -837,7 +847,7 @@ fn migrate(connection: &Connection) -> StoreResult<()> {
          INSERT INTO restore_gate(id,refusal) VALUES(1,NULL) ON CONFLICT DO NOTHING;
          CREATE TABLE IF NOT EXISTS sequencer(space_id BLOB PRIMARY KEY, generation INTEGER NOT NULL, holder_id BLOB NOT NULL, next_seq INTEGER NOT NULL);
          CREATE TABLE IF NOT EXISTS space_log(space_id BLOB NOT NULL, seq INTEGER NOT NULL, generation INTEGER NOT NULL, dedup_key BLOB NOT NULL, ciphertext BLOB NOT NULL, burned INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(space_id, seq), UNIQUE(space_id, dedup_key));
-         CREATE TABLE IF NOT EXISTS queue_pointers(space_id BLOB NOT NULL, recipient BLOB NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(space_id, recipient, seq));
+         CREATE TABLE IF NOT EXISTS queue_pointers(space_id BLOB NOT NULL, recipient BLOB NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(space_id, recipient, seq)) WITHOUT ROWID;
          CREATE TABLE IF NOT EXISTS cursors(space_id BLOB NOT NULL, recipient BLOB NOT NULL, cursor INTEGER NOT NULL, PRIMARY KEY(space_id, recipient));
          CREATE TABLE IF NOT EXISTS receipts(space_id BLOB NOT NULL, key BLOB NOT NULL, value BLOB NOT NULL, PRIMARY KEY(space_id,key));
          CREATE TABLE IF NOT EXISTS claims(space_id BLOB NOT NULL, key BLOB NOT NULL, generation INTEGER NOT NULL, value BLOB NOT NULL, PRIMARY KEY(space_id,key));

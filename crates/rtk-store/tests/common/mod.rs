@@ -293,6 +293,18 @@ async fn batch_delivery<P: PrimaryStore>(store: P) {
     let mut tx = store.sequenced(space, lease).await.unwrap();
     assert_eq!(tx.queue(third).await.unwrap(), [Seq(1)]);
     assert_eq!(tx.queue(first).await.unwrap(), [Seq(2)]);
+    let replay = DeviceId::from_bytes([4; 16]);
+    assert_eq!(
+        tx.queue_recipients(Seq(2), vec![replay], 1).await.unwrap(),
+        [replay]
+    );
+    assert!(
+        tx.queue_recipients(Seq(1), vec![replay], 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(tx.queue(replay).await.unwrap(), [Seq(2)]);
     assert!(
         tx.queue_recipients(Seq(3), vec![first, third], 128)
             .await
