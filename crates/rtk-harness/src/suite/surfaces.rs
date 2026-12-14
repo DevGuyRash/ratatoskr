@@ -49,7 +49,10 @@ pub(super) fn run(results: &mut Results, rng: &mut SeededRng) -> Result<(), Erro
         mention: true,
         reply: true,
     };
-    let locator = Locator::parse("ratatoskr:loc/key.sealed".into())?;
+    let locator = Locator::parse(rtk_links::locator::native(&rtk_proto::Locator {
+        key_id: rtk_proto::LocatorKeyId([1; 16]),
+        sealed: vec![2; 48],
+    }))?;
     let checks = results.entry("H-LNK-9").or_default();
     // Sender and space display names never enter Notice::build. Check the entire wire
     // object, including derived notices, so adding a peer-controlled field fails.
@@ -68,13 +71,16 @@ pub(super) fn run(results: &mut Results, rng: &mut SeededRng) -> Result<(), Erro
         checks.push(check(
             &format!("{name} uses only local aliases and closed fields"),
             wire == serde_json::json!({"event":name,"space_alias":"my room","count":"2–5",
-                "locator":"ratatoskr:loc/key.sealed","sender_alias":"my contact"}),
+                "locator":locator.as_str(),"sender_alias":"my contact"}),
         ));
     }
     let mut oversized = aliases.clone();
     oversized.set_space(space(), "界".repeat(32))?;
     oversized.set_contact(p(1), "界".repeat(32))?;
-    let long = Locator::parse(format!("ratatoskr:loc/key.{}", "a".repeat(340)))?;
+    let long = Locator::parse(rtk_links::locator::native(&rtk_proto::Locator {
+        key_id: rtk_proto::LocatorKeyId([1; 16]),
+        sealed: vec![2; 250],
+    }))?;
     checks.push(check(
         "notice over 512 bytes is refused even with legal alias lengths",
         refused(

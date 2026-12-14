@@ -74,7 +74,11 @@ pub fn bridge_auth() -> rtk_delivery::BridgeAuthorization {
     }
 }
 pub fn locator() -> Locator {
-    Locator::parse("ratatoskr:loc/key.sealed".into()).unwrap()
+    Locator::parse(rtk_links::locator::native(&rtk_proto::Locator {
+        key_id: rtk_proto::LocatorKeyId([1; 16]),
+        sealed: vec![2; 48],
+    }))
+    .unwrap()
 }
 pub fn slack_request(
     delivery: &Delivery,

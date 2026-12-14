@@ -667,6 +667,32 @@ pub(crate) type EffectLocks =
 pub(crate) const RECONCILIATION_CONTROL: &str = "rtk-sdk.reconciliation";
 
 impl EffectRunner {
+    /// Personal notification plans (§17.6) must originate on the registering
+    /// endpoint. A peer can send the same operation but cannot supply aliases.
+    pub async fn require_local_request(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+        owner: rtk_types::PrincipalId,
+        device: rtk_types::DeviceId,
+    ) -> Result<()> {
+        if self.endpoint.device() != device {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        self.endpoint
+            .run_changed(move |ctx| {
+                let held = crate::request::require(ctx.tx, space, request)?;
+                if held.requester != owner
+                    || held.header.statement.sender_device != device
+                    || ctx.principal()? != owner
+                {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                Ok(())
+            })
+            .await
+    }
+
     /// Recover the original immutable outbound plan after a worker/process restart. This
     /// uses the request's sealed argument store, never a second plaintext bridge spool.
     pub async fn outbound_arguments(

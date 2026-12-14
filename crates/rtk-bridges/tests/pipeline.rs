@@ -876,6 +876,41 @@ where
     })
     .await;
     let runner = EffectRunner::new(bob.endpoint.clone());
+    assert!(
+        matches!(
+            Delivery::restore(&registration, &runner, request).await,
+            Err(rtk_bridges::Error(Outcome::PolicyDenied))
+        ),
+        "a peer cannot supply local aliases"
+    );
+    let op = plan.operation(Platform::Slack);
+    let capability = alice
+        .endpoint
+        .grant_capability(
+            space,
+            bob.endpoint.device_key(),
+            BTreeSet::from([rtk_policy::Right::new(&op).unwrap()]),
+            DurationMs::from_mins(30),
+        )
+        .await
+        .unwrap();
+    let (outbox, request) = bob
+        .endpoint
+        .request(rtk_sdk::RequestSpec {
+            space,
+            thread: bob.endpoint.space_info(space).await.unwrap().main_thread,
+            op,
+            args: plan.arguments().unwrap(),
+            capability,
+            deadline: now.saturating_add(DurationMs::from_hours(1)),
+            parent: None,
+            audience: rtk_proto::Audience::ThreadSubscribers,
+            wake: WakeLevel::Normal,
+            wake_targets: BTreeSet::from([bob.principal]),
+        })
+        .await
+        .unwrap();
+    b.wait_accepted(outbox, sdk::WAIT).await.unwrap();
     runner
         .claim(&b, space, request, Generation(1))
         .await

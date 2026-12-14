@@ -129,7 +129,10 @@ pub(super) async fn run(
         now,
     )
     .await?;
-    let locator = Locator::parse("ratatoskr:loc/key.sealed".into())?;
+    let locator = Locator::parse(rtk_links::locator::native(&rtk_proto::Locator {
+        key_id: rtk_proto::LocatorKeyId([1; 16]),
+        sealed: vec![2; 48],
+    }))?;
     let gates = rtk_delivery::BridgeAuthorization {
         attachment: Ok(()),
         approval: Ok(()),

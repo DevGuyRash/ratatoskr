@@ -233,14 +233,35 @@ impl Delivery {
         {
             return Err(Outcome::TargetMismatch.into());
         }
-        Ok(Self {
+        let delivery = Self {
             registration: stored.registration,
             generation: stored.generation,
             message: stored.message,
             queued_at: stored.queued_at,
             content_allowed: stored.content_allowed,
             body: stored.body,
-        })
+        };
+        delivery
+            .check_notice_origin(registration, runner, request)
+            .await?;
+        delivery.disclosure_path(&registration.config.mode)?;
+        Ok(delivery)
+    }
+
+    async fn check_notice_origin(
+        &self,
+        registration: &Registration,
+        runner: &EffectRunner,
+        request: RequestId,
+    ) -> Result<()> {
+        if matches!(self.body, Body::Notice(_)) {
+            let config = registration.config();
+            runner
+                .require_local_request(config.space, request, config.registrant, config.device)
+                .await
+                .map_err(mapped)?;
+        }
+        Ok(())
     }
     /// Native authenticated grammar, after the endpoint has filtered the disclosure.
     #[cfg(feature = "custodian-http")]
@@ -323,8 +344,7 @@ impl Delivery {
             return Err(Outcome::PolicyDenied.into());
         };
         outbound::authorize_notify(authorization).map_err(mapped)?;
-        if !opt_ins.allows(notice.event())
-            || (notice.has_sender_alias() && !opt_ins.sender_alias)
+        if !opt_ins.permits(notice.event(), notice.has_sender_alias())
             || message.space != registration.config.space
         {
             return Err(Outcome::PolicyDenied.into());
@@ -333,7 +353,7 @@ impl Delivery {
             registration,
             message,
             now,
-            Body::Notice(notice.bytes()?),
+            Body::Notice(notice.bytes().map_err(mapped)?),
         ))
     }
     pub fn mirror(
@@ -591,14 +611,9 @@ impl Delivery {
     fn disclosure_path(&self, mode: &Mode) -> Result<Option<DisclosurePath>> {
         let path = match (&self.body, mode) {
             (Body::Delete { .. }, _) => return Ok(None),
-            (Body::Notice(bytes), Mode::Notify { .. }) => {
-                // Recover the original event from the frozen notice, including after restart.
-                #[derive(Deserialize)]
-                struct Header {
-                    event: String,
-                }
-                let header: Header = serde_json::from_slice(bytes).map_err(malformed)?;
-                DisclosurePath::Notify(header.event)
+            (Body::Notice(bytes), Mode::Notify { opt_ins, .. }) => {
+                let event = opt_ins.check_frozen(bytes).map_err(mapped)?;
+                DisclosurePath::Notify(event.as_str().into())
             }
             (Body::Notice(_), _) | (_, Mode::Notify { .. }) => {
                 return Err(Outcome::TargetMismatch.into());
@@ -632,6 +647,8 @@ impl Delivery {
             .config
             .platform
             .require(registration.config.credential)?;
+        self.check_notice_origin(registration, runner, request)
+            .await?;
         self.authorize_horizon(registration.config.platform, request, clock.now())?;
         let system = System {
             delivery: self,

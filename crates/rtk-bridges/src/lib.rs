@@ -12,7 +12,7 @@ pub mod email;
 mod error;
 pub mod identity;
 pub mod ingest;
-pub mod notice;
+pub use rtk_links::notify as notice;
 pub mod outbound;
 pub mod platform;
 pub mod registration;

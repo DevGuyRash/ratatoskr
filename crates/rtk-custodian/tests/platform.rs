@@ -50,7 +50,7 @@ async fn install(
         "bridge-platform",
         destination,
         MraClass::Mra3,
-        if matches!(request.operation(), "send" | "upload") {
+        if matches!(request.operation(), "send" | "upload" | "notify") {
             EffectClass::E3
         } else {
             EffectClass::E1
@@ -550,7 +550,7 @@ async fn a_tier_h_or_m_rejection_records_the_echo_it_discards() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn smtp_imap_authenticate_only_after_starttls_and_keep_sasl_inside_custody() {
-    for smtp in [true, false] {
+    for (smtp, notify) in [(true, false), (true, true), (false, false)] {
         let env = Env::new();
         let ca = rtk_testkit::TestCa::new();
         let cert = ca.issue_localhost();
@@ -574,7 +574,36 @@ async fn smtp_imap_authenticate_only_after_starttls_and_keep_sasl_inside_custody
             gateway: origin.clone(),
             gateway_pin: pin,
         };
-        let request = if smtp {
+        let key = rtk_links::locator::LocatorKey::generate(&mut rtk_crypto::OsRng);
+        let target = rtk_proto::LocatorTarget {
+            space: rtk_types::SpaceId::from_bytes(random16()),
+            kind: rtk_proto::LocatorKind::Message,
+            seq: rtk_types::Seq(7),
+            header_digest: rtk_types::HeaderDigest::from_bytes(random32()),
+        };
+        let reference =
+            rtk_links::locator::native(&key.seal(&target, &mut rtk_crypto::OsRng).unwrap());
+        let request = if notify {
+            use rtk_links::notify::{Event, LocalAliases, Locator, Notice, OptIns};
+            let mut aliases = LocalAliases::default();
+            let space = target.space;
+            aliases.set_space(space, "My room".into()).unwrap();
+            let locator = Locator::parse(reference.clone()).unwrap();
+            let notice = Notice::build(
+                &aliases,
+                space,
+                Event::Digest,
+                17,
+                locator,
+                None,
+                OptIns::default(),
+            )
+            .unwrap();
+            Request::Notify {
+                target: "human@example.test".into(),
+                notice: notice.bytes().unwrap(),
+            }
+        } else if smtp {
             Request::Mail {
                 from: "bridge@example.test".into(),
                 to: "human@example.test".into(),
@@ -658,7 +687,33 @@ async fn smtp_imap_authenticate_only_after_starttls_and_keep_sasl_inside_custody
                     }
                     bytes.extend(l);
                 }
-                assert!(String::from_utf8_lossy(&bytes).contains("..leading dot"));
+                if notify {
+                    let message = std::str::from_utf8(&bytes).unwrap();
+                    let (headers, body) = message.split_once("\r\n\r\n").unwrap();
+                    assert!(headers.contains("Subject: Ratatoskr activity\r\n"));
+                    assert!(headers.contains("Content-Transfer-Encoding: base64"));
+                    assert!(body.is_ascii() && body.lines().all(|line| line.len() <= 76));
+                    let decoded = data_encoding::BASE64
+                        .decode(body.lines().collect::<String>().as_bytes())
+                        .unwrap();
+                    let Request::Notify { notice, .. } = &request else {
+                        unreachable!()
+                    };
+                    assert_eq!(&decoded, notice);
+                    let data: serde_json::Value = serde_json::from_slice(&decoded).unwrap();
+                    let parsed =
+                        rtk_links::locator::parse(data["locator"].as_str().unwrap()).unwrap();
+                    assert_eq!(key.open(&parsed).unwrap(), target);
+                    assert_eq!(
+                        data,
+                        json!({
+                            "event":"digest", "space_alias":"My room", "count":"6–20",
+                            "locator":reference
+                        })
+                    );
+                } else {
+                    assert!(String::from_utf8_lossy(&bytes).contains("..leading dot"));
+                }
                 tls.write_all(b"250 queued\r\n").await.unwrap();
             } else {
                 assert_eq!(line(&mut tls).await, b"cap CAPABILITY\r\n");
@@ -772,7 +827,48 @@ async fn smtp_imap_authenticate_only_after_starttls_and_keep_sasl_inside_custody
         })
         .await
         .unwrap();
-        if smtp {
+        if notify {
+            let Request::Notify { target, notice } = &request else {
+                unreachable!()
+            };
+            let mut extra = notice.clone();
+            extra.pop();
+            extra.extend_from_slice(br#","message":"unexpected"}"#);
+            let mut padding = notice.clone();
+            padding.push(b' ');
+            let malformed = std::str::from_utf8(notice)
+                .unwrap()
+                .replace(&reference, "ratatoskr:loc/key.sealed")
+                .into_bytes();
+            for notice in [extra, padding, malformed, b"not a notification".to_vec()] {
+                let invalid = Request::Notify {
+                    target: target.clone(),
+                    notice,
+                };
+                let answer = gate
+                    .call(call(
+                        &creator,
+                        &cell,
+                        &p,
+                        &profile,
+                        &invalid,
+                        effect(),
+                        &env,
+                    ))
+                    .await;
+                assert!(matches!(
+                    answer.result,
+                    UseResult::Refused(Outcome::SecretUseDenied {
+                        reason: Some(SecretUseDeniedReason::OutsideAdapter)
+                    })
+                ));
+            }
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
+                    .await
+                    .is_err()
+            );
+        } else if smtp {
             let spoofed = Request::Mail {
                 from: "spoof@example.test".into(),
                 to: "human@example.test".into(),

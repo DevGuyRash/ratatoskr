@@ -76,7 +76,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 ### `serde_json`
 
 - **Version · license:** 1.0.157 · `MIT OR Apache-2.0`
-- **Why:** the local API, CLI `--json`, MCP and gateway DTOs are JSON (`rtk-api`); `rtk-net` persists local gateway-key checkpoints and ACME credentials as JSON; `rtk-broker` renders the JSON Feed of a Listed transparent space (§17.5; it only writes JSON); `xtask` reads `cargo metadata`.
+- **Why:** the local API, CLI `--json`, MCP and gateway DTOs are JSON (`rtk-api`); `rtk-net` persists local gateway-key checkpoints and ACME credentials as JSON; `rtk-broker` renders the JSON Feed of a Listed transparent space (§17.5; it only writes JSON); `xtask` reads `cargo metadata`. The notification sender and custodian share the fixed JSON format in `rtk-links`.
 - **Alternatives considered:** `simd-json` (more `unsafe`, no need for its speed); a first-party JSON parser (rejected by P16: a complex format).
 - **Attack surface:** privileged position — parses untrusted JSON on the gateway, local API and MCP surfaces; unsafe/native — 14 `unsafe` sites and a build script; reachable code — the whole parser, fuzzed upstream; recursion is limited by default (keep `unbounded_depth` off); publishers — 4 crates beneath it, dtolnay; maintenance — very active; ownership — serde-rs project.
 - **Features:** `default-features = false`; `std`. `rtk-adapters` adds `preserve_order` in its own manifest to retain the key order of unrelated entries in the harness dotfiles it edits. `rtk-api` adds `raw_value` to preserve argument JSON and duplicate fields until the operation-specific decoder handles them.
@@ -454,7 +454,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 ### `url`
 
 - **Version · license:** 2.5.9 · `MIT OR Apache-2.0`
-- **Why:** URI syntax and WHATWG IPv4-spelling detection in `rtk-net`, applied after its own raw-authority checks reject credentials, case and dot tricks and numeric obfuscation; the standardized grammar is adopted instead of a hand-written general URL parser.
+- **Why:** URI syntax and WHATWG IPv4-spelling detection in `rtk-net`, applied after its own raw-authority checks reject credentials, case and dot tricks and numeric obfuscation; the standardized grammar is adopted instead of a hand-written general URL parser. The fixed notification schema in `rtk-links` uses the same locator parser.
 - **Alternatives considered:** hand-written general URL parsing (rejected by P16).
 - **Attack surface:** privileged position — parses untrusted URL strings; unsafe/native — 1 `unsafe` site, no build script, and `idna` beneath it; reachable code — URL parsing, with the raw URL and the normalized identity both checked before DNS; publishers — 31 crates beneath it; maintenance — active; ownership — servo/rust-url.
 - **Features:** `default-features = false`; `std`.
