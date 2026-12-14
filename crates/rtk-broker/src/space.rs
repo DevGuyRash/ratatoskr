@@ -420,7 +420,6 @@ where
             }
             continue;
         }
-        let stop = matches!(command, Command::LeaseLost);
         match command {
             Command::Session { session, command } => {
                 if let Some(reason) = session.ended(shared.now()) {
@@ -435,7 +434,7 @@ where
             }
             command => actor.handle(command).await,
         }
-        if stop || actor.deposed {
+        if actor.deposed {
             break;
         }
     }
@@ -1212,8 +1211,11 @@ where
                 let _ = reply.send(result);
             }
             Command::LeaseLost => {
-                self.lease = None;
-                self.deposed = true;
+                // A delayed notification can reach a replacement actor.
+                if self.shared.leases.held(Scope::Space(self.space)).is_none() {
+                    self.lease = None;
+                    self.deposed = true;
+                }
             }
         }
     }

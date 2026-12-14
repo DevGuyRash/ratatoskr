@@ -28,7 +28,7 @@ use crate::push::{PushDispatcher, Registrations};
 use crate::router::{FrameService, Router};
 use crate::server::{Server, serve};
 use crate::session::Sessions;
-use crate::space::{Command, handle};
+use crate::space::Command;
 use crate::wire::{TrustAnchor, decode};
 
 /// Everything a broker is built from.
@@ -488,9 +488,18 @@ where
                     }
                     for scope in renewer.leases.renew().await {
                         if let Scope::Space(space) = scope {
-                            handle(&renewer, space)
-                                .submit_wait(Command::LeaseLost)
-                                .await;
+                            let active = renewer
+                                .spaces
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get(&space)
+                                .cloned();
+                            if let Some(handle) = active {
+                                tokio::select! {
+                                    _ = handle.submit_wait(Command::LeaseLost) => {}
+                                    () = renewer.cancel.cancelled() => return,
+                                }
+                            }
                         }
                     }
                 }
