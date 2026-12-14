@@ -280,24 +280,6 @@ impl SequencedTxn for SqliteSequencedTxn {
             })
             .await
     }
-    async fn record_deliveries(&mut self, entries: Vec<(DedupKey, Vec<u8>)>) -> StoreResult<bool> {
-        let space = self.space;
-        self.session
-            .call(move |db| {
-                let mut insert = db.prepare(
-                "INSERT INTO registers(space_id,key,value) VALUES (?1,?2,?3) ON CONFLICT DO NOTHING"
-            ).map_err(sqlite_error)?;
-                let mut changed = false;
-                for (key, value) in entries {
-                    changed |= insert
-                        .execute(params![space.as_bytes(), key.0, value])
-                        .map_err(sqlite_error)?
-                        != 0;
-                }
-                Ok(changed)
-            })
-            .await
-    }
     async fn set_cursor(&mut self, recipient: DeviceId, cursor: Seq) -> StoreResult<()> {
         let s = self.space;
         self.session.call(move |db| { db.execute("INSERT INTO cursors VALUES (?1,?2,?3) ON CONFLICT(space_id,recipient) DO UPDATE SET cursor=MAX(cursors.cursor,excluded.cursor)",params![s.as_bytes(),recipient.as_bytes(),u64_i64(cursor.0,"cursor")?]).map_err(sqlite_error)?; Ok(()) }).await

@@ -306,12 +306,6 @@ pub trait SequencedTxn: Sized + Send {
         recipients: Vec<DeviceId>,
         limit: usize,
     ) -> impl Future<Output = StoreResult<Vec<DeviceId>>> + Send;
-    /// Record the first delivery to each device. An earlier decision is never
-    /// overwritten. The result says whether this transaction changed any row.
-    fn record_deliveries(
-        &mut self,
-        entries: Vec<(DedupKey, Vec<u8>)>,
-    ) -> impl Future<Output = StoreResult<bool>> + Send;
     /// Stores a recipient cursor.
     fn set_cursor(
         &mut self,

@@ -2381,6 +2381,8 @@ where
                 .await?;
         }
         if matches!(record, LogRecord::Message(_)) {
+            // A previous-version lease holder can still hand off this new
+            // message. A burn needs the roster to find those legacy receipts.
             let devices: Vec<_> = self.roster.members.keys().copied().collect();
             txn.put(
                 StateTable::Registers,
@@ -3291,44 +3293,51 @@ where
                 .push((index, recipient));
         }
         let mut results = vec![false; requests.len()];
-        let mut decisions = Vec::new();
+        let mut dirty = false;
         for (seq, recipients) in viewers {
             let Some(ciphertext) = tx.ciphertext(seq).await? else {
                 continue;
             };
             let record = LogRecord::decode(&ciphertext)?;
-            let delivery = if matches!(record, LogRecord::Message(_)) {
+            let key = crate::delivery_outcome::key(seq);
+            let mut delivery = if matches!(record, LogRecord::Message(_)) {
                 let target = rtk_types::MessageRef {
                     space: self.space,
                     seq,
                     header_digest: record.digest()?,
                 };
                 let history = tx
-                    .get(StateTable::Registers, crate::delivery_outcome::key(seq))
+                    .get(StateTable::Registers, key)
                     .await?
                     .map(|bytes| decode::<crate::delivery_outcome::DeliveryHistory>(&bytes))
-                    .transpose()?;
-                if history.is_some_and(|h| h.target != target || h.burned) {
+                    .transpose()?
+                    .unwrap_or_else(|| crate::delivery_outcome::DeliveryHistory::new(target));
+                if history.target != target || history.burned {
                     continue;
                 }
-                Some(encode(&target)?)
+                Some(history)
             } else {
                 None
             };
+            let mut changed = false;
             for (index, recipient) in recipients {
                 if crate::wire::classify(&record, seq, recipient) == crate::wire::ViewClass::Skip {
                     continue;
                 }
-                if let Some(value) = &delivery {
-                    decisions.push((
-                        crate::delivery_outcome::recipient_key(seq, recipient.device),
-                        value.clone(),
-                    ));
+                if let Some(history) = &mut delivery {
+                    changed |= history.delivered.insert(recipient.device);
                 }
                 results[index] = true;
             }
+            // The fence serializes read/merge/write, even for duplicate holders.
+            // Store one monotonic set per sequence instead of a row per viewer.
+            if let Some(history) = delivery.filter(|_| changed) {
+                tx.put(StateTable::Registers, key, encode(&history)?)
+                    .await?;
+                dirty = true;
+            }
         }
-        if !decisions.is_empty() && tx.record_deliveries(decisions).await? {
+        if dirty {
             tx.commit().await?;
         }
         Ok(results)
@@ -3354,9 +3363,12 @@ where
         let history = value
             .map(|bytes| decode::<crate::delivery_outcome::DeliveryHistory>(&bytes))
             .transpose()?;
-        if let Some(history) = history.filter(|h| h.target == target) {
+        if let Some(history) = history.filter(|h| h.target == target)
+            && (history.burned || history.delivered.contains(&device))
+        {
             return Ok(Some(history.state(device)));
         }
+        // A live message can still have a handoff from a pre-upgrade writer.
         let decision = rtk_store::ApplyTxn::get_sequenced(
             &mut tx,
             StateTable::Registers,

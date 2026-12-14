@@ -263,32 +263,12 @@ async fn batch_delivery<P: PrimaryStore>(store: P) {
             .unwrap()
             .is_empty()
     );
-    let a = DedupKey([81; 32]);
-    let b = DedupKey([82; 32]);
-    assert!(
-        tx.record_deliveries(vec![(a, vec![3]), (b, vec![4])])
-            .await
-            .unwrap()
-    );
     tx.commit().await.unwrap();
 
     let mut tx = store.sequenced(space, lease).await.unwrap();
     assert_eq!(tx.queue(first).await.unwrap(), []);
     assert_eq!(tx.queue(second).await.unwrap(), [Seq(1)]);
     assert_eq!(tx.queue(third).await.unwrap(), [Seq(1)]);
-    assert!(
-        !tx.record_deliveries(vec![(a, vec![5]), (b, vec![6])])
-            .await
-            .unwrap()
-    );
-    assert_eq!(
-        tx.get(StateTable::Registers, a).await.unwrap(),
-        Some(vec![3])
-    );
-    assert_eq!(
-        tx.get(StateTable::Registers, b).await.unwrap(),
-        Some(vec![4])
-    );
     assert_eq!(tx.ciphertext(Seq(1)).await.unwrap(), Some(vec![1]));
     assert_eq!(tx.ciphertext(Seq(2)).await.unwrap(), None);
     drop(tx);

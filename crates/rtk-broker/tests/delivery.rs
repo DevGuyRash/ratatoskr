@@ -431,6 +431,12 @@ async fn burn_retention_floor(env: Env) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn burn_rechecks_a_handoff_committed_by_a_second_holder_before_journaling() {
+    for legacy in [false, true] {
+        race_handoff(legacy).await;
+    }
+}
+
+async fn race_handoff(legacy: bool) {
     use rtk_retention::copy::CopyState;
     use rtk_store::{PrimaryStore, SequencedTxn};
     let env = Env::new(Backend::Sqlite).await.unwrap();
@@ -442,37 +448,67 @@ async fn burn_rechecks_a_handoff_committed_by_a_second_holder_before_journaling(
     add_members(&mut alice, space, 0, &[&guest]).await;
     let sent = send_text(&mut alice, space, 1, b"concurrent delivery").await;
     let target = sent.annotation.statement.message_ref();
+    // The upgraded holder delivers to Alice before taking the burn snapshot.
+    resume(&mut alice, space, 0).await;
+    let delivered = items_through(&mut alice, target.seq.0, WAIT).await;
+    assert_eq!(
+        delivered.last().unwrap().body().unwrap(),
+        b"concurrent delivery"
+    );
     let burn = burn_of(&owner, space, &sent);
     let (waiting, release) = primary.hold_next_authority_append(space);
     let handoff = async {
         let lease = tokio::time::timeout(WAIT, waiting).await.unwrap().unwrap();
         let mut tx = primary.sequenced(space, lease).await.unwrap();
-        // Commit the other holder's per-device transport receipt at the store
-        // boundary while the first holder is between its two transactions.
-        let mut key = Vec::new();
-        rtk_codec::write_bytes(&mut key, b"delivered-recipient");
+        // Exercise both on-disk formats across the two transactions.
         let mut id = target.seq.0.to_be_bytes().to_vec();
-        id.extend_from_slice(guest.device.as_bytes());
+        let label = if legacy {
+            id.extend_from_slice(guest.device.as_bytes());
+            "delivered-recipient"
+        } else {
+            "delivery-history"
+        };
+        let mut key = Vec::new();
+        rtk_codec::write_bytes(&mut key, label.as_bytes());
         rtk_codec::write_bytes(&mut key, &id);
-        let decision = (
-            rtk_proto::DedupKey(rtk_crypto::sha256(&key)),
-            rtk_codec::to_vec(&target).unwrap(),
-        );
-        assert!(tx.record_deliveries(vec![decision]).await.unwrap());
+        let key = rtk_proto::DedupKey(rtk_crypto::sha256(&key));
+        let table = rtk_store::StateTable::Registers;
+        let value = if legacy {
+            rtk_codec::to_vec(&target).unwrap()
+        } else {
+            #[derive(serde::Serialize, serde::Deserialize)]
+            struct History {
+                target: rtk_types::MessageRef,
+                delivered: std::collections::BTreeSet<rtk_types::DeviceId>,
+                burned: bool,
+            }
+            let prior = tx.get(table, key).await.unwrap().unwrap();
+            let mut history: History = rtk_codec::from_slice(&prior).unwrap();
+            assert_eq!(history.target, target);
+            assert!(!history.burned);
+            assert!(history.delivered.contains(&owner.device));
+            assert!(history.delivered.insert(guest.device));
+            rtk_codec::to_vec(&history).unwrap()
+        };
+        tx.put(table, key, value).await.unwrap();
         tx.commit().await.unwrap();
         release.send(()).unwrap();
     };
     let (reply, ()) = tokio::join!(alice.call(&burn), handoff);
     assert_eq!(refused(&reply), Outcome::CasConflict);
-    assert_eq!(
-        broker.running.delivery_outcome(target, guest.device).await,
-        Some(CopyState::Delivered)
-    );
+    for device in [owner.device, guest.device] {
+        assert_eq!(
+            broker.running.delivery_outcome(target, device).await,
+            Some(CopyState::Delivered)
+        );
+    }
     open_or_refusal::<AuthorityAck>(&alice.call(&burn).await).unwrap();
-    assert_eq!(
-        broker.running.delivery_outcome(target, guest.device).await,
-        Some(CopyState::Burned)
-    );
+    for device in [owner.device, guest.device] {
+        assert_eq!(
+            broker.running.delivery_outcome(target, device).await,
+            Some(CopyState::Burned)
+        );
+    }
     alice.close().await;
     broker.stop().await;
     let mut restored = Stores::main(&env);
@@ -480,10 +516,12 @@ async fn burn_rechecks_a_handoff_committed_by_a_second_holder_before_journaling(
     let broker = env
         .start_with(&restored, env.seed, Start::default(), None)
         .await;
-    assert_eq!(
-        broker.running.delivery_outcome(target, guest.device).await,
-        Some(CopyState::Burned)
-    );
+    for device in [owner.device, guest.device] {
+        assert_eq!(
+            broker.running.delivery_outcome(target, device).await,
+            Some(CopyState::Burned)
+        );
+    }
     broker.stop().await;
 }
 
@@ -548,7 +586,7 @@ async fn burn_after_queueing(env: Env) {
         )
         .await,
         register_rows - 72,
-        "each burn replaces its candidate list and delivered-recipient row with one durable history"
+        "each burn removes its candidate list and retains the journaled history"
     );
 
     let mut bodies = Vec::new();

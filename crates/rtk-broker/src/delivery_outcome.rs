@@ -38,7 +38,7 @@ pub(crate) fn key(seq: Seq) -> rtk_proto::DedupKey {
     crate::wire::state_key("delivery-history", &seq.0.to_be_bytes())
 }
 
-/// Each recipient decision is immutable; a burn snapshots the set once into its journal.
+/// Handoffs written before aggregate delivery tracking still contribute to the burn snapshot.
 pub(crate) fn recipient_key(seq: Seq, device: DeviceId) -> rtk_proto::DedupKey {
     let mut bytes = seq.0.to_be_bytes().to_vec();
     bytes.extend_from_slice(device.as_bytes());

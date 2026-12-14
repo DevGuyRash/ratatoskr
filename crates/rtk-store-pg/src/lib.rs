@@ -464,26 +464,6 @@ impl SequencedTxn for PgSequencedTxn {
         }.await;
         client.finish(&mut self.client, result)
     }
-    async fn record_deliveries(&mut self, entries: Vec<(DedupKey, Vec<u8>)>) -> StoreResult<bool> {
-        let client = self.client.take().ok_or(StoreError::Backend(
-            "primary transaction unavailable".into(),
-        ))?;
-        let (keys, values): (Vec<_>, Vec<_>) = entries
-            .iter()
-            .map(|(key, value)| (key.0.as_slice(), value.as_slice()))
-            .unzip();
-        let result = client
-            .execute(
-                "INSERT INTO registers(space_id,key,value)
-             SELECT $1, key, value FROM unnest($2::bytea[],$3::bytea[]) AS decisions(key,value)
-             ON CONFLICT DO NOTHING",
-                &[&space_bytes(self.space), &keys, &values],
-            )
-            .await
-            .map(|count| count > 0)
-            .map_err(pg_error);
-        client.finish(&mut self.client, result)
-    }
     async fn set_cursor(&mut self, recipient: DeviceId, cursor: Seq) -> StoreResult<()> {
         let client = self.client.take().ok_or(StoreError::Backend(
             "primary transaction unavailable".into(),

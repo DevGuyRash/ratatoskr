@@ -63,6 +63,9 @@ async fn twenty_messages_to_six_recipients_use_bounded_primary_commit_batches() 
         got.iter().filter_map(Item::body).collect::<Vec<_>>(),
         (0..20).map(|n| vec![n]).collect::<Vec<_>>()
     );
+    let last = got.last().unwrap().annotation().statement.message_ref();
+    let registers = || env.query_count(Db::Primary, "SELECT count(*) FROM registers", &[]);
+    let after_owner = registers().await;
     for reader in &recipients {
         let got = tokio::time::timeout(WAIT, async {
             let mut bodies = Vec::new();
@@ -83,6 +86,15 @@ async fn twenty_messages_to_six_recipients_use_bounded_primary_commit_batches() 
         assert_eq!(got, (0..20).map(|n| vec![n]).collect::<Vec<_>>());
     }
     let batches = commits.count() - before;
+    // The owner delivered the entire page first. Five further readers must
+    // be recorded individually without allocating another 100 registers.
+    assert_eq!(registers().await, after_owner);
+    for device in std::iter::once(owner.id.device).chain(identities.iter().map(|id| id.device)) {
+        assert_eq!(
+            broker.running.delivery_outcome(last, device).await,
+            Some(rtk_retention::copy::CopyState::Delivered)
+        );
+    }
     eprintln!(
         "120 deliveries / {batches} primary commit batches ({:.2} batches/message)",
         batches as f64 / 20.0
