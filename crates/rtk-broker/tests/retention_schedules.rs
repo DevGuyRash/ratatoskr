@@ -364,10 +364,32 @@ async fn a_stopping_actor_preserves_a_registered_retention_backoff() {
         advance(&clock, &https, 10).await;
         failed.await.unwrap();
         owner.close().await;
-        for _ in 0..299 {
+        // Advance to each retry instead of opening two TLS connections per idle second.
+        // The last failure at +253s schedules the next attempt at +313s.
+        let mut calls = primary.apply_calls(scope);
+        for delay in [1, 2, 4, 8, 16, 32, 60, 60, 60] {
+            if delay > 1 {
+                advance(&clock, &https, delay - 1).await;
+                assert_eq!(
+                    primary.apply_calls(scope),
+                    calls,
+                    "early retry before {delay}s"
+                );
+            }
             advance(&clock, &https, 1).await;
+            calls += 1;
+            let until = std::time::Instant::now() + WAIT;
+            while primary.apply_calls(scope) < calls {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "missing retention retry after {delay}s"
+                );
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(primary.apply_calls(scope), calls);
         }
-        let calls = primary.apply_calls(scope);
+        advance(&clock, &https, 56).await;
+        assert_eq!(primary.apply_calls(scope), calls);
         advance(&clock, &https, 2).await;
         let until = std::time::Instant::now() + WAIT;
         while broker.running.tasks() > baseline {
