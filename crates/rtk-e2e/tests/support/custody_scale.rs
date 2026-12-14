@@ -428,6 +428,40 @@ async fn workload(full: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bound_tool_disconnected_before_the_permit_is_unavailable() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    // The W8 tool gives up after ten seconds. Hold the local reservation
+    // beyond that deadline, while the daemon is still waiting for its result.
+    let mut fixture = Fixture::fleet(
+        Backend::Sqlite,
+        &[std::slice::from_ref(&canary)],
+        Some("secret.reserve.publish=sleep(12000)"),
+        TYPED_FEATURES,
+    )
+    .await
+    .pop()
+    .unwrap();
+    let (handle, _) = authorize(&fixture, &canary, Form::Bound, Budget::Sequenced, 1).await;
+    let request = RunRequest {
+        command: command(Form::Bound, now_us(), 1, fixture.api.origin()),
+        secrets: vec![SecretMount {
+            environment_name: "SERVICE".into(),
+            handle,
+            destination: "acme-http".into(),
+        }],
+        enforcement: EnforcementClass::X2,
+    };
+    let result = fixture.daemon.call::<ops::Run>(&request).await;
+    let calls = (fixture.api.authorized(), fixture.api.refused());
+    fixture.stop().await;
+    let Reply::Reported { outcome, .. } = result.reply else {
+        panic!("expected a reported outcome for the disconnected tool");
+    };
+    assert_eq!(outcome, rtk_types::Outcome::TargetUnavailable);
+    assert_eq!(calls, (0, 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn both_mounts_reach_the_pinned_api_through_all_three_budget_modes() {
     workload(false).await;
 }
