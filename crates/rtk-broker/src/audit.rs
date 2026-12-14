@@ -255,12 +255,16 @@ where
     J: rtk_store::JournalStore + Clone + 'static,
 {
     use rtk_retention::audit::{AuditKind as K, AuditSubject as S};
+    // Finish each durable append before stopping. The cursor advances only after a
+    // full page, so replay deduplicates its committed prefix by source on restart.
     for scope in shared.journals.authority.scopes().await? {
+        shared.check_running()?;
         let audit = shared.audit.clone();
         let mut from =
             crate::space::run_compute(shared, move || audit.collection_cursor(scope, false))
                 .await?;
         loop {
+            shared.check_running()?;
             let entries = shared
                 .journals
                 .authority
@@ -270,6 +274,7 @@ where
                 break;
             }
             for entry in entries {
+                shared.check_running()?;
                 from = entry
                     .position()
                     .checked_add(1)
@@ -402,6 +407,7 @@ where
                     .await?,
             );
             loop {
+                shared.check_running()?;
                 let page = shared
                     .journals
                     .primary
@@ -411,6 +417,7 @@ where
                     break;
                 }
                 for item in page {
+                    shared.check_running()?;
                     from = rtk_types::Seq(
                         item.seq
                             .0

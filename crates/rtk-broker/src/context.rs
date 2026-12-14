@@ -86,6 +86,16 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    pub(crate) fn check_running(&self) -> crate::BrokerResult<()> {
+        if self.cancel.is_cancelled() {
+            Err(crate::BrokerError::refused(
+                rtk_types::Outcome::TargetUnavailable,
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
     pub(crate) fn now(&self) -> Timestamp {
         self.clock.now()
     }

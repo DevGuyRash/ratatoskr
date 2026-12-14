@@ -891,3 +891,63 @@ async fn policy_schedule_failure(read: bool) {
     owner.close().await;
     broker.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_between_audit_pages_resumes_each_send_once() {
+    use rtk_retention::audit::{AuditKind, AuditLog, AuditSubject};
+    let _serial = STORE_FAULTS.lock().await;
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (broker, primary, authority) = counting::start(&env, Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let space = create_space(&mut owner).await;
+    let scope = Scope::Space(space);
+    let mut sent = Vec::new();
+    for _ in 0..132 {
+        sent.push(
+            send_text(&mut owner, space, 0, b"audit")
+                .await
+                .annotation
+                .statement
+                .seq,
+        );
+    }
+    owner.close().await;
+    broker.stop().await;
+
+    // Hold page two after the durable first page, before the collector receives it.
+    let (entered, release) = primary.hold_page(space, Seq(129));
+    let interrupted = restart(&env, &primary, &authority, Start::default())
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT, entered).await.unwrap().unwrap();
+    let key = interrupted.key;
+    let stop = interrupted.stop();
+    tokio::pin!(stop);
+    rtk_testkit::assert_pending(&mut stop).await;
+    release.send(()).unwrap();
+    tokio::time::timeout(WAIT, stop).await.unwrap();
+
+    let sends = |records: Vec<rtk_proto::Signed<rtk_retention::audit::AuditRecord>>| {
+        let mut chain = AuditLog::new(scope);
+        let mut recovered = Vec::new();
+        for record in records {
+            let event = chain.apply(&record, &key).unwrap();
+            if let (AuditKind::Sent, AuditSubject::Message(target)) = (event.kind, event.subject)
+                && target.seq >= sent[0]
+            {
+                assert_eq!(target.space, space);
+                recovered.push(target.seq);
+            }
+        }
+        recovered
+    };
+    let store = rtk_broker::audit::AuditStore::open(env.path("state/audit.db")).unwrap();
+    let prefix = sends(store.read(scope, 1, 256).unwrap());
+    assert_eq!(prefix, sent[..sent.partition_point(|seq| seq.0 < 129)]);
+    drop(store);
+    let restarted = restart(&env, &primary, &authority, Start::default())
+        .await
+        .unwrap();
+    assert_eq!(sends(restarted.running.audit_records(scope).await), sent);
+    restarted.stop().await;
+}

@@ -24,6 +24,13 @@ struct StandingStall {
     released: tokio::sync::oneshot::Receiver<()>,
 }
 
+struct PageStall {
+    space: SpaceId,
+    from: Seq,
+    observed: tokio::sync::oneshot::Sender<()>,
+    released: tokio::sync::oneshot::Receiver<()>,
+}
+
 struct RegisterStall {
     space: SpaceId,
     observed: tokio::sync::oneshot::Sender<()>,
@@ -40,6 +47,7 @@ pub struct Counting<S> {
     unavailable: Arc<Mutex<Option<Scope>>>,
     standing_reads: Arc<Mutex<std::collections::BTreeMap<Scope, usize>>>,
     standing_stall: Arc<Mutex<Option<StandingStall>>>,
+    page_stall: Arc<Mutex<Option<PageStall>>>,
     register_stall: Arc<Mutex<Option<RegisterStall>>>,
     apply_stall: Arc<Mutex<Option<ApplyStall>>>,
     register_failure: Arc<Mutex<Option<SpaceId>>>,
@@ -56,6 +64,7 @@ impl<S> Counting<S> {
             unavailable: Arc::default(),
             standing_reads: Arc::default(),
             standing_stall: Arc::default(),
+            page_stall: Arc::default(),
             register_stall: Arc::default(),
             apply_stall: Arc::default(),
             register_failure: Arc::default(),
@@ -102,6 +111,25 @@ impl<S> Counting<S> {
 
     pub fn fail_next_register_read(&self, space: SpaceId) {
         *self.register_failure.lock().unwrap() = Some(space);
+    }
+
+    pub fn hold_page(
+        &self,
+        space: SpaceId,
+        from: Seq,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (observed, seen) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        *self.page_stall.lock().unwrap() = Some(PageStall {
+            from,
+            space,
+            observed,
+            released,
+        });
+        (seen, release)
     }
 
     pub fn hold_next_register_read(
@@ -219,17 +247,27 @@ impl<S: PrimaryStore> PrimaryStore for Counting<S> {
         self.inner.advance_generation(space, generation, holder)
     }
 
-    fn read_space_from(
+    async fn read_space_from(
         &self,
         space: SpaceId,
         from: Seq,
         max: usize,
-    ) -> impl Future<Output = StoreResult<Vec<SequencedItem>>> + Send {
+    ) -> StoreResult<Vec<SequencedItem>> {
         self.reads
             .lock()
             .unwrap()
             .push((Scope::Space(space), from.0));
-        self.inner.read_space_from(space, from, max)
+        let page = self.inner.read_space_from(space, from, max).await?;
+        let stall = self
+            .page_stall
+            .lock()
+            .unwrap()
+            .take_if(|s| s.space == space && s.from == from);
+        if let Some(stall) = stall {
+            let _ = stall.observed.send(());
+            let _ = stall.released.await;
+        }
+        Ok(page)
     }
 
     async fn read_register(&self, space: SpaceId, key: DedupKey) -> StoreResult<Option<Vec<u8>>> {

@@ -664,6 +664,8 @@ where
     pub fn authority(&self) -> crate::router::Authority {
         crate::context::authority(&self.shared)
     }
+    /// Catch up the signed audit log before reading. A collector interrupted by
+    /// shutdown returns target-unavailable and resumes on the next start.
     pub async fn audit_records(
         &self,
         scope: Scope,

@@ -199,6 +199,7 @@ impl Publisher {
             .encode(&rtk_crypto::sha256(checkpoint.head().origin.as_bytes()));
         let mut combined = checkpoint.clone();
         for witness in &self.config.policy.witnesses {
+            shared.check_running()?;
             let endpoint = witness.cosigning_endpoint.trim_end_matches('/');
             let old = self
                 .request(&format!("{endpoint}/{hash}/checkpoint"), Vec::new())
@@ -228,6 +229,7 @@ impl Publisher {
                         key: shared.keys.kt_log().public_key(),
                     })
                     .map_err(|_| BrokerError::refused(Outcome::Malformed))?;
+                    shared.check_running()?;
                     if !matches!(self.request(&format!("{endpoint}/register"), registration).await, Ok(response) if response.status == http::StatusCode::OK)
                     {
                         continue;
@@ -260,6 +262,7 @@ impl Publisher {
                 checkpoint: checkpoint.as_bytes().to_vec(),
             }
             .to_bytes()?;
+            shared.check_running()?;
             let response = match self
                 .request(&format!("{endpoint}/add-checkpoint"), request)
                 .await
@@ -329,6 +332,7 @@ impl Publisher {
         J: JournalStore + Clone + 'static,
     {
         let _cycle = self.cycle.lock().await;
+        shared.check_running()?;
         if shared.journals.mode() != crate::ServingMode::Serving {
             return Err(BrokerError::refused(Outcome::JournalUnavailable));
         }
@@ -344,6 +348,7 @@ impl Publisher {
         })
         .await?;
         crate::audit::collect(shared).await?;
+        shared.check_running()?;
         let mut inputs = Vec::new();
         for (kind, journal) in [
             (
@@ -353,6 +358,7 @@ impl Publisher {
             (rtk_store::JournalKind::Evidence, &shared.journals.evidence),
         ] {
             for scope in journal.scopes().await? {
+                shared.check_running()?;
                 inputs.push((kind, journal.head(scope).await?));
             }
         }
@@ -514,8 +520,9 @@ where
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! { biased; _ = owner.cancel.cancelled() => break, _ = interval.tick() => {} }
-            // No detached publication or storage job: complete this bounded cycle before exit.
+            // The collector checks shutdown between appends. Never detach an in-flight write.
             let result = match &publisher { Some(publisher) => publisher.publish(&owner).await.map(|_| ()), None => crate::audit::collect(&owner).await };
+            if owner.cancel.is_cancelled() && matches!(result, Err(BrokerError::Refused(Outcome::TargetUnavailable))) { break; }
             if let Err(error) = result { tracing::warn!(outcome = %error.outcome(), "journal witnessing unavailable"); }
         }
     });
