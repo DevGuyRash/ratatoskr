@@ -254,6 +254,25 @@ fn id_at(v: &serde_json::Value, pointer: &str) -> Result<String> {
     Ok(id)
 }
 impl Verifier {
+    /// Fetch Microsoft’s published signing keys over the supplied network policy.
+    #[cfg(feature = "teams")]
+    pub async fn microsoft_teams(
+        audience: String,
+        network: rtk_net::Network,
+        now: Timestamp,
+        pool: &ComputePool,
+    ) -> Result<Self> {
+        TeamsKeys::discover(
+            audience,
+            network,
+            rtk_net::Origin::parse("https://login.botframework.com").map_err(mapped)?,
+            now,
+            pool,
+        )
+        .await
+        .map(Self::Teams)
+    }
+
     // All real match arms are removed in a build without HTTP ingest features.
     #[allow(unreachable_code, unused_variables)]
     pub async fn verify(
@@ -383,9 +402,21 @@ impl Verifier {
             #[cfg(feature = "teams")]
             Self::Teams(keys) => {
                 let json: serde_json::Value = serde_json::from_slice(&body).map_err(malformed)?;
-                keys.verify(header(headers, "authorization")?, &json, now, pool)
-                    .await?;
-                if json.pointer("/from/role").and_then(|v| v.as_str()) == Some("bot") {
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(
+                        rtk_types::defaults::INGEST_ACK_DEADLINE.as_millis(),
+                    ),
+                    keys.verify(header(headers, "authorization")?, &json, now, pool),
+                )
+                .await
+                .map_err(|_| Error(Outcome::TargetUnavailable))??;
+                let supported = match json.get("type").and_then(|v| v.as_str()) {
+                    Some("message") => true,
+                    Some("invoke") => json.get("value").is_some_and(|v| v.is_object()),
+                    _ => false,
+                };
+                if !supported || json.pointer("/from/role").and_then(|v| v.as_str()) == Some("bot")
+                {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 let id = id_at(&json, "/id")?;
@@ -882,161 +913,9 @@ fn parse_message(platform: Platform, json: &serde_json::Value) -> Result<Inbound
 }
 
 #[cfg(feature = "teams")]
-/// Bot Framework connector keys endorsed for Teams. Verified activities still
-/// cannot select a reply endpoint. Outbound calls use the creator-fixed origin.
-pub struct TeamsKeys {
-    issuer: String,
-    audience: String,
-    keys: std::collections::BTreeMap<String, rsa::RsaPublicKey>,
-}
+mod teams;
 #[cfg(feature = "teams")]
-impl TeamsKeys {
-    /// `jwks` must be fetched from the operator-pinned Bot Framework discovery origin via
-    /// rtk-net. An arbitrary URL or a JWT's untrusted jku/x5u is never followed.
-    pub fn from_published_keys(issuer: String, audience: String, jwks: &[u8]) -> Result<Self> {
-        // The published multichannel key set exceeds 200 entries with certificate chains.
-        if jwks.len() > 2 * 1024 * 1024 || issuer.is_empty() || audience.is_empty() {
-            return Err(Outcome::Malformed.into());
-        }
-        let json: serde_json::Value = serde_json::from_slice(jwks).map_err(malformed)?;
-        let items = json
-            .get("keys")
-            .and_then(|v| v.as_array())
-            .ok_or(Error(Outcome::Malformed))?;
-        if items.len() > 512 {
-            return Err(Outcome::Malformed.into());
-        }
-        let mut keys = std::collections::BTreeMap::new();
-        let mut seen = std::collections::BTreeSet::new();
-        for k in items {
-            let lists = |name: &str, value: &str| {
-                k.get(name)
-                    .and_then(|v| v.as_array())
-                    .is_some_and(|values| values.iter().any(|v| v == value))
-            };
-            if k.get("kty").and_then(|v| v.as_str()) != Some("RSA")
-                || k.get("use").is_some_and(|v| v != "sig")
-                || k.get("alg").is_some_and(|v| v != "RS256")
-                || (k.get("key_ops").is_some() && !lists("key_ops", "verify"))
-                || !lists("endorsements", "msteams")
-            {
-                continue;
-            }
-            let Ok(kid) = text_at(k, "/kid") else {
-                continue;
-            };
-            if !seen.insert(kid) {
-                keys.remove(kid);
-                continue;
-            }
-            let decode = |name: &str| {
-                let encoded = k.get(name)?.as_str().filter(|s| s.len() <= 1400)?;
-                data_encoding::BASE64URL_NOPAD
-                    .decode(encoded.as_bytes())
-                    .ok()
-            };
-            let (Some(n), Some(e)) = (decode("n"), decode("e")) else {
-                continue;
-            };
-            if !(256..=1024).contains(&n.len()) || n[0] == 0 || e.len() > 8 {
-                continue;
-            }
-            if let Ok(key) = rsa::RsaPublicKey::new(
-                rsa::BigUint::from_bytes_be(&n),
-                rsa::BigUint::from_bytes_be(&e),
-            ) {
-                keys.insert(kid.to_owned(), key);
-            }
-        }
-        if keys.is_empty() {
-            return Err(Outcome::SignatureInvalid.into());
-        }
-        Ok(Self {
-            issuer,
-            audience,
-            keys,
-        })
-    }
-    async fn verify(
-        &self,
-        authorization: &str,
-        activity: &serde_json::Value,
-        now: Timestamp,
-        pool: &ComputePool,
-    ) -> Result<()> {
-        use rsa::signature::Verifier;
-        let token = authorization
-            .strip_prefix("Bearer ")
-            .ok_or(Error(Outcome::SignatureInvalid))?;
-        if token.len() > 16 * 1024 {
-            return Err(Outcome::Malformed.into());
-        }
-        let pieces: Vec<_> = token.split('.').collect();
-        if pieces.len() != 3 {
-            return Err(Outcome::Malformed.into());
-        }
-        let decode = |v: &str| {
-            data_encoding::BASE64URL_NOPAD
-                .decode(v.as_bytes())
-                .map_err(malformed)
-        };
-        let header: serde_json::Value =
-            serde_json::from_slice(&decode(pieces[0])?).map_err(malformed)?;
-        if header.get("alg").and_then(|v| v.as_str()) != Some("RS256") {
-            return Err(Outcome::SignatureInvalid.into());
-        }
-        let key = self
-            .keys
-            .get(text_at(&header, "/kid")?)
-            .ok_or(Error(Outcome::SignatureInvalid))?
-            .clone();
-        let signature =
-            rsa::pkcs1v15::Signature::try_from(decode(pieces[2])?.as_slice()).map_err(malformed)?;
-        let signed = format!("{}.{}", pieces[0], pieces[1]);
-        pool.submit(move || {
-            rsa::pkcs1v15::VerifyingKey::<rsa::sha2::Sha256>::new(key)
-                .verify(signed.as_bytes(), &signature)
-        })
-        .map_err(mapped)?
-        .await
-        .map_err(mapped)?
-        .map_err(|_| Error(Outcome::SignatureInvalid))?;
-        let claims: serde_json::Value =
-            serde_json::from_slice(&decode(pieces[1])?).map_err(malformed)?;
-        let sec = now.as_millis() / 1000;
-        let skew = rtk_types::defaults::SIGNATURE_FRESHNESS.as_millis() / 1000;
-        let service = activity
-            .get("serviceUrl")
-            .and_then(|v| v.as_str())
-            .ok_or(Error(Outcome::SignatureInvalid))?;
-        let url = url::Url::parse(service).map_err(|_| Error(Outcome::SignatureInvalid))?;
-        let mut signed_urls = ["serviceurl", "serviceUrl"]
-            .into_iter()
-            .filter_map(|name| claims.get(name))
-            .peekable();
-        if claims.get("iss").and_then(|v| v.as_str()) != Some(&self.issuer)
-            || claims.get("aud").and_then(|v| v.as_str()) != Some(&self.audience)
-            || activity.get("channelId").and_then(|v| v.as_str()) != Some("msteams")
-            || signed_urls.peek().is_none()
-            || signed_urls.any(|value| value.as_str() != Some(service))
-            || url.scheme() != "https"
-            || !url.has_host()
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.fragment().is_some()
-            || claims
-                .get("exp")
-                .and_then(|v| v.as_u64())
-                .is_none_or(|t| t.saturating_add(skew) <= sec)
-            || claims
-                .get("nbf")
-                .is_some_and(|value| value.as_u64().is_none_or(|t| t > sec.saturating_add(skew)))
-        {
-            return Err(Outcome::SignatureInvalid.into());
-        }
-        Ok(())
-    }
-}
+pub use teams::TeamsKeys;
 
 /// Only the authenticated custodian IPC driver can construct a connection-authenticated
 /// event. Its caller never supplies a boolean asserting that a session is authenticated.

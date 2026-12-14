@@ -2144,7 +2144,7 @@ async fn teams_files(
         .unwrap(),
     );
     for rejected in [false, true] {
-        let body = serde_json::to_vec(&serde_json::json!({"id":if rejected {"teams-sharepoint"} else {"teams-file"},"channelId":"msteams","serviceUrl":"https://teams.example.test/region/","channelData":{"tenant":{"id":"team"}},"from":{"id":"human"},"conversation":{"id":"channel;messageid=parent"},"text":"Teams human text","attachments":[{"name":"plan.txt","contentType":"application/vnd.microsoft.teams.file.download.info","contentUrl":if rejected {"https://sharepoint.example.test/sites/team/plan.txt"} else {"https://files.example.test/plan.txt"}}]})).unwrap();
+        let body = serde_json::to_vec(&serde_json::json!({"id":if rejected {"teams-sharepoint"} else {"teams-file"},"type":"message","channelId":"msteams","serviceUrl":"https://teams.example.test/region/","channelData":{"tenant":{"id":"team"}},"from":{"id":"human"},"conversation":{"id":"channel;messageid=parent"},"text":"Teams human text","attachments":[{"name":"plan.txt","contentType":"application/vnd.microsoft.teams.file.download.info","contentUrl":if rejected {"https://sharepoint.example.test/sites/team/plan.txt"} else {"https://files.example.test/plan.txt"}}]})).unwrap();
         let event = verifier
             .verify(
                 "teams/team",
