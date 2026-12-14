@@ -24,6 +24,8 @@ pub enum Reply {
     Fail(u16),
     /// `200` after this delay (the delivery is recorded on arrival).
     Delay(Duration),
+    /// Busy upstreams may take time before refusing a request (§15.3 W6).
+    DelayedFailure(Duration),
     /// `200` with headers at once, then a body of `chunks` bytes, one byte every `every`.
     Slow {
         /// Number of one-byte body chunks.
@@ -160,6 +162,10 @@ async fn receive(
         Reply::Delay(delay) => {
             tokio::time::sleep(delay).await;
             StatusCode::OK.into_response()
+        }
+        Reply::DelayedFailure(delay) => {
+            tokio::time::sleep(delay).await;
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
         }
         Reply::Slow { chunks, every } => {
             let body = futures::stream::unfold(chunks, move |left| async move {

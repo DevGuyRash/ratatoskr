@@ -447,3 +447,16 @@ impl Daemon {
         evidence
     }
 }
+
+/// Nearest-rank p50 and p99 for a non-empty workload sample.
+pub fn measure(name: &str, latencies: &mut [Duration]) -> Duration {
+    latencies.sort_unstable();
+    let n = latencies.len();
+    let p99 = latencies[(n * 99).div_ceil(100) - 1];
+    eprintln!(
+        "{name} n={n} p50={:?} p99={p99:?} max={:?}",
+        latencies[n.div_ceil(2) - 1],
+        latencies[n - 1]
+    );
+    p99
+}

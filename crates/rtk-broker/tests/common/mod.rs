@@ -2366,6 +2366,7 @@ pub struct Reply {
 /// The HTTPS bindings: hello and prove on one connection, then proof-carrying requests.
 pub struct Https {
     addr: SocketAddr,
+    pub local_address: Option<std::net::Ipv4Addr>,
     config: Arc<rustls::ClientConfig>,
     pub session: Option<SessionId>,
     session_key: SigningKey,
@@ -2377,6 +2378,7 @@ impl Https {
     pub fn new(addr: SocketAddr, ca: &TestCa) -> Self {
         Self {
             addr,
+            local_address: None,
             config: Arc::new(ca.client_config()),
             session: None,
             session_key: SigningKey::generate(&mut OsRng, KeyClass::Session),
@@ -2399,7 +2401,13 @@ impl Https {
     }
 
     async fn connection(&self) -> (Sender, [u8; 32]) {
-        let tcp = TcpStream::connect(self.addr).await.unwrap();
+        let tcp = if let Some(local) = self.local_address {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind((local, 0).into()).unwrap();
+            socket.connect(self.addr).await.unwrap()
+        } else {
+            TcpStream::connect(self.addr).await.unwrap()
+        };
         let tls = tokio_rustls::TlsConnector::from(self.config.clone())
             .connect("localhost".try_into().unwrap(), tcp)
             .await

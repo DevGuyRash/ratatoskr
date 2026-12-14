@@ -6024,6 +6024,7 @@ dependencies = [
 name = "rtk-e2e"
 version = "0.1.0"
 dependencies = [
+ "age",
  "bytes",
  "ct-merkle",
  "data-encoding",
@@ -6031,6 +6032,7 @@ dependencies = [
  "ed25519-dalek 2.2.0",
  "futures",
  "h2",
+ "hmac 0.13.0",
  "http",
  "http-body-util",
  "hyper",
@@ -6044,6 +6046,7 @@ dependencies = [
  "reqwest",
  "rtk-api",
  "rtk-authority",
+ "rtk-bridges",
  "rtk-broker",
  "rtk-calls",
  "rtk-codec",

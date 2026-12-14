@@ -14,16 +14,17 @@ use rtk_proto::PrincipalKind;
 use rtk_sdk::{BrokerClient, EffectOutcome, EffectRunner};
 use rtk_store::JournalStore;
 use rtk_types::*;
-use rtk_webhooks::registration::RegistrationJournal;
 use rtk_webhooks::workers::{WorkerLimits, Workers};
 use std::{
     collections::BTreeSet,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
 };
 
+#[path = "support/registrations.rs"]
+mod registrations;
+use registrations::*;
+use rtk_webhooks::registration::RegistrationJournal;
+use std::sync::atomic::AtomicBool;
 struct Journal {
     store: rtk_store::SqliteJournalStore,
     space: SpaceId,
@@ -80,63 +81,6 @@ impl RegistrationJournal for Journal {
         self.append(rtk_codec::to_vec(event).unwrap()).await
     }
 }
-fn milestones() -> Milestones {
-    let mut m = Milestones::default();
-    for stage in [Stage::NotifyEgress, Stage::IngestMirror] {
-        for platform in Platform::ORDER {
-            m.record(Milestone {
-                platform,
-                stage,
-                test_record: "test fixture: public-interface conformance".into(),
-                at: Timestamp::from_millis(0),
-            })
-            .unwrap();
-        }
-    }
-    m
-}
-fn config(
-    id: u8,
-    space: SpaceId,
-    principal: PrincipalId,
-    device: DeviceId,
-    mode: Mode,
-    now: Timestamp,
-) -> Config {
-    Config {
-        id: RegistrationId::from_bytes([id; 16]),
-        generation: Generation(1),
-        space,
-        registrant: principal,
-        device,
-        platform: Platform::Slack,
-        mode,
-        credential: Some(SecretHandleId::from_bytes([8; 16])),
-        destination_name: "Team workspace".into(),
-        namespace: "team".into(),
-        target: "channel".into(),
-        placement: rtk_labels::inventory::Placement::EndpointLocal,
-        expires: now.saturating_add(DurationMs::from_hours(2)),
-    }
-}
-fn checks(principal: PrincipalId, locked: bool) -> RegistrationChecks {
-    RegistrationChecks {
-        caller: principal,
-        authority: Ok(()),
-        space_policy: Ok(()),
-        approval: Ok(()),
-        approved_text: Some("Slack: this platform keeps what it receives.".into()),
-        locked,
-        private_repository: true,
-    }
-}
-fn notify_mode() -> Mode {
-    Mode::Notify {
-        opt_ins: OptIns::default(),
-        cadence: Cadence::Hourly,
-        choice: DigestChoice::Summary,
-    }
-}
 fn notify_auth() -> rtk_delivery::NotifyAuthorization {
     rtk_delivery::NotifyAuthorization {
         registration: Ok(()),
@@ -145,24 +89,7 @@ fn notify_auth() -> rtk_delivery::NotifyAuthorization {
         burn: Ok(()),
     }
 }
-fn bridge_auth() -> rtk_delivery::BridgeAuthorization {
-    rtk_delivery::BridgeAuthorization {
-        attachment: Ok(()),
-        approval: Ok(()),
-        operator_declared: true,
-        direct_space: false,
-        secret: false,
-        per_principal_burn: false,
-        consent: Ok(()),
-        burn: Ok(()),
-        authority: Ok(()),
-        network: Ok(()),
-        relay_header_protection: true,
-    }
-}
-fn locator() -> Locator {
-    Locator::parse("ratatoskr:loc/key.sealed".into()).unwrap()
-}
+
 fn workers() -> Workers {
     Workers::new(WorkerLimits {
         total: 8,
@@ -3074,40 +3001,4 @@ impl rtk_bridges::ingest::AttachmentSource for FileSource {
             .unwrap()
             .body)
     }
-}
-
-fn slack_request(
-    delivery: &Delivery,
-    registration: &Registration,
-) -> rtk_bridges::Result<PlatformRequest> {
-    use rtk_custodian::adapter::platform::Request;
-    let native = delivery.bound_request(registration, "team")?;
-    let (path, body) = match Request::decode(&native.body).unwrap() {
-        Request::Delete { target, post } => (
-            "/api/chat.delete",
-            serde_json::json!({"channel":target,"ts":post}),
-        ),
-        Request::Notify { target, notice } => (
-            "/api/chat.postMessage",
-            serde_json::json!({"channel":target,"text":std::str::from_utf8(&notice).unwrap()}),
-        ),
-        Request::Post {
-            target,
-            text,
-            files,
-        } => {
-            assert!(files.is_empty());
-            (
-                "/api/chat.postMessage",
-                serde_json::json!({"channel":target,"text":text}),
-            )
-        }
-        _ => panic!("Slack fixture accepts only chat deliveries"),
-    };
-    Ok(PlatformRequest {
-        method: "POST".into(),
-        path: path.into(),
-        content_type: "application/json".into(),
-        body: serde_json::to_vec(&body).unwrap(),
-    })
 }

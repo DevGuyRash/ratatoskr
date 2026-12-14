@@ -21,6 +21,9 @@ rtk-gateway.workspace = true
 rtk-calls.workspace = true
 rtk-custodian.workspace = true
 rtk-webhooks.workspace = true
+rtk-bridges = { workspace = true, features = ["slack"] }
+hmac.workspace = true
+age.workspace = true
 rtk-testkit.workspace = true
 rtk-sdk = { workspace = true, features = ["gateway", "ohttp"] }
 rtk-broker = { workspace = true, features = ["postgres"] }
