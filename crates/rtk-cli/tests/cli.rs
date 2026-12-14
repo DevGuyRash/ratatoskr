@@ -167,3 +167,25 @@ fn bridged_dm_rejects_a_second_target() {
     assert_eq!(output.status.code(), Some(2));
     assert_eq!(value["reply"]["outcome"], "malformed");
 }
+
+#[test]
+fn inbox_and_watch_start_with_an_immediate_bounded_page() {
+    use clap::Parser;
+    use rtk_api::OperationId;
+    use rtk_cli::command::{Cli, invocation};
+
+    for (args, operation) in [
+        (&["rtk", "inbox"][..], OperationId::Inbox),
+        (&["rtk", "inbox", "watch"][..], OperationId::InboxWatch),
+    ] {
+        let request = invocation(Cli::try_parse_from(args).unwrap().command)
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.operation, operation);
+        let body: serde_json::Value = serde_json::from_slice(&request.arguments).unwrap();
+        assert_eq!(body["page"]["limit"], 256);
+        assert_eq!(body["wait"], 0);
+        assert_eq!(body["mentioned"], false);
+        assert_eq!(body["replied_to"], false);
+    }
+}

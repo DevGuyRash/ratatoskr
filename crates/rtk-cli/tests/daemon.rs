@@ -374,3 +374,51 @@ async fn broker_exits_with_abruptly_terminated_daemon_and_same_state_reopens() {
     assert_eq!(reopened.solo.space, up.solo.space);
     assert!(reopened.embedded_broker);
 }
+
+#[tokio::test]
+async fn owned_inbox_uses_a_bounded_first_page_and_stops_cleanly() {
+    let state = rtk_testkit::private_tempdir().unwrap();
+    let binary = rtk_testkit::bin_path("rtkd", "rtkd");
+    let invoke = |args: &[&str]| {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk"));
+        command
+            .env_clear()
+            .envs(rtkd_core::process::child_environment())
+            .env("RTKD_BIN", &binary)
+            .arg("--state-dir")
+            .arg(state.path())
+            .arg("--json")
+            .args(args)
+            .kill_on_drop(true);
+        command
+    };
+    let up = invoke(&["up"]).output().await.unwrap();
+    assert!(up.status.success());
+    assert!(
+        up.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&up.stderr)
+    );
+    let page = invoke(&["--start-daemon", "inbox"]).output().await.unwrap();
+    assert!(page.status.success());
+    assert!(
+        page.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&page.stderr)
+    );
+    let response: rtk_api::dto::Response<rtk_api::dto::InboxPage> =
+        serde_json::from_slice(&page.stdout).unwrap();
+    assert_eq!(response.operation, rtk_api::OperationId::Inbox);
+    let first = support::completed(response);
+    assert!(first.messages.is_empty());
+    assert!(first.next_cursor.is_none());
+    let bad = invoke(&["--start-daemon", "inbox", "--args", "{}"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!bad.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bad.stdout).unwrap()["reply"]["outcome"],
+        "malformed"
+    );
+}

@@ -880,7 +880,7 @@ async fn run(
         let admission = tokio::spawn(context.clone().run_admission());
         let reminders = tokio::spawn(context.clone().run_reminders());
         let mut signal_result = Ok(());
-        let operator_runtime = context.endpoint()?.clone();
+        let operator_runtime = context.endpoint()?;
         let retention_endpoint = operator_runtime.endpoint().clone();
         let api_result = api
             .run(async {
@@ -940,7 +940,7 @@ async fn run(
             let _ = maintenance.await;
         }
         context.gateway.shutdown().await;
-        context.endpoint()?.stop_monitoring().await;
+        operator_runtime.stop_monitoring().await;
         api_result?;
         signal_result.map_err(Error::from)
     }

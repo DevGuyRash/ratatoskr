@@ -45,7 +45,7 @@ pub struct Cli {
     /// Emit the stable capability-identified response envelope.
     #[arg(long, global = true)]
     pub json: bool,
-    /// Unix socket for the daemon local API.
+    /// Local API socket or Windows named-pipe marker.
     #[arg(long, global = true, env = "RTK_API_SOCKET")]
     pub socket: Option<PathBuf>,
     /// State directory used when a daemon is started by this invocation.
@@ -1507,7 +1507,19 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
             generic(operation, command.as_ref().map_or(&args, |c| c.request().1)).map(Some)
         }
         Command::Inbox { args, command } => {
-            generic(operation, command.as_ref().map_or(&args, |c| c.request().1)).map(Some)
+            let args = command.as_ref().map_or(&args, |c| c.request().1);
+            if args.args.is_some() {
+                generic(operation, args).map(Some)
+            } else {
+                serde_json::to_vec(&InboxRequest {
+                    page: PageRequest::default(),
+                    wait: rtk_types::DurationMs::ZERO,
+                    mentioned: false,
+                    replied_to: false,
+                })
+                .map(|bytes| Some(Invocation::new(operation, bytes)))
+                .map_err(|_| SurfaceError::Malformed)
+            }
         }
         Command::Join { args, command } => {
             generic(operation, command.as_ref().map_or(&args, |c| c.request().1)).map(Some)
