@@ -258,3 +258,44 @@ fn inventory_honors_configured_pg_tools_skip_policy_and_target_directory() {
             .contains("unproven in this build")
     );
 }
+
+#[test]
+fn inventory_uses_the_private_socket_despite_inherited_client_settings() {
+    let target = tempfile::tempdir().unwrap();
+    let socket = target
+        .path()
+        .join(if cfg!(windows) { "a'b c" } else { "a'b\" c" });
+    std::fs::create_dir(&socket).unwrap();
+    let run = |dir: &std::path::Path| {
+        Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .arg("inventory")
+            .env("CARGO_TARGET_DIR", target.path())
+            .env("TMPDIR", dir)
+            .env("TEMP", dir)
+            .env("TMP", dir)
+            .env("PGSERVICE", "missing-inventory-service")
+            .env("PGSERVICEFILE", target.path().join("no-services"))
+            .env("PGHOSTADDR", "invalid-host-address")
+            .env("PGOPTIONS", "--invalid-inventory-option")
+            .output()
+            .unwrap()
+    };
+    let ok = run(&socket);
+    assert!(ok.status.success(), "{ok:?}");
+    let report: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(target.path().join("xtask-supply/inventory.json")).unwrap(),
+    )
+    .unwrap();
+    if report["postgres"].is_null() {
+        assert_eq!(std::env::var("RTK_ALLOW_SKIP_PG").as_deref(), Ok("1"));
+        return;
+    }
+    let bad = target.path().join("a,b");
+    std::fs::create_dir(&bad).unwrap();
+    let rejected = run(&bad);
+    assert!(!rejected.status.success());
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr).contains("cannot contain commas"),
+        "{rejected:?}"
+    );
+}
