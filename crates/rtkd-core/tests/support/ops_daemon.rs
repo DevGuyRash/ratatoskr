@@ -72,6 +72,7 @@ impl Daemon {
             .arg(state)
             .arg("--token-stdin")
             .env_clear()
+            .envs(rtkd_core::process::child_environment())
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());

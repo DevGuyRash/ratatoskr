@@ -9,8 +9,8 @@ use hyper_util::rt::TokioIo;
 use rtk_testkit::TestCa;
 use serde_json::{Value, json};
 use std::{
+    io::Write,
     net::SocketAddr,
-    os::unix::fs::PermissionsExt,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -44,8 +44,10 @@ impl Edge {
             let key = path.join("test-key.pem");
             let cert = path.join("test-cert.pem");
             std::fs::write(&cert, identity.cert_pem()).unwrap();
-            std::fs::write(&key, identity.key_pem()).unwrap();
-            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+            rtk_crypto::private_fs::create(&key)
+                .unwrap()
+                .write_all(identity.key_pem().as_bytes())
+                .unwrap();
             command
                 .args(["--https", "--tls-cert"])
                 .arg(cert)
@@ -58,6 +60,7 @@ impl Edge {
         };
         command
             .env_clear()
+            .envs(rtkd_core::process::child_environment())
             .env("RTK_API_SOCKET", &daemon.socket)
             .env("RTK_API_TOKEN", &daemon.authorization)
             .args([
@@ -498,9 +501,11 @@ async fn local_tool_grant_is_single_use_and_specific_to_the_operation_and_argume
         ("pair", "{}", true, 60, 403),
         ("daemon.status", "{\"other\":true}", true, 60, 403),
     ] {
-        let socket = tokio::net::UnixStream::connect(&daemon.socket)
-            .await
-            .unwrap();
+        let socket = rtk_ipc::connect_stream(&daemon.socket).await.unwrap();
+        assert_eq!(
+            rtk_ipc::peer_credentials(&socket).unwrap().uid,
+            rtk_ipc::current_user_id()
+        );
         let (mut sender, driver) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
             .await
             .unwrap();

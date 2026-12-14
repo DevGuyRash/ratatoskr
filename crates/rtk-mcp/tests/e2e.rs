@@ -1,4 +1,4 @@
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 
 use rtk_api::{LocalClient, dto::Empty, ops};
 use std::{process::Stdio, time::Duration};
@@ -17,7 +17,7 @@ struct Daemon {
 
 impl Daemon {
     async fn start() -> Self {
-        let state = tempfile::tempdir().unwrap();
+        let state = rtk_testkit::private_tempdir().unwrap();
         let mut seed = zeroize::Zeroizing::new([0_u8; 32]);
         rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut *seed);
         let (_, token) = rtkd_core::api::bootstrap_token(seed.clone()).unwrap();
@@ -27,6 +27,7 @@ impl Daemon {
             .arg(state.path())
             .arg("--token-stdin")
             .env_clear()
+            .envs(rtkd_core::process::child_environment())
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -35,7 +36,7 @@ impl Daemon {
             .unwrap();
         child.stdin.take().unwrap().write_all(&*seed).await.unwrap();
         let socket = state.path().join("api/rtkd.sock");
-        let mut client = LocalClient::new(&socket, nix::unistd::geteuid().as_raw());
+        let mut client = LocalClient::new(&socket, rtk_ipc::current_user_id());
         client.set_token(token.authorization_header());
         tokio::time::timeout(Duration::from_secs(180), async {
             loop {
@@ -67,6 +68,7 @@ async fn real_cli_and_mcp_sessions_share_the_daemon_contract() {
     let cli = Command::new(&rtk)
         .args(["--json", "daemon", "status"])
         .env_clear()
+        .envs(rtkd_core::process::child_environment())
         .env("RTK_API_SOCKET", &daemon.socket)
         .env("RTK_API_TOKEN", &daemon.authorization)
         .output()
@@ -84,6 +86,7 @@ async fn real_cli_and_mcp_sessions_share_the_daemon_contract() {
     let mcp = rtk_testkit::bin_path("rtk-mcp", "rtk-mcp");
     let mut process = Command::new(mcp)
         .env_clear()
+        .envs(rtkd_core::process::child_environment())
         .env("RTK_API_SOCKET", &daemon.socket)
         .env("RTK_API_TOKEN", &daemon.authorization)
         .stdin(Stdio::piped())
@@ -156,6 +159,7 @@ async fn real_cli_and_mcp_sessions_share_the_daemon_contract() {
             "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
         ])
         .env_clear()
+        .envs(rtkd_core::process::child_environment())
         .env("RTK_API_SOCKET", &daemon.socket)
         .env("RTK_API_TOKEN", &daemon.authorization)
         .output()

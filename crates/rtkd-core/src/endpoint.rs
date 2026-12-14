@@ -749,6 +749,7 @@ impl EndpointRuntime {
             .arg("--config")
             .arg(directory.join("broker.toml"))
             .env_clear()
+            .envs(crate::process::child_environment())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::inherit())
             .spawn()?;

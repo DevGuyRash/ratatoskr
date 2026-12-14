@@ -41,7 +41,7 @@ workspace = true
 proptest.workspace = true
 hyper = { workspace = true, features = ["client", "http1"] }
 rand_core.workspace = true
-nix = { workspace = true, features = ["user"] }
+rtk-ipc.workspace = true
 rtkd-core.workspace = true
 rtk-testkit.workspace = true
 tempfile.workspace = true

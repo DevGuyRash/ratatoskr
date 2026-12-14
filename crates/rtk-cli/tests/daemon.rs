@@ -107,6 +107,7 @@ async fn directory_search_validates_before_the_first_direct_fetch() {
     ] {
         let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk"))
             .env_clear()
+            .envs(rtkd_core::process::child_environment())
             .env("RTK_API_TOKEN", daemon.authorization.as_str())
             .args(["--json", "--state-dir"])
             .arg(daemon.state.path())
@@ -210,6 +211,7 @@ async fn binary_opens_a_members_locator_against_the_real_daemon() {
         for url in [native, located.url.unwrap()] {
             let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk"))
                 .env_clear()
+                .envs(rtkd_core::process::child_environment())
                 .env("RTK_API_TOKEN", daemon.authorization.as_str())
                 .args(["--json", "--state-dir"])
                 .arg(daemon.state.path())
@@ -260,6 +262,7 @@ async fn bridged_dm_uses_the_source_lock_without_a_separate_target() {
     let solo = daemon.up().await.solo.space;
     let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk"))
         .env_clear()
+        .envs(rtkd_core::process::child_environment())
         .env("RTK_API_TOKEN", daemon.authorization.as_str())
         .args(["--json", "--state-dir"])
         .arg(daemon.state.path())
@@ -284,6 +287,7 @@ async fn binary_sets_a_reminder_the_daemon_fires() {
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk"));
         command
             .env_clear()
+            .envs(rtkd_core::process::child_environment())
             .env("RTK_API_TOKEN", daemon.authorization.as_str())
             .args(["--json", "--state-dir"])
             .arg(daemon.state.path())

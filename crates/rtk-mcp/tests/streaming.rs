@@ -1,18 +1,19 @@
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 
 use serde_json::{Value, json};
 use std::{process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::UnixListener,
     process::Command,
 };
 
 #[tokio::test]
 async fn stdio_watch_delivers_progress_before_the_daemon_ends_the_stream() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = rtk_testkit::private_tempdir().unwrap();
     let path = dir.path().join("api.sock");
-    let listener = UnixListener::bind(&path).unwrap();
+    let listener = rtk_ipc::PeerListener::bind(&path, rtk_ipc::current_user_id())
+        .await
+        .unwrap();
     let response = rtk_cli::reported(
         rtk_api::OperationId::StateWatch,
         rtk_types::Outcome::NotFound,
@@ -44,6 +45,7 @@ async fn stdio_watch_delivers_progress_before_the_daemon_ends_the_stream() {
     });
     let mut process = Command::new(env!("CARGO_BIN_EXE_rtk-mcp"))
         .env_clear()
+        .envs(rtkd_core::process::child_environment())
         .env("RTK_API_SOCKET", path)
         .env("RTK_API_TOKEN", "Bearer test")
         .stdin(Stdio::piped())
@@ -97,9 +99,11 @@ async fn stdio_watch_delivers_progress_before_the_daemon_ends_the_stream() {
 
 #[tokio::test]
 async fn stdio_watch_keeps_received_responses_when_its_call_budget_expires() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = rtk_testkit::private_tempdir().unwrap();
     let path = dir.path().join("api.sock");
-    let listener = UnixListener::bind(&path).unwrap();
+    let listener = rtk_ipc::PeerListener::bind(&path, rtk_ipc::current_user_id())
+        .await
+        .unwrap();
     let first = rtk_cli::reported(
         rtk_api::OperationId::StateWatch,
         rtk_types::Outcome::NotFound,
@@ -123,6 +127,7 @@ async fn stdio_watch_keeps_received_responses_when_its_call_budget_expires() {
     });
     let mut process = Command::new(env!("CARGO_BIN_EXE_rtk-mcp"))
         .env_clear()
+        .envs(rtkd_core::process::child_environment())
         .env("RTK_API_SOCKET", path)
         .env("RTK_API_TOKEN", "Bearer test")
         .stdin(Stdio::piped())
@@ -170,12 +175,14 @@ async fn streamable_http_progress_precedes_completion_and_disconnect_cancels_the
     use rtk_mcp::{McpServer, Network};
     use tokio::net::{TcpListener, TcpStream};
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = rtk_testkit::private_tempdir().unwrap();
     let path = dir.path().join("api.sock");
-    let local = UnixListener::bind(&path).unwrap();
+    let local = rtk_ipc::PeerListener::bind(&path, rtk_ipc::current_user_id())
+        .await
+        .unwrap();
     let server = McpServer::new(Some(rtk_cli::SurfaceClient::new(
         path,
-        nix::unistd::geteuid().as_raw(),
+        rtk_ipc::current_user_id(),
         "Bearer local",
     )));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -268,11 +275,14 @@ async fn streamable_http_progress_precedes_completion_and_disconnect_cancels_the
 
 #[tokio::test]
 async fn cancelling_a_silent_stdio_watch_closes_ipc_and_does_not_block_ping() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = rtk_testkit::private_tempdir().unwrap();
     let path = dir.path().join("api.sock");
-    let listener = UnixListener::bind(&path).unwrap();
+    let listener = rtk_ipc::PeerListener::bind(&path, rtk_ipc::current_user_id())
+        .await
+        .unwrap();
     let mut process = Command::new(env!("CARGO_BIN_EXE_rtk-mcp"))
         .env_clear()
+        .envs(rtkd_core::process::child_environment())
         .env("RTK_API_SOCKET", path)
         .env("RTK_API_TOKEN", "Bearer fixture")
         .stdin(Stdio::piped())

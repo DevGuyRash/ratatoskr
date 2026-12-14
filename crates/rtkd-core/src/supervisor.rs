@@ -620,6 +620,7 @@ mod local {
         command
             .args(role.argv())
             .env_clear()
+            .envs(crate::process::child_environment())
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

@@ -54,6 +54,7 @@ impl Manager {
                     .arg("managed")
                     .arg(state.join("gateway.json"))
                     .env_clear()
+                    .envs(crate::process::child_environment())
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::inherit())
