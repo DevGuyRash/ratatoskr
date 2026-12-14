@@ -12,7 +12,7 @@ use tokio::process::Command;
 
 #[tokio::test]
 async fn curl_and_stock_age_fetch_descriptor_and_deposit_armored_ciphertext() {
-    let mut root_params = rcgen::CertificateParams::new(vec!["dropbox test root".into()]).unwrap();
+    let mut root_params = rcgen::CertificateParams::default();
     root_params
         .distinguished_name
         .push(rcgen::DnType::CommonName, "dropbox test root");
@@ -170,6 +170,9 @@ async fn curl_and_stock_age_fetch_descriptor_and_deposit_armored_ciphertext() {
     let public = PublicLinkUrl::new(origin, id(211)).unwrap();
     let curl = || {
         let mut command = Command::new("curl");
+        // The ephemeral test CA publishes no revocation list for Schannel.
+        #[cfg(windows)]
+        command.arg("--ssl-revoke-best-effort");
         command
             .args([
                 "--http1.1",
