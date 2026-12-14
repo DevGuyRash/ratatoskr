@@ -106,7 +106,12 @@ async fn fetch(env: &Env, address: SocketAddr, links: &[live_links::Made]) {
                         &[],
                     )
                     .await;
-                assert_eq!(response.status, 200);
+                assert_eq!(
+                    response.status,
+                    200,
+                    "W6 link expired at response time: {}",
+                    common::now() >= made.declaration.expiry
+                );
                 assert_eq!(response.body, made.ciphertext);
             }
         })
@@ -567,7 +572,6 @@ async fn w6_webhooks_bridges_links() {
     };
     let workers = Workers::new(limits).unwrap();
     let mirrors = Mirrors::prepare(&pki, &env, &broker, owner, executor).await;
-    let links = make_links(&env, address).await;
     let mut sender = Client::connect(address, &env.ca, &env.org.identity()).await;
     let space = create_space(&mut sender).await;
     let good = env.org.identity();
@@ -577,10 +581,12 @@ async fn w6_webhooks_bridges_links() {
     let healthy =
         ping_scale::Pings::prepare(&broker, space, &good, workers.clone(), after, false).await;
     let failing = ping_scale::Pings::prepare(&broker, space, &bad, workers, after, true).await;
+    let mut idle = probe(&mut sender, space, 1, added).await;
+    // Start the link lifetimes after setup and baseline traffic.
+    let links = make_links(&env, address).await;
     eprintln!(
         "W6 prepared 200 verified pings, 200 notify registrations, 20 mirrors and 20 signed links"
     );
-    let mut idle = probe(&mut sender, space, 1, added).await;
     let good_feed = healthy.attach(&broker, &good).await;
     let bad_feed = failing.attach(&broker, &bad).await;
     let start = Instant::now();
@@ -598,6 +604,10 @@ async fn w6_webhooks_bridges_links() {
     let (mut sender, loaded) = timed.unwrap();
     good_feed.close();
     bad_feed.close();
+    assert!(
+        common::now() < links[0].declaration.expiry,
+        "W6 link expired before the rate-limit probe"
+    );
     check_rate_limit(&env, address, &links[0]).await;
     idle.extend(probe(&mut sender, space, 3, added).await);
     mirrors.author.close().await;
