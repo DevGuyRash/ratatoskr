@@ -371,23 +371,27 @@ proptest! {
 
 #[test]
 fn canonical_rehearsal_does_not_upgrade_implementation_status() {
-    let limited = combination_report([9; 32], 3).unwrap();
-    assert_eq!(
-        limited.manifest.pairs.iter().filter(|p| p.covered).count(),
-        183
-    );
-    assert!(
-        limited
-            .manifest
-            .pairs
-            .iter()
-            .filter(|p| p.first.as_str() == "call.sframe"
-                || p.second.as_str() == "store.postgres.fenced")
-            .all(|p| !p.covered)
-    );
-    let canonical = rtk_harness::canonical_scenario();
-    assert_eq!(
-        canonical.evidence,
-        rtk_types::EvidenceStatus::ImplementedUnproven
-    );
+    support::on_coverage_stack(|| {
+        let limited = combination_report([9; 32], 3)?;
+        assert_eq!(
+            limited.manifest.pairs.iter().filter(|p| p.covered).count(),
+            183
+        );
+        assert!(
+            limited
+                .manifest
+                .pairs
+                .iter()
+                .filter(|p| p.first.as_str() == "call.sframe"
+                    || p.second.as_str() == "store.postgres.fenced")
+                .all(|p| !p.covered)
+        );
+        let canonical = rtk_harness::canonical_scenario();
+        assert_eq!(
+            canonical.evidence,
+            rtk_types::EvidenceStatus::ImplementedUnproven
+        );
+        Ok(())
+    })
+    .unwrap();
 }

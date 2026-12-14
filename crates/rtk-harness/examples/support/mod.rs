@@ -17,20 +17,30 @@ use rtk_harness::{
 use rtk_store_pg::PostgresPrimaryStore;
 use rtk_types::HasOutcome;
 
-type CoverageResult = Result<(CombinationRun, bool), Box<dyn std::error::Error + Send + Sync>>;
+type CoverageResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-pub fn run(hash: [u8; 32], seed: u64) -> CoverageResult {
-    // The native matrix overflows the default MSVC debug test stack. Keep the
-    // larger stack local to this fixture and its standalone evidence exporter.
+pub fn run(hash: [u8; 32], seed: u64) -> CoverageResult<(CombinationRun, bool)> {
+    on_coverage_stack(move || run_native(hash, seed))
+}
+
+// Both the library-only and native matrices exceed the MSVC debug test stack.
+pub fn on_coverage_stack<T: Send + 'static>(
+    work: impl FnOnce() -> CoverageResult<T> + Send + 'static,
+) -> CoverageResult<T> {
     std::thread::Builder::new()
-        .name("coverage".into())
+        .name(
+            std::thread::current()
+                .name()
+                .unwrap_or("coverage")
+                .to_owned(),
+        )
         .stack_size(8 * 1024 * 1024)
-        .spawn(move || run_native(hash, seed))?
+        .spawn(work)?
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
-fn run_native(hash: [u8; 32], seed: u64) -> CoverageResult {
+fn run_native(hash: [u8; 32], seed: u64) -> CoverageResult<(CombinationRun, bool)> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
