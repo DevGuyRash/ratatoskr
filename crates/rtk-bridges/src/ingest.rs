@@ -1040,7 +1040,7 @@ impl TeamsKeys {
 
 /// Only the authenticated custodian IPC driver can construct a connection-authenticated
 /// event. Its caller never supplies a boolean asserting that a session is authenticated.
-#[cfg(all(unix, feature = "custodian-http"))]
+#[cfg(all(any(unix, windows), feature = "custodian-http"))]
 pub(crate) fn connection_event(
     platform: Platform,
     source: &str,
@@ -1177,7 +1177,7 @@ pub(crate) fn connection_event(
     Ok(event)
 }
 
-#[cfg(all(unix, feature = "custodian-http"))]
+#[cfg(all(any(unix, windows), feature = "custodian-http"))]
 pub(crate) fn connection_fresh(created_seconds: i64, now: Timestamp) -> bool {
     // The authenticated live connection supplies attempt freshness. Creation time instead
     // limits replay to the deployment's full E4 retention; delayed legitimate events are
@@ -1193,7 +1193,7 @@ pub(crate) fn connection_fresh(created_seconds: i64, now: Timestamp) -> bool {
         && now < created.saturating_add(rtk_types::defaults::DEDUP_RETENTION)
 }
 
-#[cfg(all(unix, feature = "email"))]
+#[cfg(all(any(unix, windows), feature = "email"))]
 impl Ingest {
     /// Native attachments from the authenticated mailbox, deduplicated by account/UIDVALIDITY/
     /// UID. From and DKIM alone remain bridge-asserted. Signature verification belongs on the
@@ -1347,7 +1347,7 @@ impl Ingest {
     }
 }
 
-#[cfg(all(unix, feature = "sms"))]
+#[cfg(all(any(unix, windows), feature = "sms"))]
 pub(crate) fn twilio_event(source: &str, json: serde_json::Value) -> Result<VerifiedEvent> {
     check_id(source)?;
     let id = id_at(&json, "/data/payload/id")?;

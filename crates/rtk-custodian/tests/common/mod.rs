@@ -875,6 +875,12 @@ impl Fake {
 /// The §4.4 key file in `dir`, created on first use: a custodian's key store that survives the
 /// process, for crash tests. It is locked while open, so only one process holds it at a time.
 pub fn key_file(dir: &std::path::Path) -> Arc<dyn KeyStore> {
+    #[cfg(windows)]
+    let dir = {
+        let private = dir.join("keystore");
+        rtk_crypto::private_fs::directory(&private).unwrap();
+        private
+    };
     let path = dir.join("custodian.key");
     let passphrase = rtk_crypto::Passphrase::new("a long and private passphrase for tests".into());
     let machine = rtk_crypto::MachineId::from_bytes(b"custodian-tests".to_vec());

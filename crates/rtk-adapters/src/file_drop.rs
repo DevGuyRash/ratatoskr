@@ -1,6 +1,7 @@
 //! Tier F's sidecar-owned, write-protected file drop.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::File;
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -48,10 +49,14 @@ pub struct DropWritten {
 /// A sidecar-owned directory. Use 0750 with an agent read group and a separate agent UID;
 /// files are created 0600, then published 0440. Same-UID agents are outside this boundary:
 /// they can chmod or delete files. Ancestors must be trusted and not writable by other users
-/// (a root-owned sticky temporary directory is permitted). Non-Unix builds fail closed.
+/// (a root-owned sticky temporary directory is permitted). On Windows the
+/// sidecar pins the directory chain and requires an owner-only DACL. An
+/// agent running as the same account is outside this isolation boundary.
 #[derive(Debug)]
 pub struct FileDrop {
     root: PathBuf,
+    #[cfg(windows)]
+    _pins: Vec<File>,
 }
 
 impl FileDrop {
@@ -66,25 +71,36 @@ impl FileDrop {
             return Err(AdapterError::PermissionDenied);
         }
         let parent = fs::canonicalize(root.parent().ok_or(AdapterError::PermissionDenied)?)?;
+        #[cfg(not(windows))]
         ensure_ancestors_protected(&parent)?;
+        #[cfg(windows)]
+        let mut pins = pin_ancestors(&parent)?;
         // Keep the resolved parent for later I/O, so changing an accepted ancestor alias cannot
         // redirect an open inbox. The final component still must not be a symlink.
         let root = parent.join(root.file_name().ok_or(AdapterError::PermissionDenied)?);
         match fs::symlink_metadata(&root) {
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let mut builder = fs::DirBuilder::new();
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::DirBuilderExt;
-                    builder.mode(0o700);
+                    fs::DirBuilder::new().mode(0o700).create(&root)?;
                 }
-                builder.create(&root)?;
+                #[cfg(windows)]
+                rtk_crypto::private_fs::directory(&root)?;
+                #[cfg(not(any(unix, windows)))]
+                fs::create_dir(&root)?;
             }
             Err(error) => return Err(error.into()),
         }
+        #[cfg(windows)]
+        pins.push(pin_directory(&root)?);
         ensure_directory_protected(&root)?;
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            #[cfg(windows)]
+            _pins: pins,
+        })
     }
 
     /// The sidecar-owned directory.
@@ -108,6 +124,8 @@ impl FileDrop {
     ) -> Result<DropWritten, AdapterError> {
         ensure_directory_protected(&self.root)?;
         // Serialize cooperating sidecar writers, including separately opened instances.
+        #[cfg(windows)]
+        let _lock = writer_lock(&self.root)?;
         #[cfg(unix)]
         let directory =
             nix::fcntl::Flock::lock(File::open(&self.root)?, nix::fcntl::FlockArg::LockExclusive)
@@ -164,6 +182,8 @@ impl FileDrop {
         let mut temporary = tempfile::Builder::new()
             .prefix(".rtk-drop-")
             .tempfile_in(&self.root)?;
+        #[cfg(windows)]
+        rtk_crypto::private_fs::check_file(temporary.as_file())?;
         temporary.write_all(&framed)?;
         #[cfg(unix)]
         {
@@ -193,6 +213,8 @@ impl FileDrop {
     /// Repeating a retirement is a no-op. Space is available for later deliveries immediately.
     pub fn remove(&self, message: &MessageRef) -> Result<bool, AdapterError> {
         ensure_directory_protected(&self.root)?;
+        #[cfg(windows)]
+        let _lock = writer_lock(&self.root)?;
         #[cfg(unix)]
         let directory =
             nix::fcntl::Flock::lock(File::open(&self.root)?, nix::fcntl::FlockArg::LockExclusive)
@@ -283,6 +305,10 @@ impl FileDrop {
         let mut bytes = incoming;
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
+            #[cfg(windows)]
+            if entry.file_name() == LOCK {
+                continue;
+            }
             count += 1;
             bytes = bytes.saturating_add(entry.metadata()?.len());
             if count >= MAX_FILES || bytes > MAX_QUEUE_BYTES {
@@ -324,13 +350,66 @@ fn ensure_directory_protected(root: &Path) -> Result<(), AdapterError> {
         }
         ensure_ancestors_protected(root.parent().ok_or(AdapterError::PermissionDenied)?)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        rtk_crypto::private_fs::check_directory(root).map_err(|_| AdapterError::PermissionDenied)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = root;
         Err(AdapterError::CapabilityAbsent("file-drop OS isolation"))
     }
 }
 
+#[cfg(windows)]
+const LOCK: &str = ".rtk-inbox-lock";
+
+#[cfg(windows)]
+fn writer_lock(root: &Path) -> Result<File, AdapterError> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(root.join(LOCK))?;
+    rtk_crypto::private_fs::check_file(&file)?;
+    file.lock()?;
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn pin_directory(path: &Path) -> Result<File, AdapterError> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    // Omit FILE_SHARE_DELETE so an earlier ancestor cannot be swapped while
+    // opening a later one or while this sidecar holds an inbox.
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(AdapterError::PermissionDenied);
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn pin_ancestors(path: &Path) -> Result<Vec<File>, AdapterError> {
+    let mut parents = path.ancestors().collect::<Vec<_>>();
+    // The root of a volume has no parent directory entry to protect.
+    parents.pop();
+    parents.into_iter().rev().map(pin_directory).collect()
+}
+
+#[cfg(not(windows))]
 fn ensure_ancestors_protected(path: &Path) -> Result<(), AdapterError> {
     #[cfg(unix)]
     {

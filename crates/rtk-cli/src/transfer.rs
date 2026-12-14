@@ -183,12 +183,21 @@ pub async fn export(
     let transfers: Vec<CompletedTransfer> =
         serde_json::from_value(result.clone()).map_err(|_| Outcome::Malformed)?;
     let mut written = Vec::new();
+    let mut created = false;
     let saved = async {
-        let mut dir = tokio::fs::DirBuilder::new();
         #[cfg(unix)]
-        dir.mode(0o700);
-        dir.create(directory)
+        tokio::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(directory)
             .await
+            .map_err(|_| Outcome::TargetUnavailable)?;
+        #[cfg(windows)]
+        tokio::fs::create_dir(directory)
+            .await
+            .map_err(|_| Outcome::TargetUnavailable)?;
+        created = true;
+        #[cfg(windows)]
+        rtk_crypto::private_fs::restrict_empty_directory(directory)
             .map_err(|_| Outcome::TargetUnavailable)?;
         for (index, transfer) in transfers.iter().enumerate() {
             let path = directory.join(format!("{:06}.rtk", index + 1));
@@ -209,7 +218,7 @@ pub async fn export(
         Ok(())
     }
     .await;
-    if saved.is_err() && !written.is_empty() {
+    if saved.is_err() && created {
         for path in written {
             let _ = tokio::fs::remove_file(path).await;
         }

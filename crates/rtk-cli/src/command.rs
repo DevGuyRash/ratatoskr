@@ -1140,16 +1140,7 @@ fn install_native_kt_trust(state: &Path, source: &Path) -> Result<(), Outcome> {
         other => other,
     })?;
     let bytes = rtk_codec::to_vec(&pins).map_err(|_| Outcome::Malformed)?;
-    let mut directory = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        directory.mode(0o700);
-    }
-    directory
-        .recursive(true)
-        .create(state)
-        .map_err(|_| Outcome::Failed)?;
+    rtk_ipc::ensure_secure_socket_dir(state).map_err(|_| Outcome::Failed)?;
     let path = state.join("kt-trust.rce");
     let mut pending = tempfile::NamedTempFile::new_in(state).map_err(|_| Outcome::Failed)?;
     pending.write_all(&bytes).map_err(|_| Outcome::Failed)?;
@@ -1461,11 +1452,19 @@ fn render_snapshot(snapshot: &rtk_links::snapshot::Snapshot) -> Vec<u8> {
 fn secret_put_invocation(args: &SecretPutArgs) -> Result<Invocation, SurfaceError> {
     let metadata = json_arguments(args.metadata.as_deref())?;
     let raw: Value = serde_json::from_slice(&metadata).map_err(|_| SurfaceError::Malformed)?;
-    let request: SecretPutRequest = if raw.get("metadata").is_some() {
+    use std::io::IsTerminal;
+    let mut request: SecretPutRequest = if raw.get("metadata").is_some() {
         serde_json::from_value(raw).map_err(|_| SurfaceError::Malformed)?
     } else {
         serde_json::from_value(serde_json::json!({ "metadata": raw }))
             .map_err(|_| SurfaceError::Malformed)?
+    };
+    request.source = if args.value_file.is_some() {
+        SecretInputSource::File
+    } else if io::stdin().is_terminal() {
+        SecretInputSource::Terminal
+    } else {
+        SecretInputSource::Stdin
     };
     let expected_len =
         usize::try_from(request.metadata.value_len).map_err(|_| SurfaceError::Malformed)?;
@@ -2135,20 +2134,25 @@ async fn stream_secret_plan(
         return stream_secret_plan_to(value, plan, &token, &trusted_socket, custodian_uid).await;
     }
     use std::io::Read;
+    #[cfg(unix)]
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let trusted_socket = PathBuf::from(&plan.custodian_socket);
     let token_path = trusted_socket.with_extension("token");
+    #[cfg(windows)]
+    let file =
+        rtk_crypto::private_fs::open(&token_path).map_err(|_| SurfaceError::Authentication)?;
+    #[cfg(unix)]
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(nix::libc::O_NOFOLLOW)
         .open(&token_path)
         .map_err(|_| SurfaceError::Authentication)?;
     let metadata = file.metadata().map_err(|_| SurfaceError::Authentication)?;
-    if metadata.uid() != nix::unistd::geteuid().as_raw()
-        || metadata.mode() & 0o777 != 0o600
-        || !metadata.is_file()
-        || metadata.len() > 4096
-    {
+    #[cfg(unix)]
+    if metadata.uid() != nix::unistd::geteuid().as_raw() || metadata.mode() & 0o777 != 0o600 {
+        return Err(SurfaceError::Authentication);
+    }
+    if !metadata.is_file() || metadata.len() > 4096 {
         return Err(SurfaceError::Authentication);
     }
     let mut token = Zeroizing::new(String::new());
@@ -2177,7 +2181,7 @@ async fn stream_secret_plan_to(
         if Path::new(&plan.custodian_socket) != trusted_socket {
             return Err(SurfaceError::Authentication);
         }
-        let socket = tokio::net::UnixStream::connect(trusted_socket)
+        let socket = rtk_ipc::connect_stream(trusted_socket)
             .await
             .map_err(|_| SurfaceError::TargetUnavailable)?;
         let peer = rtk_ipc::peer_credentials(&socket).map_err(|_| SurfaceError::Authentication)?;
@@ -2534,7 +2538,7 @@ where
             match daemon_state_for_socket(&socket, cli.state_dir.as_deref(), explicit_socket) {
                 Ok(state) => state,
                 Err(error) => {
-                    let value = reported(operation, error.outcome(), Some("daemon startup"));
+                    let value = reported(operation, error.outcome(), Some(&error.to_string()));
                     emit_line(render(&value, cli.json));
                     return response_exit_code(&value);
                 }
@@ -2546,7 +2550,7 @@ where
                 client
             }
             Err(error) => {
-                let value = reported(operation, error.outcome(), Some("daemon startup"));
+                let value = reported(operation, error.outcome(), Some(&error.to_string()));
                 emit_line(render(&value, cli.json));
                 return response_exit_code(&value);
             }

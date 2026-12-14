@@ -1,5 +1,5 @@
 //! Privilege-separated authority and witness services (PRD §4.2, §4.11, §7.6, §17.5).
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 
 mod authority;
 pub use authority::bridge;

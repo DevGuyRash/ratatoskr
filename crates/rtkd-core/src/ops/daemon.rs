@@ -97,6 +97,11 @@ pub(super) async fn dispatch(
             status(operation, &context).await
         }
         (OperationId::Install, Request::Install(input)) => {
+            if input.system && !cfg!(target_os = "linux") {
+                return Err(Error::absent(
+                    "system service installation on this platform",
+                ));
+            }
             let executable = std::env::current_exe()?;
             let bytes = match tokio::fs::read(context.state_dir.join("distribution.rce")).await {
                 Ok(bytes) => bytes,
@@ -146,7 +151,7 @@ pub(super) async fn dispatch(
                 let directory = context.state_dir.join("bin");
                 tokio::task::spawn_blocking(move || -> Result<()> {
                     rtk_ipc::ensure_secure_socket_dir(&directory)?;
-                    let target = directory.join("rtkd");
+                    let target = directory.join(format!("rtkd{}", std::env::consts::EXE_SUFFIX));
                     let source = source_bytes;
                     if target.try_exists()? {
                         if std::fs::symlink_metadata(&target)?.file_type().is_symlink()
@@ -159,9 +164,11 @@ pub(super) async fn dispatch(
                         return Ok(());
                     }
                     use std::io::Write;
+                    #[cfg(unix)]
                     use std::os::unix::fs::PermissionsExt;
                     let mut staged = tempfile::NamedTempFile::new_in(&directory)?;
                     staged.write_all(&source)?;
+                    #[cfg(unix)]
                     staged
                         .as_file()
                         .set_permissions(std::fs::Permissions::from_mode(0o700))?;
@@ -169,7 +176,7 @@ pub(super) async fn dispatch(
                     staged
                         .persist_noclobber(&target)
                         .map_err(|error| Error::from(error.error))?;
-                    std::fs::File::open(directory)?.sync_all()?;
+                    rtk_crypto::private_fs::sync_directory(directory)?;
                     Ok(())
                 })
                 .await

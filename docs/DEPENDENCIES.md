@@ -892,3 +892,11 @@ The C ABI reuses the workspace's `serde`/`serde_json` for a closed, size-bounded
 - **Alternatives considered:** Literal numeric flags obscure which impersonation level, I/O mode and retry condition apply.
 - **Attack surface:** The IPC crate imports constants only. No direct foreign function calls.
 - **Features:** `Win32_Foundation` and `Win32_Storage_FileSystem` on Windows, with defaults disabled.
+
+### `windows-registry`
+
+- **Version · license:** 0.6.1 · MIT OR Apache-2.0, already locked.
+- **Why:** Read the Windows installation identifier used to bind the encrypted key file to the machine.
+- **Alternatives considered:** Host names can change or recur on another device. Invoking a command-line utility introduces output parsing and a child process.
+- **Attack surface:** Read-only registry access to the local installation identifier. A missing identifier prevents enrollment. The identifier is not a credential.
+- **Features:** `std` on Windows. Defaults disabled.

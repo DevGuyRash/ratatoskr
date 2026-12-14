@@ -46,6 +46,8 @@ pub async fn verifier_declaration(
     {
         return Err(Error::malformed("verifier declaration"));
     }
+    #[cfg(windows)]
+    rtk_ipc::ensure_secure_socket_dir(state)?;
     let directory = state.join("authority/verifier");
     crate::custody::pool()?
         .submit(move || -> Result<_> {

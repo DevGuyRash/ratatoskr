@@ -1238,6 +1238,13 @@
           "enforcement": {
             "$ref": "#/components/schemas/EnforcementClass"
           },
+          "s2_guidance": {
+            "description": "Platform guidance for a user installation that cannot provide S2 custody.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "unavailable": {
             "items": {
               "$ref": "#/components/schemas/CapabilityId"
@@ -15155,6 +15162,15 @@
         ],
         "type": "object"
       },
+      "SecretInputSource": {
+        "description": "Where the creator read an imported value. No file name or content travels on this API.",
+        "enum": [
+          "stdin",
+          "terminal",
+          "file"
+        ],
+        "type": "string"
+      },
       "SecretKind": {
         "enum": [
           "token",
@@ -15508,6 +15524,9 @@
         "properties": {
           "metadata": {
             "$ref": "#/components/schemas/SecretMetadataInput"
+          },
+          "source": {
+            "$ref": "#/components/schemas/SecretInputSource"
           }
         },
         "required": [

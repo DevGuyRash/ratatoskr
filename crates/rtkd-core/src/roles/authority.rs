@@ -117,6 +117,8 @@ fn seeds(keys: &FileKeyStore, namespace: &str) -> Result<Seeds> {
 /// Provision this service's encrypted key store and return only public material for the org to
 /// certify. The identity-authority signing key never leaves the store.
 pub async fn authority_public_keys(state: &Path, namespace: &str) -> Result<AuthorityPublicKeys> {
+    #[cfg(windows)]
+    rtk_ipc::ensure_secure_socket_dir(state)?;
     let directory = state.join("authority");
     let namespace = namespace.to_owned();
     crate::custody::pool()?

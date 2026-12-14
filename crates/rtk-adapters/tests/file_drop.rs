@@ -7,9 +7,16 @@ use rtk_types::{DeviceId, SecretHandle, SecretHandleId, SecretKind, Timestamp, W
 use rtk_wake::NotificationFlags;
 use std::fs;
 
+fn inbox_directory() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(windows)]
+    rtk_crypto::private_fs::restrict_empty_directory(dir.path()).unwrap();
+    dir
+}
+
 #[test]
 fn only_dispatchable_content_and_local_flags_are_written() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = inbox_directory();
     let drop = FileDrop::open(dir.path().join("inbox")).unwrap();
     let message = common::text("hello\nworld", WakeLevel::None);
     let flags = NotificationFlags {
@@ -30,7 +37,7 @@ fn only_dispatchable_content_and_local_flags_are_written() {
 
 #[test]
 fn secret_file_bytes_contain_only_the_handle() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = inbox_directory();
     let drop = FileDrop::open(dir.path().join("inbox")).unwrap();
     let secret = SecretPayload {
         handle: SecretHandle::new(
@@ -78,7 +85,7 @@ fn secret_file_bytes_contain_only_the_handle() {
 #[test]
 fn sidecar_ownership_read_group_and_ancestors_are_checked() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
-    let dir = tempfile::tempdir().unwrap();
+    let dir = inbox_directory();
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o750)).unwrap();
     let drop = FileDrop::open(dir.path()).unwrap();
     let written = drop
@@ -123,7 +130,7 @@ fn sidecar_ownership_read_group_and_ancestors_are_checked() {
 #[test]
 fn reads_are_bounded_and_reject_non_regular_files() {
     use rtk_adapters::AdapterError;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = inbox_directory();
     assert!(FileDrop::read(dir.path()).is_err());
     let path = dir.path().join("huge");
     fs::File::create(&path).unwrap().set_len(1 << 32).unwrap();
@@ -146,7 +153,7 @@ fn reads_are_bounded_and_reject_non_regular_files() {
 #[test]
 fn duplicate_conflicts_stale_temps_and_capacity_fail_safely() {
     use rtk_types::{HasOutcome, Outcome};
-    let dir = tempfile::tempdir().unwrap();
+    let dir = inbox_directory();
     let drop = FileDrop::open(dir.path()).unwrap();
     let message = common::text("hello", WakeLevel::None);
     fs::write(dir.path().join(".old.msg.tmp"), b"stale").unwrap();
@@ -189,7 +196,7 @@ fn arbitrary_frames_are_bounded_and_never_panic() {
 
 #[test]
 fn crash_temporary_files_do_not_permanently_fill_the_queue() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = inbox_directory();
     let drop = FileDrop::open(dir.path()).unwrap();
     for n in 0..256 {
         fs::write(dir.path().join(format!(".rtk-drop-crashed-{n}")), b"orphan").unwrap();
@@ -199,12 +206,22 @@ fn crash_temporary_files_do_not_permanently_fill_the_queue() {
         NotificationFlags::default(),
     );
     assert!(result.is_ok());
-    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    let entries = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    assert!(entries.contains(&result.unwrap().path));
+    assert!(!entries.iter().any(|path| {
+        path.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(".rtk-drop-")
+    }));
 }
 
 #[test]
 fn retiring_a_copy_deletes_flags_and_returns_queue_capacity() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = inbox_directory();
     let drop = FileDrop::open(dir.path()).unwrap();
     let message = common::text("retire me", WakeLevel::None);
     let written = drop
@@ -238,7 +255,7 @@ fn retiring_a_copy_deletes_flags_and_returns_queue_capacity() {
 fn domain_control_and_opaque_records_never_reach_model_outputs() {
     use rtk_proto::ControlPayload;
     use rtk_types::{HasOutcome, Outcome};
-    let dir = tempfile::tempdir().unwrap();
+    let dir = inbox_directory();
     let drop = FileDrop::open(dir.path()).unwrap();
     for payload in [
         Payload::Control(ControlPayload::Domain {
@@ -270,7 +287,7 @@ fn domain_control_and_opaque_records_never_reach_model_outputs() {
 fn structured_prose_kinds_reach_files_and_quoted_terminal_frames() {
     use rtk_proto::{DefectReport, NoticePayload, ProgressPayload, Severity};
     use rtk_types::RequestId;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = inbox_directory();
     let drop = FileDrop::open(dir.path()).unwrap();
     let payloads = [
         (
@@ -324,7 +341,7 @@ fn structured_prose_kinds_reach_files_and_quoted_terminal_frames() {
 #[test]
 fn retargeting_an_ancestor_alias_does_not_move_the_open_inbox() {
     use std::os::unix::fs::symlink;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = inbox_directory();
     let first = dir.path().join("first");
     let other = dir.path().join("other");
     fs::create_dir(&first).unwrap();
@@ -346,4 +363,35 @@ fn retargeting_an_ancestor_alias_does_not_move_the_open_inbox() {
         first.join("inbox").canonicalize().unwrap()
     );
     assert_eq!(fs::read_dir(other.join("inbox")).unwrap().count(), 0);
+}
+
+#[test]
+fn concurrent_writers_do_not_lose_each_others_files() {
+    let dir = inbox_directory();
+    let inbox = dir.path().join("inbox");
+    FileDrop::open(&inbox).unwrap();
+    let start = std::sync::Barrier::new(3);
+    std::thread::scope(|scope| {
+        for writer in 0..3 {
+            let start = &start;
+            let inbox = &inbox;
+            scope.spawn(move || {
+                let sink = FileDrop::open(inbox).unwrap();
+                start.wait();
+                for item in 0..8 {
+                    let text = format!("writer {writer} item {item}");
+                    let message = common::dispatch_at(
+                        Payload::Text(rtk_proto::TextPayload {
+                            text: text.clone(),
+                            supersedes: None,
+                        }),
+                        WakeLevel::None,
+                        1 + writer * 8 + item,
+                    );
+                    let written = sink.write(&message, NotificationFlags::default()).unwrap();
+                    assert_eq!(FileDrop::read(&written.path).unwrap().text, text);
+                }
+            });
+        }
+    });
 }

@@ -1,6 +1,6 @@
 //! Local API dispatch (§17.5). Validate the operation before applying caller policy or
 //! routing to a domain handler. Streaming reads reuse the API server's change feed.
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 
 use crate::api::ApiCaller;
 use crate::{Error, Result, config::ConfigStore, endpoint::EndpointRuntime};

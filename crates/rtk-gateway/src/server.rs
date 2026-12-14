@@ -879,6 +879,7 @@ mod tests {
         assert!(!retryable_accept(&std::io::Error::from(
             ErrorKind::InvalidInput
         )));
+        #[cfg(unix)]
         for errno in [
             nix::errno::Errno::EPROTO,
             nix::errno::Errno::EMFILE,
@@ -890,6 +891,7 @@ mod tests {
                 errno as i32
             )));
         }
+        #[cfg(unix)]
         for errno in [
             nix::errno::Errno::EBADF,
             nix::errno::Errno::EINVAL,

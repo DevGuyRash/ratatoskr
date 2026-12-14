@@ -83,6 +83,7 @@ pub(super) fn projections(
         output.matches(&text).count() == 4 && canary.scan(output.as_bytes()).is_ok(),
     ));
     let meta = SecretPutRequest {
+        source: Default::default(),
         metadata: SecretMetadataInput {
             space: space(),
             display_name: "fixture".into(),

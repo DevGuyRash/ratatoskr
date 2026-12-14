@@ -1,4 +1,4 @@
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 use rtk_api::{LocalClient, Operation, dto::*, ops};
 use rtk_types::{DurationMs, Generation, Outcome, PrincipalId};
 use rtkd_core::{
@@ -63,7 +63,7 @@ pub(crate) struct Api {
 }
 impl Api {
     async fn start() -> Self {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = rtk_testkit::private_tempdir().unwrap();
         let runtime = Arc::new(EndpointRuntime::open(directory.path()).await.unwrap());
         Self::with_runtime(directory, runtime).await
     }
@@ -89,6 +89,7 @@ impl Api {
                 controller: rtk_types::ControllerSeparation::Cc3,
                 delegate: rtk_types::DelegateClass::D2,
                 basis: ClassBasis::Declared,
+                s2_guidance: None,
                 unavailable: vec![],
             },
             running: vec![DaemonRole::Endpoint],
@@ -107,7 +108,7 @@ impl Api {
         let socket = directory.path().join("api.sock");
         let server = LocalApi::bind(
             &socket,
-            nix::unistd::geteuid().as_raw(),
+            rtk_ipc::current_user_id(),
             tokens,
             Arc::new(Executor(context.clone())),
             &Default::default(),
@@ -117,7 +118,7 @@ impl Api {
         let stop = CancellationToken::new();
         let cancel = stop.clone();
         let task = tokio::spawn(async move { server.run(cancel.cancelled()).await });
-        let mut client = LocalClient::new(&socket, nix::unistd::geteuid().as_raw());
+        let mut client = LocalClient::new(&socket, rtk_ipc::current_user_id());
         client.set_token(token.authorization_header());
         Self {
             directory,
@@ -168,17 +169,15 @@ fn proposal<T: std::fmt::Debug>(response: Response<T>) -> rtk_types::ProposalId 
 async fn per_agent_tokens_select_the_calling_identity_and_revocation_closes_admission() {
     let api = Api::start().await;
     let socket = api.directory.path().join("api.sock");
-    let first =
-        rtkd_core::api::mint_local_agent(&socket, nix::unistd::geteuid().as_raw(), &api.header)
-            .await
-            .unwrap();
-    let second =
-        rtkd_core::api::mint_local_agent(&socket, nix::unistd::geteuid().as_raw(), &api.header)
-            .await
-            .unwrap();
+    let first = rtkd_core::api::mint_local_agent(&socket, rtk_ipc::current_user_id(), &api.header)
+        .await
+        .unwrap();
+    let second = rtkd_core::api::mint_local_agent(&socket, rtk_ipc::current_user_id(), &api.header)
+        .await
+        .unwrap();
     assert_ne!(first.principal, second.principal);
     assert_ne!(first.principal, api.runtime.principal());
-    let mut first_client = LocalClient::new(&socket, nix::unistd::geteuid().as_raw());
+    let mut first_client = LocalClient::new(&socket, rtk_ipc::current_user_id());
     first_client.set_token(
         rtk_ipc::BearerToken::from_authorization(zeroize::Zeroizing::new(
             first.authorization.as_str().to_owned(),
@@ -234,18 +233,14 @@ async fn per_agent_tokens_select_the_calling_identity_and_revocation_closes_admi
         Outcome::NotFound,
     );
     assert!(
-        rtkd_core::api::mint_local_agent(
-            &socket,
-            nix::unistd::geteuid().as_raw(),
-            &first.authorization
-        )
-        .await
-        .is_err()
+        rtkd_core::api::mint_local_agent(&socket, rtk_ipc::current_user_id(), &first.authorization)
+            .await
+            .is_err()
     );
     assert!(
         rtkd_core::api::revoke_local_agent(
             &socket,
-            nix::unistd::geteuid().as_raw(),
+            rtk_ipc::current_user_id(),
             &first.authorization,
             second.principal
         )
@@ -254,7 +249,7 @@ async fn per_agent_tokens_select_the_calling_identity_and_revocation_closes_admi
     );
     rtkd_core::api::revoke_local_agent(
         &socket,
-        nix::unistd::geteuid().as_raw(),
+        rtk_ipc::current_user_id(),
         &api.header,
         first.principal,
     )
@@ -273,7 +268,7 @@ async fn per_agent_tokens_select_the_calling_identity_and_revocation_closes_admi
             .await
             .is_err()
     );
-    let mut second_client = LocalClient::new(&socket, nix::unistd::geteuid().as_raw());
+    let mut second_client = LocalClient::new(&socket, rtk_ipc::current_user_id());
     second_client.set_token(second.authorization);
     assert_eq!(
         complete(
@@ -1046,7 +1041,7 @@ async fn forks_execute_at_the_same_label_and_consume_approval_when_the_label_wea
 
     // Frontend provenance follows nested message references and unfiltered space listings.
     let caller = ApiCaller {
-        uid: nix::unistd::geteuid().as_raw(),
+        uid: rtk_ipc::current_user_id(),
         token: alice
             .context
             .tokens
@@ -1241,7 +1236,7 @@ pub(crate) async fn member_pair_with_sibling(sibling: bool) -> (Api, Api, Ordere
     };
     use rtk_types::{DurationMs, Generation};
     let alice = Api::start().await;
-    let directory = tempfile::tempdir().unwrap();
+    let directory = rtk_testkit::private_tempdir().unwrap();
     rtk_ipc::ensure_secure_socket_dir(directory.path().join("endpoint")).unwrap();
     rtk_ipc::ensure_secure_socket_dir(directory.path().join("broker")).unwrap();
     for file in [

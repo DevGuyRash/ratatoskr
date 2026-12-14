@@ -64,3 +64,16 @@ pub use port::free_port;
 pub use sink::{Delivery, Reply, WebhookSink};
 pub use time::{assert_pending, with_paused_time};
 pub use tls::{ServerCert, TestCa};
+
+/// Private per-test state for fixtures that store identity or service keys (§4.4).
+pub fn private_tempdir() -> std::io::Result<tempfile::TempDir> {
+    let dir = tempfile::tempdir()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(windows)]
+    rtk_crypto::private_fs::restrict_empty_directory(dir.path())?;
+    Ok(dir)
+}

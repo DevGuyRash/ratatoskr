@@ -56,14 +56,24 @@ async fn clustered_devices(env: Env) {
 
     let orphan = env.org.identity();
     let mut old = Client::connect(a.addr, &env.ca, &orphan).await;
+    #[cfg(unix)]
     a.signal("STOP");
-    // A silent/unreachable owner is not a positive clone observation. Its lease can expire;
-    // once the process resumes, the shared ownership fence closes the old session.
+    #[cfg(windows)]
+    a.kill();
+    // A silent/unreachable owner is not a positive clone observation.
     let mut replacement = Client::connect(b.addr, &env.ca, &orphan).await;
-    a.signal("CONT");
-    assert_eq!(old.ended(WAIT).await, Some(Some(Outcome::TimedOut)));
+    #[cfg(unix)]
+    {
+        a.signal("CONT");
+        assert_eq!(old.ended(WAIT).await, Some(Some(Outcome::TimedOut)));
+    }
+    #[cfg(windows)]
+    assert!(old.ended(WAIT).await.is_some());
     create_space(&mut replacement).await;
     replacement.close().await;
+    #[cfg(windows)]
+    a.exit().await;
+    #[cfg(unix)]
     a.stop().await;
     b.stop().await;
 }
@@ -98,7 +108,7 @@ async fn three_brokers_move_the_lease_when_its_holder_dies() {
     let space = create_space(&mut alice).await;
     let before = send_text(&mut alice, space, 0, b"from the holder").await;
     alice.abort();
-    holder.signal("KILL");
+    holder.kill();
     holder.exit().await;
     let killed = tokio::time::Instant::now();
 

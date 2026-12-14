@@ -4,9 +4,11 @@ use std::fs;
 #[cfg(unix)]
 use std::path::Path;
 
+#[cfg(not(windows))]
+use rtk_crypto::Passphrase;
 use rtk_crypto::{
     Argon2Params, FileKeyStore, KeyClass, KeyStore, KeyStoreError, MachineId, MachineKey,
-    MemoryKeyStore, Passphrase, SeededRng, SigningKey, Unlock,
+    MemoryKeyStore, SeededRng, SigningKey, Unlock,
 };
 #[cfg(unix)]
 use rtk_crypto::{X25519Secret, rand_core::RngCore};
@@ -418,7 +420,7 @@ fn the_memory_store_behaves_like_a_key_store() {
     assert!(store.signing_key("session").unwrap().is_none());
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 #[test]
 fn unsupported_private_files_refuse_before_creating_or_altering_any_files() {
     fn absent<T>(result: Result<T, KeyStoreError>) {
@@ -455,4 +457,91 @@ fn unsupported_private_files_refuse_before_creating_or_altering_any_files() {
             assert_eq!(fs::read(&path).unwrap(), b"existing file");
         }
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_owner_only_directory_keeps_encrypted_keys_bound_to_the_machine() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("private");
+    rtk_crypto::private_fs::directory(&root).unwrap();
+    rtk_crypto::private_fs::directory(&root).unwrap();
+    let key_file = root.join("identity.key");
+    let wrap_file = root.join("machine.key");
+    let machine = machine("first");
+    let wrap = MachineKey::load_or_create(&wrap_file).unwrap();
+    let store =
+        FileKeyStore::create(&key_file, Unlock::MachineKey(&wrap), AT_BOUND, &machine).unwrap();
+    let mut rng = SeededRng::from_u64(91);
+    let key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let expected = key.verifying_key();
+    store.put_signing_key("device", &key).unwrap();
+    drop(store);
+    let wrap = MachineKey::load_or_create(&wrap_file).unwrap();
+    let reopened = FileKeyStore::open(&key_file, Unlock::MachineKey(&wrap), &machine).unwrap();
+    assert_eq!(
+        reopened
+            .signing_key("device")
+            .unwrap()
+            .unwrap()
+            .verifying_key(),
+        expected
+    );
+    drop(reopened);
+    assert!(matches!(
+        FileKeyStore::open(
+            &key_file,
+            Unlock::MachineKey(&wrap),
+            &MachineId::from_bytes(b"second".to_vec())
+        ),
+        Err(KeyStoreError::MachineBindingMismatch)
+    ));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_existing_directory_without_inheritable_owner_permissions_is_refused() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_permissions::{
+        LocalBox, SecurityDescriptor,
+        constants::{SeObjectType, SecurityInformation},
+        utilities::current_process_sid,
+        wrappers::{ConvertSidToStringSid, SetSecurityInfo},
+    };
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, WRITE_DAC};
+    let root = tempfile::tempdir().unwrap();
+    let mut directory = fs::OpenOptions::new()
+        .access_mode(WRITE_DAC)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(root.path())
+        .unwrap();
+    let sid = ConvertSidToStringSid(&current_process_sid().unwrap())
+        .unwrap()
+        .into_string()
+        .unwrap();
+    // This directory is private but deliberately does not pass the ACL to new files.
+    let policy: LocalBox<SecurityDescriptor> = format!("D:P(A;;FA;;;{sid})").parse().unwrap();
+    SetSecurityInfo(
+        &mut directory,
+        SeObjectType::SE_FILE_OBJECT,
+        SecurityInformation::Dacl | SecurityInformation::ProtectedDacl,
+        None,
+        None,
+        policy.dacl(),
+        None,
+    )
+    .unwrap();
+    drop(directory);
+    let file = root.path().join("machine.key");
+    assert_eq!(
+        rtk_crypto::private_fs::directory(root.path())
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    let Err(error) = MachineKey::load_or_create(&file) else {
+        panic!("unprotected file created")
+    };
+    assert_eq!(error.outcome(), rtk_types::Outcome::PolicyDenied);
+    assert!(!file.exists());
 }

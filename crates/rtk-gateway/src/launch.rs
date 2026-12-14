@@ -142,18 +142,37 @@ fn public_file<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     })
 }
 fn private_file(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
-    let metadata = std::fs::symlink_metadata(path).map_err(|_| Error::from(Outcome::NotFound))?;
+    use std::io::Read;
+    let denied = |error: std::io::Error| {
+        Error::from(if error.kind() == std::io::ErrorKind::NotFound {
+            Outcome::NotFound
+        } else {
+            Outcome::PolicyDenied
+        })
+    };
+    #[cfg(windows)]
+    let file = crypto::private_fs::open(path).map_err(denied)?;
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
+    let file = {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(path)
+            .map_err(denied)?;
+        let metadata = file.metadata().map_err(denied)?;
         if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
             return Err(Error::new(
                 Outcome::PolicyDenied,
                 "private file permissions",
             ));
         }
-    }
-    let bytes = Zeroizing::new(std::fs::read(path).map_err(|_| Error::from(Outcome::NotFound))?);
+        file
+    };
+    let mut bytes = Zeroizing::new(Vec::new());
+    file.take(8 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Error::from(Outcome::Failed))?;
     if bytes.len() > 8 * 1024 * 1024 {
         return Err(Outcome::Malformed.into());
     }

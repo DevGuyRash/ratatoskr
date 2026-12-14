@@ -148,6 +148,7 @@ syn = { version = "2.0.119", default-features = false, features = ["full", "pars
 landlock = { version = "0.4", default-features = false }
 seccompiler = { version = "0.5", default-features = false }
 interprocess = { version = "2.4.11", default-features = false, features = ["tokio"] }
+windows-registry = { version = "0.6.1", default-features = false, features = ["std"] }
 windows-permissions = { version = "0.2.4", default-features = false }
 windows-sys = { version = "0.61.2", default-features = false, features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 widestring = { version = "1.2.1", default-features = false, features = ["alloc"] }

@@ -9,7 +9,7 @@ use zeroize::Zeroizing;
 /// accepts an authority operation chosen by a network client.
 pub(crate) async fn relay(
     authority: &crate::supervisor::RoleHandle,
-    channel: &mut rtk_ipc::AuthenticatedUnixStream,
+    channel: &mut rtk_ipc::AuthenticatedStream,
 ) -> DaemonResult<()> {
     loop {
         let request = channel.recv_secret(8192 + 33).await?;

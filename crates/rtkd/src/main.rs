@@ -15,7 +15,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Render and explicitly confirm an import, or a reveal, on an independently enrolled device.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     SecretConfirm {
         #[arg(long)]
         state_dir: PathBuf,
@@ -24,7 +24,7 @@ enum Command {
         reveal: bool,
     },
     /// Mint or revoke an agent's private local API credential using the bootstrap seed on stdin.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     Token {
         #[arg(long)]
         state_dir: PathBuf,
@@ -65,6 +65,10 @@ enum Command {
         #[cfg(target_os = "linux")]
         #[arg(long, hide = true)]
         parent_pid: Option<u32>,
+        /// Only managed brokers receive an otherwise unused lifetime pipe.
+        #[cfg(not(target_os = "linux"))]
+        #[arg(long, hide = true, requires = "config")]
+        parent_stdin: bool,
     },
     Bridge {
         platform: String,
@@ -74,7 +78,7 @@ enum Command {
     },
     ExtHost,
     /// Compact burned headers after every current member has signed the same checkpoint.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     CompactTombstones {
         #[arg(long)]
         state_dir: PathBuf,
@@ -93,7 +97,7 @@ enum Command {
         from: u64,
     },
     /// Show acceptance evidence, including the retained attestation after a content burn.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     AcceptanceEvidence {
         #[arg(long)]
         state_dir: PathBuf,
@@ -103,13 +107,13 @@ enum Command {
         request: rtk_types::RequestId,
     },
     /// Show persisted self-monitoring alerts and operator-statement changes.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     TransparencyStatus {
         #[arg(long)]
         state_dir: PathBuf,
     },
     /// Refresh the installer-pinned release channel and install a verified native artifact.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     ReleaseUpdate {
         #[arg(long)]
         state_dir: PathBuf,
@@ -119,7 +123,7 @@ enum Command {
         install: PathBuf,
     },
     /// Provision an encrypted witness role key and print its public C2SP key.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     WitnessKey {
         #[arg(long)]
         state_dir: PathBuf,
@@ -130,7 +134,7 @@ enum Command {
     Authority,
     /// Provision the authority's encrypted role keys and print only their public keys, for the
     /// org to certify offline in its root-signed configuration.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     AuthorityKey {
         #[arg(long)]
         state_dir: PathBuf,
@@ -144,7 +148,7 @@ enum Command {
         state_dir: Option<PathBuf>,
     },
     /// Provision V offline and sign the public independence and availability facts on stdin.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     VerifierKey {
         #[arg(long)]
         state_dir: PathBuf,
@@ -191,7 +195,7 @@ fn entry() -> Result<()> {
     {
         rtkd_core::process::prepare_managed_child(*parent)?;
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if matches!(
         cli.command,
         Command::Broker {
@@ -213,7 +217,7 @@ fn entry() -> Result<()> {
             "broker feature is disabled",
         ));
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if matches!(cli.command, Command::Authority) {
         let bootstrap = rtkd_core::supervisor::read_child_bootstrap(ProcessRole::Authority)?;
         return runtime()?.block_on(rtkd_core::supervisor::run_child(
@@ -221,7 +225,7 @@ fn entry() -> Result<()> {
             rtkd_core::roles::authority,
         ));
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if matches!(cli.command, Command::Custodian) {
         let bootstrap = rtkd_core::supervisor::read_child_bootstrap(ProcessRole::Custodian)?;
         return runtime()?.block_on(rtkd_core::supervisor::run_child(
@@ -229,7 +233,7 @@ fn entry() -> Result<()> {
             rtkd_core::custody::run,
         ));
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if matches!(cli.command, Command::Witness { state_dir: None }) {
         let bootstrap = rtkd_core::supervisor::read_child_bootstrap(ProcessRole::Witness)?;
         return runtime()?.block_on(rtkd_core::supervisor::run_child(
@@ -238,11 +242,11 @@ fn entry() -> Result<()> {
         ));
     }
     match cli.command {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         Command::SecretConfirm { state_dir, reveal } => runtime()?.block_on(
             rtkd_core::secret_confirmation::confirm_device(&state_dir, reveal),
         ),
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         Command::Witness {
             state_dir: Some(state_dir),
         } => runtime()?.block_on(async {
@@ -268,7 +272,7 @@ fn entry() -> Result<()> {
             let stopped = supervisor.shutdown().await;
             result.and(stopped)
         }),
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         Command::CompactTombstones {
             state_dir,
             space,
@@ -316,7 +320,7 @@ fn entry() -> Result<()> {
                 ))
             }
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         Command::AcceptanceEvidence {
             state_dir,
             space,
@@ -332,7 +336,7 @@ fn entry() -> Result<()> {
             serde_json::to_writer(std::io::stdout().lock(), &evidence)
                 .map_err(|_| Error::refused(Outcome::Failed, "acceptance evidence output"))
         }),
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         Command::TransparencyStatus { state_dir } => runtime()?.block_on(async {
             let endpoint = rtkd_core::endpoint::EndpointRuntime::open(&state_dir).await?;
             let status = endpoint
@@ -344,7 +348,7 @@ fn entry() -> Result<()> {
             serde_json::to_writer(std::io::stdout().lock(), &status)
                 .map_err(|_| Error::refused(Outcome::Failed, "transparency status output"))
         }),
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         Command::ReleaseUpdate {
             state_dir,
             channel,
@@ -355,7 +359,7 @@ fn entry() -> Result<()> {
             serde_json::to_writer(std::io::stdout().lock(), &accepted)
                 .map_err(|_| Error::refused(Outcome::Failed, "release acceptance output"))
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         Command::VerifierKey { state_dir } => {
             let mut bytes = Vec::new();
             std::io::stdin()
@@ -372,7 +376,7 @@ fn entry() -> Result<()> {
             serde_json::to_writer(std::io::stdout().lock(), &declaration)
                 .map_err(|_| Error::refused(Outcome::Failed, "verifier declaration output"))
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         Command::AuthorityKey {
             state_dir,
             namespace,
@@ -383,14 +387,14 @@ fn entry() -> Result<()> {
             serde_json::to_writer(std::io::stdout().lock(), &keys)
                 .map_err(|_| Error::refused(Outcome::Failed, "authority public keys output"))
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         Command::WitnessKey { state_dir, name } => {
             let key =
                 runtime()?.block_on(rtkd_core::roles::witness_public_key(&state_dir, &name))?;
             serde_json::to_writer(std::io::stdout().lock(), &key)
                 .map_err(|_| Error::refused(Outcome::Failed, "witness public key output"))
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         Command::Token {
             state_dir,
             revoke,
@@ -408,7 +412,7 @@ fn entry() -> Result<()> {
             let (_, token) = rtkd_core::api::bootstrap_token(seed)?;
             runtime()?.block_on(async {
                 let socket = state_dir.join("api/rtkd.sock");
-                let uid = nix::unistd::geteuid().as_raw();
+                let uid = rtk_ipc::current_user_id();
                 let header = token.authorization_header();
                 if let Some(principal) = revoke {
                     rtkd_core::api::revoke_local_agent(&socket, uid, &header, principal).await
@@ -454,11 +458,11 @@ fn entry() -> Result<()> {
                     }
                 }
             };
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             {
                 runtime()?.block_on(run(state_dir, config, seed, resume_embedded))
             }
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             {
                 let _ = (state_dir, config, seed, resume_embedded);
                 Err(Error::refused(
@@ -470,6 +474,8 @@ fn entry() -> Result<()> {
         Command::Broker {
             config: Some(config),
             restored,
+            #[cfg(not(target_os = "linux"))]
+            parent_stdin,
             ..
         } => {
             #[cfg(feature = "broker")]
@@ -479,7 +485,13 @@ fn entry() -> Result<()> {
                     let broker = rtk_broker::launch(&config, restored)
                         .await
                         .map_err(service_error)?;
+                    #[cfg(target_os = "linux")]
                     let stopped = shutdown_signal().await;
+                    #[cfg(not(target_os = "linux"))]
+                    let stopped = tokio::select! {
+                        signal = shutdown_signal() => signal,
+                        closed = rtk_broker::parent_closed(), if parent_stdin => closed,
+                    };
                     broker.shutdown().await;
                     stopped.map_err(Error::from)
                 })
@@ -487,6 +499,8 @@ fn entry() -> Result<()> {
             #[cfg(not(feature = "broker"))]
             {
                 let _ = (config, restored);
+                #[cfg(not(target_os = "linux"))]
+                let _ = parent_stdin;
                 Err(Error::refused(
                     Outcome::CapabilityAbsent,
                     "broker feature is disabled",
@@ -531,7 +545,7 @@ fn entry() -> Result<()> {
             let ProcessRole::Bridge(platform) = role else {
                 unreachable!("parsed bridge")
             };
-            #[cfg(all(unix, feature = "opaque"))]
+            #[cfg(all(any(unix, windows), feature = "opaque"))]
             if let Some(state) = web_session_state {
                 return runtime()?.block_on(rtkd_core::roles::bridge::serve(
                     &state,
@@ -539,7 +553,7 @@ fn entry() -> Result<()> {
                     shutdown_signal(),
                 ));
             }
-            #[cfg(not(all(unix, feature = "opaque")))]
+            #[cfg(not(all(any(unix, windows), feature = "opaque")))]
             let _ = (platform, web_session_state);
             Err(Error::refused(
                 Outcome::CapabilityAbsent,
@@ -586,18 +600,18 @@ async fn shutdown_signal() -> std::io::Result<()> {
     #[cfg(not(unix))]
     tokio::signal::ctrl_c().await
 }
-#[cfg(any(unix, feature = "broker"))]
+#[cfg(any(unix, windows, feature = "broker"))]
 fn service_error(error: impl HasOutcome) -> Error {
     Error::refused(error.outcome(), "daemon service")
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct Control {
     context: Arc<rtkd_core::ops::DispatchContext>,
     /// Why the provisioned identity authority was not started, answered to every authority call.
     authority_refusal: Option<Outcome>,
 }
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl rtkd_core::api::ApiExecutor for Control {
     async fn execute(
         &self,
@@ -681,7 +695,7 @@ impl rtkd_core::api::ApiExecutor for Control {
         self.context.changes.subscribe()
     }
 }
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 async fn run(
     state_dir: PathBuf,
     config: rtkd_core::config::DaemonConfig,
@@ -760,7 +774,14 @@ async fn run(
             controller: report.cc.class,
             delegate: report.delegate.class,
             basis: rtk_api::dto::ClassBasis::Declared,
-            unavailable: Vec::new(),
+            s2_guidance: report.s2_guidance.map(str::to_owned),
+            unavailable: if report.require_s2().is_err() {
+                ["secret.s2.bound", "secret.s2.contained"].into_iter()
+                    .map(|id| id.parse().map_err(|_| Error::refused(Outcome::Malformed, "S2 capability")))
+                    .collect::<Result<_>>()?
+            } else {
+                Vec::new()
+            },
         };
         let (changes, _) = tokio::sync::watch::channel(0);
         let config_store = rtkd_core::config::ConfigStore::open(
@@ -850,7 +871,7 @@ async fn run(
             .join("rtkd.sock");
         let api = LocalApi::bind(
             &socket,
-            nix::unistd::geteuid().as_raw(),
+            rtk_ipc::current_user_id(),
             tokens,
             executor,
             config.loopback(),

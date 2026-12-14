@@ -11490,6 +11490,15 @@
           "pattern": "^secret:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         },
+        "SecretInputSource": {
+          "description": "Where the creator read an imported value. No file name or content travels on this API.",
+          "enum": [
+            "stdin",
+            "terminal",
+            "file"
+          ],
+          "type": "string"
+        },
         "SecretKind": {
           "enum": [
             "token",
@@ -11755,6 +11764,9 @@
           "properties": {
             "metadata": {
               "$ref": "#/$defs/SecretMetadataInput"
+            },
+            "source": {
+              "$ref": "#/$defs/SecretInputSource"
             }
           },
           "required": [
@@ -16626,6 +16638,15 @@
           "pattern": "^secret:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         },
+        "SecretInputSource": {
+          "description": "Where the creator read an imported value. No file name or content travels on this API.",
+          "enum": [
+            "stdin",
+            "terminal",
+            "file"
+          ],
+          "type": "string"
+        },
         "SecretKind": {
           "enum": [
             "token",
@@ -16891,6 +16912,9 @@
           "properties": {
             "metadata": {
               "$ref": "#/$defs/SecretMetadataInput"
+            },
+            "source": {
+              "$ref": "#/$defs/SecretInputSource"
             }
           },
           "required": [
@@ -17019,6 +17043,9 @@
       "properties": {
         "metadata": {
           "$ref": "#/$defs/SecretMetadataInput"
+        },
+        "source": {
+          "$ref": "#/$defs/SecretInputSource"
         }
       },
       "required": [

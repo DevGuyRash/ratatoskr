@@ -47,7 +47,7 @@ pub async fn call(
     if body.len() > LIMIT {
         return Err(AuthorityRefusal::of(Outcome::Malformed));
     }
-    let uid = nix::unistd::geteuid().as_raw();
+    let uid = rtk_ipc::current_user_id();
     let (status, binary, grant) = crate::api::local_post(
         &state.join("api/rtkd.sock"),
         uid,
@@ -153,8 +153,10 @@ mod server {
         service::TowerToHyperService,
     };
     use rtk_authority::OpaquePurpose::BridgeSession;
-    use rtk_ipc::{BearerToken, UnixPeerListener};
-    use std::{os::unix::fs::MetadataExt, time::Duration};
+    use rtk_ipc::{BearerToken, PeerListener};
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    use std::time::Duration;
     use zeroize::Zeroizing;
 
     pub(crate) struct BridgeCall {
@@ -280,7 +282,7 @@ mod server {
         // The daemon checks the permit and constructs the scoped authority operation.
         match crate::api::local_post(
             &root.join("api/rtkd.sock"),
-            nix::unistd::geteuid().as_raw(),
+            rtk_ipc::current_user_id(),
             &token,
             REDEEM,
             "application/octet-stream",
@@ -301,7 +303,8 @@ mod server {
         shutdown: impl Future<Output = std::io::Result<()>>,
     ) -> crate::Result<()> {
         let path = socket(state, platform);
-        let listener = UnixPeerListener::bind(&path, nix::unistd::geteuid().as_raw()).await?;
+        let listener = PeerListener::bind(&path, rtk_ipc::current_user_id()).await?;
+        #[cfg(unix)]
         let inode = std::fs::symlink_metadata(&path)?;
         let router = Router::new()
             .route(ROUTE, post(session))
@@ -336,6 +339,7 @@ mod server {
             }
         };
         tasks.shutdown().await;
+        #[cfg(unix)]
         if std::fs::symlink_metadata(&path)
             .is_ok_and(|m| (m.dev(), m.ino()) == (inode.dev(), inode.ino()))
         {

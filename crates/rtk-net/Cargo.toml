@@ -50,6 +50,9 @@ tracing = { workspace = true, optional = true }
 [target.'cfg(unix)'.dependencies]
 nix.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+rtk-crypto.workspace = true
+
 [dev-dependencies]
 rtk-testkit.workspace = true
 futures = { workspace = true, features = ["async-await"] }

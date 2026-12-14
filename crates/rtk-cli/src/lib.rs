@@ -22,7 +22,6 @@ use std::{
 };
 use tokio::{
     io::AsyncWriteExt,
-    net::UnixStream,
     process::{Child, Command},
 };
 use zeroize::Zeroizing;
@@ -104,6 +103,8 @@ pub enum SurfaceError {
     OutcomeUnknown,
     #[error("local API deadline elapsed")]
     TimedOut,
+    #[error("use a new private state directory owned only by your user in a non-elevated session")]
+    PrivateState,
     #[error("local API startup failed")]
     Startup,
 }
@@ -117,7 +118,7 @@ impl HasOutcome for SurfaceError {
                 parameter: *parameter,
             },
             Self::TargetUnavailable | Self::Startup => Outcome::TargetUnavailable,
-            Self::Authentication => Outcome::PolicyDenied,
+            Self::Authentication | Self::PrivateState => Outcome::PolicyDenied,
             Self::OutcomeUnknown => Outcome::OutcomeUnknown { reason: None },
             Self::TimedOut => Outcome::TimedOut,
         }
@@ -218,7 +219,7 @@ impl SurfaceClient {
         ),
         SurfaceError,
     > {
-        let socket = UnixStream::connect(&self.socket)
+        let socket = rtk_ipc::connect_stream(&self.socket)
             .await
             .map_err(|_| SurfaceError::TargetUnavailable)?;
         let peer = rtk_ipc::peer_credentials(&socket).map_err(|_| SurfaceError::Authentication)?;
@@ -497,6 +498,10 @@ pub fn expected_uid_from_environment() -> u32 {
 }
 
 pub(crate) fn default_state_dir() -> PathBuf {
+    #[cfg(windows)]
+    if let Some(root) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(root).join("Ratatoskr");
+    }
     if let Some(path) = std::env::var_os("XDG_STATE_HOME") {
         return PathBuf::from(path).join("ratatoskr");
     }
@@ -557,13 +562,24 @@ impl DaemonLease {
         state_dir: impl AsRef<Path>,
         binary: impl AsRef<Path>,
     ) -> Result<Self, SurfaceError> {
+        #[cfg(unix)]
         let mut interrupt =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
                 .map_err(|_| SurfaceError::Startup)?;
+        #[cfg(unix)]
         let mut terminate =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
                 .map_err(|_| SurfaceError::Startup)?;
         let state_dir = state_dir.as_ref().to_owned();
+        #[cfg(windows)]
+        rtk_crypto::private_fs::directory(&state_dir).map_err(|error| {
+            if error.kind() == io::ErrorKind::PermissionDenied {
+                SurfaceError::PrivateState
+            } else {
+                SurfaceError::Startup
+            }
+        })?;
+        #[cfg(unix)]
         std::fs::create_dir_all(&state_dir).map_err(|_| SurfaceError::Startup)?;
         let mut seed = Zeroizing::new([0_u8; 32]);
         rand_core::RngCore::try_fill_bytes(&mut rand_core::OsRng, &mut *seed)
@@ -592,7 +608,7 @@ impl DaemonLease {
             return Err(SurfaceError::Startup);
         }
         let socket = state_dir.join("api").join("rtkd.sock");
-        let client = SurfaceClient::new(&socket, nix::unistd::geteuid().as_raw(), authorization);
+        let client = SurfaceClient::new(&socket, rtk_ipc::current_user_id(), authorization);
         let deadline = tokio::time::Instant::now() + DAEMON_START_TIMEOUT;
         let startup = async {
             loop {
@@ -619,6 +635,12 @@ impl DaemonLease {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         };
+        #[cfg(windows)]
+        let ready = tokio::select! {
+            ready = startup => ready,
+            _ = tokio::signal::ctrl_c() => Err(SurfaceError::Startup),
+        };
+        #[cfg(unix)]
         let ready = tokio::select! {
             ready = startup => ready,
             _ = interrupt.recv() => Err(SurfaceError::Startup),
@@ -637,8 +659,23 @@ impl DaemonLease {
     }
 
     pub async fn shutdown(mut self) {
-        let _ = self.child.kill().await;
-        let _ = self.child.wait().await;
+        let grace = Duration::from_secs(5);
+        let stopped = tokio::time::timeout(grace, async {
+            let _ = self
+                .client
+                .call(
+                    rtk_api::ops::DaemonStop::spec(),
+                    br#"{"role":"endpoint"}"#,
+                    grace,
+                )
+                .await;
+            self.child.wait().await
+        })
+        .await;
+        if !matches!(stopped, Ok(Ok(_))) {
+            let _ = self.child.kill().await;
+            let _ = self.child.wait().await;
+        }
     }
 }
 
@@ -822,12 +859,12 @@ pub(crate) fn read_secret_value_with_capacity(
         let mut input = std::fs::File::open(file).map_err(|_| SurfaceError::Malformed)?;
         read_bounded_value(&mut input, capacity)
     } else {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let mut input = stdin_file()?;
             read_bounded_value(&mut input, capacity)
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             Err(SurfaceError::Malformed)
         }
@@ -843,16 +880,31 @@ fn stdin_file() -> Result<std::fs::File, SurfaceError> {
         .map_err(|_| SurfaceError::Malformed)
 }
 
+#[cfg(windows)]
+fn stdin_file() -> Result<std::fs::File, SurfaceError> {
+    use std::os::windows::io::AsHandle;
+    let input = io::stdin();
+    if input.is_terminal() {
+        return Err(SurfaceError::Malformed);
+    }
+    input
+        .as_handle()
+        .try_clone_to_owned()
+        .map(std::fs::File::from)
+        .map_err(|_| SurfaceError::Malformed)
+}
+
 pub(crate) fn read_stdin_line(capacity: usize) -> Result<Zeroizing<Vec<u8>>, SurfaceError> {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
+        #[cfg(unix)]
         let _echo = io::stdin()
             .is_terminal()
             .then(TerminalEchoGuard::disable)
             .transpose()?;
         read_terminal_value(&mut stdin_file()?, Some(capacity))
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = capacity;
         Err(SurfaceError::Malformed)
@@ -880,7 +932,7 @@ fn read_bounded_value<R: io::Read>(
     Ok(value)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn read_terminal_value<R: io::Read>(
     reader: &mut R,
     capacity: Option<usize>,

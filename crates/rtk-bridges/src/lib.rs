@@ -17,7 +17,7 @@ pub mod outbound;
 pub mod platform;
 pub mod registration;
 pub mod store;
-#[cfg(all(unix, feature = "custodian-http"))]
+#[cfg(all(any(unix, windows), feature = "custodian-http"))]
 pub mod transport;
 #[cfg(feature = "voice")]
 pub mod voice;

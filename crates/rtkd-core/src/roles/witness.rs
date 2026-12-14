@@ -75,6 +75,8 @@ fn signer(directory: &FsPath, name: &str) -> Result<(Arc<FileKeyStore>, Transpar
 /// Provision the encrypted witness key and return only its public C2SP key for the operator's
 /// signed WitnessRecord. The key namespace is disjoint from endpoint/custodian key namespaces.
 pub async fn witness_public_key(state: &FsPath, name: &str) -> Result<TransparencyPublicKey> {
+    #[cfg(windows)]
+    rtk_ipc::ensure_secure_socket_dir(state)?;
     let directory = state.join("witness");
     let name = name.to_owned();
     let pool = crate::custody::pool()?;
@@ -284,12 +286,25 @@ pub async fn witness(mut context: RoleContext) -> Result<()> {
             Ok(())
         }).map_err(domain)?;
             let key_path = setup_directory.join("tls-key.der");
-            use std::os::unix::fs::PermissionsExt;
-            let metadata = std::fs::symlink_metadata(&key_path)?;
-            if !metadata.is_file()
-                || metadata.len() > 64 * 1024
-                || metadata.permissions().mode() & 0o777 != 0o600
-            {
+            use std::io::Read;
+            #[cfg(unix)]
+            let key_file = {
+                use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+                    .open(key_path)?;
+                let metadata = file.metadata()?;
+                if !metadata.is_file() || metadata.permissions().mode() & 0o777 != 0o600 {
+                    return Err(Error::denied("witness TLS key file"));
+                }
+                file
+            };
+            #[cfg(windows)]
+            let key_file = rtk_crypto::private_fs::open(key_path)?;
+            let mut key_bytes = Zeroizing::new(Vec::with_capacity(64 * 1024 + 1));
+            key_file.take(64 * 1024 + 1).read_to_end(&mut key_bytes)?;
+            if key_bytes.len() > 64 * 1024 {
                 return Err(Error::denied("witness TLS key file"));
             }
             let identity = rtk_net::tls::TlsIdentity::from_pkcs8(
@@ -299,7 +314,7 @@ pub async fn witness(mut context: RoleContext) -> Result<()> {
                     .cloned()
                     .map(Into::into)
                     .collect(),
-                Zeroizing::new(std::fs::read(key_path)?),
+                key_bytes,
             )
             .map_err(domain)?;
             Ok((

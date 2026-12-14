@@ -69,22 +69,22 @@ pub enum RoleState {
     Stopped,
 }
 
-#[cfg(unix)]
-pub(crate) use unix::token_from_entropy;
-#[cfg(unix)]
-pub use unix::{
+#[cfg(any(unix, windows))]
+pub(crate) use local::token_from_entropy;
+#[cfg(any(unix, windows))]
+pub use local::{
     ChildBootstrap, RoleContext, RoleHandle, Supervisor, read_child_bootstrap, run_child,
 };
 
-#[cfg(unix)]
-mod unix {
+#[cfg(any(unix, windows))]
+mod local {
     use super::*;
     use crate::{Error, Result};
     use rand_core::{CryptoRng, RngCore};
     use rtk_env::Clock;
     use rtk_ipc::{
-        AuthenticatedUnixStream, ClientToken, PeerAuthorization, PeerRequired, TokenRegistry,
-        UnixIpcListener,
+        AuthenticatedStream, ClientToken, IpcListener, PeerAuthorization, PeerRequired,
+        TokenRegistry,
     };
     use serde::{Deserialize, Serialize};
     use std::sync::Arc;
@@ -214,7 +214,7 @@ mod unix {
         pub role: ProcessRole,
         /// Application traffic has its own authenticated stream so the lifetime monitor can keep
         /// recv pending while a role body waits for work or performs an operation.
-        pub channel: AuthenticatedUnixStream,
+        pub channel: AuthenticatedStream,
         /// This incarnation's private supervisor registry, usable by rtk-wasm's host loop. Never
         /// replace it with an agent-facing registry or expose it to guest code.
         pub tokens: TokenRegistry,
@@ -250,7 +250,7 @@ mod unix {
             id: token.id(),
         };
         let connect = || {
-            rtk_ipc::connect_unix_with_server_uid(
+            rtk_ipc::connect_with_server_uid(
                 &bootstrap.metadata.socket,
                 &token,
                 bootstrap.metadata.supervisor_uid,
@@ -432,7 +432,7 @@ mod unix {
             clock: Arc<dyn Clock>,
             state_directory: Option<PathBuf>,
         ) -> Result<Self> {
-            if !cfg!(any(target_os = "linux", target_os = "macos")) {
+            if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
                 return Err(Error::absent("authenticated role IPC construction"));
             }
             if !plan.executable.is_absolute()
@@ -541,9 +541,10 @@ mod unix {
         }
     }
 
-    struct OwnedChild(Child, Option<i32>);
+    struct OwnedChild(Child, #[cfg(unix)] Option<i32>);
     impl OwnedChild {
         async fn stop(&mut self) -> Result<()> {
+            #[cfg(unix)]
             let group_result = self.kill_group();
             let direct_result = if self.0.id().is_some() {
                 self.0.start_kill()
@@ -551,12 +552,17 @@ mod unix {
                 Ok(())
             };
             let waited = self.0.wait().await;
+            #[cfg(unix)]
             group_result?;
             direct_result?;
             waited?;
-            self.1 = None;
+            #[cfg(unix)]
+            {
+                self.1 = None;
+            }
             Ok(())
         }
+        #[cfg(unix)]
         fn kill_group(&self) -> Result<()> {
             let Some(pid) = self.1 else {
                 return Ok(());
@@ -572,14 +578,15 @@ mod unix {
     }
     impl Drop for OwnedChild {
         fn drop(&mut self) {
+            #[cfg(unix)]
             let _ = self.kill_group();
             let _ = self.0.start_kill();
         }
     }
     struct Incarnation {
         child: OwnedChild,
-        monitor: AuthenticatedUnixStream,
-        application: AuthenticatedUnixStream,
+        monitor: AuthenticatedStream,
+        application: AuthenticatedStream,
         tokens: TokenRegistry,
         token: ClientToken,
         _directory: tempfile::TempDir,
@@ -599,6 +606,8 @@ mod unix {
         enrollment: bool,
     ) -> Result<Incarnation> {
         let directory = tempfile::Builder::new().prefix("rtkd-role-").tempdir()?;
+        #[cfg(windows)]
+        rtk_crypto::private_fs::restrict_empty_directory(directory.path())?;
         let socket = directory.path().join("peer.sock");
         let mut entropy = Zeroizing::new([0; 32]);
         rand_core::OsRng
@@ -606,8 +615,7 @@ mod unix {
             .map_err(|_| Error::refused(Outcome::Failed, "role token entropy"))?;
         let (tokens, token) = token_from_entropy(entropy.clone())?;
         let listener =
-            UnixIpcListener::bind(&socket, PeerAuthorization::for_current_user(tokens.clone()))
-                .await?;
+            IpcListener::bind(&socket, PeerAuthorization::for_current_user(tokens.clone())).await?;
         let mut command = Command::new(executable);
         command
             .args(role.argv())
@@ -615,8 +623,11 @@ mod unix {
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .process_group(0);
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        command.process_group(0);
+        #[cfg(windows)]
+        command.creation_flags(0x200); // CREATE_NEW_PROCESS_GROUP
         if enrollment {
             command.arg("--enrollment-child");
         }
@@ -626,12 +637,13 @@ mod unix {
             .ok_or_else(|| Error::refused(Outcome::Failed, "child PID"))?;
         let mut child = OwnedChild(
             spawned,
+            #[cfg(unix)]
             Some(i32::try_from(pid).map_err(|_| Error::malformed("child PID"))?),
         );
         let metadata = BootstrapMetadata {
             socket,
             role,
-            supervisor_uid: nix::unistd::geteuid().as_raw(),
+            supervisor_uid: rtk_ipc::current_user_id(),
             supervisor_pid: std::process::id(),
             state_directory: state_directory.map(std::path::Path::to_path_buf),
         };
@@ -682,10 +694,10 @@ mod unix {
         }
     }
     async fn accept_child(
-        listener: &UnixIpcListener,
+        listener: &IpcListener,
         pid: u32,
         kind: &[u8],
-    ) -> Result<AuthenticatedUnixStream> {
+    ) -> Result<AuthenticatedStream> {
         // The total start deadline bounds rogue handshakes; only this child's kernel PID can hold
         // the required-peer lease. An agent with another token/UID/PID never establishes readiness.
         loop {

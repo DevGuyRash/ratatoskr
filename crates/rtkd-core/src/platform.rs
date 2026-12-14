@@ -202,7 +202,7 @@ impl ServiceSeparation {
     /// dedicated rtk-custodian account, distinct from the endpoint and root (§17.5 Linux system
     /// row). No key values are opened, read, or serialized.
     #[cfg(unix)]
-    pub fn observe(peer: &rtk_ipc::AuthenticatedUnixStream, key_store: &Path) -> Result<Self> {
+    pub fn observe(peer: &rtk_ipc::AuthenticatedStream, key_store: &Path) -> Result<Self> {
         use std::os::unix::fs::MetadataExt;
         let uid = peer.peer_credentials().uid;
         let own = nix::unistd::geteuid().as_raw();

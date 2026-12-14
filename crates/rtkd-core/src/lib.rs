@@ -6,54 +6,54 @@
 //! that child. Endpoint enrollment and broker-control assembly remain separate integration seams.
 #![forbid(unsafe_code)]
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod api;
 pub mod ceremony;
 pub mod config;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod custody;
 #[cfg(target_os = "linux")]
 pub(crate) mod descriptor;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod endpoint;
 mod error;
 pub mod forms;
 pub mod frontend;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod identity;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod identity_authority;
 #[cfg(feature = "lan")]
 pub mod lan;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod monitoring;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod ops;
 pub mod platform;
 pub mod process;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod release;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod roles;
 pub mod sandbox;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod secret_confirmation;
 #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
 pub(crate) mod secret_proxy;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) mod secret_run;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) mod secret_state;
 pub mod service;
 pub mod supervisor;
 pub use error::{Error, Result};
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod ingest_http;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod label_runtime;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use label_runtime::wait_for_label_maintenance_tick;
 
 /// Read and validate independently installed KT pins (§7.6) for native clients and daemons.

@@ -141,8 +141,7 @@ impl Publisher {
             pending
                 .persist_noclobber(&path)
                 .map_err(|e| BrokerError::Config(e.to_string()))?;
-            std::fs::File::open(&parent)
-                .and_then(|directory| directory.sync_all())
+            rtk_crypto::private_fs::sync_directory(&parent)
                 .map_err(|e| BrokerError::Config(e.to_string()))?;
         }
         let log = RecordLog::open(config.origin.clone(), SqliteStore::open(&path)?)?;
@@ -500,9 +499,7 @@ pub(crate) fn persist(path: &std::path::Path, bytes: &[u8]) -> BrokerResult<()> 
     pending
         .persist(path)
         .map_err(|e| BrokerError::Config(e.to_string()))?;
-    std::fs::File::open(parent)
-        .and_then(|file| file.sync_all())
-        .map_err(|e| BrokerError::Config(e.to_string()))
+    rtk_crypto::private_fs::sync_directory(parent).map_err(|e| BrokerError::Config(e.to_string()))
 }
 
 pub(crate) fn start<P, J>(shared: &Arc<crate::context::Shared<P, J>>)

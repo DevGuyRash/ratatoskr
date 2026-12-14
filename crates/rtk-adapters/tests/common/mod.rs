@@ -5,6 +5,10 @@ use rtk_proto::*;
 use rtk_types::*;
 
 pub fn dispatch(payload: Payload, level: WakeLevel) -> DispatchableMessage {
+    dispatch_at(payload, level, 42)
+}
+
+pub fn dispatch_at(payload: Payload, level: WakeLevel, seq: u64) -> DispatchableMessage {
     let mut rng = SeededRng::from_u64(42);
     let device = SigningKey::generate(&mut rng, KeyClass::Device);
     let broker = SigningKey::generate(&mut rng, KeyClass::Broker);
@@ -60,7 +64,7 @@ pub fn dispatch(payload: Payload, level: WakeLevel) -> DispatchableMessage {
     let annotation = Signed::sign(
         DeliveryAnnotation {
             space,
-            seq: Seq(42),
+            seq: Seq(seq),
             generation: Generation(0),
             delivered_at: Timestamp::from_millis(1),
             wake_granted: level,

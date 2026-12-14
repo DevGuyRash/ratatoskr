@@ -17,9 +17,7 @@ use rtk_secrets::{
     },
 };
 use rtk_types::{EffectClass, Generation, LineageId, MraClass, SecretHandleId, UseClass};
-use std::{
-    collections::BTreeMap, fs::OpenOptions, io::Write, os::unix::fs::OpenOptionsExt, path::Path,
-};
+use std::{collections::BTreeMap, io::Write, path::Path};
 
 /// Dispatch the secret family through the endpoint/custodian boundary.
 ///
@@ -308,8 +306,12 @@ async fn prepare_put(
     let creator = CreatorContext {
         principal,
         root,
-        source: ValueSource::Stdin,
-        unconfined_same_user_agent: context.classes.enforcement == rtk_types::EnforcementClass::X0,
+        source: match input.source {
+            rtk_api::dto::SecretInputSource::Stdin => ValueSource::Stdin,
+            rtk_api::dto::SecretInputSource::Terminal => ValueSource::Terminal,
+            rtk_api::dto::SecretInputSource::File => ValueSource::File,
+        },
+        unconfined_same_user_agent: context.classes.enforcement != rtk_types::EnforcementClass::X2,
     };
     let proposal = rtk_proto::Proposal {
         id: rtk_types::ProposalId::from_bytes(
@@ -349,11 +351,7 @@ async fn prepare_put(
     let import = crate::ingest_http::HttpImport { creator, request };
     let plan = prepare_import(connection.socket(), connection.token(), &import).await?;
     let token_path = connection.socket().with_extension("token");
-    let mut token_file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&token_path)?;
+    let mut token_file = rtk_crypto::private_fs::create(&token_path)?;
     token_file.write_all(
         connection
             .token()
@@ -379,9 +377,9 @@ async fn prepare_import(
     use http_body_util::{BodyExt, Full};
     use hyper::Request;
     use hyper_util::rt::TokioIo;
-    let stream = tokio::net::UnixStream::connect(socket).await?;
+    let stream = rtk_ipc::connect_stream(socket).await?;
     let peer = rtk_ipc::peer_credentials(&stream)?;
-    if peer.uid != nix::unistd::geteuid().as_raw() {
+    if peer.uid != rtk_ipc::current_user_id() {
         return Err(Error::refused(
             Outcome::PolicyDenied,
             "custodian creator peer",

@@ -4,7 +4,7 @@
 //! supplies the daemon's durable inputs, performs the local first-device enrollment ceremony for
 //! `rtk up`, and translates the small set of reference surface operations into SDK calls.
 //! Interrupted first attachment resumes under PRD §4.2 and preserves §4.6 startup comparisons.
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 
 use crate::{Error, Result};
 use rtk_crypto::{
@@ -153,6 +153,9 @@ impl EndpointRuntime {
     /// Open or create the endpoint in `state_dir`, then ensure a local agent identity exists.
     pub async fn open(state_dir: &Path) -> Result<Self> {
         let monitoring = crate::monitoring::load(state_dir)?;
+        #[cfg(windows)]
+        rtk_ipc::ensure_secure_socket_dir(state_dir)?;
+        #[cfg(unix)]
         std::fs::create_dir_all(state_dir)?;
         let key_dir = state_dir.join("endpoint");
         rtk_ipc::ensure_secure_socket_dir(&key_dir)?;
@@ -715,11 +718,16 @@ impl EndpointRuntime {
         command
             .arg("--parent-pid")
             .arg(std::process::id().to_string());
+        #[cfg(not(target_os = "linux"))]
+        command
+            .arg("--parent-stdin")
+            .stdin(std::process::Stdio::piped());
+        #[cfg(target_os = "linux")]
+        command.stdin(std::process::Stdio::null());
         let child = command
             .arg("--config")
             .arg(directory.join("broker.toml"))
             .env_clear()
-            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::inherit())
             .spawn()?;
@@ -1115,17 +1123,12 @@ fn load_org(path: &Path) -> Result<OrgId> {
     }
     use rand_core::RngCore;
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     let mut bytes = [0; 16];
     OsRng
         .try_fill_bytes(&mut bytes)
         .map_err(|_| Error::refused(rtk_types::Outcome::Failed, "org identity entropy"))?;
     let org = OrgId::from_bytes(bytes);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
+    let mut file = rtk_crypto::private_fs::create(path)?;
     file.write_all(org.as_bytes())?;
     file.sync_all()?;
     Ok(org)

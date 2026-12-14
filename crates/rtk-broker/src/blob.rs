@@ -118,10 +118,9 @@ fn io(_: std::io::Error) -> BrokerError {
 /// Write `bytes` to `path` through a temporary file and a rename.
 async fn write_atomic(path: &Path, bytes: &[u8]) -> BrokerResult<()> {
     let temporary = path.with_extension("partial");
-    tokio::fs::write(&temporary, bytes).await.map_err(io)?;
-    let file = tokio::fs::File::open(&temporary).await.map_err(io)?;
-    file.sync_all().await.map_err(io)?;
-    tokio::fs::rename(&temporary, path).await.map_err(io)
+    crate::publish_bytes(&temporary, path, bytes)
+        .await
+        .map_err(io)
 }
 
 async fn read_optional(path: &Path) -> BrokerResult<Option<Vec<u8>>> {

@@ -91,7 +91,7 @@ pub(crate) fn save(state: &Path, record: &Record) -> Result<()> {
     file.as_file().sync_all()?;
     file.persist(directory.join(format!("{}.rce", record.policy.handle)))
         .map_err(|error| Error::Io(error.error))?;
-    std::fs::File::open(directory)?.sync_all()?;
+    rtk_crypto::private_fs::sync_directory(directory)?;
     Ok(())
 }
 /// The policy-issuer key store holds an exclusive lock while open: uses running at once in this

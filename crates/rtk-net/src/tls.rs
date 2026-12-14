@@ -114,6 +114,13 @@ impl TlsIdentity {
                 use std::os::unix::fs::OpenOptionsExt;
                 options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
             }
+            #[cfg(windows)]
+            let file = if private {
+                rtk_crypto::private_fs::open(path)?
+            } else {
+                options.open(path)?
+            };
+            #[cfg(not(windows))]
             let file = options.open(path)?;
             let meta = file.metadata()?;
             if !meta.is_file() {
@@ -129,7 +136,7 @@ impl TlsIdentity {
                     ));
                 }
             }
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             if private {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,

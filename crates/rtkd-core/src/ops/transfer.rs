@@ -184,12 +184,9 @@ static TRANSFERS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 async fn prepare_namespace(context: &DispatchContext) -> Result<()> {
     let owner = namespace(context)?;
     let directory = context.state_dir.join("transfers");
-    tokio::fs::create_dir_all(&directory).await?;
-    use std::os::unix::fs::PermissionsExt;
-    tokio::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).await?;
+    rtk_ipc::ensure_secure_socket_dir(&directory)?;
     sweep(&directory, created_at()).await?;
-    tokio::fs::create_dir_all(&owner).await?;
-    tokio::fs::set_permissions(&owner, std::fs::Permissions::from_mode(0o700)).await?;
+    rtk_ipc::ensure_secure_socket_dir(&owner)?;
     Ok(())
 }
 

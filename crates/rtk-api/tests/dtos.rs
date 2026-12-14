@@ -134,6 +134,7 @@ fn secret_ingestion_transports_metadata_only_and_rejects_noncanonical_records() 
     };
     let record = metadata;
     assert_request(Request::SecretPut(SecretPutRequest {
+        source: Default::default(),
         metadata: record.clone(),
     }));
     let mut value = json!({"metadata":record});

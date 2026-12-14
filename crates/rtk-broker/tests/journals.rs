@@ -749,8 +749,19 @@ async fn journal_unavailable(env: Env) {
     let unreachable = match env.backend {
         Backend::Sqlite => {
             let missing = env.path("no-such-directory").join("authority.db");
-            let original = format!("path = \"{}\"", env.path("authority.db").display());
-            text.replace(&original, &format!("path = \"{}\"", missing.display()))
+            let original = format!(
+                "path = \"{}\"",
+                env.path("authority.db")
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            );
+            text.replace(
+                &original,
+                &format!(
+                    "path = \"{}\"",
+                    missing.to_string_lossy().replace('\\', "/")
+                ),
+            )
         }
         Backend::Postgres => {
             let pg = env.pg.as_ref().unwrap();

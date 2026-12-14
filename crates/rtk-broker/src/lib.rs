@@ -124,3 +124,33 @@ pub use sink::SinkSession;
 pub use wire::TrustAnchor;
 
 pub mod request_control;
+
+/// Flush using the writing handle. Windows cannot flush a read-only file.
+async fn publish_bytes(
+    temporary: &std::path::Path,
+    path: &std::path::Path,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let mut file = tokio::fs::File::create(temporary).await?;
+    file.write_all(bytes).await?;
+    file.flush().await?;
+    file.sync_all().await?;
+    drop(file);
+    tokio::fs::rename(temporary, path).await
+}
+
+/// Supervised broker lifetime (§17.5). The parent owns the only writer and
+/// never sends data. Keep the blocking read off the Tokio runtime so a normal
+/// shutdown cannot wait on a still-running parent's stdin handle.
+pub async fn parent_closed() -> std::io::Result<()> {
+    use std::io::Read;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("broker-parent".into())
+        .spawn(move || {
+            let result = std::io::stdin().read(&mut [0]).map(|_| ());
+            let _ = tx.send(result);
+        })?;
+    rx.await.map_err(std::io::Error::other)?
+}

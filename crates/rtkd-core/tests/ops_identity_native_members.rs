@@ -1,5 +1,5 @@
 //! Real broker membership and fork publication (PRD §4.3, §4.7, §6.6, §12.4).
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 #[path = "ops_identity_tokens.rs"]
 #[allow(dead_code, unused_imports)]
 mod fixture;
@@ -130,6 +130,9 @@ async fn broker(args: &[String]) {
     )
     .await
     .unwrap();
+    #[cfg(windows)]
+    tokio::signal::ctrl_c().await.unwrap();
+    #[cfg(unix)]
     tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .unwrap()
         .recv()

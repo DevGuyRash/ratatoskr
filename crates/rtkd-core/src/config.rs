@@ -649,7 +649,6 @@ impl ConfigStore {
                     .path
                     .parent()
                     .ok_or_else(|| Error::malformed("configuration path"))?;
-                #[cfg(unix)]
                 rtk_ipc::ensure_secure_socket_dir(parent)?;
                 if let Ok(metadata) = std::fs::symlink_metadata(&this.path)
                     && !metadata.is_file()
@@ -662,7 +661,7 @@ impl ConfigStore {
                 file.persist(&this.path)
                     .map_err(|error| Error::from(error.error))?;
                 *current = next;
-                std::fs::File::open(parent)?.sync_all().map_err(|_| {
+                rtk_crypto::private_fs::sync_directory(parent).map_err(|_| {
                     Error::refused(
                         rtk_types::Outcome::OutcomeUnknown { reason: None },
                         "configuration directory synchronization",

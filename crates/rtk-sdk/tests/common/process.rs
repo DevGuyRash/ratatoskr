@@ -10,7 +10,7 @@ use rtk_types::Timestamp;
 use super::{Member, Pki, WAIT};
 
 pub fn snapshot(member: &Member, now: Timestamp) -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = rtk_testkit::private_tempdir().unwrap();
     let unlock = rtk_crypto::MachineKey::load_or_create(&dir.path().join("machine-key")).unwrap();
     let keys = rtk_crypto::FileKeyStore::create(
         &dir.path().join("keys"),

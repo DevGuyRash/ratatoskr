@@ -125,10 +125,28 @@ pub struct PasteRequest {
     pub passphrase_proposal: Option<ProposalId>,
 }
 
+/// Where the creator read an imported value. No file name or content travels on this API.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum SecretInputSource {
+    #[default]
+    Stdin,
+    Terminal,
+    File,
+}
+
+impl SecretInputSource {
+    fn is_stdin(&self) -> bool {
+        *self == Self::Stdin
+    }
+}
+
 /// Prepare direct custodian ingestion using the canonical metadata; the API cannot carry a value.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SecretPutRequest {
+    #[serde(default, skip_serializing_if = "SecretInputSource::is_stdin")]
+    pub source: SecretInputSource,
     pub metadata: SecretMetadataInput,
 }
 

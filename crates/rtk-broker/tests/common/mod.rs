@@ -666,7 +666,7 @@ impl Env {
         rtk_crypto::rand_core::RngCore::fill_bytes(&mut OsRng, &mut seed);
         Some(Self {
             backend,
-            dir: tempfile::tempdir().unwrap(),
+            dir: rtk_testkit::private_tempdir().unwrap(),
             ca,
             cert,
             org: Org::new(false),
@@ -2646,7 +2646,7 @@ pub fn write_config_for(
     let anchors = files.join(", ");
     let stores = match env.backend {
         Backend::Sqlite => {
-            let dir = env.dir.path().display();
+            let dir = env.dir.path().to_string_lossy().replace('\\', "/");
             format!(
                 "[store]\nbackend = \"sqlite\"\npath = \"{dir}/{}\"\n\
                  [journal.authority]\nbackend = \"sqlite\"\npath = \"{dir}/{}\"\n\
@@ -2690,7 +2690,7 @@ pub fn write_config_for(
          transparency_report_cadence = \"yearly\"\n\
          [limits]\ncompute_threads = 2\n\
         {extra}\n",
-        state = state.display(),
+        state = state.to_string_lossy().replace('\\', "/"),
     );
     let path = state.join("broker.toml");
     std::fs::write(&path, text).unwrap();
@@ -2710,15 +2710,23 @@ impl Process {
     /// Start `rtk-broker` on `config` (without core dumps, since some runs crash on purpose)
     /// and wait for its listening line.
     pub async fn spawn(config: &Path, failpoints: Option<&str>, restore: bool) -> Process {
-        let mut command = tokio::process::Command::new("sh");
+        let binary = option_env!("CARGO_BIN_EXE_rtk-broker")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| rtk_testkit::bin_path("rtk-broker", "rtk-broker"));
+        #[cfg(unix)]
+        let mut command = {
+            let mut command = tokio::process::Command::new("sh");
+            command
+                .arg("-c")
+                .arg(r#"ulimit -c 0; exec "$0" "$@""#)
+                .arg(binary);
+            command
+        };
+        #[cfg(windows)]
+        let mut command = tokio::process::Command::new(binary);
         command
-            .arg("-c")
-            .arg("ulimit -c 0; exec \"$0\" \"$@\"")
-            .arg(
-                option_env!("CARGO_BIN_EXE_rtk-broker")
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_else(|| rtk_testkit::bin_path("rtk-broker", "rtk-broker")),
-            );
+            .arg("--parent-stdin")
+            .stdin(std::process::Stdio::piped());
         if restore {
             command.arg("--restore");
         }
@@ -2805,13 +2813,18 @@ impl Process {
             .unwrap()
     }
 
-    /// Stop it with SIGINT (its orderly shutdown) and wait for it to exit.
+    /// Ask the supervised process for an orderly shutdown.
     pub async fn stop(mut self) {
-        self.signal("INT");
+        drop(self.child.stdin.take());
         let status = self.exit().await;
         assert!(status.success(), "orderly shutdown: {status:?}");
     }
 
+    pub fn kill(&mut self) {
+        self.child.start_kill().unwrap();
+    }
+
+    #[cfg(unix)]
     /// Send a signal by its `kill -s` name.
     pub fn signal(&self, name: &str) {
         let pid = self.child.id().expect("the broker is running");

@@ -681,7 +681,7 @@ impl PgBins {
         };
         let find = |tool: &str| {
             dirs.iter()
-                .map(|dir| dir.join(tool))
+                .map(|dir| dir.join(format!("{tool}{}", std::env::consts::EXE_SUFFIX)))
                 .find(|path| path.is_file())
                 .ok_or_else(|| format!("PostgreSQL program `{tool}` not found in {origin}"))
         };

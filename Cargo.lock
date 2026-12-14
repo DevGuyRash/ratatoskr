@@ -5654,6 +5654,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "vt100",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5938,6 +5939,9 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "url",
+ "windows-permissions",
+ "windows-registry",
+ "windows-sys 0.61.2",
  "x25519-dalek 2.0.1",
  "zeroize",
 ]
@@ -6302,6 +6306,7 @@ dependencies = [
  "proptest",
  "rand_chacha 0.3.1",
  "rand_core 0.6.4",
+ "rtk-crypto",
  "rtk-types",
  "sha2 0.11.0",
  "subtle",
@@ -6369,6 +6374,7 @@ dependencies = [
  "rtk-delivery",
  "rtk-env",
  "rtk-identity",
+ "rtk-ipc",
  "rtk-kt",
  "rtk-labels",
  "rtk-mls",

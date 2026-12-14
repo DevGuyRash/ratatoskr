@@ -27,12 +27,7 @@ fn json(path: &Path, value: &impl serde::Serialize) {
 }
 fn private(path: &Path, bytes: &[u8]) {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
+    rtk_crypto::private_fs::create(path)
         .unwrap()
         .write_all(bytes)
         .unwrap();
@@ -559,14 +554,9 @@ async fn scenario(mut env: Env) {
     }
     client.close().await;
     let state = sdk::process::snapshot(&member, pki.now());
-    std::fs::set_permissions(state.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    std::fs::create_dir(state.path().join("endpoint-keys")).unwrap();
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(
-        state.path().join("endpoint-keys"),
-        std::fs::Permissions::from_mode(0o700),
-    )
-    .unwrap();
+    rtk_sdk::services::ipc::ensure_secure_socket_dir(state.path().join("endpoint-keys")).unwrap();
     std::fs::rename(
         state.path().join("machine-key"),
         state.path().join("endpoint-keys/machine.key"),
@@ -701,8 +691,7 @@ async fn scenario(mut env: Env) {
     }
     json(&path("config.json"), &config);
     let handoffs = state.path().join("delegate-handoffs");
-    std::fs::create_dir(&handoffs).unwrap();
-    std::fs::set_permissions(&handoffs, std::fs::Permissions::from_mode(0o700)).unwrap();
+    rtk_sdk::services::ipc::ensure_secure_socket_dir(&handoffs).unwrap();
     private(&handoffs.join("expired"), &[1, 2, 3]);
     private(
         &handoffs.join("expired.expires"),
@@ -712,6 +701,9 @@ async fn scenario(mut env: Env) {
         &handoffs.join("retrieved.expires"),
         &rtk_codec::to_vec(&rtk_types::Timestamp::UNIX_EPOCH).unwrap(),
     );
+    #[cfg(windows)]
+    rtk_crypto::private_fs::directory(state.path()).unwrap();
+    #[cfg(unix)]
     assert_eq!(
         std::fs::metadata(state.path())
             .unwrap()
@@ -785,12 +777,12 @@ async fn scenario(mut env: Env) {
         inventory_reader.join("machine-key"),
     )
     .unwrap();
-    std::os::unix::fs::symlink(
+    std::fs::copy(
         state.path().join("endpoint-keys/keys"),
         inventory_reader.join("keys"),
     )
     .unwrap();
-    std::os::unix::fs::symlink(
+    std::fs::copy(
         state.path().join("endpoint-keys/keys.params"),
         inventory_reader.join("keys.params"),
     )
@@ -1549,6 +1541,9 @@ async fn scenario(mut env: Env) {
         .as_str()
         .unwrap();
     let credential_file = handoffs.join(proposal);
+    #[cfg(windows)]
+    rtk_crypto::private_fs::open(&credential_file).unwrap();
+    #[cfg(unix)]
     assert_eq!(
         std::fs::metadata(&credential_file)
             .unwrap()

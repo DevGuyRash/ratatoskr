@@ -19,6 +19,9 @@ fn io(error: std::io::Error) -> SdkError {
 
 /// Load the broker's durable identity before opening the endpoint's trust configuration.
 pub fn key(directory: &Path) -> Result<VerifyingKey> {
+    #[cfg(windows)]
+    rtk_crypto::private_fs::directory(directory).map_err(io)?;
+    #[cfg(not(windows))]
     std::fs::create_dir_all(directory).map_err(io)?;
     Ok(
         rtk_broker::BrokerKeys::load_or_create(directory, "rtk.broker.kt")
@@ -187,14 +190,7 @@ pub async fn listen(
 
 fn private_write(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path).map_err(io)?;
+    let mut file = rtk_crypto::private_fs::create(path).map_err(io)?;
     file.write_all(bytes).map_err(io)?;
     file.sync_all().map_err(io)
 }

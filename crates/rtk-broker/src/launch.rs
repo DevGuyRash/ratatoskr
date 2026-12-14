@@ -224,8 +224,11 @@ pub async fn launch_with_enrollment(
         return Err(BrokerError::refused(rtk_types::Outcome::CapabilityAbsent));
     }
 
-    std::fs::create_dir_all(&config.state.dir)
-        .map_err(|e| BrokerError::Config(format!("cannot create the state directory: {e}")))?;
+    #[cfg(windows)]
+    let created = rtk_crypto::private_fs::directory(&config.state.dir);
+    #[cfg(not(windows))]
+    let created = std::fs::create_dir_all(&config.state.dir);
+    created.map_err(|e| BrokerError::Config(format!("cannot create the state directory: {e}")))?;
     match (
         &config.store,
         &config.journal.authority,
@@ -301,8 +304,17 @@ async fn open_sqlite<T>(
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
+    // LockFileEx excludes SQLite's own second handle on Windows.
+    #[cfg(windows)]
+    let lock_path = {
+        let mut name = path.as_os_str().to_owned();
+        name.push(".init-lock");
+        std::path::PathBuf::from(name)
+    };
+    #[cfg(not(windows))]
+    let lock_path = &path;
     let lock = options
-        .open(&path)
+        .open(lock_path)
         .map_err(|_| BrokerError::Failed("open SQLite database"))?;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {

@@ -1,4 +1,4 @@
-//! HTTP/1.1 + JSON and SSE over credential-checked Unix IPC (§17.5, §4.9).
+//! HTTP/1.1 + JSON and SSE over credential-checked local IPC (§17.5, §4.9).
 //!
 //! This module owns transport, authentication, bounds and response-contract validation. The
 //! executor owns domain decisions. It receives the registry's exhaustive typed request, never
@@ -22,7 +22,7 @@ use hyper_util::{
     service::TowerToHyperService,
 };
 use rtk_api::{OperationId, dto::MAX_JSON_BYTES};
-use rtk_ipc::{LoopbackHttpGuard, TokenId, TokenRegistry, UnixPeerListener};
+use rtk_ipc::{LoopbackHttpGuard, PeerListener, TokenId, TokenRegistry};
 use rtk_types::{HasOutcome, Outcome};
 use serde_json::Value;
 use std::{
@@ -41,7 +41,7 @@ const MAX_CONNECTIONS: usize = 64;
 const REQUEST_DEADLINE: Duration = Duration::from_secs(60);
 const STREAM_HEARTBEAT: Duration = Duration::from_secs(10);
 
-/// Authorized local account and per-client token. Unix peers are kernel-checked; loopback
+/// Authorized local account and per-client token. Local peers are kernel-checked; loopback
 /// requests use the account authorized by the token, without claiming a TCP peer's OS UID.
 /// Token identity scopes caller-owned resources and is never a principal assertion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -460,7 +460,7 @@ pub(crate) async fn local_post(
     limit: usize,
 ) -> Result<(StatusCode, bool, zeroize::Zeroizing<Vec<u8>>)> {
     tokio::time::timeout(REQUEST_DEADLINE, async {
-        let socket = tokio::net::UnixStream::connect(socket).await?;
+        let socket = rtk_ipc::connect_stream(socket).await?;
         if rtk_ipc::peer_credentials(&socket)?.uid != uid {
             return Err(Error::denied("local API server uid"));
         }
@@ -681,8 +681,10 @@ impl<E> Clone for Connection<E> {
 /// A bound local service. `run` owns every connection and waits for shutdown completion. The
 /// optional TCP listener is created only when the validated configuration explicitly enables it.
 pub struct LocalApi<E> {
-    local: UnixPeerListener,
+    local: PeerListener,
+    #[cfg(unix)]
     socket: PathBuf,
+    #[cfg(unix)]
     socket_inode: (u64, u64),
     loopback: Option<(TcpListener, Arc<LoopbackHttpGuard>)>,
     loopback_label: &'static str,
@@ -696,6 +698,7 @@ impl<E: ApiExecutor> LocalApi<E> {
         executor: Arc<E>,
         loopback: &LoopbackConfig,
     ) -> Result<Self> {
+        #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         let decision = loopback.decision(tokens.clone())?;
         let loopback_label = decision.label();
@@ -706,11 +709,14 @@ impl<E: ApiExecutor> LocalApi<E> {
             LoopbackDecision::Disabled => None,
         };
         let socket = socket.as_ref().to_path_buf();
-        let local = UnixPeerListener::bind(&socket, expected_uid).await?;
+        let local = PeerListener::bind(&socket, expected_uid).await?;
+        #[cfg(unix)]
         let metadata = std::fs::symlink_metadata(&socket)?;
         Ok(Self {
             local,
+            #[cfg(unix)]
             socket,
+            #[cfg(unix)]
             socket_inode: (metadata.dev(), metadata.ino()),
             loopback: tcp,
             loopback_label,
@@ -773,9 +779,11 @@ impl<E: ApiExecutor> LocalApi<E> {
 }
 impl<E> Drop for LocalApi<E> {
     fn drop(&mut self) {
+        #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         self.shared.shutdown.cancel();
         // Do not remove a replacement installed at this path after our listener was bound.
+        #[cfg(unix)]
         if std::fs::symlink_metadata(&self.socket)
             .is_ok_and(|m| (m.dev(), m.ino()) == self.socket_inode)
         {

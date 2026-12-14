@@ -477,7 +477,7 @@ async fn shutdown_signal() {
     }
     #[cfg(not(unix))]
     {
-        std::future::pending::<()>().await;
+        let _ = tokio::signal::ctrl_c().await;
     }
 }
 

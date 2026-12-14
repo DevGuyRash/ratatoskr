@@ -20,6 +20,7 @@ pub struct InstallFile {
 #[derive(Clone, Debug)]
 pub struct SystemInstall {
     pub files: Vec<InstallFile>,
+    #[cfg(target_os = "linux")]
     request: SystemInstallRequest,
 }
 fn identity(role: ProcessRole) -> String {
@@ -135,6 +136,7 @@ impl SystemInstall {
         });
         Ok(Self {
             files,
+            #[cfg(target_os = "linux")]
             request: request.clone(),
         })
     }

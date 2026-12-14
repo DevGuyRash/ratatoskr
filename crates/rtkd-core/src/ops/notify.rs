@@ -194,13 +194,11 @@ mod enabled {
         let bytes = rtk_codec::to_vec(records).map_err(|_| Error::malformed("notify index"))?;
         use tokio::io::AsyncWriteExt;
         let temporary = directory.join("index.partial");
-        let mut file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(&temporary)
-            .await?;
+        let mut options = tokio::fs::OpenOptions::new();
+        options.create(true).truncate(true).write(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(&temporary).await?;
         file.write_all(&bytes).await?;
         file.sync_all().await?;
         tokio::fs::rename(temporary, directory.join("index.rce")).await?;

@@ -1,4 +1,4 @@
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 
 #[doc = "Real daemon fixture for PRD §§6.12 and 21.4 locator opening."]
 #[path = "../../rtkd-core/tests/support/ops_daemon.rs"]
@@ -14,7 +14,7 @@ use std::time::Duration;
 
 #[tokio::test]
 async fn owned_daemon_lease_bootstraps_and_calls_up() {
-    let state = tempfile::tempdir().unwrap();
+    let state = rtk_testkit::private_tempdir().unwrap();
     let lease = DaemonLease::start_with_binary(state.path(), rtk_testkit::bin_path("rtkd", "rtkd"))
         .await
         .unwrap();
@@ -37,7 +37,29 @@ async fn owned_daemon_lease_bootstraps_and_calls_up() {
         panic!("local up failed")
     };
     assert!(result.embedded_broker);
+    #[cfg(windows)]
+    {
+        assert_eq!(result.classes.custodian, rtk_types::CustodianClass::Sc3);
+        assert_eq!(result.classes.enforcement, rtk_types::EnforcementClass::X1);
+        assert!(
+            result
+                .classes
+                .unavailable
+                .iter()
+                .any(|id| id.as_str() == "secret.s2.bound")
+        );
+        assert!(
+            result
+                .classes
+                .s2_guidance
+                .as_deref()
+                .unwrap()
+                .contains("SC-1")
+        );
+    }
+    let address = broker_address(state.path());
     lease.shutdown().await;
+    wait_for_exit(address).await;
 
     let status = async || {
         let lease =
@@ -311,4 +333,40 @@ async fn binary_sets_a_reminder_the_daemon_fires() {
     assert_eq!(listed["note"], "from the command line");
     assert_eq!(listed["late"], false);
     daemon.stop();
+}
+
+fn broker_address(state: &std::path::Path) -> std::net::SocketAddr {
+    let config = std::fs::read_to_string(state.join("broker/broker.toml")).unwrap();
+    config
+        .lines()
+        .find_map(|line| line.strip_prefix("listen = "))
+        .unwrap()
+        .trim_matches('"')
+        .parse()
+        .unwrap()
+}
+
+async fn wait_for_exit(address: std::net::SocketAddr) {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while tokio::net::TcpStream::connect(address).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("embedded broker survived its owner");
+}
+
+#[tokio::test]
+async fn broker_exits_with_abruptly_terminated_daemon_and_same_state_reopens() {
+    let mut daemon = support::Daemon::start().await;
+    let up = daemon.up().await;
+    let address = broker_address(daemon.state.path());
+    drop(tokio::net::TcpStream::connect(address).await.unwrap());
+    daemon.kill();
+    wait_for_exit(address).await;
+    daemon.restart().await;
+    let reopened = daemon.up().await;
+    assert_eq!(reopened.device, up.device);
+    assert_eq!(reopened.solo.space, up.solo.space);
+    assert!(reopened.embedded_broker);
 }

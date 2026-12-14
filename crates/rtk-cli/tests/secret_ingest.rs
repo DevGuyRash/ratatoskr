@@ -1,4 +1,4 @@
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 //! The CLI must honor the custodian's answer, rather than treating an issued plan as ingestion.
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -6,7 +6,7 @@ use hyper_util::rt::TokioIo;
 use rtk_api::{OperationId, Request, dto::*};
 use rtk_types::{Outcome, RequestId};
 use rtkd_core::api::{ApiCaller, ApiExecutor, LocalApi};
-use std::{io::Write, os::unix::fs::OpenOptionsExt, sync::Arc, time::Duration};
+use std::{io::Write, sync::Arc, time::Duration};
 use tokio::sync::watch;
 
 struct PlanExecutor {
@@ -31,19 +31,14 @@ impl ApiExecutor for PlanExecutor {
 }
 
 async fn reply_is_preserved(answer: rtkd_core::ingest_http::IngestAnswer, expected: Outcome) {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = rtk_testkit::private_tempdir().unwrap();
     let socket = directory.path().join("ingest.sock");
-    let upload = rtk_ipc::UnixPeerListener::bind(&socket, nix::unistd::geteuid().as_raw())
+    let upload = rtk_ipc::PeerListener::bind(&socket, rtk_ipc::current_user_id())
         .await
         .unwrap();
     let tokens = rtk_ipc::TokenRegistry::new();
     let creator_token = tokens.mint(&mut rand_core::OsRng).unwrap();
-    let mut file = std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(socket.with_extension("token"))
-        .unwrap();
+    let mut file = rtk_crypto::private_fs::create(socket.with_extension("token")).unwrap();
     file.write_all(creator_token.authorization_header().as_str().as_bytes())
         .unwrap();
     file.sync_all().unwrap();
@@ -94,7 +89,7 @@ async fn reply_is_preserved(answer: rtkd_core::ingest_http::IngestAnswer, expect
     let api_socket = directory.path().join("api.sock");
     let api = LocalApi::bind(
         &api_socket,
-        nix::unistd::geteuid().as_raw(),
+        rtk_ipc::current_user_id(),
         api_tokens,
         executor,
         &Default::default(),

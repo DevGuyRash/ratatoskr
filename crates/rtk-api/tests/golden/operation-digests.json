@@ -302,19 +302,19 @@
   "daemon.start": {
     "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
     "request": "ce523aea0680e24aef57a54f2cf8f14051d38af1bc3584e6ee80d14b543a8c79",
-    "response": "6f937243e78be9995c000654991325ec31a135fd62eacd6a455cc37764630dc4",
+    "response": "97ad093ea59aa2bf4994a8babac72c1c18c55808fdb634418549c9f65fa4ecfd",
     "schema": "cli.json.daemon.start/4"
   },
   "daemon.status": {
     "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
     "request": "d202cdbb7e12129d4e795b7f62e7f2865d523d47e7439b7b36161b876b54ad1e",
-    "response": "552cbd4a83e40ae3b0cbd6f4b4b4a4e2002bfe160d6a0faee9461746453602d1",
+    "response": "9ec29f6ecca987151d73a88b568a6063ad986535c4f89faa86e61faa087655f7",
     "schema": "cli.json.daemon.status/4"
   },
   "daemon.stop": {
     "outcomes": "90ba27c9a5f86e2ce85f8201ce348343e93f32d9d3063e6975a0a4a1ac18a003",
     "request": "5fc12932d7eb0ce828a73e06376dc44ff0ed0dafd2f1a36292dec32870f62ac1",
-    "response": "ad3ad5493e291c80e8be71816c9b772d5c27dd54d84e4d1c5a72159791535e8b",
+    "response": "940e95cb95e207e32dbe11dacbdf9a6f0c29efa1ccc3db8d34c85379c8d463bd",
     "schema": "cli.json.daemon.stop/4"
   },
   "delegate.create": {
@@ -709,7 +709,7 @@
   },
   "preflight": {
     "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
-    "request": "259f7bcdf9f450ab8df773342155c246f61b5983cb26c49fb8773845d88467ef",
+    "request": "db8276cccba687f5e5cdb9d761bede7d7bdadd8b389ae63b470693258e7f4191",
     "response": "b839e8db31c91c21b282bcb73de059df17099258639fe9cfb9bef3e565dab215",
     "schema": "cli.json.preflight/13"
   },
@@ -913,7 +913,7 @@
   },
   "secret.put": {
     "outcomes": "2b752589355bced0a97fe580d29cf0c8816dab084380a02d97849ed59b2ec2c3",
-    "request": "1925a456648273b8b492468d5ac63b2263ee783b868b7dd789c6522b3d477874",
+    "request": "970ae8c5024654e3cb80a3dad682dc7dc15ea6eaef2a00c33e851da0d09ca5fd",
     "response": "9782a30ce742be9f711753f548ea6302e8dddcd3b57ebf954a43c1a4ac2feefe",
     "schema": "cli.json.secret.put/7"
   },
@@ -1100,7 +1100,7 @@
   "up": {
     "outcomes": "55466d6441b2dd90c441c4489be1c9f826c7accccb2433507671b69a661c3f62",
     "request": "bcf9291fe0ceb456008685989a3ed6022802688f18267664ab0e6ea4abb89485",
-    "response": "8b6c53cfc24476a893ce5a20ba028a35fa8e103bb5dc84a1e1397cf6aca01290",
+    "response": "8be57bf00126433df91de6370c3a5a18396147d4591a9302ff367e1856b5722f",
     "schema": "cli.json.up/3"
   },
   "wait-for": {

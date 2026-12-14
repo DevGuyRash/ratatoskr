@@ -44,6 +44,9 @@ pub struct ClassReport {
     pub basis: ClassBasis,
     #[schemars(with = "Vec<Via<CapabilityId>>")]
     pub unavailable: Vec<CapabilityId>,
+    /// Platform guidance for a user installation that cannot provide S2 custody.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s2_guidance: Option<String>,
 }
 
 /// Install the signed distribution; system installation requires OS consent.

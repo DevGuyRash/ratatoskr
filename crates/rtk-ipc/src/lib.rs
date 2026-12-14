@@ -978,6 +978,18 @@ mod parser_tests {
     }
 }
 
+/// Create or verify an owner-only Windows state directory with inheritable access.
+#[cfg(windows)]
+pub fn ensure_secure_socket_dir(path: impl AsRef<Path>) -> Result<(), IpcError> {
+    rtk_crypto::private_fs::directory(path).map_err(|e| {
+        if e.kind() == ErrorKind::PermissionDenied {
+            IpcError::InsecureSocketPath
+        } else {
+            IpcError::Io(e)
+        }
+    })
+}
+
 /// Ensures a directory exists, is owned by the current Unix user, and has mode 0700. Only the
 /// final directory is checked for symlinks; system directories such as `/var` and `/tmp` may be
 /// symlinked ancestors on supported Unix platforms.

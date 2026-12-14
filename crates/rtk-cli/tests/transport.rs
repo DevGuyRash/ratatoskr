@@ -1,17 +1,16 @@
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 
 use rtk_api::{Operation, ops};
 use serde_json::{Value, json};
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{UnixListener, UnixStream},
     process::Command,
 };
 
 const WAIT: Duration = Duration::from_secs(30);
 
-async fn request(stream: &mut UnixStream) -> Vec<u8> {
+async fn request(stream: &mut rtk_ipc::LocalStream) -> Vec<u8> {
     let mut bytes = Vec::new();
     loop {
         let mut chunk = [0_u8; 4096];
@@ -37,7 +36,7 @@ async fn request(stream: &mut UnixStream) -> Vec<u8> {
     }
 }
 
-async fn answer(stream: &mut UnixStream, value: &Value) {
+async fn answer(stream: &mut rtk_ipc::LocalStream, value: &Value) {
     let body = serde_json::to_vec(value).unwrap();
     stream
         .write_all(
@@ -68,9 +67,11 @@ async fn native_and_web_locators_reach_the_local_resolver() {
     use rtk_api::dto::LocatorResolveRequest;
     use rtk_proto::{LocatorKind, LocatorTarget};
     use rtk_types::{HeaderDigest, Seq, SpaceId};
-    let dir = tempfile::tempdir().unwrap();
+    let dir = rtk_testkit::private_tempdir().unwrap();
     let path = dir.path().join("api.sock");
-    let listener = UnixListener::bind(&path).unwrap();
+    let listener = rtk_ipc::PeerListener::bind(&path, rtk_ipc::current_user_id())
+        .await
+        .unwrap();
     let mut rng = rtk_crypto::SeededRng::from_u64(42);
     let locator = rtk_links::locator::LocatorKey::generate(&mut rng)
         .seal(
@@ -126,9 +127,11 @@ async fn native_and_web_locators_reach_the_local_resolver() {
 
 #[tokio::test]
 async fn real_watch_emits_a_response_while_the_stream_remains_open() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = rtk_testkit::private_tempdir().unwrap();
     let path = dir.path().join("api.sock");
-    let listener = UnixListener::bind(&path).unwrap();
+    let listener = rtk_ipc::PeerListener::bind(&path, rtk_ipc::current_user_id())
+        .await
+        .unwrap();
     let first = rtk_cli::reported(
         rtk_api::OperationId::StateWatch,
         rtk_types::Outcome::NotFound,
@@ -179,9 +182,11 @@ async fn real_watch_emits_a_response_while_the_stream_remains_open() {
 #[tokio::test]
 async fn daemon_uid_mismatch_sends_no_http_bytes_for_unary_or_watch() {
     for streaming in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = rtk_testkit::private_tempdir().unwrap();
         let path = dir.path().join("api.sock");
-        let listener = UnixListener::bind(&path).unwrap();
+        let listener = rtk_ipc::PeerListener::bind(&path, rtk_ipc::current_user_id())
+            .await
+            .unwrap();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut byte = [0_u8; 1];
@@ -194,7 +199,7 @@ async fn daemon_uid_mismatch_sends_no_http_bytes_for_unary_or_watch() {
         let mut command = rtk(&path);
         command.args(["--json"]).env(
             "RTK_SERVER_UID",
-            (nix::unistd::geteuid().as_raw() + 1).to_string(),
+            (rtk_ipc::current_user_id() + 1).to_string(),
         );
         if streaming {
             command.args(["state", "watch", "--args", r#"{"space":"space:aaaaaaaaaaaaaaaaaaaaaaaaaa","register":"status","after":null,"limit":1}"#]);
@@ -216,9 +221,11 @@ async fn daemon_uid_mismatch_sends_no_http_bytes_for_unary_or_watch() {
 
 #[tokio::test]
 async fn generated_send_key_can_be_reused_after_an_unknown_outcome() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = rtk_testkit::private_tempdir().unwrap();
     let path = dir.path().join("api.sock");
-    let listener = UnixListener::bind(&path).unwrap();
+    let listener = rtk_ipc::PeerListener::bind(&path, rtk_ipc::current_user_id())
+        .await
+        .unwrap();
     let server = tokio::spawn(async move {
         let mut seen = Vec::new();
         for _ in 0..2 {
@@ -276,9 +283,11 @@ async fn generated_send_key_can_be_reused_after_an_unknown_outcome() {
 
 #[tokio::test]
 async fn api_token_stdin_reads_one_bounded_line_without_waiting_for_eof() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = rtk_testkit::private_tempdir().unwrap();
     let path = dir.path().join("api.sock");
-    let listener = UnixListener::bind(&path).unwrap();
+    let listener = rtk_ipc::PeerListener::bind(&path, rtk_ipc::current_user_id())
+        .await
+        .unwrap();
     let server = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         let bytes = request(&mut stream).await;
@@ -315,11 +324,15 @@ async fn api_token_stdin_reads_one_bounded_line_without_waiting_for_eof() {
 #[tokio::test]
 async fn real_secret_put_preserves_refusal_and_rejects_untrusted_handoffs() {
     for (plan_mismatch, uid_mismatch) in [(false, false), (true, false), (false, true)] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = rtk_testkit::private_tempdir().unwrap();
         let path = dir.path().join("api.sock");
         let custody = dir.path().join("custodian.sock");
-        let listener = UnixListener::bind(&path).unwrap();
-        let custodian = UnixListener::bind(&custody).unwrap();
+        let listener = rtk_ipc::PeerListener::bind(&path, rtk_ipc::current_user_id())
+            .await
+            .unwrap();
+        let custodian = rtk_ipc::PeerListener::bind(&custody, rtk_ipc::current_user_id())
+            .await
+            .unwrap();
         let plan_socket = if plan_mismatch {
             dir.path().join("other.sock")
         } else {
@@ -329,6 +342,9 @@ async fn real_secret_put_preserves_refusal_and_rejects_untrusted_handoffs() {
             let (mut stream, _) = listener.accept().await.unwrap();
             let bytes = request(&mut stream).await;
             assert!(!bytes.windows(16).any(|part| part == b"value-from-stdin"));
+            let start = bytes.windows(4).position(|x| x == b"\r\n\r\n").unwrap() + 4;
+            let plan_args: Value = serde_json::from_slice(&bytes[start..]).unwrap();
+            assert_eq!(plan_args["source"], "file");
             let plan = ops::SecretPut::response(rtk_api::dto::Reply::Completed {
                 result: rtk_api::dto::SecretIngestPlan {
                     custodian_socket: plan_socket.display().to_string(),
@@ -386,7 +402,7 @@ async fn real_secret_put_preserves_refusal_and_rejects_untrusted_handoffs() {
                 .env("RTK_CUSTODIAN_TOKEN", "Bearer test")
                 .env(
                     "RTK_CUSTODIAN_UID",
-                    (nix::unistd::geteuid().as_raw() + u32::from(uid_mismatch)).to_string(),
+                    (rtk_ipc::current_user_id() + u32::from(uid_mismatch)).to_string(),
                 )
                 .output(),
         )

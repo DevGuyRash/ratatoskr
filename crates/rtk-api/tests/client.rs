@@ -733,7 +733,7 @@ mod corpus;
 mod exchange;
 
 #[tokio::test]
-async fn every_operation_round_trips_over_its_real_unix_http_or_sse_binding() {
+async fn every_operation_round_trips_over_its_real_local_http_or_sse_binding() {
     let fixtures = corpus::requests();
     let responses = Arc::new(corpus::responses());
     let server_responses = Arc::clone(&responses);
