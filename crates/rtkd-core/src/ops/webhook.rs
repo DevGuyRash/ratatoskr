@@ -308,7 +308,33 @@ fn transport(space: SpaceId, status: MemberHookStatus) -> Result<Observed> {
     })
 }
 
-pub(super) fn member_destination(
+pub(super) fn check_registration<'a>(
+    input: &'a WebhookRegisterRequest,
+    rights: &BTreeSet<rtk_policy::Right>,
+    endpoint: &rtk_sdk::Endpoint,
+) -> Result<Option<&'a str>> {
+    let right = match input.kind {
+        WebhookKind::Ping => Kind::Ping.right(),
+        WebhookKind::Egress => Kind::Egress.right(),
+        WebhookKind::Ingest => Kind::Ingest.right(),
+        WebhookKind::MemberDelivery => "read",
+    };
+    let required = rtk_policy::Right::new(right).map_err(domain)?;
+    if !rights.iter().any(|held| held.covers(&required)) {
+        return Err(Error::denied("webhook registration authority"));
+    }
+    if input.kind == WebhookKind::MemberDelivery {
+        return member_destination(input, endpoint.device(), endpoint.now()).map(Some);
+    }
+    if let Some(url) = &input.sink_url
+        && rtk_net::Destination::parse(url).map_err(domain)?.protocol() != rtk_net::Protocol::Https
+    {
+        return Err(Error::denied("webhook HTTPS origin"));
+    }
+    Ok(None)
+}
+
+fn member_destination(
     input: &WebhookRegisterRequest,
     device: rtk_types::DeviceId,
     now: Timestamp,
@@ -345,13 +371,24 @@ pub(super) fn member_destination(
     Ok(url)
 }
 
-pub(super) async fn register_member(
+pub(super) async fn register(
     context: &DispatchContext,
     input: WebhookRegisterRequest,
 ) -> Result<WebhookView> {
     let runtime = context.endpoint()?;
-    let now = runtime.endpoint().now();
-    let sink_url = member_destination(&input, runtime.device(), now)?.to_owned();
+    let endpoint = runtime.endpoint();
+    let view = endpoint
+        .authority_view(input.space, runtime.principal())
+        .await
+        .map_err(domain)?;
+    let Some(url) = check_registration(&input, &view.rights, endpoint)? else {
+        return Err(Error::refused(
+            Outcome::TargetUnavailable,
+            "webhook registration service assembly",
+        ));
+    };
+    let now = endpoint.now();
+    let sink_url = url.to_owned();
     let space = input.space;
     let expires = input
         .expiry

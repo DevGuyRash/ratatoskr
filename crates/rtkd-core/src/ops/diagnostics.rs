@@ -1521,31 +1521,7 @@ async fn preflight_other(
             );
         }
         PreflightAction::Webhook(webhook) => {
-            let right = match webhook.kind {
-                WebhookKind::Ping => "webhook:register:ping",
-                WebhookKind::Egress => "webhook:register:egress",
-                WebhookKind::Ingest => "webhook:register:ingest",
-                WebhookKind::MemberDelivery => "read",
-            };
-            if !rights.iter().any(|held| {
-                rtk_policy::Right::new(right).is_ok_and(|required| held.covers(&required))
-            }) {
-                return Err(Error::refused(
-                    Outcome::PolicyDenied,
-                    "webhook registration authority",
-                ));
-            }
-            if webhook.kind == WebhookKind::MemberDelivery {
-                super::webhook::member_destination(webhook, endpoint.device(), endpoint.now())?;
-            } else if let Some(url) = &webhook.sink_url {
-                let destination = rtk_net::Destination::parse(url).map_err(domain)?;
-                if destination.protocol() != rtk_net::Protocol::Https {
-                    return Err(Error::refused(
-                        Outcome::PolicyDenied,
-                        "webhook HTTPS origin",
-                    ));
-                }
-            }
+            super::webhook::check_registration(webhook, &rights, endpoint)?;
             registration = Some(RegistrationPrediction {
                 level: None,
                 kind: Some(RegistrationKind::Webhook(webhook.kind.clone())),

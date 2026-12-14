@@ -27,19 +27,14 @@ pub(super) async fn dispatch(
             operation,
             super::webhook::remove(&context, input.registration).await?,
         ),
-        Request::WebhookRegister(input)
-            if input.kind == rtk_api::dto::WebhookKind::MemberDelivery =>
-        {
-            crate::api::completed(
-                operation,
-                super::webhook::register_member(&context, input).await?,
-            )
+        Request::WebhookRegister(input) => {
+            crate::api::completed(operation, super::webhook::register(&context, input).await?)
         }
         Request::WebhookVerify(input) => crate::api::completed(
             operation,
             super::webhook::verify(&context, input.registration).await?,
         ),
-        Request::WebhookRegister(_) | Request::WebhookRotate(_) | Request::WebhookRedrive(_) => {
+        Request::WebhookRotate(_) | Request::WebhookRedrive(_) => {
             unavailable(operation, "webhook registration service assembly")
         }
         Request::BridgeAttach(_)

@@ -2198,6 +2198,65 @@ async fn webhook_removal_checks_owner_and_kind_and_returns_the_durable_head() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn webhook_registration_and_preflight_refuse_missing_rights_without_contacting_the_sink() {
+    let ca = rtk_testkit::TestCa::new();
+    let sink = rtk_testkit::WebhookSink::start(&ca).await;
+    let network = common::loopback_network(
+        &ca,
+        Arc::new(rtk_env::SystemClock),
+        &[common::port_of(&sink.url())],
+    );
+    let team = Team::native_with_network(Some(network)).await;
+    let (a, b) = team.sockets().await;
+    let before = team.bob.endpoint.history(team.space).await.unwrap().len();
+    for kind in [WebhookKind::Ping, WebhookKind::Egress, WebhookKind::Ingest] {
+        let request = WebhookRegisterRequest {
+            space: team.space,
+            kind,
+            sink_url: Some(sink.url()),
+            device: None,
+            selector: None,
+            expiry: None,
+            scope: ExternalEffectScope::Notify,
+            stance: WebhookStance::DuplicateTolerant,
+            signing: WebhookSigning::Ed25519,
+            ingest: None,
+            approval: None,
+            age_recipient: None,
+        };
+        refused(
+            b.call::<ops::Preflight>(&PreflightRequest {
+                action: PreflightAction::Webhook(request.clone()),
+                cached_only: true,
+            })
+            .await,
+            Outcome::PolicyDenied,
+        );
+        refused(
+            b.call::<ops::WebhookRegister>(&request).await,
+            Outcome::PolicyDenied,
+        );
+    }
+    assert!(sink.deliveries().is_empty());
+    assert!(
+        completed(b.call::<ops::WebhookList>(&page(team.space)).await)
+            .items
+            .is_empty()
+    );
+    assert_eq!(
+        team.bob.endpoint.history(team.space).await.unwrap().len(),
+        before
+    );
+    a.close().await;
+    b.close().await;
+    close_broker_client(team.a).await;
+    close_broker_client(team.b).await;
+    if let ServiceBroker::Native { broker, .. } = team._broker {
+        broker.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn verified_member_transport_receives_the_offline_devices_signed_frame() {
     use rtk_webhooks::member::{DeliveryProof, SessionBinding, verify_request};
     let ca = rtk_testkit::TestCa::new();
