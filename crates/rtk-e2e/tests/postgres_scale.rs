@@ -122,8 +122,10 @@ impl Lane {
         open_or_refusal(&reply)
     }
 
-    async fn reconnect(&mut self, ca: &rtk_testkit::TestCa) -> Result<(), Outcome> {
-        let next = Client::establish(self.address, ca, &self.client.id, Binding::Exporter).await?;
+    async fn reconnect(&mut self, ca: &rtk_testkit::TestCa) -> Result<(), (Outcome, String)> {
+        let next =
+            Client::establish_with(self.address, ca, &self.client.id, Binding::Exporter, None)
+                .await?;
         std::mem::replace(&mut self.client, next).abort();
         Ok(())
     }
@@ -134,19 +136,22 @@ impl Lane {
         let started = Instant::now();
         loop {
             let result = match self.client.try_call(request).await {
-                Some(reply) => open_or_refusal(&reply),
+                Some(reply) => open_or_refusal(&reply).map_err(|outcome| {
+                    let detail = outcome.to_string();
+                    (outcome, detail)
+                }),
                 None => match self.reconnect(ca).await {
                     Ok(()) if started.elapsed() < WAIT => continue,
                     Ok(()) => panic!("connection repeatedly closed during recovery"),
-                    Err(outcome) => Err(outcome),
+                    Err(failure) => Err(failure),
                 },
             };
             match result {
                 Ok(result) => return result,
-                Err(error) if transient(&error) && started.elapsed() < WAIT => {
+                Err((error, _)) if transient(&error) && started.elapsed() < WAIT => {
                     tokio::time::sleep(Duration::from_millis(40)).await
                 }
-                Err(error) => panic!("recovery failed: {error}"),
+                Err((_, reason)) => panic!("recovery failed: {reason}"),
             }
         }
     }

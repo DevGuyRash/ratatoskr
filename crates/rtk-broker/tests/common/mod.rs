@@ -1421,9 +1421,9 @@ const READ_AHEAD: usize = 16;
 impl Client {
     /// Connect and establish a session, panicking on refusal.
     pub async fn connect(addr: SocketAddr, ca: &TestCa, id: &Identity) -> Client {
-        Self::establish(addr, ca, id, Binding::Exporter)
+        Self::establish_with(addr, ca, id, Binding::Exporter, None)
             .await
-            .unwrap_or_else(|outcome| panic!("session refused: {outcome}"))
+            .unwrap_or_else(|(_, reason)| panic!("{reason}"))
     }
 
     /// Connect with a tiny socket receive buffer: once the test stops consuming, the broker's
@@ -1431,7 +1431,7 @@ impl Client {
     pub async fn connect_slow(addr: SocketAddr, ca: &TestCa, id: &Identity) -> Client {
         Self::establish_with(addr, ca, id, Binding::Exporter, Some(4_096))
             .await
-            .unwrap_or_else(|outcome| panic!("session refused: {outcome}"))
+            .unwrap_or_else(|(_, reason)| panic!("{reason}"))
     }
 
     /// Connect and try to establish a session; the refusal's outcome on failure.
@@ -1441,7 +1441,9 @@ impl Client {
         id: &Identity,
         binding: Binding,
     ) -> Result<Client, Outcome> {
-        Self::establish_with(addr, ca, id, binding, None).await
+        Self::establish_with(addr, ca, id, binding, None)
+            .await
+            .map_err(|(outcome, _)| outcome)
     }
 
     /// Connect offering `extra` optional capabilities besides the mandatory ones.
@@ -1463,16 +1465,16 @@ impl Client {
             CapabilityOffer::local(ids).unwrap(),
         )
         .await
-        .unwrap_or_else(|outcome| panic!("session refused: {outcome}"))
+        .unwrap_or_else(|(_, reason)| panic!("{reason}"))
     }
 
-    async fn establish_with(
+    pub(super) async fn establish_with(
         addr: SocketAddr,
         ca: &TestCa,
         id: &Identity,
         binding: Binding,
         receive_buffer: Option<u32>,
-    ) -> Result<Client, Outcome> {
+    ) -> Result<Client, (Outcome, String)> {
         Self::establish_offer(addr, ca, id, binding, receive_buffer, offer()).await
     }
 
@@ -1483,7 +1485,7 @@ impl Client {
         binding: Binding,
         receive_buffer: Option<u32>,
         offer: CapabilityOffer,
-    ) -> Result<Client, Outcome> {
+    ) -> Result<Client, (Outcome, String)> {
         let tls = tls_connect_buffered(addr, ca, receive_buffer).await;
         let bound = match binding {
             Binding::Exporter => Some(exporter(&tls)),
@@ -1505,7 +1507,7 @@ impl Client {
             Err(tokio_tungstenite::tungstenite::Error::Http(response))
                 if response.status() == http::StatusCode::FORBIDDEN =>
             {
-                return Err(Outcome::PolicyDenied);
+                return Err((Outcome::PolicyDenied, "websocket upgrade forbidden".into()));
             }
             Err(error) => panic!("websocket upgrade failed: {error}"),
         };
@@ -1517,10 +1519,7 @@ impl Client {
             offer,
         };
         send_frame(&mut ws, &Frame::wrap(1, &hello).unwrap()).await;
-        let reply = recv_frame(&mut ws)
-            .await
-            .ok_or(Outcome::TargetUnavailable)?;
-        let challenge: Signed<BrokerChallenge> = open_or_refusal(&reply)?;
+        let challenge: Signed<BrokerChallenge> = session_reply(&mut ws).await?;
         challenge.statement.check(&hello).unwrap();
         let proof = SessionProof {
             device: id.device,
@@ -1536,10 +1535,7 @@ impl Client {
             credential: id.credential.clone(),
         };
         send_frame(&mut ws, &Frame::wrap(2, &prove).unwrap()).await;
-        let reply = recv_frame(&mut ws)
-            .await
-            .ok_or(Outcome::TargetUnavailable)?;
-        let ready: SessionReady = open_or_refusal(&reply)?;
+        let ready: SessionReady = session_reply(&mut ws).await?;
         let (sink, mut stream) = ws.split();
         let (tx, incoming) = tokio::sync::mpsc::channel(READ_AHEAD);
         let reader = tokio::spawn(async move {
@@ -1759,16 +1755,45 @@ where
         .unwrap();
 }
 
-pub async fn recv_frame<S>(ws: &mut WebSocketStream<S>) -> Option<Frame>
+pub(super) async fn session_reply<B: FrameBody>(
+    ws: &mut WebSocketStream<Tls>,
+) -> Result<B, (Outcome, String)> {
+    let started = std::time::Instant::now();
+    let frame = recv_frame(ws).await.map_err(|reason| {
+        let detail = format!(
+            "{} after {:?}: transport {reason}",
+            B::OP,
+            started.elapsed()
+        );
+        (Outcome::TargetUnavailable, detail)
+    })?;
+    open_or_refusal(&frame).map_err(|outcome| {
+        let detail = format!(
+            "{} after {:?}: broker refused {outcome}",
+            B::OP,
+            started.elapsed()
+        );
+        (outcome, detail)
+    })
+}
+
+async fn recv_frame<S>(ws: &mut WebSocketStream<S>) -> Result<Frame, String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    use tokio_tungstenite::tungstenite::{Error, error::ProtocolError};
     loop {
-        match ws.next().await? {
+        match ws.next().await.ok_or("end of stream")? {
             Ok(Message::Binary(bytes)) => {
-                return Some(Frame::decode(&bytes, rtk_proto::MAX_FRAME_LEN).unwrap());
+                return Ok(Frame::decode(&bytes, rtk_proto::MAX_FRAME_LEN).unwrap());
             }
-            Ok(Message::Close(_)) | Err(_) => return None,
+            Ok(Message::Close(_)) => return Err("close".into()),
+            Err(Error::Io(error)) => return Err(format!("I/O {:?} ({error})", error.kind())),
+            Err(Error::Protocol(ProtocolError::ResetWithoutClosingHandshake)) => {
+                return Err("reset without close".into());
+            }
+            Err(Error::Protocol(_)) => return Err("protocol error".into()),
+            Err(_) => return Err("WebSocket error".into()),
             Ok(_) => {}
         }
     }

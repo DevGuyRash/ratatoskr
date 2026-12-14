@@ -408,10 +408,17 @@ async fn channel_bindings(env: Env) {
     let broker = env.start(Start::default()).await;
     let native = env.org.identity();
     for binding in [Binding::Wrong, Binding::None] {
-        let refused = Client::establish(broker.addr, &env.ca, &native, binding)
-            .await
-            .err();
-        assert_eq!(refused, Some(Outcome::SignatureInvalid), "{binding:?}");
+        let (outcome, detail) =
+            Client::establish_with(broker.addr, &env.ca, &native, binding, None)
+                .await
+                .err()
+                .expect("invalid binding accepted");
+        assert_eq!(outcome, Outcome::SignatureInvalid, "{binding:?}");
+        assert!(detail.starts_with("session.ready after "), "{detail}");
+        assert!(
+            detail.contains("broker refused signature-invalid"),
+            "{detail}"
+        );
     }
     let refused = Client::establish(
         broker.addr,
@@ -877,10 +884,16 @@ async fn edge(env: Env) {
     let (mut ws, _) = tokio_tungstenite::client_async("wss://localhost/v1/ws", tls)
         .await
         .unwrap();
-    let ended = tokio::time::timeout(Duration::from_secs(10), recv_frame(&mut ws))
-        .await
-        .expect("the session establishment deadline closes an idle WebSocket");
-    assert!(ended.is_none());
+    let (outcome, detail) = tokio::time::timeout(
+        Duration::from_secs(10),
+        session_reply::<rtk_proto::Signed<rtk_proto::BrokerChallenge>>(&mut ws),
+    )
+    .await
+    .expect("the session establishment deadline closes an idle WebSocket")
+    .expect_err("idle socket received a challenge");
+    assert_eq!(outcome, Outcome::TargetUnavailable);
+    assert!(detail.starts_with("session.challenge after "), "{detail}");
+    assert!(detail.contains(": transport "), "{detail}");
 
     // A TLS 1.2 ClientHello (no supported_versions extension) is refused with an alert.
     let mut legacy = tokio::net::TcpStream::connect(broker.addr).await.unwrap();
