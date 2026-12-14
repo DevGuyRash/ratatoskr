@@ -77,10 +77,21 @@ impl Fixture {
         std::fs::create_dir_all(&broker_state).unwrap();
         let mut endpoints = Vec::new();
         let mut anchors = Vec::new();
-        for index in 0..canaries.len() {
-            let state = tempfile::tempdir().unwrap();
-            let second = tempfile::tempdir().unwrap();
-            let (bootstrap, keys) = devices::enroll(state.path(), second.path()).await;
+        // Provision independent identities in order, with bounded concurrent
+        // key-store work. Each pair still owns separate state directories.
+        use futures::StreamExt;
+        let mut enrollments = futures::stream::iter(0..canaries.len())
+            .map(|index| {
+                tokio::spawn(async move {
+                    let state = tempfile::tempdir().unwrap();
+                    let second = tempfile::tempdir().unwrap();
+                    let (bootstrap, keys) = devices::enroll(state.path(), second.path()).await;
+                    (index, state, second, bootstrap, keys)
+                })
+            })
+            .buffered(4);
+        while let Some(enrolled) = enrollments.next().await {
+            let (index, state, second, bootstrap, keys) = enrolled.unwrap();
             let cert = rtk_codec::from_slice::<rtkd_core::endpoint::PublicBootstrap>(
                 &std::fs::read(second.path().join("endpoint-bootstrap.rce")).unwrap(),
             )
@@ -483,6 +494,9 @@ impl Fixture {
         value: &[u8],
         adjust: impl FnOnce(&mut serde_json::Value),
     ) -> (std::process::ExitStatus, serde_json::Value) {
+        // A cold optimized CLI build can exceed the import policy lifetime.
+        // Start that clock only after the command is available.
+        crate::support::binary("rtk-cli", "rtk").await;
         let golden: serde_json::Value = serde_json::from_slice(include_bytes!(
             "../../../rtk-api/tests/golden/requests.json"
         ))

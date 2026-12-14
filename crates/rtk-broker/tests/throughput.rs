@@ -112,12 +112,14 @@ async fn twenty_messages_to_six_recipients_use_bounded_primary_commit_batches() 
 async fn a_cursor_or_subscription_page_commits_its_decisions_once() {
     for cursor in [true, false] {
         let env = Env::new(Backend::Sqlite).await.unwrap();
-        let broker = env
-            .start(Start {
+        let (broker, primary, _) = counting::start(
+            &env,
+            Start {
                 clock: Some(std::sync::Arc::new(rtk_env::ManualClock::new(now()))),
                 ..Start::default()
-            })
-            .await;
+            },
+        )
+        .await;
         let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
         let reader_id = env.org.identity();
         let space = create_space(&mut owner).await;
@@ -130,6 +132,7 @@ async fn a_cursor_or_subscription_page_commits_its_decisions_once() {
         reader.establish(&reader_id).await.unwrap();
         let commits = wal::Commits::new(&env);
         let before = commits.count();
+        primary.take_reads();
         let started = tokio::time::Instant::now();
         let frames = if cursor {
             let frames = reader
@@ -187,6 +190,17 @@ async fn a_cursor_or_subscription_page_commits_its_decisions_once() {
             started.elapsed()
         );
         assert_eq!(batches, 1, "one durable decision commit per released page");
+        let reads: Vec<_> = primary
+            .take_reads()
+            .into_iter()
+            .filter(|(scope, _)| *scope == rtk_proto::Scope::Space(space))
+            .collect();
+        // One cursor read or the notice/items/tail passes, plus one
+        // retention page. There must be no per-message primary reads.
+        assert!(
+            !reads.is_empty() && reads.len() <= 6,
+            "space reads: {reads:?}"
+        );
         drop(commits);
         owner.close().await;
         broker.stop().await;

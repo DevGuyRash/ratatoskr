@@ -532,7 +532,12 @@ async fn race_handoff(legacy: bool) {
 /// among the space's recent burns or so many burns came after it that the broker checks the
 /// store; the messages not burned arrive.
 async fn burn_after_queueing(env: Env) {
-    let broker = env.start(Start::default()).await;
+    let (broker, counter) = if let Backend::Sqlite = env.backend {
+        let (broker, primary, _) = counting::start(&env, Start::default()).await;
+        (broker, Some(primary))
+    } else {
+        (env.start(Start::default()).await, None)
+    };
     let alice_id = env.org.identity();
     let bob_id = env.org.identity();
     let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
@@ -590,6 +595,9 @@ async fn burn_after_queueing(env: Env) {
         "each burn removes its candidate list and retains the journaled history"
     );
 
+    if let Some(primary) = &counter {
+        primary.take_reads();
+    }
     let mut bodies = Vec::new();
     let mut notices = 0;
     let deadline = tokio::time::Instant::now() + WAIT;
@@ -637,6 +645,20 @@ async fn burn_after_queueing(env: Env) {
         vec![b"kept".to_vec()],
         "no burned ciphertext was delivered after its burn"
     );
+    if let Some(primary) = counter {
+        let range = kept.annotation.statement.seq.0..=last.annotation.statement.seq.0;
+        let reads = primary
+            .take_reads()
+            .into_iter()
+            .filter(|(scope, from)| {
+                *scope == rtk_proto::Scope::Space(space) && range.contains(from)
+            })
+            .count();
+        assert!(
+            reads <= 2,
+            "a burned run should not rescan later notices: {reads}"
+        );
+    }
     use rtk_retention::copy::CopyState;
     let target = |sent: &SendAccepted| sent.annotation.statement.message_ref();
     assert_eq!(
