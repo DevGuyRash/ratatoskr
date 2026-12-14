@@ -179,11 +179,13 @@ impl FileDrop {
             return Err(AdapterError::InvalidInput("conflicting file-drop record"));
         }
         self.check_capacity(framed.len() as u64)?;
-        let mut temporary = tempfile::Builder::new()
-            .prefix(".rtk-drop-")
-            .tempfile_in(&self.root)?;
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(".rtk-drop-");
         #[cfg(windows)]
-        rtk_crypto::private_fs::check_file(temporary.as_file())?;
+        let mut temporary =
+            builder.make_in(&self.root, |path| rtk_crypto::private_fs::create(path))?;
+        #[cfg(not(windows))]
+        let mut temporary = builder.tempfile_in(&self.root)?;
         temporary.write_all(&framed)?;
         #[cfg(unix)]
         {
@@ -366,16 +368,7 @@ const LOCK: &str = ".rtk-inbox-lock";
 
 #[cfg(windows)]
 fn writer_lock(root: &Path) -> Result<File, AdapterError> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(root.join(LOCK))?;
-    rtk_crypto::private_fs::check_file(&file)?;
+    let file = rtk_crypto::private_fs::lock_file(root.join(LOCK))?;
     file.lock()?;
     Ok(file)
 }

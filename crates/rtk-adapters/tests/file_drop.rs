@@ -210,7 +210,13 @@ fn crash_temporary_files_do_not_permanently_fill_the_queue() {
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .collect::<Vec<_>>();
-    assert!(entries.contains(&result.unwrap().path));
+    // Win32 and verbatim path prefixes can name the same directory.
+    let published = result.unwrap().path.canonicalize().unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|path| path.canonicalize().unwrap() == published)
+    );
     assert!(!entries.iter().any(|path| {
         path.file_name()
             .unwrap()

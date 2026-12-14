@@ -74,21 +74,32 @@ pub fn create(path: impl AsRef<Path>) -> io::Result<File> {
         options.mode(0o600);
     }
     #[cfg(windows)]
-    windows::check_parent(path)?;
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_GENERIC_READ, FILE_GENERIC_WRITE, WRITE_OWNER,
+        };
+        windows::check_parent(path)?;
+        options.access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE | WRITE_OWNER);
+    }
     #[cfg(not(any(unix, windows)))]
     return Err(io::ErrorKind::Unsupported.into());
     #[cfg(any(unix, windows))]
     {
         let file = options.open(path)?;
         #[cfg(windows)]
-        windows::check_file(&file)?;
+        return windows::own_new_file(file).inspect_err(|_| {
+            // create_new won this name. No caller data has been written yet.
+            let _ = std::fs::remove_file(path);
+        });
+        #[cfg(unix)]
         Ok(file)
     }
 }
 
 #[cfg(windows)]
 pub use windows::{
-    check_directory, check_file, check_parent, directory, open, restrict_empty_directory,
+    check_directory, check_file, check_parent, directory, lock_file, open, restrict_empty_directory,
 };
 
 #[cfg(windows)]
@@ -103,11 +114,82 @@ mod windows {
     };
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        READ_CONTROL, WRITE_DAC,
+        READ_CONTROL, WRITE_DAC, WRITE_OWNER,
     };
 
     fn deny() -> io::Error {
         io::ErrorKind::PermissionDenied.into()
+    }
+
+    // Windows can assign BUILTIN\Administrators as a new object's owner
+    // under an elevated token. Only normalize objects this process just
+    // created. Existing objects must already pass the strict SID check.
+    fn needs_owner(file: &File) -> io::Result<bool> {
+        let current = GetSecurityInfo(
+            file,
+            SeObjectType::SE_FILE_OBJECT,
+            SecurityInformation::Owner,
+        )?;
+        let owner = current.owner().ok_or_else(deny)?;
+        if owner == &*current_process_sid()? {
+            return Ok(false);
+        }
+        if ConvertSidToStringSid(owner)?
+            .into_string()
+            .map_err(|_| deny())?
+            != "S-1-5-32-544"
+        {
+            return Err(deny());
+        }
+        Ok(true)
+    }
+
+    pub(super) fn own_new_file(mut file: File) -> io::Result<File> {
+        if needs_owner(&file)? {
+            SetSecurityInfo(
+                &mut file,
+                SeObjectType::SE_FILE_OBJECT,
+                SecurityInformation::Owner,
+                Some(&*current_process_sid()?),
+                None,
+                None,
+                None,
+            )?;
+        }
+        check_file(&file)?;
+        Ok(file)
+    }
+
+    /// Create a private lock or inspect the original handle when reopening.
+    /// A foreign-owned lock from an earlier failed setup is refused. Only
+    /// an operator who has stopped all users of that lock can retire it.
+    pub fn lock_file(path: impl AsRef<Path>) -> io::Result<File> {
+        let path = path.as_ref();
+        use rand_core::RngCore;
+        let open = || {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)?;
+            check_file(&file)?;
+            Ok::<_, io::Error>(file)
+        };
+        match open() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            result => return result,
+        }
+        // Publish only after the owner is set. Racing creators must all lock
+        // the same file and a pre-existing name must never be replaced.
+        let temp = path.with_file_name(format!(".rtk-lock-{:016x}", rand_core::OsRng.next_u64()));
+        let created = super::create(&temp)?;
+        let published = std::fs::hard_link(&temp, path);
+        std::fs::remove_file(&temp)?;
+        match published {
+            Ok(()) => Ok(created),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => open(),
+            Err(error) => Err(error),
+        }
     }
 
     fn inspect(file: &File, directory: bool) -> io::Result<()> {
@@ -147,9 +229,13 @@ mod windows {
         Ok(())
     }
 
-    fn dir_handle(path: &Path, new: bool) -> io::Result<File> {
+    fn dir_handle(path: &Path, rights: u32) -> io::Result<File> {
         OpenOptions::new()
-            .access_mode(READ_CONTROL | if new { WRITE_DAC } else { 0 })
+            .access_mode(READ_CONTROL | rights)
+            .share_mode(
+                windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ
+                    | windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE,
+            )
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)
     }
@@ -164,7 +250,7 @@ mod windows {
         match std::fs::create_dir(path) {
             Ok(()) => restrict_empty_directory(path),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                inspect(&dir_handle(path, false)?, true)
+                inspect(&dir_handle(path, 0)?, true)
             }
             Err(e) => Err(e),
         }
@@ -173,18 +259,25 @@ mod windows {
     /// Set the ACL on a newly allocated, empty directory owned by this user.
     /// Callers must own the directory and publish it only after this succeeds.
     pub fn restrict_empty_directory(path: &Path) -> io::Result<()> {
-        let mut file = dir_handle(path, true)?;
+        let mut file = dir_handle(path, WRITE_DAC)?;
         let metadata = file.metadata()?;
         if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(deny());
         }
         let user = current_process_sid()?;
-        let current = GetSecurityInfo(
-            &file,
-            SeObjectType::SE_FILE_OBJECT,
-            SecurityInformation::Owner,
-        )?;
-        if current.owner() != Some(&*user) || std::fs::read_dir(path)?.next().is_some() {
+        let normalize = needs_owner(&file)?;
+        if normalize {
+            let owner_handle = dir_handle(path, WRITE_DAC | WRITE_OWNER)?;
+            let metadata = owner_handle.metadata()?;
+            if !metadata.is_dir()
+                || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                || !needs_owner(&owner_handle)?
+            {
+                return Err(deny());
+            }
+            file = owner_handle;
+        }
+        if std::fs::read_dir(path)?.next().is_some() {
             return Err(deny());
         }
         let sid = ConvertSidToStringSid(&user)?
@@ -195,8 +288,14 @@ mod windows {
         SetSecurityInfo(
             &mut file,
             SeObjectType::SE_FILE_OBJECT,
-            SecurityInformation::Dacl | SecurityInformation::ProtectedDacl,
-            None,
+            SecurityInformation::Dacl
+                | SecurityInformation::ProtectedDacl
+                | if normalize {
+                    SecurityInformation::Owner
+                } else {
+                    SecurityInformation::empty()
+                },
+            normalize.then_some(&*user),
             None,
             Some(acl),
             None,
@@ -206,7 +305,7 @@ mod windows {
 
     /// Inspect an existing directory without creating or repairing it.
     pub fn check_directory(path: &Path) -> io::Result<()> {
-        inspect(&dir_handle(path, false)?, true)
+        inspect(&dir_handle(path, 0)?, true)
     }
 
     /// Verify the directory that will supply a new file's inherited ACL.
@@ -215,7 +314,7 @@ mod windows {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        inspect(&dir_handle(parent, false)?, true)
+        inspect(&dir_handle(parent, 0)?, true)
     }
 
     /// Validate the object just opened, independently of its file name.

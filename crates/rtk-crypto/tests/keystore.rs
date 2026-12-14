@@ -517,10 +517,13 @@ fn windows_existing_directory_without_inheritable_owner_permissions_is_refused()
         utilities::current_process_sid,
         wrappers::{ConvertSidToStringSid, SetSecurityInfo},
     };
-    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, WRITE_DAC};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, READ_CONTROL, WRITE_DAC,
+    };
     let root = tempfile::tempdir().unwrap();
+    rtk_crypto::private_fs::restrict_empty_directory(root.path()).unwrap();
     let mut directory = fs::OpenOptions::new()
-        .access_mode(WRITE_DAC)
+        .access_mode(READ_CONTROL | WRITE_DAC)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(root.path())
         .unwrap();

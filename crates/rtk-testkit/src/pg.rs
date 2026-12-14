@@ -530,18 +530,25 @@ impl PgNode {
             // pg_ctl may time out after launching the postmaster. Teardown owns it even
             // when startup fails. A bind failure below has already exited the postmaster.
             self.running = true;
-            let output = Command::new(&self.pg_ctl)
-                .args(["start", "-w", "-t"])
+            // Waiting for EOF on pg_ctl output pipes can block until the
+            // server itself exits on Windows. Wait for pg_ctl's status only.
+            let diagnostics = self.log.with_extension("pg_ctl.log");
+            let output = std::fs::File::create(&diagnostics).expect("create pg_ctl diagnostics");
+            let status = Command::new(&self.pg_ctl)
+                .args(["start", "-s", "-w", "-t"])
                 .arg(START_TIMEOUT.as_secs().to_string())
                 .arg("-D")
                 .arg(&self.data)
                 .arg("-l")
                 .arg(&self.log)
                 .args(["-o", &port])
-                .output()
+                .stdin(std::process::Stdio::null())
+                .stderr(output.try_clone().expect("copy pg_ctl diagnostics handle"))
+                .stdout(output)
+                .status()
                 .await
                 .unwrap_or_else(|e| panic!("cannot run pg_ctl: {e}"));
-            if !output.status.success() && port_retries > 0 {
+            if !status.success() && port_retries > 0 {
                 let log = std::fs::read_to_string(&self.log).unwrap_or_default();
                 let latest = log.get(log_offset as usize..).unwrap_or_default();
                 // PostgreSQL cannot inherit our listener. Cover the small release/exec
@@ -559,12 +566,11 @@ impl PgNode {
                 }
             }
             assert!(
-                output.status.success(),
-                "pg_ctl start of {} failed ({}, startup wait limit {START_TIMEOUT:?}):\n{}{}\n{}",
+                status.success(),
+                "pg_ctl start of {} failed ({}, startup wait limit {START_TIMEOUT:?}):\n{}\n{}",
                 self.name,
-                output.status,
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr),
+                status,
+                std::fs::read_to_string(diagnostics).unwrap_or_default(),
                 self.log_tail()
             );
             return;

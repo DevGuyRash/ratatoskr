@@ -29,7 +29,9 @@
 //! key file whose access it cannot restrict or check.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions, TryLockError};
+#[cfg(not(windows))]
+use std::fs::OpenOptions;
+use std::fs::{self, File, TryLockError};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -380,6 +382,9 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
 
 /// Take the exclusive lock on `<path>.lock` for one store's lifetime.
 fn lock_file(path: &Path) -> Result<File, KeyStoreError> {
+    #[cfg(windows)]
+    let file = crate::private_fs::lock_file(sibling(path, LOCK_SUFFIX))?;
+    #[cfg(not(windows))]
     let file = private_options()
         .read(true)
         .create(true)
@@ -387,8 +392,6 @@ fn lock_file(path: &Path) -> Result<File, KeyStoreError> {
         .open(sibling(path, LOCK_SUFFIX))?;
     #[cfg(unix)]
     crate::private_fs::check_key(&file)?;
-    #[cfg(windows)]
-    crate::private_fs::check_file(&file)?;
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(TryLockError::WouldBlock) => Err(KeyStoreError::InUse),
@@ -495,6 +498,7 @@ fn private_files_supported(_path: &Path) -> Result<(), KeyStoreError> {
 }
 
 /// Options for writing a file only its owner can read: mode `0600` from creation.
+#[cfg(not(windows))]
 fn private_options() -> OpenOptions {
     let mut options = OpenOptions::new();
     options.write(true);
