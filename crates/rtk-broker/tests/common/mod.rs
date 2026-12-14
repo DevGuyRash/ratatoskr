@@ -2782,17 +2782,7 @@ impl Process {
         let binary = option_env!("CARGO_BIN_EXE_rtk-broker")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| rtk_testkit::bin_path("rtk-broker", "rtk-broker"));
-        #[cfg(unix)]
-        let mut command = {
-            let mut command = tokio::process::Command::new("sh");
-            command
-                .arg("-c")
-                .arg(r#"ulimit -c 0; exec "$0" "$@""#)
-                .arg(binary);
-            command
-        };
-        #[cfg(windows)]
-        let mut command = tokio::process::Command::new(binary);
+        let mut command = tokio::process::Command::from(rtk_testkit::crash_command(binary));
         command
             .arg("--parent-stdin")
             .stdin(std::process::Stdio::piped());

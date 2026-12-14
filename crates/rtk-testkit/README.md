@@ -4,6 +4,8 @@ These fixtures implement the external behaviors named by PRD §21.2 and provide 
 
 Running the full test suite requires PostgreSQL 18 (the repository environment supplies its binaries in `/usr/bin`), plus the standard `age`, `age-keygen` and `sleep` executables on `PATH`. Agent tests fail with the missing tool's name instead of skipping their evidence. The transforming process is built by Cargo.
 
+The §15.4 crash fixtures deliberately abort child test processes. Use disposable test data and a private workspace. On Unix, `crash_command` disables core dumps before starting the executable. On Windows it starts the executable directly and leaves the machine's crash-dump policy unchanged. Treat any resulting diagnostic files as sensitive.
+
 | Public API | Behavior |
 |---|---|
 | `canary::{Canary, CanaryScanner}` | Generate a printable planted value from an injected RNG or register an existing value; scan bytes, readers, files or directories for raw, standard/URL-safe base64 with or without padding (including embedded values of at least seven bytes at every byte alignment), case-insensitive hex, and mixed percent/form URL encodings. Each distinct canary index, encoding, byte offset and file path is reported once. Values and stored patterns are zeroizing and have no formatting or serialization implementation. |

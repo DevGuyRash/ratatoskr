@@ -1006,12 +1006,8 @@ pub async fn crash_in_child(
     std::fs::write(dir.join("call"), rtk_codec::to_vec(call).unwrap()).unwrap();
     let _ = std::fs::remove_file(dir.join("answer"));
     let exe = std::env::current_exe().unwrap();
-    // A zero core limit: the abort is deliberate.
-    let status = tokio::process::Command::new("sh")
-        .arg("-c")
-        .arg("ulimit -c 0; exec \"$0\" --exact \"$1\" --nocapture --test-threads=1")
-        .arg(exe)
-        .arg(test_name)
+    let status = tokio::process::Command::from(rtk_testkit::crash_command(exe))
+        .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
         .env("RTK_CUSTODIAN_CHILD_DIR", dir)
         .env("RTK_FAILPOINTS", format!("{failpoint}=crash"))
         .stdout(std::process::Stdio::null())

@@ -6,6 +6,21 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, PoisonError};
 
+/// Launch a process that may deliberately abort at a failpoint (§15.4).
+/// Disable Unix core dumps before exec so they cannot retain fixture secrets.
+pub fn crash_command(executable: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[cfg(unix)]
+    {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", r#"ulimit -c 0 && exec "$0" "$@""#])
+            .arg(executable);
+        command
+    }
+    #[cfg(not(unix))]
+    Command::new(executable)
+}
+
 /// Builds binary `bin` of workspace package `package` and returns its path.
 ///
 /// The build uses `Cargo.lock` as it is (`--locked`) and the same Cargo profile, target

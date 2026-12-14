@@ -80,11 +80,7 @@ impl Process {
         restore: bool,
     ) -> (Self, std::net::SocketAddr, String) {
         let executable = binary("rtk-broker", "rtk-broker").await;
-        // A real failpoint abort must not leave a core dump containing test credentials.
-        let mut command = Command::new("/bin/sh");
-        command
-            .args(["-c", "ulimit -c 0; exec \"$0\" \"$@\""])
-            .arg(executable);
+        let mut command = rtk_testkit::crash_command(executable);
         if restore {
             command.arg("--restore");
         }

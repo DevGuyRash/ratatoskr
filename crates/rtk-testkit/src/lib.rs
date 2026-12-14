@@ -55,8 +55,7 @@ mod sink;
 mod time;
 mod tls;
 
-pub use bin::bin_path;
-pub use bin::bin_path_with_features;
+pub use bin::{bin_path, bin_path_with_features, crash_command};
 pub use dns::FakeDns;
 pub use external::{Disposition, ExternalCounts, ExternalFake, ExternalMode, IDEMPOTENCY_KEY};
 pub use pg::{PgCluster, PgNode, Skip};

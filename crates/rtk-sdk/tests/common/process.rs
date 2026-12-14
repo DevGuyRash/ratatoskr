@@ -93,11 +93,9 @@ pub async fn open(dir: &Path) -> (rtk_sdk::Endpoint, Pki) {
 }
 
 pub async fn child(test: &str, dir: &Path, failpoint: &str) -> std::process::Output {
-    // No core dump may retain test secrets or burned content after an intentional SIGABRT.
-    let mut command = tokio::process::Command::new("sh");
+    let exe = std::env::current_exe().unwrap();
+    let mut command = tokio::process::Command::from(rtk_testkit::crash_command(exe));
     command
-        .args(["-c", "ulimit -c 0; exec \"$@\"", "rtk-sdk-child"])
-        .arg(std::env::current_exe().unwrap())
         .args(["--exact", test, "--nocapture"])
         .env("RTK_SDK_PROCESS_FIXTURE", dir)
         .env("RTK_SDK_PROCESS_FAILPOINT", failpoint)
