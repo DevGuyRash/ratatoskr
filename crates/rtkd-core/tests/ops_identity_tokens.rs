@@ -101,7 +101,9 @@ impl Api {
             join_driver: Default::default(),
             changes,
             tokens: tokens.clone(),
-            agents: rtkd_core::api::AgentDirectory::new(token.id()),
+            agents: rtkd_core::api::AgentDirectory::open(token.id(), &tokens, directory.path())
+                .await
+                .unwrap(),
             caller: None,
             lifecycle: Default::default(),
         });
@@ -136,9 +138,13 @@ impl Api {
             .await
             .unwrap()
     }
-    pub(crate) async fn close(self) {
+    async fn shutdown(self) -> tempfile::TempDir {
         self.stop.cancel();
         self.task.await.unwrap().unwrap();
+        self.directory
+    }
+    pub(crate) async fn close(self) {
+        drop(self.shutdown().await);
     }
 }
 fn complete<T: std::fmt::Debug>(response: Response<T>) -> T {
@@ -255,38 +261,52 @@ async fn per_agent_tokens_select_the_calling_identity_and_revocation_closes_admi
     )
     .await
     .unwrap();
-    assert!(
-        first_client
+    async fn assert_revoked(client: &LocalClient, principal: PrincipalId) {
+        let error = client
             .call::<ops::DeviceList>(
                 &PrincipalPageRequest {
-                    principal: first.principal,
+                    principal,
                     cursor: None,
-                    limit: 10
+                    limit: 10,
                 },
-                Duration::from_secs(20)
+                Duration::from_secs(20),
             )
             .await
-            .is_err()
-    );
+            .unwrap_err();
+        assert_eq!(error.kind, rtk_api::ErrorKind::Authentication);
+    }
+    assert_revoked(&first_client, first.principal).await;
+    let directory = api.shutdown().await;
+    let stray = directory.path().join("agents/principal-noncanonical");
+    std::fs::create_dir(&stray).unwrap();
+    let runtime = Arc::new(EndpointRuntime::open(directory.path()).await.unwrap());
+    let api = Api::with_runtime(directory, runtime).await;
+    assert!(std::fs::read_dir(stray).unwrap().next().is_none());
+    assert_revoked(&first_client, first.principal).await;
     let mut second_client = LocalClient::new(&socket, rtk_ipc::current_user_id());
     second_client.set_token(second.authorization);
+    let devices = complete(
+        second_client
+            .call::<ops::DeviceList>(
+                &PrincipalPageRequest {
+                    principal: second.principal,
+                    cursor: None,
+                    limit: 10,
+                },
+                Duration::from_secs(20),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(devices.items.len(), 1);
     assert_eq!(
-        complete(
-            second_client
-                .call::<ops::DeviceList>(
-                    &PrincipalPageRequest {
-                        principal: second.principal,
-                        cursor: None,
-                        limit: 10
-                    },
-                    Duration::from_secs(20)
-                )
-                .await
-                .unwrap()
-        )
-        .items
-        .len(),
-        1
+        devices.items[0]
+            .certificate
+            .decode()
+            .unwrap()
+            .statement
+            .device,
+        second.device
     );
     api.close().await;
 }
@@ -1246,11 +1266,9 @@ pub(crate) async fn member_pair_with_sibling(sibling: bool) -> (Api, Api, Ordere
         "endpoint/keys.rce.params",
         "broker/broker.seed",
     ] {
-        std::fs::copy(
-            alice.directory.path().join(file),
-            directory.path().join(file),
-        )
-        .unwrap();
+        let mut source = std::fs::File::open(alice.directory.path().join(file)).unwrap();
+        let mut dest = rtk_crypto::private_fs::create(directory.path().join(file)).unwrap();
+        std::io::copy(&mut source, &mut dest).unwrap();
     }
     let machine = MachineId::detect().unwrap();
     let machine_key =

@@ -101,6 +101,16 @@ struct AgentState {
         ),
     >,
 }
+// The wire prefix separator cannot appear in a Windows directory name.
+// Keep existing Unix state paths and require the canonical spelling on reopen.
+fn agent_directory_name(id: rtk_types::PrincipalId) -> String {
+    if cfg!(windows) {
+        id.to_string().replacen(':', "-", 1)
+    } else {
+        id.to_string()
+    }
+}
+
 impl AgentDirectory {
     pub fn new(owner: TokenId) -> Self {
         Self(Arc::new(tokio::sync::Mutex::new(AgentState {
@@ -119,9 +129,15 @@ impl AgentDirectory {
             let entry = entry?;
             let name = entry.file_name();
             let id = name.to_str().and_then(|name| {
-                name.parse::<rtk_types::PrincipalId>()
+                let encoded = if cfg!(windows) {
+                    name.replacen('-', ":", 1)
+                } else {
+                    name.to_owned()
+                };
+                encoded
+                    .parse::<rtk_types::PrincipalId>()
                     .ok()
-                    .filter(|id| id.to_string() == name)
+                    .filter(|id| agent_directory_name(*id) == name)
             });
             let Some(_id) = id else {
                 continue;
@@ -241,10 +257,9 @@ impl AgentDirectory {
         // The directory name is independent of registry IDs, which restart from one.
         let mut random = [0; 16];
         rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut random);
-        let directory = context
-            .state_dir
-            .join("agents")
-            .join(rtk_types::PrincipalId::from_bytes(random).to_string());
+        let directory = context.state_dir.join("agents").join(agent_directory_name(
+            rtk_types::PrincipalId::from_bytes(random),
+        ));
         let endpoint = Arc::new(crate::endpoint::EndpointRuntime::open(&directory).await?);
         endpoint
             .endpoint()

@@ -162,6 +162,9 @@ enum Command {
         root: PathBuf,
         #[arg(long)]
         stage: Option<PathBuf>,
+        /// Absolute path to rtkd on the target Linux system, for staged units.
+        #[arg(long, requires = "stage")]
+        stage_executable: Option<PathBuf>,
         #[arg(long)]
         uninstall: bool,
     },
@@ -511,6 +514,7 @@ fn entry() -> Result<()> {
             system,
             root,
             stage,
+            stage_executable,
             uninstall,
         } => {
             if !system {
@@ -519,9 +523,25 @@ fn entry() -> Result<()> {
                     "install requires --system",
                 ));
             }
+            if !cfg!(target_os = "linux") && stage.is_none() {
+                return Err(Error::refused(
+                    Outcome::CapabilityAbsent,
+                    "system service installation on this platform",
+                ));
+            }
+            let executable = match stage_executable {
+                Some(path) => path,
+                None if cfg!(windows) => {
+                    return Err(Error::refused(
+                        Outcome::Malformed,
+                        "staging from Windows requires --stage-executable with a Linux path",
+                    ));
+                }
+                None => std::env::current_exe()?,
+            };
             let install = rtkd_core::service::SystemInstall::generate(
                 &rtkd_core::service::SystemInstallRequest {
-                    executable: std::env::current_exe()?,
+                    executable,
                     roles: vec![ProcessRole::Run, ProcessRole::Custodian],
                 },
             )?;
