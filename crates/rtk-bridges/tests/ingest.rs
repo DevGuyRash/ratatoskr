@@ -296,29 +296,134 @@ async fn teams_verifies_rs256_published_keys_audience_issuer_and_expiry() {
     };
     let key = rsa::RsaPrivateKey::new(&mut SeededRng::from_u64(19), 2048).unwrap();
     let b64 = |v: &[u8]| data_encoding::BASE64URL_NOPAD.encode(v);
-    let jwks=serde_json::to_vec(&serde_json::json!({"keys":[{"kty":"RSA","kid":"provider","n":b64(&key.n().to_bytes_be()),"e":b64(&key.e().to_bytes_be())}]})).unwrap();
-    let verifier = Verifier::Teams(
+    use serde_json::json;
+    let key_description = json!({
+        "kty":"RSA","kid":"provider","use":"sig","key_ops":["verify"],"alg":"RS256",
+        "endorsements":["msteams","skype"],"n":b64(&key.n().to_bytes_be()),"e":b64(&key.e().to_bytes_be())
+    });
+    let published = |keys: Vec<serde_json::Value>| {
         TeamsKeys::from_published_keys(
             "https://api.botframework.com".into(),
             "bot-id".into(),
-            &jwks,
+            &serde_json::to_vec(&json!({"keys": keys})).unwrap(),
         )
-        .unwrap(),
+    };
+    for (field, value) in [
+        ("endorsements", json!(["telephony"])),
+        ("endorsements", json!(null)),
+        ("use", json!("enc")),
+        ("alg", json!("PS256")),
+        ("key_ops", json!(["encrypt"])),
+    ] {
+        let mut other = key_description.clone();
+        other[field] = value;
+        assert!(
+            matches!(published(vec![other]), Err(error) if error.outcome() == Outcome::SignatureInvalid)
+        );
+    }
+    // A typical provider set includes hundreds of unrelated keys and certificates.
+    let filler = json!({"kty":"RSA", "endorsements":["telephony"], "x5c":["A".repeat(3500)]});
+    let mut keys = vec![filler; 221];
+    assert!(
+        matches!(published(vec![key_description.clone();3]),Err(error) if error.outcome()==Outcome::SignatureInvalid)
     );
-    let jwt = format!(
-        "{}.{}",
-        b64(br#"{"alg":"RS256","kid":"provider"}"#),
-        b64(br#"{"iss":"https://api.botframework.com","aud":"bot-id","nbf":701,"exp":1299}"#)
-    );
+    let mut unusable = key_description.clone();
+    unusable["kid"] = json!("other");
+    unusable["n"] = json!("invalid");
+    keys.push(unusable);
+    keys.push(key_description);
+    let verifier = Verifier::Teams(published(keys).unwrap());
+    let claims = json!({"iss":"https://api.botframework.com","aud":"bot-id","serviceurl":"https://teams.example.test/region/","nbf":701,"exp":1299});
+    let sign = |claims: &serde_json::Value,
+                signer: &rsa::pkcs1v15::SigningKey<rsa::sha2::Sha256>| {
+        let jwt = format!(
+            "{}.{}",
+            b64(br#"{"alg":"RS256","kid":"provider"}"#),
+            b64(&serde_json::to_vec(claims).unwrap())
+        );
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            "authorization",
+            format!(
+                "Bearer {jwt}.{}",
+                b64(&signer.sign(jwt.as_bytes()).to_bytes())
+            )
+            .parse()
+            .unwrap(),
+        );
+        headers
+    };
     let signer = rsa::pkcs1v15::SigningKey::<rsa::sha2::Sha256>::new(key);
-    let signed = format!(
-        "Bearer {jwt}.{}",
-        b64(&signer.sign(jwt.as_bytes()).to_bytes())
-    );
-    let mut headers = http::HeaderMap::new();
-    headers.insert("authorization", signed.parse().unwrap());
-    let body = br#"{"id":"activity","channelId":"msteams","channelData":{"tenant":{"id":"tenant"}},"from":{"id":"human"},"conversation":{"id":"channel"},"text":"human text","attachments":[{"contentType":"text/html","content":"<b>human text</b>"},{"contentType":"application/vnd.microsoft.card.adaptive","content":{}},{"contentType":"text/plain","name":"notes.txt","contentUrl":"https://sharepoint.example.test/sites/team/notes.txt"}]}"#;
+    let headers = sign(&claims, &signer);
+    let body = br#"{"id":"activity","channelId":"msteams","serviceUrl":"https://teams.example.test/region/","channelData":{"tenant":{"id":"tenant"}},"from":{"id":"human"},"conversation":{"id":"channel"},"text":"human text","attachments":[{"contentType":"text/html","content":"<b>human text</b>"},{"contentType":"application/vnd.microsoft.card.adaptive","content":{}},{"contentType":"text/plain","name":"notes.txt","contentUrl":"https://sharepoint.example.test/sites/team/notes.txt"}]}"#;
     let pool = pool();
+    let unpublished = rsa::pkcs1v15::SigningKey::<rsa::sha2::Sha256>::new(
+        rsa::RsaPrivateKey::new(&mut SeededRng::from_u64(21), 2048).unwrap(),
+    );
+    for (field, value) in [
+        ("iss", json!("https://other.example.test")),
+        ("aud", json!("different-bot")),
+        ("serviceurl", json!(null)),
+        ("serviceUrl", json!("https://other.example.test/")),
+        ("nbf", json!("701")),
+        ("nbf", json!(701.5)),
+        ("serviceurl", json!("http://teams.example.test/region/")),
+        ("unpublished", json!(true)),
+    ] {
+        let mut changed = claims.clone();
+        let mut activity: serde_json::Value = serde_json::from_slice(body).unwrap();
+        if value.is_null() {
+            changed.as_object_mut().unwrap().remove(field);
+        } else if field != "unpublished" {
+            changed[field] = value.clone();
+            if field == "serviceurl" {
+                activity["serviceUrl"] = value;
+            }
+        }
+        let headers = sign(
+            &changed,
+            if field == "unpublished" {
+                &unpublished
+            } else {
+                &signer
+            },
+        );
+        let result = verifier
+            .verify(
+                "teams",
+                &headers,
+                Zeroizing::new(serde_json::to_vec(&activity).unwrap()),
+                Timestamp::from_millis(1_000_000),
+                &Mac,
+                &pool,
+            )
+            .await;
+        assert!(
+            matches!(result,Err(error) if error.outcome()==Outcome::SignatureInvalid),
+            "{field}"
+        );
+    }
+    for (field, value) in [
+        ("serviceUrl", json!("https://teams.example.test/other/")),
+        ("serviceUrl", json!("http://teams.example.test/region/")),
+        ("serviceUrl", json!(null)),
+        ("channelId", json!("skype")),
+        ("channelId", json!(null)),
+    ] {
+        let mut changed: serde_json::Value = serde_json::from_slice(body).unwrap();
+        changed[field] = value;
+        let result = verifier
+            .verify(
+                "teams",
+                &headers,
+                Zeroizing::new(serde_json::to_vec(&changed).unwrap()),
+                Timestamp::from_millis(1_000_000),
+                &Mac,
+                &pool,
+            )
+            .await;
+        assert!(matches!(result,Err(error) if error.outcome() == Outcome::SignatureInvalid));
+    }
     let verified = verifier
         .verify(
             "teams",

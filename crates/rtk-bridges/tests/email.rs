@@ -1,30 +1,16 @@
 #![cfg(feature = "email")]
 #[cfg(feature = "openpgp")]
+#[path = "support/mail.rs"]
+mod mail;
+#[cfg(feature = "openpgp")]
 #[test]
 fn protected_email_hides_subject_filenames_and_mime_structure() {
     use pgp::{
-        composed::EncryptionCaps,
-        composed::{KeyType, Message, SecretKeyParamsBuilder, SubkeyParamsBuilder},
-        crypto::ecc_curve::ECCCurve,
+        composed::Message,
         types::{KeyDetails, Password},
     };
     let mut rng = rtk_crypto::SeededRng::from_u64(7);
-    let secret = SecretKeyParamsBuilder::default()
-        .key_type(KeyType::Ed25519Legacy)
-        .can_certify(true)
-        .can_sign(true)
-        .primary_user_id("Human <human@example.test>".into())
-        .subkey(
-            SubkeyParamsBuilder::default()
-                .key_type(KeyType::ECDH(ECCCurve::Curve25519Legacy))
-                .can_encrypt(EncryptionCaps::All)
-                .build()
-                .unwrap(),
-        )
-        .build()
-        .unwrap()
-        .generate(&mut rng)
-        .unwrap();
+    let secret = mail::recipient(&mut rng);
     let public = secret.to_public_key();
     let now = rtk_types::Timestamp::from_millis(1000);
     let key = rtk_bridges::email::BoundEncryptionKey::parse(
@@ -65,7 +51,30 @@ fn protected_email_hides_subject_filenames_and_mime_structure() {
     let clear = String::from_utf8(decrypted.as_data_vec().unwrap()).unwrap();
     assert!(clear.contains("plan.pdf"));
     assert!(clear.contains(&data_encoding::BASE64.encode(b"Q3 plan")));
-    assert!(clear.contains("protected-headers=\"v1\""));
+    use mailparse::MailHeaderMap;
+    let payload = mailparse::parse_mail(clear.as_bytes()).unwrap();
+    assert_eq!(payload.ctype.params["hp"], "cipher");
+    assert_eq!(
+        payload.headers.get_first_value("Subject").unwrap(),
+        "Q3 plan"
+    );
+    assert_eq!(
+        payload.headers.get_all_values("HP-Outer"),
+        [
+            "From: bridge@example.test".to_owned(),
+            "To: human@example.test".into(),
+            "Date: Thu, 9 Oct 2026 00:00:00 +0000".into(),
+            "Subject: Encrypted message".into(),
+            format!("Message-ID: <{}@ratatoskr.invalid>", mail.thread().id())
+        ]
+    );
+    assert!(!wire.contains("HP-Outer:"));
+    assert_eq!(payload.subparts[0].get_body().unwrap(), "inner text");
+    assert_eq!(
+        payload.subparts[1].get_body_raw().unwrap(),
+        b"private attachment"
+    );
+
     let signer = rtk_bridges::email::BoundEmailSigner::parse(
         &public.to_armored_string(Default::default()).unwrap(),
         public.primary_key.fingerprint().as_bytes().to_vec(),
@@ -120,8 +129,8 @@ fn protected_email_hides_subject_filenames_and_mime_structure() {
         "bridge@example.test",
         "human@example.test",
         "Thu, 9 Oct 2026 00:00:00 +0000",
-        "Reply",
-        "reply text",
+        &"Reply ü🎵 ".repeat(24),
+        &"reply text".repeat(200),
         &[],
         &key,
         now,
@@ -138,6 +147,35 @@ fn protected_email_hides_subject_filenames_and_mime_structure() {
         "References: <{}@ratatoskr.invalid>\r\n",
         mail.thread().id()
     )));
+    let armor = headers.split_once("-----BEGIN PGP MESSAGE-----").unwrap().1;
+    let armor = format!("-----BEGIN PGP MESSAGE-----{armor}");
+    let (message, _) = Message::from_armor(std::io::BufReader::new(armor.as_bytes())).unwrap();
+    let mut decrypted = message.decrypt(&Password::empty(), &secret).unwrap();
+    let clear = decrypted.as_data_vec().unwrap();
+    for line in std::str::from_utf8(&clear)
+        .unwrap()
+        .lines()
+        .filter(|line| line.contains("=?UTF-8?B?"))
+    {
+        assert!(line.len() <= 76, "encoded Subject line {line}");
+    }
+    let payload = mailparse::parse_mail(&clear).unwrap();
+    assert_eq!(
+        payload.headers.get_first_value("Subject").unwrap(),
+        "Reply ü🎵 ".repeat(24)
+    );
+    assert_eq!(
+        payload.subparts[0].get_body().unwrap(),
+        "reply text".repeat(200)
+    );
+    let copies = payload.headers.get_all_values("HP-Outer");
+    assert_eq!(copies.len(), 7);
+    for name in ["In-Reply-To", "References"] {
+        assert!(copies.contains(&format!(
+            "{name}: <{}@ratatoskr.invalid>",
+            mail.thread().id()
+        )));
+    }
     assert_ne!(reply.thread().id(), mail.thread().id());
     assert_eq!(
         rtk_bridges::email::EVIDENCE,

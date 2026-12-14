@@ -25,6 +25,9 @@ use std::{future::Future, sync::Arc};
 
 pub const SECRET_PLACEHOLDER: &str = "A sealed secret was shared here. Open it in a native client,";
 pub const WITHHELD_PLACEHOLDER: &str = "a message you cannot see here; open it in a native client,";
+#[cfg(feature = "custodian-http")]
+use rtk_custodian::adapter::platform::MAX_FILE as MAX_PLATFORM_FILE;
+#[cfg(not(feature = "custodian-http"))]
 const MAX_PLATFORM_FILE: usize = 512 * 1024;
 const MAX_PLATFORM_FILES: usize = 16;
 /// Install before endpoint creation/opening so each platform has its declared E3 stance.
@@ -142,6 +145,8 @@ enum Body {
     Post {
         text: String,
         files: Vec<File>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mail_fallback: Option<String>,
     },
     Delete {
         post: String,
@@ -177,7 +182,7 @@ impl Delivery {
         {
             return Err(Outcome::PolicyDenied.into());
         }
-        let Body::Post { text, files } = &self.body else {
+        let Body::Post { text, files, .. } = &self.body else {
             return Err(Outcome::PolicyDenied.into());
         };
         if files.is_empty() || files.len() != urls.len() {
@@ -270,7 +275,11 @@ impl Delivery {
                 target,
                 notice: notice.clone(),
             },
-            Body::Post { text, files } => {
+            Body::Post {
+                text,
+                files,
+                mail_fallback: _fallback,
+            } => {
                 if matches!(registration.config.mode, Mode::RelaySealed) {
                     return Err(Outcome::CapabilityAbsent.into());
                 }
@@ -279,7 +288,11 @@ impl Delivery {
                     return native_request(Request::Mail {
                         from: from.into(),
                         to: target.clone(),
-                        mime: crate::email::mirror_mail(from, &target, text, files)?,
+                        mime: fit_mail(text, files, _fallback.as_deref(), |text, files| {
+                            crate::email::mirror_mail(from, &target, text, files)
+                                .map(|mail| (mail, ()))
+                        })?
+                        .0,
                     });
                 }
                 Request::Post {
@@ -376,6 +389,7 @@ impl Delivery {
                     input.locator.as_str()
                 ),
                 files: vec![],
+                mail_fallback: None,
             },
             BridgeRoute::Content => match input.content {
                 Content::Text { text, files } => {
@@ -385,11 +399,19 @@ impl Delivery {
                         files,
                         &input.locator,
                     )?;
-                    Body::Post { text, files }
+                    let mail_fallback = (registration.config.platform == Platform::Email
+                        && !files.is_empty())
+                    .then(|| locator_placeholder(&input.locator));
+                    Body::Post {
+                        text,
+                        files,
+                        mail_fallback,
+                    }
                 }
                 Content::Decision | Content::LocatorOnly => Body::Post {
                     text: input.locator.as_str().into(),
                     files: vec![],
+                    mail_fallback: None,
                 },
                 Content::Secret => return Err(Outcome::PolicyDenied.into()),
             },
@@ -419,26 +441,33 @@ impl Delivery {
         {
             return Err(Outcome::PolicyDenied.into());
         }
-        let Body::Post { text, files } = &self.body else {
-            return Err(Outcome::PolicyDenied.into());
-        };
-        let protected = crate::email::protect(
-            from,
-            &registration.config.target,
-            date,
-            if self.content_allowed {
-                subject
-            } else {
-                crate::email::OUTER_SUBJECT
-            },
+        let Body::Post {
             text,
             files,
-            key,
-            now,
-            rng,
-            parent,
-        )?;
-        let (bytes, thread) = protected.into_parts();
+            mail_fallback,
+        } = &self.body
+        else {
+            return Err(Outcome::PolicyDenied.into());
+        };
+        let (bytes, thread) = fit_mail(text, files, mail_fallback.as_deref(), |text, files| {
+            crate::email::protect(
+                from,
+                &registration.config.target,
+                date,
+                if self.content_allowed {
+                    subject
+                } else {
+                    crate::email::OUTER_SUBJECT
+                },
+                text,
+                files,
+                key,
+                now,
+                rng,
+                parent,
+            )
+            .map(|mail| mail.into_parts())
+        })?;
         self.body = Body::Mail(bytes);
         Ok((self, thread))
     }
@@ -664,19 +693,45 @@ fn bounded_content(
     }
     let mut text = text.to_owned();
     if omitted_file {
-        let marker = locator_placeholder(locator);
-        if text.len().saturating_add(marker.len() + 1) <= platform_text_limit(platform) {
-            text.push('\n');
-            text.push_str(&marker);
-        } else {
-            text = marker;
-        }
+        mark_omission(&mut text, &locator_placeholder(locator), platform);
     }
     if text.len() > platform_text_limit(platform) {
         text = locator_placeholder(locator);
     }
     Ok((text, accepted))
 }
+fn mark_omission(text: &mut String, marker: &str, platform: Platform) {
+    if !text.ends_with(marker) {
+        if text.len().saturating_add(marker.len() + 1) <= platform_text_limit(platform) {
+            text.push('\n');
+        } else {
+            text.clear();
+        }
+        text.push_str(marker);
+    }
+}
+
+#[cfg(feature = "email")]
+fn fit_mail<T>(
+    text: &str,
+    files: &[File],
+    fallback: Option<&str>,
+    mut render: impl FnMut(&str, &[File]) -> Result<(Vec<u8>, T)>,
+) -> Result<(Vec<u8>, T)> {
+    let mut mail = render(text, files)?;
+    if mail.0.len() > MAX_PLATFORM_FILE
+        && let Some(marker) = fallback
+    {
+        let mut reduced = text.to_owned();
+        mark_omission(&mut reduced, marker, Platform::Email);
+        mail = render(&reduced, &[])?;
+    }
+    if mail.0.len() > MAX_PLATFORM_FILE {
+        return Err(Outcome::Malformed.into());
+    }
+    Ok(mail)
+}
+
 fn locator_placeholder(locator: &Locator) -> String {
     format!("{WITHHELD_PLACEHOLDER} {}", locator.as_str())
 }
