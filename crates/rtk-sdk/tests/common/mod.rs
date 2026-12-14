@@ -1001,3 +1001,28 @@ where
     .await
     .expect("condition reached");
 }
+
+/// Verify and collect pending outbound submissions from a history-free bundle (§5.1).
+pub async fn exported_messages(
+    sender: &Member,
+    space: rtk_types::SpaceId,
+) -> Vec<rtk_proto::SendMessage> {
+    let files = sender
+        .endpoint
+        .export_bundle(space, rtk_types::Seq(u64::MAX), 4 * 1024 * 1024, 128)
+        .await
+        .unwrap();
+    let mut exported = Vec::new();
+    for file in files {
+        let bundle = rtk_proto::UnverifiedBundle::decode(&file)
+            .unwrap()
+            .verify(&sender.endpoint.device_key())
+            .unwrap();
+        for item in bundle.items() {
+            if let rtk_proto::BundleItem::SignedOutbound(send) = item {
+                exported.push(send.statement.clone());
+            }
+        }
+    }
+    exported
+}

@@ -89,6 +89,9 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<bool> {
         RetryDecision::DeadLetter | RetryDecision::Quarantine => ctx.now,
     };
     ctx.tx.put(RETRY, &id.0, &retry)?;
+    // Peeks and offline export do not start a network attempt. Once admitted,
+    // an ambiguous send must retain exactly these bytes until a definite refusal.
+    ctx.tx.delete(crate::outbox::STALE, &id.0)?;
     Ok(true)
 }
 

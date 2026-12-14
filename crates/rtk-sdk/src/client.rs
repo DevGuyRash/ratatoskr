@@ -1807,12 +1807,14 @@ async fn refuse(
             endpoint
                 .run(move |ctx| crate::transmission::definite_refusal(ctx, id))
                 .await?;
-            // Catch up on the missing commit first; the same header is re-sealed and retried.
-            let commit = endpoint
+            let settled = endpoint
                 .run_changed(move |ctx| {
                     let Some(entry) = outbox::load(ctx.tx, id)? else {
                         return Ok(false);
                     };
+                    if !matches!(entry.state, EntryState::Prepared { .. }) {
+                        return Ok(true);
+                    }
                     if matches!(entry.kind, outbox::EntryKind::Commit(_)) {
                         outbox::unlink_refused(ctx, &entry)?;
                         space::commit_refused(ctx, &entry)?;
@@ -1821,24 +1823,14 @@ async fn refuse(
                         outbox::store(ctx.tx, &entry)?;
                         return Ok(true);
                     }
-                    if let Err(error) = outbox::reseal(ctx, id) {
-                        if error.outcome() != Outcome::TargetBurned {
-                            return Err(error);
-                        }
-                        outbox::unlink_refused(ctx, &entry)?;
-                        let mut entry = entry;
-                        entry.state = EntryState::Failed(Outcome::BurnedBeforeDelivery);
-                        outbox::store(ctx.tx, &entry)?;
-                        return Ok(true);
-                    }
-                    Ok(false)
+                    outbox::mark_stale(ctx, entry)
                 })
                 .await?;
-            if !commit {
+            if !settled {
                 inflight.ids.insert(id);
                 inflight.retry.insert(id);
             }
-            Ok(commit)
+            Ok(settled)
         }
         other => {
             // The broker proved this send was refused. Its network attempt is settled even

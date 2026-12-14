@@ -191,21 +191,16 @@ fn export(
         Vec::new()
     };
     for entry in outbound {
-        if let EntryState::Prepared {
-            header,
-            mls,
-            generation,
-        } = entry.state
-        {
-            items.push(BundleItem::SignedOutbound(rtk_proto::Signed::sign(
-                rtk_proto::SendMessage {
-                    header,
-                    mls,
-                    device_generation: generation,
-                },
-                ctx.inner.keys().signing(),
-            )?));
+        if !matches!(entry.state, EntryState::Prepared { .. }) {
+            continue;
         }
+        let Some(message) = outbox::for_release(ctx, entry)? else {
+            break;
+        };
+        items.push(BundleItem::SignedOutbound(rtk_proto::Signed::sign(
+            message,
+            ctx.inner.keys().signing(),
+        )?));
     }
     let settings = ctx.operational()?;
     let groups = split_export(
@@ -348,7 +343,8 @@ fn apply_item(
 
 impl Endpoint {
     /// Export a space's held history after `after`, and this device's unsent outbox, as signed
-    /// bundles carrying the six-field freshness stamp, split into numbered bundles of at most
+    /// bundles carrying the six-field freshness stamp. Outbound items stop at the first
+    /// held or unlinked send. The numbered bundles each contain at most
     /// `max_len` bytes and `max_items` items (§5.1, C1: ≤ 256 MiB, ≤ 100,000 items).
     pub async fn export_bundle(
         &self,
