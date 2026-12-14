@@ -1008,6 +1008,26 @@ async fn push_configured(env: Env) {
     client.close().await;
     process.stop().await;
 
+    let account_path = state.join("fcm.json");
+    let mut padded = fake.service_account();
+    padded.resize(128 * 1024 + 1, b' ');
+    assert!(serde_json::from_slice::<serde_json::Value>(&padded).is_ok());
+    private_file(&account_path, &padded);
+    let (status, stderr) = Process::refused(&config).await;
+    assert!(!status.success());
+    assert!(
+        stderr.contains("expected a private service account file"),
+        "{stderr}"
+    );
+    private_file(&account_path, &fake.service_account());
+    extra_reader(&account_path, true);
+    let (status, stderr) = Process::refused(&config).await;
+    assert!(!status.success());
+    assert!(
+        stderr.contains("expected a private service account file"),
+        "{stderr}"
+    );
+    extra_reader(&account_path, false);
     private_file(&state.join("fcm.json"), b"{}");
     let (status, stderr) = Process::refused(&config).await;
     assert!(!status.success());
@@ -1204,19 +1224,32 @@ async fn delivery_service(env: Env) {
     // The L3 service reuses rtk-links, which also provides endpoint-side MLS APIs. A
     // package graph includes those APIs even when the broker does not link or call them.
     // Inspect the actual executable to keep the key-schedule boundary checked.
-    let symbols = std::process::Command::new("nm")
-        .args(["--demangle", "--defined-only"])
-        .arg(env!("CARGO_BIN_EXE_rtk-broker"))
-        .output()
-        .expect("binutils nm is required to inspect the broker's linked code");
+    #[cfg(target_env = "msvc")]
+    let symbols = {
+        let map = std::fs::read(concat!(env!("OUT_DIR"), "/rtk-broker.map"))
+            .expect("MSVC linker map for this broker build");
+        String::from_utf8_lossy(&map)
+            .split_ascii_whitespace()
+            .filter_map(|word| rustc_demangle::try_demangle(word).ok())
+            .map(|symbol| format!("{symbol:#}\n"))
+            .collect::<String>()
+    };
+    #[cfg(not(target_env = "msvc"))]
+    let symbols = {
+        let symbols = std::process::Command::new("nm")
+            .args(["--demangle", "--defined-only"])
+            .arg(env!("CARGO_BIN_EXE_rtk-broker"))
+            .output()
+            .expect("binutils nm is required to inspect the broker's linked code");
+        assert!(
+            symbols.status.success(),
+            "{}",
+            String::from_utf8_lossy(&symbols.stderr)
+        );
+        String::from_utf8_lossy(&symbols.stdout).into_owned()
+    };
     assert!(
-        symbols.status.success(),
-        "{}",
-        String::from_utf8_lossy(&symbols.stderr)
-    );
-    let symbols = String::from_utf8_lossy(&symbols.stdout);
-    assert!(
-        symbols.contains("rtk_broker::"),
+        symbols.contains("rtk_broker::launch::") && symbols.contains("rtk_proto::"),
         "the test needs an unstripped broker executable"
     );
     assert!(
@@ -1314,6 +1347,9 @@ async fn push_apns(env: Env) {
     let rotated = data_encoding::HEXLOWER.encode(&random16());
     fake.rotate(rotated.clone());
     private_file(&path, rotated.as_bytes());
+    extra_reader(&path, true);
+    assert_eq!(push.ping(ping).await, Err(Outcome::CapabilityAbsent));
+    extra_reader(&path, false);
     assert_eq!(
         push.ping(ping).await,
         Ok(()),

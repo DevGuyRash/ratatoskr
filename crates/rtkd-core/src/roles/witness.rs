@@ -287,21 +287,17 @@ pub async fn witness(mut context: RoleContext) -> Result<()> {
         }).map_err(domain)?;
             let key_path = setup_directory.join("tls-key.der");
             use std::io::Read;
+            let key_file = rtk_crypto::private_fs::open(key_path).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::PermissionDenied { Error::denied("witness TLS key file") }
+                else { e.into() }
+            })?;
             #[cfg(unix)]
-            let key_file = {
-                use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-                    .open(key_path)?;
-                let metadata = file.metadata()?;
-                if !metadata.is_file() || metadata.permissions().mode() & 0o777 != 0o600 {
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if key_file.metadata()?.permissions().mode() & 0o777 != 0o600 {
                     return Err(Error::denied("witness TLS key file"));
                 }
-                file
-            };
-            #[cfg(windows)]
-            let key_file = rtk_crypto::private_fs::open(key_path)?;
+            }
             let mut key_bytes = Zeroizing::new(Vec::with_capacity(64 * 1024 + 1));
             key_file.take(64 * 1024 + 1).read_to_end(&mut key_bytes)?;
             if key_bytes.len() > 64 * 1024 {

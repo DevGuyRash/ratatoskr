@@ -19,6 +19,49 @@ pub fn sync_directory(path: impl AsRef<Path>) -> io::Result<()> {
     }
 }
 
+/// Open a regular file for reading without following a final symlink or
+/// waiting on a FIFO. Check the descriptor that will supply the bytes.
+#[cfg(unix)]
+pub fn open(path: impl AsRef<Path>) -> io::Result<File> {
+    open_key(path.as_ref()).map_err(|error| match error {
+        crate::KeyStoreError::Io(error) => error,
+        _ => io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "expected an owner-only regular file",
+        ),
+    })
+}
+
+#[cfg(unix)]
+pub(crate) fn open_key(path: &Path) -> Result<File, crate::KeyStoreError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)?;
+    check_key(&file)?;
+    Ok(file)
+}
+
+#[cfg(unix)]
+pub(crate) fn check_key(file: &File) -> Result<(), crate::KeyStoreError> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(crate::KeyStoreError::Malformed);
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 || meta.uid() != nix::unistd::geteuid().as_raw() {
+        return Err(crate::KeyStoreError::InsecurePermissions { mode });
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn open(_: impl AsRef<Path>) -> io::Result<File> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 /// Create a new file without opening an existing name. Verify Windows
 /// inheritance before the first byte can be written.
 pub fn create(path: impl AsRef<Path>) -> io::Result<File> {

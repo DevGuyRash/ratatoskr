@@ -207,6 +207,15 @@ fn wrong_secrets_tampering_and_open_permissions_are_refused() {
             Err(KeyStoreError::InsecurePermissions { mode: 0o644 })
         ));
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let original_path = path.with_extension("original");
+        fs::rename(&path, &original_path).unwrap();
+        std::os::unix::fs::symlink(&original_path, &path).unwrap();
+        assert!(matches!(
+            FileKeyStore::open(&path, Unlock::Passphrase(&passphrase), &here),
+            Err(KeyStoreError::Io(_))
+        ));
+        fs::remove_file(&path).unwrap();
+        fs::rename(original_path, &path).unwrap();
     }
     assert!(FileKeyStore::open(&path, Unlock::Passphrase(&passphrase), &here).is_ok());
 }

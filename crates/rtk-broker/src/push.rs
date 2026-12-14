@@ -325,7 +325,10 @@ impl Apns {
     ) -> BrokerResult<Self> {
         let invalid =
             || BrokerError::Config("APNs: unusable token handle, topic or endpoint".into());
-        if !provider_token_file.is_file() || topic.is_empty() || topic.len() > 255 {
+        if rtk_crypto::private_fs::open(&provider_token_file).is_err()
+            || topic.is_empty()
+            || topic.len() > 255
+        {
             return Err(invalid());
         }
         let topic = HeaderValue::from_str(topic).map_err(|_| invalid())?;
@@ -344,9 +347,12 @@ impl Apns {
         if !apns_registration(registration) {
             return Err(Outcome::Malformed);
         }
-        let file = tokio::fs::File::open(&self.provider_token_file)
+        let path = self.provider_token_file.clone();
+        let file = tokio::task::spawn_blocking(move || rtk_crypto::private_fs::open(path))
             .await
+            .map_err(|_| Outcome::TargetUnavailable)?
             .map_err(|_| Outcome::CapabilityAbsent)?;
+        let file = tokio::fs::File::from_std(file);
         let mut token = Zeroizing::new(Vec::new());
         file.take(8193)
             .read_to_end(&mut token)

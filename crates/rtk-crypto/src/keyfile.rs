@@ -385,8 +385,10 @@ fn lock_file(path: &Path) -> Result<File, KeyStoreError> {
         .create(true)
         .truncate(false)
         .open(sibling(path, LOCK_SUFFIX))?;
+    #[cfg(unix)]
+    crate::private_fs::check_key(&file)?;
     #[cfg(windows)]
-    check_private(&file)?;
+    crate::private_fs::check_file(&file)?;
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(TryLockError::WouldBlock) => Err(KeyStoreError::InUse),
@@ -499,19 +501,23 @@ fn private_options() -> OpenOptions {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
     }
     options
 }
 
 fn open_private(path: &Path) -> Result<File, KeyStoreError> {
+    #[cfg(unix)]
+    return crate::private_fs::open_key(path);
     #[cfg(windows)]
-    let file = crate::private_fs::open(path)?;
-    #[cfg(not(windows))]
-    let file = File::open(path)?;
-    #[cfg(not(windows))]
-    check_private(&file)?;
-    Ok(file)
+    return Ok(crate::private_fs::open(path)?);
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Err(KeyStoreError::PlatformUnsupported)
+    }
 }
 
 /// Read a key file or parameters file, refusing one over the size limit without reading past it.
@@ -527,33 +533,6 @@ fn read_small(path: &Path) -> Result<Vec<u8>, KeyStoreError> {
     Ok(bytes)
 }
 
-/// A regular file that neither group nor others can access.
-#[cfg(unix)]
-fn check_private(file: &File) -> Result<(), KeyStoreError> {
-    use std::os::unix::fs::PermissionsExt;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        return Err(KeyStoreError::Malformed);
-    }
-    let mode = metadata.permissions().mode() & 0o777;
-    if mode & 0o077 != 0 {
-        return Err(KeyStoreError::InsecurePermissions { mode });
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn check_private(file: &File) -> Result<(), KeyStoreError> {
-    crate::private_fs::check_file(file).map_err(KeyStoreError::Io)
-}
-#[cfg(not(any(unix, windows)))]
-fn check_private(_file: &File) -> Result<(), KeyStoreError> {
-    Err(KeyStoreError::PlatformUnsupported)
-}
-
-/// Replace `path` with `bytes`: a fresh temporary file beside it (created exclusively, mode
-/// 0600, so an existing file or link at that name is never followed or reused), `fsync`,
-/// rename, `fsync` the directory. The temporary file is removed if the replacement fails.
 fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), KeyStoreError> {
     let temporary = sibling(path, &format!(".{:016x}.tmp", OsRng.next_u64()));
     let mut file = crate::private_fs::create(&temporary)?;

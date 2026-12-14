@@ -107,6 +107,14 @@ async fn gateway_route_refuses_hostile_reads_and_limits_relay_work_without_a_sin
             seed_file: "gateway.seed".into(),
         }],
     });
+    for length in [31, 33] {
+        private_file(&state.join("gateway.seed"), &vec![31; length]);
+        let result = rtk_broker::launch(&config, false).await;
+        assert!(
+            matches!(result, Err(rtk_broker::BrokerError::Config(ref error)) if error.contains("32-byte gateway seed"))
+        );
+    }
+    private_file(&state.join("gateway.seed"), &seed);
     let valid_digest = config.operator.gateway_configs[0].key_config_digest;
     config.operator.gateway_configs[0].key_config_digest = [0; 32];
     let error = match rtk_broker::launch(&config, false).await {
@@ -270,4 +278,41 @@ async fn unbuilt_network_capabilities_are_typed_refusals_and_gateway_role_is_req
             Outcome::CapabilityAbsent
         );
     }
+}
+
+#[tokio::test]
+async fn broker_rejects_insecure_private_files_before_serving() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let state = env.path("private-broker");
+    let config = rtk_broker::BrokerConfig::load(&write_config(&env, &state, "")).unwrap();
+    let path = state.join("key.pem");
+    extra_reader(&path, true);
+    assert!(matches!(rtk_broker::launch(&config,false).await,
+        Err(rtk_broker::BrokerError::Config(ref e)) if e.contains("TLS certificate or key")));
+    extra_reader(&path, false);
+    let seed = state.join("broker.seed");
+    rtk_broker::BrokerKeys::load_or_create(&state, "rtk.broker.kt").unwrap();
+    extra_reader(&seed, true);
+    let refused = || {
+        matches!(rtk_broker::BrokerKeys::load_or_create(&state, "rtk.broker.kt"),
+        Err(rtk_broker::BrokerError::Config(ref e)) if e.contains("cannot open broker seed"))
+    };
+    assert!(refused());
+    extra_reader(&seed, false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        std::fs::rename(&seed, state.join("original")).unwrap();
+        symlink("original", &seed).unwrap();
+        assert!(refused());
+        std::fs::remove_file(&seed).unwrap();
+        std::fs::rename(state.join("original"), &seed).unwrap();
+        std::fs::rename(state.join("cert.pem"), state.join("public.pem")).unwrap();
+        symlink("public.pem", state.join("cert.pem")).unwrap();
+    }
+    rtk_broker::launch(&config, false)
+        .await
+        .unwrap()
+        .shutdown()
+        .await;
 }

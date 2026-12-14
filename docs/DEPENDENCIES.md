@@ -615,7 +615,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 ### `nix`
 
 - **Version · license:** 0.30.1 · `MIT`
-- **Why:** safe wrappers for user/mount/PID/network namespaces, signals, sockets and process control in the supervisor and sandbox (`rtkd-core`), and for the peer credentials (`SO_PEERCRED`, `getpeereid`) and effective-uid checks `rtk-ipc` authenticates local peers with, so first-party code stays `#![forbid(unsafe_code)]`; the standard library does not yet expose peer credentials on the pinned toolchain (`docs/notes/linux-sandbox.md`).
+- **Why:** safe wrappers for user/mount/PID/network namespaces, signals, sockets and process control in the supervisor and sandbox (`rtkd-core`), and for the peer credentials (`SO_PEERCRED`, `getpeereid`) and effective-uid checks `rtk-ipc` authenticates local peers with, so first-party code stays `#![forbid(unsafe_code)]`; the standard library does not yet expose peer credentials on the pinned toolchain (`docs/notes/linux-sandbox.md`). Unix private-file readers use the existing no-follow and nonblocking open flags to check the same descriptor they read.
 - **Alternatives considered:** `rustix` (no namespace and mount coverage comparable for this use); `libc` directly (would need `unsafe`).
 - **Attack surface:** privileged position — performs privileged process and namespace operations; unsafe/native — 1,033 `unsafe` sites (it is the FFI layer) and a build script; reachable code — only the wrappers called; publishers — 6 crates beneath it; maintenance — active; ownership — nix-rust organization.
 - **Features:** `default-features = false` (its defaults are empty); `user` and `socket`, the two `rtk-ipc` uses. `rtk-adapters` uses `user` for directory ownership and adds `fs` in its own manifest for no-follow opens and per-directory writer locking. `rtkd-core` adds `sched`, `process`, `signal`, `fs`, `mount` and `resource` on supported targets; `ptrace` and `uio` are test-only probes. Its namespace keeper creates PID 1 with a second safe `Command` re-exec, never a first-party unsafe fork. `/usr/bin/ip` (iproute2) is the documented external helper for bringing loopback up before confinement; no veth or default route is created.
@@ -900,3 +900,11 @@ The C ABI reuses the workspace's `serde`/`serde_json` for a closed, size-bounded
 - **Alternatives considered:** Host names can change or recur on another device. Invoking a command-line utility introduces output parsing and a child process.
 - **Attack surface:** Read-only registry access to the local installation identifier. A missing identifier prevents enrollment. The identifier is not a credential.
 - **Features:** `std` on Windows. Defaults disabled.
+
+### `rustc-demangle`
+
+- **Version · license:** 0.1.28 · MIT OR Apache-2.0 (already locked).
+- **Why:** The MSVC broker integration test reads Rust symbol names from the MSVC linker's map and checks the MLS group and key schedule boundary in the linked program.
+- **Alternatives considered:** MSVC stores private symbols outside the PE executable, so Unix nm cannot verify this boundary. Matching mangled names by hand would depend on the compiler's encoding.
+- **Attack surface:** privileged position — none, test only. Unsafe/native — no native dependency. Reachable code — demangling the local build's link map. Publisher count — existing Rust project dependency. Maintenance health and ownership — maintained in the rust-lang project.
+- **Features:** default features disabled, test builds on MSVC only.

@@ -48,6 +48,9 @@ openpgp = ["dep:pgp", "dep:rsa"]
 # Passkey (WebAuthn) assertion verification for a relying party (§4.2, §4.11).
 webauthn = ["dep:passkey-auth", "dep:data-encoding", "dep:url", "dep:ciborium"]
 
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
 windows-permissions.workspace = true

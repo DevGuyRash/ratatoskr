@@ -128,26 +128,8 @@ fn derive(seed: &[u8; 32], label: &[u8]) -> BrokerResult<Zeroizing<[u8; 32]>> {
 
 fn load_or_create_seed(path: &Path) -> BrokerResult<Zeroizing<[u8; 32]>> {
     let config = |what: &str| BrokerError::Config(format!("{what}: {}", path.display()));
-    #[cfg(windows)]
-    let opened = rtk_crypto::private_fs::open(path);
-    #[cfg(not(windows))]
-    let opened = std::fs::File::open(path);
-    match opened {
-        Ok(mut file) => {
-            #[cfg(not(windows))]
-            check_private(&file).map_err(|_| config("broker seed is readable by others"))?;
-            let mut seed = Zeroizing::new([0u8; 32]);
-            file.read_exact(seed.as_mut())
-                .map_err(|_| config("broker seed is not 32 bytes"))?;
-            if file
-                .read(&mut [0u8; 1])
-                .map_err(|_| config("cannot read broker seed"))?
-                != 0
-            {
-                return Err(config("broker seed is not 32 bytes"));
-            }
-            Ok(seed)
-        }
+    match read_seed(path) {
+        Ok(seed) => Ok(seed),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let mut seed = Zeroizing::new([0u8; 32]);
             rtk_crypto::rand_core::RngCore::fill_bytes(&mut OsRng, seed.as_mut());
@@ -162,19 +144,16 @@ fn load_or_create_seed(path: &Path) -> BrokerResult<Zeroizing<[u8; 32]>> {
     }
 }
 
-#[cfg(unix)]
-fn check_private(file: &std::fs::File) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let mode = file.metadata()?.permissions().mode();
-    if mode & 0o077 != 0 {
-        return Err(std::io::Error::other("permissions too open"));
+pub(crate) fn read_seed(path: &Path) -> std::io::Result<Zeroizing<[u8; 32]>> {
+    let mut file = rtk_crypto::private_fs::open(path)?;
+    let mut seed = Zeroizing::new([0u8; 32]);
+    file.read_exact(seed.as_mut())?;
+    let mut extra = Zeroizing::new([0u8; 1]);
+    if file.read(extra.as_mut())? != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "expected a 32-byte seed",
+        ));
     }
-    Ok(())
-}
-
-#[cfg(not(any(unix, windows)))]
-fn check_private(_: &std::fs::File) -> std::io::Result<()> {
-    Err(std::io::Error::other(
-        "no private-file construction on this platform",
-    ))
+    Ok(seed)
 }

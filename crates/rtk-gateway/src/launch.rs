@@ -150,25 +150,7 @@ fn private_file(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
             Outcome::PolicyDenied
         })
     };
-    #[cfg(windows)]
     let file = crypto::private_fs::open(path).map_err(denied)?;
-    #[cfg(unix)]
-    let file = {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-            .open(path)
-            .map_err(denied)?;
-        let metadata = file.metadata().map_err(denied)?;
-        if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
-            return Err(Error::new(
-                Outcome::PolicyDenied,
-                "private file permissions",
-            ));
-        }
-        file
-    };
     let mut bytes = Zeroizing::new(Vec::new());
     file.take(8 * 1024 * 1024 + 1)
         .read_to_end(&mut bytes)

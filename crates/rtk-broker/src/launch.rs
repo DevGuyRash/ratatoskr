@@ -13,8 +13,8 @@ use rtk_proto::BrokerId;
 use rtk_store::{
     JournalApplier, JournalStore, PrimaryStore, SqliteJournalStore, SqlitePrimaryStore,
 };
+use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use zeroize::Zeroizing;
 
 use crate::broker::BrokerBuilder;
@@ -98,17 +98,11 @@ fn tls_identity(
     {
         None
     } else {
-        let cert_pem = read(&cert_path)?;
-        let mut chain = Vec::new();
-        for cert in CertificateDer::pem_slice_iter(&cert_pem) {
-            chain.push(cert.map_err(|_| BrokerError::Config("malformed TLS certificate".into()))?);
-        }
-        let key_pem = Zeroizing::new(read(&config.state_path(&config.server.tls_key))?);
-        let key = PrivatePkcs8KeyDer::from_pem_slice(&key_pem)
-            .map_err(|_| BrokerError::Config("the TLS key must be a PKCS#8 PEM key".into()))?;
         let identity =
-            TlsIdentity::from_pkcs8(chain, Zeroizing::new(key.secret_pkcs8_der().to_vec()))
-                .map_err(|_| BrokerError::Config("unusable TLS certificate or key".into()))?;
+            TlsIdentity::from_files(&cert_path, &config.state_path(&config.server.tls_key))
+                .map_err(|e| {
+                    BrokerError::Config(format!("unusable TLS certificate or key: {e}"))
+                })?;
         Some(identity)
     };
     let proxy = match &config.server.proxy_ca {
@@ -142,15 +136,11 @@ fn federation(
     let Some(federation) = &config.federation else {
         return Ok(None);
     };
-    let chain = certificates(
-        &read(&config.state_path(&federation.tls_cert))?,
-        "federation certificate",
-    )?;
-    let key_pem = Zeroizing::new(read(&config.state_path(&federation.tls_key))?);
-    let key = PrivatePkcs8KeyDer::from_pem_slice(&key_pem)
-        .map_err(|_| BrokerError::Config("the federation key must be a PKCS#8 PEM key".into()))?;
-    let identity = TlsIdentity::from_pkcs8(chain, Zeroizing::new(key.secret_pkcs8_der().to_vec()))
-        .map_err(|_| BrokerError::Config("unusable federation certificate or key".into()))?;
+    let identity = TlsIdentity::from_files(
+        &config.state_path(&federation.tls_cert),
+        &config.state_path(&federation.tls_key),
+    )
+    .map_err(|e| BrokerError::Config(format!("unusable federation certificate or key: {e}")))?;
     let mut peers = Vec::new();
     for peer in &federation.peers {
         let key = data_encoding::HEXLOWER_PERMISSIVE
@@ -425,7 +415,18 @@ where
     };
     let fcm = match &config.push.fcm_credentials {
         Some(path) => {
-            let account = Zeroizing::new(read(&config.state_path(path))?);
+            use std::io::Read;
+            let mut account = Zeroizing::new(Vec::new());
+            let invalid =
+                || BrokerError::Config("FCM: expected a private service account file".into());
+            rtk_crypto::private_fs::open(config.state_path(path))
+                .map_err(|_| invalid())?
+                .take(128 * 1024 + 1)
+                .read_to_end(&mut account)
+                .map_err(|_| invalid())?;
+            if account.len() > 128 * 1024 {
+                return Err(invalid());
+            }
             Some(Fcm::new(
                 &account,
                 Fcm::network(clock.clone())?,
@@ -527,20 +528,9 @@ where
             let mut gateways = Vec::new();
             for day in &gateway.seeds {
                 let seed_path = config.state_path(&day.seed_file);
-                let metadata = std::fs::symlink_metadata(&seed_path)
-                    .map_err(|_| BrokerError::Failed("gateway seed"))?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    if metadata.permissions().mode() & 0o077 != 0 {
-                        return Err(BrokerError::Config("gateway seed must be private".into()));
-                    }
-                }
-                if !metadata.is_file() || metadata.len() != 32 {
-                    return Err(BrokerError::Config("gateway seed length or type".into()));
-                }
-                let mut seed = Zeroizing::new([0u8; 32]);
-                seed.copy_from_slice(&Zeroizing::new(read(&seed_path)?));
+                let seed = crate::keys::read_seed(&seed_path).map_err(|_| {
+                    BrokerError::Config("expected a private 32-byte gateway seed".into())
+                })?;
                 let now = rtk_types::Timestamp::from_millis(
                     day.utc_day
                         .checked_mul(86_400_000)

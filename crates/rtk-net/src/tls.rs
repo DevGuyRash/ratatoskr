@@ -112,7 +112,8 @@ impl TlsIdentity {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
-                options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+                let no_follow = if private { nix::libc::O_NOFOLLOW } else { 0 };
+                options.custom_flags(no_follow | nix::libc::O_NONBLOCK);
             }
             #[cfg(windows)]
             let file = if private {
@@ -128,8 +129,11 @@ impl TlsIdentity {
             }
             #[cfg(unix)]
             {
-                use std::os::unix::fs::PermissionsExt;
-                if private && meta.permissions().mode() & 0o077 != 0 {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                if private
+                    && (meta.permissions().mode() & 0o077 != 0
+                        || meta.uid() != nix::unistd::geteuid().as_raw())
+                {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         "TLS key must be owner-only",

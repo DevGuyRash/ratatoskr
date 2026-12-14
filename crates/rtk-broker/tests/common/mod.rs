@@ -432,6 +432,34 @@ pub fn private_file(path: &Path, bytes: &[u8]) {
     options.open(path).unwrap().write_all(bytes).unwrap();
 }
 
+/// Change access on an owned disposable fixture only.
+pub fn extra_reader(path: &Path, enable: bool) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            path,
+            std::fs::Permissions::from_mode(if enable { 0o640 } else { 0o600 }),
+        )
+        .unwrap();
+    }
+    #[cfg(windows)]
+    {
+        // Local System has a well-known SID independent of the machine's language.
+        let change = if enable {
+            ["/grant", "*S-1-5-18:(R)"]
+        } else {
+            ["/remove:g", "*S-1-5-18"]
+        };
+        let status = std::process::Command::new("icacls.exe")
+            .arg(path)
+            .args(change)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+}
+
 /// Options for one broker start.
 #[derive(Clone)]
 pub struct Start {
