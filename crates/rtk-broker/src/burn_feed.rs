@@ -2,7 +2,7 @@
 use crate::{BrokerError, BrokerResult};
 use rtk_crypto::{KeyClass, StatementClass};
 use rtk_proto::{Frame, Scope, Signed, Statement};
-use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore, StateTable};
+use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
 use rtk_types::{Outcome, SpaceId};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -48,26 +48,15 @@ where
     let scope = Scope::Space(query.space);
     shared.journals.settle(scope).await?;
     let at = shared.now();
-    let mut tx = shared
-        .journals
-        .primary
-        .begin_apply(JournalKind::Authority, scope, None)
-        .await?;
-    let roster: crate::wire::Roster = crate::wire::decode(
-        &tx.get_sequenced(StateTable::Registers, crate::space::roster_key())
-            .await?
-            .ok_or_else(BrokerError::not_found)?,
-    )?;
     let state: crate::journal::SpaceState = crate::wire::decode(
-        &tx.get_sequenced(StateTable::Registers, crate::journal::space_state_key())
+        &shared
+            .journals
+            .primary
+            .read_register(query.space, crate::journal::space_state_key())
             .await?
             .ok_or_else(BrokerError::not_found)?,
     )?;
-    if !roster.members.contains_key(&caller.device) {
-        return Err(BrokerError::not_found());
-    }
-    drop(tx);
-    let journal = shared.journals.authority.head(scope).await?;
+    let journal = crate::endpoint_feeds::member_head(shared, query.space, caller.device).await?;
     if query.after > journal.position {
         return Err(BrokerError::refused(Outcome::PolicyInputStale));
     }
