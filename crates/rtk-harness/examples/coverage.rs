@@ -8,7 +8,7 @@ mod support;
 use rtk_labels::evidence::{EvidenceManifest, RunOutcome};
 use std::{env, fs, io};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let binary = fs::read(env::current_exe()?)?;
     let (run, _) = support::run(rtk_crypto::sha256(&binary), 17)?;
     write_report(&run.manifest, io::stdout().lock())
@@ -17,7 +17,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn write_report(
     m: &EvidenceManifest,
     output: impl io::Write,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     eprintln!(
         "{} of {} pairs, {} of {} groups",
         m.pairs.iter().filter(|p| p.covered).count(),

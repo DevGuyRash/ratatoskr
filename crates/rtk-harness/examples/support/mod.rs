@@ -17,10 +17,20 @@ use rtk_harness::{
 use rtk_store_pg::PostgresPrimaryStore;
 use rtk_types::HasOutcome;
 
-pub fn run(
-    hash: [u8; 32],
-    seed: u64,
-) -> Result<(CombinationRun, bool), Box<dyn std::error::Error>> {
+type CoverageResult = Result<(CombinationRun, bool), Box<dyn std::error::Error + Send + Sync>>;
+
+pub fn run(hash: [u8; 32], seed: u64) -> CoverageResult {
+    // The native matrix overflows the default MSVC debug test stack. Keep the
+    // larger stack local to this fixture and its standalone evidence exporter.
+    std::thread::Builder::new()
+        .name("coverage".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || run_native(hash, seed))?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+fn run_native(hash: [u8; 32], seed: u64) -> CoverageResult {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

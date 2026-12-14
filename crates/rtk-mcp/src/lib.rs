@@ -563,7 +563,7 @@ mod tests {
     use hyper::client::conn::http1;
     use hyper::{Method, body::Incoming};
     use hyper_util::rt::TokioIo;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     use tokio::net::{TcpListener, TcpStream};
     use zeroize::Zeroizing;
 
@@ -583,15 +583,19 @@ mod tests {
     }
 
     async fn request(address: std::net::SocketAddr, bytes: &[u8]) -> Vec<u8> {
-        let mut stream = TcpStream::connect(address).await.expect("HTTP connection");
-        let _ = stream.write_all(bytes).await;
-        let _ = stream.shutdown().await;
-        let mut response = Vec::new();
-        stream
-            .read_to_end(&mut response)
-            .await
-            .expect("HTTP response");
-        response
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut stream = TcpStream::connect(address).await.expect("HTTP connection");
+            stream.write_all(bytes).await.expect("HTTP request");
+            let mut response = Vec::new();
+            BufReader::new(stream)
+                .read_until(b'\n', &mut response)
+                .await
+                .expect("HTTP status line");
+            assert!(response.ends_with(b"\r\n"));
+            response
+        })
+        .await
+        .expect("HTTP exchange deadline")
     }
 
     async fn http_request(
@@ -741,16 +745,20 @@ mod tests {
     #[tokio::test]
     async fn http_rejects_oversized_messages_before_dispatch() {
         let (address, task) = start_http().await;
-        let body = vec![b'x'; MAX_RPC_BYTES + 1];
-        let head = format!(
-            "POST /mcp HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer test\r\nContent-Length: {}\r\n\r\n",
-            address,
-            body.len()
-        );
-        let mut bytes = head.into_bytes();
-        bytes.extend_from_slice(&body);
-        let response = request(address, &bytes).await;
-        assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 413"));
+        let size = MAX_RPC_BYTES + 1;
+        let head =
+            format!("POST /mcp HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer test\r\n");
+        // A declared oversize request must be refused before the body is sent.
+        let declared = format!("{head}Expect: 100-continue\r\nContent-Length: {size}\r\n\r\n");
+        let response = request(address, declared.as_bytes()).await;
+        assert!(response.starts_with(b"HTTP/1.1 413 "));
+
+        // Without a length header the server has to enforce the limit as it reads.
+        let mut streamed =
+            format!("{head}Transfer-Encoding: chunked\r\n\r\n{size:x}\r\n").into_bytes();
+        streamed.resize(streamed.len() + size, b'x');
+        let response = request(address, &streamed).await;
+        assert!(response.starts_with(b"HTTP/1.1 413 "));
         task.abort();
     }
 
