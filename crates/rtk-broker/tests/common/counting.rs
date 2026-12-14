@@ -18,6 +18,12 @@ struct ApplyStall {
     released: tokio::sync::oneshot::Receiver<()>,
 }
 
+struct StandingStall {
+    scope: Scope,
+    observed: tokio::sync::oneshot::Sender<()>,
+    released: tokio::sync::oneshot::Receiver<()>,
+}
+
 struct RegisterStall {
     space: SpaceId,
     observed: tokio::sync::oneshot::Sender<()>,
@@ -31,6 +37,7 @@ pub struct Counting<S> {
     apply_failure: Arc<Mutex<Option<ApplyFailure>>>,
     apply_calls: Arc<Mutex<std::collections::BTreeMap<Scope, usize>>>,
     scopes_before_failure: Arc<Mutex<Option<usize>>>,
+    standing_stall: Arc<Mutex<Option<StandingStall>>>,
     register_stall: Arc<Mutex<Option<RegisterStall>>>,
     apply_stall: Arc<Mutex<Option<ApplyStall>>>,
     register_failure: Arc<Mutex<Option<SpaceId>>>,
@@ -44,10 +51,28 @@ impl<S> Counting<S> {
             apply_failure: Arc::default(),
             apply_calls: Arc::default(),
             scopes_before_failure: Arc::default(),
+            standing_stall: Arc::default(),
             register_stall: Arc::default(),
             apply_stall: Arc::default(),
             register_failure: Arc::default(),
         }
+    }
+
+    pub fn hold_standing(
+        &self,
+        scope: Scope,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (observed, entered) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        *self.standing_stall.lock().unwrap() = Some(StandingStall {
+            scope,
+            observed,
+            released,
+        });
+        (entered, release)
     }
 
     pub fn take_reads(&self) -> Vec<(Scope, u64)> {
@@ -271,6 +296,25 @@ impl<S: JournalApplier> JournalApplier for Counting<S> {
         scope: Scope,
     ) -> impl Future<Output = StoreResult<JournalHead>> + Send {
         self.inner.applied_head(kind, scope)
+    }
+
+    async fn contains_either(
+        &self,
+        kind: JournalKind,
+        scope: Scope,
+        keys: [DedupKey; 2],
+    ) -> StoreResult<bool> {
+        let found = self.inner.contains_either(kind, scope, keys).await?;
+        let stall = self
+            .standing_stall
+            .lock()
+            .unwrap()
+            .take_if(|pending| pending.scope == scope);
+        if let Some(stall) = stall {
+            let _ = stall.observed.send(());
+            let _ = stall.released.await;
+        }
+        Ok(found)
     }
 
     fn state(

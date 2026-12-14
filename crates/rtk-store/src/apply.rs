@@ -109,6 +109,21 @@ pub trait JournalApplier: PrimaryStore {
         scope: Scope,
         key: DedupKey,
     ) -> impl Future<Output = StoreResult<Option<Vec<u8>>>> + Send;
+
+    /// Look up the two monotonic revocation markers for one authenticated
+    /// session. Native stores use one snapshot. The fallback reads each
+    /// marker separately, which is sufficient because neither can disappear.
+    fn contains_either(
+        &self,
+        kind: JournalKind,
+        scope: Scope,
+        keys: [DedupKey; 2],
+    ) -> impl Future<Output = StoreResult<bool>> + Send {
+        async move {
+            Ok(self.state(kind, scope, keys[0]).await?.is_some()
+                || self.state(kind, scope, keys[1]).await?.is_some())
+        }
+    }
 }
 
 /// Replays a bounded page at a time, checking the primary's recorded predecessor hash and the

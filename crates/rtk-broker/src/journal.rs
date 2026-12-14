@@ -315,6 +315,27 @@ pub struct RestoreReport {
     pub evidence_gaps: Vec<(SpaceId, EvidenceGap)>,
 }
 
+/// An outstanding read can straddle both marking and clearing a scope.
+/// Track completed principal writes as well as still-blocked scopes.
+#[derive(Default)]
+struct Repairs {
+    blocked: BTreeSet<Scope>,
+    applied: std::collections::BTreeMap<PrincipalId, u64>,
+}
+
+impl Repairs {
+    fn complete(&mut self, scope: Scope) {
+        if let Scope::Principal(id) = scope {
+            let version = self.applied.entry(id).or_default();
+            *version = version.wrapping_add(1);
+        }
+        self.blocked.remove(&scope);
+    }
+    fn version(&self, id: PrincipalId) -> u64 {
+        self.applied.get(&id).copied().unwrap_or_default()
+    }
+}
+
 /// The primary store, the two journals and the serving mode.
 pub(crate) struct Journals<P, J> {
     pub(crate) primary: P,
@@ -327,7 +348,7 @@ pub(crate) struct Journals<P, J> {
     /// Authority scopes whose primary view may be behind their journal (a commit failed after
     /// its append might have landed, and replay could not settle it): nothing reads their
     /// derived state until a replay succeeds.
-    unrepaired: std::sync::Mutex<BTreeSet<Scope>>,
+    unrepaired: std::sync::Mutex<Repairs>,
     /// Set before an E1 append can be attempted, cleared only after apply/repair. Cancellation
     /// retains the mark. Each space actor owns these transitions; startup replays all scopes.
     pending_e1: std::sync::Mutex<BTreeSet<SpaceId>>,
@@ -365,7 +386,7 @@ where
             registered: std::sync::Mutex::new(BTreeSet::new()),
             mode: RwLock::new(ServingMode::FailClosed),
             refusal: RwLock::new(Some(Outcome::JournalUnavailable)),
-            unrepaired: std::sync::Mutex::new(BTreeSet::new()),
+            unrepaired: Default::default(),
             pending_e1: std::sync::Mutex::new(BTreeSet::new()),
         }
     }
@@ -543,6 +564,7 @@ where
         self.unrepaired
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .blocked
             .insert(scope);
         let outcome = match rtk_store::commit_journal_first(
             &self.primary,
@@ -559,7 +581,7 @@ where
                 self.unrepaired
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .remove(&scope);
+                    .complete(scope);
                 outcome
             }
             Err(error) => {
@@ -581,6 +603,7 @@ where
         self.unrepaired
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .blocked
             .contains(&scope)
     }
 
@@ -630,6 +653,7 @@ where
         self.unrepaired
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .blocked
             .insert(scope);
         let replayed = replay_journal(
             &self.primary,
@@ -641,10 +665,10 @@ where
         .await;
         let mut unrepaired = self.unrepaired.lock().unwrap_or_else(|e| e.into_inner());
         if replayed.is_ok() {
-            unrepaired.remove(&scope);
+            unrepaired.complete(scope);
             Ok(())
         } else {
-            unrepaired.insert(scope);
+            unrepaired.blocked.insert(scope);
             tracing::warn!(
                 ?scope,
                 "the authority journal could not be applied; scope blocked"
@@ -873,14 +897,26 @@ where
         device: DeviceId,
     ) -> BrokerResult<bool> {
         let scope = Scope::Principal(principal);
-        Ok(self
-            .authority_state(scope, revoked_device_key(device))
-            .await?
-            .is_some()
-            || self
-                .authority_state(scope, revoked_principal_key())
+        let repairs = || self.unrepaired.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            self.settle(scope).await?;
+            let version = repairs().version(principal);
+            if self
+                .primary
+                .contains_either(
+                    JournalKind::Authority,
+                    scope,
+                    [revoked_device_key(device), revoked_principal_key()],
+                )
                 .await?
-                .is_some())
+            {
+                return Ok(true);
+            }
+            let state = repairs();
+            if !state.blocked.contains(&scope) && state.version(principal) == version {
+                return Ok(false);
+            }
+        }
     }
 
     /// Startup: repair every scope, inspect both journals against their last witnessed heads

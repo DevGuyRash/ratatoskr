@@ -1007,6 +1007,34 @@ impl JournalApplier for PostgresPrimaryStore {
             .map_err(pg_error)?
             .map(|r| r.get(0)))
     }
+    async fn contains_either(
+        &self,
+        kind: JournalKind,
+        scope: Scope,
+        keys: [DedupKey; 2],
+    ) -> StoreResult<bool> {
+        let client = self.client().await?;
+        let query = client
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM journal_state
+            WHERE kind=$1 AND scope=$2 AND key IN ($3,$4))",
+            )
+            .await
+            .map_err(pg_error)?;
+        let row = client
+            .query_one(
+                &query,
+                &[
+                    &kind.name(),
+                    &scope_bytes(scope)?,
+                    &keys[0].0.as_slice(),
+                    &keys[1].0.as_slice(),
+                ],
+            )
+            .await
+            .map_err(pg_error)?;
+        row.try_get(0).map_err(pg_error)
+    }
 }
 impl ApplyTxn for PgApplyTxn {
     async fn apply_sequenced(

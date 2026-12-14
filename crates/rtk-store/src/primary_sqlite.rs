@@ -547,6 +547,27 @@ impl JournalApplier for SqlitePrimaryStore {
             })
             .await
     }
+    async fn contains_either(
+        &self,
+        kind: JournalKind,
+        scope: Scope,
+        keys: [DedupKey; 2],
+    ) -> StoreResult<bool> {
+        self.database
+            .read(move |db| {
+                if let Scope::Space(space) = scope {
+                    check_active_space(db, space)?;
+                }
+                db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM journal_state
+                        WHERE kind=?1 AND scope=?2 AND key IN (?3,?4))",
+                    params![kind.name(), encode_scope(scope)?, keys[0].0, keys[1].0],
+                    |row| row.get(0),
+                )
+                .map_err(sqlite_error)
+            })
+            .await
+    }
 }
 impl ApplyTxn for SqliteApplyTxn {
     async fn apply_sequenced(
