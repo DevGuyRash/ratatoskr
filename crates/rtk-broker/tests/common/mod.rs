@@ -359,6 +359,12 @@ pub struct PgEnv {
 
 impl PgEnv {
     pub fn conninfo(&self, db: &str) -> String {
+        let config = self.cluster.config(db);
+        if let [primary, first, second] = config.get_ports() {
+            return format!(
+                "host=localhost,localhost,localhost hostaddr=127.0.0.1,127.0.0.1,127.0.0.1 port={primary},{first},{second} user=postgres dbname={db} target_session_attrs=read-write connect_timeout=3"
+            );
+        }
         format!(
             "host=localhost hostaddr=127.0.0.1 port={} user=postgres dbname={db} connect_timeout=10",
             self.cluster.primary().port()
@@ -1637,6 +1643,13 @@ impl Client {
             }
             self.inbox.push_back(frame);
         }
+    }
+
+    /// Drain forwarded traffic accumulated while waiting on a request.
+    pub fn drain_unsolicited(&mut self) -> usize {
+        let count = self.inbox.len();
+        self.inbox.retain(|frame| frame.corr != 0);
+        count - self.inbox.len()
     }
 
     /// The next unsolicited frame (a delivery, a forwarded receipt, a close) within `wait`.

@@ -573,7 +573,7 @@ impl PgNode {
 
     /// How far this server's WAL reaches (received or replayed, whichever is further), in
     /// bytes from the start of WAL.
-    async fn wal_reached(&self) -> i64 {
+    pub async fn wal_reached(&self) -> i64 {
         let row = self
             .connect("postgres")
             .await

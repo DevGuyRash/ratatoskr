@@ -9,6 +9,23 @@ pub fn dispatch(payload: Payload, level: WakeLevel) -> DispatchableMessage {
 }
 
 pub fn dispatch_at(payload: Payload, level: WakeLevel, seq: u64) -> DispatchableMessage {
+    dispatch_for(
+        payload,
+        level,
+        seq,
+        BTreeSet::from([
+            PrincipalId::from_bytes([5; 16]),
+            PrincipalId::from_bytes([6; 16]),
+        ]),
+    )
+}
+
+pub fn dispatch_for(
+    payload: Payload,
+    level: WakeLevel,
+    seq: u64,
+    targets: BTreeSet<PrincipalId>,
+) -> DispatchableMessage {
     let mut rng = SeededRng::from_u64(42);
     let device = SigningKey::generate(&mut rng, KeyClass::Device);
     let broker = SigningKey::generate(&mut rng, KeyClass::Broker);
@@ -39,10 +56,7 @@ pub fn dispatch_at(payload: Payload, level: WakeLevel, seq: u64) -> Dispatchable
         wake_targets: if level == WakeLevel::None {
             BTreeSet::new()
         } else {
-            BTreeSet::from([
-                PrincipalId::from_bytes([5; 16]),
-                PrincipalId::from_bytes([6; 16]),
-            ])
+            targets
         },
         budget_claim: None,
         burn_class: HeaderBurnClass::default(),

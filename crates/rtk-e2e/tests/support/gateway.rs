@@ -5,7 +5,7 @@ use super::{
     support::{self, Daemon, completed},
 };
 use rtk_api::{dto::Reply, dto::*, ops};
-use rtk_crypto::{KeyClass, SeededRng, SigningKey};
+use rtk_crypto::{KeyClass, SigningKey};
 use rtk_gateway::{
     Declaration,
     launch::{GatewayConfig, TrustConfig},
@@ -19,23 +19,7 @@ async fn gateway_management(backend: Backend) {
     support::binary("rtk-broker", "rtk-broker").await;
     support::binary("rtk-gateway", "rtk-gateway").await;
     let mut env = Env::new(backend).await.expect("PostgreSQL is required");
-    let mut pki = sdk::system_pki();
-    let mut signing_seed = zeroize::Zeroizing::new([0; 32]);
-    rtk_crypto::hkdf_sha256(
-        b"ratatoskr.broker.keys/1",
-        &env.seed,
-        b"ratatoskr.broker.signing",
-        &mut *signing_seed,
-    )
-    .unwrap();
-    pki.broker = SigningKey::generate(&mut SeededRng::from_seed(*signing_seed), KeyClass::Broker);
-    let anchor = rtk_broker::TrustAnchor {
-        org: pki.org,
-        root: pki.root.verifying_key(),
-        authorities: vec![pki.authority_cert.clone()],
-        namespace: None,
-        probationary: false,
-    };
+    let (pki, anchor) = super::broker_pki(&env);
     let operator: rtk_types::OperatingParty = "staging gateway operator".parse().unwrap();
     let member = sdk::Member::enroll_with_custody(
         &pki,
@@ -114,10 +98,9 @@ async fn gateway_management(backend: Backend) {
     );
     let client = BrokerClient::start_bootstrap(
         member.endpoint.clone(),
-        rtk_sdk::WssConnector::new(
+        super::pki::connector(
             sdk::loopback_network(&env.ca, pki.clock.clone(), &[address.port()]),
-            rtk_net::Destination::parse(&format!("wss://{address}/v1/ws")).unwrap(),
-            rtk_net::Limits::default(),
+            address,
         ),
     );
     client.connected(WAIT).await.unwrap();
