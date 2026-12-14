@@ -234,10 +234,19 @@ async fn wake_storm(backend: Backend) {
     drop(process);
 }
 
+async fn journal_environment(backend: Backend) -> Env {
+    let mut env = Env::new(backend).await.expect("PostgreSQL is required");
+    if let Some(pg) = &mut env.pg {
+        pg.cluster.stop("primary").await;
+        support::start_durable_node(&mut pg.cluster, "primary").await;
+    }
+    env
+}
+
 /// The broker portion of W5: acknowledged messages and E2/E3 attempt records survive an
 /// actual sequencer kill. External execution and the endpoint PB matrix are separate obligations.
 async fn journal_workload(backend: Backend) {
-    let env = Env::new(backend).await.expect("PostgreSQL is required");
+    let env = journal_environment(backend).await;
     let state = env.path("broker");
     let config = write_config(&env, &state, "");
     let key = rtk_broker::BrokerKeys::load_or_create(&state, "rtk.broker.kt")
@@ -352,7 +361,7 @@ async fn journal_latency(backend: Backend) {
     use rtk_proto::{AttemptAck, RevocationId, RevocationTarget};
     use rtk_types::EffectClass;
 
-    let env = Env::new(backend).await.expect("PostgreSQL is required");
+    let env = journal_environment(backend).await;
     let config = write_config(&env, &env.path("broker"), "");
     let (process, address, mode) =
         support::Process::broker(&config, &env.path("captures"), None, false).await;

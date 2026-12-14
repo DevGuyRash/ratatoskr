@@ -50,13 +50,17 @@ W2 includes a ten-minute baseline, ten minutes of scheduled traffic and a separa
 
 ## Local W5 measurements
 
+W5 checks that PostgreSQL has `fsync`, `full_page_writes`, `synchronous_commit` and TLS enabled before the broker starts. W7 checks the same settings on all three nodes. Record the filesystem used for `TMPDIR` as well. A RAM-backed directory can exercise recovery after a process crash but cannot demonstrate storage durability.
+
+The historical PostgreSQL measurements below used the disposable cluster with `fsync` and `full_page_writes` disabled. They describe that fixture only. Do not use them to compare durable storage performance against SQLite.
+
 The December 12, 2026 run of `cargo test --locked -p rtk-e2e --test scenarios -- --test-threads=2` ran 24 tests on Linux x86-64 with an AMD Ryzen 9 3900X, Rust 1.98.1, an unoptimized build with debug symbols disabled, and concurrent build and test work. The broker and clients shared the host. Each row measures 100 successful, consecutive, non-deduplicated acknowledgments in milliseconds. Attempts alternate E3 and E2. Authority writes revoke a different test device each time. Timings include the client round trip and acknowledgment decoding. Setup, connection establishment and claim issuance occur outside the measured interval.
 
 | Store | Acknowledgment | p50 | p99 | Maximum |
 |---|---|---:|---:|---:|
 | SQLite | Attempt | 3.626 | 5.349 | 5.875 |
 | SQLite | Authority | 2.161 | 3.368 | 3.420 |
-| PostgreSQL 18 | Attempt | 20.857 | 26.699 | 29.031 |
-| PostgreSQL 18 | Authority | 12.012 | 16.031 | 18.377 |
+| PostgreSQL 18 (historical, fsync off) | Attempt | 20.857 | 26.699 | 29.031 |
+| PostgreSQL 18 (historical, fsync off) | Authority | 12.012 | 16.031 | 18.377 |
 
 The [workload](tests/support/workloads.rs) prints nearest-rank percentiles on each run. These figures describe one local workload. Release capacity and deployment-specific p99 targets still require measurements on the chosen hardware and journal topology.

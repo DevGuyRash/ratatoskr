@@ -16,6 +16,27 @@ use std::{
 
 pub const WAIT: Duration = Duration::from_secs(60);
 
+/// W5 and W7 require durable acknowledgments. The default disposable cluster
+/// tests process crashes with disk flushes disabled.
+/// The node must be stopped and already configured for TLS.
+pub async fn start_durable_node(cluster: &mut rtk_testkit::PgCluster, name: &str) {
+    OpenOptions::new()
+        .append(true)
+        .open(cluster.node(name).data_dir().join("postgresql.conf"))
+        .unwrap()
+        .write_all(b"\nfsync=on\nfull_page_writes=on\nsynchronous_commit=on\n")
+        .unwrap();
+    cluster.restart(name).await;
+    let connection = cluster.node(name).connect("postgres").await;
+    for setting in ["fsync", "full_page_writes", "synchronous_commit", "ssl"] {
+        let row = connection
+            .query_one(&format!("SHOW {setting}"), &[])
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, String>(0), "on", "{name}: {setting}");
+    }
+}
+
 pub async fn binary(package: &'static str, name: &'static str) -> PathBuf {
     tokio::task::spawn_blocking(move || rtk_testkit::bin_path(package, name))
         .await

@@ -32,19 +32,15 @@ async fn environment() -> Env {
         let dir = cluster.node(name).data_dir();
         std::fs::write(dir.join("server.crt"), cert.cert_pem()).unwrap();
         private_file(&dir.join("server.key"), cert.key_pem().as_bytes());
-        std::fs::OpenOptions::new().append(true).open(dir.join("postgresql.conf")).unwrap()
-            .write_all(b"\nssl=on\nssl_min_protocol_version='TLSv1.3'\nmax_connections=200\nfsync=on\nfull_page_writes=on\nsynchronous_commit=on\n").unwrap();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join("postgresql.conf"))
+            .unwrap()
+            .write_all(b"\nssl=on\nssl_min_protocol_version='TLSv1.3'\nmax_connections=200\n")
+            .unwrap();
     }
     for name in NODES {
-        cluster.restart(name).await;
-        let connection = cluster.node(name).connect("postgres").await;
-        for setting in ["fsync", "full_page_writes", "synchronous_commit", "ssl"] {
-            let row = connection
-                .query_one(&format!("SHOW {setting}"), &[])
-                .await
-                .unwrap();
-            assert_eq!(row.get::<_, String>(0), "on");
-        }
+        support::start_durable_node(&mut cluster, name).await;
     }
     let admin = cluster.connect("postgres").await;
     tokio::time::timeout(WAIT,async {
