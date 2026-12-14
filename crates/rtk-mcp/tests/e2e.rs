@@ -201,3 +201,6 @@ async fn real_cli_and_mcp_sessions_share_the_daemon_contract() {
     let _ = process.kill().await;
     let _ = daemon.child.kill().await;
 }
+
+#[path = "e2e/network.rs"]
+mod network;

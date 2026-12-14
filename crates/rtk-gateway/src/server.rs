@@ -14,7 +14,7 @@ use rtk_sdk::services::{
     types::{DurationMs, HasOutcome, KeyCustody, Outcome, RequestId, Seq, WakeLevel},
 };
 use rtk_sdk::{BrokerClient, Endpoint, PreparedGatewayRead};
-use std::{convert::Infallible, io::ErrorKind, sync::Arc, time::Duration};
+use std::{convert::Infallible, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
@@ -139,7 +139,7 @@ impl Gateway {
                 accepted=listener.accept(),if tasks.len()<MAX_CONNECTIONS=>{
                     let (socket,_)=match accepted {
                         Ok(value)=>value,
-                        Err(error) if retryable_accept(&error) => {
+                        Err(error) if net::retryable_accept(&error) => {
                             tokio::time::sleep(Duration::from_millis(10)).await;
                             continue;
                         }
@@ -748,17 +748,6 @@ impl Gateway {
         ))
     }
 }
-fn retryable_accept(error: &std::io::Error) -> bool {
-    use nix::errno::Errno;
-    !matches!(
-        error.kind(),
-        ErrorKind::InvalidInput | ErrorKind::NotConnected | ErrorKind::Unsupported
-    ) && !error.raw_os_error().is_some_and(|code| {
-        [Errno::EBADF, Errno::EINVAL, Errno::ENOTSOCK]
-            .iter()
-            .any(|errno| code == *errno as i32)
-    })
-}
 fn value<T: serde::Serialize>(v: T) -> Result<serde_json::Value> {
     serde_json::to_value(v).map_err(|_| Outcome::Malformed.into())
 }
@@ -873,7 +862,7 @@ pub fn parse_rpc(bytes: &[u8]) -> Result<serde_json::Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::retryable_accept;
+    use super::net::retryable_accept;
     use std::io::ErrorKind;
 
     #[test]

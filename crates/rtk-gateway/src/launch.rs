@@ -16,7 +16,7 @@ use rtk_sdk::{
     AuthorityFeeds, BrokerClient, Endpoint, EndpointConfig, Identity, KtTrust, PrincipalFacts,
     StartupState, TrustAnchors, WssConnector,
 };
-use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, pem::PemObject};
+use rustls::pki_types::{CertificateDer, pem::PemObject};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -160,15 +160,13 @@ fn private_file(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
     Ok(bytes)
 }
 fn tls_identity(config: &GatewayConfig) -> Result<net::tls::TlsIdentity> {
-    let pem = std::fs::read(&config.tls_certificate).map_err(|_| Error::from(Outcome::NotFound))?;
-    let chain = CertificateDer::pem_slice_iter(&pem)
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|_| Error::from(Outcome::Malformed))?;
-    let key = private_file(&config.tls_key)?;
-    let key =
-        PrivatePkcs8KeyDer::from_pem_slice(&key).map_err(|_| Error::from(Outcome::Malformed))?;
-    net::tls::TlsIdentity::from_pkcs8(chain, Zeroizing::new(key.secret_pkcs8_der().to_vec()))
-        .map_err(|e| Error::from(e.outcome()))
+    net::tls::TlsIdentity::from_files(&config.tls_certificate, &config.tls_key).map_err(|error| {
+        match error.kind() {
+            std::io::ErrorKind::PermissionDenied => Error::from(Outcome::PolicyDenied),
+            std::io::ErrorKind::NotFound => Error::from(Outcome::NotFound),
+            _ => Error::from(Outcome::Malformed),
+        }
+    })
 }
 async fn endpoint(
     config: &GatewayConfig,
