@@ -930,6 +930,26 @@ pub struct PgApplyTxn {
     kind: JournalKind,
     head: JournalHead,
 }
+async fn journal_values(
+    client: &deadpool_postgres::Client,
+    kind: JournalKind,
+    scope: Scope,
+    keys: &[DedupKey],
+) -> StoreResult<Vec<Option<Vec<u8>>>> {
+    let keys: Vec<_> = keys.iter().map(|key| key.0.as_slice()).collect();
+    client
+        .query(
+            "SELECT j.value FROM unnest($3::bytea[]) WITH ORDINALITY AS k(id, ord)
+         LEFT JOIN journal_state j ON j.kind=$1 AND j.scope=$2 AND j.key=k.id ORDER BY k.ord",
+            &[&kind.name(), &scope_bytes(scope)?, &keys],
+        )
+        .await
+        .map_err(pg_error)?
+        .into_iter()
+        .map(|r| r.try_get(0).map_err(pg_error))
+        .collect()
+}
+
 impl JournalApplier for PostgresPrimaryStore {
     type ApplyTxn = PgApplyTxn;
     async fn begin_apply(
@@ -1006,6 +1026,15 @@ impl JournalApplier for PostgresPrimaryStore {
             .await
             .map_err(pg_error)?
             .map(|r| r.get(0)))
+    }
+    async fn states(
+        &self,
+        kind: JournalKind,
+        scope: Scope,
+        keys: &[DedupKey],
+    ) -> StoreResult<Vec<Option<Vec<u8>>>> {
+        let client = self.client().await?;
+        journal_values(&client, kind, scope, keys).await
     }
     async fn contains_either(
         &self,
@@ -1152,6 +1181,45 @@ impl ApplyTxn for PgApplyTxn {
                 .await
                 .map_err(pg_error)?
                 .map(|r| r.get(0)))
+        }
+        .await;
+        client.finish(&mut self.client, result)
+    }
+    async fn get_many(&mut self, keys: &[DedupKey]) -> StoreResult<Vec<Option<Vec<u8>>>> {
+        let client = self.client.take().ok_or(StoreError::Backend(
+            "primary transaction unavailable".into(),
+        ))?;
+        let result = journal_values(&client, self.kind, self.head.scope, keys).await;
+        client.finish(&mut self.client, result)
+    }
+
+    async fn put_many(
+        &mut self,
+        entries: std::collections::BTreeMap<DedupKey, Vec<u8>>,
+    ) -> StoreResult<()> {
+        let client = self.client.take().ok_or(StoreError::Backend(
+            "primary transaction unavailable".into(),
+        ))?;
+        let result = async {
+            let (keys, values): (Vec<_>, Vec<_>) = entries
+                .iter()
+                .map(|(key, value)| (key.0.as_slice(), value.as_slice()))
+                .unzip();
+            client
+                .execute(
+                    "INSERT INTO journal_state(kind,scope,key,value)
+                 SELECT $1,$2,k.id,k.data FROM unnest($3::bytea[], $4::bytea[]) AS k(id,data)
+                 ON CONFLICT(kind,scope,key) DO UPDATE SET value=excluded.value",
+                    &[
+                        &self.kind.name(),
+                        &scope_bytes(self.head.scope)?,
+                        &keys,
+                        &values,
+                    ],
+                )
+                .await
+                .map_err(pg_error)?;
+            Ok(())
         }
         .await;
         client.finish(&mut self.client, result)

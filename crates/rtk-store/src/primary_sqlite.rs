@@ -494,6 +494,26 @@ pub struct SqliteApplyTxn {
     kind: JournalKind,
     head: JournalHead,
 }
+fn journal_values(
+    db: &Connection,
+    kind: JournalKind,
+    scope: Scope,
+    keys: &[DedupKey],
+) -> StoreResult<Vec<Option<Vec<u8>>>> {
+    let scope = encode_scope(scope)?;
+    let mut query = db
+        .prepare("SELECT value FROM journal_state WHERE kind=?1 AND scope=?2 AND key=?3")
+        .map_err(sqlite_error)?;
+    keys.iter()
+        .map(|key| {
+            query
+                .query_row(params![kind.name(), scope, key.0], |row| row.get(0))
+                .optional()
+                .map_err(sqlite_error)
+        })
+        .collect()
+}
+
 impl JournalApplier for SqlitePrimaryStore {
     type ApplyTxn = SqliteApplyTxn;
     async fn begin_apply(
@@ -561,6 +581,22 @@ impl JournalApplier for SqlitePrimaryStore {
                 )
                 .optional()
                 .map_err(sqlite_error)
+            })
+            .await
+    }
+    async fn states(
+        &self,
+        kind: JournalKind,
+        scope: Scope,
+        keys: &[DedupKey],
+    ) -> StoreResult<Vec<Option<Vec<u8>>>> {
+        let keys = keys.to_vec();
+        self.database
+            .read(move |db| {
+                if let Scope::Space(space) = scope {
+                    check_active_space(db, space)?;
+                }
+                journal_values(db, kind, scope, &keys)
             })
             .await
     }
@@ -778,6 +814,14 @@ impl ApplyTxn for SqliteApplyTxn {
                 .optional()
                 .map_err(sqlite_error)
             })
+            .await
+    }
+    async fn get_many(&mut self, keys: &[DedupKey]) -> StoreResult<Vec<Option<Vec<u8>>>> {
+        let scope = self.head.scope;
+        let kind = self.kind;
+        let keys = keys.to_vec();
+        self.session
+            .call(move |db| journal_values(db, kind, scope, &keys))
             .await
     }
     async fn put(&mut self, key: DedupKey, value: Vec<u8>) -> StoreResult<()> {
