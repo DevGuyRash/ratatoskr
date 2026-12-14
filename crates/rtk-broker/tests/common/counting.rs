@@ -37,6 +37,8 @@ pub struct Counting<S> {
     apply_failure: Arc<Mutex<Option<ApplyFailure>>>,
     apply_calls: Arc<Mutex<std::collections::BTreeMap<Scope, usize>>>,
     scopes_before_failure: Arc<Mutex<Option<usize>>>,
+    unavailable: Arc<Mutex<Option<Scope>>>,
+    standing_reads: Arc<Mutex<std::collections::BTreeMap<Scope, usize>>>,
     standing_stall: Arc<Mutex<Option<StandingStall>>>,
     register_stall: Arc<Mutex<Option<RegisterStall>>>,
     apply_stall: Arc<Mutex<Option<ApplyStall>>>,
@@ -51,11 +53,26 @@ impl<S> Counting<S> {
             apply_failure: Arc::default(),
             apply_calls: Arc::default(),
             scopes_before_failure: Arc::default(),
+            unavailable: Arc::default(),
+            standing_reads: Arc::default(),
             standing_stall: Arc::default(),
             register_stall: Arc::default(),
             apply_stall: Arc::default(),
             register_failure: Arc::default(),
         }
+    }
+
+    pub fn refuse_standing(&self, scope: Scope) {
+        *self.unavailable.lock().unwrap() = Some(scope);
+    }
+
+    pub fn standing_reads(&self, scope: Scope) -> usize {
+        self.standing_reads
+            .lock()
+            .unwrap()
+            .get(&scope)
+            .copied()
+            .unwrap_or_default()
     }
 
     pub fn hold_standing(
@@ -304,6 +321,15 @@ impl<S: JournalApplier> JournalApplier for Counting<S> {
         scope: Scope,
         keys: [DedupKey; 2],
     ) -> StoreResult<bool> {
+        *self
+            .standing_reads
+            .lock()
+            .unwrap()
+            .entry(scope)
+            .or_default() += 1;
+        if *self.unavailable.lock().unwrap() == Some(scope) {
+            return Err(StoreError::Refused(Outcome::JournalUnavailable));
+        }
         let found = self.inner.contains_either(kind, scope, keys).await?;
         let stall = self
             .standing_stall

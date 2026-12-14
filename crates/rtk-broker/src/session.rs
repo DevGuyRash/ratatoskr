@@ -978,6 +978,12 @@ impl Session {
         self.outbox.lock().await.catching_up()
     }
 
+    /// A page can stop at the response byte limit with live frames still buffered.
+    pub(crate) async fn delivery_pending(&self) -> bool {
+        let outbox = self.outbox.lock().await;
+        !outbox.ready.is_empty() || outbox.catching_up()
+    }
+
     /// Wait for the next live item (cancellation-safe: nothing is taken from the channel unless
     /// it is returned).
     pub(crate) async fn next_live(&self) -> Option<Live> {

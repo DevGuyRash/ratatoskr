@@ -1749,25 +1749,15 @@ where
         if session.ended(shared.now()).is_some() {
             return Ok(());
         }
-        // Deliver what is ready, including at most one catch-up page.
+        delivery_changed.borrow_and_update();
         let frames = session.ready_frames(&shared, limits.catch_up_page).await?;
-        for frame in &frames {
-            ws_send(ws, frame, write_timeout).await?;
+        let empty = frames.is_empty();
+        for frame in frames {
+            ws_send(ws, &frame, write_timeout).await?;
         }
-        if frames.is_empty() && session.catching_up().await {
-            tokio::time::sleep(crate::session::DELIVERY_RETRY).await;
-        }
-        if !frames.is_empty() || session.catching_up().await {
-            // Keep catching up, but stay responsive to the client and to probes.
-            if let Ok(probe) = probe_rx.try_recv() {
-                ping(ws, &mut probes, probe, write_timeout).await?;
-            }
-            if let Some(Some(message)) = futures::FutureExt::now_or_never(ws.next()) {
-                last_heard = tokio::time::Instant::now();
-                handle_message(server, ws, session, message, &mut probes).await?;
-            }
-            continue;
-        }
+        // Drain buffered pages before accepting more live items. When
+        // standing is unavailable the retry must still respect idle expiry.
+        let pending = session.delivery_pending().await;
         let expires_in =
             Duration::from_millis(session.expires.saturating_since(shared.now()).as_millis());
         tokio::select! {
@@ -1777,7 +1767,12 @@ where
                 handle_message(server, ws, session, message, &mut probes).await?;
             }
             _ = delivery_changed.changed() => {}
-            live = session.next_live() => {
+            () = async {
+                if empty {
+                    tokio::time::sleep(crate::session::DELIVERY_RETRY).await;
+                }
+            }, if pending => {}
+            live = session.next_live(), if !pending => {
                 match live {
                     Some(live) => session.absorb(live).await,
                     None => return Ok(()),
