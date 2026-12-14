@@ -30,7 +30,23 @@ The secret tests use provisioned policies, a confirming device and controlled se
 
 The [workloads](tests/support/workloads.rs) run on both stores. W1 checks ordered delivery to a small fleet. W2 checks catch-up under queue pressure. W3 checks churn, stale epochs and retries. W4 checks coalesced wake grants. W5 checks journal recovery and deduplication after a broker kill. It also measures attempt and authority acknowledgments on an established connection. The [PRD §15.3](../../context/PRD.md) capacity targets require separate measurements on named release hardware.
 
-Outstanding release evidence includes W6 mixed delivery with failing sinks, W7 replicated PostgreSQL failover, W8 custodian throughput, the full reader and bridge matrices, independent protocol interoperability, operational drills and cross-platform runs. The [feature map](../../docs/feature-map-b.md) records the acceptance criteria. A passing local suite establishes only the scenarios it ran.
+## Capacity workloads
+
+Run one workload at a time on a dedicated Linux host. Put `TMPDIR` on the NVMe volume under test and allow enough file descriptors for the fleet. Use the [PRD §15.3](../../context/PRD.md) hardware profile, 8 vCPUs and 16 GiB RAM with durable group commit, and record the commit, binary hashes, CPU allocation, storage, journal topology and competing load. Keep the release profile for subprocesses. RAM-backed trials diagnose behavior only.
+
+```sh
+ulimit -Sn 8192
+cargo test --locked --release -p rtk-e2e --test scenarios scale::w1_fleet -- --ignored --nocapture
+cargo test --locked --release -p rtk-e2e --test scenarios scale::w2_hot_space -- --ignored --nocapture
+cargo test --locked --release -p rtk-e2e --test scenarios churn::w3_churn -- --ignored --nocapture
+cargo test --locked --release -p rtk-e2e --test scenarios scale::w4_wake_storm -- --ignored --nocapture
+cargo test --locked --release -p rtk-e2e --test scenarios workloads::w5_ -- --nocapture --test-threads=1
+cargo test --locked --release -p rtk-e2e --test sinks w6_webhooks_bridges_links -- --ignored --nocapture
+cargo test --locked --release -p rtk-e2e --test postgres_scale w7_postgres_cluster -- --ignored --nocapture
+cargo test --locked --release -p rtk-e2e --test boundaries custody_scale::w8_secret_uses -- --ignored --nocapture
+```
+
+W2 includes a ten-minute baseline, ten minutes of scheduled traffic and a separate replay phase. W5 runs in the regular suite. W6 uses local TLS fixtures and failing sinks. W7 starts disposable broker processes, a PostgreSQL primary and two synchronous standbys, then kills a broker and the primary. The single-host exercise covers failover and fencing, with no evidence of site independence. W8 needs X2 confinement, curl and 200 endpoints. It compares requests with and without a secret, grouped by budget, adapter and response size. Check the actual test count and printed measurements for every run. A timeout, skipped test or unmet percentile leaves that workload open.
 
 ## Local W5 measurements
 

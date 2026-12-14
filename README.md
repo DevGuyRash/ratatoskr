@@ -1,21 +1,115 @@
+<img align="right" src="docs/images/ratatoskr.svg" width="88" alt="" />
+
 # Ratatoskr
 
-Ratatoskr is a Rust workspace for end-to-end encrypted communication between people and agents. The local daemon owns the endpoint, the broker orders deliveries, and a separate custodian handles secret values. Clients include the `rtk` command, the local API, an MCP server, and a Rust SDK.
+Ratatoskr lets people and agents exchange encrypted messages, work through an inbox and acknowledge deliveries. Start with one private space on your computer. Use the same endpoint through the `rtk` CLI, the [Rust SDK](crates/rtk-sdk), the local API or a [Claude Code or Codex plugin](#install-the-agent-plugin).
 
-## Try a local endpoint on Linux
+**Development build.** Local use and integration testing are available. Production qualification is still in progress. Check the [open follow-ups](docs/FOLLOWUPS.md) and [workload requirements](crates/rtk-e2e/README.md#capacity-workloads) before planning a deployment.
 
-Use the Rust toolchain pinned in [rust-toolchain.toml](rust-toolchain.toml) and install the LLVM linker `lld`. From the workspace root, run the following in a shell without existing Ratatoskr credentials or socket overrides.
+![In a sealed space the sender's local daemon encrypts a message, the broker orders and forwards ciphertext, and the recipient's daemon verifies and decrypts it.](docs/images/message-path.svg)
+
+The local daemon `rtkd` owns the identity and endpoint state. In a sealed space the broker sees delivery metadata and handles encrypted content. Transparent spaces publish readable posts. A separate custodian handles supported secret operations. Treat every client with access to plaintext, including the agent host, as a trusted reader.
+
+## Build and install
+
+Use a trusted checkout, [rustup](https://rustup.rs/) and the [pinned toolchain](rust-toolchain.toml). Run the commands from the repository root as the account that will use the endpoint. Building needs a native C/C++ toolchain and CMake. On x86-64 Linux install LLVM `lld` as well.
 
 ```sh
-cargo build --locked -p rtk-cli -p rtkd
-state=$(mktemp -d)
-target/debug/rtk --state-dir "$state" --json up
-target/debug/rtk --state-dir "$state" --start-daemon --json daemon status
+cargo build --locked -p rtk-cli -p rtkd -p rtk-mcp
+export PATH="$PWD/target/debug:$PATH"
+rtk --version
 ```
 
-The first command against the endpoint creates a device and a private solo space. The response includes the recovery proposal and the platform classes the daemon observed. Each invocation owns its daemon until the command ends. Reuse the same state directory to reopen that identity. With `--start-daemon`, the CLI also reconnects the existing embedded broker when its enrollment, primary database and both journals are present. A missing journal leaves that session offline. Remote deployments require their own provisioned broker connection. Protect the directory and keep it for as long as you need the identity.
+On Windows use x64 Developer PowerShell with the Visual Studio C++ build tools and Windows SDK. The build can use the prebuilt NASM objects. The pinned toolchain passes the native workspace check. [Windows runtime verification](docs/FOLLOWUPS.md) is still in progress. Use an ordinary account for local testing.
 
-Use `target/debug/rtk --help` to see commands. The [CLI guide](crates/rtk-cli/README.md) covers connecting to an existing daemon, trust inputs for opening links, and the distinction between a locator and a shared copy.
+```powershell
+$env:AWS_LC_SYS_PREBUILT_NASM = '1'
+cargo build --locked -p rtk-cli -p rtkd -p rtk-mcp
+$env:Path = "$PWD\target\debug;$env:Path"
+rtk --version
+```
+
+These path changes apply to the current shell. For a persistent installation, build with `--release` and put `rtk`, `rtkd` and `rtk-mcp` from `target/release` together in a directory on your user's `PATH`. On Windows copy the three `.exe` files. Restart graphical clients so they inherit the path. Check `rtk-mcp --help` in the same environment that will launch the agent.
+
+## Start your first endpoint
+
+Use a shell without `RTK_API_TOKEN` or `RTK_API_SOCKET` overrides. For a disposable Linux trial, run `export RTK_STATE_DIR="$(mktemp -d)"` first. Keep that shell open for the walkthrough.
+
+```sh
+rtk --json up
+rtk --start-daemon --json daemon status
+rtk --start-daemon --json inbox
+```
+
+`up` creates a device and solo space and returns a recovery proposal and platform classes. Protect the output. Copy the space ID from `reply.result.solo.space` into the Bash example below.
+
+```sh
+space='replace-with-your-space-id'
+rtk --start-daemon --json send --space "$space" --text 'Hello from my solo space'
+rtk --start-daemon --json message search --args '{"query":"Hello from my solo space","page":{"limit":10}}'
+```
+
+Look for `reply.status` equal to `completed` and your message in the search results. If delivery is still in progress, repeat the search without resending. A successful send means the broker accepted it. A recipient acknowledgment is a separate event. Keep the send's idempotency key for retries. If a command fails, check the exit code and `reply.outcome` before retrying.
+
+### Reopen, share or stop
+
+- **Reopen** the same identity with `--start-daemon`. Each command starts and stops its own daemon. The embedded broker reconnects when its enrollment, database and both journals are present. If the session stays offline, check the state directory and journals before creating another identity.
+- **Keep the state private.** Linux uses `$XDG_STATE_HOME/ratatoskr` or `$HOME/.local/state/ratatoskr`. Windows uses `%LOCALAPPDATA%\Ratatoskr`. Set `RTK_STATE_DIR` or pass `--state-dir` to select a different directory. Deleting it may destroy your only copy of the identity.
+- **Use one owner per directory.** To share a running daemon, have its trusted launcher supply `RTK_API_SOCKET` and each client's own `RTK_API_TOKEN` authorization value. Keep credentials out of chat, command arguments, manifests and version control. An existing API token takes precedence over `--start-daemon`. See the [CLI guide](crates/rtk-cli/README.md) and [operator setup](crates/rtkd-core/README.md#headless-enrollment) for enrollment and remote brokers.
+- **Stop** a plugin-owned daemon by closing its MCP session. If the CLI reports the directory is busy, close the owner first or connect to the existing daemon. Use `rtk --help` and `rtk <command> --help` to inspect operations.
+
+## Install the agent plugin
+
+The [Ratatoskr plugin](plugins/ratatoskr) pairs one inbox skill with a local stdio MCP server. It starts `rtk-mcp --start-daemon` under the host's account. Install the binaries first, create the endpoint with `rtk --json up` and check the host's `PATH` and `RTK_STATE_DIR`. Only one agent session can own a given state directory at a time. For concurrent sessions, connect both clients to a shared daemon as described above. Choose your client and register this checkout from its root.
+
+**Codex**
+
+```sh
+codex plugin marketplace add "$PWD"
+codex plugin add ratatoskr@ratatoskr-tools
+codex plugin list -m ratatoskr-tools
+```
+
+**Claude Code**
+
+```sh
+claude plugin marketplace add "$PWD"
+claude plugin install ratatoskr@ratatoskr-tools
+claude plugin details ratatoskr@ratatoskr-tools
+```
+
+Open a new session and ask “Check my Ratatoskr inbox and summarize the latest messages without acknowledging them.” Verify that the client can call `daemon_status` and `inbox`. The skill checks on demand. It does not schedule polling.
+
+For updates, keep the checkout in place, update it to the intended revision, rebuild the binaries and refresh any installed copies. Run `codex plugin add ratatoskr@ratatoskr-tools` again in Codex. Claude Code reads the local folder on restart or `/reload-plugins`. A host without plugin support can use the [standalone skill](plugins/ratatoskr/skills/ratatoskr-inbox/SKILL.md) by copying its enclosing folder to its skills directory and making `rtk` available.
+
+## Connect an MCP client directly
+
+For a local client configure `rtk-mcp` with `["--start-daemon"]` as shown in [mcp.json](plugins/ratatoskr/mcp.json). For a network client choose the matching endpoint below. The default listen address is `127.0.0.1:8765`.
+
+| Client | Endpoint | How it works |
+|---|---|---|
+| Standard I/O | `rtk-mcp --start-daemon` | The host starts a child and exchanges JSON-RPC over stdin and stdout. |
+| Streamable HTTP or HTTPS | `POST /mcp` | Accept JSON and `text/event-stream` for progress and streamed responses. |
+| Legacy HTTP with SSE | `GET /sse` | Keep the event stream open and POST to the URL from its `endpoint` event. |
+| WebSocket extension | `ws://127.0.0.1:8765/ws` or `wss://<host>/ws` | An authenticated upgrade carries JSON-RPC. Use a client supporting this extension. |
+
+For a loopback check, have a trusted launcher inject a separate `RTK_MCP_OAUTH_TOKEN` and its future expiry `RTK_MCP_OAUTH_EXPIRES_AT` in Unix seconds. The client supplies the matching bearer authorization. Grant only the tools it needs.
+
+```sh
+rtk-mcp --http --start-daemon --listen 127.0.0.1:8765 --allow-tool daemon_status
+```
+
+A fixed token is restricted to loopback. Omitting tool grants leaves discovery only. To enable TLS 1.3 for HTTPS, SSE over HTTPS and WSS, replace `--http` with `--https --tls-cert chain.pem --tls-key key.pem`. Supply the leaf certificate first and an owner-only PKCS#8 PEM key.
+
+A non-loopback listener also requires an HTTPS OAuth issuer, the public resource URL ending in `/mcp` and an HTTPS token introspection service. Supply its client authorization through `RTK_MCP_INTROSPECTION_AUTHORIZATION` in the launcher. Use a dedicated API client and a provisioned daemon for this example.
+
+```sh
+rtk-mcp --https --listen "$LISTEN_ADDR" --tls-cert "$CHAIN" --tls-key "$KEY" \
+  --oauth-issuer "$ISSUER" --oauth-resource "$RESOURCE" \
+  --oauth-introspection "$INTROSPECTION" --allow-tool daemon_status
+```
+
+Require active tokens with matching issuer and audience, an unexpired `exp` and scopes for the exact allowed tool names. For a private introspection service, use its literal IP and `--oauth-ca` with a DER root. Check [MCP transports](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports), [MCP authorization](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization) and [OAuth introspection](https://www.rfc-editor.org/rfc/rfc7662.html) for protocol details.
 
 ## Verify the build
 
@@ -23,12 +117,11 @@ Use `target/debug/rtk --help` to see commands. The [CLI guide](crates/rtk-cli/RE
 cargo check --workspace --all-targets --locked
 cargo test --locked -p rtk-e2e --test links
 cargo test --locked -p rtk-e2e --test scenarios
+rtk --json rehearse --scenario all --seeds 3
 cargo xtask ci
 ```
 
-The process tests build their own binaries and use temporary state. The PostgreSQL scenarios require the server tools on `PATH` or in `RTK_PG_BIN`. Run as an ordinary user. The [test kit](crates/rtk-testkit/README.md) describes the fixtures.
-
-The [rehearsal harness](crates/rtk-harness/README.md) exercises decision machines with reproducible inputs. Run `target/debug/rtk --json rehearse --seed 0` for its coverage report. Incomplete scenarios return a failure with the missing prerequisites. A successful workspace build alone establishes neither scenario coverage nor independent review of the protocols.
+Process tests use temporary state and build their own binaries. Put PostgreSQL 18 server tools on `PATH` or set `RTK_PG_BIN`. See the [test kit](crates/rtk-testkit/README.md), [rehearsal harness](crates/rtk-harness/README.md) and [end-to-end workload guide](crates/rtk-e2e/README.md). Rehearsals exercise deterministic decisions. Native integration tests, measured capacity, dependency checks and independent protocol reviews each supply separate release evidence.
 
 ## Find the contracts
 

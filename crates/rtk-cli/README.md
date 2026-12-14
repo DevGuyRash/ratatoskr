@@ -1,6 +1,6 @@
 # rtk command surface
 
-The CLI translates commands into the `rtk-api` catalogue and checks local Unix peer credentials before sending the per-client bearer. `RTK_SERVER_UID` selects a provisioned service identity; an invalid value fails closed. An owned `--start-daemon` child is authenticated as the current account and reaped on normal completion, SIGINT or SIGTERM, including cancellation during startup.
+The CLI translates commands into the `rtk-api` catalogue and uses the local Unix socket or Windows named pipe. On Unix, `RTK_SERVER_UID` selects a provisioned service identity for peer checks before the per-client bearer is sent. An invalid value fails closed. An owned `--start-daemon` child is authenticated as the current account and reaped on normal completion, SIGINT or SIGTERM, including cancellation during startup.
 
 `rtk open <url>` and `rtk link open <url>` fetch and decrypt L1/L2 boxes locally (PRD §13.4 and spec 11, LINK-13.4-RTK-OPEN). The fragment retains the age identity and final-origin pin on the client. `rtk-links::client::fetch_box` fetches the public target, preserves the fragment through a shortener, and refuses an unpinned redirect. `--redeem` explicitly selects POST for a once-mode box. L2 factors come from `--passphrase-file <path>` or `--passphrase-stdin`; terminal input has echo disabled, and neither factor enters an HTTP request. Age decryption, work-factor checks, KT freshness evaluation and provenance verification run on the bounded `rtk-crypto::ComputePool`.
 
@@ -32,7 +32,24 @@ Run `rtk directory search --args '{"query":"project","page":{"limit":10}}'` to s
 
 Run `rtk webhook list --args '{"limit":10}'` to list declarations visible to this endpoint. Supply `space` to restrict the page or `cursor` to continue from the returned `next_cursor`. Use `rtk webhook get --args "{\"registration\":\"$registration\"}"` for a single registration. Only the registrant sees the full sink and outcome lookup URLs. The daemon checks the authority journal for removals, so a populated page needs a broker connection.
 
-An authenticated declaration alone leaves the challenge pending. Expired or revoked registrations appear as removed. Register, verify, rotate, redrive and remove still return `target-unavailable` without the registration service.
+### Receive encrypted member deliveries
+
+On an authenticated endpoint, set `space` to a space you belong to and `sink` to a controlled HTTPS receiver. This Bash example uses `jq` to encode the values. The receiver must understand Ratatoskr member frames.
+
+```sh
+args=$(jq -nc --arg space "$space" --arg sink "$sink" '{space:$space,kind:"member-delivery",sink_url:$sink,scope:"notify",stance:{class:"e3-at-most-once"},signing:"ed25519"}')
+rtk --json webhook register --args "$args"
+```
+
+Keep the returned `registration` ID. Serve the returned `challenge.token` at `challenge.url` on the same origin, then set the shell variable `registration` to the ID and run the following.
+
+```sh
+ref=$(jq -nc --arg registration "$registration" '{registration:$registration}')
+rtk --json webhook verify --args "$ref"
+rtk --json webhook get --args "$ref"
+```
+
+Check that the state is verified. Registration alone leaves delivery pending. Run `rtk --json webhook remove --args "$ref"` to retire it. Expired or revoked registrations appear as removed. This profile carries encrypted member frames. Other registration kinds, rotation and redrive still return `target-unavailable` without their service.
 
 ## Requesting admission
 
