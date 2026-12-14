@@ -429,6 +429,64 @@ async fn burn_retention_floor(env: Env) {
     broker.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn burn_rechecks_a_handoff_committed_by_a_second_holder_before_journaling() {
+    use rtk_retention::copy::CopyState;
+    use rtk_store::{PrimaryStore, SequencedTxn};
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (broker, primary, _) = counting::start(&env, Start::default()).await;
+    let owner = env.org.identity();
+    let guest = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &owner).await;
+    let space = create_space(&mut alice).await;
+    add_members(&mut alice, space, 0, &[&guest]).await;
+    let sent = send_text(&mut alice, space, 1, b"concurrent delivery").await;
+    let target = sent.annotation.statement.message_ref();
+    let burn = burn_of(&owner, space, &sent);
+    let (waiting, release) = primary.hold_next_authority_append(space);
+    let handoff = async {
+        let lease = tokio::time::timeout(WAIT, waiting).await.unwrap().unwrap();
+        let mut tx = primary.sequenced(space, lease).await.unwrap();
+        // Commit the other holder's per-device transport receipt at the store
+        // boundary while the first holder is between its two transactions.
+        let mut key = Vec::new();
+        rtk_codec::write_bytes(&mut key, b"delivered-recipient");
+        let mut id = target.seq.0.to_be_bytes().to_vec();
+        id.extend_from_slice(guest.device.as_bytes());
+        rtk_codec::write_bytes(&mut key, &id);
+        let decision = (
+            rtk_proto::DedupKey(rtk_crypto::sha256(&key)),
+            rtk_codec::to_vec(&target).unwrap(),
+        );
+        assert!(tx.record_deliveries(vec![decision]).await.unwrap());
+        tx.commit().await.unwrap();
+        release.send(()).unwrap();
+    };
+    let (reply, ()) = tokio::join!(alice.call(&burn), handoff);
+    assert_eq!(refused(&reply), Outcome::CasConflict);
+    assert_eq!(
+        broker.running.delivery_outcome(target, guest.device).await,
+        Some(CopyState::Delivered)
+    );
+    open_or_refusal::<AuthorityAck>(&alice.call(&burn).await).unwrap();
+    assert_eq!(
+        broker.running.delivery_outcome(target, guest.device).await,
+        Some(CopyState::Burned)
+    );
+    alice.close().await;
+    broker.stop().await;
+    let mut restored = Stores::main(&env);
+    restored.primary = Stores::named(&env, "before-handoff").await.primary;
+    let broker = env
+        .start_with(&restored, env.seed, Start::default(), None)
+        .await;
+    assert_eq!(
+        broker.running.delivery_outcome(target, guest.device).await,
+        Some(CopyState::Burned)
+    );
+    broker.stop().await;
+}
+
 /// Nothing is delivered after its burn is decided (§8.5, SEC-8.5-SEQUENCER-BURN): a recipient
 /// whose session holds messages it has not fetched yet (an HTTPS session between polls) never
 /// gets the ciphertext of one burned in the meantime, only the burn notice, whether the burn is

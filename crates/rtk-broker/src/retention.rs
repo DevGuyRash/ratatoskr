@@ -353,9 +353,8 @@ where
                     WakeLevel::None,
                 )?;
                 let event = rtk_proto::AuthorityEvent::Burn(tombstone.statement.notice()?);
-                let history_key = crate::delivery_outcome::key(item.seq);
                 let mut tx = self.begin(lease).await?;
-                let (prior, history) = crate::delivery_outcome::for_burn(&mut tx, target).await?;
+                let (inputs, history) = crate::delivery_outcome::for_burn(&mut tx, target).await?;
                 drop(tx);
                 shared
                     .journals
@@ -368,23 +367,7 @@ where
                             burn_proof: Some(Box::new((tombstone, annotation))),
                             ..Default::default()
                         },
-                        move |tx| {
-                            Box::pin(async move {
-                                if rtk_store::ApplyTxn::get_sequenced(
-                                    tx,
-                                    StateTable::Registers,
-                                    history_key,
-                                )
-                                .await?
-                                    != prior
-                                {
-                                    return Err(rtk_store::StoreError::Refused(
-                                        Outcome::CasConflict,
-                                    ));
-                                }
-                                Ok(())
-                            })
-                        },
+                        move |tx| inputs.validate(tx),
                     )
                     .await?;
                 self.burns.burn(item.seq);

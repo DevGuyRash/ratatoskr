@@ -32,12 +32,9 @@ async fn hot_space_move_resumes_after_interruptions_and_restart() {
     tx.append_ciphertext(DedupKey([1; 32]), vec![1])
         .await
         .unwrap();
-    tx.queue_pointer(QueuePointer {
-        recipient: DeviceId::from_bytes([3; 16]),
-        seq: Seq(1),
-    })
-    .await
-    .unwrap();
+    tx.queue_recipients(Seq(1), vec![DeviceId::from_bytes([3; 16])], 128)
+        .await
+        .unwrap();
     tx.set_cursor(DeviceId::from_bytes([3; 16]), Seq(1))
         .await
         .unwrap();

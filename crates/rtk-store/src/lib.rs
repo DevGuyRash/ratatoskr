@@ -295,12 +295,23 @@ pub trait SequencedTxn: Sized + Send {
         dedup_key: DedupKey,
         ciphertext: Vec<u8>,
     ) -> impl Future<Output = StoreResult<SequencedItem>> + Send;
-    /// Adds a pointer into the space log for a recipient. Already acknowledged positions
-    /// are ignored, so replay or a cursor ahead of the log cannot resurrect dead pointers.
-    fn queue_pointer(
+    /// Read one live ciphertext on the connection that already owns this space fence.
+    fn ciphertext(&mut self, seq: Seq)
+    -> impl Future<Output = StoreResult<Option<Vec<u8>>>> + Send;
+    /// Queue at most one pointer per device, subject to the unacknowledged
+    /// queue limit under this fence. Return only newly queued devices.
+    fn queue_recipients(
         &mut self,
-        pointer: QueuePointer,
-    ) -> impl Future<Output = StoreResult<()>> + Send;
+        seq: Seq,
+        recipients: Vec<DeviceId>,
+        limit: usize,
+    ) -> impl Future<Output = StoreResult<Vec<DeviceId>>> + Send;
+    /// Record the first delivery to each device. An earlier decision is never
+    /// overwritten. The result says whether this transaction changed any row.
+    fn record_deliveries(
+        &mut self,
+        entries: Vec<(DedupKey, Vec<u8>)>,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
     /// Stores a recipient cursor.
     fn set_cursor(
         &mut self,
@@ -386,15 +397,6 @@ pub struct SequencedItem {
     /// Exactly one ciphertext stored per space.
     #[serde(with = "serde_bytes")]
     pub ciphertext: Vec<u8>,
-}
-
-/// A generic per-recipient pointer into the space log.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct QueuePointer {
-    /// Recipient device.
-    pub recipient: DeviceId,
-    /// Pointed-to space sequence.
-    pub seq: Seq,
 }
 
 /// A recorded claim; the broker records its admitted executor key under the sequencer fence.

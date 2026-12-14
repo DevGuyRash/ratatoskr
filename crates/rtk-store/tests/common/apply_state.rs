@@ -50,12 +50,9 @@ pub async fn conformance<P: JournalApplier, J: JournalStore>(
         .append_ciphertext(DedupKey([124; 32]), b"ciphertext".to_vec())
         .await
         .unwrap();
-    tx.queue_pointer(QueuePointer {
-        recipient,
-        seq: item.seq,
-    })
-    .await
-    .unwrap();
+    tx.queue_recipients(item.seq, vec![recipient], 128)
+        .await
+        .unwrap();
     tx.put_claim(claim).await.unwrap();
     tx.put(StateTable::LedgerSlices, DedupKey([124; 32]), vec![2])
         .await

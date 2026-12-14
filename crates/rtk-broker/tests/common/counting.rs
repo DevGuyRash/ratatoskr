@@ -12,6 +12,12 @@ struct ApplyFailure {
     observed: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
+struct ApplyStall {
+    space: SpaceId,
+    observed: tokio::sync::oneshot::Sender<SequencerLease>,
+    released: tokio::sync::oneshot::Receiver<()>,
+}
+
 struct RegisterStall {
     space: SpaceId,
     observed: tokio::sync::oneshot::Sender<()>,
@@ -26,6 +32,7 @@ pub struct Counting<S> {
     apply_calls: Arc<Mutex<std::collections::BTreeMap<Scope, usize>>>,
     scopes_before_failure: Arc<Mutex<Option<usize>>>,
     register_stall: Arc<Mutex<Option<RegisterStall>>>,
+    apply_stall: Arc<Mutex<Option<ApplyStall>>>,
     register_failure: Arc<Mutex<Option<SpaceId>>>,
 }
 
@@ -38,6 +45,7 @@ impl<S> Counting<S> {
             apply_calls: Arc::default(),
             scopes_before_failure: Arc::default(),
             register_stall: Arc::default(),
+            apply_stall: Arc::default(),
             register_failure: Arc::default(),
         }
     }
@@ -64,6 +72,23 @@ impl<S> Counting<S> {
         let (observed, seen) = tokio::sync::oneshot::channel();
         let (release, released) = tokio::sync::oneshot::channel();
         *self.register_stall.lock().unwrap() = Some(RegisterStall {
+            space,
+            observed,
+            released,
+        });
+        (seen, release)
+    }
+
+    pub fn hold_next_authority_append(
+        &self,
+        space: SpaceId,
+    ) -> (
+        tokio::sync::oneshot::Receiver<SequencerLease>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (observed, seen) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        *self.apply_stall.lock().unwrap() = Some(ApplyStall {
             space,
             observed,
             released,
@@ -207,6 +232,16 @@ impl<S: JournalApplier> JournalApplier for Counting<S> {
         scope: Scope,
         lease: Option<SequencerLease>,
     ) -> StoreResult<Self::ApplyTxn> {
+        if let (JournalKind::Authority, Scope::Space(space), Some(lease)) = (kind, scope, lease) {
+            let stall = {
+                let mut next = self.apply_stall.lock().unwrap();
+                next.take_if(|stall| stall.space == space)
+            };
+            if let Some(stall) = stall {
+                let _ = stall.observed.send(lease);
+                let _ = stall.released.await;
+            }
+        }
         *self.apply_calls.lock().unwrap().entry(scope).or_default() += 1;
         let failed = {
             let mut failure = self.apply_failure.lock().unwrap();

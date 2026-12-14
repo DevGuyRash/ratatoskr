@@ -9,8 +9,8 @@ use deadpool_postgres::Pool;
 use rtk_proto::{BrokerId, DedupKey, EntryHash, JournalEntry, JournalHead, Scope};
 use rtk_store::{
     AppendOutcome, ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore,
-    Qualification, QueuePointer, SeqClaim, SequencedItem, SequencedTxn, SequencerLease, StateTable,
-    StoreError, StoreResult,
+    Qualification, SeqClaim, SequencedItem, SequencedTxn, SequencerLease, StateTable, StoreError,
+    StoreResult,
 };
 use rtk_types::{DeviceId, Generation, RequestId, Seq, SpaceId};
 use serde::{Deserialize, Serialize};
@@ -416,41 +416,72 @@ impl SequencedTxn for PgSequencedTxn {
         self.items.push(item.clone());
         Ok(item)
     }
-    async fn queue_pointer(&mut self, pointer: QueuePointer) -> StoreResult<()> {
+    async fn ciphertext(&mut self, seq: Seq) -> StoreResult<Option<Vec<u8>>> {
+        let seq = u64_i64(seq.0, "sequence")?;
+        let client = self.client.take().ok_or(StoreError::Backend(
+            "primary transaction unavailable".into(),
+        ))?;
+        let sql = "SELECT ciphertext FROM space_log
+                   WHERE space_id=$1 AND seq=$2 AND NOT burned";
+        let result = client
+            .query_opt(sql, &[&space_bytes(self.space), &seq])
+            .await
+            .map(|row| row.map(|r| r.get(0)))
+            .map_err(pg_error);
+        client.finish(&mut self.client, result)
+    }
+    async fn queue_recipients(
+        &mut self,
+        seq: Seq,
+        recipients: Vec<DeviceId>,
+        limit: usize,
+    ) -> StoreResult<Vec<DeviceId>> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let client = self.client.take().ok_or(StoreError::Backend(
             "primary transaction unavailable".into(),
         ))?;
         let result = async {
-            let exists: bool = client
-                .query_one(
-                    "SELECT EXISTS(SELECT 1 FROM space_log WHERE space_id=$1 AND seq=$2 AND NOT burned)",
-                    &[
-                        &space_bytes(self.space),
-                        &u64_i64(pointer.seq.0, "sequence")?,
-                    ],
-                )
-                .await
-                .map_err(pg_error)?
-                .get(0);
+            let seq = u64_i64(seq.0, "sequence")?;
+            let space = space_bytes(self.space);
+            let query = "SELECT EXISTS(SELECT 1 FROM space_log
+                         WHERE space_id=$1 AND seq=$2 AND NOT burned)";
+            let exists: bool = client.query_one(query, &[&space, &seq]).await.map_err(pg_error)?.get(0);
             if !exists {
-                return Err(StoreError::Invalid(
-                    "queue pointer has no ciphertext".into(),
-                ));
+                return Err(StoreError::Invalid("queue pointer has no ciphertext".into()));
             }
-            client
-                .execute(
-                    "INSERT INTO queue_pointers SELECT $1,$2,$3 WHERE $3 > COALESCE((SELECT cursor FROM cursors WHERE space_id=$1 AND recipient=$2),0) ON CONFLICT DO NOTHING",
-                    &[
-                        &space_bytes(self.space),
-                        &pointer.recipient.as_bytes().as_slice(),
-                        &u64_i64(pointer.seq.0, "sequence")?,
-                    ],
-                )
-                .await
-                .map_err(pg_error)?;
-            Ok(())
-        }
-        .await;
+            let ids: Vec<_> = recipients.iter().map(|id| id.as_bytes().as_slice()).collect();
+            let sql = "INSERT INTO queue_pointers(space_id,recipient,seq)
+                       SELECT $1, pending.device, $3 FROM unnest($2::bytea[]) AS pending(device)
+                       LEFT JOIN cursors c ON c.space_id=$1 AND c.recipient=pending.device
+                       WHERE $3::bigint > COALESCE(c.cursor,0)
+                       AND $4::bigint > (SELECT count(*) FROM queue_pointers q
+                           WHERE q.space_id=$1 AND q.recipient=pending.device AND q.seq>COALESCE(c.cursor,0))
+                       ON CONFLICT DO NOTHING RETURNING recipient";
+            client.query(sql, &[&space, &ids, &seq, &limit]).await.map_err(pg_error)?.into_iter().map(|row| {
+                let bytes = row.get::<_, Vec<u8>>(0);
+                Ok(DeviceId::from_bytes(bytes.try_into().map_err(|_| StoreError::Invalid("recipient length".into()))?))
+            }).collect()
+        }.await;
+        client.finish(&mut self.client, result)
+    }
+    async fn record_deliveries(&mut self, entries: Vec<(DedupKey, Vec<u8>)>) -> StoreResult<bool> {
+        let client = self.client.take().ok_or(StoreError::Backend(
+            "primary transaction unavailable".into(),
+        ))?;
+        let (keys, values): (Vec<_>, Vec<_>) = entries
+            .iter()
+            .map(|(key, value)| (key.0.as_slice(), value.as_slice()))
+            .unzip();
+        let result = client
+            .execute(
+                "INSERT INTO registers(space_id,key,value)
+             SELECT $1, key, value FROM unnest($2::bytea[],$3::bytea[]) AS decisions(key,value)
+             ON CONFLICT DO NOTHING",
+                &[&space_bytes(self.space), &keys, &values],
+            )
+            .await
+            .map(|count| count > 0)
+            .map_err(pg_error);
         client.finish(&mut self.client, result)
     }
     async fn set_cursor(&mut self, recipient: DeviceId, cursor: Seq) -> StoreResult<()> {

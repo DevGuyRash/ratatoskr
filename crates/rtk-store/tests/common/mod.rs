@@ -1,11 +1,10 @@
 use rtk_proto::{BrokerId, DedupKey};
-use rtk_store::{
-    PrimaryStore, QueuePointer, SeqClaim, SequencedTxn, SequencerLease, StateTable, StoreError,
-};
+use rtk_store::{PrimaryStore, SeqClaim, SequencedTxn, SequencerLease, StateTable, StoreError};
 use rtk_types::{DeviceId, Generation, RequestId, Seq, SpaceId};
 
 pub async fn primary<P: PrimaryStore + Clone + 'static>(store: P) {
     queue_reclamation(store.clone()).await;
+    batch_delivery(store.clone()).await;
     let space = SpaceId::from_bytes([9; 16]);
     let lease = SequencerLease::new(Generation(1), BrokerId::from_bytes([9; 32]));
     store.ensure_space(space).await.unwrap();
@@ -61,12 +60,9 @@ pub async fn primary<P: PrimaryStore + Clone + 'static>(store: P) {
                 .append_ciphertext(DedupKey([n; 32]), vec![n])
                 .await
                 .unwrap();
-            txn.queue_pointer(QueuePointer {
-                recipient,
-                seq: item.seq,
-            })
-            .await
-            .unwrap();
+            txn.queue_recipients(item.seq, vec![recipient], 128)
+                .await
+                .unwrap();
             let returned = txn.commit().await.unwrap();
             assert_eq!(returned[0].seq, item.seq);
         });
@@ -153,12 +149,9 @@ async fn queue_reclamation<P: PrimaryStore>(store: P) {
                 .await
                 .unwrap();
             for recipient in recipients {
-                tx.queue_pointer(QueuePointer {
-                    recipient,
-                    seq: item.seq,
-                })
-                .await
-                .unwrap();
+                tx.queue_recipients(item.seq, vec![recipient], 128)
+                    .await
+                    .unwrap();
             }
         }
         tx.commit().await.unwrap();
@@ -191,12 +184,9 @@ async fn queue_reclamation<P: PrimaryStore>(store: P) {
         0,
         "retry is idempotent"
     );
-    tx.queue_pointer(QueuePointer {
-        recipient: recipients[0],
-        seq: Seq(1),
-    })
-    .await
-    .unwrap();
+    tx.queue_recipients(Seq(1), vec![recipients[0]], 128)
+        .await
+        .unwrap();
     assert_eq!(
         tx.queue(recipients[0]).await.unwrap(),
         vec![Seq(3)],
@@ -243,4 +233,89 @@ async fn queue_reclamation<P: PrimaryStore>(store: P) {
     tx.set_cursor(recipients[0], Seq(3)).await.unwrap();
     assert_eq!(tx.prune_acknowledged(recipients[0]).await.unwrap(), 1);
     tx.commit().await.unwrap();
+}
+
+async fn batch_delivery<P: PrimaryStore>(store: P) {
+    let space = SpaceId::from_bytes([42; 16]);
+    let lease = SequencerLease::new(Generation(1), BrokerId::from_bytes([42; 32]));
+    store.ensure_space(space).await.unwrap();
+    store
+        .advance_generation(space, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    let first = DeviceId::from_bytes([1; 16]);
+    let second = DeviceId::from_bytes([2; 16]);
+    let third = DeviceId::from_bytes([3; 16]);
+    let mut tx = store.sequenced(space, lease).await.unwrap();
+    tx.append_ciphertext(DedupKey([7; 32]), vec![1])
+        .await
+        .unwrap();
+    tx.set_cursor(first, Seq(1)).await.unwrap();
+    let mut added = tx
+        .queue_recipients(Seq(1), vec![second, first, third, second], 128)
+        .await
+        .unwrap();
+    added.sort_unstable();
+    assert_eq!(added, [second, third]);
+    assert!(
+        tx.queue_recipients(Seq(1), vec![first, second, third], 128)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let a = DedupKey([81; 32]);
+    let b = DedupKey([82; 32]);
+    assert!(
+        tx.record_deliveries(vec![(a, vec![3]), (b, vec![4])])
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+
+    let mut tx = store.sequenced(space, lease).await.unwrap();
+    assert_eq!(tx.queue(first).await.unwrap(), []);
+    assert_eq!(tx.queue(second).await.unwrap(), [Seq(1)]);
+    assert_eq!(tx.queue(third).await.unwrap(), [Seq(1)]);
+    assert!(
+        !tx.record_deliveries(vec![(a, vec![5]), (b, vec![6])])
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        tx.get(StateTable::Registers, a).await.unwrap(),
+        Some(vec![3])
+    );
+    assert_eq!(
+        tx.get(StateTable::Registers, b).await.unwrap(),
+        Some(vec![4])
+    );
+    assert_eq!(tx.ciphertext(Seq(1)).await.unwrap(), Some(vec![1]));
+    assert_eq!(tx.ciphertext(Seq(2)).await.unwrap(), None);
+    drop(tx);
+    // A second holder of the same lease must observe the first holder's
+    // committed queue depth, even when a cursor advance was rolled back.
+    let mut abandoned = store.sequenced(space, lease).await.unwrap();
+    abandoned.set_cursor(third, Seq(1)).await.unwrap();
+    abandoned.prune_acknowledged(third).await.unwrap();
+    drop(abandoned);
+    let mut tx = store.sequenced(space, lease).await.unwrap();
+    tx.append_ciphertext(DedupKey([8; 32]), vec![2])
+        .await
+        .unwrap();
+    tx.set_cursor(second, Seq(1)).await.unwrap();
+    let mut added = tx
+        .queue_recipients(Seq(2), vec![first, second, third], 1)
+        .await
+        .unwrap();
+    added.sort_unstable();
+    assert_eq!(added, [first, second]);
+    tx.commit().await.unwrap();
+    let mut tx = store.sequenced(space, lease).await.unwrap();
+    assert_eq!(tx.queue(third).await.unwrap(), [Seq(1)]);
+    assert_eq!(tx.queue(first).await.unwrap(), [Seq(2)]);
+    assert!(
+        tx.queue_recipients(Seq(3), vec![first, third], 128)
+            .await
+            .is_err()
+    );
 }
