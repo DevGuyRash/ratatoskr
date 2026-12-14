@@ -220,7 +220,7 @@ impl Site {
         extra: &str,
     ) -> std::path::PathBuf {
         let state = env.path(&format!("{}-process", self.name));
-        std::fs::create_dir_all(&state).unwrap();
+        super::broker_directory(&state);
         super::private_file(&state.join("broker.seed"), &self.seed);
         super::private_file(&state.join("peer-key.pem"), self.cert.key_pem().as_bytes());
         std::fs::write(state.join("peer-cert.pem"), &self.cert.cert_pem).unwrap();

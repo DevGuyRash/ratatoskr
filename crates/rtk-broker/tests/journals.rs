@@ -731,7 +731,7 @@ async fn behind_witness(env: Env) {
 
     // The broker process takes the witnessed heads from its configuration.
     let state = env.path("broker");
-    std::fs::create_dir_all(&state).unwrap();
+    broker_directory(&state);
     std::fs::write(state.join("heads.rce"), rtk_codec::to_vec(&heads).unwrap()).unwrap();
     let config = write_config(&env, &state, "[journal]\nwitnessed_heads = \"heads.rce\"\n");
     let process = Process::spawn(&config, None, false).await;

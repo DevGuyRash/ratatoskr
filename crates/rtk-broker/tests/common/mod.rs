@@ -404,7 +404,11 @@ pub async fn pg_with_tls(ca: &TestCa) -> Option<PgEnv> {
     let dir = cluster.primary().data_dir().to_owned();
     cluster.stop("primary").await;
     std::fs::write(dir.join("server.crt"), cert.cert_pem()).unwrap();
+    #[cfg(not(windows))]
     private_file(&dir.join("server.key"), cert.key_pem().as_bytes());
+    // initdb owns this separate cluster directory and its permissions.
+    #[cfg(windows)]
+    std::fs::write(dir.join("server.key"), cert.key_pem().as_bytes()).unwrap();
     std::fs::OpenOptions::new()
         .append(true)
         .open(dir.join("postgresql.conf"))
@@ -426,16 +430,26 @@ pub async fn pg_with_tls(ca: &TestCa) -> Option<PgEnv> {
     })
 }
 
-/// Write `bytes` to a file only its owner can read.
+/// Create the state directory before its operator files, using a private parent on Windows.
+pub fn broker_directory(path: &Path) {
+    #[cfg(windows)]
+    rtk_crypto::private_fs::directory(path).unwrap();
+    #[cfg(not(windows))]
+    std::fs::create_dir_all(path).unwrap();
+}
+
+/// Write an owner-only file in this fixture.
 pub fn private_file(path: &Path, bytes: &[u8]) {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options.open(path).unwrap().write_all(bytes).unwrap();
+    let mut file = match rtk_crypto::private_fs::create(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .unwrap(),
+        Err(e) => panic!("create private fixture {}: {e}", path.display()),
+    };
+    file.write_all(bytes).unwrap();
 }
 
 /// Change access on an owned disposable fixture only.
@@ -2684,7 +2698,7 @@ pub fn write_config_for(
     anchors: &[&TrustAnchor],
     extra: &str,
 ) -> PathBuf {
-    std::fs::create_dir_all(state).unwrap();
+    broker_directory(state);
     std::fs::write(state.join("cert.pem"), env.cert.cert_pem()).unwrap();
     private_file(&state.join("key.pem"), env.cert.key_pem().as_bytes());
     std::fs::write(state.join("ca.pem"), env.ca.cert_pem()).unwrap();

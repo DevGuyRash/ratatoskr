@@ -984,7 +984,7 @@ async fn push_fcm(env: Env) {
 async fn push_configured(env: Env) {
     let fake = common::fcm::FcmFake::start(&env.cert).await;
     let state = env.path("state");
-    std::fs::create_dir_all(&state).unwrap();
+    broker_directory(&state);
     private_file(&state.join("fcm.json"), &fake.service_account());
     private_file(&state.join("apns.token"), &random16());
     let push = "[push]\nfcm_credentials = \"fcm.json\"\napns_credentials = \"apns.token\"\napns_topic = \"test.app\"\n";

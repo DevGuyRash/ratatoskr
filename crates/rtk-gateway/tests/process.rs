@@ -32,7 +32,42 @@ fn private(path: &Path, bytes: &[u8]) {
         .write_all(bytes)
         .unwrap();
 }
+async fn start_managed(path: &Path) -> tokio::process::Child {
+    let config = rtk_gateway::launch::load(path).unwrap();
+    let mut managed = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk-gateway"))
+        .arg("managed")
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    use rtk_sdk::services::api::{Request as ManagementRequest, dto};
+    let started = managed_call(
+        managed.stdin.as_mut().unwrap(),
+        managed.stdout.as_mut().unwrap(),
+        ManagementRequest::GatewayStart(dto::GatewayRequest {
+            operator: "gateway test operator".into(),
+            infrastructure: "gateway account".into(),
+            custodian: config.custodian_device.unwrap(),
+            listen: config.listen,
+        }),
+    )
+    .await;
+    assert_eq!(started["reply"]["status"], "completed", "{started}");
+    managed
+}
+
+// A managed pipe gives Windows tests an acknowledged shutdown without
+// sending a console interrupt to unrelated processes.
+#[cfg(windows)]
 async fn start(config: &Path) -> tokio::process::Child {
+    start_managed(config).await
+}
+#[cfg(not(windows))]
+use start_standalone as start;
+async fn start_standalone(config: &Path) -> tokio::process::Child {
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk-gateway"))
         .arg("run")
         .arg(config)
@@ -55,12 +90,26 @@ async fn start(config: &Path) -> tokio::process::Child {
     child
 }
 async fn stop(mut child: tokio::process::Child) {
-    let pid = child.id().unwrap();
-    tokio::process::Command::new("kill")
-        .args(["-INT", &pid.to_string()])
-        .status()
-        .await
-        .unwrap();
+    #[cfg(windows)]
+    {
+        use rtk_sdk::services::api::{Request, dto};
+        let reply = managed_call(
+            child.stdin.as_mut().unwrap(),
+            child.stdout.as_mut().unwrap(),
+            Request::GatewayStop(dto::Empty {}),
+        )
+        .await;
+        assert_eq!(reply["reply"]["status"], "completed", "{reply}");
+    }
+    #[cfg(not(windows))]
+    {
+        let pid = child.id().unwrap();
+        tokio::process::Command::new("kill")
+            .args(["-INT", &pid.to_string()])
+            .status()
+            .await
+            .unwrap();
+    }
     assert!(
         tokio::time::timeout(Duration::from_secs(30), child.wait())
             .await
@@ -601,7 +650,7 @@ async fn scenario(mut env: Env) {
     let mut config = GatewayConfig {
         acme: None,
         state: state.path().to_owned(),
-        custodian_device: None,
+        custodian_device: Some(member.device),
         listen: format!("127.0.0.1:{port}").parse().unwrap(),
         origin: origin.clone(),
         operator_key: controller.verifying_key(),
@@ -765,28 +814,23 @@ async fn scenario(mut env: Env) {
     .unwrap();
     stop(child).await;
     let inventory_reader = state.path().join("inventory-reader");
-    std::fs::create_dir(&inventory_reader).unwrap();
+    broker_directory(&inventory_reader);
     std::fs::copy(
         state.path().join("endpoint.db"),
         inventory_reader.join("endpoint.db"),
     )
     .unwrap();
     std::fs::copy(state.path().join("now"), inventory_reader.join("now")).unwrap();
-    std::fs::copy(
-        state.path().join("endpoint-keys/machine.key"),
-        inventory_reader.join("machine-key"),
-    )
-    .unwrap();
-    std::fs::copy(
-        state.path().join("endpoint-keys/keys"),
-        inventory_reader.join("keys"),
-    )
-    .unwrap();
-    std::fs::copy(
-        state.path().join("endpoint-keys/keys.params"),
-        inventory_reader.join("keys.params"),
-    )
-    .unwrap();
+    for (source, target) in [
+        ("machine.key", "machine-key"),
+        ("keys", "keys"),
+        ("keys.params", "keys.params"),
+    ] {
+        let mut key =
+            rtk_crypto::private_fs::open(state.path().join("endpoint-keys").join(source)).unwrap();
+        let mut copy = rtk_crypto::private_fs::create(inventory_reader.join(target)).unwrap();
+        std::io::copy(&mut key, &mut copy).unwrap();
+    }
     let (gateway_endpoint, _) = sdk::process::open(&inventory_reader).await;
     let inventories = gateway_endpoint.gateway_inventories(space).await.unwrap();
     assert_eq!(inventories.len(), 1);
@@ -1497,32 +1541,11 @@ async fn scenario(mut env: Env) {
         );
     }
     drop(reader);
-    config.custodian_device = Some(member.device);
     json(&path("config.json"), &config);
-    let mut managed = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk-gateway"))
-        .arg("managed")
-        .arg(path("config.json"))
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::inherit())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+    use rtk_sdk::services::api::{Request as ManagementRequest, dto};
+    let mut managed = start_managed(&path("config.json")).await;
     let mut input = managed.stdin.take().unwrap();
     let mut output = managed.stdout.take().unwrap();
-    use rtk_sdk::services::api::{Request as ManagementRequest, dto};
-    let started = managed_call(
-        &mut input,
-        &mut output,
-        ManagementRequest::GatewayStart(dto::GatewayRequest {
-            operator: "gateway test operator".into(),
-            infrastructure: "gateway account".into(),
-            custodian: member.device,
-            listen: config.listen,
-        }),
-    )
-    .await;
-    assert_eq!(started["reply"]["status"], "completed", "{started}");
     let created_principal = rtk_types::PrincipalId::from_bytes([128; 16]);
     let created = managed_call(
         &mut input,
@@ -1666,8 +1689,20 @@ async fn scenario(mut env: Env) {
         .delegates
         .retain(|delegate| delegate.token_file == path("no-claim.token"));
     json(&path("config.json"), &config);
-    let host = start(&path("config.json")).await;
+    let host = start_standalone(&path("config.json")).await;
+    assert_eq!(
+        http(&network, format!("{origin}/"), None, None, None)
+            .await
+            .status,
+        200
+    );
+    #[cfg(not(windows))]
     stop(host).await;
+    #[cfg(windows)]
+    {
+        let mut host = host;
+        host.kill().await.unwrap();
+    }
     sender_client.close().await;
     broker.stop().await;
 }

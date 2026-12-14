@@ -3493,7 +3493,7 @@ async fn configured_processes(env: Env) {
     let b_state = env.path("b");
     let mut sites = Vec::new();
     for (state, name) in [(&a_state, "a.peers.test"), (&b_state, "b.peers.test")] {
-        std::fs::create_dir_all(state).unwrap();
+        broker_directory(state);
         let key = rtk_broker::BrokerKeys::load_or_create(state, "rtk.broker.kt")
             .unwrap()
             .verifying_key();

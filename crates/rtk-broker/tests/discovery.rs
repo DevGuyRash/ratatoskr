@@ -49,7 +49,7 @@ async fn bootstrap_kt(env: Env) {
         &[&identity.certificate],
     );
     let state = env.path("operator-bootstrap");
-    std::fs::create_dir_all(&state).unwrap();
+    broker_directory(&state);
     let document = state.join("kt-bootstrap-0.rce");
     std::fs::write(&document, rtk_codec::to_vec(&entry).unwrap()).unwrap();
     let path = write_config(&env, &state, "");
