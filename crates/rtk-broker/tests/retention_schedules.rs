@@ -948,6 +948,58 @@ async fn shutdown_between_audit_pages_resumes_each_send_once() {
     let restarted = restart(&env, &primary, &authority, Start::default())
         .await
         .unwrap();
-    assert_eq!(sends(restarted.running.audit_records(scope).await), sent);
+    assert_eq!(
+        sends(restarted.running.audit_records(scope).await.unwrap()),
+        sent
+    );
     restarted.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audit_cursor_failure_rolls_back_the_whole_page_before_retry() {
+    let _serial = STORE_FAULTS.lock().await;
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let broker = env.start(Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let space = create_space(&mut owner).await;
+    let scope = Scope::Space(space);
+    let first = send_text(&mut owner, space, 0, b"already collected").await;
+    let prefix = broker.running.audit_records(scope).await.unwrap();
+    let path = env.path("state/audit.db");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    // Older installations could persist a send before advancing the cursor.
+    // Its page now starts with a duplicate followed by two new events.
+    assert_eq!(
+        db.execute(
+            "UPDATE audit_collection SET messages=?1 WHERE scope=?2",
+            rusqlite::params![
+                i64::try_from(first.annotation.statement.seq.0).unwrap(),
+                rtk_codec::to_vec(&scope).unwrap()
+            ],
+        )
+        .unwrap(),
+        1
+    );
+    db.execute_batch(
+        "CREATE TRIGGER stop_progress BEFORE INSERT ON audit_collection
+         WHEN NEW.messages > 1 BEGIN SELECT RAISE(ABORT, 'progress unavailable'); END;",
+    )
+    .unwrap();
+    for body in [b"one", b"two"] {
+        send_text(&mut owner, space, 0, body).await;
+    }
+    assert!(broker.running.audit_records(scope).await.is_err());
+    let store = rtk_broker::audit::AuditStore::open(&path).unwrap();
+    assert_eq!(store.read(scope, 1, 256).unwrap(), prefix);
+    db.execute_batch("DROP TRIGGER stop_progress").unwrap();
+    let complete = broker.running.audit_records(scope).await.unwrap();
+    assert_eq!(complete.len(), prefix.len() + 2);
+    assert!(complete.starts_with(&prefix));
+    assert_eq!(broker.running.audit_records(scope).await.unwrap(), complete);
+    let mut chain = rtk_retention::audit::AuditLog::new(scope);
+    for record in complete {
+        chain.apply(&record, &broker.key).unwrap();
+    }
+    owner.close().await;
+    broker.stop().await;
 }

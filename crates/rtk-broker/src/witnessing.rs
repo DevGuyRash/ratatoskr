@@ -520,7 +520,7 @@ where
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! { biased; _ = owner.cancel.cancelled() => break, _ = interval.tick() => {} }
-            // The collector checks shutdown between appends. Never detach an in-flight write.
+            // The collector checks shutdown between pages. Never detach an in-flight write.
             let result = match &publisher { Some(publisher) => publisher.publish(&owner).await.map(|_| ()), None => crate::audit::collect(&owner).await };
             if owner.cancel.is_cancelled() && matches!(result, Err(BrokerError::Refused(Outcome::TargetUnavailable))) { break; }
             if let Err(error) = result { tracing::warn!(outcome = %error.outcome(), "journal witnessing unavailable"); }

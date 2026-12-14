@@ -545,8 +545,14 @@ pub struct Env {
     pub pg: Option<PgEnv>,
 }
 
-type AuditRecords<'a> =
-    Pin<Box<dyn Future<Output = Vec<Signed<rtk_retention::audit::AuditRecord>>> + Send + 'a>>;
+type AuditRecords<'a> = Pin<
+    Box<
+        dyn Future<
+                Output = rtk_broker::BrokerResult<Vec<Signed<rtk_retention::audit::AuditRecord>>>,
+            > + Send
+            + 'a,
+    >,
+>;
 
 /// A broker running in this process, its store types erased.
 pub trait Running: Send + Sync {
@@ -606,7 +612,7 @@ where
         Broker::authority(self)
     }
     fn audit_records(&self, scope: rtk_proto::Scope) -> AuditRecords<'_> {
-        Box::pin(async move { Broker::audit_records(self, scope, 1).await.unwrap() })
+        Box::pin(Broker::audit_records(self, scope, 1))
     }
     fn delivery_outcome(
         &self,
