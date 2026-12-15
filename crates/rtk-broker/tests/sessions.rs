@@ -841,11 +841,13 @@ async fn clones(env: Env) {
 async fn edge(env: Env) {
     let limits = Limits {
         max_frame_bytes: 64 * 1024,
-        handshake_timeout_ms: 1_000,
         write_timeout_ms: 1_500,
         compute_threads: 2,
         ..Limits::default()
     };
+    // Use the deployment handshake deadline for real logins, including durable
+    // session setup. Allow one second for the client to observe the close.
+    let close_by = Duration::from_millis(limits.handshake_timeout_ms) + Duration::from_secs(1);
     let broker = env
         .start(Start {
             limits,
@@ -867,33 +869,37 @@ async fn edge(env: Env) {
         "oversized frame drops"
     );
 
-    let mut silent_tcp = tokio::net::TcpStream::connect(broker.addr).await.unwrap();
-    let mut buffer = [0u8; 64];
-    let closed = tokio::time::timeout(Duration::from_secs(10), silent_tcp.read(&mut buffer))
+    let silent_tcp = async {
+        let mut stream = tokio::net::TcpStream::connect(broker.addr).await.unwrap();
+        let closed = tokio::time::timeout(close_by, stream.read(&mut [0; 64]))
+            .await
+            .expect("the handshake deadline closes a silent connection");
+        assert!(matches!(closed, Ok(0) | Err(_)));
+    };
+    let silent_tls = async {
+        let mut stream = tls_connect(broker.addr, &env.ca).await;
+        let closed = tokio::time::timeout(close_by, stream.read(&mut [0; 64]))
+            .await
+            .expect("the header deadline closes a connection that sends no request");
+        assert!(matches!(closed, Ok(0) | Err(_)));
+    };
+    let silent_ws = async {
+        let tls = tls_connect(broker.addr, &env.ca).await;
+        let (mut ws, _) = tokio_tungstenite::client_async("wss://localhost/v1/ws", tls)
+            .await
+            .unwrap();
+        let (outcome, detail) = tokio::time::timeout(
+            close_by,
+            session_reply::<rtk_proto::Signed<rtk_proto::BrokerChallenge>>(&mut ws),
+        )
         .await
-        .expect("the handshake deadline closes a silent connection");
-    assert!(matches!(closed, Ok(0) | Err(_)));
-
-    let mut silent_tls = tls_connect(broker.addr, &env.ca).await;
-    let closed = tokio::time::timeout(Duration::from_secs(10), silent_tls.read(&mut buffer))
-        .await
-        .expect("the header deadline closes a connection that sends no request");
-    assert!(matches!(closed, Ok(0) | Err(_)));
-
-    let tls = tls_connect(broker.addr, &env.ca).await;
-    let (mut ws, _) = tokio_tungstenite::client_async("wss://localhost/v1/ws", tls)
-        .await
-        .unwrap();
-    let (outcome, detail) = tokio::time::timeout(
-        Duration::from_secs(10),
-        session_reply::<rtk_proto::Signed<rtk_proto::BrokerChallenge>>(&mut ws),
-    )
-    .await
-    .expect("the session establishment deadline closes an idle WebSocket")
-    .expect_err("idle socket received a challenge");
-    assert_eq!(outcome, Outcome::TargetUnavailable);
-    assert!(detail.starts_with("session.challenge after "), "{detail}");
-    assert!(detail.contains(": transport "), "{detail}");
+        .expect("the session establishment deadline closes an idle WebSocket")
+        .expect_err("idle socket received a challenge");
+        assert_eq!(outcome, Outcome::TargetUnavailable);
+        assert!(detail.starts_with("session.challenge after "), "{detail}");
+        assert!(detail.contains(": transport "), "{detail}");
+    };
+    tokio::join!(silent_tcp, silent_tls, silent_ws);
 
     // A TLS 1.2 ClientHello (no supported_versions extension) is refused with an alert.
     let mut legacy = tokio::net::TcpStream::connect(broker.addr).await.unwrap();
