@@ -1634,8 +1634,18 @@ async fn ws_send<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let bytes = frame.encode()?;
-    tokio::time::timeout(timeout, ws.send(Message::Binary(bytes.into())))
+    ws_send_bytes(ws, frame.encode()?.into(), timeout).await
+}
+
+async fn ws_send_bytes<S>(
+    ws: &mut WebSocketStream<S>,
+    bytes: Bytes,
+    timeout: Duration,
+) -> BrokerResult<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    tokio::time::timeout(timeout, ws.send(Message::Binary(bytes)))
         .await
         .map_err(|_| BrokerError::Failed("slow client"))?
         .map_err(|_| BrokerError::Failed("websocket write"))
@@ -1750,10 +1760,10 @@ where
             return Ok(());
         }
         delivery_changed.borrow_and_update();
-        let frames = session.ready_frames(&shared, limits.catch_up_page).await?;
+        let frames = session.ready_page(&shared, limits.catch_up_page).await?;
         let empty = frames.is_empty();
         for frame in frames {
-            ws_send(ws, &frame, write_timeout).await?;
+            ws_send_bytes(ws, frame.encoded()?, write_timeout).await?;
         }
         // Drain buffered pages before accepting more live items. When
         // standing is unavailable the retry must still respect idle expiry.

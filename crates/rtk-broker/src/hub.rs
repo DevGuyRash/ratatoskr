@@ -26,7 +26,37 @@ pub(crate) struct LiveItem {
     /// The space's burn count when the item was committed (see [`Burns`]).
     pub(crate) burns: u64,
     pub(crate) record: Arc<LogRecord>,
-    pub(crate) frames: BTreeMap<ViewClass, Frame>,
+    pub(crate) frames: BTreeMap<ViewClass, Arc<DeliveryFrame>>,
+}
+
+/// The signed frame is fixed for one recipient class. WebSocket sessions can share
+/// the canonical bytes, but each still passes its own standing and burn checks.
+#[derive(Debug)]
+pub(crate) struct DeliveryFrame {
+    pub(crate) frame: Frame,
+    encoded: std::sync::OnceLock<BrokerResult<bytes::Bytes>>,
+}
+
+impl DeliveryFrame {
+    pub(crate) fn shared(frame: Frame) -> Arc<Self> {
+        Arc::new(Self {
+            frame,
+            encoded: Default::default(),
+        })
+    }
+
+    pub(crate) fn encoded(&self) -> BrokerResult<bytes::Bytes> {
+        self.encoded
+            .get_or_init(|| Ok(self.frame.encode()?.into()))
+            .clone()
+    }
+
+    pub(crate) fn into_frame(self: Arc<Self>) -> Frame {
+        match Arc::try_unwrap(self) {
+            Ok(owned) => owned.frame,
+            Err(shared) => shared.frame.clone(),
+        }
+    }
 }
 
 /// How many recent burns a space keeps by position.
@@ -95,7 +125,7 @@ impl Burns {
 
 impl LiveItem {
     /// The frame `recipient` receives, if any.
-    pub(crate) fn frame_for(&self, recipient: Recipient) -> Option<&Frame> {
+    pub(crate) fn frame_for(&self, recipient: Recipient) -> Option<&Arc<DeliveryFrame>> {
         match classify(&self.record, self.seq, recipient) {
             ViewClass::Skip => None,
             class => self.frames.get(&class),
