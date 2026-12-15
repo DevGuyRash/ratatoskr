@@ -280,6 +280,7 @@ mod enabled {
         client: &'a rtk_sdk::BrokerClient,
         space: rtk_types::SpaceId,
         registration: RegistrationId,
+        removal: std::sync::OnceLock<rtk_broker::wire::NotifyRemoved>,
     }
     impl rtk_webhooks::registration::RegistrationJournal for Journal<'_> {
         async fn declare(
@@ -343,7 +344,7 @@ mod enabled {
                     "notify removal binding",
                 ));
             }
-            let _: rtk_broker::wire::NotifyRemoved = self
+            let committed = self
                 .client
                 .request(
                     &rtk_broker::wire::NotifyRemove {
@@ -356,7 +357,9 @@ mod enabled {
                 .map_err(|error| {
                     rtk_webhooks::Error::new(error.outcome(), "notify removal journal")
                 })?;
-            Ok(())
+            self.removal.set(committed).map_err(|_| {
+                rtk_webhooks::Error::new(Outcome::CasConflict, "duplicate notify acknowledgement")
+            })
         }
     }
 
@@ -391,20 +394,25 @@ mod enabled {
                     .ok_or_else(|| Error::refused(Outcome::NotFound, "notify registration"))?;
                 let record = &records[index];
                 let client = runtime.sequencer().await?;
+                let mut committed = None;
                 for destination in &record.view.destinations {
                     let space_store = store(&context, destination.space)?;
                     let registration = Registration::open(space_store.clone(), input.registration)
                         .await
                         .map_err(domain)?;
-                    registration
-                        .remove(&Journal {
-                            endpoint,
-                            client: &client,
-                            space: destination.space,
-                            registration: input.registration,
-                        })
-                        .await
-                        .map_err(domain)?;
+                    let journal = Journal {
+                        endpoint,
+                        client: &client,
+                        space: destination.space,
+                        registration: input.registration,
+                        removal: Default::default(),
+                    };
+                    registration.remove(&journal).await.map_err(domain)?;
+                    // The journal already received the committed head under the registration lock.
+                    committed = journal.removal.into_inner();
+                    if record.removed {
+                        continue;
+                    }
                     if still_declared(
                         &records,
                         &registration,
@@ -429,21 +437,7 @@ mod enabled {
                         .await
                         .map_err(domain)?;
                 }
-                let last = record
-                    .view
-                    .destinations
-                    .last()
-                    .ok_or_else(|| Error::malformed("notify destinations"))?;
-                let committed: rtk_broker::wire::NotifyRemoved = client
-                    .request(
-                        &rtk_broker::wire::NotifyRemove {
-                            space: last.space,
-                            registration: input.registration,
-                        },
-                        std::time::Duration::from_secs(30),
-                    )
-                    .await
-                    .map_err(domain)?;
+                let committed = committed.ok_or_else(|| Error::malformed("notify destinations"))?;
                 records[index].removed = true;
                 save(&context, &records).await?;
                 context
@@ -585,6 +579,7 @@ mod enabled {
                     client: &client,
                     space: destination.space,
                     registration: id,
+                    removal: Default::default(),
                 },
                 rtk_env::SystemClock.now(),
             )

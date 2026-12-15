@@ -152,11 +152,21 @@ async fn email_notify_is_recipient_owned_policy_checked_declared_and_removed_dur
         1,
         "the hourly schedule still publishes this destination"
     );
-    completed(
-        api.call::<ops::NotifyRemove>(&RegistrationRequest {
-            registration: hourly.registration,
-        })
-        .await,
+    let remove = RegistrationRequest {
+        registration: hourly.registration,
+    };
+    let committed = completed(api.call::<ops::NotifyRemove>(&remove).await);
+    assert!(committed.seq.0 > 0);
+    let after = runtime.endpoint().gateway_inventories(space).await.unwrap();
+    assert_eq!(
+        completed(api.call::<ops::NotifyRemove>(&remove).await),
+        committed
+    );
+    let retried = runtime.endpoint().gateway_inventories(space).await.unwrap();
+    assert_eq!(
+        rtk_codec::to_vec(&retried).unwrap(),
+        rtk_codec::to_vec(&after).unwrap(),
+        "a retry must not republish the inventory"
     );
     assert!(
         completed(api.call::<ops::NotifyList>(&page).await)
@@ -164,11 +174,7 @@ async fn email_notify_is_recipient_owned_policy_checked_declared_and_removed_dur
             .is_empty()
     );
     assert!(
-        runtime
-            .endpoint()
-            .gateway_inventories(space)
-            .await
-            .unwrap()
+        retried
             .iter()
             .flat_map(|entry| &entry.declaration.statement.destinations)
             .all(|destination| !matches!(
