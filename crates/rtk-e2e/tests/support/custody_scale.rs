@@ -20,7 +20,7 @@ use std::{
 };
 
 const SIZES: [usize; 3] = [256, 4096, 16_384];
-const PROGRAM: &str = include_str!("credential-load.bash");
+
 const PERIOD_US: u64 = 200_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -101,25 +101,34 @@ fn first_due(start: u64, index: usize, agents: usize) -> u64 {
     start + PERIOD_US * index as u64 / agents as u64
 }
 
-fn command(form: Form, start: u64, uses: usize, origin: String) -> Vec<String> {
+// Build only this binary. Cargo's test graph enables Tokio signal handling,
+// which initializes a socket pair forbidden inside a real X2 cell.
+async fn driver_path() -> String {
+    super::support::binary("rtk-e2e", "credential-load")
+        .await
+        .into_os_string()
+        .into_string()
+        .unwrap()
+}
+
+fn command(program: &str, form: Form, start: u64, uses: usize, origin: String) -> Vec<String> {
     let name = if form == Form::Bound {
         "bound"
     } else {
         "contained"
     };
     vec![
-        "/usr/bin/bash".into(),
-        "-c".into(),
-        PROGRAM.into(),
-        "w8".into(),
+        program.into(),
         start.to_string(),
         uses.to_string(),
+        PERIOD_US.to_string(),
         name.into(),
         origin,
     ]
 }
 
 async fn run_agent(
+    program: &str,
     fixture: &Fixture,
     agent: Agent,
     start: u64,
@@ -137,12 +146,12 @@ async fn run_agent(
         )
     };
     let out = if let Some(api) = reference {
-        let args = command(agent.form, start, uses, api.origin());
+        let args = command(program, agent.form, start, uses, api.origin());
         let output = tokio::process::Command::new(&args[0])
             .args(&args[1..])
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
-            .env("CURL_CA_BUNDLE", fixture.env.path("reference.pem"))
+            .env("SSL_CERT_FILE", fixture.env.path("reference.pem"))
             .kill_on_drop(true)
             .output()
             .await
@@ -168,7 +177,7 @@ async fn run_agent(
             destination,
         };
         let request = RunRequest {
-            command: command(agent.form, start, uses, origin),
+            command: command(program, agent.form, start, uses, origin),
             secrets: vec![mount],
             enforcement: EnforcementClass::X2,
         };
@@ -212,7 +221,7 @@ async fn run_agent(
             } else {
                 assert_eq!(received, bytes);
             }
-            let time = Duration::from_secs_f64(fields[2].parse().unwrap());
+            let time = Duration::from_nanos(fields[2].parse().unwrap());
             let begin: u64 = fields[3].parse().unwrap();
             let end: u64 = fields[4].parse().unwrap();
             let due = start + i as u64 * PERIOD_US;
@@ -230,6 +239,7 @@ async fn run_agent(
 type Results = BTreeMap<(Form, Budget, usize), Vec<Duration>>;
 
 async fn phase(
+    program: &str,
     fixtures: &[Fixture],
     agents: &[Agent],
     uses: usize,
@@ -239,6 +249,7 @@ async fn phase(
     let all = join_all(agents.iter().enumerate().map(|(i, &agent)| {
         let due = first_due(start, i, agents.len());
         run_agent(
+            program,
             &fixtures[agent.endpoint],
             agent,
             due,
@@ -292,6 +303,7 @@ fn unrelated_slow_requests_do_not_cancel_the_overhead_tail() {
 }
 
 async fn workload(full: bool) {
+    let program = driver_path().await;
     let endpoints = if full { 200 } else { 1 };
     let uses = if full { 30 } else { 3 };
     let policies = if full { 1 } else { 6 };
@@ -368,7 +380,9 @@ async fn workload(full: bool) {
         fixtures[0].restart(None).await;
     }
     let digest = rtk_crypto::sha256(&std::fs::read(&fixtures[0].binary).unwrap());
+    let driver = rtk_crypto::sha256(&std::fs::read(&program).unwrap());
     let config = json!({
+        "driver_sha256": driver.iter().map(|b| format!("{b:02x}")).collect::<String>(),
         "rtkd_sha256": digest.iter().map(|b| format!("{b:02x}")).collect::<String>(),
         "debug":cfg!(debug_assertions),"features":[TYPED_FEATURES, &["postgres"][..]],
         "cpus":std::thread::available_parallelism().unwrap().get(), "backend":"sqlite",
@@ -388,8 +402,8 @@ async fn workload(full: bool) {
         "W8 policy must remain valid through the final response window ({remaining} us left, must exceed {required} us)"
     );
     let ((mut baseline, baseline_lag), (measured, lag)) = tokio::join!(
-        phase(&fixtures, &agents, uses, Some(&controls), start),
-        phase(&fixtures, &agents, uses, None, start),
+        phase(&program, &fixtures, &agents, uses, Some(&controls), start),
+        phase(&program, &fixtures, &agents, uses, None, start),
     );
     for fixture in fixtures.iter_mut().rev() {
         assert_eq!(fixture.api.additional_counts(), vec![uses; policies - 1]);
@@ -430,6 +444,7 @@ async fn workload(full: bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_bound_tool_disconnected_before_the_permit_is_unavailable() {
     let canary = Canary::generate(&mut rand_core::OsRng);
+    let program = driver_path().await;
     // The W8 tool gives up after ten seconds. Hold the local reservation
     // beyond that deadline, while the daemon is still waiting for its result.
     let mut fixture = Fixture::fleet(
@@ -443,7 +458,7 @@ async fn a_bound_tool_disconnected_before_the_permit_is_unavailable() {
     .unwrap();
     let (handle, _) = authorize(&fixture, &canary, Form::Bound, Budget::Sequenced, 1).await;
     let request = RunRequest {
-        command: command(Form::Bound, now_us(), 1, fixture.api.origin()),
+        command: command(&program, Form::Bound, now_us(), 1, fixture.api.origin()),
         secrets: vec![SecretMount {
             environment_name: "SERVICE".into(),
             handle,

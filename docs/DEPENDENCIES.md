@@ -497,7 +497,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Why:** the optional object journal accepts a preconfigured HTTP client for object storage. The test fixtures also use this client. Production webhook egress in `rtk-net` uses `hyper` directly.
 - **Alternatives considered:** `hyper` client with a custom connector (more code, full control of the pinned address); `ureq` (blocking).
 - **Attack surface:** privileged position — talks to arbitrary external servers and carries injected credentials; unsafe/native — 5 `unsafe` sites, aws-lc beneath; reachable code — response parsing (no decompression features are enabled); `rtk-net` must also disable environment proxies (`no_proxy()`) so the pinned address is the one dialed; publishers — 127 crates beneath it; maintenance — very active; ownership — Sean McArthur.
-- **Features:** `default-features = false`; `rustls`. Only `rtk-testkit` enables `stream` for streaming responses.
+- **Features:** `default-features = false`; `rustls`. Only `rtk-testkit` enables `stream` for streaming responses. The W8 load client in `rtk-e2e` enables `blocking` so its isolated build can run without Tokio signal handling in X2.
 
 ### `ohttp`
 

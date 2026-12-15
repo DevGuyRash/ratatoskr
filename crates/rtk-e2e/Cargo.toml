@@ -8,7 +8,11 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[dependencies]
+reqwest = { workspace = true, features = ["blocking"] }
+
 [dev-dependencies]
+tokio.workspace = true
 rtk-authority = { workspace = true, features = ["opaque"] }
 h2.workspace = true
 sha2.workspace = true
@@ -53,7 +57,6 @@ zeroize.workspace = true
 tempfile.workspace = true
 rand_core.workspace = true
 rand_chacha.workspace = true
-tokio.workspace = true
 tokio-util.workspace = true
 nix = { workspace = true, features = ["signal", "process"] }
 futures = { workspace = true, features = ["std", "async-await"] }
@@ -65,7 +68,6 @@ hyper-util = { workspace = true, features = ["tokio"] }
 rustls.workspace = true
 tokio-rustls.workspace = true
 tokio-tungstenite.workspace = true
-reqwest.workspace = true
 rusqlite.workspace = true
 deadpool-postgres.workspace = true
 tokio-postgres.workspace = true
