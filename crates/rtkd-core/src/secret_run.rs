@@ -144,20 +144,9 @@ mod implementation {
             content_digest: Option<[u8; 32]>,
         ) -> Result<UseCall> {
             let clause = self.clause(use_name)?;
-            if self
-                .endpoint
-                .secret_is_revoked(self.record.policy.handle)
-                .await
-                .map_err(domain)?
-            {
-                return Err(Error::refused(
-                    Outcome::SecretUseDenied { reason: None },
-                    "secret revoked",
-                ));
-            }
             let state = self
                 .endpoint
-                .secret_gate_state(self.record.space, "secret:use".into())
+                .secret_use_state(self.record.space, self.record.policy.handle)
                 .await
                 .map_err(domain)?;
             let mut nonce = [0; 32];
@@ -617,12 +606,6 @@ mod implementation {
                 .refresh_authority()
                 .await
                 .map_err(|error| Error::refused(error.outcome(), "secret use authority refresh"))?;
-            binding
-                .endpoint
-                .secret_gate_state(binding.record.space, "secret:use".into())
-                .await
-                .and_then(|state| state.require())
-                .map_err(|error| Error::refused(error.outcome(), "secret use authority"))?;
             let call = binding
                 .call(
                     random_id(),

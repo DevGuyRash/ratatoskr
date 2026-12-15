@@ -37,6 +37,11 @@ async fn gate_facts_are_reported_as_found() {
         Outcome::PolicyDenied
     );
 
+    assert!(matches!(
+        alice.endpoint.secret_use_state(space, rtk_types::SecretHandleId::from_bytes([71; 16])).await,
+        Err(error) if error.outcome() == Outcome::PolicyDenied
+    ));
+
     // `spend` authorizes an operation whose registry entry needs a named approval.
     let state = alice
         .endpoint
