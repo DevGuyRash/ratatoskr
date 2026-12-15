@@ -297,7 +297,10 @@ async fn cancelling_a_silent_stdio_watch_closes_ipc_and_does_not_block_ping() {
         input.write_all(format!("{call}\n").as_bytes()).await.unwrap();
         let (mut local,_) = listener.accept().await.unwrap();
         let mut received=Vec::new();
-        assert!(local.read_buf(&mut received).await.unwrap()>0);
+        while !received.windows(4).any(|w| w == b"\r\n\r\n") {
+            assert!(local.read_buf(&mut received).await.unwrap() > 0);
+        }
+        assert!(received.starts_with(b"POST /v1/operations/state.watch "));
         local.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n: keepalive\n\n").await.unwrap();
         let cancel=json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"live"}});
         let ping=json!({"jsonrpc":"2.0","id":2,"method":"ping"});
@@ -307,7 +310,11 @@ async fn cancelling_a_silent_stdio_watch_closes_ipc_and_does_not_block_ping() {
         output.read_line(&mut line).await.unwrap();
         let value:Value=serde_json::from_str(&line).unwrap();
         assert_eq!(value["id"],2);
-        local.read_to_end(&mut received).await.unwrap();
+        // Cancellation may close the socket before the peer reads the keepalive.
+        // In that case the daemon observes a reset instead of EOF.
+        if let Err(error) = local.read_to_end(&mut received).await {
+            assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+        }
         drop(input);
         assert!(process.wait().await.unwrap().success());
         assert_eq!(output.read_line(&mut line).await.unwrap(),0);
