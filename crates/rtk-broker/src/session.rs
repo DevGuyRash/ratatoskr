@@ -40,7 +40,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::context::{Caller, Shared};
 use crate::error::{BrokerError, BrokerResult};
-use crate::hub::{Closer, DeliveryFrame, Live, Liveness, SessionLink, Subscriber};
+use crate::hub::{Closer, Live, Liveness, SessionLink, Subscriber};
 use crate::mls::ContentType;
 use crate::router::{Router, ServiceRequest};
 use crate::space::{Command, handle, run_compute};
@@ -959,23 +959,6 @@ impl Session {
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
-        Ok(self
-            .ready_page(shared, max)
-            .await?
-            .into_iter()
-            .map(DeliveryFrame::into_frame)
-            .collect())
-    }
-
-    pub(crate) async fn ready_page<P, J>(
-        &self,
-        shared: &Arc<Shared<P, J>>,
-        max: usize,
-    ) -> BrokerResult<Vec<Arc<DeliveryFrame>>>
-    where
-        P: PrimaryStore + JournalApplier + Clone + 'static,
-        J: JournalStore + Clone + 'static,
-    {
         let recovery = shared.journals.mode() == crate::journal::ServingMode::FailClosed;
         if let Err(error) = self.current(shared, recovery).await {
             if error.outcome() == Outcome::JournalUnavailable {
@@ -1132,7 +1115,7 @@ struct Sub {
 /// A frame waiting to be sent, with the space-log item it carries (its space, position, and
 /// the space's burn count when its content was produced), if it carries one.
 struct Ready {
-    delivery: Arc<DeliveryFrame>,
+    frame: Frame,
     item: Option<(SpaceId, Seq, u64)>,
 }
 
@@ -1216,10 +1199,7 @@ impl Outbox {
     /// Take in one live item or frame.
     fn absorb(&mut self, live: Live) {
         match live {
-            Live::Frame(frame) => self.ready.push_back(Ready {
-                delivery: DeliveryFrame::shared(frame),
-                item: None,
-            }),
+            Live::Frame(frame) => self.ready.push_back(Ready { frame, item: None }),
             Live::Item(item) => {
                 let Some(sub) = self.spaces.get_mut(&item.space) else {
                     return;
@@ -1237,7 +1217,7 @@ impl Outbox {
                 }
                 if let Some(frame) = item.frame_for(sub.recipient) {
                     self.ready.push_back(Ready {
-                        delivery: frame.clone(),
+                        frame: frame.clone(),
                         item: Some((item.space, item.seq, item.burns)),
                     });
                 }
@@ -1255,7 +1235,7 @@ impl Outbox {
         shared: &Arc<Shared<P, J>>,
         live: &mut mpsc::Receiver<Live>,
         max: usize,
-    ) -> BrokerResult<Vec<Arc<DeliveryFrame>>>
+    ) -> BrokerResult<Vec<Frame>>
     where
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
@@ -1294,7 +1274,7 @@ impl Outbox {
         let mut checks: BTreeMap<SpaceId, Vec<(usize, Seq)>> = BTreeMap::new();
         let mut allowed = Vec::new();
         for ready in self.ready.iter().take(max) {
-            if count > 0 && size.saturating_add(ready.delivery.frame.body.len()) > budget {
+            if count > 0 && size.saturating_add(ready.frame.body.len()) > budget {
                 break;
             }
             allowed.push(true);
@@ -1307,7 +1287,7 @@ impl Outbox {
                     checks.entry(space).or_default().push((count, seq));
                 }
             }
-            size = size.saturating_add(ready.delivery.frame.body.len());
+            size = size.saturating_add(ready.frame.body.len());
             count += 1;
         }
         for (space, checks) in checks {
@@ -1330,7 +1310,7 @@ impl Outbox {
             .ready
             .drain(..count)
             .zip(allowed)
-            .filter_map(|(ready, allowed)| allowed.then_some(ready.delivery))
+            .filter_map(|(ready, allowed)| allowed.then_some(ready.frame))
             .collect())
     }
 
@@ -1404,7 +1384,7 @@ impl Outbox {
                 for (seq, generation, record, class) in wanted.iter() {
                     if let Some(frame) = frame(&signer, space, *seq, *generation, record, *class)? {
                         frames.push(Ready {
-                            delivery: DeliveryFrame::shared(frame),
+                            frame,
                             item: Some((space, *seq, burns)),
                         });
                     }

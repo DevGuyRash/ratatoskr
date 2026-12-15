@@ -4179,7 +4179,7 @@ where
         let mut frames = BTreeMap::new();
         for class in classes(&job_record) {
             if let Some(frame) = frame(&signer, space, seq, generation, &job_record, class)? {
-                frames.insert(class, crate::hub::DeliveryFrame::shared(frame));
+                frames.insert(class, frame);
             }
         }
         Ok(frames)
