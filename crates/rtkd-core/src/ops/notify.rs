@@ -171,23 +171,75 @@ mod enabled {
             .into_iter()
             .find(|record| record.owner == runtime.principal() && record.view.registration == id)
             .ok_or_else(|| Error::refused(Outcome::NotFound, "notify registration"))?;
-        let mut removed = record.removed;
         let client = runtime.sequencer().await?;
-        for destination in &record.view.destinations {
-            let status: rtk_broker::wire::NotifyStatus = client
-                .request(
-                    &rtk_broker::wire::NotifyGet {
-                        space: destination.space,
-                        registration: id,
-                    },
-                    std::time::Duration::from_secs(30),
-                )
-                .await
-                .map_err(domain)?;
-            removed |= status.removed;
-        }
+        let removed = is_removed(&client, &record).await?;
         Ok((record.view, removed))
     }
+
+    async fn removed_in_space(
+        client: &rtk_sdk::BrokerClient,
+        space: rtk_types::SpaceId,
+        registration: RegistrationId,
+    ) -> Result<bool> {
+        let status: rtk_broker::wire::NotifyStatus = client
+            .request(
+                &rtk_broker::wire::NotifyGet {
+                    space,
+                    registration,
+                },
+                std::time::Duration::from_secs(30),
+            )
+            .await
+            .map_err(domain)?;
+        Ok(status.removed)
+    }
+
+    async fn is_removed(client: &rtk_sdk::BrokerClient, record: &Record) -> Result<bool> {
+        if record.removed {
+            return Ok(true);
+        }
+        for destination in &record.view.destinations {
+            if removed_in_space(client, destination.space, record.view.registration).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    // Inventory IDs describe the disclosure, not a particular delivery schedule.
+    async fn still_declared(
+        records: &[Record],
+        registration: &Registration,
+        store: &BridgeStore,
+        client: &rtk_sdk::BrokerClient,
+        now: rtk_types::Timestamp,
+    ) -> Result<bool> {
+        let config = registration.config();
+        let id = registration.destination().map_err(domain)?.id;
+        for other in records.iter().filter(|entry| {
+            !entry.removed
+                && entry.owner == config.registrant
+                && entry.view.registration != config.id
+                && entry
+                    .view
+                    .destinations
+                    .iter()
+                    .any(|d| d.space == config.space)
+        }) {
+            let candidate = Registration::open(store.clone(), other.view.registration)
+                .await
+                .map_err(domain)?;
+            if candidate.config().device == config.device
+                && candidate.config().expires > now
+                && candidate.destination().map_err(domain)?.id == id
+                && !removed_in_space(client, config.space, other.view.registration).await?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     async fn save(context: &DispatchContext, records: &[Record]) -> Result<()> {
         let directory = context.state_dir.join("notify");
         rtk_ipc::ensure_secure_socket_dir(&directory)?;
@@ -331,18 +383,19 @@ mod enabled {
             Request::NotifyList(page) => list(operation, page, &context, owner, &runtime).await,
             Request::NotifyRemove(input) => {
                 let mut records = records(&context.state_dir).await?;
-                let record = records
-                    .iter_mut()
-                    .find(|record| {
+                let index = records
+                    .iter()
+                    .position(|record| {
                         record.view.registration == input.registration && record.owner == owner
                     })
                     .ok_or_else(|| Error::refused(Outcome::NotFound, "notify registration"))?;
+                let record = &records[index];
                 let client = runtime.sequencer().await?;
                 for destination in &record.view.destinations {
-                    let registration =
-                        Registration::open(store(&context, destination.space)?, input.registration)
-                            .await
-                            .map_err(domain)?;
+                    let space_store = store(&context, destination.space)?;
+                    let registration = Registration::open(space_store.clone(), input.registration)
+                        .await
+                        .map_err(domain)?;
                     registration
                         .remove(&Journal {
                             endpoint,
@@ -352,6 +405,17 @@ mod enabled {
                         })
                         .await
                         .map_err(domain)?;
+                    if still_declared(
+                        &records,
+                        &registration,
+                        &space_store,
+                        &client,
+                        endpoint.now(),
+                    )
+                    .await?
+                    {
+                        continue;
+                    }
                     let id = endpoint
                         .publish_notify_destination(
                             destination.space,
@@ -365,7 +429,6 @@ mod enabled {
                         .await
                         .map_err(domain)?;
                 }
-                record.removed = true;
                 let last = record
                     .view
                     .destinations
@@ -381,6 +444,7 @@ mod enabled {
                     )
                     .await
                     .map_err(domain)?;
+                records[index].removed = true;
                 save(&context, &records).await?;
                 context
                     .changes
@@ -571,21 +635,7 @@ mod enabled {
                 continue;
             }
             let client = runtime.sequencer().await?;
-            let mut removed = false;
-            for destination in &record.view.destinations {
-                let status: rtk_broker::wire::NotifyStatus = client
-                    .request(
-                        &rtk_broker::wire::NotifyGet {
-                            space: destination.space,
-                            registration: record.view.registration,
-                        },
-                        std::time::Duration::from_secs(30),
-                    )
-                    .await
-                    .map_err(domain)?;
-                removed |= status.removed;
-            }
-            if !removed {
+            if !is_removed(&client, &record).await? {
                 items.push(record.view);
             }
         }
