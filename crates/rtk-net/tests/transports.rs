@@ -327,8 +327,10 @@ async fn websocket_smtp_and_imap_use_the_same_pinned_tls_path() {
             let mut tls = acceptor.accept(tcp).await.unwrap();
             if protocol == "wss" {
                 let mut ws = tokio_tungstenite::accept_async(tls).await.unwrap();
-                let message = ws.next().await.unwrap().unwrap();
-                ws.send(message).await.unwrap();
+                for _ in 0..2 {
+                    let message = ws.next().await.unwrap().unwrap();
+                    ws.send(message).await.unwrap();
+                }
             } else {
                 let mut data = [0; 4];
                 tls.read_exact(&mut data).await.unwrap();
@@ -354,6 +356,14 @@ async fn websocket_smtp_and_imap_use_the_same_pinned_tls_path() {
                 ws.receive().await.unwrap().unwrap().into_data(),
                 b"hello"[..]
             );
+            let body: Vec<u8> = (0..=255).cycle().take(32 * 1024 + 13).collect();
+            ws.send(
+                WebSocketMessage::Binary(body.clone().into()),
+                SendProgress::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(ws.receive().await.unwrap().unwrap().into_data(), body);
             assert!(progress.first_byte_written());
         } else {
             let mut stream = if protocol == "smtps" {

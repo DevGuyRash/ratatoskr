@@ -1604,6 +1604,7 @@ where
         };
         let limits = server.shared.limits;
         let config = WebSocketConfig::default()
+            .read_buffer_size(rtk_net::WEBSOCKET_READ_BUFFER_BYTES)
             .max_message_size(Some(limits.max_frame_bytes))
             .max_frame_size(Some(limits.max_frame_bytes));
         let ws =

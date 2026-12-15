@@ -423,6 +423,7 @@ impl Network {
 
     async fn websocket(&self, socket: hyper::upgrade::Upgraded, scope: Arc<Scope>) {
         let config = WebSocketConfig::default()
+            .read_buffer_size(rtk_net::WEBSOCKET_READ_BUFFER_BYTES)
             .max_frame_size(Some(MAX_RPC_BYTES))
             .max_message_size(Some(MAX_RPC_BYTES));
         let socket =

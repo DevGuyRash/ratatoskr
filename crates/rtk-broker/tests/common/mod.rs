@@ -1502,15 +1502,18 @@ impl Client {
                 .headers_mut()
                 .insert("origin", http::HeaderValue::from_static(origin));
         }
-        let mut ws = match tokio_tungstenite::client_async(upgrade, tls).await {
-            Ok((ws, _)) => ws,
-            Err(tokio_tungstenite::tungstenite::Error::Http(response))
-                if response.status() == http::StatusCode::FORBIDDEN =>
-            {
-                return Err((Outcome::PolicyDenied, "websocket upgrade forbidden".into()));
-            }
-            Err(error) => panic!("websocket upgrade failed: {error}"),
-        };
+        let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+            .read_buffer_size(rtk_net::WEBSOCKET_READ_BUFFER_BYTES);
+        let mut ws =
+            match tokio_tungstenite::client_async_with_config(upgrade, tls, Some(config)).await {
+                Ok((ws, _)) => ws,
+                Err(tokio_tungstenite::tungstenite::Error::Http(response))
+                    if response.status() == http::StatusCode::FORBIDDEN =>
+                {
+                    return Err((Outcome::PolicyDenied, "websocket upgrade forbidden".into()));
+                }
+                Err(error) => panic!("websocket upgrade failed: {error}"),
+            };
         let session_key = SigningKey::generate(&mut OsRng, KeyClass::Session);
         let hello = ClientHello {
             device: id.device,

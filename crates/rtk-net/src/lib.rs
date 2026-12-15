@@ -58,7 +58,7 @@ pub use error::{Error, ErrorKind};
 pub use http_client::{HttpRequest, HttpResponse, USER_AGENT};
 pub use tokio_tungstenite::tungstenite::Message as WebSocketMessage;
 pub use transport::{Connection, Limits, Network, SendProgress};
-pub use websocket::WebSocket;
+pub use websocket::{WEBSOCKET_READ_BUFFER_BYTES, WebSocket};
 
 /// Transient listener errors do not end an otherwise healthy service (§15.2).
 pub fn retryable_accept(error: &std::io::Error) -> bool {
