@@ -141,7 +141,14 @@ async fn check_rate_limit(env: &Env, address: SocketAddr, link: &live_links::Mad
     assert!(start.elapsed() < Duration::from_secs(60));
 }
 
-async fn probe(client: &mut Client, space: SpaceId, phase: u8, added: u64) -> Vec<Duration> {
+// Keep the sender on a runtime worker in every phase. Otherwise only the loaded
+// samples include the change from the test thread to the worker scheduler.
+async fn probe(
+    mut client: Client,
+    space: SpaceId,
+    phase: u8,
+    added: u64,
+) -> (Client, Vec<Duration>) {
     let start = Instant::now();
     let mut samples = Vec::new();
     for n in 0..1200u32 {
@@ -149,7 +156,7 @@ async fn probe(client: &mut Client, space: SpaceId, phase: u8, added: u64) -> Ve
         sleep_until(due).await;
         let mut bytes = [phase; 4096];
         bytes[..4].copy_from_slice(&n.to_be_bytes());
-        let accepted = send_text(client, space, 1, &bytes).await;
+        let accepted = send_text(&mut client, space, 1, &bytes).await;
         assert_eq!(
             accepted.annotation.statement.seq.0,
             added + 1 + 1200 * u64::from(phase - 1) + u64::from(n)
@@ -157,7 +164,7 @@ async fn probe(client: &mut Client, space: SpaceId, phase: u8, added: u64) -> Ve
         samples.push(due.elapsed());
     }
     support::measure("W6 scheduled to accepted", &mut samples);
-    samples
+    (client, samples)
 }
 
 struct RateLimited {
@@ -581,7 +588,7 @@ async fn w6_webhooks_bridges_links() {
     let healthy =
         ping_scale::Pings::prepare(&broker, space, &good, workers.clone(), after, false).await;
     let failing = ping_scale::Pings::prepare(&broker, space, &bad, workers, after, true).await;
-    let mut idle = probe(&mut sender, space, 1, added).await;
+    let (sender, mut idle) = tokio::spawn(probe(sender, space, 1, added)).await.unwrap();
     // Start the link lifetimes after setup and baseline traffic.
     let links = make_links(&env, address).await;
     eprintln!(
@@ -590,10 +597,7 @@ async fn w6_webhooks_bridges_links() {
     let good_feed = healthy.attach(&broker, &good).await;
     let bad_feed = failing.attach(&broker, &bad).await;
     let start = Instant::now();
-    let traffic = tokio::spawn(async move {
-        let samples = probe(&mut sender, space, 2, added).await;
-        (sender, samples)
-    });
+    let traffic = tokio::spawn(probe(sender, space, 2, added));
     let (timed, (), (), (), ()) = tokio::join!(
         traffic,
         fetch(&env, address, &links),
@@ -601,7 +605,7 @@ async fn w6_webhooks_bridges_links() {
         healthy.verify(start),
         failing.verify(start),
     );
-    let (mut sender, loaded) = timed.unwrap();
+    let (sender, loaded) = timed.unwrap();
     good_feed.close();
     bad_feed.close();
     assert!(
@@ -609,7 +613,8 @@ async fn w6_webhooks_bridges_links() {
         "W6 link expired before the rate-limit probe"
     );
     check_rate_limit(&env, address, &links[0]).await;
-    idle.extend(probe(&mut sender, space, 3, added).await);
+    let (sender, after) = tokio::spawn(probe(sender, space, 3, added)).await.unwrap();
+    idle.extend(after);
     mirrors.author.close().await;
     mirrors.worker.close().await;
     sender.close().await;
