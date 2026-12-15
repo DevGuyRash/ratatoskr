@@ -52,15 +52,17 @@ W2 includes a ten-minute baseline, ten minutes of scheduled traffic and a separa
 
 W5 checks that PostgreSQL has `fsync`, `full_page_writes`, `synchronous_commit` and TLS enabled before the broker starts. W7 checks the same settings on all three nodes. Record the filesystem used for `TMPDIR` as well. A RAM-backed directory can exercise recovery after a process crash but cannot demonstrate storage durability.
 
-The historical PostgreSQL measurements below used the disposable cluster with `fsync` and `full_page_writes` disabled. They describe that fixture only. Do not use them to compare durable storage performance against SQLite.
+On December 14, 2026, revision `e40c4318` passed the four W5 broker tests above, including kill, replay and deduplication on each store. The release build used Rust 1.98.1 on Linux x86-64. The broker, clients and databases shared CPUs 0–7 on an AMD Ryzen 9 3900X, with a 16 GiB memory limit and swap disabled for the workload. The host also ran unrelated processes. The primary, authority journal and evidence journal used separate SQLite files or separate databases in one PostgreSQL 18.7 cluster. All used the same ext4 volume on NVMe under `/var/tmp`.
 
-The December 12, 2026 run of `cargo test --locked -p rtk-e2e --test scenarios -- --test-threads=2` ran 24 tests on Linux x86-64 with an AMD Ryzen 9 3900X, Rust 1.98.1, an unoptimized build with debug symbols disabled, and concurrent build and test work. The broker and clients shared the host. Each row measures 100 successful, consecutive, non-deduplicated acknowledgments in milliseconds. Attempts alternate E3 and E2. Authority writes revoke a different test device each time. Timings include the client round trip and acknowledgment decoding. Setup, connection establishment and claim issuance occur outside the measured interval.
+Each row measures 100 consecutive, non-deduplicated acknowledgments in milliseconds. Attempts alternate E3 and E2. Authority writes revoke a different test device each time. Timings include the client round trip and acknowledgment decoding. Setup, connection establishment and claim issuance occur outside the measured interval.
 
-| Store | Acknowledgment | p50 | p99 | Maximum |
+| Store | Acknowledgment | p50 (ms) | p99 (ms) | Maximum (ms) |
 |---|---|---:|---:|---:|
-| SQLite | Attempt | 3.626 | 5.349 | 5.875 |
-| SQLite | Authority | 2.161 | 3.368 | 3.420 |
-| PostgreSQL 18 (historical, fsync off) | Attempt | 20.857 | 26.699 | 29.031 |
-| PostgreSQL 18 (historical, fsync off) | Authority | 12.012 | 16.031 | 18.377 |
+| SQLite | Attempt | 358.270 | 1902.229 | 2095.645 |
+| SQLite | Authority | 355.574 | 1436.339 | 2176.602 |
+| PostgreSQL | Attempt | 305.925 | 1503.550 | 1568.720 |
+| PostgreSQL | Authority | 303.176 | 1104.323 | 1582.382 |
+
+The broker SHA-256 was `8cc7478d54f09dbc14a96c9d91ff76b1d84f39262281780134e92ea472394821`. The scenarios executable SHA-256 was `caf7b17a919f5ef63115453262ec3d516e6117be0665e1b6729c56b87905e4ca`.
 
 The [workload](tests/support/workloads.rs) prints nearest-rank percentiles on each run. These figures describe one local workload. Release capacity and deployment-specific p99 targets still require measurements on the chosen hardware and journal topology.
