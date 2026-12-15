@@ -118,7 +118,8 @@ fn gate_state(
 ) -> Result<SecretGateState> {
     crate::recovery_evidence::require_ready(ctx)?;
     let marks = crate::facts::fresh_authority_marks(ctx.tx, ctx.now)?;
-    let principal = ctx.principal()?;
+    let identity = ctx.identity()?;
+    let principal = identity.certificate.statement.principal;
     let record = crate::space::load(ctx.tx, space)?;
     let authority_allowed = record.policy.holds(principal, right);
     let andon_clear = !crate::andon::in_force(ctx.tx, space, principal)?.engaged();
@@ -128,8 +129,7 @@ fn gate_state(
         .revocation
         .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
     Ok(SecretGateState {
-        caller_is_agent: ctx.identity()?.credential.statement.kind
-            == rtk_proto::PrincipalKind::Agent,
+        caller_is_agent: identity.credential.statement.kind == rtk_proto::PrincipalKind::Agent,
         revoked: marks.revoked.into_iter().collect(),
         revocation_as_of,
         authority_allowed,

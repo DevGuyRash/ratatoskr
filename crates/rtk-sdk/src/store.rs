@@ -317,11 +317,17 @@ impl Db {
         // not that post-commit checkpoint against another independently opened handle.
         let _gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
         let mut failure = None;
-        let result = self.store.with_txn(|tx| match apply(&Tx { tx }) {
-            Ok(value) => Ok(value),
-            Err(error) => {
-                failure = Some(error);
-                Err(StoreError::Invalid("transaction rolled back".into()))
+        let result = self.store.with_txn(|tx| {
+            let lookup = record_lookup(tx);
+            match apply(&Tx {
+                tx,
+                lookup: &lookup,
+            }) {
+                Ok(value) => Ok(value),
+                Err(error) => {
+                    failure = Some(error);
+                    Err(StoreError::Invalid("transaction rolled back".into()))
+                }
             }
         });
         match (result, failure) {
@@ -335,6 +341,29 @@ impl Db {
 /// One live endpoint transaction.
 pub(crate) struct Tx<'a> {
     tx: &'a Transaction<'a>,
+    lookup: &'a RecordLookup<'a>,
+}
+
+type RecordLookup<'a> = dyn Fn(&str, &[u8]) -> rusqlite::Result<Option<Vec<u8>>> + 'a;
+
+// Keep the prepared statement inside its transaction. Prepare lazily because
+// setup creates the table inside the first transaction. Never cache row data.
+fn record_lookup(
+    tx: &Transaction<'_>,
+) -> impl Fn(&str, &[u8]) -> rusqlite::Result<Option<Vec<u8>>> {
+    let cached = std::cell::Cell::new(None);
+    move |kind, key| {
+        let mut statement = match cached.take() {
+            Some(statement) => statement,
+            None => tx.prepare("SELECT value FROM sdk_records WHERE kind=?1 AND key=?2")?,
+        };
+        let value = statement
+            .query_row(params![kind, key], |row| row.get(0))
+            .optional()?;
+        statement.clear_bindings();
+        cached.set(Some(statement));
+        Ok(value)
+    }
 }
 
 impl Tx<'_> {
@@ -348,14 +377,7 @@ impl Tx<'_> {
         kind: &str,
         key: &[u8],
     ) -> Result<Option<T>> {
-        let value: Option<Vec<u8>> = self
-            .tx
-            .query_row(
-                "SELECT value FROM sdk_records WHERE kind=?1 AND key=?2",
-                params![kind, key],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let value = (self.lookup)(kind, key)?;
         value.map(|bytes| stored(kind, &bytes)).transpose()
     }
 
@@ -645,6 +667,28 @@ mod tests {
     use super::*;
     use crate::receive::{item_error, permanent_fault};
     use rtk_types::{HasOutcome, Outcome};
+
+    #[test]
+    fn repeated_reads_follow_writes_and_savepoint_rollback() {
+        let db = Db::new(EndpointStore::in_memory().unwrap(), [19; 32]).unwrap();
+        db.txn(|tx| {
+            let read = |kind, key| tx.get::<u64>(kind, key);
+            assert_eq!(read("first", b"a")?, None);
+            tx.put("first", b"a", &7_u64)?;
+            tx.put("first", b"b", &11_u64)?;
+            tx.put("second", b"a", &13_u64)?;
+            assert_eq!(read("first", b"a")?, Some(7));
+            assert_eq!(read("first", b"b")?, Some(11));
+            assert_eq!(read("second", b"a")?, Some(13));
+            tx.raw().execute_batch("SAVEPOINT edit")?;
+            tx.put("first", b"a", &17_u64)?;
+            assert_eq!(read("first", b"a")?, Some(17));
+            tx.raw().execute_batch("ROLLBACK TO edit; RELEASE edit")?;
+            assert_eq!(read("first", b"a")?, Some(7));
+            Ok(())
+        })
+        .unwrap();
+    }
 
     /// A record this endpoint stored that does not decode is the endpoint's own fault, whichever
     /// way it is read, and recurs on every read; the same bytes as wire input are the item's.
