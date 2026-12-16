@@ -1107,6 +1107,14 @@ pub struct Welcome {
     pub welcome: Vec<u8>,
 }
 
+/// Local routing and replay coordinates. Neither field grants authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpacePosition {
+    pub main_thread: ThreadId,
+    /// Highest sequence number processed by this endpoint.
+    pub cursor: Seq,
+}
+
 /// A space as this endpoint sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpaceInfo {
@@ -1426,6 +1434,18 @@ impl Endpoint {
         self.run(move |ctx| view(ctx, space)).await
     }
 
+    /// Read the current thread and cursor without constructing the roster and display label.
+    pub async fn space_position(&self, space: SpaceId) -> Result<SpacePosition> {
+        self.run(move |ctx| {
+            let record = load(ctx.tx, space)?;
+            Ok(SpacePosition {
+                main_thread: record.main_thread,
+                cursor: record.cursor,
+            })
+        })
+        .await
+    }
+
     /// Every space this endpoint holds.
     pub async fn spaces(&self) -> Result<Vec<SpaceId>> {
         self.run(|ctx| Ok(all(ctx.tx)?.into_iter().map(|r| r.space).collect()))
@@ -1662,35 +1682,7 @@ impl Endpoint {
     ) -> Result<rtk_proto::CapabilityRef> {
         self.run(move |ctx| {
             let record = load(ctx.tx, space)?;
-            let sealed = record
-                .issuer
-                .as_ref()
-                .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
-            let seed = open_local(
-                ctx.inner.keystore.as_ref(),
-                sealed,
-                ISSUER_INFO,
-                space.as_bytes(),
-            )?;
-            let seed: [u8; 32] = crate::store::exact(&seed, "issuer seed")?;
-            let issuer = CapabilityIssuer::from_bytes(&seed);
-            let expires = ctx
-                .now
-                .checked_add(lifetime)
-                .ok_or(SdkError::Outcome(Outcome::Malformed))?;
-            let mut claims = rtk_policy::CapabilityClaims::new(
-                format!("space:{}", space.to_bare_string()),
-                format!("space:{}", space.to_bare_string()),
-                holder.to_bytes(),
-                rights,
-                ctx.now,
-                expires,
-            );
-            // The scope names the space in its typed form (`space:<SpaceId>`), as rtk-policy
-            // matches it against the operation's space.
-            claims.scopes.insert(format!("space:{space}"));
-            let token = issuer.mint(&ctx.inner.registry, ctx.now, &claims, &mut *ctx.rng)?;
-            Ok(rtk_proto::CapabilityRef(token.to_bytes()))
+            mint_capability(ctx, space, &record, holder, rights, lifetime)
         })
         .await
     }
@@ -1704,25 +1696,70 @@ impl Endpoint {
         operation: String,
         lifetime: DurationMs,
     ) -> Result<rtk_proto::CapabilityRef> {
-        let rights = self
-            .run(move |ctx| {
-                let record = load(ctx.tx, space)?;
-                let principal = ctx.principal()?;
-                let descriptor = ctx.inner.registry.resolve(&operation);
-                if record.policy.creator != principal
-                    || !descriptor
-                        .required_rights
-                        .iter()
-                        .all(|right| record.policy.holds(principal, right.as_str()))
-                {
-                    return Err(SdkError::Outcome(Outcome::PolicyDenied));
-                }
-                Ok(descriptor.required_rights)
-            })
-            .await?;
-        self.grant_capability(space, self.device_key(), rights, lifetime)
-            .await
+        self.run(move |ctx| {
+            let record = load(ctx.tx, space)?;
+            let principal = ctx.principal()?;
+            let descriptor = ctx.inner.registry.resolve(&operation);
+            if record.policy.creator != principal
+                || !descriptor
+                    .required_rights
+                    .iter()
+                    .all(|right| record.policy.holds(principal, right.as_str()))
+            {
+                return Err(SdkError::Outcome(Outcome::PolicyDenied));
+            }
+            let holder = ctx.inner.keys().verifying_key();
+            mint_capability(
+                ctx,
+                space,
+                &record,
+                holder,
+                descriptor.required_rights,
+                lifetime,
+            )
+        })
+        .await
     }
+}
+
+// Use the same space snapshot for checking the requester's rights and minting.
+fn mint_capability(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    record: &SpaceRecord,
+    holder: rtk_crypto::VerifyingKey,
+    rights: BTreeSet<Right>,
+    lifetime: DurationMs,
+) -> Result<rtk_proto::CapabilityRef> {
+    let sealed = record
+        .issuer
+        .as_ref()
+        .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
+    let seed = open_local(
+        ctx.inner.keystore.as_ref(),
+        sealed,
+        ISSUER_INFO,
+        space.as_bytes(),
+    )?;
+    let seed = zeroize::Zeroizing::new(crate::store::exact::<32>(&seed, "issuer seed")?);
+    let issuer = CapabilityIssuer::from_bytes(&seed);
+    let expires = ctx
+        .now
+        .checked_add(lifetime)
+        .ok_or(SdkError::Outcome(Outcome::Malformed))?;
+    let mut claims = rtk_policy::CapabilityClaims::new(
+        format!("space:{}", space.to_bare_string()),
+        format!("space:{}", space.to_bare_string()),
+        holder.to_bytes(),
+        rights,
+        ctx.now,
+        expires,
+    );
+    // The scope names the space in its typed form (`space:<SpaceId>`), as rtk-policy
+    // matches it against the operation's space.
+    claims.scopes.insert(format!("space:{space}"));
+    let token = issuer.mint(&ctx.inner.registry, ctx.now, &claims, &mut *ctx.rng)?;
+    Ok(rtk_proto::CapabilityRef(token.to_bytes()))
 }
 
 /// What changed in a space's membership since this device last acknowledged it.

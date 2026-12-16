@@ -248,7 +248,7 @@ mod implementation {
                 // order decide; a lost race shows only in the custodian's replay.
                 let held = self
                     .endpoint
-                    .space_info(self.record.space)
+                    .space_position(self.record.space)
                     .await
                     .map_err(domain)?
                     .cursor;
@@ -296,7 +296,7 @@ mod implementation {
             };
             rtk_env::failpoint!("secret.reserve.publish").map_err(|_| unreachable())?;
             let space = self.record.space;
-            let info = self.endpoint.space_info(space).await.map_err(domain)?;
+            let position = self.endpoint.space_position(space).await.map_err(domain)?;
             let value = rtk_codec::to_vec(proposal).map_err(domain)?;
             let intent =
                 rtk_proto::tagged_digest("ratatoskr.secret.spend-reservation/1", &(space, &value))
@@ -311,7 +311,7 @@ mod implementation {
                 .send_idempotent(
                     rtk_sdk::Compose::new(
                         space,
-                        info.main_thread,
+                        position.main_thread,
                         rtk_proto::Payload::State(rtk_proto::RegisterWrite {
                             register: rtk_secrets::sealed_register::register_name(
                                 self.record.policy.handle,
@@ -329,7 +329,7 @@ mod implementation {
                 Ok(seq) => Ok(seq),
                 Err(error) if error.outcome() == Outcome::CasConflict => Ok(self
                     .endpoint
-                    .space_info(space)
+                    .space_position(space)
                     .await
                     .map_err(domain)?
                     .cursor),
@@ -670,9 +670,9 @@ mod implementation {
             .and_then(|state| state.require())
             .map_err(|error| Error::refused(error.outcome(), "secret effect authority"))?;
         let id = random_id();
-        let info = binding
+        let position = binding
             .endpoint
-            .space_info(binding.record.space)
+            .space_position(binding.record.space)
             .await
             .map_err(domain)?;
         let deadline = binding
@@ -694,7 +694,7 @@ mod implementation {
             .request_with_id(
                 RequestSpec {
                     space: binding.record.space,
-                    thread: info.main_thread,
+                    thread: position.main_thread,
                     op: "secret.use".into(),
                     args: content,
                     capability,

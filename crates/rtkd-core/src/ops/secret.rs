@@ -1749,7 +1749,7 @@ pub(crate) async fn post_ledger(
     space: rtk_types::SpaceId,
     ledger: &rtk_proto::Signed<rtk_custodian::UseLedgerEntry>,
 ) -> Result<rtk_types::Seq> {
-    let info = endpoint.space_info(space).await.map_err(domain)?;
+    let position = endpoint.space_position(space).await.map_err(domain)?;
     let body = rtk_codec::to_vec(ledger).map_err(domain)?;
     let intent = rtk_proto::tagged_digest("ratatoskr.secret.use-ledger-post", &(space, &body))
         .map_err(domain)?;
@@ -1762,7 +1762,7 @@ pub(crate) async fn post_ledger(
         .send_idempotent(
             rtk_sdk::Compose::new(
                 space,
-                info.main_thread,
+                position.main_thread,
                 rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
                     name: "rtk.secret.use-ledger/1".into(),
                     body,
