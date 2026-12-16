@@ -68,6 +68,7 @@ async fn h2_checks_request_bounds_and_certificates_before_sending() {
 
 #[tokio::test]
 async fn h2_absolute_deadline_closes_a_stalled_response_with_ambiguous_outcome() {
+    const DEADLINE: Duration = Duration::from_secs(5);
     let ca = Ca::new();
     let listener = listener().await;
     let target = destination(&listener, "https", "/");
@@ -80,6 +81,11 @@ async fn h2_absolute_deadline_closes_a_stalled_response_with_ambiguous_outcome()
             .unwrap();
         let mut conn = h2::server::handshake(tls).await.unwrap();
         let (_request, _respond) = conn.accept().await.unwrap().unwrap();
+        // Use real I/O for the handshake and shutdown. Only advance the clock
+        // once the peer holds a request and is withholding the response.
+        tokio::time::pause();
+        tokio::time::advance(DEADLINE).await;
+        tokio::time::resume();
         assert!(!matches!(conn.accept().await, Some(Ok(_))));
     };
     let client = async {
@@ -88,7 +94,7 @@ async fn h2_absolute_deadline_closes_a_stalled_response_with_ambiguous_outcome()
             .send_http2(
                 HttpRequest::new(Method::GET, target, Zeroizing::new(Vec::new())),
                 Limits {
-                    absolute: rtk_types::DurationMs::from_secs(1),
+                    absolute: rtk_types::DurationMs::from_secs(DEADLINE.as_secs()),
                     ..Limits::default()
                 },
                 progress.clone(),
@@ -102,7 +108,7 @@ async fn h2_absolute_deadline_closes_a_stalled_response_with_ambiguous_outcome()
         assert!(progress.first_byte_written());
         assert_eq!(progress.response_status(), None);
     };
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(DEADLINE + Duration::from_secs(10), async {
         tokio::join!(server, client);
     })
     .await
