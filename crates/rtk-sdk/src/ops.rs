@@ -486,12 +486,22 @@ pub(crate) fn apply_sequenced(
             crate::derivation::CONSENT_CONTROL if !history_only => {
                 // A projection that is not newer than the one held is refused alike at every
                 // member, the author's own devices included: a void effect, not a fault. Another
-                // projection of the author's took this generation first, so the author's entry
-                // fails with `cas-conflict`, as a lost conditional register write does, and the
-                // author publishes the decision again (§12.9).
+                // projection of the author's took this generation first. A tightening is carried
+                // to the next generation by this device, its author, and its decision stands
+                // (§12.9); a loosening fails with `cas-conflict`, as a lost conditional register
+                // write does.
                 match crate::derivation::apply_consent(ctx, record.space, sender, bytes) {
                     Ok(()) => {}
                     Err(SdkError::Policy(rtk_policy::PolicyError::ProjectionRegressed)) => {
+                        if own
+                            && crate::derivation::carry_lost_tightening(
+                                ctx,
+                                header.statement.thread,
+                                bytes,
+                            )?
+                        {
+                            return Ok(None);
+                        }
                         return Ok(Some(Outcome::CasConflict));
                     }
                     Err(error) => return Ok(Some(void(error)?)),

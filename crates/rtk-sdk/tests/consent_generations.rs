@@ -48,12 +48,33 @@ async fn two_projections_published_before_either_is_sequenced_both_land_and_late
 }
 
 /// Two devices of one principal publish the same next generation before either is sequenced, in
-/// a space with another member. The second to be sequenced is refused at every member alike, the
-/// author's own devices included, and nobody's view of the author's sender chain diverges: the
-/// author's next message is accepted everywhere and no member finds the space contradicted
-/// (§8.6, §9.1, §12.9).
+/// a space with another member; the handset's is sequenced first. The laptop's is refused at every
+/// member alike, the author's own devices included, and nobody's view of the author's sender
+/// chain diverges: the author's next message is accepted everywhere and no member finds the
+/// space contradicted (§8.6, §9.1). A tightening that lost is published again at the next
+/// generation and ends in force (§12.9: a tightening reaches the export boundary within
+/// `consent-freshness` plus synchronization time).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_generation_two_devices_published_at_once_is_refused_alike_and_contradicts_nothing() {
+async fn a_tightening_that_loses_its_generation_to_another_device_still_ends_in_force() {
+    let (laptop, in_force) = race(DerivativeValue::Deny, DerivativeValue::WithinSpace).await;
+    assert_eq!(laptop, Ok(()), "the tightening's decision stands");
+    assert_eq!(in_force, DerivativeValue::Deny);
+}
+
+/// As above, with the laptop loosening: what lost is not carried forward, and the laptop learns,
+/// typed, that it lost (`cas-conflict`, as a lost conditional register write does).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_loosening_that_loses_its_generation_is_reported_as_a_conflict() {
+    let (laptop, in_force) = race(DerivativeValue::WithinSpace, DerivativeValue::Deny).await;
+    assert_eq!(laptop, Err(rtk_types::Outcome::CasConflict));
+    assert_eq!(in_force, DerivativeValue::Deny);
+}
+
+/// The race: what the laptop's own entry came to, and Bob's projection in force at Alice after.
+async fn race(
+    laptop_value: DerivativeValue,
+    phone_value: DerivativeValue,
+) -> (Result<(), rtk_types::Outcome>, DerivativeValue) {
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
     let alice = Member::enroll(&pki, 431, PrincipalKind::Human).await;
@@ -94,12 +115,12 @@ async fn a_generation_two_devices_published_at_once_is_refused_alike_and_contrad
     p.close().await;
     let laptop = bob
         .endpoint
-        .publish_derivative_consent(space, DerivativeValue::Deny)
+        .publish_derivative_consent(space, laptop_value)
         .await
         .unwrap();
     let handset = phone
         .endpoint
-        .publish_derivative_consent(space, DerivativeValue::WithinSpace)
+        .publish_derivative_consent(space, phone_value)
         .await
         .unwrap();
     let p = BrokerClient::start(phone.endpoint.clone(), broker.connector());
@@ -124,15 +145,12 @@ async fn a_generation_two_devices_published_at_once_is_refused_alike_and_contrad
     };
     b.wait_accepted(next, WAIT).await.unwrap();
     // Sequenced after the handset's, the laptop's projection repeats the generation: it is
-    // refused, and the laptop learns, typed, that its tightening lost to a concurrent projection
-    // and must be published again (review MINOR-4).
-    assert_eq!(
-        b.wait_accepted(laptop, WAIT)
-            .await
-            .map_err(|error| rtk_types::HasOutcome::outcome(&error))
-            .unwrap_err(),
-        rtk_types::Outcome::CasConflict
-    );
+    // refused at every member.
+    let laptop = b
+        .wait_accepted(laptop, WAIT)
+        .await
+        .map(drop)
+        .map_err(|error| rtk_types::HasOutcome::outcome(&error));
     let message = bob.endpoint.sent_ref(next).await.unwrap();
     for member in [&alice, &phone] {
         eventually(&member.endpoint, || async {
@@ -152,9 +170,38 @@ async fn a_generation_two_devices_published_at_once_is_refused_alike_and_contrad
             "no member finds the space contradicted"
         );
     }
+    // Everything Bob's devices have to send has gone out; Alice then holds his decision.
+    let expected = if laptop.is_ok() {
+        laptop_value
+    } else {
+        phone_value
+    };
+    let in_force = || async {
+        alice
+            .endpoint
+            .consent_projections(space, [bob.principal].into())
+            .await
+            .unwrap()
+            .fresh(
+                bob.principal,
+                space,
+                alice.endpoint.now(),
+                rtk_types::DurationMs::from_days(1),
+            )
+            .map(|projection| projection.value)
+    };
+    tokio::time::timeout(WAIT, async {
+        while in_force().await != Some(expected) {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .ok();
+    let value = in_force().await.expect("Bob's projection is held at Alice");
     for client in [a, b, p] {
         client.close().await;
     }
+    (laptop, value)
 }
 
 /// The member confirms `proposal` in a ceremony on a separated device.
