@@ -91,6 +91,30 @@ fn a_spent_instance_budget_is_renewed_by_the_next_window() {
     }
 }
 
+/// Each message's grant is consumed at admission and never ambient: a message refused before its
+/// module runs leaves no grant behind to count against the grants later messages need.
+#[test]
+fn a_message_refused_at_admission_leaves_no_grant_behind() {
+    let s = scope();
+    for host in runtimes() {
+        let mut budgets = Budgets::default();
+        budgets.grants = 4;
+        // Too small for the runtime's reservation: every invocation is refused at admission.
+        budgets.invocation.host_allocation = 1024;
+        let policy = policy_host(&*host, "i32.const 0", budgets);
+        let header = public_header(s.space, s.request);
+        for _ in 0..10 {
+            assert_eq!(
+                policy.admit(&header).unwrap_err().outcome(),
+                Outcome::ExtensionBudgetExceeded {
+                    axis: MeterAxis::HostAllocation
+                },
+                "refused for its own reason, not for grants earlier refusals left behind"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_policy_that_cannot_be_evaluated_never_admits() {
     let s = scope();

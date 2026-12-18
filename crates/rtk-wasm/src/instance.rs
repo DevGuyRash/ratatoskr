@@ -472,6 +472,21 @@ impl ExtensionInstance {
         input: InvocationInput,
     ) -> Result<(CompiledExtension, String, HostContext)> {
         let mut c = self.inner.control.lock().map_err(|_| Error::Host)?;
+        // This invocation's own grants are consumed here, before anything can refuse it: one
+        // that is refused leaves nothing behind to count against later invocations (§16.4).
+        let mut invocation_grants = Vec::new();
+        c.grants.retain(|_, g| {
+            if g.invocation == Some(scope.request)
+                && g.space == scope.space
+                && g.principal == scope.principal
+                && g.operation == scope.operation
+            {
+                invocation_grants.push(g.clone());
+                false
+            } else {
+                true
+            }
+        });
         if c.quiescing {
             return Err(Error::Quiescing);
         }
@@ -517,19 +532,6 @@ impl ExtensionInstance {
         let generation = c.generation;
         let state = c.state.clone();
         let state_version = c.state_version;
-        let mut invocation_grants = Vec::new();
-        c.grants.retain(|_, g| {
-            if g.invocation == Some(scope.request)
-                && g.space == scope.space
-                && g.principal == scope.principal
-                && g.operation == scope.operation
-            {
-                invocation_grants.push(g.clone());
-                false
-            } else {
-                true
-            }
-        });
         drop(c);
         let lease = InvocationLease {
             inner: self.inner.clone(),
