@@ -282,8 +282,12 @@ async fn one_notice(platform: Platform) {
     let notices = s.notices();
     assert_eq!(notices.len(), 1);
     let notice = notices[0].as_object().unwrap();
+    // Compare the field set: whether `Value` keeps wire order depends on serde_json's
+    // `preserve_order` feature, which workspace feature unification turns on.
+    let mut keys = notice.keys().map(String::as_str).collect::<Vec<_>>();
+    keys.sort_unstable();
     assert_eq!(
-        notice.keys().map(String::as_str).collect::<Vec<_>>(),
+        keys,
         ["count", "event", "locator", "space_alias"],
         "the closed schema, and nothing else"
     );
