@@ -527,6 +527,13 @@ async fn prepare_put(
     // The slot this put fills: a new handle, or the next generation of an active secret the
     // caller created in this space (§7.11 "rotate"). A rotation by import keeps its lineage
     // (R-CONT); a generated value is independent and starts its own (R-IND′).
+    // A rotation reads the active generation under the handle's write lock, held until its
+    // own record is written, so two rotations of one handle cannot both take the same
+    // generation.
+    let rotating = match input.rotates {
+        Some(handle) => Some(crate::secret_state::lock(handle).await),
+        None => None,
+    };
     let (slot, current) = match input.rotates {
         None => (
             Slot {
@@ -725,7 +732,10 @@ async fn prepare_put(
                 .saturating_add(rtk_types::DurationMs::from_mins(15)),
         ),
     };
-    let _write = crate::secret_state::lock(policy.handle).await;
+    let _write = match rotating {
+        Some(write) => write,
+        None => crate::secret_state::lock(policy.handle).await,
+    };
     let record = crate::secret_state::Record {
         space: request.space,
         creator: creator.clone(),
