@@ -238,16 +238,7 @@ impl Endpoint {
             let result = self.advance_join(client, flow).await;
             if let Err(error) = result {
                 let outcome = error.outcome();
-                if matches!(
-                    outcome,
-                    Outcome::DurablyQueued
-                        | Outcome::TargetUnavailable
-                        | Outcome::TimedOut
-                        | Outcome::Overloaded
-                        | Outcome::OutcomeUnknown { .. }
-                        | Outcome::PolicyInputStale
-                        | Outcome::CasConflict
-                ) {
+                if waits_for_retry(&error) {
                     tracing::debug!(%request, %outcome, "join waits for retry");
                 } else {
                     self.run_changed(move |ctx| {
@@ -437,6 +428,11 @@ impl Endpoint {
                                     "prepared-join-egress",
                                     invitation.statement.space.as_bytes(),
                                 )?,
+                                permission: space::journal_permission(
+                                    ctx,
+                                    &invitation,
+                                    &pending.consent,
+                                )?,
                                 invitation: invitation.clone(),
                                 key_package: pending.key_package,
                                 consent: pending.consent,
@@ -465,6 +461,24 @@ impl Endpoint {
         })
         .await
     }
+}
+
+/// Whether a step of a join exchange that failed leaves it pending, to be taken again at the next
+/// tick until the exchange lapses: the broker or the network was not there, an input has not
+/// arrived, or this endpoint's own storage or runtime failed, which says nothing about the
+/// exchange (it is not declined, and the other side is not told so). Any other outcome ends it.
+fn waits_for_retry(error: &crate::SdkError) -> bool {
+    !crate::receive::item_error(error)
+        || matches!(
+            error.outcome(),
+            Outcome::DurablyQueued
+                | Outcome::TargetUnavailable
+                | Outcome::TimedOut
+                | Outcome::Overloaded
+                | Outcome::OutcomeUnknown { .. }
+                | Outcome::PolicyInputStale
+                | Outcome::CasConflict
+        )
 }
 
 /// One owned polling task for an endpoint's durable exchanges. Dropping it stops that task;
@@ -510,5 +524,38 @@ impl JoinDriver {
     pub async fn close(mut self) {
         let _ = self.stop.send(true);
         while self.tasks.join_next().await.is_some() {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SdkError;
+
+    /// A join exchange ends for a verdict on it and waits through a fault of this endpoint's own
+    /// storage or runtime, which is no verdict: the next tick takes the step again.
+    #[test]
+    fn a_fault_of_this_endpoint_leaves_a_join_pending_and_a_verdict_ends_it() {
+        let waits = [
+            SdkError::Store(rtk_store::StoreError::Backend("medium".into())),
+            SdkError::Store(rtk_store::StoreError::Invalid(
+                "stored join-flow record does not decode".into(),
+            )),
+            SdkError::Mls(rtk_mls::Error::Storage(rtk_mls::KvError::Corrupt)),
+            SdkError::Failpoint("endpoint.apply_delivery".into()),
+            SdkError::Outcome(Outcome::TargetUnavailable),
+            SdkError::Outcome(Outcome::PolicyInputStale),
+        ];
+        for error in waits {
+            assert!(waits_for_retry(&error), "{error}");
+        }
+        let ends = [
+            SdkError::Outcome(Outcome::PolicyDenied),
+            SdkError::Outcome(Outcome::NotAdmitted),
+            SdkError::Outcome(Outcome::Malformed),
+        ];
+        for error in ends {
+            assert!(!waits_for_retry(&error), "{error}");
+        }
     }
 }

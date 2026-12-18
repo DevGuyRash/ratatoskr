@@ -155,6 +155,17 @@ pub enum AuthorityEvent {
     ControllerSetChange(SignedControllerStatement),
     /// A veto of a pending controller-set change.
     ControllerVeto(SignedControllerStatement),
+    /// A principal identity record that controller keys do not sign: a veto by one of the
+    /// principal's devices, its recovery signer or its identity authority, or a recovery or
+    /// re-issuance event that opens an objection window (§4.6, §12.9), as `rtk-identity`
+    /// encodes it.
+    IdentityRecord {
+        /// The principal.
+        principal: PrincipalId,
+        /// The record, in `rtk-identity`'s encoding.
+        #[serde(with = "serde_bytes")]
+        record: Vec<u8>,
+    },
     /// A burn: the burn-feed entry.
     Burn(BurnNotice),
     /// A device removal.
@@ -263,9 +274,9 @@ impl AuthorityEvent {
             AuthorityEvent::RequestForceClose { .. } => AuthorityCategory::RequestForceClose,
             AuthorityEvent::Revocation { .. } => AuthorityCategory::Revocation,
             AuthorityEvent::RoleDowngrade { .. } => AuthorityCategory::RoleDowngrade,
-            AuthorityEvent::ControllerSetChange(_) | AuthorityEvent::ControllerVeto(_) => {
-                AuthorityCategory::ControllerSet
-            }
+            AuthorityEvent::ControllerSetChange(_)
+            | AuthorityEvent::ControllerVeto(_)
+            | AuthorityEvent::IdentityRecord { .. } => AuthorityCategory::ControllerSet,
             AuthorityEvent::Burn(_) => AuthorityCategory::Burn,
             AuthorityEvent::DeviceRemoval { .. }
             | AuthorityEvent::CustodianKeyRevocation { .. } => AuthorityCategory::DeviceRemoval,
@@ -300,7 +311,8 @@ impl AuthorityEvent {
             }
             AuthorityEvent::DeviceRemoval { principal, .. }
             | AuthorityEvent::CustodianKeyRevocation { principal, .. }
-            | AuthorityEvent::ConsentFilterChange { principal, .. } => Scope::Principal(*principal),
+            | AuthorityEvent::ConsentFilterChange { principal, .. }
+            | AuthorityEvent::IdentityRecord { principal, .. } => Scope::Principal(*principal),
             AuthorityEvent::RoleDowngrade { space, .. }
             | AuthorityEvent::PolicyGeneration { space, .. }
             | AuthorityEvent::ConsentGeneration { space, .. }

@@ -205,8 +205,13 @@ fn classification(
     }))?)
 }
 fn checks(ctx: &Ctx<'_>, held: &crate::request::RequestRecord) -> Result<DeliveryChecks> {
-    let record = crate::space::load(ctx.tx, held.space)?;
-    let authority = crate::dispatch::revalidate(ctx, &record, held.message()).map(|_| ());
+    let record = ctx.tx.require(
+        crate::store::kind::SPACE,
+        held.space.as_bytes(),
+        "space record",
+    )?;
+    crate::receive::held(ctx.tx, held.message())?;
+    let authority = crate::dispatch::revalidated(ctx, &record, held.message())?.map(|_| ());
     let burn =
         crate::dispatch::retention_gate(ctx, held.message())?.map_err(|outcome| match outcome {
             Outcome::TargetBurned => Outcome::BurnedBeforeDelivery,
@@ -217,13 +222,17 @@ fn checks(ctx: &Ctx<'_>, held: &crate::request::RequestRecord) -> Result<Deliver
     {
         Err(Outcome::OutcomeUnknown { reason: None })
     } else {
-        classification(ctx, held).map_err(|e| e.outcome())
+        crate::receive::verdict(classification(ctx, held))?
     };
     Ok(DeliveryChecks {
         authority,
         burn,
         effect,
-        budget: crate::budget::check(ctx, &record, &held.header.statement).map_err(|e| e.outcome()),
+        budget: crate::receive::verdict(crate::budget::check(
+            ctx,
+            &record,
+            &held.header.statement,
+        ))?,
         consent: crate::consent::decide(
             ctx,
             rtk_proto::ConsentAction::Dispatch,
@@ -274,118 +283,76 @@ pub(crate) fn begin(ctx: &Ctx<'_>, message: MessageRef) -> Result<bool> {
     Ok(true)
 }
 pub(crate) fn flush_closures(ctx: &mut Ctx<'_>) -> Result<()> {
-    let keys = {
-        let mut statement = ctx.tx.raw().prepare(
-            "SELECT key FROM sdk_records WHERE kind='handling-close-pending' ORDER BY key",
-        )?;
-        statement
-            .query_map([], |row| row.get::<_, Vec<u8>>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    for key in keys {
-        ctx.tx.raw().execute_batch("SAVEPOINT handling_close")?;
-        let result = (|| -> Result<()> {
-            let Some((space, request, reason)) = ctx
-                .tx
-                .get::<(SpaceId, RequestId, Outcome)>("handling-close-pending", &key)?
-            else {
-                return Ok(());
-            };
-            let held = crate::request::require(ctx.tx, space, request)?;
-            if crate::request_lifecycle::load(ctx, &held)?.state()
-                != rtk_delivery::RequestState::Submitted
-            {
-                return ctx.tx.delete("handling-close-pending", &key);
-            }
-            let Some(claim) = held.claim.filter(|claim| claim.device == ctx.inner.device) else {
-                return Ok(());
-            };
-            crate::request_lifecycle::queue(
-                ctx,
-                space,
-                crate::request_lifecycle::Change::DeadLetter {
-                    request,
-                    generation: claim.generation,
-                    reason,
-                },
-            )?;
-            ctx.tx.delete("handling-close-pending", &key)
-        })();
-        match result {
-            Ok(()) => ctx.tx.raw().execute_batch("RELEASE handling_close")?,
-            Err(error) => {
-                ctx.tx
-                    .raw()
-                    .execute_batch("ROLLBACK TO handling_close; RELEASE handling_close")?;
-                tracing::info!(outcome = %error.outcome(), "recovered handling closure remains held");
-            }
+    ctx.recover_records("handling-close-pending", |ctx, key| {
+        let Some((space, request, reason)) = ctx
+            .tx
+            .get::<(SpaceId, RequestId, Outcome)>("handling-close-pending", key)?
+        else {
+            return Ok(());
+        };
+        let held = crate::request::require(ctx.tx, space, request)?;
+        if crate::request_lifecycle::load(ctx, &held)?.state()
+            != rtk_delivery::RequestState::Submitted
+        {
+            return ctx.tx.delete("handling-close-pending", key);
         }
-    }
-    Ok(())
+        let Some(claim) = held.claim.filter(|claim| claim.device == ctx.inner.device) else {
+            return Ok(());
+        };
+        crate::request_lifecycle::queue(
+            ctx,
+            space,
+            crate::request_lifecycle::Change::DeadLetter {
+                request,
+                generation: claim.generation,
+                reason,
+            },
+        )?;
+        ctx.tx.delete("handling-close-pending", key)
+    })
 }
 
 pub(crate) fn recover(ctx: &mut Ctx<'_>) -> Result<()> {
-    let keys = {
-        let mut statement = ctx
-            .tx
-            .raw()
-            .prepare("SELECT key FROM sdk_records WHERE kind='delivery-handling' ORDER BY key")?;
-        statement
-            .query_map([], |row| row.get::<_, Vec<u8>>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    for key in keys {
-        ctx.tx.raw().execute_batch("SAVEPOINT handling_recover")?;
-        let result = (|| -> Result<()> {
-            let Some(entry) = ctx.tx.get::<DeliveryEntry>(ROW, &key)? else {
-                return Ok(());
-            };
-            if entry.state() != DeliveryState::Handling {
-                return Ok(());
-            }
-            let message = entry.item().message;
-            let mut queue = queue(ctx, message)?;
-            let unknown = if let Some(request) = entry.item().request {
-                !crate::effect::unresolved_attempts(ctx, message.space, request)?.is_empty()
-            } else {
-                false
-            };
-            let reason = if unknown {
-                Outcome::OutcomeUnknown { reason: None }
-            } else {
-                Outcome::Failed
-            };
-            let decision = queue.failed(message, reason.clone(), ctx.now, ctx.rng)?;
-            if let Some(mut inbox) = crate::dispatch::inbox_entry(ctx.tx, message)? {
-                inbox.state = if matches!(decision, RetryDecision::RetryAt(_)) {
-                    crate::InboxState::Pending
-                } else {
-                    crate::InboxState::Held(Outcome::Failed)
-                };
-                crate::dispatch::store_entry(ctx.tx, &inbox)?;
-            }
-            save(ctx, &queue, message)?;
-            if !matches!(decision, RetryDecision::RetryAt(_))
-                && let Some(request) = entry.item().request
-            {
-                ctx.tx.put(
-                    "handling-close-pending",
-                    &crate::store::seq_key(message.space, message.seq),
-                    &(message.space, request, reason),
-                )?;
-            }
-            Ok(())
-        })();
-        match result {
-            Ok(()) => ctx.tx.raw().execute_batch("RELEASE handling_recover")?,
-            Err(error) => {
-                ctx.tx
-                    .raw()
-                    .execute_batch("ROLLBACK TO handling_recover; RELEASE handling_recover")?;
-                tracing::warn!(outcome = %error.outcome(), "stored handling row remains held");
-            }
+    ctx.recover_records(ROW, |ctx, key| {
+        let Some(entry) = ctx.tx.get::<DeliveryEntry>(ROW, key)? else {
+            return Ok(());
+        };
+        if entry.state() != DeliveryState::Handling {
+            return Ok(());
         }
-    }
+        let message = entry.item().message;
+        let mut queue = queue(ctx, message)?;
+        let unknown = if let Some(request) = entry.item().request {
+            !crate::effect::unresolved_attempts(ctx, message.space, request)?.is_empty()
+        } else {
+            false
+        };
+        let reason = if unknown {
+            Outcome::OutcomeUnknown { reason: None }
+        } else {
+            Outcome::Failed
+        };
+        let decision = queue.failed(message, reason.clone(), ctx.now, ctx.rng)?;
+        if let Some(mut inbox) = crate::dispatch::inbox_entry(ctx.tx, message)? {
+            inbox.state = if matches!(decision, RetryDecision::RetryAt(_)) {
+                crate::InboxState::Pending
+            } else {
+                crate::InboxState::Held(Outcome::Failed)
+            };
+            crate::dispatch::store_entry(ctx.tx, &inbox)?;
+        }
+        save(ctx, &queue, message)?;
+        if !matches!(decision, RetryDecision::RetryAt(_))
+            && let Some(request) = entry.item().request
+        {
+            ctx.tx.put(
+                "handling-close-pending",
+                &crate::store::seq_key(message.space, message.seq),
+                &(message.space, request, reason),
+            )?;
+        }
+        Ok(())
+    })?;
     flush_closures(ctx)
 }
 
@@ -417,7 +384,7 @@ impl Endpoint {
             if held.claim.is_none_or(|claim| {
                 claim.device != ctx.inner.device
                     || claim.generation != generation
-                    || claim.at.saturating_add(crate::CLAIM_LEASE) <= ctx.now
+                    || claim.expires() <= ctx.now
             }) {
                 return Err(Outcome::Fenced.into());
             }

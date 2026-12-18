@@ -138,9 +138,9 @@ fn wire_limits() -> rtk_codec::Limits {
 /// Services and signer are supervisor policy, never guest-provided fields. The
 /// daemon invokes this only AFTER sandbox setup, before giving this process any
 /// plaintext. The loop owns and joins every blocking invocation on every exit.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub async fn run_host_loop(
-    mut stream: rtk_ipc::AuthenticatedUnixStream,
+    mut stream: rtk_ipc::AuthenticatedStream,
     tokens: rtk_ipc::TokenRegistry,
     host: std::sync::Arc<dyn ExtensionHost>,
     signer: VerifyingKey,
@@ -338,7 +338,7 @@ pub async fn run_host_loop(
     }
     result.and(cleanup)
 }
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn unit(result: Result<()>) -> Response {
     match result {
         Ok(()) => Response::Ok,
@@ -346,7 +346,7 @@ fn unit(result: Result<()>) -> Response {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 async fn compile(
     host: &std::sync::Arc<dyn ExtensionHost>,
     package: ExtensionPackage,

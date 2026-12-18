@@ -47,10 +47,23 @@ impl Statement for MemberPosture {
 }
 pub(crate) fn current(
     tx: &Tx<'_>,
+    trust: &crate::TrustAnchors,
     device: DeviceId,
     now: Timestamp,
 ) -> Result<Option<MemberPosture>> {
     let value: Option<Signed<MemberPosture>> = tx.get(POSTURE, device.as_bytes())?;
+    if let Some(value) = &value {
+        let facts = crate::facts::load(tx, value.statement.principal)?
+            .ok_or_else(|| crate::store::corrupt("member posture signer"))?;
+        let root = crate::trust::root_in(tx, trust, facts.credential.statement.org)
+            .map_err(|_| crate::store::corrupt("member posture root"))?;
+        value
+            .verify(&root.key())
+            .map_err(|_| crate::store::corrupt("member posture"))?;
+        if value.statement.device != device {
+            return Err(crate::store::corrupt("member posture device"));
+        }
+    }
     Ok(value
         .map(|s| s.statement)
         .filter(|p| p.at <= now && now < p.expires))
@@ -58,6 +71,7 @@ pub(crate) fn current(
 pub(crate) fn floor(
     tx: &Tx<'_>,
     now: Timestamp,
+    trust: &crate::TrustAnchors,
     policy: &TemplatePolicy,
     principal: PrincipalId,
     device: DeviceId,
@@ -81,7 +95,7 @@ pub(crate) fn floor(
         .as_ref()
         .ok_or(SdkError::Outcome(Outcome::SeparationRequired))?;
     let posture =
-        current(tx, device, now)?.ok_or(SdkError::Outcome(Outcome::SeparationRequired))?;
+        current(tx, trust, device, now)?.ok_or(SdkError::Outcome(Outcome::SeparationRequired))?;
     if posture.principal != principal
         || posture.controllers.len() != set.keys().len()
         || posture
@@ -117,7 +131,7 @@ impl Endpoint {
             let value = &signed.statement;
             let facts = crate::facts::load(ctx.tx, value.principal)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-            signed.verify(&ctx.inner.trust.root(facts.credential.statement.org)?.key())?;
+            signed.verify(&crate::trust::root(ctx, facts.credential.statement.org)?.key())?;
             crate::facts::device_key(
                 ctx.tx,
                 ctx.now,
@@ -175,6 +189,7 @@ impl Endpoint {
             {
                 return Err(Outcome::PolicyDenied.into());
             }
+            current(ctx.tx, &ctx.inner.trust, value.device, ctx.now)?;
             if let Some(old) = ctx
                 .tx
                 .get::<Signed<MemberPosture>>(POSTURE, value.device.as_bytes())?
@@ -191,7 +206,10 @@ impl Endpoint {
     }
     /// Current signed declaration for an exact known device.
     pub async fn posture(&self, device: DeviceId) -> Result<Option<Signed<MemberPosture>>> {
-        self.run(move |ctx| ctx.tx.get(POSTURE, device.as_bytes()))
-            .await
+        self.run(move |ctx| {
+            current(ctx.tx, &ctx.inner.trust, device, ctx.now)?;
+            ctx.tx.get(POSTURE, device.as_bytes())
+        })
+        .await
     }
 }

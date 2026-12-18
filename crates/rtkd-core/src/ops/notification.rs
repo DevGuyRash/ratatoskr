@@ -1,35 +1,20 @@
+use super::message::queued;
 use super::*;
 
-/// The router assigns these operations to `message`; that module delegates them here.
-pub async fn dispatch(
+pub(super) async fn dispatch(
     operation: OperationId,
     request: Request,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
-    if request.operation() != operation {
-        return Err(Error::malformed("notification operation mismatch"));
-    }
-    let endpoint = context.endpoint()?;
-    dispatch_endpoint(operation, request, endpoint.endpoint(), &context.changes).await
-}
-
-/// The endpoint-owned notification operations used by the local API driver.
-async fn dispatch_endpoint(
-    operation: OperationId,
-    request: Request,
-    endpoint: &rtk_sdk::Endpoint,
-    changes: &tokio::sync::watch::Sender<u64>,
-) -> Result<Value> {
-    if request.operation() != operation {
-        return Err(Error::malformed("notification operation mismatch"));
-    }
+    let runtime = context.endpoint()?;
+    let endpoint = runtime.endpoint();
     match (operation, request) {
         (OperationId::SubscriptionRequest, Request::SubscriptionRequest(input)) => queued(
             operation,
             endpoint
                 .offer_subscription(input.space, input.thread, input.principal)
                 .await,
-            changes,
+            &context,
         ),
         (OperationId::ReputationInspect, Request::ReputationInspect(input)) => {
             let signals = endpoint
@@ -89,7 +74,7 @@ async fn dispatch_endpoint(
                             .await
                     }
                 },
-                changes,
+                &context,
             )
         }
         (OperationId::NoticeList, Request::NoticeList(input)) => {
@@ -115,16 +100,8 @@ async fn dispatch_endpoint(
             endpoint
                 .respond_reputation_evidence(input.evidence, input.response)
                 .await,
-            changes,
+            &context,
         ),
         _ => Err(Error::malformed("notification operation mismatch")),
     }
-}
-
-fn queued(
-    operation: OperationId,
-    result: rtk_sdk::Result<rtk_sdk::OutboxId>,
-    changes: &tokio::sync::watch::Sender<u64>,
-) -> Result<Value> {
-    super::message::queued_changes(operation, result, changes)
 }

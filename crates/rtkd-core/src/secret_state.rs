@@ -1,7 +1,7 @@
 //! Durable, value-free creator authority for §7.11. The policy issuer seed is HPKE-wrapped to
 //! a key-store key; provider values and the custodian's private keys never enter this store.
 use crate::{Error, Result};
-use rtk_crypto::{HpkeEnvelope, KeyStore, OsRng, X25519Secret};
+use rtk_crypto::{FileKeyStore, HpkeEnvelope, KeyStore, OsRng, X25519Secret};
 use rtk_custodian::protocol::{CreatorContext, GrantFacts};
 use rtk_proto::{CeremonyConfirmation, Proposal, SecretEnvelope, SecretPayload, Signed};
 use rtk_secrets::policy::{PolicyCredential, UsePolicy};
@@ -63,15 +63,26 @@ pub(crate) struct Record {
     pub revealed_at: Option<rtk_types::Seq>,
 }
 
+const RECORDS: &str = "secret-policies";
+/// Rotations awaiting their activation (§7.11 "rotate"): the active generation's record stays
+/// in place until the next one activates.
+const ROTATIONS: &str = "secret-rotations";
+
 pub(crate) fn load(state: &Path, handle: SecretHandleId) -> Result<Record> {
-    let path = state.join("secret-policies").join(format!("{handle}.rce"));
-    let bytes = std::fs::read(path).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            Error::refused(Outcome::NotFound, "secret policy authority")
-        } else {
-            Error::Io(error)
-        }
-    })?;
+    load_from(state, RECORDS, handle)?
+        .ok_or_else(|| Error::refused(Outcome::NotFound, "secret policy authority"))
+}
+/// The rotation of `handle` that waits for its activation, if any.
+pub(crate) fn load_rotation(state: &Path, handle: SecretHandleId) -> Result<Option<Record>> {
+    load_from(state, ROTATIONS, handle)
+}
+fn load_from(state: &Path, directory: &str, handle: SecretHandleId) -> Result<Option<Record>> {
+    let path = state.join(directory).join(format!("{handle}.rce"));
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(Error::Io(error)),
+    };
     rtk_codec::from_slice_with_limits(
         &bytes,
         rtk_codec::Limits {
@@ -80,10 +91,62 @@ pub(crate) fn load(state: &Path, handle: SecretHandleId) -> Result<Record> {
             max_seq_len: 65536,
         },
     )
+    .map(Some)
     .map_err(|_| Error::malformed("secret policy authority"))
 }
 pub(crate) fn save(state: &Path, record: &Record) -> Result<()> {
-    let directory = state.join("secret-policies");
+    save_in(state, RECORDS, record)
+}
+pub(crate) fn save_rotation(state: &Path, record: &Record) -> Result<()> {
+    save_in(state, ROTATIONS, record)
+}
+/// Drop a rotation once its generation is the active record.
+pub(crate) fn remove_rotation(state: &Path, handle: SecretHandleId) -> Result<()> {
+    let directory = state.join(ROTATIONS);
+    match std::fs::remove_file(directory.join(format!("{handle}.rce"))) {
+        Ok(()) => Ok(rtk_crypto::private_fs::sync_directory(directory)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+/// The first active record, then rotation, that `matches`. Only `<handle>.rce` files are
+/// records; another file beside them is not one.
+pub(crate) fn find(state: &Path, matches: impl Fn(&Record) -> bool) -> Result<Option<Record>> {
+    for directory in [RECORDS, ROTATIONS] {
+        let entries = match std::fs::read_dir(state.join(directory)) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        for (index, entry) in entries.enumerate() {
+            if index >= 4096 {
+                return Err(Error::refused(
+                    Outcome::Overloaded,
+                    "secret proposal inventory",
+                ));
+            }
+            let path = entry?.path();
+            if path.extension().is_none_or(|extension| extension != "rce") {
+                continue;
+            }
+            let Some(handle) = path
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.parse::<SecretHandleId>().ok())
+            else {
+                continue;
+            };
+            if let Some(record) = load_from(state, directory, handle)?
+                && matches(&record)
+            {
+                return Ok(Some(record));
+            }
+        }
+    }
+    Ok(None)
+}
+fn save_in(state: &Path, directory: &str, record: &Record) -> Result<()> {
+    let directory = state.join(directory);
     rtk_ipc::ensure_secure_socket_dir(&directory)?;
     let bytes = rtk_codec::to_vec(record).map_err(super::custody::domain)?;
     let mut file = tempfile::NamedTempFile::new_in(&directory)?;
@@ -91,44 +154,54 @@ pub(crate) fn save(state: &Path, record: &Record) -> Result<()> {
     file.as_file().sync_all()?;
     file.persist(directory.join(format!("{}.rce", record.policy.handle)))
         .map_err(|error| Error::Io(error.error))?;
-    std::fs::File::open(directory)?.sync_all()?;
+    rtk_crypto::private_fs::sync_directory(directory)?;
     Ok(())
 }
-/// The policy-issuer key store holds an exclusive lock while open: uses running at once in this
-/// process take turns opening it, rather than finding it in use.
-static AUTHORITY: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-pub(crate) fn wrap(state: &Path, handle: SecretHandleId, seed: &[u8; 32]) -> Result<HpkeEnvelope> {
-    let _authority = AUTHORITY
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let keys = super::custody::key_store(&state.join("secret-authority"))?;
-    let key = match keys.agreement_key(WRAP).map_err(super::custody::domain)? {
-        Some(key) => key,
-        None => {
-            let key = X25519Secret::generate(&mut OsRng);
-            keys.put_agreement_key(WRAP, &key)
-                .map_err(super::custody::domain)?;
-            key
-        }
-    };
-    rtk_crypto::hpke_seal(&key.public_key(), INFO, handle.as_bytes(), seed)
-        .map_err(super::custody::domain)
-}
-pub(crate) fn credential(
-    state: &Path,
-    record: &Record,
-    holder: [u8; 32],
-    now: Timestamp,
-) -> Result<Vec<u8>> {
-    let _authority = AUTHORITY
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let keys = super::custody::key_store(&state.join("secret-authority"))?;
-    let key = keys
+pub(crate) fn open_keys(path: &Path, create: bool) -> Result<Arc<FileKeyStore>> {
+    if !create
+        && (!path.join("keys.rce").try_exists()? || !path.join("machine.key").try_exists()?)
+    {
+        return Err(Error::refused(Outcome::NotFound, "secret policy issuer"));
+    }
+    let keys = super::custody::key_store(path)?;
+    if keys
         .agreement_key(WRAP)
         .map_err(super::custody::domain)?
-        .ok_or_else(|| Error::refused(Outcome::NotFound, "secret policy issuer"))?;
+        .is_none()
+    {
+        if !create {
+            return Err(Error::refused(Outcome::NotFound, "secret policy issuer"));
+        }
+        keys.put_agreement_key(WRAP, &X25519Secret::generate(&mut OsRng))
+            .map_err(super::custody::domain)?;
+    }
+    Ok(keys)
+}
+
+fn wrapping_key(keys: &FileKeyStore) -> Result<X25519Secret> {
+    keys.agreement_key(WRAP)
+        .map_err(super::custody::domain)?
+        .ok_or_else(|| Error::refused(Outcome::NotFound, "secret policy issuer"))
+}
+
+pub(crate) fn wrap(
+    keys: &FileKeyStore,
+    handle: SecretHandleId,
+    seed: &[u8; 32],
+) -> Result<HpkeEnvelope> {
+    rtk_crypto::hpke_seal(
+        &wrapping_key(keys)?.public_key(),
+        INFO,
+        handle.as_bytes(),
+        seed,
+    )
+    .map_err(super::custody::domain)
+}
+
+/// The creator's per-secret policy issuer, opened from its wrapped seed and checked against the
+/// capability root its custodian verifies policies under.
+pub(crate) fn issuer(keys: &FileKeyStore, record: &Record) -> Result<rtk_policy::CapabilityIssuer> {
+    let key = wrapping_key(keys)?;
     let seed = rtk_crypto::hpke_open(&key, INFO, record.policy.handle.as_bytes(), &record.issuer)
         .map_err(super::custody::domain)?;
     let bytes: &[u8; 32] = seed
@@ -142,6 +215,15 @@ pub(crate) fn credential(
             "secret policy issuer binding",
         ));
     }
+    Ok(issuer)
+}
+pub(crate) fn credential(
+    keys: &FileKeyStore,
+    record: &Record,
+    holder: [u8; 32],
+    now: Timestamp,
+) -> Result<Vec<u8>> {
+    let issuer = issuer(keys, record)?;
     let credential = PolicyCredential::mint(
         record.policy.clone(),
         &issuer,
@@ -155,4 +237,66 @@ pub(crate) fn credential(
     )
     .map_err(super::custody::domain)?;
     Ok(credential.token().to_bytes())
+}
+/// The creator-signed policy bundle a new secret is sealed under: the policy and its token,
+/// valid until the policy expires (§7.11 "use policy").
+pub(crate) fn policy_bundle(
+    keys: &FileKeyStore,
+    record: &Record,
+    now: Timestamp,
+) -> Result<Vec<u8>> {
+    let issuer = issuer(keys, record)?;
+    let mut holder = [0u8; 32];
+    rand_core::RngCore::fill_bytes(&mut OsRng, &mut holder);
+    let credential = PolicyCredential::mint(
+        record.policy.clone(),
+        &issuer,
+        holder,
+        now,
+        record.policy.expires,
+        &mut OsRng,
+    )
+    .map_err(super::custody::domain)?;
+    rtk_custodian::PolicyBundle {
+        policy: record.policy.clone(),
+        root: None,
+        relays: Vec::new(),
+        token: credential.token().to_bytes(),
+        grant: None,
+    }
+    .encode()
+    .map_err(super::custody::domain)
+}
+/// The public part of a generated value, kept for `secret.get` (§7.11 "generate": only the
+/// public part leaves the custodian). Stored beside, never inside, the policy records.
+/// `None` removes a previous generation's.
+pub(crate) fn save_public(
+    state: &Path,
+    handle: SecretHandleId,
+    public: Option<&[u8]>,
+) -> Result<()> {
+    let directory = state.join("secret-public");
+    let Some(public) = public else {
+        return match std::fs::remove_file(directory.join(format!("{handle}.pub"))) {
+            Ok(()) => Ok(rtk_crypto::private_fs::sync_directory(directory)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        };
+    };
+    rtk_ipc::ensure_secure_socket_dir(&directory)?;
+    let mut file = tempfile::NamedTempFile::new_in(&directory)?;
+    file.write_all(public)?;
+    file.as_file().sync_all()?;
+    file.persist(directory.join(format!("{handle}.pub")))
+        .map_err(|error| Error::Io(error.error))?;
+    rtk_crypto::private_fs::sync_directory(directory)?;
+    Ok(())
+}
+pub(crate) fn load_public(state: &Path, handle: SecretHandleId) -> Result<Option<Vec<u8>>> {
+    match std::fs::read(state.join("secret-public").join(format!("{handle}.pub"))) {
+        Ok(bytes) if bytes.len() <= 4096 => Ok(Some(bytes)),
+        Ok(_) => Err(Error::malformed("secret public part")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }

@@ -2036,7 +2036,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.daemon.start/3:request",
+      "$id": "urn:ratatoskr:cli.json.daemon.start/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Request a daemon role transition through its supervisor.",
@@ -2088,7 +2088,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.daemon.stop/3:request",
+      "$id": "urn:ratatoskr:cli.json.daemon.stop/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Request a daemon role transition through its supervisor.",
@@ -2108,14 +2108,14 @@
   },
   {
     "name": "daemon_status",
-    "description": "Read daemon roles and earned platform classes.",
+    "description": "Read daemon roles, earned platform classes and any delivery the broker client holds.",
     "inputSchema": {
       "$defs": {
         "Empty": {
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.daemon.status/3:request",
+      "$id": "urn:ratatoskr:cli.json.daemon.status/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object"
     },
@@ -2136,10 +2136,28 @@
           ],
           "type": "string"
         },
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
+        },
         "RunRequest": {
           "additionalProperties": false,
           "description": "Launch a scoped agent with per-process handle mounts; never inline credentials.",
           "properties": {
+            "budget": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Rce"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The monetary ledger a provider adapter's calls reserve their defensible maximum\nagainst before the call, and settle on with the provider's usage (§14.3)."
+            },
             "command": {
               "items": {
                 "type": "string"
@@ -2189,11 +2207,22 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.run/3:request",
+      "$id": "urn:ratatoskr:cli.json.run/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Launch a scoped agent with per-process handle mounts; never inline credentials.",
       "properties": {
+        "budget": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Rce"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The monetary ledger a provider adapter's calls reserve their defensible maximum\nagainst before the call, and settle on with the provider's usage (§14.3)."
+        },
         "command": {
           "items": {
             "type": "string"
@@ -4790,34 +4819,41 @@
   },
   {
     "name": "dm",
-    "description": "Open a direct space with contact consent.",
+    "description": "Open a direct space with contact consent using a target or a linked bridged pair.",
     "inputSchema": {
       "$defs": {
         "DmRequest": {
-          "additionalProperties": false,
-          "description": "Open or create a direct space, optionally replacing a bridged conversation without copying history.",
-          "properties": {
-            "from_bridged": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/SpaceId"
+          "anyOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "new": {
+                  "default": false,
+                  "type": "boolean"
                 },
-                {
-                  "type": "null"
+                "target": {
+                  "$ref": "#/$defs/PrincipalTarget"
                 }
-              ]
+              },
+              "required": [
+                "target"
+              ],
+              "type": "object"
             },
-            "new": {
-              "default": false,
-              "type": "boolean"
-            },
-            "target": {
-              "$ref": "#/$defs/PrincipalTarget"
+            {
+              "additionalProperties": false,
+              "properties": {
+                "from_bridged": {
+                  "$ref": "#/$defs/SpaceId"
+                }
+              },
+              "required": [
+                "from_bridged"
+              ],
+              "type": "object"
             }
-          },
-          "required": [
-            "target"
           ],
+          "description": "A direct target, or a source whose authenticated pair lock determines the peer (§6.11).",
           "type": "object"
         },
         "PrincipalId": {
@@ -4867,32 +4903,39 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.dm/3:request",
+      "$id": "urn:ratatoskr:cli.json.dm/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "additionalProperties": false,
-      "description": "Open or create a direct space, optionally replacing a bridged conversation without copying history.",
-      "properties": {
-        "from_bridged": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/SpaceId"
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "new": {
+              "default": false,
+              "type": "boolean"
             },
-            {
-              "type": "null"
+            "target": {
+              "$ref": "#/$defs/PrincipalTarget"
             }
-          ]
+          },
+          "required": [
+            "target"
+          ],
+          "type": "object"
         },
-        "new": {
-          "default": false,
-          "type": "boolean"
-        },
-        "target": {
-          "$ref": "#/$defs/PrincipalTarget"
+        {
+          "additionalProperties": false,
+          "properties": {
+            "from_bridged": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "from_bridged"
+          ],
+          "type": "object"
         }
-      },
-      "required": [
-        "target"
       ],
+      "description": "A direct target, or a source whose authenticated pair lock determines the peer (§6.11).",
       "type": "object"
     },
     "annotations": {
@@ -9635,7 +9678,7 @@
   },
   {
     "name": "confirm",
-    "description": "Verify a signed ceremony confirmation on an authenticated ceremony path.",
+    "description": "Verify a signed ceremony confirmation on an authenticated ceremony path and carry out the confirmed decision.",
     "inputSchema": {
       "$defs": {
         "ConfirmRequest": {
@@ -9681,7 +9724,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.confirm/3:request",
+      "$id": "urn:ratatoskr:cli.json.confirm/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Submit a signed confirmation. The daemon verifies channel and signature, never a boolean flag.",
@@ -11157,6 +11200,17 @@
             "mode": {
               "$ref": "#/$defs/RetrievalMode"
             },
+            "passphrase_transfer": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TransferId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Caller-private passphrase handoff for L2: the inner factor of the box, never a URL query\nor a JSON value. It never leaves the caller's staging namespace and this endpoint."
+            },
             "rights": {
               "items": {
                 "$ref": "#/$defs/Right"
@@ -11175,6 +11229,16 @@
             },
             "space": {
               "$ref": "#/$defs/SpaceId"
+            },
+            "uses": {
+              "description": "How many deposits a drop box (`verb = post`) takes: its quota (§13.5).",
+              "format": "uint32",
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
             },
             "verb": {
               "$ref": "#/$defs/LinkVerb"
@@ -12021,8 +12085,95 @@
             }
           ]
         },
+        "SecretExchangeInput": {
+          "additionalProperties": false,
+          "description": "The OAuth 2.0 authorization-code redemption an `exchange` performs (RFC 6749 §4.1.3).",
+          "properties": {
+            "client_id": {
+              "description": "The OAuth client identifier.",
+              "type": "string"
+            },
+            "redirect_uri": {
+              "description": "The redirect URI the code was issued for.",
+              "type": "string"
+            },
+            "token_url": {
+              "description": "The issuer's token endpoint: an exact HTTPS URL the custodian's network policy admits.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "token_url",
+            "client_id",
+            "redirect_uri"
+          ],
+          "type": "object"
+        },
+        "SecretGenerateInput": {
+          "description": "What `generate` creates inside the custodian (§7.11 \"generate\").",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "description": "An Ed25519 signing key (kind `signing-key` or `ssh-key`); its public key is exported.",
+              "properties": {
+                "kind": {
+                  "const": "ed25519-signing-key",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "A random token of `bytes` random bytes (16 to 64), hex-encoded inside the custodian\n(kind `token`, `password` or `opaque`).",
+              "properties": {
+                "bytes": {
+                  "format": "uint8",
+                  "maximum": 255,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "kind": {
+                  "const": "token",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "bytes"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "A random 32-byte MAC key (kind `mac-key`).",
+              "properties": {
+                "kind": {
+                  "const": "mac-key",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "SecretHandleId": {
           "pattern": "^secret:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "SecretInputSource": {
+          "description": "Where the creator read an imported value. No file name or content travels on this API.",
+          "enum": [
+            "stdin",
+            "terminal",
+            "file"
+          ],
           "type": "string"
         },
         "SecretKind": {
@@ -12288,8 +12439,44 @@
           "additionalProperties": false,
           "description": "Prepare direct custodian ingestion using the canonical metadata; the API cannot carry a value.",
           "properties": {
+            "exchange": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SecretExchangeInput"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "With `origin: exchange`, the issuer the custodian redeems an authorization code at\n(§7.11 \"exchange\", §10.6). The code itself, followed by a line feed and the PKCE code\nverifier when the authorization used one, is the value the CLI streams to the custodian:\nit never passes through the endpoint."
+            },
+            "generate": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SecretGenerateInput"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "With `origin: generate`, what the custodian creates; nothing but its public part ever\nleaves it (§7.11 \"generate\"). No value is uploaded, so `value_len` is 0."
+            },
             "metadata": {
               "$ref": "#/$defs/SecretMetadataInput"
+            },
+            "rotates": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SecretHandleId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Rotate this handle (§7.11 \"rotate\"): the new value takes the same handle ID under the\nnext policy generation, and custodians use the newest generation they hold. Use counts\nstart afresh; an imported value keeps the lineage and its spent bits, a generated one\nstarts an independent lineage."
+            },
+            "source": {
+              "$ref": "#/$defs/SecretInputSource"
             }
           },
           "required": [
@@ -12742,6 +12929,13 @@
         "VeiledUseInput": {
           "additionalProperties": false,
           "properties": {
+            "alphabet_bits": {
+              "description": "The declared alphabet of each release: 2^bits symbols, of which `sealed` and the error\nsymbol are two; every release is charged this many bits (§7.11 C1, CI-5).",
+              "format": "uint8",
+              "maximum": 16,
+              "minimum": 2,
+              "type": "integer"
+            },
             "arguments": {
               "description": "Exact permitted argument vector, including order.",
               "items": {
@@ -12760,7 +12954,8 @@
           "required": [
             "form",
             "executable_digest",
-            "arguments"
+            "arguments",
+            "alphabet_bits"
           ],
           "type": "object"
         },
@@ -15143,6 +15338,76 @@
     }
   },
   {
+    "name": "identity_veto",
+    "description": "Veto a pending controller change or recovery event as a device of the principal, or with its recovery signer's veto signed on a native client.",
+    "inputSchema": {
+      "$defs": {
+        "IdentityVetoRequest": {
+          "additionalProperties": false,
+          "description": "Veto a pending controller change or open recovery event of this principal (§4.6, §12.9).",
+          "properties": {
+            "proposal": {
+              "$ref": "#/$defs/ProposalId"
+            },
+            "recovery": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Rce"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Canonical RCE artifact: Signed<RecoveryControllerVeto>. Verified against the principal's recovery signer by the executor."
+            }
+          },
+          "required": [
+            "proposal"
+          ],
+          "type": "object"
+        },
+        "ProposalId": {
+          "pattern": "^proposal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.identity.veto/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Veto a pending controller change or open recovery event of this principal (§4.6, §12.9).",
+      "properties": {
+        "proposal": {
+          "$ref": "#/$defs/ProposalId"
+        },
+        "recovery": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Rce"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Canonical RCE artifact: Signed<RecoveryControllerVeto>. Verified against the principal's recovery signer by the executor."
+        }
+      },
+      "required": [
+        "proposal"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
     "name": "link_create",
     "description": "Create a declared link with an explicit level, verb and expiry.",
     "inputSchema": {
@@ -15190,6 +15455,17 @@
             "mode": {
               "$ref": "#/$defs/RetrievalMode"
             },
+            "passphrase_transfer": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TransferId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Caller-private passphrase handoff for L2: the inner factor of the box, never a URL query\nor a JSON value. It never leaves the caller's staging namespace and this endpoint."
+            },
             "rights": {
               "items": {
                 "$ref": "#/$defs/Right"
@@ -15208,6 +15484,16 @@
             },
             "space": {
               "$ref": "#/$defs/SpaceId"
+            },
+            "uses": {
+              "description": "How many deposits a drop box (`verb = post`) takes: its quota (§13.5).",
+              "format": "uint32",
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
             },
             "verb": {
               "$ref": "#/$defs/LinkVerb"
@@ -15329,9 +15615,14 @@
           "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
+        },
+        "TransferId": {
+          "description": "Caller-owned staging transfer, distinct from a message request's idempotency key.",
+          "pattern": "^[0-9a-f]{32}$",
+          "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.create/2:request",
+      "$id": "urn:ratatoskr:cli.json.link.create/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Create an authorized link; secrets and generated credentials are delivered separately.",
@@ -15371,6 +15662,17 @@
         "mode": {
           "$ref": "#/$defs/RetrievalMode"
         },
+        "passphrase_transfer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TransferId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Caller-private passphrase handoff for L2: the inner factor of the box, never a URL query\nor a JSON value. It never leaves the caller's staging namespace and this endpoint."
+        },
         "rights": {
           "items": {
             "$ref": "#/$defs/Right"
@@ -15389,6 +15691,16 @@
         },
         "space": {
           "$ref": "#/$defs/SpaceId"
+        },
+        "uses": {
+          "description": "How many deposits a drop box (`verb = post`) takes: its quota (§13.5).",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "verb": {
           "$ref": "#/$defs/LinkVerb"
@@ -15432,7 +15744,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.get/2:request",
+      "$id": "urn:ratatoskr:cli.json.link.get/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Address a link by its public non-credential ID.",
@@ -15492,7 +15804,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.list/2:request",
+      "$id": "urn:ratatoskr:cli.json.link.list/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -15553,8 +15865,30 @@
               ],
               "description": "Canonical RCE artifact: CapabilityRef. Signatures and authority are verified by the executor."
             },
+            "credential_transfer": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TransferId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Caller-private handoff of the link's holder factor (its URL with the key in the\nfragment), for a link this endpoint did not create."
+            },
             "link": {
               "$ref": "#/$defs/LinkId"
+            },
+            "passphrase_transfer": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TransferId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Caller-private passphrase handoff for an L2 box."
             }
           },
           "required": [
@@ -15568,9 +15902,14 @@
           "maxLength": 5592408,
           "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
           "type": "string"
+        },
+        "TransferId": {
+          "description": "Caller-owned staging transfer, distinct from a message request's idempotency key.",
+          "pattern": "^[0-9a-f]{32}$",
+          "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.open/2:request",
+      "$id": "urn:ratatoskr:cli.json.link.open/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Open by public ID with an existing local grant reference, never a credential in a URL.",
@@ -15586,8 +15925,30 @@
           ],
           "description": "Canonical RCE artifact: CapabilityRef. Signatures and authority are verified by the executor."
         },
+        "credential_transfer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TransferId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Caller-private handoff of the link's holder factor (its URL with the key in the\nfragment), for a link this endpoint did not create."
+        },
         "link": {
           "$ref": "#/$defs/LinkId"
+        },
+        "passphrase_transfer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TransferId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Caller-private passphrase handoff for an L2 box."
         }
       },
       "required": [
@@ -15623,8 +15984,30 @@
               ],
               "description": "Canonical RCE artifact: CapabilityRef. Signatures and authority are verified by the executor."
             },
+            "credential_transfer": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TransferId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Caller-private handoff of the link's holder factor (its URL with the key in the\nfragment), for a link this endpoint did not create."
+            },
             "link": {
               "$ref": "#/$defs/LinkId"
+            },
+            "passphrase_transfer": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TransferId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Caller-private passphrase handoff for an L2 box."
             }
           },
           "required": [
@@ -15638,9 +16021,14 @@
           "maxLength": 5592408,
           "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
           "type": "string"
+        },
+        "TransferId": {
+          "description": "Caller-owned staging transfer, distinct from a message request's idempotency key.",
+          "pattern": "^[0-9a-f]{32}$",
+          "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.redeem/2:request",
+      "$id": "urn:ratatoskr:cli.json.link.redeem/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Open by public ID with an existing local grant reference, never a credential in a URL.",
@@ -15656,8 +16044,30 @@
           ],
           "description": "Canonical RCE artifact: CapabilityRef. Signatures and authority are verified by the executor."
         },
+        "credential_transfer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TransferId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Caller-private handoff of the link's holder factor (its URL with the key in the\nfragment), for a link this endpoint did not create."
+        },
         "link": {
           "$ref": "#/$defs/LinkId"
+        },
+        "passphrase_transfer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TransferId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Caller-private passphrase handoff for an L2 box."
         }
       },
       "required": [
@@ -15688,11 +16098,33 @@
               "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
               "type": "string"
             },
+            "credential_transfer": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TransferId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Caller-private handoff of the drop box's URL with its key fragment, for a box this\nendpoint has not opened yet."
+            },
             "idempotency_key": {
               "$ref": "#/$defs/RequestId"
             },
             "link": {
               "$ref": "#/$defs/LinkId"
+            },
+            "passphrase_transfer": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TransferId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Caller-private passphrase handoff for an L2 drop box."
             }
           },
           "required": [
@@ -15705,9 +16137,14 @@
         "RequestId": {
           "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
+        },
+        "TransferId": {
+          "description": "Caller-owned staging transfer, distinct from a message request's idempotency key.",
+          "pattern": "^[0-9a-f]{32}$",
+          "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.post/2:request",
+      "$id": "urn:ratatoskr:cli.json.link.post/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Deposit ciphertext in a drop box with scoped send idempotency.",
@@ -15718,11 +16155,33 @@
           "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
           "type": "string"
         },
+        "credential_transfer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TransferId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Caller-private handoff of the drop box's URL with its key fragment, for a box this\nendpoint has not opened yet."
+        },
         "idempotency_key": {
           "$ref": "#/$defs/RequestId"
         },
         "link": {
           "$ref": "#/$defs/LinkId"
+        },
+        "passphrase_transfer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TransferId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Caller-private passphrase handoff for an L2 drop box."
         }
       },
       "required": [
@@ -15914,6 +16373,17 @@
                   "type": "null"
                 }
               ]
+            },
+            "passphrase_transfer": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TransferId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Caller-private passphrase handoff: with it the paste is an L2 link."
             }
           },
           "required": [
@@ -15949,7 +16419,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.paste/3:request",
+      "$id": "urn:ratatoskr:cli.json.paste/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "An authenticated paste built from a transient space and snapshot link.",
@@ -15972,6 +16442,17 @@
               "type": "null"
             }
           ]
+        },
+        "passphrase_transfer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TransferId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Caller-private passphrase handoff: with it the paste is an L2 link."
         }
       },
       "required": [
@@ -16078,7 +16559,7 @@
   },
   {
     "name": "locator_resolve",
-    "description": "Resolve a locator with uniform not-visible for private or unknown targets.",
+    "description": "Open the message, thread or space a locator names, with uniform not-visible for private or unknown targets.",
     "inputSchema": {
       "$defs": {
         "LocatorResolveRequest": {
@@ -16103,7 +16584,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.locator.resolve/2:request",
+      "$id": "urn:ratatoskr:cli.json.locator.resolve/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Resolve uniformly; unknown or invisible targets both return not-visible.",
@@ -16470,7 +16951,7 @@
   },
   {
     "name": "secret_put",
-    "description": "Prepare metadata-only ingestion; stream the value directly to the custodian.",
+    "description": "Prepare metadata-only ingestion and stream the value directly to the custodian, or have the custodian generate it.",
     "inputSchema": {
       "$defs": {
         "BoundUseInput": {
@@ -16871,8 +17352,95 @@
             }
           ]
         },
+        "SecretExchangeInput": {
+          "additionalProperties": false,
+          "description": "The OAuth 2.0 authorization-code redemption an `exchange` performs (RFC 6749 §4.1.3).",
+          "properties": {
+            "client_id": {
+              "description": "The OAuth client identifier.",
+              "type": "string"
+            },
+            "redirect_uri": {
+              "description": "The redirect URI the code was issued for.",
+              "type": "string"
+            },
+            "token_url": {
+              "description": "The issuer's token endpoint: an exact HTTPS URL the custodian's network policy admits.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "token_url",
+            "client_id",
+            "redirect_uri"
+          ],
+          "type": "object"
+        },
+        "SecretGenerateInput": {
+          "description": "What `generate` creates inside the custodian (§7.11 \"generate\").",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "description": "An Ed25519 signing key (kind `signing-key` or `ssh-key`); its public key is exported.",
+              "properties": {
+                "kind": {
+                  "const": "ed25519-signing-key",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "A random token of `bytes` random bytes (16 to 64), hex-encoded inside the custodian\n(kind `token`, `password` or `opaque`).",
+              "properties": {
+                "bytes": {
+                  "format": "uint8",
+                  "maximum": 255,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "kind": {
+                  "const": "token",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "bytes"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "A random 32-byte MAC key (kind `mac-key`).",
+              "properties": {
+                "kind": {
+                  "const": "mac-key",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "SecretHandleId": {
           "pattern": "^secret:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "SecretInputSource": {
+          "description": "Where the creator read an imported value. No file name or content travels on this API.",
+          "enum": [
+            "stdin",
+            "terminal",
+            "file"
+          ],
           "type": "string"
         },
         "SecretKind": {
@@ -17138,8 +17706,44 @@
           "additionalProperties": false,
           "description": "Prepare direct custodian ingestion using the canonical metadata; the API cannot carry a value.",
           "properties": {
+            "exchange": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SecretExchangeInput"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "With `origin: exchange`, the issuer the custodian redeems an authorization code at\n(§7.11 \"exchange\", §10.6). The code itself, followed by a line feed and the PKCE code\nverifier when the authorization used one, is the value the CLI streams to the custodian:\nit never passes through the endpoint."
+            },
+            "generate": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SecretGenerateInput"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "With `origin: generate`, what the custodian creates; nothing but its public part ever\nleaves it (§7.11 \"generate\"). No value is uploaded, so `value_len` is 0."
+            },
             "metadata": {
               "$ref": "#/$defs/SecretMetadataInput"
+            },
+            "rotates": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SecretHandleId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Rotate this handle (§7.11 \"rotate\"): the new value takes the same handle ID under the\nnext policy generation, and custodians use the newest generation they hold. Use counts\nstart afresh; an imported value keeps the lineage and its spent bits, a generated one\nstarts an independent lineage."
+            },
+            "source": {
+              "$ref": "#/$defs/SecretInputSource"
             }
           },
           "required": [
@@ -17238,6 +17842,13 @@
         "VeiledUseInput": {
           "additionalProperties": false,
           "properties": {
+            "alphabet_bits": {
+              "description": "The declared alphabet of each release: 2^bits symbols, of which `sealed` and the error\nsymbol are two; every release is charged this many bits (§7.11 C1, CI-5).",
+              "format": "uint8",
+              "maximum": 16,
+              "minimum": 2,
+              "type": "integer"
+            },
             "arguments": {
               "description": "Exact permitted argument vector, including order.",
               "items": {
@@ -17256,18 +17867,55 @@
           "required": [
             "form",
             "executable_digest",
-            "arguments"
+            "arguments",
+            "alphabet_bits"
           ],
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.put/7:request",
+      "$id": "urn:ratatoskr:cli.json.secret.put/9:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Prepare direct custodian ingestion using the canonical metadata; the API cannot carry a value.",
       "properties": {
+        "exchange": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SecretExchangeInput"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "With `origin: exchange`, the issuer the custodian redeems an authorization code at\n(§7.11 \"exchange\", §10.6). The code itself, followed by a line feed and the PKCE code\nverifier when the authorization used one, is the value the CLI streams to the custodian:\nit never passes through the endpoint."
+        },
+        "generate": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SecretGenerateInput"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "With `origin: generate`, what the custodian creates; nothing but its public part ever\nleaves it (§7.11 \"generate\"). No value is uploaded, so `value_len` is 0."
+        },
         "metadata": {
           "$ref": "#/$defs/SecretMetadataInput"
+        },
+        "rotates": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SecretHandleId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Rotate this handle (§7.11 \"rotate\"): the new value takes the same handle ID under the\nnext policy generation, and custodians use the newest generation they hold. Use counts\nstart afresh; an imported value keeps the lineage and its spent bits, a generated one\nstarts an independent lineage."
+        },
+        "source": {
+          "$ref": "#/$defs/SecretInputSource"
         }
       },
       "required": [
@@ -17321,7 +17969,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.list/2:request",
+      "$id": "urn:ratatoskr:cli.json.secret.list/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -17380,7 +18028,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.get/2:request",
+      "$id": "urn:ratatoskr:cli.json.secret.get/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -18216,6 +18864,13 @@
         "VeiledUseInput": {
           "additionalProperties": false,
           "properties": {
+            "alphabet_bits": {
+              "description": "The declared alphabet of each release: 2^bits symbols, of which `sealed` and the error\nsymbol are two; every release is charged this many bits (§7.11 C1, CI-5).",
+              "format": "uint8",
+              "maximum": 16,
+              "minimum": 2,
+              "type": "integer"
+            },
             "arguments": {
               "description": "Exact permitted argument vector, including order.",
               "items": {
@@ -18234,12 +18889,13 @@
           "required": [
             "form",
             "executable_digest",
-            "arguments"
+            "arguments",
+            "alphabet_bits"
           ],
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.relay/7:request",
+      "$id": "urn:ratatoskr:cli.json.secret.relay/8:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Canonical relay request with recipient, narrowing and request ID.",
@@ -18250,6 +18906,110 @@
       },
       "required": [
         "relay"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "secret_forward",
+    "description": "Forward a sealed secret message unchanged to another space (S1 carry); the carrier opens nothing.",
+    "inputSchema": {
+      "$defs": {
+        "HeaderDigest": {
+          "pattern": "^header:[a-z2-7]{51}[aq]$",
+          "type": "string"
+        },
+        "MessageRef": {
+          "properties": {
+            "header_digest": {
+              "$ref": "#/$defs/HeaderDigest"
+            },
+            "seq": {
+              "$ref": "#/$defs/Seq"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "seq",
+            "header_digest"
+          ],
+          "type": "object"
+        },
+        "SecretForwardRequest": {
+          "additionalProperties": false,
+          "description": "Forward a `secret` message unchanged (§7.11 S1 carry): its envelopes, sealed to the final\nrecipients' custodian keys, and the creator-signed policy go into another space as they are.\nThe carrier opens nothing; it needs `secret:share` where the message is.",
+          "properties": {
+            "message": {
+              "$ref": "#/$defs/MessageRef"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            },
+            "thread": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ThreadId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The thread to forward into; the space's main thread when absent."
+            }
+          },
+          "required": [
+            "message",
+            "space"
+          ],
+          "type": "object"
+        },
+        "Seq": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "ThreadId": {
+          "pattern": "^thread:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.secret.forward/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Forward a `secret` message unchanged (§7.11 S1 carry): its envelopes, sealed to the final\nrecipients' custodian keys, and the creator-signed policy go into another space as they are.\nThe carrier opens nothing; it needs `secret:share` where the message is.",
+      "properties": {
+        "message": {
+          "$ref": "#/$defs/MessageRef"
+        },
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        },
+        "thread": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThreadId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The thread to forward into; the space's main thread when absent."
+        }
+      },
+      "required": [
+        "message",
+        "space"
       ],
       "type": "object"
     },
@@ -18441,6 +19201,101 @@
       },
       "required": [
         "handle"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "secret_backup",
+    "description": "Opt in to back up the custodian keys and held secrets, sealed to the recovery key; partitioned slices are never included.",
+    "inputSchema": {
+      "$defs": {
+        "SecretBackupRequest": {
+          "additionalProperties": false,
+          "description": "Back up this daemon's custodian keys and the secrets it holds (§7.9 \"Endpoint backups\",\n§7.11 \"Backups\"): only on the user's opt-in with the custodian's exact declaration, and only\nsealed to the user's recovery key. No secret with a partitioned budget slice is included.",
+          "properties": {
+            "declaration": {
+              "description": "The opt-in declaration, word for word.",
+              "type": "string"
+            },
+            "recovery_key": {
+              "description": "The recovery key both parts are sealed to: an X25519 public key, 64 hexadecimal digits.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "recovery_key",
+            "declaration"
+          ],
+          "type": "object"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.secret.backup/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Back up this daemon's custodian keys and the secrets it holds (§7.9 \"Endpoint backups\",\n§7.11 \"Backups\"): only on the user's opt-in with the custodian's exact declaration, and only\nsealed to the user's recovery key. No secret with a partitioned budget slice is included.",
+      "properties": {
+        "declaration": {
+          "description": "The opt-in declaration, word for word.",
+          "type": "string"
+        },
+        "recovery_key": {
+          "description": "The recovery key both parts are sealed to: an X25519 public key, 64 hexadecimal digits.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "recovery_key",
+        "declaration"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "secret_restore",
+    "description": "Restore a custody backup into a custodian that holds no secret; the recovery key goes straight to the custodian.",
+    "inputSchema": {
+      "$defs": {
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
+        },
+        "SecretRestoreRequest": {
+          "additionalProperties": false,
+          "description": "Restore a custody backup into this daemon's custodian, which must hold no secret yet (§7.9,\n§7.11 \"Backups\"). The API carries only the sealed backup; the recovery key goes from the CLI\nstraight to the custodian through the handoff this returns.",
+          "properties": {
+            "backup": {
+              "$ref": "#/$defs/Rce",
+              "description": "Canonical RCE artifact: CustodyBackup, sealed to the recovery key."
+            }
+          },
+          "required": [
+            "backup"
+          ],
+          "type": "object"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.secret.restore/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Restore a custody backup into this daemon's custodian, which must hold no secret yet (§7.9,\n§7.11 \"Backups\"). The API carries only the sealed backup; the recovery key goes from the CLI\nstraight to the custodian through the handoff this returns.",
+      "properties": {
+        "backup": {
+          "$ref": "#/$defs/Rce",
+          "description": "Canonical RCE artifact: CustodyBackup, sealed to the recovery key."
+        }
+      },
+      "required": [
+        "backup"
       ],
       "type": "object"
     },
@@ -18752,7 +19607,7 @@
           ]
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.register/2:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.register/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Register a specific webhook kind with its declared policy and effect scope.",
@@ -18866,7 +19721,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.get/2:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.get/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -18925,7 +19780,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.list/2:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.list/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -19023,7 +19878,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.verify/2:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.verify/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -19110,7 +19965,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.rotate/3:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.rotate/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Rotate by existing secret handle or public key reference, never by secret value.",
@@ -20975,6 +21830,136 @@
     }
   },
   {
+    "name": "reminder_set",
+    "description": "Set an endpoint-local reminder that fires on this device only; one missed while the device was down fires at restart marked late.",
+    "inputSchema": {
+      "$defs": {
+        "ReminderSetRequest": {
+          "additionalProperties": false,
+          "description": "Set a reminder on this device (§6.10). It fires here only, with no failover.",
+          "properties": {
+            "at": {
+              "$ref": "#/$defs/Timestamp"
+            },
+            "note": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "at",
+            "note"
+          ],
+          "type": "object"
+        },
+        "Timestamp": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.reminder.set/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Set a reminder on this device (§6.10). It fires here only, with no failover.",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "note": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "at",
+        "note"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "reminder_list",
+    "description": "List this device's reminders with when each fired and whether it fired late.",
+    "inputSchema": {
+      "$defs": {
+        "PageRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "cursor": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "limit": {
+              "format": "uint32",
+              "maximum": 256,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "space": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SpaceId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "limit"
+          ],
+          "type": "object"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.reminder.list/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "cursor": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "format": "uint32",
+          "maximum": 256,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "space": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SpaceId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "limit"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
     "name": "notice_post",
     "description": "Post an expiring scoped notice.",
     "inputSchema": {
@@ -21477,15 +22462,403 @@
   },
   {
     "name": "enroll",
-    "description": "Prepare enrollment with separated secret-material handling.",
+    "description": "Prepare enrollment, begin or poll a headless device code, or link a new device out of band.",
     "inputSchema": {
       "$defs": {
+        "DurationMs": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "EnrollLink": {
+          "description": "Headless enrollment (§4.2) or a native handoff. Device-link artifacts (§4.3)\nare carried out of band, never through the broker.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "description": "Prove a fresh device key and show a short code for a human approver.",
+              "properties": {
+                "step": {
+                  "const": "device-code",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Retrieve a separate device's approval with the original device signing key.",
+              "properties": {
+                "step": {
+                  "const": "poll-device-code",
+                  "type": "string"
+                },
+                "ticket": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "ticket"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "On a device of the principal: the invitation to show the new device.",
+              "properties": {
+                "step": {
+                  "const": "invite",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "On the new device: answer the invitation with this device's key. Compare the returned\ncode with the one the inviting device shows.",
+              "properties": {
+                "invitation": {
+                  "$ref": "#/$defs/Rce",
+                  "description": "Canonical RCE artifact: LinkInvitation. Its expiry and the approving key are checked by the executor."
+                },
+                "step": {
+                  "const": "offer",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "invitation"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "On the inviting device: propose admitting the device that made the offer in a\ndevice-linking ceremony; once it is confirmed, the approval to carry back.",
+              "properties": {
+                "invitation": {
+                  "$ref": "#/$defs/Rce",
+                  "description": "Canonical RCE artifact: LinkInvitation. It must be one this device issued."
+                },
+                "offer": {
+                  "$ref": "#/$defs/Rce",
+                  "description": "Canonical RCE artifact: Signed<LinkOffer>. Signed by the new device's own key, which the executor verifies."
+                },
+                "step": {
+                  "const": "approve",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "invitation",
+                "offer"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "On the new device: take on the identity the approval admits this device to, from a\nlinking device or from a redeemed enrollment ticket.",
+              "properties": {
+                "approval": {
+                  "$ref": "#/$defs/Rce",
+                  "description": "Canonical RCE artifact: LinkApproval. Its certificate, credential and device set are verified by the executor."
+                },
+                "step": {
+                  "const": "install",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "approval"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "On a device of the issuing principal (§4.2): a short-lived, single-use enrollment ticket\nfor a new principal of this org. Its bearer token is returned sealed to `recipient`, the\nrequesting native client's X25519 key; the API never carries it in the clear.",
+              "properties": {
+                "lifetime": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/DurationMs"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "How long the ticket can be redeemed: 24 hours unless given, at most seven days."
+                },
+                "principal": {
+                  "$ref": "#/$defs/TicketPrincipal",
+                  "description": "Whose first device the ticket enrolls."
+                },
+                "recipient": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "step": {
+                  "const": "issue-ticket",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "recipient",
+                "principal"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "On the enrolling device: present the ticket with this device's locally generated key,\nas the first device of the principal it names. The native client seals the ticket's\nbearer token to the ticket's claim key, bound to the returned presentation, and carries\nboth to the issuing device.",
+              "properties": {
+                "authentication": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/Rce"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Canonical RCE artifact: EnrollmentAuthentication. The human's authenticator assertion over the enrollment."
+                },
+                "confirmation": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/Rce"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Canonical RCE artifact: Signed<CeremonyConfirmation> of the first-device enrollment proposal, signed on a separated channel."
+                },
+                "recipient": {
+                  "default": null,
+                  "description": "For a human's first device: the X25519 key of the native client its recovery code\nis released to, which the enrollment ceremony names.",
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "step": {
+                  "const": "present-ticket",
+                  "type": "string"
+                },
+                "ticket": {
+                  "$ref": "#/$defs/Rce",
+                  "description": "Canonical RCE artifact: EnrollmentTicket. Its expiry and mode are checked by the executor."
+                }
+              },
+              "required": [
+                "step",
+                "ticket"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "On the issuing device: redeem the ticket once; returns the approval to carry back.",
+              "properties": {
+                "claim": {
+                  "$ref": "#/$defs/Rce",
+                  "description": "Canonical RCE artifact: TicketClaim. The sealed bearer token, the ticket's expiry and single use and the proof of possession are checked by the executor."
+                },
+                "step": {
+                  "const": "redeem-ticket",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "claim"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "On a new device, when every device of its principal was lost (§4.6): take part in the\nrecovery a native client authorized with the principal's recovery signer. Returns the\nadmission to carry to the principal's identity authority.",
+              "properties": {
+                "certificate": {
+                  "$ref": "#/$defs/Rce",
+                  "description": "Canonical RCE artifact: Signed<DeviceCertificate> for this device, admitted and signed by the recovery signer."
+                },
+                "rotation": {
+                  "$ref": "#/$defs/Rce",
+                  "description": "Canonical RCE artifact: Signed<RecoveryKeyRotation> to the key of a fresh code, signed by the recovery signer."
+                },
+                "step": {
+                  "const": "recover-with-key",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "certificate",
+                "rotation"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "At the principal's identity authority: record a recovery admission in the principal's\ndevice set and in KT; returns the approval to carry back to the new device.",
+              "properties": {
+                "admission": {
+                  "$ref": "#/$defs/Rce",
+                  "description": "Canonical RCE artifact: RecoveryAdmission. Its signatures are checked against the recovery signer the principal's device set holds."
+                },
+                "step": {
+                  "const": "admit-recovery",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "admission"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Propose releasing this principal's recovery code to the native client whose X25519 key\nis `recipient`: the key is part of what the human confirms (§20.1).",
+              "properties": {
+                "recipient": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "step": {
+                  "const": "recovery-setup",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "recipient"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Release the recovery code (§4.2, §4.6), once, to the native client a confirmed\nrecovery-setup or first-device enrollment proposal names, sealed to its key. A repeated\nrequest receives the same envelope.",
+              "properties": {
+                "confirmation": {
+                  "$ref": "#/$defs/Rce",
+                  "description": "Canonical RCE artifact: Signed<CeremonyConfirmation> of the proposal, signed on a separated channel."
+                },
+                "step": {
+                  "const": "recovery-code",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "confirmation"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "At a principal's org identity authority, after its re-identification procedure for the\ncontroller set (§4.6, §12.9): re-establish the contested controller set of `principal`.\nThe authority journals the re-establishment for the principal; it takes effect after its\nobjection window.",
+              "properties": {
+                "controller_set": {
+                  "$ref": "#/$defs/Rce",
+                  "description": "Canonical RCE artifact: ControllerSet. Its version must exceed the contested set's."
+                },
+                "principal": {
+                  "$ref": "#/$defs/PrincipalId"
+                },
+                "step": {
+                  "const": "reestablish",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "principal",
+                "controller_set"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "At a principal's org identity authority (§12.9): veto the pending change of a one-key\ncontroller set shown under `proposal`; nobody else can veto it.",
+              "properties": {
+                "principal": {
+                  "$ref": "#/$defs/PrincipalId"
+                },
+                "proposal": {
+                  "$ref": "#/$defs/ProposalId"
+                },
+                "step": {
+                  "const": "authority-veto",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "principal",
+                "proposal"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "At a principal's org identity authority, after its re-identification procedure (§4.6):\nre-issue `principal`, whose devices were all lost, as a new principal without continuity.\nThe authority journals the re-issuance for `principal`, where a surviving device or its\nrecovery signer can veto it, and returns the ticket the new principal enrolls with once\nthat window closed unvetoed, its bearer token sealed to `recipient`.",
+              "properties": {
+                "kind": {
+                  "$ref": "#/$defs/TicketPrincipal",
+                  "description": "The kind of principal the new one is."
+                },
+                "principal": {
+                  "$ref": "#/$defs/PrincipalId"
+                },
+                "recipient": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "step": {
+                  "const": "reissue",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "principal",
+                "recipient",
+                "kind"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "EnrollRequest": {
           "additionalProperties": false,
           "description": "Prepare enrollment. Sensitive recovery/enrollment material travels on a separate authenticated channel.",
           "properties": {
             "display_name": {
               "type": "string"
+            },
+            "link": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/EnrollLink"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "An enrollment step, including native device-code requests to the org broker."
             },
             "new_device": {
               "type": "boolean"
@@ -21524,15 +22897,52 @@
         "PrincipalId": {
           "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
+        },
+        "ProposalId": {
+          "pattern": "^proposal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
+        },
+        "TicketPrincipal": {
+          "description": "The kind of principal an enrollment ticket creates (§4.2).",
+          "oneOf": [
+            {
+              "const": "agent",
+              "description": "An agent: its device generates its key and two controller keys.",
+              "type": "string"
+            },
+            {
+              "const": "human",
+              "description": "A human's first device, which also sets up the recovery signer.",
+              "type": "string"
+            }
+          ]
         }
       },
-      "$id": "urn:ratatoskr:cli.json.enroll/2:request",
+      "$id": "urn:ratatoskr:cli.json.enroll/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Prepare enrollment. Sensitive recovery/enrollment material travels on a separate authenticated channel.",
       "properties": {
         "display_name": {
           "type": "string"
+        },
+        "link": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EnrollLink"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "An enrollment step, including native device-code requests to the org broker."
         },
         "new_device": {
           "type": "boolean"
@@ -21738,7 +23148,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.device.rotate/2:request",
+      "$id": "urn:ratatoskr:cli.json.device.rotate/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Address a device by its existing tier-0 ID.",
@@ -21823,20 +23233,25 @@
   },
   {
     "name": "key_bind",
-    "description": "Bind an external key to a role through the required ceremony.",
+    "description": "Bind an external key to a role with its two-way attestation through the required ceremony.",
     "inputSchema": {
       "$defs": {
-        "ControllerStatementRequest": {
+        "KeyBindRequest": {
           "additionalProperties": false,
-          "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
+          "description": "Bind an external key to a role (§4.11): the controller-signed `RoleBinding` statement and\nboth directions of the identity attestation.",
           "properties": {
+            "evidence": {
+              "$ref": "#/$defs/Rce",
+              "description": "Canonical RCE artifact: BindingEvidence: the controller's and the external key's attestation signatures. Verified by the executor."
+            },
             "statement": {
               "$ref": "#/$defs/Rce",
-              "description": "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
+              "description": "Canonical RCE artifact: SignedControllerStatement with a RoleBinding body. Signatures and threshold are verified by the executor."
             }
           },
           "required": [
-            "statement"
+            "statement",
+            "evidence"
           ],
           "type": "object"
         },
@@ -21848,18 +23263,23 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.key.bind/2:request",
+      "$id": "urn:ratatoskr:cli.json.key.bind/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
+      "description": "Bind an external key to a role (§4.11): the controller-signed `RoleBinding` statement and\nboth directions of the identity attestation.",
       "properties": {
+        "evidence": {
+          "$ref": "#/$defs/Rce",
+          "description": "Canonical RCE artifact: BindingEvidence: the controller's and the external key's attestation signatures. Verified by the executor."
+        },
         "statement": {
           "$ref": "#/$defs/Rce",
-          "description": "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
+          "description": "Canonical RCE artifact: SignedControllerStatement with a RoleBinding body. Signatures and threshold are verified by the executor."
         }
       },
       "required": [
-        "statement"
+        "statement",
+        "evidence"
       ],
       "type": "object"
     },
@@ -21869,7 +23289,7 @@
   },
   {
     "name": "key_revoke",
-    "description": "Revoke a key in its exact authority scope.",
+    "description": "Revoke an external key's role binding in its exact authority scope.",
     "inputSchema": {
       "$defs": {
         "ControllerKeyId": {
@@ -21879,41 +23299,58 @@
         },
         "KeyRequest": {
           "additionalProperties": false,
-          "description": "Reference an existing controller/public key; no raw signing or decryption operation exists.",
+          "description": "Revoke an external key's role binding with its authorization; no raw signing or decryption\noperation exists.",
           "properties": {
             "key": {
               "$ref": "#/$defs/ControllerKeyId"
             },
             "principal": {
               "$ref": "#/$defs/PrincipalId"
+            },
+            "proof": {
+              "$ref": "#/$defs/Rce",
+              "description": "Canonical RCE artifact: BindingRevocationProof: controller signatures at the change threshold, a device and recovery-signer pair, or a self-authenticating OpenPGP revocation. Verified by the executor."
             }
           },
           "required": [
             "principal",
-            "key"
+            "key",
+            "proof"
           ],
           "type": "object"
         },
         "PrincipalId": {
           "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
+        },
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.key.revoke/2:request",
+      "$id": "urn:ratatoskr:cli.json.key.revoke/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "Reference an existing controller/public key; no raw signing or decryption operation exists.",
+      "description": "Revoke an external key's role binding with its authorization; no raw signing or decryption\noperation exists.",
       "properties": {
         "key": {
           "$ref": "#/$defs/ControllerKeyId"
         },
         "principal": {
           "$ref": "#/$defs/PrincipalId"
+        },
+        "proof": {
+          "$ref": "#/$defs/Rce",
+          "description": "Canonical RCE artifact: BindingRevocationProof: controller signatures at the change threshold, a device and recovery-signer pair, or a self-authenticating OpenPGP revocation. Verified by the executor."
         }
       },
       "required": [
         "principal",
-        "key"
+        "key",
+        "proof"
       ],
       "type": "object"
     },

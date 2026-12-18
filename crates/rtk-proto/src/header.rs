@@ -10,8 +10,8 @@ use std::collections::BTreeSet;
 
 use rtk_crypto::ContentCommitment;
 use rtk_types::{
-    BurnClass, DeviceId, EffectClass, Generation, HeaderDigest, Kind, OpClass, PrincipalId,
-    RequestId, RetentionClass, SpaceId, ThreadId, WakeLevel,
+    BurnClass, DeviceId, DurationMs, EffectClass, Generation, HeaderDigest, Kind, OpClass,
+    PrincipalId, RequestId, RetentionClass, SpaceId, ThreadId, WakeLevel,
 };
 use serde::{Deserialize, Serialize};
 
@@ -187,6 +187,34 @@ pub enum StateChange {
     Dispute,
     /// Resolve a dispute.
     ResolveDispute,
+    /// Claim under a caller-selected lease, subject to the broker's ceiling (§14.2).
+    ClaimFor(DurationMs),
+    /// Renew for at least this long from sequencing time.
+    RenewFor(DurationMs),
+}
+
+/// The duration agreed by the broker and endpoints for an unqualified claim or renewal.
+pub const CLAIM_LEASE: DurationMs = DurationMs::from_mins(10);
+
+impl StateChange {
+    /// Requested lease on a claim or renewal, including the original unit variants.
+    pub fn lease(self) -> Option<DurationMs> {
+        match self {
+            Self::Claim | Self::Renew => Some(CLAIM_LEASE),
+            Self::ClaimFor(lease) | Self::RenewFor(lease) => Some(lease),
+            _ => None,
+        }
+    }
+
+    /// True only when acquiring a new generation.
+    pub fn is_claim(self) -> bool {
+        matches!(self, Self::Claim | Self::ClaimFor(_))
+    }
+
+    /// True only when extending a held generation.
+    pub fn is_renewal(self) -> bool {
+        matches!(self, Self::Renew | Self::RenewFor(_))
+    }
 }
 
 /// The `size_bucket` field: the padded length, in bytes, of the sealed body plaintext.

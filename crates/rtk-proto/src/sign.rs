@@ -108,6 +108,11 @@ pub mod classes {
         "ratatoskr.device-certificate.org",
         KeyClass::IdentityAuthority,
     );
+    /// Authority confirmation of a parent or device-code admission (§4.2).
+    pub const SPONSORED_ADMISSION: StatementClass = StatementClass::new(
+        "ratatoskr.identity.sponsored-admission",
+        KeyClass::IdentityAuthority,
+    );
     /// A custodian key certified by its device (§4.1, §7.11).
     pub const CUSTODIAN_KEY: StatementClass =
         StatementClass::new("ratatoskr.custodian-key", KeyClass::Device);
@@ -176,6 +181,10 @@ pub mod classes {
     /// A bundle manifest with its freshness stamp (§5.1), signed by the exporting device.
     pub const BUNDLE_MANIFEST: StatementClass =
         StatementClass::new("ratatoskr.bundle", KeyClass::Device);
+    /// An outbound send a bundle carries to the sequencer (§5.1), signed whole by its sending
+    /// device: the stand-in for the frame batch signature that covers a send on the network.
+    pub const BUNDLE_OUTBOUND: StatementClass =
+        StatementClass::new("ratatoskr.bundle.outbound", KeyClass::Device);
     /// A directory card (§13.1).
     pub const CARD: StatementClass = StatementClass::new("ratatoskr.card", KeyClass::Device);
 
@@ -196,6 +205,7 @@ pub mod classes {
         DEVICE_CERTIFICATE,
         DEVICE_CERTIFICATE_RECOVERY,
         DEVICE_CERTIFICATE_ORG,
+        SPONSORED_ADMISSION,
         CUSTODIAN_KEY,
         PRINCIPAL_CREDENTIAL,
         JOIN_CONSENT,
@@ -217,6 +227,7 @@ pub mod classes {
         CONTROLLER_ROLE_BINDING,
         CEREMONY_CONFIRMATION,
         BUNDLE_MANIFEST,
+        BUNDLE_OUTBOUND,
         CARD,
     ];
 }

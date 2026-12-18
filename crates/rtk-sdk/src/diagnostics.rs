@@ -25,7 +25,7 @@ impl Endpoint {
             let mut trace = Trace::default();
             let item = match target {
                 Target::Device(device) => {
-                    let principal = crate::facts::principal_of(ctx.tx, device)
+                    let principal = crate::facts::principal_of(ctx.tx, device)?
                         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
                     let facts = crate::facts::load(ctx.tx, principal)?
                         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
@@ -58,12 +58,17 @@ impl Endpoint {
                     if principal != me {
                         return Err(Outcome::NotFound.into());
                     }
-                    let set: rtk_proto::ControllerSet = ctx
-                        .tx
-                        .get(kind::CONTROLLER, b"current")?
-                        .or(ctx.identity()?.credential.statement.controller_set)
+                    let state = crate::identity_journal::settle(ctx)?;
+                    let set = state
+                        .controller_set
+                        .clone()
                         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-                    let posture = crate::posture::current(ctx.tx, ctx.inner.device, ctx.now)?;
+                    let posture = crate::posture::current(
+                        ctx.tx,
+                        &ctx.inner.trust,
+                        ctx.inner.device,
+                        ctx.now,
+                    )?;
                     let keys = set
                         .keys()
                         .iter()
@@ -87,34 +92,31 @@ impl Endpoint {
                         .collect::<Vec<_>>();
                     let mut report = ControllerReport::new(principal, &set, &keys)
                         .map_err(|error| SdkError::Outcome(error.0))?;
-                    report.pending = ctx
-                        .tx
-                        .scan::<rtk_identity::PendingChange>(kind::CONTROLLER_PENDING, &[])?
-                        .into_iter()
-                        .map(|(_, change)| change)
+                    report.pending = state
+                        .pending()
+                        .filter_map(|record| match &record.state {
+                            rtk_identity::StatementState::Pending(change) => Some(change.clone()),
+                            _ => None,
+                        })
                         .collect();
-                    for (_, statement) in ctx.tx.scan::<rtk_proto::SignedControllerStatement>(
-                        kind::CONTROLLER_STATEMENT,
-                        &[],
-                    )? {
-                        if let rtk_proto::ControllerStatementBody::Veto { change } =
-                            statement.statement.body
-                        {
-                            report.vetoes.push(rtk_types::ProposalId::from_bytes(
-                                change[..16]
-                                    .try_into()
-                                    .map_err(|_| SdkError::Invalid("controller proposal"))?,
-                            ));
-                        }
-                    }
+                    report.vetoes = state
+                        .statements
+                        .iter()
+                        .filter(|record| {
+                            matches!(
+                                record.state,
+                                rtk_identity::StatementState::Vetoed
+                                    | rtk_identity::StatementState::Deadlocked
+                            )
+                        })
+                        .map(|record| crate::identity_journal::proposal_id(&record.digest))
+                        .collect();
+                    report.suspect_actions =
+                        crate::identity_bindings::suspect_actions(ctx, &state, None)?;
                     Item::Controller(report)
                 }
                 Target::Key(id) => {
-                    let set: rtk_proto::ControllerSet = ctx
-                        .tx
-                        .get(kind::CONTROLLER, b"current")?
-                        .or(ctx.identity()?.credential.statement.controller_set)
-                        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+                    let set = crate::identity_journal::current_controller_set(ctx)?;
                     if !set
                         .keys()
                         .iter()
@@ -172,6 +174,16 @@ impl Endpoint {
                             &[],
                         )?
                     {
+                        intent
+                            .verify(
+                                &crate::receive::verdict(crate::evidence::historical_signer(
+                                    ctx,
+                                    intent.statement.actor,
+                                    &intent,
+                                ))?
+                                .map_err(|_| crate::store::corrupt("disclosure signer"))?,
+                            )
+                            .map_err(|_| crate::store::corrupt("disclosure intent"))?;
                         if intent.statement.ledger_id != id {
                             continue;
                         }
@@ -189,6 +201,20 @@ impl Endpoint {
                                     intent.statement.attempt_id,
                                 ),
                             )?;
+                        if let Some(outcome) = &outcome {
+                            outcome
+                                .verify(
+                                    &crate::evidence::historical_signer(
+                                        ctx,
+                                        outcome.statement.executor,
+                                        outcome,
+                                    )
+                                    .map_err(|_| {
+                                        crate::store::corrupt("disclosure outcome signer")
+                                    })?,
+                                )
+                                .map_err(|_| crate::store::corrupt("disclosure outcome"))?;
+                        }
                         let state = match outcome.as_ref().map(|record| record.statement.status) {
                             Some(rtk_proto::OutcomeStatus::Done) => {
                                 rtk_proto::DisclosureState::Acknowledged
@@ -235,6 +261,11 @@ impl Endpoint {
                 "burn-tombstone",
                 &crate::store::seq_key(reference.space, reference.seq),
             )?;
+            if let Some(tombstone) = &tombstone {
+                tombstone
+                    .verify(&ctx.inner.trust.broker)
+                    .map_err(|_| crate::store::corrupt("burn tombstone"))?;
+            }
             Ok(tombstone
                 .filter(|tombstone| {
                     tombstone
@@ -268,7 +299,9 @@ impl Endpoint {
                 .tx
                 .get("budget-reservation", &crate::request::key(space, request))?;
             if let Some(budget) = &budget {
-                budget.verify(&ctx.inner.trust.broker)?;
+                budget
+                    .verify(&ctx.inner.trust.broker)
+                    .map_err(|_| crate::store::corrupt("budget reservation"))?;
             }
             Ok((
                 (descriptor.effect_class == rtk_types::EffectClass::E3)
@@ -279,75 +312,6 @@ impl Endpoint {
         .await
     }
 
-    /// Verify listings against authenticated owner/device state before exposing any card.
-    /// Unresolved owners require an authenticated KT/device-set lookup by the transport.
-    pub async fn verify_directory_cards(
-        &self,
-        cards: Vec<rtk_proto::Signed<rtk_proto::Card>>,
-    ) -> Result<Vec<rtk_proto::Card>> {
-        self.run(move |ctx| {
-            let mut verified = Vec::new();
-            for card in cards {
-                let value = &card.statement;
-                if value.version == 0 || value.issued_at > ctx.now {
-                    continue;
-                }
-                match value.subject {
-                    rtk_proto::CardSubject::Principal(principal) if principal != value.owner => {
-                        continue;
-                    }
-                    rtk_proto::CardSubject::Space(space) => {
-                        let Ok(record) = crate::space::load(ctx.tx, space) else {
-                            return Err(Outcome::TargetUnavailable.into());
-                        };
-                        if record.policy.creator != value.owner
-                            || record.policy.policy.discoverability
-                                != rtk_types::Discoverability::Listed
-                        {
-                            continue;
-                        }
-                    }
-                    _ => {}
-                }
-                let owner = crate::facts::load(ctx.tx, value.owner)?
-                    .ok_or(SdkError::Outcome(Outcome::TargetUnavailable))?;
-                if owner.credential.statement.expiry <= ctx.now {
-                    continue;
-                }
-                let devices = owner.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
-                let mut valid = false;
-                for entry in &owner.chain {
-                    let certificate = &entry.certificate.statement;
-                    if certificate.issued_at <= value.issued_at
-                        && devices
-                            .device(certificate.device)
-                            .is_some_and(|device| device.is_active())
-                        && card.verify(&certificate.device_key).is_ok()
-                    {
-                        valid = true;
-                        break;
-                    }
-                }
-                if !valid {
-                    continue;
-                }
-                let key = rtk_codec::to_vec(&value.subject)?;
-                let digest = rtk_crypto::sha256(&rtk_codec::to_vec(value)?);
-                if let Some((version, old)) = ctx
-                    .tx
-                    .get::<(u64, [u8; 32])>("directory-card-version", &key)?
-                    && (value.version < version || (value.version == version && old != digest))
-                {
-                    continue;
-                }
-                ctx.tx
-                    .put("directory-card-version", &key, &(value.version, digest))?;
-                verified.push(card.statement);
-            }
-            Ok(verified)
-        })
-        .await
-    }
     /// The generation of this device's existing live claim. An API retry must reuse the
     /// claim instead of acquiring the same fencing generation a second time.
     pub async fn owned_claim_generation(
@@ -362,7 +326,7 @@ impl Endpoint {
                 Some(claim)
                     if claim.device == ctx.inner.device
                         && claim.principal == ctx.principal()?
-                        && claim.at.saturating_add(crate::effect::CLAIM_LEASE) > ctx.now =>
+                        && claim.expires() > ctx.now =>
                 {
                     Ok(Some(claim.generation))
                 }
@@ -442,20 +406,31 @@ impl Endpoint {
                 .push(rtk_explain::explain::Denial::Outcome(Outcome::TargetBurned));
         }
         let item = if let Some(request) = request {
-            let held = self
-                .run(move |ctx| crate::request::require(ctx.tx, reference.space, request))
+            let (held, possible_duplicates, pending) = self
+                .run(move |ctx| {
+                    let held = crate::request::require(ctx.tx, reference.space, request)?;
+                    if held.message() != reference {
+                        return Err(Outcome::TargetMismatch.into());
+                    }
+                    let (duplicates, pending) = crate::effect::execution_summary(ctx, &held)?;
+                    Ok((held, duplicates, pending))
+                })
                 .await?;
             rtk_explain::explain::Item::Request(rtk_explain::explain::RequestReport {
                 id: request,
+                possible_duplicates,
                 state: if held.result.is_some() {
                     rtk_delivery::RequestState::OperationallyClosed
                 } else {
                     rtk_delivery::RequestState::Submitted
                 },
-                final_outcome: held.result.and_then(|(status, _)| match status {
-                    rtk_proto::ResultStatus::Failed(outcome) => Some(outcome),
-                    rtk_proto::ResultStatus::Completed => None,
-                }),
+                final_outcome: held
+                    .result
+                    .and_then(|(status, _)| match status {
+                        rtk_proto::ResultStatus::Failed(outcome) => Some(outcome),
+                        rtk_proto::ResultStatus::Completed => None,
+                    })
+                    .or(pending),
             })
         } else if wake {
             rtk_explain::explain::Item::Wake(rtk_explain::explain::WakeReport {
@@ -541,18 +516,17 @@ impl Endpoint {
                     {
                         continue;
                     }
-                    let Some(body) = crate::receive::message_body(
-                        ctx.tx,
-                        record.space,
-                        held.annotation.statement.seq,
-                    )?
+                    // A control whose content was burned is not observed; one this endpoint lost is
+                    // a fault of its storage, which the observation does not hide.
+                    let Ok(body) =
+                        crate::receive::verdict(crate::receive::held_body(ctx.tx, &held))?
                     else {
                         continue;
                     };
                     if let rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
                         name: observed,
                         body,
-                    }) = rtk_proto::SealedBody::from_plaintext(&body)?.payload
+                    }) = body.payload
                         && observed == name
                     {
                         result.push((
@@ -587,15 +561,15 @@ impl Endpoint {
             let Some(notice) = notice else {
                 return Ok(None);
             };
-            let annotation = notice.annotation.verify(&ctx.inner.trust.broker)?;
+            let damaged = || crate::store::corrupt("budget settlement notice");
+            let annotation = notice
+                .annotation
+                .verify(&ctx.inner.trust.broker)
+                .map_err(|_| damaged())?;
             if annotation.space != space
-                || annotation.header_digest
-                    != notice
-                        .notice
-                        .digest()
-                        .map_err(|_| SdkError::Outcome(Outcome::Malformed))?
+                || annotation.header_digest != notice.notice.digest().map_err(|_| damaged())?
             {
-                return Err(Outcome::SignatureInvalid.into());
+                return Err(crate::store::corrupt("budget settlement notice"));
             }
             match notice.notice {
                 rtk_broker::wire::Notice::BudgetSettled {
@@ -603,7 +577,7 @@ impl Endpoint {
                     ledger,
                     settlement,
                 } if held == request => Ok(Some((ledger, settlement))),
-                _ => Err(Outcome::TargetMismatch.into()),
+                _ => Err(crate::store::corrupt("budget settlement notice")),
             }
         })
         .await
@@ -657,13 +631,10 @@ impl Endpoint {
                 return Err(Outcome::NotFound.into());
             }
             let mut bindings = Vec::new();
-            for (_, record) in ctx.tx.scan::<rtk_proto::SignedControllerStatement>(
-                crate::store::kind::CONTROLLER_STATEMENT,
-                &[],
-            )? {
-                if record.statement.principal == ctx.principal()?
-                    && let rtk_proto::ControllerStatementBody::RoleBinding(binding) =
-                        record.statement.body
+            let state = crate::identity_journal::settle(ctx)?;
+            for record in state.statements {
+                if let rtk_proto::ControllerStatementBody::RoleBinding(binding) =
+                    record.statement.statement.body
                     && binding.key.id()? == key
                 {
                     bindings.push(binding);
@@ -673,24 +644,22 @@ impl Endpoint {
         })
         .await
     }
+    /// The controller-key vetoes in this principal's identity journal.
     pub async fn controller_veto_records(
         &self,
     ) -> Result<Vec<rtk_proto::SignedControllerStatement>> {
         self.run(|ctx| {
             Ok(ctx
                 .tx
-                .scan::<rtk_proto::SignedControllerStatement>(
-                    crate::store::kind::CONTROLLER_STATEMENT,
-                    &[],
+                .scan::<crate::identity_journal::IdentityNotice>(
+                    crate::store::kind::IDENTITY_JOURNAL,
+                    ctx.principal()?.as_bytes(),
                 )?
                 .into_iter()
-                .filter(|(_, record)| {
-                    matches!(
-                        record.statement.body,
-                        rtk_proto::ControllerStatementBody::Veto { .. }
-                    )
+                .filter_map(|(_, notice)| match notice.event {
+                    rtk_proto::AuthorityEvent::ControllerVeto(statement) => Some(statement),
+                    _ => None,
                 })
-                .map(|(_, record)| record)
                 .collect())
         })
         .await
@@ -705,7 +674,7 @@ impl Endpoint {
             use rtk_types::HasOutcome;
             let principal=ctx.principal()?;
             let facts=crate::facts::load(ctx.tx,principal)?.ok_or(SdkError::from(Outcome::NotAdmitted))?;
-            match facts.kt_evidence(ctx.inner.device,&ctx.inner.trust.kt,ctx.now,rtk_types::defaults::KT_MAX_STALENESS) {
+            match facts.kt_evidence(ctx.inner.device,&ctx.inner.trust.kt,&ctx.inner.trust,ctx.now,rtk_types::defaults::KT_MAX_STALENESS) {
                 Ok(_)=>{},
                 Err(error) if matches!(error.outcome(),Outcome::PolicyInputStale|Outcome::NotAdmitted)=>return Ok(false),
                 Err(error)=>return Err(error),

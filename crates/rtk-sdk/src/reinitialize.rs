@@ -81,7 +81,7 @@ fn check(ctx: &mut Ctx<'_>, plan: &ReinitializationPlan) -> Result<Reinitializat
         return Err(Outcome::PolicyDenied.into());
     }
     let signer = plan.checkpoint.statement.signer;
-    let principal = crate::facts::principal_of(ctx.tx, signer)
+    let principal = crate::facts::principal_of(ctx.tx, signer)?
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     plan.checkpoint.verify(&crate::facts::device_key(
         ctx.tx,
@@ -97,6 +97,13 @@ fn check(ctx: &mut Ctx<'_>, plan: &ReinitializationPlan) -> Result<Reinitializat
             &crate::store::seq_key(plan.source, plan.checkpoint.statement.position),
         )?
         .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+    // The comparison baseline was signed by this endpoint when it made the checkpoint.
+    own.verify(&crate::evidence::historical_signer(
+        ctx,
+        ctx.inner.device,
+        &own,
+    )?)
+    .map_err(|_| crate::store::corrupt("own checkpoint"))?;
     if own.statement.epoch != plan.checkpoint.statement.epoch
         || own.statement.epoch_authenticator != plan.checkpoint.statement.epoch_authenticator
         || own.statement.chain_heads != plan.checkpoint.statement.chain_heads
@@ -184,7 +191,7 @@ impl Endpoint {
                     device: ctx.inner.device,
                     expires: proposal.expiry,
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?))
         })
         .await?
@@ -232,9 +239,10 @@ impl Endpoint {
             };
             let space = crate::space::create_reinitialized(ctx, plan.template, lineage)?;
             for source in plan.carry {
-                let bytes = crate::receive::message_body(ctx.tx, source.space, source.seq)?
-                    .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
-                let body = rtk_proto::SealedBody::from_plaintext(&bytes)?;
+                let held = crate::receive::message(ctx.tx, source.space, source.seq)?
+                    .filter(|held| held.reference() == source)
+                    .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+                let body = crate::receive::held_body(ctx.tx, &held)?;
                 // Historical payloads are data, never applied as operations. Secret objects
                 // and attachment/effect keys are not carried into the new cryptographic group.
                 if matches!(body.payload, Payload::Secret(_)) {
@@ -278,11 +286,13 @@ impl Endpoint {
                     ctx.tx.delete("recovered-history", &key)?;
                     continue;
                 }
+                // The row is there, so its payload is this endpoint's own record of it: a burn
+                // deletes the two together.
                 let bytes = ctx
                     .tx
                     .get_secret("recovered-history", &key)?
-                    .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
-                out.push((source, rtk_codec::from_slice(&bytes)?));
+                    .ok_or_else(|| crate::store::missing("recovered history"))?;
+                out.push((source, crate::store::stored("recovered history", &bytes)?));
             }
             Ok(out)
         })

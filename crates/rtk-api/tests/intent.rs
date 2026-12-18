@@ -107,7 +107,7 @@ fn endpoint_signed_operations_accept_unsigned_intent() {
         );
     }
     let policy = json!({"bound_uses":[{"adapter":"http","operation":"get-record","parameters":{"id":{"kind":"enumeration","values":["123"]}},"charged":true,"twin":null}],
-        "contained_uses":[{"form":{"kind":"http-header","name":"Authorization"},"destination":{"kind":"origin","origin":"https://api.example","method":"GET","path_prefix":"/records/"},"rate":{"uses":1,"per":60000}}],"veiled_uses":[{"form":{"kind":"stdin"},"executable_digest":"01".repeat(32),"arguments":["inspect"]}],"relay_to":[],"max_relay_depth":0,"budget":{"mode":"partitioned","uses":5,"slices":[{"recipient":PrincipalId::from_bytes([6;16]),"size":5}]},"expiry":1000,"reveal":"never","acknowledgments":[],"adapter_domain":null,"require_charged":true,"high_value":false,"require_attested":false,"q_l":16});
+        "contained_uses":[{"form":{"kind":"http-header","name":"Authorization"},"destination":{"kind":"origin","origin":"https://api.example","method":"GET","path_prefix":"/records/"},"rate":{"uses":1,"per":60000}}],"veiled_uses":[{"form":{"kind":"stdin"},"executable_digest":"01".repeat(32),"arguments":["inspect"],"alphabet_bits":2}],"relay_to":[],"max_relay_depth":0,"budget":{"mode":"partitioned","uses":5,"slices":[{"recipient":PrincipalId::from_bytes([6;16]),"size":5}]},"expiry":1000,"reveal":"never","acknowledgments":[],"adapter_domain":null,"require_charged":true,"high_value":false,"require_attested":false,"q_l":16});
     check(
         "secret.put",
         json!({"metadata":{"space":space,"display_name":"service","kind":"token","origin":"import","declared_entropy_bits":128,"production":false,"creator_declares_minting":false,"policy":policy,"recipients":[PrincipalId::from_bytes([6;16])],"value_len":32}}),
@@ -402,8 +402,23 @@ fn policy_and_discovery_inputs_preserve_the_spec_choices() {
     );
     check(
         "dm",
-        json!({"target":{"kind":"id","principal":principal},"from_bridged":null,"new":true}),
+        json!({"target":{"kind":"id","principal":principal},"new":true}),
     );
+    let source = SpaceId::from_bytes([7; 16]);
+    check("dm", json!({"from_bridged":source}));
+    let dm = operation("dm").unwrap();
+    let schema = jsonschema::validator_for(&dm.request_schema()).unwrap();
+    for invalid in [
+        json!({}),
+        json!({"from_bridged":source, "target":{"kind":"id","principal":principal}}),
+        json!({"from_bridged":source, "new":true}),
+    ] {
+        assert!(
+            dm.decode_request(&serde_json::to_vec(&invalid).unwrap())
+                .is_err()
+        );
+        assert!(!schema.is_valid(&invalid));
+    }
     check(
         "call.set_speaking_mode",
         json!({"space":space,"if_generation":1,"hidden_speaking":true}),

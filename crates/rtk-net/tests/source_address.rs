@@ -3,8 +3,11 @@ mod common;
 use common::*;
 use rtk_net::{ErrorKind, Limits, SendProgress};
 use rtk_types::{HasOutcome, Outcome};
+#[cfg(target_os = "linux")]
 use std::time::Duration;
+#[cfg(target_os = "linux")]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(target_os = "linux")]
 use tokio_rustls::TlsAcceptor;
 
 #[cfg(target_os = "linux")]

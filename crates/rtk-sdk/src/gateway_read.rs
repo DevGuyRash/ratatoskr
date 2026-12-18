@@ -74,15 +74,16 @@ impl DelegatedEndpoint {
             .run(move |ctx| {
                 crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
                 let marks = crate::facts::marks(ctx.tx)?;
-                let active = crate::facts::device_key(
+                let active = crate::receive::verdict(crate::facts::device_key(
                     ctx.tx,
                     ctx.now,
                     &ctx.inner.trust,
                     declaration.creator,
                     declaration.device,
-                )
+                ))?
                 .is_ok();
                 Ok(rtk_links::machine::ActionFacts {
+                    admission_key: None,
                     creator_authorized: active,
                     revoked_capabilities: marks.revoked,
                     visible: true,
@@ -213,13 +214,13 @@ impl DelegatedEndpoint {
                     .creator_revocation_ids
                     .iter()
                     .any(|id| marks.revoked.contains(id))
-                    || crate::facts::device_key(
+                    || crate::receive::verdict(crate::facts::device_key(
                         ctx.tx,
                         ctx.now,
                         &ctx.inner.trust,
                         declaration.creator,
                         declaration.device,
-                    )
+                    ))?
                     .is_err()
                 {
                     return Err(Outcome::PolicyDenied.into());
@@ -275,7 +276,7 @@ impl DelegatedEndpoint {
                     id,
                     attempt,
                     &effect_key,
-                    ctx.inner.keys.signing(),
+                    ctx.inner.keys().signing(),
                 )
                 .map_err(|e| SdkError::from(e.outcome()))?;
                 let intent = event
@@ -332,12 +333,23 @@ impl crate::Endpoint {
             return Err(Outcome::Overloaded.into());
         }
         self.run(move |ctx| {
-            Ok(ctx
-                .tx
+            ctx.tx
                 .scan_after::<GatewayDisclosure>(READS, space.as_bytes(), None, limit)?
                 .into_iter()
-                .map(|(_, v)| v)
-                .collect())
+                .map(|(_, v)| {
+                    v.intent
+                        .verify(
+                            &crate::receive::verdict(crate::evidence::historical_signer(
+                                ctx,
+                                v.intent.statement.actor,
+                                &v.intent,
+                            ))?
+                            .map_err(|_| crate::store::corrupt("gateway disclosure signer"))?,
+                        )
+                        .map_err(|_| crate::store::corrupt("gateway disclosure"))?;
+                    Ok(v)
+                })
+                .collect::<Result<Vec<_>>>()
         })
         .await
     }
@@ -372,7 +384,7 @@ fn record(
             time: ctx.now,
             expiry,
         },
-        ctx.inner.keys.signing(),
+        ctx.inner.keys().signing(),
     )?;
     let disclosure = GatewayDisclosure {
         intent,
@@ -414,7 +426,7 @@ fn record(
                 &effect,
             )?),
         },
-        ctx.inner.keys.signing(),
+        ctx.inner.keys().signing(),
     )?;
     crate::label_state::record_event(
         ctx,
@@ -476,9 +488,7 @@ fn content(
     if held.header.statement.burn_class.is_per_principal() {
         return Ok(Err(Outcome::NotVisible));
     }
-    let bytes = crate::receive::message_body(ctx.tx, message.space, message.seq)?
-        .ok_or(Outcome::NotVisible)?;
-    let body = rtk_proto::SealedBody::from_plaintext(&bytes)?;
+    let body = crate::receive::held_body(ctx.tx, &held)?;
     if matches!(body.payload, Payload::Secret(_) | Payload::Control(_)) {
         return Ok(Err(Outcome::NotVisible));
     }
@@ -621,6 +631,7 @@ impl crate::BrokerClient {
                         creation.statement.attempt.clone(),
                     )),
                 )?;
+                crate::links::bind_import(ctx.tx, d)?;
                 let (ledger, _) = crate::label_state::ledger(ctx.tx, d.space)?;
                 let (link, _) = rtk_links::wire::CreateRequest::verify(
                     creation,

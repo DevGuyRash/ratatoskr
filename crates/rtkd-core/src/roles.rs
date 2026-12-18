@@ -1,5 +1,17 @@
-//! Privilege-separated witness service (PRD §7.6, §17.5; spec 05 §7.6).
-#![cfg(unix)]
+//! Privilege-separated authority and witness services (PRD §4.2, §4.11, §7.6, §17.5).
+#![cfg(any(unix, windows))]
 
+mod authority;
+pub use authority::bridge;
+pub(crate) use authority::enrollment;
+pub use authority::enrollment::{approve_device_code, enrollment_broker};
+pub(crate) use authority::monitored_keys;
 mod witness;
+pub use authority::{
+    AuthorityDatabase, AuthorityMonitorNetwork, AuthorityPostgres, AuthorityPublicKeys,
+    AuthorityRefusal, AuthorityRequest, AuthorityResponse, AuthorityRoleConfiguration,
+    AuthoritySecret, InternalSource, OpaqueLoginId, OpaqueOperation, VerifierProvisioning,
+    VerifierRequest, VerifierResponse, authority, authority_provisioning, authority_public_keys,
+    call_local_authority, verifier_declaration,
+};
 pub use witness::{WitnessConfiguration, WitnessLogRegistration, witness, witness_public_key};

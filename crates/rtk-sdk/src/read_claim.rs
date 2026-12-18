@@ -38,6 +38,16 @@ impl Statement for ReadClaimGrant {
 pub(crate) fn take(ctx: &Ctx<'_>, message: MessageRef) -> Result<Option<ReadClaimGrant>> {
     let key = seq_key(message.space, message.seq);
     let grant = ctx.tx.get::<ReadClaimGrant>(GRANT, &key)?;
+    if let Some(grant) = &grant {
+        grant
+            .receipt
+            .verify(&crate::evidence::historical_signer(
+                ctx,
+                ctx.inner.device,
+                &grant.receipt,
+            )?)
+            .map_err(|_| crate::store::corrupt("read grant receipt"))?;
+    }
     if grant.is_some() {
         ctx.tx.delete(GRANT, &key)?;
         ctx.tx.delete(INTENT, &key)?;
@@ -75,7 +85,7 @@ impl Endpoint {
                 return Err(Outcome::PolicyDenied.into());
             }
             let record = crate::space::load(ctx.tx, message.space)?;
-            crate::dispatch::revalidate(ctx, &record, message).map_err(SdkError::Outcome)?;
+            crate::dispatch::revalidated(ctx, &record, message)?.map_err(SdkError::Outcome)?;
             let receipt =
                 crate::receive::device_receipt(ctx, ReceiptKind::DispatchAttempted, message)?;
             ctx.tx
@@ -96,6 +106,15 @@ impl Endpoint {
             let message = grant.prior.target();
             let key = seq_key(message.space, message.seq);
             let intent: Option<Signed<Receipt>> = ctx.tx.get(INTENT, &key)?;
+            if let Some(intent) = &intent {
+                intent
+                    .verify(&crate::evidence::historical_signer(
+                        ctx,
+                        ctx.inner.device,
+                        intent,
+                    )?)
+                    .map_err(|_| crate::store::corrupt("read intent"))?;
+            }
             if grant.prior.principal() != ctx.principal()?
                 || intent.as_ref() != Some(&grant.receipt)
                 || grant.receipt.statement.subject() != &ReceiptSubject::Message(message)

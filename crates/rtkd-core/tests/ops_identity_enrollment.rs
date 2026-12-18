@@ -1,0 +1,1420 @@
+#![cfg(unix)]
+//! Enrollment and recovery through the daemon's local API (PRD §4.2, §4.6, §24 T14): an agent
+//! enrolled by a short-lived, single-use ticket and published in KT; a human's first device that
+//! generates the recovery signer during enrollment and hands its code to the native client
+//! once; and a new device that recovers the human with that code, consuming it, in an objection
+//! window a surviving device can veto.
+#[path = "support/ops_l_api.rs"]
+mod api;
+#[path = "support/identity.rs"]
+mod identity;
+#[path = "support/governance.rs"]
+mod support;
+
+use identity::{
+    ORIGIN, PRESENT, Passkey, RP_ID, VERIFIED, confirmation, enroll, install, new_device,
+    new_device_with_key, new_device_with_keys, posture, proposed, reported,
+};
+use rtk_api::{dto::*, ops};
+use rtk_broker::wire::{KtCurrent, KtRead};
+use rtk_crypto::{HpkeEnvelope, KeyClass, SeededRng, SigningKey, X25519Secret};
+use rtk_identity::{
+    EnrollmentProof, EnrollmentTicket, RecoveryCode, RecoveryKeyRotation, RecoveryState,
+    TicketClaim, TicketGrant, TicketPresentation,
+};
+use rtk_proto::{Admitter, ControllerSet, DeviceCertificate, KeyMaterial, PrincipalKind, Signed};
+use rtk_types::{ClientClass, DeviceId, DurationMs, KeyCustody, Outcome, PrincipalId, ProposalId};
+use std::time::Duration;
+use support::{Fixture, until};
+
+const REQUEST: Duration = Duration::from_secs(20);
+
+/// The key of the native client that asks for a ticket or a recovery code.
+fn native_key() -> X25519Secret {
+    X25519Secret::generate(&mut rand_core::OsRng)
+}
+
+fn issue(
+    native: &X25519Secret,
+    principal: TicketPrincipal,
+    lifetime: Option<DurationMs>,
+) -> EnrollRequest {
+    enroll(EnrollLink::IssueTicket {
+        recipient: native.public_key().to_bytes(),
+        principal,
+        lifetime,
+    })
+}
+
+/// The ticket's bearer token, opened by the native client it was sealed to.
+fn open(native: &X25519Secret, grant: &TicketGrant) -> zeroize::Zeroizing<Vec<u8>> {
+    rtk_crypto::hpke_open(
+        native,
+        rtk_identity::TICKET_GRANT_CONTEXT,
+        &grant.ticket.id.0,
+        &grant.sealed_token,
+    )
+    .unwrap()
+}
+
+/// What the enrolling side's native client carries back: its presentation and the bearer
+/// token sealed to the issuer's claim key, bound to that presentation.
+fn claim(grant: &TicketGrant, token: &[u8], presentation: TicketPresentation) -> Rce<TicketClaim> {
+    let sealed_token = rtk_crypto::hpke_seal(
+        &grant.claim_key,
+        rtk_identity::TICKET_CLAIM_CONTEXT,
+        &presentation.digest().unwrap(),
+        token,
+    )
+    .unwrap();
+    Rce::new(&TicketClaim {
+        presentation,
+        sealed_token,
+    })
+    .unwrap()
+}
+
+/// Another agent's presentation of `ticket`, made with its own locally generated keys.
+fn other_presentation(
+    ticket: &EnrollmentTicket,
+    seed: u8,
+    now: rtk_types::Timestamp,
+) -> TicketPresentation {
+    let mut rng = SeededRng::from_u64(u64::from(seed));
+    let key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let device = DeviceId::from_bytes([seed; 16]);
+    let controller = |rng: &mut SeededRng| {
+        KeyMaterial::Ed25519(SigningKey::generate(rng, KeyClass::Controller).verifying_key())
+    };
+    TicketPresentation {
+        certificate: Signed::sign(
+            DeviceCertificate {
+                device,
+                principal: ticket.principal.unwrap(),
+                device_key: key.verifying_key(),
+                client_class: ClientClass::Native,
+                key_custody: KeyCustody::PrincipalHeld,
+                admitted_by: Admitter::Device(device),
+                issued_at: now,
+            },
+            &key,
+        )
+        .unwrap(),
+        controllers: ControllerSet::new(1, vec![controller(&mut rng), controller(&mut rng)], 1, 2)
+            .unwrap(),
+        recovery: None,
+        proof: EnrollmentProof::sign_ticket(ticket.id, device, &key).unwrap(),
+        ceremony: None,
+        authentication: None,
+    }
+}
+
+fn present(
+    ticket: &EnrollmentTicket,
+    recipient: Option<&X25519Secret>,
+    confirmation: Option<Rce<Signed<rtk_proto::CeremonyConfirmation>>>,
+    authentication: Option<&rtk_identity::EnrollmentAuthentication>,
+) -> EnrollRequest {
+    enroll(EnrollLink::PresentTicket {
+        ticket: Rce::new(ticket).unwrap(),
+        recipient: recipient.map(|key| key.public_key().to_bytes()),
+        confirmation,
+        authentication: authentication.map(|authentication| Rce::new(authentication).unwrap()),
+    })
+}
+
+impl Passkey {
+    /// The human's assertion over the first-device enrollment `proposal` shows, made at
+    /// `origin` with authenticator-data `flags`.
+    fn authenticate(
+        &self,
+        proposal: &rtk_proto::Proposal,
+        origin: &str,
+        flags: u8,
+    ) -> rtk_identity::EnrollmentAuthentication {
+        let rtk_sdk::TypedDecision::FirstDeviceEnrollment(decision) =
+            rtk_codec::from_slice(&proposal.decision).unwrap()
+        else {
+            panic!("not a first-device enrollment");
+        };
+        let challenge = rtk_identity::FirstDeviceAuthentication {
+            ticket: decision.ticket,
+            principal: proposal.principal,
+            device: decision.device,
+            device_key: decision.device_key,
+            controllers: decision.controllers.clone(),
+            recovery_key: decision.recovery_key,
+            proposal: proposal.id,
+        }
+        .challenge()
+        .unwrap();
+        rtk_identity::EnrollmentAuthentication {
+            assertion: self.assert(origin, &challenge, flags),
+            key: KeyMaterial::Passkey {
+                credential_id: self.credential_id.clone(),
+                cose_key: self.cose_key(),
+            },
+        }
+    }
+}
+
+/// The recovery code a native client opens from its sealed handoff.
+fn open_code(native: &X25519Secret, proposal: ProposalId, sealed: &HpkeEnvelope) -> RecoveryCode {
+    RecoveryCode::from_bytes(
+        &rtk_crypto::hpke_open(
+            native,
+            rtk_sdk::RECOVERY_CODE_CONTEXT,
+            proposal.as_bytes(),
+            sealed,
+        )
+        .unwrap(),
+    )
+    .unwrap()
+}
+
+async fn kt_devices(f: &Fixture, principal: PrincipalId) -> Vec<DeviceCertificate> {
+    let client = f.members[0].sequencer().await.unwrap();
+    let current: KtCurrent = client
+        .request(&KtRead { principal }, REQUEST)
+        .await
+        .unwrap();
+    current.entry.map(|entry| entry.devices).unwrap_or_default()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_enrolled_by_ticket_is_published_in_kt_and_its_ticket_redeems_once() {
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let (d_dir, d_runtime) = new_device(&f).await;
+    let d = api::Api::start(d_dir.path(), d_runtime.clone()).await;
+
+    // §4.2: the operator's native client asks for a ticket; its bearer token comes back sealed
+    // to that client's key, and the ticket lapses after 24 hours by default.
+    let native = native_key();
+    let grant = api::completed(
+        a.call::<ops::Enroll>(&issue(&native, TicketPrincipal::Agent, None))
+            .await,
+    )
+    .ticket
+    .unwrap()
+    .decode()
+    .unwrap();
+    let token = open(&native, &grant);
+    let principal = grant.ticket.principal.unwrap();
+    assert_eq!(
+        grant.ticket.expiry,
+        grant
+            .ticket
+            .issued_at
+            .saturating_add(DurationMs::from_hours(24))
+    );
+
+    // The agent presents the ticket with its locally generated key, as the first device of
+    // the principal the ticket names.
+    let presentation = api::completed(
+        d.call::<ops::Enroll>(&present(&grant.ticket, None, None, None))
+            .await,
+    )
+    .presentation
+    .unwrap()
+    .decode()
+    .unwrap();
+    let certificate = presentation.certificate.statement.clone();
+    assert_eq!(
+        certificate,
+        DeviceCertificate {
+            device: d_runtime.device(),
+            principal,
+            device_key: d_runtime.endpoint().device_key(),
+            client_class: ClientClass::Native,
+            key_custody: KeyCustody::PrincipalHeld,
+            admitted_by: Admitter::Device(d_runtime.device()),
+            issued_at: certificate.issued_at,
+        }
+    );
+
+    // Without a valid proof of possession the ticket is refused, and nothing is spent.
+    let mut forged = presentation.clone();
+    forged.proof.signature = EnrollmentProof::sign_ticket(
+        grant.ticket.id,
+        certificate.device,
+        &SigningKey::generate(&mut SeededRng::from_u64(81), KeyClass::Device),
+    )
+    .unwrap()
+    .signature;
+    reported(
+        a.call::<ops::Enroll>(&enroll(EnrollLink::RedeemTicket {
+            claim: claim(&grant, &token, forged),
+        }))
+        .await,
+        Outcome::SignatureInvalid,
+    );
+
+    // Redeemed: the org's identity authority certifies the agent and records its device in KT.
+    let redeem = enroll(EnrollLink::RedeemTicket {
+        claim: claim(&grant, &token, presentation.clone()),
+    });
+    let approval = api::completed(a.call::<ops::Enroll>(&redeem).await)
+        .approval
+        .unwrap();
+    let credential = approval.decode().unwrap().credential.statement;
+    assert_eq!(credential.principal_id, principal);
+    assert_eq!(credential.kind, PrincipalKind::Agent);
+    assert_eq!(
+        credential.controller_set,
+        Some(presentation.controllers.clone())
+    );
+    assert_eq!(kt_devices(&f, principal).await, vec![certificate.clone()]);
+    // The same claim again answers with the same approval.
+    assert_eq!(
+        api::completed(a.call::<ops::Enroll>(&redeem).await).approval,
+        Some(approval.clone())
+    );
+
+    // A second agent presenting the redeemed ticket is refused, and no device is added.
+    let now = f.members[0].endpoint().now();
+    reported(
+        a.call::<ops::Enroll>(&enroll(EnrollLink::RedeemTicket {
+            claim: claim(&grant, &token, other_presentation(&grant.ticket, 82, now)),
+        }))
+        .await,
+        Outcome::NotAdmitted,
+    );
+    assert_eq!(kt_devices(&f, principal).await, vec![certificate.clone()]);
+
+    // An expired ticket is refused.
+    let short = api::completed(
+        a.call::<ops::Enroll>(&issue(
+            &native,
+            TicketPrincipal::Agent,
+            Some(DurationMs::from_secs(1)),
+        ))
+        .await,
+    )
+    .ticket
+    .unwrap()
+    .decode()
+    .unwrap();
+    let late = other_presentation(&short.ticket, 83, f.members[0].endpoint().now());
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    reported(
+        a.call::<ops::Enroll>(&enroll(EnrollLink::RedeemTicket {
+            claim: claim(&short, &open(&native, &short), late),
+        }))
+        .await,
+        Outcome::NotAdmitted,
+    );
+    assert!(
+        kt_devices(&f, short.ticket.principal.unwrap())
+            .await
+            .is_empty()
+    );
+
+    // The agent takes on its identity and authenticates to the broker as it.
+    let (d_runtime, d) = install(&f, &d_dir, d, d_runtime, approval).await;
+    assert_eq!(d_runtime.principal(), principal);
+    assert_eq!(d_runtime.device(), certificate.device);
+    d.close().await;
+    a.close().await;
+    drop(d_runtime);
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_human_first_device_enrolls_in_a_ceremony_and_receives_its_recovery_code_once() {
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+
+    // §4.2: a human's first device enrolls with an invitation from the org, in a ceremony that
+    // names every key it generates and the native client its recovery code is released to.
+    let (d_dir, d_runtime, d_key) = new_device_with_key(&f).await;
+    let d = api::Api::start(d_dir.path(), d_runtime.clone()).await;
+    let native = native_key();
+    let grant = api::completed(
+        a.call::<ops::Enroll>(&issue(&native, TicketPrincipal::Human, None))
+            .await,
+    )
+    .ticket
+    .unwrap()
+    .decode()
+    .unwrap();
+    let token = open(&native, &grant);
+    let principal = grant.ticket.principal.unwrap();
+    let human = native_key();
+    let ceremony = proposed(
+        d.call::<ops::Enroll>(&present(&grant.ticket, Some(&human), None, None))
+            .await,
+        Outcome::CeremonyRequired,
+    );
+    let shown = d_runtime.endpoint().proposal(ceremony).await.unwrap();
+    for warning in [
+        "can phish it",
+        "Losing every device and the recovery code loses this identity",
+        "cannot be recovered",
+        "the second controller key and the recovery signer are part of this enrollment",
+    ] {
+        assert!(shown.text.contains(warning), "{}", shown.text);
+    }
+    let recipient: String = human
+        .public_key()
+        .to_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert!(
+        shown.text.contains(&recipient),
+        "the ceremony names the client"
+    );
+    let confirmed = confirmation(&d, d_runtime.endpoint(), &d_key, ceremony).await;
+    let passkey = Passkey::new();
+    let authentication = passkey.authenticate(&shown.proposal, ORIGIN, PRESENT | VERIFIED);
+    let presentation = api::completed(
+        d.call::<ops::Enroll>(&present(
+            &grant.ticket,
+            Some(&human),
+            Some(confirmed.clone()),
+            Some(&authentication),
+        ))
+        .await,
+    )
+    .presentation
+    .unwrap()
+    .decode()
+    .unwrap();
+    let recovery_key = presentation.recovery.as_ref().unwrap().key;
+
+    // Without the adopted WebAuthn verifier, the org's identity authority enrolls no human; the
+    // invitation is not spent.
+    let redeem = || {
+        enroll(EnrollLink::RedeemTicket {
+            claim: claim(&grant, &token, presentation.clone()),
+        })
+    };
+    reported(
+        a.call::<ops::Enroll>(&redeem()).await,
+        Outcome::CapabilityAbsent,
+    );
+    // The daemon configured with its WebAuthn relying party verifies passkey assertions with
+    // the adopted verifier.
+    let config = rtkd_core::config::DaemonConfig::from_toml(&format!(
+        "[webauthn]\nrp_id = \"{RP_ID}\"\norigin = \"{ORIGIN}\"\n"
+    ))
+    .unwrap();
+    rtkd_core::identity::install_webauthn(
+        f.members[0].endpoint(),
+        config.webauthn().unwrap().unwrap(),
+    )
+    .unwrap();
+    // An enrollment the human did not confirm is refused.
+    let mut unconfirmed = presentation.clone();
+    unconfirmed.ceremony = None;
+    reported(
+        a.call::<ops::Enroll>(&enroll(EnrollLink::RedeemTicket {
+            claim: claim(&grant, &token, unconfirmed),
+        }))
+        .await,
+        Outcome::PolicyDenied,
+    );
+    // So is an assertion made at another origin, over another challenge, without user
+    // verification, by another passkey than it names, or that does not parse; the invitation
+    // stays unspent.
+    let other = Passkey::new();
+    let mut misnamed = passkey.authenticate(&shown.proposal, ORIGIN, PRESENT | VERIFIED);
+    misnamed.key = KeyMaterial::Passkey {
+        credential_id: passkey.credential_id.clone(),
+        cose_key: other.cose_key(),
+    };
+    let mut elsewhere = authentication.clone();
+    elsewhere.assertion = passkey.assert(ORIGIN, &[9; 32], PRESENT | VERIFIED);
+    let mut malformed = authentication.clone();
+    malformed.assertion = rtk_proto::ControllerSignature::WebAuthn {
+        authenticator_data: vec![0; 36],
+        client_data_json: b"{".to_vec(),
+        signature: vec![0; 70],
+    };
+    for refused in [
+        passkey.authenticate(&shown.proposal, "https://evil.example", PRESENT | VERIFIED),
+        elsewhere,
+        passkey.authenticate(&shown.proposal, ORIGIN, PRESENT),
+        misnamed,
+        malformed,
+    ] {
+        let mut presented = presentation.clone();
+        presented.authentication = Some(refused);
+        reported(
+            a.call::<ops::Enroll>(&enroll(EnrollLink::RedeemTicket {
+                claim: claim(&grant, &token, presented),
+            }))
+            .await,
+            Outcome::SignatureInvalid,
+        );
+    }
+    let approval = api::completed(a.call::<ops::Enroll>(&redeem()).await)
+        .approval
+        .unwrap();
+    let credential = approval.decode().unwrap().credential.statement;
+    assert_eq!(credential.kind, PrincipalKind::Human);
+    let controllers = credential.controller_set.clone().unwrap();
+    assert_eq!(controllers.keys().len(), 2);
+    assert_eq!(controllers.change_threshold(), 2);
+    let first = presentation.certificate.statement.device;
+    let (d_runtime, d) = install(&f, &d_dir, d, d_runtime, approval).await;
+    assert_eq!(d_runtime.principal(), principal);
+    assert_eq!(
+        d_runtime
+            .endpoint()
+            .identity_facts(principal)
+            .await
+            .unwrap()
+            .recovery_key,
+        Some(recovery_key)
+    );
+
+    // The enrollment's own confirmation releases the recovery code, once, to the client it
+    // names; a shared shell releases nothing.
+    d_runtime
+        .endpoint()
+        .record_posture(posture(
+            &f,
+            principal,
+            first,
+            &controllers,
+            d_runtime.endpoint().now(),
+        ))
+        .await
+        .unwrap();
+    let mut shell = confirmed.decode().unwrap().statement;
+    shell.channel = rtk_proto::CeremonyChannel::SharedShell;
+    let code_request = |confirmation| enroll(EnrollLink::RecoveryCode { confirmation });
+    reported(
+        d.call::<ops::Enroll>(&code_request(
+            Rce::new(&Signed::sign(shell, &d_key).unwrap()).unwrap(),
+        ))
+        .await,
+        Outcome::SeparationRequired,
+    );
+    let sealed = api::completed(
+        d.call::<ops::Enroll>(&code_request(confirmed.clone()))
+            .await,
+    )
+    .recovery_code
+    .unwrap()
+    .decode()
+    .unwrap();
+    assert_eq!(
+        open_code(&human, ceremony, &sealed).verifying_key(),
+        recovery_key
+    );
+    // Any client repeating the request receives the same envelope, sealed to the named client:
+    // no request names another.
+    let another = api::completed(
+        d.call::<ops::Enroll>(&code_request(confirmed.clone()))
+            .await,
+    )
+    .recovery_code
+    .unwrap()
+    .decode()
+    .unwrap();
+    assert_eq!(another, sealed);
+    let attacker = native_key();
+    assert!(
+        rtk_crypto::hpke_open(
+            &attacker,
+            rtk_sdk::RECOVERY_CODE_CONTEXT,
+            ceremony.as_bytes(),
+            &sealed
+        )
+        .is_err()
+    );
+    // With the code released, there is nothing left to propose releasing to another client.
+    reported(
+        d.call::<ops::Enroll>(&enroll(EnrollLink::RecoverySetup {
+            recipient: attacker.public_key().to_bytes(),
+        }))
+        .await,
+        Outcome::NotFound,
+    );
+    d.close().await;
+    a.close().await;
+    drop(d_runtime);
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_device_recovers_with_the_recovery_code_once_in_an_objection_window() {
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+
+    // An agent enrolled by ticket; its device generated the recovery signer, which the org's
+    // identity authority recorded at redemption.
+    let (d_dir, d_runtime, d_key) = new_device_with_key(&f).await;
+    let d = api::Api::start(d_dir.path(), d_runtime.clone()).await;
+    let native = native_key();
+    let grant = api::completed(
+        a.call::<ops::Enroll>(&issue(&native, TicketPrincipal::Agent, None))
+            .await,
+    )
+    .ticket
+    .unwrap()
+    .decode()
+    .unwrap();
+    let principal = grant.ticket.principal.unwrap();
+    let presentation = api::completed(
+        d.call::<ops::Enroll>(&present(&grant.ticket, None, None, None))
+            .await,
+    )
+    .presentation
+    .unwrap()
+    .decode()
+    .unwrap();
+    let recovery_key = presentation.recovery.as_ref().unwrap().key;
+    let approval = api::completed(
+        a.call::<ops::Enroll>(&enroll(EnrollLink::RedeemTicket {
+            claim: claim(&grant, &open(&native, &grant), presentation.clone()),
+        }))
+        .await,
+    )
+    .approval
+    .unwrap();
+    let controllers = approval
+        .decode()
+        .unwrap()
+        .credential
+        .statement
+        .controller_set
+        .unwrap();
+    let (d_runtime, d) = install(&f, &d_dir, d, d_runtime, approval).await;
+
+    // The operator's native client receives the recovery code through a ceremony that names it.
+    let operator = native_key();
+    let setup = proposed(
+        d.call::<ops::Enroll>(&enroll(EnrollLink::RecoverySetup {
+            recipient: operator.public_key().to_bytes(),
+        }))
+        .await,
+        Outcome::CeremonyRequired,
+    );
+    d_runtime
+        .endpoint()
+        .record_posture(posture(
+            &f,
+            principal,
+            d_runtime.device(),
+            &controllers,
+            d_runtime.endpoint().now(),
+        ))
+        .await
+        .unwrap();
+    let sealed = api::completed(
+        d.call::<ops::Enroll>(&enroll(EnrollLink::RecoveryCode {
+            confirmation: confirmation(&d, d_runtime.endpoint(), &d_key, setup).await,
+        }))
+        .await,
+    )
+    .recovery_code
+    .unwrap()
+    .decode()
+    .unwrap();
+    let code = open_code(&operator, setup, &sealed);
+    assert_eq!(code.verifying_key(), recovery_key);
+
+    // §4.6, second loss case: on a new device the native client derives the recovery signer
+    // from the code and signs the device's certificate and the rotation to a fresh code. The
+    // code itself never reaches a daemon.
+    let (n_dir, n_runtime) = new_device(&f).await;
+    let n = api::Api::start(n_dir.path(), n_runtime.clone()).await;
+    let now = n_runtime.endpoint().now();
+    let recovered = DeviceCertificate {
+        device: n_runtime.device(),
+        principal,
+        device_key: n_runtime.endpoint().device_key(),
+        client_class: ClientClass::Native,
+        key_custody: KeyCustody::PrincipalHeld,
+        admitted_by: Admitter::RecoverySigner(principal),
+        issued_at: now,
+    };
+    let next = RecoveryCode::generate(&mut rand_core::OsRng);
+    let rotation = RecoveryKeyRotation {
+        principal,
+        new_key: next.verifying_key(),
+        rotated_at: now,
+    };
+    let admission = api::completed(
+        n.call::<ops::Enroll>(&enroll(EnrollLink::RecoverWithKey {
+            certificate: Rce::new(&Signed {
+                signature: code.sign(&recovered).unwrap(),
+                statement: recovered.clone(),
+            })
+            .unwrap(),
+            rotation: Rce::new(&Signed {
+                signature: code.sign(&rotation).unwrap(),
+                statement: rotation,
+            })
+            .unwrap(),
+        }))
+        .await,
+    )
+    .admission
+    .unwrap();
+    // The org's identity authority records the recovered device and the rotation, and
+    // publishes the device in KT.
+    let approval = api::completed(
+        a.call::<ops::Enroll>(&enroll(EnrollLink::AdmitRecovery { admission }))
+            .await,
+    )
+    .approval
+    .unwrap();
+    assert!(kt_devices(&f, principal).await.contains(&recovered));
+
+    // The code is consumed: a device it certifies now is refused.
+    let thief = SigningKey::generate(&mut SeededRng::from_u64(84), KeyClass::Device);
+    let stolen = DeviceCertificate {
+        device: DeviceId::from_bytes([84; 16]),
+        device_key: thief.verifying_key(),
+        ..recovered.clone()
+    };
+    let again = RecoveryKeyRotation {
+        principal,
+        new_key: RecoveryCode::generate(&mut rand_core::OsRng).verifying_key(),
+        rotated_at: now,
+    };
+    reported(
+        a.call::<ops::Enroll>(&enroll(EnrollLink::AdmitRecovery {
+            admission: Rce::new(&rtk_identity::RecoveryAdmission {
+                certificate: Signed {
+                    signature: code.sign(&stolen).unwrap(),
+                    statement: stolen,
+                },
+                device_signature: thief
+                    .sign(rtk_identity::DEVICE_SET_RECOVERY_KEY_ROTATION, &again)
+                    .unwrap(),
+                rotation: Signed {
+                    signature: code.sign(&again).unwrap(),
+                    statement: again,
+                },
+            })
+            .unwrap(),
+        }))
+        .await,
+        Outcome::NotAdmitted,
+    );
+
+    // The new device takes on the recovered identity. Until its announcement reaches the
+    // sequencer, and then until the objection window closes, its high-risk rights are withheld.
+    let (n_runtime, n) = install(&f, &n_dir, n, n_runtime, approval).await;
+    assert_eq!(n_runtime.principal(), principal);
+    assert!(
+        n_runtime
+            .endpoint()
+            .high_risk_withheld(principal, n_runtime.device())
+            .await
+            .unwrap()
+    );
+    rtkd_core::identity::maintain(&n_runtime).await.unwrap();
+    let state = n_runtime.endpoint().identity_state().await.unwrap();
+    let record = state.recoveries.last().unwrap();
+    assert!(matches!(record.state, RecoveryState::WindowOpen { .. }));
+    let event = record.event.clone().unwrap();
+    assert_eq!(
+        rtk_identity::member_visible_text_named(&event, "Alice", None),
+        "Alice recovered using a recovery key. No device survived."
+    );
+    assert!(
+        n_runtime
+            .endpoint()
+            .high_risk_withheld(principal, n_runtime.device())
+            .await
+            .unwrap()
+    );
+
+    // The first device had in fact survived (the code was phished): it learns of the recovery
+    // from the principal's journal and vetoes it.
+    let pending = rtk_sdk::proposal_id(&event.digest().unwrap());
+    let seen = api::completed(
+        d.call::<ops::ControllerGet>(&PrincipalRequest { principal })
+            .await,
+    );
+    assert!(seen.pending.contains(&pending));
+    reported(
+        d.call::<ops::IdentityVeto>(&IdentityVetoRequest {
+            proposal: pending,
+            recovery: None,
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    until(async || {
+        rtkd_core::identity::maintain(&n_runtime).await.is_ok()
+            && n_runtime
+                .endpoint()
+                .identity_state()
+                .await
+                .is_ok_and(|state| {
+                    state.recoveries.last().map(|record| &record.state)
+                        == Some(&RecoveryState::Vetoed)
+                        && state
+                            .vetoed_recovery_devices()
+                            .any(|device| device == recovered.device)
+                })
+    })
+    .await;
+    n.close().await;
+    d.close().await;
+    a.close().await;
+    drop((n_runtime, d_runtime));
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_re_issuance_waits_out_its_window_and_a_surviving_device_vetoes_it() {
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+
+    // An agent enrolled by ticket through its org's identity authority.
+    let (d_dir, d_runtime) = new_device(&f).await;
+    let d = api::Api::start(d_dir.path(), d_runtime.clone()).await;
+    let native = native_key();
+    let grant = api::completed(
+        a.call::<ops::Enroll>(&issue(&native, TicketPrincipal::Agent, None))
+            .await,
+    )
+    .ticket
+    .unwrap()
+    .decode()
+    .unwrap();
+    let principal = grant.ticket.principal.unwrap();
+    let presentation = api::completed(
+        d.call::<ops::Enroll>(&present(&grant.ticket, None, None, None))
+            .await,
+    )
+    .presentation
+    .unwrap()
+    .decode()
+    .unwrap();
+    let approval = api::completed(
+        a.call::<ops::Enroll>(&enroll(EnrollLink::RedeemTicket {
+            claim: claim(&grant, &open(&native, &grant), presentation),
+        }))
+        .await,
+    )
+    .approval
+    .unwrap();
+    let (d_runtime, d) = install(&f, &d_dir, d, d_runtime, approval).await;
+
+    // §4.6, third loss case: the identity authority's re-identification procedure re-issues the
+    // principal as a new one. It journals the re-issuance for the principal under its own
+    // access (the principal's devices are presumed lost) and hands its operator the ticket the
+    // new principal enrolls with.
+    let operator = native_key();
+    let reissued = api::completed(
+        a.call::<ops::Enroll>(&enroll(EnrollLink::Reissue {
+            principal,
+            recipient: operator.public_key().to_bytes(),
+            kind: TicketPrincipal::Agent,
+        }))
+        .await,
+    );
+    let proposal = reissued.proposal.unwrap();
+    let ticket = reissued.ticket.unwrap().decode().unwrap();
+    assert_ne!(ticket.ticket.principal, Some(principal));
+
+    // A device that in fact survived reads it from its principal's journal, as members see it,
+    // and its high-risk rights are withheld.
+    rtkd_core::identity::maintain(&d_runtime).await.unwrap();
+    let state = d_runtime.endpoint().identity_state().await.unwrap();
+    let record = state
+        .recoveries
+        .iter()
+        .find(|record| {
+            record
+                .event
+                .as_ref()
+                .is_some_and(|event| rtk_sdk::proposal_id(&event.digest().unwrap()) == proposal)
+        })
+        .unwrap();
+    assert!(matches!(record.state, RecoveryState::WindowOpen { .. }));
+    let event = record.event.clone().unwrap();
+    assert_eq!(
+        rtk_identity::member_visible_text_named(&event, "Agent", Some("Acme")),
+        "Agent's identity was re-issued by Acme. There is no cryptographic continuity."
+    );
+    assert_eq!(
+        event.principal_marking().unwrap().text(),
+        "reissued — no continuity"
+    );
+    assert!(
+        d_runtime
+            .endpoint()
+            .high_risk_withheld(principal, d_runtime.device())
+            .await
+            .unwrap()
+    );
+
+    // While its window is open, the new principal's ticket does not redeem.
+    let token = open(&operator, &ticket);
+    let presented = other_presentation(&ticket.ticket, 92, f.members[0].endpoint().now());
+    let redeem = || {
+        enroll(EnrollLink::RedeemTicket {
+            claim: claim(&ticket, &token, presented.clone()),
+        })
+    };
+    reported(
+        a.call::<ops::Enroll>(&redeem()).await,
+        Outcome::PolicyDenied,
+    );
+
+    // The surviving device vetoes the re-issuance: it never takes effect.
+    reported(
+        d.call::<ops::IdentityVeto>(&IdentityVetoRequest {
+            proposal,
+            recovery: None,
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    reported(
+        a.call::<ops::Enroll>(&redeem()).await,
+        Outcome::PolicyDenied,
+    );
+    assert!(!kt_devices(&f, principal).await.is_empty());
+    d.close().await;
+    a.close().await;
+    drop(d_runtime);
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_holding_no_org_key_enrolls_and_its_changes_reach_kt_through_the_authority() {
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+
+    // A prospective device starts with the org's public trust only: no key of the org.
+    let (d_dir, d_runtime, keys) = new_device_with_keys(&f).await;
+    let d_key = keys.device.clone();
+    let d = api::Api::start(d_dir.path(), d_runtime.clone()).await;
+    let native = native_key();
+    let grant = api::completed(
+        a.call::<ops::Enroll>(&issue(&native, TicketPrincipal::Agent, None))
+            .await,
+    )
+    .ticket
+    .unwrap()
+    .decode()
+    .unwrap();
+    let principal = grant.ticket.principal.unwrap();
+    let presentation = api::completed(
+        d.call::<ops::Enroll>(&present(&grant.ticket, None, None, None))
+            .await,
+    )
+    .presentation
+    .unwrap()
+    .decode()
+    .unwrap();
+    let approval = api::completed(
+        a.call::<ops::Enroll>(&enroll(EnrollLink::RedeemTicket {
+            claim: claim(&grant, &open(&native, &grant), presentation),
+        }))
+        .await,
+    )
+    .approval
+    .unwrap();
+    let controllers = approval
+        .decode()
+        .unwrap()
+        .credential
+        .statement
+        .controller_set
+        .unwrap();
+    let (d_runtime, d) = install(&f, &d_dir, d, d_runtime, approval).await;
+    d_runtime
+        .endpoint()
+        .record_posture(posture(
+            &f,
+            principal,
+            d_runtime.device(),
+            &controllers,
+            d_runtime.endpoint().now(),
+        ))
+        .await
+        .unwrap();
+
+    // That device links a second one in a ceremony on its separated channel. It holds no
+    // authority key, so it cannot publish the grown device set itself: it journals the change.
+    let (e_dir, e_runtime) = new_device(&f).await;
+    let e = api::Api::start(e_dir.path(), e_runtime.clone()).await;
+    let invitation = api::completed(d.call::<ops::Enroll>(&enroll(EnrollLink::Invite)).await)
+        .invitation
+        .unwrap();
+    let offer = api::completed(
+        e.call::<ops::Enroll>(&enroll(EnrollLink::Offer {
+            invitation: invitation.clone(),
+        }))
+        .await,
+    )
+    .offer
+    .unwrap();
+    let approve = enroll(EnrollLink::Approve { invitation, offer });
+    let proposal = proposed(
+        d.call::<ops::Enroll>(&approve).await,
+        Outcome::CeremonyRequired,
+    );
+    reported(
+        d.call::<ops::Confirm>(&ConfirmRequest {
+            secret_grants: vec![],
+            confirmation: Some(confirmation(&d, d_runtime.endpoint(), &d_key, proposal).await),
+            proposal,
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    let linked = api::completed(d.call::<ops::Enroll>(&approve).await)
+        .approval
+        .unwrap()
+        .decode()
+        .unwrap()
+        .certificate
+        .statement;
+    assert!(!kt_devices(&f, principal).await.contains(&linked));
+
+    // The org's identity authority reads the principal's journal and publishes the change.
+    rtkd_core::identity::maintain(&f.members[0]).await.unwrap();
+    assert!(kt_devices(&f, principal).await.contains(&linked));
+
+    // The principal binds an external key to the controller role, changes its controller set
+    // with it, renews it and revokes it as compromised. Each reaches KT through the authority,
+    // which installs the binding from the principal's journal and evaluates the principal's
+    // statements with it (§4.11).
+    d_runtime
+        .sequencer()
+        .await
+        .unwrap()
+        .refresh_authority()
+        .await
+        .unwrap();
+    let confirm = async |proposal| {
+        reported(
+            d.call::<ops::Confirm>(&ConfirmRequest {
+                secret_grants: vec![],
+                confirmation: Some(confirmation(&d, d_runtime.endpoint(), &d_key, proposal).await),
+                proposal,
+            })
+            .await,
+            Outcome::DurablyQueued,
+        );
+    };
+    let external = SigningKey::generate(&mut SeededRng::from_u64(79), KeyClass::Controller);
+    let material = KeyMaterial::ExternalEd25519(external.verifying_key());
+    let key_id = material.id().unwrap();
+    let both = [&keys.working, &keys.recovery];
+    let bind = |from: rtk_types::Timestamp, expiry: rtk_types::Timestamp| {
+        let statement = rtk_proto::SignedControllerStatement::sign_ed25519(
+            rtk_proto::ControllerStatement {
+                principal,
+                body: rtk_proto::ControllerStatementBody::RoleBinding(rtk_proto::RoleBinding {
+                    role: rtk_proto::BindingRole::Controller,
+                    key: material.clone(),
+                    validity_start: from,
+                    expiry,
+                    status_sources: vec![],
+                }),
+                signed_at: from,
+            },
+            &both,
+        )
+        .unwrap();
+        let evidence = rtk_identity::IdentityAttestation::sign_ed25519(
+            principal,
+            material.clone(),
+            from,
+            expiry,
+            &keys.working,
+            &external,
+            None,
+        )
+        .unwrap()
+        .evidence(None, None);
+        KeyBindRequest {
+            statement: Rce::new(&statement).unwrap(),
+            evidence: Rce::new(&evidence).unwrap(),
+        }
+    };
+    let change = |base_version, change, signers: &[&SigningKey], external_signs: bool| {
+        let now = d_runtime.endpoint().now();
+        let statement = rtk_proto::ControllerStatement {
+            principal,
+            body: rtk_proto::ControllerStatementBody::ControllerChange {
+                base_version,
+                change,
+                proposed_at: now,
+            },
+            signed_at: now,
+        };
+        let mut signed =
+            rtk_proto::SignedControllerStatement::sign_ed25519(statement.clone(), signers).unwrap();
+        if external_signs {
+            signed.signatures.push((
+                key_id,
+                rtk_proto::ControllerSignature::Ed25519(
+                    external
+                        .sign(
+                            rtk_proto::Statement::statement_class(&statement),
+                            &statement,
+                        )
+                        .unwrap(),
+                ),
+            ));
+        }
+        ControllerStatementRequest {
+            statement: Rce::new(&signed).unwrap(),
+        }
+    };
+    let client = f.members[0].sequencer().await.unwrap();
+    let published = async || {
+        rtkd_core::identity::maintain(&f.members[0]).await.unwrap();
+        let entry = client
+            .request::<_, KtCurrent>(&KtRead { principal }, REQUEST)
+            .await
+            .unwrap()
+            .entry
+            .unwrap();
+        let binding = entry
+            .attributes
+            .into_iter()
+            .find_map(|attribute| match attribute {
+                rtk_kt::KtAttribute::ExternalKeyRole(binding)
+                    if binding.key_fingerprint == key_id.as_bytes().to_vec() =>
+                {
+                    Some(binding)
+                }
+                _ => None,
+            });
+        (binding, entry.controller_set.unwrap().version())
+    };
+
+    // Bound: the binding is in KT.
+    let now = d_runtime.endpoint().now();
+    confirm(proposed(
+        d.call::<ops::KeyBind>(&bind(now, now.saturating_add(DurationMs::from_days(1))))
+            .await,
+        Outcome::CeremonyRequired,
+    ))
+    .await;
+    assert_eq!(
+        d_runtime
+            .endpoint()
+            .external_bindings()
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let (binding, version) = published().await;
+    let binding = binding.expect("the binding is recorded in KT");
+    assert_eq!(binding.role, "controller");
+    assert_eq!(
+        binding.expires_at,
+        Some(now.saturating_add(DurationMs::from_days(1)))
+    );
+    assert_eq!(binding.revoked_at, None);
+    assert_eq!(version, 1);
+
+    // The key joins the controller set, and then signs a change of it with the working key: the
+    // authority counts its signature through the binding.
+    reported(
+        d.call::<ops::ControllerChange>(&change(
+            1,
+            rtk_proto::ControllerSetChange::AddKey(material.clone()),
+            &both,
+            false,
+        ))
+        .await,
+        Outcome::DurablyQueued,
+    );
+    let compromised_since = d_runtime.endpoint().now();
+    let added = KeyMaterial::Ed25519(
+        SigningKey::generate(&mut SeededRng::from_u64(81), KeyClass::Controller).verifying_key(),
+    );
+    reported(
+        d.call::<ops::ControllerChange>(&change(
+            2,
+            rtk_proto::ControllerSetChange::AddKey(added),
+            &[&keys.working],
+            true,
+        ))
+        .await,
+        Outcome::DurablyQueued,
+    );
+    assert_eq!(published().await.1, 3);
+
+    // Renewed before it expires: KT carries the new expiry.
+    let renewed = d_runtime.endpoint().now();
+    confirm(proposed(
+        d.call::<ops::KeyBind>(&bind(
+            renewed,
+            renewed.saturating_add(DurationMs::from_days(2)),
+        ))
+        .await,
+        Outcome::CeremonyRequired,
+    ))
+    .await;
+    let (binding, _) = published().await;
+    assert_eq!(
+        binding.unwrap().expires_at,
+        Some(renewed.saturating_add(DurationMs::from_days(2)))
+    );
+
+    // A revocation without the signatures it needs revokes nothing (§4.11). The endpoint
+    // refuses to journal it, and one sent around the endpoint straight to the sequencer is
+    // journaled there but honored neither by the identity authority, which keeps the binding
+    // and the controller set it published, nor by the principal's device.
+    let revocation = rtk_identity::BindingRevocation {
+        principal,
+        binding: d_runtime.endpoint().external_bindings().await.unwrap()[0]
+            .binding_id()
+            .unwrap(),
+        compromised_since: Some(compromised_since),
+    };
+    let unsigned = rtk_identity::IdentityRecord::BindingRevocation {
+        proof: rtk_identity::BindingRevocationProof::Controllers {
+            statement: revocation.clone(),
+            signatures: vec![],
+        },
+        revocation: revocation.clone(),
+    };
+    let d_client = d_runtime.sequencer().await.unwrap();
+    let refused = d_runtime
+        .endpoint()
+        .submit_identity_record(&d_client, unsigned.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        rtk_types::HasOutcome::outcome(&refused),
+        Outcome::PolicyDenied
+    );
+    let _: rtk_broker::wire::IdentityReceipt = d_client
+        .request(
+            &rtk_broker::wire::IdentitySubmit {
+                event: rtk_identity::IdentityEvent::Record(unsigned)
+                    .to_authority()
+                    .unwrap(),
+                authority: None,
+            },
+            REQUEST,
+        )
+        .await
+        .unwrap();
+    rtkd_core::identity::maintain(&d_runtime).await.unwrap();
+    let (binding, version) = published().await;
+    assert_eq!(binding.unwrap().revoked_at, None);
+    assert_eq!(version, 3);
+    let journaled = d_runtime.endpoint().identity_state().await.unwrap();
+    assert!(matches!(
+        journaled.revocations.as_slice(),
+        [record] if record.state == rtk_identity::RevocationState::Refused(rtk_identity::IdentityError::PolicyDenied)
+    ));
+    assert_eq!(journaled.controller_set.unwrap().version(), 3);
+    assert_eq!(
+        d_runtime.endpoint().external_bindings().await.unwrap()[0].revoked_at(),
+        None
+    );
+    assert!(
+        d_runtime
+            .endpoint()
+            .controller_suspect_ranges()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // A second external key is bound. Then two revocations go straight to the sequencer and
+    // are read in one page: the first key and the working key revoke the first key's binding,
+    // and the same two sign the second binding's revocation. The first takes effect before the
+    // second is decided, so the first key's signature no longer counts there and the second,
+    // below the change threshold, revokes nothing, at the device and at the authority alike
+    // (§4.11).
+    let second = SigningKey::generate(&mut SeededRng::from_u64(83), KeyClass::Controller);
+    let second_material = KeyMaterial::ExternalEd25519(second.verifying_key());
+    let second_id = second_material.id().unwrap();
+    let bound_at = d_runtime.endpoint().now();
+    let second_until = bound_at.saturating_add(DurationMs::from_days(1));
+    let second_statement = rtk_proto::SignedControllerStatement::sign_ed25519(
+        rtk_proto::ControllerStatement {
+            principal,
+            body: rtk_proto::ControllerStatementBody::RoleBinding(rtk_proto::RoleBinding {
+                role: rtk_proto::BindingRole::Controller,
+                key: second_material.clone(),
+                validity_start: bound_at,
+                expiry: second_until,
+                status_sources: vec![],
+            }),
+            signed_at: bound_at,
+        },
+        &both,
+    )
+    .unwrap();
+    let second_evidence = rtk_identity::IdentityAttestation::sign_ed25519(
+        principal,
+        second_material.clone(),
+        bound_at,
+        second_until,
+        &keys.working,
+        &second,
+        None,
+    )
+    .unwrap()
+    .evidence(None, None);
+    confirm(proposed(
+        d.call::<ops::KeyBind>(&KeyBindRequest {
+            statement: Rce::new(&second_statement).unwrap(),
+            evidence: Rce::new(&second_evidence).unwrap(),
+        })
+        .await,
+        Outcome::CeremonyRequired,
+    ))
+    .await;
+    // The authority installs the second binding too, before either revocation reaches it.
+    rtkd_core::identity::maintain(&d_runtime).await.unwrap();
+    rtkd_core::identity::maintain(&f.members[0]).await.unwrap();
+    let before = client
+        .request::<_, KtCurrent>(&KtRead { principal }, REQUEST)
+        .await
+        .unwrap()
+        .entry
+        .unwrap();
+    assert!(before.attributes.iter().any(|attribute| matches!(
+        attribute,
+        rtk_kt::KtAttribute::ExternalKeyRole(binding)
+            if binding.key_fingerprint == second_id.as_bytes().to_vec()
+                && binding.revoked_at.is_none()
+    )));
+    let installed = d_runtime.endpoint().external_bindings().await.unwrap();
+    let binding_of = |material: &KeyMaterial| {
+        installed
+            .iter()
+            .find(|binding| binding.key() == material)
+            .unwrap()
+            .clone()
+    };
+    let (first_binding, second_binding) = (binding_of(&material), binding_of(&second_material));
+    let revoked_by = |binding: &rtk_identity::ExternalRoleBinding| {
+        let statement = binding.revocation_statement(None).unwrap();
+        let signatures = vec![
+            (
+                KeyMaterial::Ed25519(keys.working.verifying_key())
+                    .id()
+                    .unwrap(),
+                rtk_proto::ControllerSignature::Ed25519(
+                    keys.working
+                        .sign(rtk_identity::BINDING_REVOCATION, &statement)
+                        .unwrap(),
+                ),
+            ),
+            (
+                key_id,
+                rtk_proto::ControllerSignature::Ed25519(
+                    external
+                        .sign(rtk_identity::BINDING_REVOCATION, &statement)
+                        .unwrap(),
+                ),
+            ),
+        ];
+        rtk_identity::IdentityRecord::BindingRevocation {
+            proof: rtk_identity::BindingRevocationProof::Controllers {
+                statement: statement.clone(),
+                signatures,
+            },
+            revocation: statement,
+        }
+    };
+    let mut journaled = Vec::new();
+    for record in [revoked_by(&first_binding), revoked_by(&second_binding)] {
+        let receipt: rtk_broker::wire::IdentityReceipt = d_client
+            .request(
+                &rtk_broker::wire::IdentitySubmit {
+                    event: rtk_identity::IdentityEvent::Record(record)
+                        .to_authority()
+                        .unwrap(),
+                    authority: None,
+                },
+                REQUEST,
+            )
+            .await
+            .unwrap();
+        journaled.push(receipt.receipt.statement);
+    }
+    rtkd_core::identity::maintain(&d_runtime).await.unwrap();
+    rtkd_core::identity::maintain(&f.members[0]).await.unwrap();
+    let entry = client
+        .request::<_, KtCurrent>(&KtRead { principal }, REQUEST)
+        .await
+        .unwrap()
+        .entry
+        .unwrap();
+    let revoked_in_kt = |id: rtk_proto::ControllerKeyId| {
+        entry
+            .attributes
+            .iter()
+            .find_map(|attribute| match attribute {
+                rtk_kt::KtAttribute::ExternalKeyRole(binding)
+                    if binding.key_fingerprint == id.as_bytes().to_vec() =>
+                {
+                    Some(binding.revoked_at)
+                }
+                _ => None,
+            })
+    };
+    assert!(matches!(revoked_in_kt(key_id), Some(Some(_))));
+    assert_eq!(revoked_in_kt(second_id), Some(None));
+    let installed = d_runtime.endpoint().external_bindings().await.unwrap();
+    let revoked_here = |material: &KeyMaterial| {
+        installed
+            .iter()
+            .find(|binding| binding.key() == material)
+            .unwrap()
+            .revocation()
+    };
+    // Recorded where the journal holds it: a statement journaled before it, even in the same
+    // millisecond, keeps the key's signature (§4.11).
+    assert_eq!(
+        revoked_here(&material),
+        Some(rtk_identity::JournalPoint {
+            at: journaled[0].sequenced_at,
+            position: journaled[0].position,
+        })
+    );
+    assert_eq!(revoked_here(&second_material), None);
+
+    // Revoked as compromised since before it signed the set change: KT records the revocation
+    // and the set returns to its version before the range.
+    let sign = |key: &SigningKey| {
+        (
+            KeyMaterial::Ed25519(key.verifying_key()).id().unwrap(),
+            rtk_proto::ControllerSignature::Ed25519(
+                key.sign(rtk_identity::BINDING_REVOCATION, &revocation)
+                    .unwrap(),
+            ),
+        )
+    };
+    let proof = rtk_identity::BindingRevocationProof::Controllers {
+        statement: revocation.clone(),
+        signatures: vec![sign(&keys.working), sign(&keys.recovery)],
+    };
+    confirm(proposed(
+        d.call::<ops::KeyRevoke>(&KeyRequest {
+            principal,
+            key: key_id.into(),
+            proof: Rce::new(&proof).unwrap(),
+        })
+        .await,
+        Outcome::CeremonyRequired,
+    ))
+    .await;
+    let (binding, version) = published().await;
+    assert!(binding.unwrap().revoked_at.is_some());
+    assert_eq!(version, 2);
+    e.close().await;
+    d.close().await;
+    a.close().await;
+    drop((d_runtime, e_runtime));
+    f.close().await;
+}

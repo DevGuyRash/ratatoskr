@@ -170,6 +170,7 @@ async fn monitor<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
         &authorized,
         &external.verifying_key(),
         now,
+        None,
         now,
         DurationMs::from_hours(1),
         None,

@@ -81,6 +81,14 @@ pub struct HttpResponse {
 }
 
 impl Network {
+    /// §17.3. Apply the same no-redirect rule before reading any HTTP response body.
+    pub fn check_response_status(status: StatusCode) -> Result<()> {
+        if status.is_redirection() {
+            return Err(Error::new(ErrorKind::Redirect));
+        }
+        Ok(())
+    }
+
     /// One effect-bearing HTTP attempt over a tracked, pinned connection. There are
     /// no redirects, connection-pool reuse, transparent retries, or background tasks.
     /// Keep `progress` to classify cancellation after the future has been dropped.
@@ -167,9 +175,7 @@ impl Connection {
             let (parts, mut incoming) = response.into_parts();
             progress.received(parts.status.as_u16());
             let body_result = async {
-                if parts.status.is_redirection() {
-                    return Err(Error::new(ErrorKind::Redirect));
-                }
+                Network::check_response_status(parts.status)?;
                 if parts
                     .headers
                     .get(header::CONTENT_LENGTH)

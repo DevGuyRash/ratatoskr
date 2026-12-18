@@ -1,0 +1,1952 @@
+//! Replaying a principal's identity journal (§4.6, §4.11, §12.9, F1): every statement, veto
+//! and recovery event at its sequencer's time, through the identity crate's own evaluators.
+use rtk_crypto::{KeyClass, SeededRng, SigningKey};
+use rtk_identity::*;
+use rtk_proto::{
+    Admitter, ControllerSetChange, ControllerStatement, ControllerStatementBody, DeviceCertificate,
+    KeyMaterial, Signed, SignedControllerStatement,
+};
+use rtk_types::{ClientClass, DeviceId, DurationMs, KeyCustody, OrgId, PrincipalId, Timestamp};
+
+const HOUR: u64 = 3_600_000;
+const WINDOW: DurationMs = DurationMs::from_hours(72);
+
+fn at(ms: u64) -> Timestamp {
+    Timestamp::from_millis(ms)
+}
+
+struct Principal {
+    id: PrincipalId,
+    org: OrgId,
+    controllers: Vec<SigningKey>,
+    recovery: SigningKey,
+    device: SigningKey,
+    devices: DeviceSet,
+    root: OrgRoot,
+    authority: SigningKey,
+    certificate: IdentityAuthorityKeyCertificate,
+}
+
+impl Principal {
+    fn new() -> Self {
+        let mut rng = SeededRng::from_u64(4100);
+        let id = PrincipalId::from_bytes([41; 16]);
+        let org = OrgId::from_bytes([42; 16]);
+        let device = SigningKey::generate(&mut rng, KeyClass::Device);
+        let recovery = SigningKey::generate(&mut rng, KeyClass::RecoverySigner);
+        let device_id = DeviceId::from_bytes([43; 16]);
+        let devices = DeviceSet::from_initial(
+            Signed::sign(
+                DeviceCertificate {
+                    principal: id,
+                    device: device_id,
+                    device_key: device.verifying_key(),
+                    client_class: ClientClass::Native,
+                    key_custody: KeyCustody::PrincipalHeld,
+                    admitted_by: Admitter::Device(device_id),
+                    issued_at: at(1),
+                },
+                &device,
+            )
+            .unwrap(),
+            &device.verifying_key(),
+            Some(recovery.verifying_key()),
+        )
+        .unwrap();
+        let root_key = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
+        let authority = SigningKey::generate(&mut rng, KeyClass::IdentityAuthority);
+        let certificate = IdentityAuthorityKeyCertificate::sign(
+            org,
+            authority.verifying_key(),
+            at(1),
+            at(10_000 * HOUR),
+            &root_key,
+        )
+        .unwrap();
+        Self {
+            id,
+            org,
+            controllers: (0..2)
+                .map(|_| SigningKey::generate(&mut rng, KeyClass::Controller))
+                .collect(),
+            recovery,
+            device,
+            devices,
+            root: OrgRoot::new(org, root_key.verifying_key()),
+            authority,
+            certificate,
+        }
+    }
+
+    fn set(&self, n: usize) -> ControllerSet {
+        ControllerSet::new(
+            1,
+            self.controllers[..n]
+                .iter()
+                .map(|key| KeyMaterial::Ed25519(key.verifying_key()))
+                .collect(),
+            1,
+            if n > 1 { 2 } else { 1 },
+        )
+        .unwrap()
+    }
+
+    /// A set change adding a fresh key, signed by `signers` at `signed_at`.
+    fn change(
+        &self,
+        seed: u64,
+        signers: &[&SigningKey],
+        signed_at: u64,
+    ) -> SignedControllerStatement {
+        let added = SigningKey::generate(&mut SeededRng::from_u64(seed), KeyClass::Controller);
+        SignedControllerStatement::sign_ed25519(
+            ControllerStatement {
+                principal: self.id,
+                body: ControllerStatementBody::ControllerChange {
+                    base_version: 1,
+                    change: ControllerSetChange::AddKey(KeyMaterial::Ed25519(
+                        added.verifying_key(),
+                    )),
+                    proposed_at: at(signed_at),
+                },
+                signed_at: at(signed_at),
+            },
+            signers,
+        )
+        .unwrap()
+    }
+
+    fn veto(&self, change: &SignedControllerStatement, signer: &SigningKey) -> IdentityEvent {
+        IdentityEvent::ControllerVeto(
+            SignedControllerStatement::sign_ed25519(
+                ControllerStatement {
+                    principal: self.id,
+                    body: ControllerStatementBody::Veto {
+                        change: change.digest().unwrap(),
+                    },
+                    signed_at: at(1),
+                },
+                &[signer],
+            )
+            .unwrap(),
+        )
+    }
+
+    fn replay(
+        &self,
+        set: &ControllerSet,
+        entries: &[(u64, IdentityEvent)],
+        suspect: &[(rtk_proto::ControllerKeyId, Timestamp)],
+        now: u64,
+    ) -> IdentityState {
+        self.replay_with(&self.devices, set, entries, suspect, now)
+    }
+
+    fn replay_with(
+        &self,
+        devices: &DeviceSet,
+        set: &ControllerSet,
+        entries: &[(u64, IdentityEvent)],
+        suspect: &[(rtk_proto::ControllerKeyId, Timestamp)],
+        now: u64,
+    ) -> IdentityState {
+        let entries: Vec<_> = entries
+            .iter()
+            .enumerate()
+            .map(|(index, (sequenced_at, event))| JournaledIdentity {
+                position: index as u64 + 1,
+                sequenced_at: at(*sequenced_at),
+                event: event.clone(),
+            })
+            .collect();
+        replay_identity(
+            &entries,
+            &IdentityContext {
+                owner: self.id,
+                initial_set: set,
+                device_set: devices,
+                root: Some(&self.root),
+                bindings: &[],
+                kt_head_at: at(now),
+                kt_max_staleness: DurationMs::from_hours(1),
+                window: WINDOW,
+                suspect,
+                recorded: &[],
+                verifier: None,
+            },
+            at(now),
+        )
+        .unwrap()
+    }
+
+    /// The recovery events alone, as decided for a principal with no controller set.
+    fn recoveries(
+        &self,
+        devices: &DeviceSet,
+        entries: &[(u64, IdentityEvent)],
+        now: u64,
+    ) -> Vec<RecoveryState> {
+        let entries: Vec<_> = entries
+            .iter()
+            .enumerate()
+            .map(|(index, (sequenced_at, event))| JournaledIdentity {
+                position: index as u64 + 1,
+                sequenced_at: at(*sequenced_at),
+                event: event.clone(),
+            })
+            .collect();
+        replay_recoveries(
+            &entries,
+            self.id,
+            devices,
+            Some(&self.root),
+            WINDOW,
+            at(now),
+        )
+        .unwrap()
+        .into_iter()
+        .map(|record| record.state)
+        .collect()
+    }
+}
+
+fn state(state: &IdentityState, statement: &SignedControllerStatement) -> StatementState {
+    let digest = statement.digest().unwrap();
+    state
+        .statements
+        .iter()
+        .find(|record| record.digest == digest)
+        .unwrap()
+        .state
+        .clone()
+}
+
+#[test]
+fn the_window_runs_from_the_sequencers_time_never_from_the_signers() {
+    let p = Principal::new();
+    let set = p.set(2);
+    // Signed long before it reached the journal: its own timestamp opens nothing.
+    let change = p.change(1, &[&p.controllers[0]], 1);
+    let sequenced = 1_000 * HOUR;
+    let entries = [(sequenced, IdentityEvent::Statement(change.clone()))];
+    let before = p.replay(&set, &entries, &[], sequenced + 71 * HOUR);
+    assert!(
+        matches!(state(&before, &change), StatementState::Pending(pending)
+        if pending.window_ends == at(sequenced + 72 * HOUR))
+    );
+    assert_eq!(before.controller_set.as_ref(), Some(&set));
+    let after = p.replay(&set, &entries, &[], sequenced + 72 * HOUR);
+    assert_eq!(
+        state(&after, &change),
+        StatementState::Applied {
+            at: at(sequenced + 72 * HOUR)
+        }
+    );
+    assert_eq!(after.controller_set.as_ref().unwrap().version(), 2);
+    assert_eq!(
+        after.history.last().unwrap().sequenced_at,
+        at(sequenced + 72 * HOUR)
+    );
+    // A journal entry sequenced after the replay's instant is not yet in effect.
+    let early = p.replay(&set, &entries, &[], sequenced - 1);
+    assert!(early.statements.is_empty());
+}
+
+#[test]
+fn changes_vetoing_each_other_deadlock_until_the_authority_reestablishes_the_set() {
+    let p = Principal::new();
+    let set = p.set(2);
+    let thief = p.change(2, &[&p.controllers[0]], 10);
+    let holder = p.change(3, &[&p.controllers[1]], 10);
+    let entries = [
+        (10 * HOUR, IdentityEvent::Statement(thief.clone())),
+        (11 * HOUR, IdentityEvent::Statement(holder.clone())),
+        (12 * HOUR, p.veto(&thief, &p.controllers[1])),
+        (13 * HOUR, p.veto(&holder, &p.controllers[0])),
+    ];
+    // Mid-window, and after both windows closed, neither change takes effect.
+    for now in [20 * HOUR, 200 * HOUR] {
+        let contested = p.replay(&set, &entries, &[], now);
+        assert_eq!(state(&contested, &thief), StatementState::Deadlocked);
+        assert_eq!(state(&contested, &holder), StatementState::Deadlocked);
+    }
+    let contested = p.replay(&set, &entries, &[], 200 * HOUR);
+    assert_eq!(state(&contested, &thief), StatementState::Deadlocked);
+    assert_eq!(state(&contested, &holder), StatementState::Deadlocked);
+    assert!(contested.contested());
+    assert_eq!(
+        contested.controller_set.as_ref(),
+        Some(&set),
+        "neither change takes effect"
+    );
+    // A fresh proposal made while the set is contested does not take effect either, however
+    // long its window runs unvetoed.
+    let fresh = p.change(9, &[&p.controllers[1]], 100);
+    let mut later = entries.to_vec();
+    later.push((100 * HOUR, IdentityEvent::Statement(fresh.clone())));
+    let bypass = p.replay(&set, &later, &[], 300 * HOUR);
+    assert_eq!(
+        state(&bypass, &fresh),
+        StatementState::Refused(IdentityError::PolicyDenied)
+    );
+    assert_eq!(bypass.controller_set.as_ref(), Some(&set));
+    assert!(bypass.contested());
+
+    // Only the identity authority's re-identification resolves it, as a re-establishment that
+    // itself runs an objection window.
+    let reestablished = ControllerSet::new(
+        2,
+        vec![KeyMaterial::Ed25519(p.controllers[1].verifying_key())],
+        1,
+        1,
+    )
+    .unwrap();
+    let announcement = Signed::sign(
+        RecoveryAnnouncement {
+            principal: p.id,
+            kind: RecoveryEventKind::ControllerSetReestablished,
+            signer: AnnouncementSigner::Authority,
+            device: None,
+            approving_device: None,
+            removed_device: None,
+            org: Some(p.org),
+            controller_set: Some(reestablished.clone()),
+            proposed_at: at(20 * HOUR),
+        },
+        &p.authority,
+    )
+    .unwrap();
+    let mut entries = entries.to_vec();
+    entries.push((
+        20 * HOUR,
+        IdentityEvent::Record(IdentityRecord::Recovery {
+            announcement: announcement.clone(),
+            authority: Some(p.certificate.clone()),
+            certificate: None,
+        }),
+    ));
+    let open = p.replay(&set, &entries, &[], 21 * HOUR);
+    assert!(open.high_risk_withheld_until().is_some());
+    assert_eq!(open.controller_set.as_ref(), Some(&set));
+    assert!(open.contested());
+    let resolved = p.replay(&set, &entries, &[], 20 * HOUR + 72 * HOUR);
+    assert_eq!(resolved.controller_set.as_ref(), Some(&reestablished));
+    assert!(!resolved.contested());
+    // Once re-established, the set changes again in the ordinary way.
+    let next = SignedControllerStatement::sign_ed25519(
+        ControllerStatement {
+            principal: p.id,
+            body: ControllerStatementBody::ControllerChange {
+                base_version: 2,
+                change: ControllerSetChange::AddKey(KeyMaterial::Ed25519(
+                    p.controllers[0].verifying_key(),
+                )),
+                proposed_at: at(100 * HOUR),
+            },
+            signed_at: at(100 * HOUR),
+        },
+        &[&p.controllers[1]],
+    )
+    .unwrap();
+    let mut after = entries.clone();
+    after.push((100 * HOUR, IdentityEvent::Statement(next.clone())));
+    let changed = p.replay(&set, &after, &[], 200 * HOUR);
+    assert!(matches!(
+        state(&changed, &next),
+        StatementState::Applied { .. }
+    ));
+    assert_eq!(changed.controller_set.as_ref().unwrap().version(), 3);
+    // A re-establishment signed by an authority key the root did not certify is refused.
+    let uncertified =
+        SigningKey::generate(&mut SeededRng::from_u64(4198), KeyClass::IdentityAuthority);
+    let forged = Signed::sign(announcement.statement.clone(), &uncertified).unwrap();
+    entries.pop();
+    entries.push((
+        20 * HOUR,
+        IdentityEvent::Record(IdentityRecord::Recovery {
+            announcement: forged,
+            authority: Some(p.certificate.clone()),
+            certificate: None,
+        }),
+    ));
+    let refused = p.replay(&set, &entries, &[], 20 * HOUR + 72 * HOUR);
+    assert!(matches!(
+        refused.recoveries[0].state,
+        RecoveryState::Refused(_)
+    ));
+    assert_eq!(refused.controller_set.as_ref(), Some(&set));
+}
+
+#[test]
+fn only_the_identity_authority_vetoes_a_one_key_sets_change() {
+    let p = Principal::new();
+    let set = p.set(1);
+    let change = p.change(4, &[&p.controllers[0]], 10);
+    let device_veto = IdentityEvent::Record(IdentityRecord::DeviceVeto(
+        Signed::sign(
+            DeviceControllerVeto {
+                principal: p.id,
+                change: change.digest().unwrap(),
+            },
+            &p.device,
+        )
+        .unwrap(),
+    ));
+    let entries = [
+        (10 * HOUR, IdentityEvent::Statement(change.clone())),
+        (11 * HOUR, device_veto),
+    ];
+    let matured = p.replay(&set, &entries, &[], 100 * HOUR);
+    assert!(matches!(
+        state(&matured, &change),
+        StatementState::Applied { .. }
+    ));
+    let authority_veto = IdentityEvent::Record(IdentityRecord::AuthorityVeto {
+        veto: Signed::sign(
+            IdentityAuthorityVeto {
+                principal: p.id,
+                change: change.digest().unwrap(),
+            },
+            &p.authority,
+        )
+        .unwrap(),
+        authority: p.certificate.clone(),
+    });
+    let entries = [
+        (10 * HOUR, IdentityEvent::Statement(change.clone())),
+        (11 * HOUR, authority_veto),
+    ];
+    let vetoed = p.replay(&set, &entries, &[], 100 * HOUR);
+    assert_eq!(state(&vetoed, &change), StatementState::Vetoed);
+    assert_eq!(vetoed.controller_set.as_ref(), Some(&set));
+}
+
+#[test]
+fn a_device_or_the_recovery_signer_vetoes_within_the_window_only() {
+    let p = Principal::new();
+    let set = p.set(2);
+    let change = p.change(5, &[&p.controllers[0]], 10);
+    let recovery_veto = |sequenced_at| {
+        (
+            sequenced_at,
+            IdentityEvent::Record(IdentityRecord::RecoveryVeto(
+                Signed::sign(
+                    RecoveryControllerVeto {
+                        principal: p.id,
+                        change: change.digest().unwrap(),
+                    },
+                    &p.recovery,
+                )
+                .unwrap(),
+            )),
+        )
+    };
+    let entries = [
+        (10 * HOUR, IdentityEvent::Statement(change.clone())),
+        recovery_veto(50 * HOUR),
+    ];
+    assert_eq!(
+        state(&p.replay(&set, &entries, &[], 100 * HOUR), &change),
+        StatementState::Vetoed
+    );
+    // A veto sequenced after the window closed comes too late.
+    let entries = [
+        (10 * HOUR, IdentityEvent::Statement(change.clone())),
+        recovery_veto(83 * HOUR),
+    ];
+    let late = p.replay(&set, &entries, &[], 100 * HOUR);
+    assert!(matches!(
+        state(&late, &change),
+        StatementState::Applied { .. }
+    ));
+    // A veto signed by a device key that is not in the principal's device set stops nothing.
+    let stranger = SigningKey::generate(&mut SeededRng::from_u64(4199), KeyClass::Device);
+    let forged = IdentityEvent::Record(IdentityRecord::DeviceVeto(
+        Signed::sign(
+            DeviceControllerVeto {
+                principal: p.id,
+                change: change.digest().unwrap(),
+            },
+            &stranger,
+        )
+        .unwrap(),
+    ));
+    let entries = [
+        (10 * HOUR, IdentityEvent::Statement(change.clone())),
+        (11 * HOUR, forged),
+    ];
+    assert!(matches!(
+        state(&p.replay(&set, &entries, &[], 100 * HOUR), &change),
+        StatementState::Applied { .. }
+    ));
+}
+
+#[test]
+fn statements_a_key_signed_inside_its_compromise_range_are_suspect() {
+    let p = Principal::new();
+    let set = p.set(2);
+    let key = KeyMaterial::Ed25519(p.controllers[0].verifying_key())
+        .id()
+        .unwrap();
+    let before = p.change(6, &[&p.controllers[0], &p.controllers[1]], 10);
+    let after = p.change(7, &[&p.controllers[0], &p.controllers[1]], 30);
+    let entries = [
+        (10 * HOUR, IdentityEvent::Statement(before.clone())),
+        (30 * HOUR, IdentityEvent::Statement(after.clone())),
+    ];
+    let state_now = p.replay(&set, &entries, &[(key, at(20 * HOUR))], 40 * HOUR);
+    assert!(matches!(
+        state(&state_now, &before),
+        StatementState::Applied { .. }
+    ));
+    assert_eq!(state(&state_now, &after), StatementState::Suspect);
+    // The suspect change has no effect: the set stays at its last version before the range.
+    assert_eq!(state_now.controller_set.as_ref().unwrap().version(), 2);
+    assert_eq!(state_now.history.len(), 2);
+}
+
+#[test]
+fn another_principals_entries_are_refused() {
+    let p = Principal::new();
+    let set = p.set(2);
+    let mut foreign = p.change(8, &[&p.controllers[0], &p.controllers[1]], 10);
+    foreign.statement.principal = PrincipalId::from_bytes([99; 16]);
+    let replayed = p.replay(
+        &set,
+        &[(10 * HOUR, IdentityEvent::Statement(foreign.clone()))],
+        &[],
+        20 * HOUR,
+    );
+    assert!(matches!(
+        state(&replayed, &foreign),
+        StatementState::Refused(_)
+    ));
+    assert_eq!(replayed.controller_set.as_ref(), Some(&set));
+}
+
+#[test]
+fn a_replacement_applies_after_an_unvetoed_window_and_never_after_a_veto() {
+    let p = Principal::new();
+    let set = p.set(2);
+    // The surviving device approves a replacement and announces it (§4.6, first loss case).
+    let replacement = SigningKey::generate(&mut SeededRng::from_u64(4150), KeyClass::Device);
+    let replacement_id = DeviceId::from_bytes([44; 16]);
+    let surviving = DeviceId::from_bytes([43; 16]);
+    let mut devices = p.devices.clone();
+    devices
+        .admit_certificate(
+            Signed::sign(
+                DeviceCertificate {
+                    principal: p.id,
+                    device: replacement_id,
+                    device_key: replacement.verifying_key(),
+                    client_class: ClientClass::Native,
+                    key_custody: KeyCustody::PrincipalHeld,
+                    admitted_by: Admitter::Device(surviving),
+                    issued_at: at(2),
+                },
+                &p.device,
+            )
+            .unwrap(),
+            &p.device.verifying_key(),
+            at(3),
+        )
+        .unwrap();
+    let announcement = Signed::sign(
+        RecoveryAnnouncement {
+            principal: p.id,
+            kind: RecoveryEventKind::NewDevice,
+            signer: AnnouncementSigner::Device(surviving),
+            device: Some(replacement_id),
+            approving_device: Some(surviving),
+            removed_device: None,
+            org: Some(p.org),
+            controller_set: None,
+            proposed_at: at(5 * HOUR),
+        },
+        &p.device,
+    )
+    .unwrap();
+    let event = IdentityEvent::Record(IdentityRecord::Recovery {
+        announcement,
+        authority: None,
+        certificate: None,
+    });
+    let entries = [(10 * HOUR, event.clone())];
+    let open = p.replay_with(&devices, &set, &entries, &[], 11 * HOUR);
+    assert_eq!(
+        open.recoveries[0].state,
+        RecoveryState::WindowOpen {
+            until: at(82 * HOUR)
+        }
+    );
+    assert_eq!(open.high_risk_withheld_until(), Some(at(82 * HOUR)));
+    let applied = p.replay_with(&devices, &set, &entries, &[], 82 * HOUR);
+    assert_eq!(
+        applied.recoveries[0].state,
+        RecoveryState::Applied { at: at(82 * HOUR) }
+    );
+    assert_eq!(applied.high_risk_withheld_until(), None);
+    // A principal without a controller set has its recovery windows decided the same way.
+    assert_eq!(
+        p.recoveries(&devices, &entries, 11 * HOUR),
+        vec![RecoveryState::WindowOpen {
+            until: at(82 * HOUR)
+        }]
+    );
+    assert_eq!(
+        p.recoveries(&devices, &entries, 82 * HOUR),
+        vec![RecoveryState::Applied { at: at(82 * HOUR) }]
+    );
+    // The approving device rotating its key later (§4.5) leaves the announcement its previous
+    // key signed standing: the window stays open, and so does the withholding.
+    let mut rotated = devices.clone();
+    rotated
+        .apply_device_key_rotation(
+            rtk_identity::DeviceKeyRotation::sign(
+                surviving,
+                &p.device,
+                SigningKey::generate(&mut SeededRng::from_u64(4151), KeyClass::Device)
+                    .verifying_key(),
+                at(20 * HOUR),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        p.replay_with(&rotated, &set, &entries, &[], 21 * HOUR)
+            .recoveries[0]
+            .state,
+        RecoveryState::WindowOpen {
+            until: at(82 * HOUR)
+        }
+    );
+    assert_eq!(
+        p.recoveries(&rotated, &entries, 21 * HOUR),
+        vec![RecoveryState::WindowOpen {
+            until: at(82 * HOUR)
+        }]
+    );
+    // A rotation journaled after the announcement takes effect where the journal sequenced it,
+    // whatever earlier time its signer put in it (§4.11): the announcement the previous key
+    // signed stands, and so do the window and the withholding.
+    let backdated = rtk_identity::DeviceKeyRotation::sign(
+        surviving,
+        &p.device,
+        SigningKey::generate(&mut SeededRng::from_u64(4152), KeyClass::Device).verifying_key(),
+        at(9 * HOUR),
+    )
+    .unwrap();
+    let mut rotated = devices.clone();
+    rotated
+        .apply_device_key_rotation(backdated.clone())
+        .unwrap();
+    let journaled = [
+        (10 * HOUR, event.clone()),
+        (
+            11 * HOUR,
+            IdentityEvent::Record(IdentityRecord::DeviceSet(DeviceSetChange::KeyRotated {
+                principal: p.id,
+                rotation: backdated,
+            })),
+        ),
+    ];
+    let state = p.replay_with(&rotated, &set, &journaled, &[], 21 * HOUR);
+    assert_eq!(
+        state.recoveries[0].state,
+        RecoveryState::WindowOpen {
+            until: at(82 * HOUR)
+        }
+    );
+    assert_eq!(state.high_risk_withheld_until(), Some(at(82 * HOUR)));
+    assert_eq!(
+        p.recoveries(&rotated, &journaled, 21 * HOUR),
+        vec![RecoveryState::WindowOpen {
+            until: at(82 * HOUR)
+        }]
+    );
+    // A rotation journaled before an announcement is in force for it: the new key signs it.
+    let next = SigningKey::generate(&mut SeededRng::from_u64(4153), KeyClass::Device);
+    let earlier = rtk_identity::DeviceKeyRotation::sign(
+        surviving,
+        &p.device,
+        next.verifying_key(),
+        at(8 * HOUR),
+    )
+    .unwrap();
+    let mut rotated = devices.clone();
+    rotated.apply_device_key_rotation(earlier.clone()).unwrap();
+    let signed_by = |key: &SigningKey| {
+        IdentityEvent::Record(IdentityRecord::Recovery {
+            announcement: Signed::sign(
+                RecoveryAnnouncement {
+                    principal: p.id,
+                    kind: RecoveryEventKind::NewDevice,
+                    signer: AnnouncementSigner::Device(surviving),
+                    device: Some(replacement_id),
+                    approving_device: Some(surviving),
+                    removed_device: None,
+                    org: Some(p.org),
+                    controller_set: None,
+                    proposed_at: at(9 * HOUR),
+                },
+                key,
+            )
+            .unwrap(),
+            authority: None,
+            certificate: None,
+        })
+    };
+    let rotation = IdentityEvent::Record(IdentityRecord::DeviceSet(DeviceSetChange::KeyRotated {
+        principal: p.id,
+        rotation: earlier,
+    }));
+    let after = [(9 * HOUR, rotation.clone()), (10 * HOUR, signed_by(&next))];
+    assert_eq!(
+        p.recoveries(&rotated, &after, 11 * HOUR),
+        vec![RecoveryState::WindowOpen {
+            until: at(82 * HOUR)
+        }]
+    );
+    let stale = [(9 * HOUR, rotation), (10 * HOUR, signed_by(&p.device))];
+    assert!(matches!(
+        p.recoveries(&rotated, &stale, 11 * HOUR).as_slice(),
+        [RecoveryState::Refused(IdentityError::SignatureInvalid)]
+    ));
+
+    // The surviving device vetoes it inside the window: it never applies.
+    let digest = open.recoveries[0].event.as_ref().unwrap().digest().unwrap();
+    let veto = IdentityEvent::Record(IdentityRecord::DeviceVeto(
+        Signed::sign(
+            DeviceControllerVeto {
+                principal: p.id,
+                change: digest,
+            },
+            &p.device,
+        )
+        .unwrap(),
+    ));
+    let entries = [(10 * HOUR, event), (20 * HOUR, veto)];
+    let vetoed = p.replay_with(&devices, &set, &entries, &[], 200 * HOUR);
+    assert_eq!(vetoed.recoveries[0].state, RecoveryState::Vetoed);
+    assert_eq!(
+        p.recoveries(&devices, &entries, 200 * HOUR),
+        vec![RecoveryState::Vetoed]
+    );
+    assert_eq!(
+        vetoed.vetoed_recovery_devices().collect::<Vec<_>>(),
+        vec![replacement_id]
+    );
+}
+
+/// Lifecycle changes sequenced in the same instant as what they bear on are decided by journal
+/// position (§4.11): a key rotation, a removal and a recovery-signer rotation are in force for
+/// what the journal holds after them, and for nothing before them, in either order.
+#[test]
+fn journal_position_decides_lifecycle_changes_sequenced_in_the_same_instant() {
+    let p = Principal::new();
+    let set = p.set(2);
+    let surviving = DeviceId::from_bytes([43; 16]);
+    let replacement = SigningKey::generate(&mut SeededRng::from_u64(4195), KeyClass::Device);
+    let replacement_id = DeviceId::from_bytes([46; 16]);
+    let mut devices = p.devices.clone();
+    devices
+        .admit_certificate(
+            Signed::sign(
+                DeviceCertificate {
+                    principal: p.id,
+                    device: replacement_id,
+                    device_key: replacement.verifying_key(),
+                    client_class: ClientClass::Native,
+                    key_custody: KeyCustody::PrincipalHeld,
+                    admitted_by: Admitter::Device(surviving),
+                    issued_at: at(2),
+                },
+                &p.device,
+            )
+            .unwrap(),
+            &p.device.verifying_key(),
+            at(3),
+        )
+        .unwrap();
+    let announced_by = |key: &SigningKey| {
+        IdentityEvent::Record(IdentityRecord::Recovery {
+            announcement: Signed::sign(
+                RecoveryAnnouncement {
+                    principal: p.id,
+                    kind: RecoveryEventKind::NewDevice,
+                    signer: AnnouncementSigner::Device(surviving),
+                    device: Some(replacement_id),
+                    approving_device: Some(surviving),
+                    removed_device: None,
+                    org: Some(p.org),
+                    controller_set: None,
+                    proposed_at: at(9 * HOUR),
+                },
+                key,
+            )
+            .unwrap(),
+            authority: None,
+            certificate: None,
+        })
+    };
+    // The approving device rotates its key in the same instant as the announcement.
+    let next = SigningKey::generate(&mut SeededRng::from_u64(4196), KeyClass::Device);
+    let rotation = rtk_identity::DeviceKeyRotation::sign(
+        surviving,
+        &p.device,
+        next.verifying_key(),
+        at(10 * HOUR),
+    )
+    .unwrap();
+    let mut rotated = devices.clone();
+    rotated.apply_device_key_rotation(rotation.clone()).unwrap();
+    let rotated_event =
+        IdentityEvent::Record(IdentityRecord::DeviceSet(DeviceSetChange::KeyRotated {
+            principal: p.id,
+            rotation,
+        }));
+    let open = RecoveryState::WindowOpen {
+        until: at(82 * HOUR),
+    };
+    let rotation_first = [
+        (10 * HOUR, rotated_event.clone()),
+        (10 * HOUR, announced_by(&next)),
+    ];
+    let announcement_first = [
+        (10 * HOUR, announced_by(&p.device)),
+        (10 * HOUR, rotated_event.clone()),
+    ];
+    for entries in [&rotation_first, &announcement_first] {
+        assert_eq!(
+            p.replay_with(&rotated, &set, entries, &[], 11 * HOUR)
+                .recoveries[0]
+                .state,
+            open
+        );
+        assert_eq!(
+            p.recoveries(&rotated, entries, 11 * HOUR),
+            vec![open.clone()]
+        );
+    }
+    // The key the rotation replaced signs nothing after it.
+    assert!(matches!(
+        p.recoveries(
+            &rotated,
+            &[
+                (10 * HOUR, rotated_event),
+                (10 * HOUR, announced_by(&p.device))
+            ],
+            11 * HOUR
+        )
+        .as_slice(),
+        [RecoveryState::Refused(IdentityError::SignatureInvalid)]
+    ));
+
+    // A second device is removed in the same instant as its veto of a one-key change.
+    let change = p.change(20, &[&p.controllers[0]], 10);
+    let digest = change.digest().unwrap();
+    let mut devices = p.devices.clone();
+    let (second, second_key) = second_device(&p, &mut devices);
+    let removal = Signed::sign(
+        DeviceSetRemoval {
+            principal: p.id,
+            device: second,
+            removed_at: at(11 * HOUR),
+        },
+        &p.device,
+    )
+    .unwrap();
+    let mut removed = devices.clone();
+    removed
+        .remove(removal.clone(), &p.device.verifying_key())
+        .unwrap();
+    let removed_event =
+        IdentityEvent::Record(IdentityRecord::DeviceSet(DeviceSetChange::Removed {
+            removal,
+            signer: p.device.verifying_key(),
+        }));
+    let device_veto = IdentityEvent::Record(IdentityRecord::DeviceVeto(
+        Signed::sign(
+            DeviceControllerVeto {
+                principal: p.id,
+                change: digest,
+            },
+            &second_key,
+        )
+        .unwrap(),
+    ));
+    let proposed = (10 * HOUR, IdentityEvent::Statement(change.clone()));
+    assert_eq!(
+        state(
+            &p.replay_with(
+                &removed,
+                &set,
+                &[
+                    proposed.clone(),
+                    (11 * HOUR, device_veto.clone()),
+                    (11 * HOUR, removed_event.clone())
+                ],
+                &[],
+                200 * HOUR
+            ),
+            &change
+        ),
+        StatementState::Vetoed
+    );
+    assert!(matches!(
+        state(
+            &p.replay_with(
+                &removed,
+                &set,
+                &[
+                    proposed.clone(),
+                    (11 * HOUR, removed_event),
+                    (11 * HOUR, device_veto)
+                ],
+                &[],
+                200 * HOUR
+            ),
+            &change
+        ),
+        StatementState::Applied { .. }
+    ));
+
+    // The recovery signer is rotated in the same instant as a veto.
+    let fresh = SigningKey::generate(&mut SeededRng::from_u64(4197), KeyClass::RecoverySigner);
+    let recovery_rotation = RecoveryKeyRotation {
+        principal: p.id,
+        new_key: fresh.verifying_key(),
+        rotated_at: at(11 * HOUR),
+    };
+    let signed_rotation = Signed::sign(recovery_rotation.clone(), &p.recovery).unwrap();
+    let device_signature = p
+        .device
+        .sign(DEVICE_SET_RECOVERY_KEY_ROTATION, &recovery_rotation)
+        .unwrap();
+    let mut recovered = p.devices.clone();
+    recovered
+        .rotate_recovery_key(
+            signed_rotation.clone(),
+            device_signature,
+            &p.device.verifying_key(),
+        )
+        .unwrap();
+    let recovery_rotated = IdentityEvent::Record(IdentityRecord::DeviceSet(
+        DeviceSetChange::RecoveryRotated {
+            rotation: signed_rotation,
+            device_signature,
+            signer: p.device.verifying_key(),
+        },
+    ));
+    let recovery_veto = |key: &SigningKey| {
+        IdentityEvent::Record(IdentityRecord::RecoveryVeto(
+            Signed::sign(
+                RecoveryControllerVeto {
+                    principal: p.id,
+                    change: digest,
+                },
+                key,
+            )
+            .unwrap(),
+        ))
+    };
+    let decided = |entries: &[(u64, IdentityEvent)]| {
+        state(
+            &p.replay_with(&recovered, &set, entries, &[], 200 * HOUR),
+            &change,
+        )
+    };
+    // The signer in force where each veto is journaled vetoes; the other does not.
+    assert_eq!(
+        decided(&[
+            proposed.clone(),
+            (11 * HOUR, recovery_veto(&p.recovery)),
+            (11 * HOUR, recovery_rotated.clone())
+        ]),
+        StatementState::Vetoed
+    );
+    assert_eq!(
+        decided(&[
+            proposed.clone(),
+            (11 * HOUR, recovery_rotated.clone()),
+            (11 * HOUR, recovery_veto(&fresh))
+        ]),
+        StatementState::Vetoed
+    );
+    assert!(matches!(
+        decided(&[
+            proposed,
+            (11 * HOUR, recovery_rotated),
+            (11 * HOUR, recovery_veto(&p.recovery))
+        ]),
+        StatementState::Applied { .. }
+    ));
+}
+
+/// A second device of the principal, admitted by its first device.
+fn second_device(p: &Principal, devices: &mut DeviceSet) -> (DeviceId, SigningKey) {
+    let key = SigningKey::generate(&mut SeededRng::from_u64(4160), KeyClass::Device);
+    let id = DeviceId::from_bytes([45; 16]);
+    devices
+        .admit_certificate(
+            Signed::sign(
+                DeviceCertificate {
+                    principal: p.id,
+                    device: id,
+                    device_key: key.verifying_key(),
+                    client_class: ClientClass::Native,
+                    key_custody: KeyCustody::PrincipalHeld,
+                    admitted_by: Admitter::Device(DeviceId::from_bytes([43; 16])),
+                    issued_at: at(2),
+                },
+                &p.device,
+            )
+            .unwrap(),
+            &p.device.verifying_key(),
+            at(3),
+        )
+        .unwrap();
+    (id, key)
+}
+
+#[test]
+fn a_veto_stands_after_its_device_is_removed_or_the_recovery_signer_rotates() {
+    let p = Principal::new();
+    let set = p.set(2);
+    let change = p.change(10, &[&p.controllers[0]], 10);
+    let digest = change.digest().unwrap();
+
+    // The second device vetoes at hour 11; at hour 13 the first device removes it.
+    let mut devices = p.devices.clone();
+    let (second, second_key) = second_device(&p, &mut devices);
+    let device_veto = IdentityEvent::Record(IdentityRecord::DeviceVeto(
+        Signed::sign(
+            DeviceControllerVeto {
+                principal: p.id,
+                change: digest,
+            },
+            &second_key,
+        )
+        .unwrap(),
+    ));
+    let entries = [
+        (10 * HOUR, IdentityEvent::Statement(change.clone())),
+        (11 * HOUR, device_veto.clone()),
+    ];
+    assert_eq!(
+        state(
+            &p.replay_with(&devices, &set, &entries, &[], 100 * HOUR),
+            &change
+        ),
+        StatementState::Vetoed
+    );
+    let removal = |removed_at: u64| {
+        Signed::sign(
+            DeviceSetRemoval {
+                principal: p.id,
+                device: second,
+                removed_at: at(removed_at),
+            },
+            &p.device,
+        )
+        .unwrap()
+    };
+    let removed = |removal: &Signed<DeviceSetRemoval>| {
+        let mut devices = devices.clone();
+        devices
+            .remove(removal.clone(), &p.device.verifying_key())
+            .unwrap();
+        devices
+    };
+    let journaled = |removal: &Signed<DeviceSetRemoval>| {
+        IdentityEvent::Record(IdentityRecord::DeviceSet(DeviceSetChange::Removed {
+            removal: removal.clone(),
+            signer: p.device.verifying_key(),
+        }))
+    };
+    let later = removal(13 * HOUR);
+    let entries = [
+        (10 * HOUR, IdentityEvent::Statement(change.clone())),
+        (11 * HOUR, device_veto.clone()),
+        (13 * HOUR, journaled(&later)),
+    ];
+    for now in [20 * HOUR, 200 * HOUR] {
+        assert_eq!(
+            state(
+                &p.replay_with(&removed(&later), &set, &entries, &[], now),
+                &change
+            ),
+            StatementState::Vetoed
+        );
+    }
+    // A removal journaled after the veto takes effect where the journal sequenced it, whatever
+    // earlier time its signer put in it (§4.11): the veto stands.
+    let backdated = removal(10 * HOUR + 1);
+    let entries = [
+        (10 * HOUR, IdentityEvent::Statement(change.clone())),
+        (11 * HOUR, device_veto),
+        (13 * HOUR, journaled(&backdated)),
+    ];
+    assert_eq!(
+        state(
+            &p.replay_with(&removed(&backdated), &set, &entries, &[], 200 * HOUR),
+            &change
+        ),
+        StatementState::Vetoed
+    );
+    // A device removed before it vetoed stops nothing.
+    let entries = [
+        (10 * HOUR, IdentityEvent::Statement(change.clone())),
+        (13 * HOUR, journaled(&later)),
+        (
+            14 * HOUR,
+            IdentityEvent::Record(IdentityRecord::DeviceVeto(
+                Signed::sign(
+                    DeviceControllerVeto {
+                        principal: p.id,
+                        change: digest,
+                    },
+                    &second_key,
+                )
+                .unwrap(),
+            )),
+        ),
+    ];
+    assert!(matches!(
+        state(
+            &p.replay_with(&removed(&later), &set, &entries, &[], 200 * HOUR),
+            &change
+        ),
+        StatementState::Applied { .. }
+    ));
+
+    // The recovery signer vetoes at hour 11.
+    let devices = p.devices.clone();
+    let recovery_veto = IdentityEvent::Record(IdentityRecord::RecoveryVeto(
+        Signed::sign(
+            RecoveryControllerVeto {
+                principal: p.id,
+                change: digest,
+            },
+            &p.recovery,
+        )
+        .unwrap(),
+    ));
+    let next = SigningKey::generate(&mut SeededRng::from_u64(4161), KeyClass::RecoverySigner);
+    // Rotated at hour 13, or rotated with a claimed time before the veto, journaled at hour 13
+    // either way: the veto the previous signer made stands (§4.11).
+    for rotated_at in [13 * HOUR, 10 * HOUR + 1] {
+        let rotation = RecoveryKeyRotation {
+            principal: p.id,
+            new_key: next.verifying_key(),
+            rotated_at: at(rotated_at),
+        };
+        let signed = Signed::sign(rotation.clone(), &p.recovery).unwrap();
+        let device_signature = p
+            .device
+            .sign(DEVICE_SET_RECOVERY_KEY_ROTATION, &rotation)
+            .unwrap();
+        let mut devices = devices.clone();
+        devices
+            .rotate_recovery_key(signed.clone(), device_signature, &p.device.verifying_key())
+            .unwrap();
+        let entries = [
+            (10 * HOUR, IdentityEvent::Statement(change.clone())),
+            (11 * HOUR, recovery_veto.clone()),
+            (
+                13 * HOUR,
+                IdentityEvent::Record(IdentityRecord::DeviceSet(
+                    DeviceSetChange::RecoveryRotated {
+                        rotation: signed,
+                        device_signature,
+                        signer: p.device.verifying_key(),
+                    },
+                )),
+            ),
+        ];
+        for now in [20 * HOUR, 200 * HOUR] {
+            assert_eq!(
+                state(&p.replay_with(&devices, &set, &entries, &[], now), &change),
+                StatementState::Vetoed
+            );
+        }
+    }
+}
+
+#[test]
+fn a_change_signed_through_a_live_binding_keeps_its_effect_after_the_binding_ends() {
+    let p = Principal::new();
+    let external = SigningKey::generate(&mut SeededRng::from_u64(4170), KeyClass::Controller);
+    let key = KeyMaterial::ExternalEd25519(external.verifying_key());
+    let set = ControllerSet::new(
+        1,
+        vec![
+            KeyMaterial::Ed25519(p.controllers[0].verifying_key()),
+            key.clone(),
+        ],
+        1,
+        2,
+    )
+    .unwrap();
+    let authorization = SignedControllerStatement::sign_ed25519(
+        ControllerStatement {
+            principal: p.id,
+            signed_at: at(1),
+            body: ControllerStatementBody::RoleBinding(rtk_proto::RoleBinding {
+                role: BindingRole::Controller,
+                key: key.clone(),
+                validity_start: at(1),
+                expiry: at(100 * HOUR),
+                status_sources: vec![],
+            }),
+        },
+        &[&p.controllers[0], &p.controllers[1]],
+    )
+    .unwrap();
+    let binding = ExternalRoleBinding::new_verified_ed25519(
+        p.id,
+        BindingRole::Controller,
+        IdentityAttestation::sign_ed25519(
+            p.id,
+            key.clone(),
+            at(1),
+            at(100 * HOUR),
+            &p.controllers[0],
+            &external,
+            None,
+        )
+        .unwrap(),
+        // The two native keys put the binding in force at once (F1).
+        &ControllerSet::new(
+            1,
+            vec![
+                KeyMaterial::Ed25519(p.controllers[0].verifying_key()),
+                KeyMaterial::Ed25519(p.controllers[1].verifying_key()),
+            ],
+            1,
+            2,
+        )
+        .unwrap(),
+        &[],
+        &authorization,
+        &external.verifying_key(),
+        at(2),
+        None,
+        at(2),
+        DurationMs::from_hours(1),
+        None,
+        None,
+    )
+    .unwrap();
+    // The external key alone proposes a change at hour 10; its window ends unvetoed at 82.
+    let change = p.change(11, &[&external], 10);
+    let entries = [(10 * HOUR, IdentityEvent::Statement(change.clone()))];
+    let replay = |bindings: &[ExternalRoleBinding], now: u64| {
+        let entries: Vec<_> = entries
+            .iter()
+            .enumerate()
+            .map(|(index, (sequenced_at, event))| JournaledIdentity {
+                position: index as u64 + 1,
+                sequenced_at: at(*sequenced_at),
+                event: event.clone(),
+            })
+            .collect();
+        replay_identity(
+            &entries,
+            &IdentityContext {
+                owner: p.id,
+                initial_set: &set,
+                device_set: &p.devices,
+                root: Some(&p.root),
+                bindings,
+                kt_head_at: at(now),
+                kt_max_staleness: DurationMs::from_hours(1),
+                window: WINDOW,
+                suspect: &[],
+                recorded: &[],
+                verifier: None,
+            },
+            at(now),
+        )
+        .unwrap()
+    };
+    let applied = replay(std::slice::from_ref(&binding), 90 * HOUR);
+    assert!(matches!(
+        state(&applied, &change),
+        StatementState::Applied { .. }
+    ));
+    assert_eq!(applied.controller_set.as_ref().unwrap().version(), 2);
+    // After the binding's ordinary expiry, and after an ordinary revocation, the change it
+    // signed while live stands.
+    let expired = replay(std::slice::from_ref(&binding), 200 * HOUR);
+    assert_eq!(expired.controller_set.as_ref().unwrap().version(), 2);
+    let mut revoked = binding.clone();
+    revoked
+        .record_journaled_revocation(
+            &binding.revocation_statement(None).unwrap(),
+            JournalPoint::first_at(at(95 * HOUR)),
+        )
+        .unwrap();
+    let after_revocation = replay(&[revoked], 200 * HOUR);
+    assert!(matches!(
+        state(&after_revocation, &change),
+        StatementState::Applied { .. }
+    ));
+    assert_eq!(
+        after_revocation.controller_set.as_ref().unwrap().version(),
+        2
+    );
+    // A statement it signs after the revocation is refused.
+    let late = p.change(12, &[&external], 96);
+    let mut revoked = binding.clone();
+    revoked
+        .record_journaled_revocation(
+            &binding.revocation_statement(None).unwrap(),
+            JournalPoint::first_at(at(95 * HOUR)),
+        )
+        .unwrap();
+    let entries = [(96 * HOUR, IdentityEvent::Statement(late.clone()))];
+    let replayed = replay_identity(
+        &[JournaledIdentity {
+            position: 1,
+            sequenced_at: at(entries[0].0),
+            event: entries[0].1.clone(),
+        }],
+        &IdentityContext {
+            owner: p.id,
+            initial_set: &set,
+            device_set: &p.devices,
+            root: Some(&p.root),
+            bindings: &[revoked],
+            kt_head_at: at(200 * HOUR),
+            kt_max_staleness: DurationMs::from_hours(1),
+            window: WINDOW,
+            suspect: &[],
+            recorded: &[],
+            verifier: None,
+        },
+        at(200 * HOUR),
+    )
+    .unwrap();
+    assert!(matches!(
+        state(&replayed, &late),
+        StatementState::Refused(_)
+    ));
+}
+
+#[test]
+fn a_journaled_binding_revocation_takes_effect_only_with_its_proof_at_its_position() {
+    let p = Principal::new();
+    let external = SigningKey::generate(&mut SeededRng::from_u64(4180), KeyClass::Controller);
+    let key = KeyMaterial::ExternalEd25519(external.verifying_key());
+    let natives = p.set(2);
+    let both = [&p.controllers[0], &p.controllers[1]];
+    let authorization = SignedControllerStatement::sign_ed25519(
+        ControllerStatement {
+            principal: p.id,
+            signed_at: at(1),
+            body: ControllerStatementBody::RoleBinding(rtk_proto::RoleBinding {
+                role: BindingRole::Controller,
+                key: key.clone(),
+                validity_start: at(1),
+                expiry: at(100 * HOUR),
+                status_sources: vec![],
+            }),
+        },
+        &both,
+    )
+    .unwrap();
+    let binding = ExternalRoleBinding::new_verified_ed25519(
+        p.id,
+        BindingRole::Controller,
+        IdentityAttestation::sign_ed25519(
+            p.id,
+            key.clone(),
+            at(1),
+            at(100 * HOUR),
+            &p.controllers[0],
+            &external,
+            None,
+        )
+        .unwrap(),
+        &natives,
+        &[],
+        &authorization,
+        &external.verifying_key(),
+        at(2),
+        None,
+        at(2),
+        DurationMs::from_hours(1),
+        None,
+        None,
+    )
+    .unwrap();
+    let revocation = binding.revocation_statement(Some(at(5 * HOUR))).unwrap();
+    let decide = |devices: &DeviceSet,
+                  bindings: &[ExternalRoleBinding],
+                  entries: &[(u64, IdentityEvent)]| {
+        let entries: Vec<_> = entries
+            .iter()
+            .enumerate()
+            .map(|(index, (sequenced_at, event))| JournaledIdentity {
+                position: index as u64 + 1,
+                sequenced_at: at(*sequenced_at),
+                event: event.clone(),
+            })
+            .collect();
+        replay_identity(
+            &entries,
+            &IdentityContext {
+                owner: p.id,
+                initial_set: &natives,
+                device_set: devices,
+                root: Some(&p.root),
+                bindings,
+                kt_head_at: at(20 * HOUR),
+                kt_max_staleness: DurationMs::from_hours(1),
+                window: WINDOW,
+                suspect: &[],
+                recorded: &[],
+                verifier: None,
+            },
+            at(20 * HOUR),
+        )
+        .unwrap()
+        .revocations
+        .into_iter()
+        .map(|record| record.state)
+        .collect::<Vec<_>>()
+    };
+    let revoked = |proof: BindingRevocationProof, revocation: &BindingRevocation| {
+        IdentityEvent::Record(IdentityRecord::BindingRevocation {
+            proof,
+            revocation: revocation.clone(),
+        })
+    };
+    let by_controllers = |signers: &[&SigningKey]| BindingRevocationProof::Controllers {
+        statement: revocation.clone(),
+        signatures: signers
+            .iter()
+            .map(|key| {
+                (
+                    KeyMaterial::Ed25519(key.verifying_key()).id().unwrap(),
+                    rtk_proto::ControllerSignature::Ed25519(
+                        key.sign(BINDING_REVOCATION, &revocation).unwrap(),
+                    ),
+                )
+            })
+            .collect(),
+    };
+    let held = std::slice::from_ref(&binding);
+
+    // The controller set in force signs it at its change threshold: it revokes the binding.
+    assert_eq!(
+        decide(
+            &p.devices,
+            held,
+            &[(10 * HOUR, revoked(by_controllers(&both), &revocation))]
+        ),
+        vec![RevocationState::Authorized]
+    );
+    // Its journal receipt alone, or one key below the threshold, authorizes nothing.
+    for signers in [&both[..0], &both[..1]] {
+        assert_eq!(
+            decide(
+                &p.devices,
+                held,
+                &[(10 * HOUR, revoked(by_controllers(signers), &revocation))]
+            ),
+            vec![RevocationState::Refused(IdentityError::PolicyDenied)]
+        );
+    }
+    // A revocation declaring an earlier compromise than its proof covers is refused.
+    let earlier = BindingRevocation {
+        compromised_since: Some(at(HOUR)),
+        ..revocation.clone()
+    };
+    assert_eq!(
+        decide(
+            &p.devices,
+            held,
+            &[(10 * HOUR, revoked(by_controllers(&both), &earlier))]
+        ),
+        vec![RevocationState::Refused(IdentityError::PolicyDenied)]
+    );
+    // A binding not held here is decided once it is.
+    assert_eq!(
+        decide(
+            &p.devices,
+            &[],
+            &[(10 * HOUR, revoked(by_controllers(&both), &revocation))]
+        ),
+        vec![RevocationState::Unbound]
+    );
+
+    // A device and the recovery signer, as the device set stood at the revocation's position.
+    let mut devices = p.devices.clone();
+    let (second, second_key) = second_device(&p, &mut devices);
+    let by_device = BindingRevocationProof::DeviceAndRecovery {
+        statement: revocation.clone(),
+        device_signature: second_key
+            .sign(DEVICE_BINDING_REVOCATION, &revocation)
+            .unwrap(),
+        recovery_signature: p
+            .recovery
+            .sign(RECOVERY_BINDING_REVOCATION, &revocation)
+            .unwrap(),
+    };
+    assert_eq!(
+        decide(
+            &devices,
+            held,
+            &[(10 * HOUR, revoked(by_device.clone(), &revocation))]
+        ),
+        vec![RevocationState::Authorized]
+    );
+    let removal = Signed::sign(
+        DeviceSetRemoval {
+            principal: p.id,
+            device: second,
+            removed_at: at(4 * HOUR),
+        },
+        &p.device,
+    )
+    .unwrap();
+    let mut removed = devices.clone();
+    removed
+        .remove(removal.clone(), &p.device.verifying_key())
+        .unwrap();
+    let journaled = IdentityEvent::Record(IdentityRecord::DeviceSet(DeviceSetChange::Removed {
+        removal,
+        signer: p.device.verifying_key(),
+    }));
+    // Removed before it: its signature counts for nothing. Removed after it, whatever time the
+    // removal claims: it stands. Journal position decides, also between entries sequenced in
+    // the same instant.
+    for (removed_at, revoked_at) in [(9, 10), (10, 10)] {
+        assert_eq!(
+            decide(
+                &removed,
+                held,
+                &[
+                    (removed_at * HOUR, journaled.clone()),
+                    (revoked_at * HOUR, revoked(by_device.clone(), &revocation))
+                ]
+            ),
+            vec![RevocationState::Refused(IdentityError::SignatureInvalid)]
+        );
+    }
+    for (revoked_at, removed_at) in [(10, 11), (10, 10)] {
+        assert_eq!(
+            decide(
+                &removed,
+                held,
+                &[
+                    (revoked_at * HOUR, revoked(by_device.clone(), &revocation)),
+                    (removed_at * HOUR, journaled.clone())
+                ]
+            ),
+            vec![RevocationState::Authorized]
+        );
+    }
+}
+
+/// A role binding for `key`, authorized by both of the principal's native controllers.
+fn bound(p: &Principal, external: &SigningKey) -> ExternalRoleBinding {
+    let key = KeyMaterial::ExternalEd25519(external.verifying_key());
+    let both = [&p.controllers[0], &p.controllers[1]];
+    let authorization = SignedControllerStatement::sign_ed25519(
+        ControllerStatement {
+            principal: p.id,
+            signed_at: at(1),
+            body: ControllerStatementBody::RoleBinding(rtk_proto::RoleBinding {
+                role: BindingRole::Controller,
+                key: key.clone(),
+                validity_start: at(1),
+                expiry: at(100 * HOUR),
+                status_sources: vec![],
+            }),
+        },
+        &both,
+    )
+    .unwrap();
+    ExternalRoleBinding::new_verified_ed25519(
+        p.id,
+        BindingRole::Controller,
+        IdentityAttestation::sign_ed25519(
+            p.id,
+            key,
+            at(1),
+            at(100 * HOUR),
+            &p.controllers[0],
+            external,
+            None,
+        )
+        .unwrap(),
+        &p.set(2),
+        &[],
+        &authorization,
+        &external.verifying_key(),
+        at(2),
+        None,
+        at(2),
+        DurationMs::from_hours(1),
+        None,
+        None,
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_revocation_takes_effect_before_the_next_entry_of_the_journal_is_decided() {
+    let p = Principal::new();
+    // Two bound external keys; the first is also a controller, in a set whose change threshold
+    // is two of three.
+    let first = SigningKey::generate(&mut SeededRng::from_u64(4190), KeyClass::Controller);
+    let second = SigningKey::generate(&mut SeededRng::from_u64(4191), KeyClass::Controller);
+    let first_binding = bound(&p, &first);
+    let second_binding = bound(&p, &second);
+    let set = ControllerSet::new(
+        1,
+        vec![
+            KeyMaterial::Ed25519(p.controllers[0].verifying_key()),
+            KeyMaterial::Ed25519(p.controllers[1].verifying_key()),
+            KeyMaterial::ExternalEd25519(first.verifying_key()),
+        ],
+        1,
+        2,
+    )
+    .unwrap();
+    let revoke = |binding: &ExternalRoleBinding, signers: &[(&SigningKey, bool)]| {
+        let revocation = binding.revocation_statement(None).unwrap();
+        IdentityEvent::Record(IdentityRecord::BindingRevocation {
+            proof: BindingRevocationProof::Controllers {
+                statement: revocation.clone(),
+                signatures: signers
+                    .iter()
+                    .map(|(key, external)| {
+                        let material = if *external {
+                            KeyMaterial::ExternalEd25519(key.verifying_key())
+                        } else {
+                            KeyMaterial::Ed25519(key.verifying_key())
+                        };
+                        (
+                            material.id().unwrap(),
+                            rtk_proto::ControllerSignature::Ed25519(
+                                key.sign(BINDING_REVOCATION, &revocation).unwrap(),
+                            ),
+                        )
+                    })
+                    .collect(),
+            },
+            revocation,
+        })
+    };
+    let decide = |entries: &[(u64, IdentityEvent)]| {
+        let entries: Vec<_> = entries
+            .iter()
+            .enumerate()
+            .map(|(index, (sequenced_at, event))| JournaledIdentity {
+                position: index as u64 + 1,
+                sequenced_at: at(*sequenced_at),
+                event: event.clone(),
+            })
+            .collect();
+        replay_identity(
+            &entries,
+            &IdentityContext {
+                owner: p.id,
+                initial_set: &set,
+                device_set: &p.devices,
+                root: Some(&p.root),
+                bindings: &[first_binding.clone(), second_binding.clone()],
+                kt_head_at: at(20 * HOUR),
+                kt_max_staleness: DurationMs::from_hours(1),
+                window: WINDOW,
+                suspect: &[],
+                recorded: &[],
+                verifier: None,
+            },
+            at(20 * HOUR),
+        )
+        .unwrap()
+        .revocations
+        .into_iter()
+        .map(|record| record.state)
+        .collect::<Vec<_>>()
+    };
+    let working = (&p.controllers[0], false);
+    let offline = (&p.controllers[1], false);
+    let external = (&first, true);
+    // The first key and the working key revoke the first key's binding; then the same two sign
+    // the second binding's revocation. Only the working key still holds authority there, below
+    // the threshold, in the same page of the journal as in the same instant.
+    for (first_at, second_at) in [(10, 11), (10, 10)] {
+        assert_eq!(
+            decide(&[
+                (
+                    first_at * HOUR,
+                    revoke(&first_binding, &[working, external])
+                ),
+                (
+                    second_at * HOUR,
+                    revoke(&second_binding, &[working, external])
+                ),
+            ]),
+            vec![
+                RevocationState::Authorized,
+                RevocationState::Refused(IdentityError::PolicyDenied)
+            ]
+        );
+    }
+    // Before the first key's binding is revoked, its signature counts; the native keys keep
+    // theirs after it.
+    assert_eq!(
+        decide(&[
+            (10 * HOUR, revoke(&second_binding, &[working, external])),
+            (11 * HOUR, revoke(&first_binding, &[working, offline])),
+            (12 * HOUR, revoke(&second_binding, &[working, offline])),
+        ]),
+        vec![
+            RevocationState::Authorized,
+            RevocationState::Authorized,
+            RevocationState::Authorized
+        ]
+    );
+}
+
+#[test]
+fn a_binding_revocation_is_in_force_from_its_journal_position_also_in_the_same_instant() {
+    let p = Principal::new();
+    let external = SigningKey::generate(&mut SeededRng::from_u64(4192), KeyClass::Controller);
+    let key = KeyMaterial::ExternalEd25519(external.verifying_key());
+    let binding = bound(&p, &external);
+    // The working key and the bound external key: one opens an objection window, two change
+    // the set at once.
+    let set = ControllerSet::new(
+        1,
+        vec![
+            KeyMaterial::Ed25519(p.controllers[0].verifying_key()),
+            key.clone(),
+        ],
+        1,
+        2,
+    )
+    .unwrap();
+    let revocation = binding.revocation_statement(None).unwrap();
+    let signed = |signer: &SigningKey, material: KeyMaterial| {
+        (
+            material.id().unwrap(),
+            rtk_proto::ControllerSignature::Ed25519(
+                signer.sign(BINDING_REVOCATION, &revocation).unwrap(),
+            ),
+        )
+    };
+    let revoked = IdentityEvent::Record(IdentityRecord::BindingRevocation {
+        proof: BindingRevocationProof::Controllers {
+            statement: revocation.clone(),
+            signatures: vec![
+                signed(
+                    &p.controllers[0],
+                    KeyMaterial::Ed25519(p.controllers[0].verifying_key()),
+                ),
+                signed(&external, key.clone()),
+            ],
+        },
+        revocation: revocation.clone(),
+    });
+    // The external key alone proposes a change; unvetoed, it takes effect when its window ends.
+    let change = p.change(11, &[&external], 10);
+    let proposed = IdentityEvent::Statement(change.clone());
+    // Every entry is sequenced in the same instant, hour 10; the replay runs at hour 90.
+    let replay = |events: &[IdentityEvent], bindings: &[ExternalRoleBinding], recorded: &[u64]| {
+        let entries: Vec<_> = events
+            .iter()
+            .enumerate()
+            .map(|(index, event)| JournaledIdentity {
+                position: index as u64 + 1,
+                sequenced_at: at(10 * HOUR),
+                event: event.clone(),
+            })
+            .collect();
+        replay_identity(
+            &entries,
+            &IdentityContext {
+                owner: p.id,
+                initial_set: &set,
+                device_set: &p.devices,
+                root: Some(&p.root),
+                bindings,
+                kt_head_at: at(90 * HOUR),
+                kt_max_staleness: DurationMs::from_hours(1),
+                window: WINDOW,
+                suspect: &[],
+                recorded,
+                verifier: None,
+            },
+            at(90 * HOUR),
+        )
+        .unwrap()
+    };
+    // Proposed, then the binding revoked: the change was signed while the binding held, and
+    // takes effect, also where the revocation is already recorded at its position.
+    let mut recorded = binding.clone();
+    recorded
+        .record_journaled_revocation(
+            &revocation,
+            JournalPoint {
+                at: at(10 * HOUR),
+                position: 2,
+            },
+        )
+        .unwrap();
+    for (bindings, held) in [
+        (std::slice::from_ref(&binding), &[][..]),
+        (std::slice::from_ref(&recorded), &[2][..]),
+    ] {
+        let replayed = replay(&[proposed.clone(), revoked.clone()], bindings, held);
+        assert_eq!(replayed.revocations[0].state, RevocationState::Authorized);
+        assert!(matches!(
+            state(&replayed, &change),
+            StatementState::Applied { .. }
+        ));
+        assert_eq!(replayed.controller_set.unwrap().version(), 2);
+    }
+    // Revoked, then proposed: the external key's signature counts for nothing.
+    let replayed = replay(
+        &[revoked.clone(), proposed.clone()],
+        std::slice::from_ref(&binding),
+        &[],
+    );
+    assert_eq!(replayed.revocations[0].state, RevocationState::Authorized);
+    assert_eq!(
+        state(&replayed, &change),
+        StatementState::Refused(IdentityError::PolicyDenied)
+    );
+    assert_eq!(replayed.controller_set.unwrap().version(), 1);
+    // A revocation known only by its time holds for every statement of that time.
+    let mut by_time = binding.clone();
+    by_time
+        .record_journaled_revocation(&revocation, JournalPoint::first_at(at(10 * HOUR)))
+        .unwrap();
+    let replayed = replay(
+        &[proposed.clone(), revoked.clone()],
+        std::slice::from_ref(&by_time),
+        &[2],
+    );
+    assert_eq!(
+        state(&replayed, &change),
+        StatementState::Refused(IdentityError::PolicyDenied)
+    );
+}
+
+#[test]
+fn a_binding_counts_only_for_what_the_journal_holds_after_its_grant() {
+    let p = Principal::new();
+    let external = SigningKey::generate(&mut SeededRng::from_u64(4193), KeyClass::Controller);
+    let key = KeyMaterial::ExternalEd25519(external.verifying_key());
+    // The external key holds its binding from hour 20 on, though its signed validity starts at
+    // hour 1.
+    let authorization = SignedControllerStatement::sign_ed25519(
+        ControllerStatement {
+            principal: p.id,
+            signed_at: at(1),
+            body: ControllerStatementBody::RoleBinding(rtk_proto::RoleBinding {
+                role: BindingRole::Controller,
+                key: key.clone(),
+                validity_start: at(1),
+                expiry: at(100 * HOUR),
+                status_sources: vec![],
+            }),
+        },
+        &[&p.controllers[0], &p.controllers[1]],
+    )
+    .unwrap();
+    let granted = |grant: Option<JournalPoint>| {
+        ExternalRoleBinding::new_verified_ed25519(
+            p.id,
+            BindingRole::Controller,
+            IdentityAttestation::sign_ed25519(
+                p.id,
+                key.clone(),
+                at(1),
+                at(100 * HOUR),
+                &p.controllers[0],
+                &external,
+                None,
+            )
+            .unwrap(),
+            &p.set(2),
+            &[],
+            &authorization,
+            &external.verifying_key(),
+            at(20 * HOUR),
+            grant,
+            at(20 * HOUR),
+            DurationMs::from_hours(1),
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    let set = ControllerSet::new(
+        1,
+        vec![
+            KeyMaterial::Ed25519(p.controllers[0].verifying_key()),
+            key.clone(),
+        ],
+        1,
+        2,
+    )
+    .unwrap();
+    // The external key alone proposes a change at hour 10, before its grant, and another at
+    // hour 30, after it.
+    let early = p.change(12, &[&external], 10);
+    let late = p.change(13, &[&external], 30);
+    let replay = |binding: &ExternalRoleBinding| {
+        replay_identity(
+            &[
+                JournaledIdentity {
+                    position: 1,
+                    sequenced_at: at(10 * HOUR),
+                    event: IdentityEvent::Statement(early.clone()),
+                },
+                JournaledIdentity {
+                    position: 4,
+                    sequenced_at: at(30 * HOUR),
+                    event: IdentityEvent::Statement(late.clone()),
+                },
+            ],
+            &IdentityContext {
+                owner: p.id,
+                initial_set: &set,
+                device_set: &p.devices,
+                root: Some(&p.root),
+                bindings: std::slice::from_ref(binding),
+                kt_head_at: at(31 * HOUR),
+                kt_max_staleness: DurationMs::from_hours(1),
+                window: WINDOW,
+                suspect: &[],
+                recorded: &[],
+                verifier: None,
+            },
+            at(31 * HOUR),
+        )
+        .unwrap()
+    };
+    let decided = replay(&granted(Some(JournalPoint {
+        at: at(20 * HOUR),
+        position: 3,
+    })));
+    assert_eq!(
+        state(&decided, &early),
+        StatementState::Refused(IdentityError::PolicyDenied)
+    );
+    assert!(matches!(state(&decided, &late), StatementState::Pending(_)));
+    // A binding decided by time alone counts from its signed validity, as before.
+    assert!(matches!(
+        state(&replay(&granted(None)), &early),
+        StatementState::Pending(_)
+    ));
+}

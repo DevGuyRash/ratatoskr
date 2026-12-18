@@ -249,10 +249,21 @@ impl Endpoint {
             if let Err(outcome) = crate::dispatch::retention_gate(ctx, message)? {
                 return Ok(Err(outcome));
             }
-            Ok(Ok(ctx
+            let manifest: Signed<ProjectionManifest> = ctx
                 .tx
                 .get(MANIFEST, &seq_key(message.space, message.seq))?
-                .ok_or(SdkError::Outcome(Outcome::NotFound))?))
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            manifest
+                .verify(
+                    &crate::receive::verdict(crate::evidence::historical_signer(
+                        ctx,
+                        manifest.statement.projector,
+                        &manifest,
+                    ))?
+                    .map_err(|_| crate::store::corrupt("projection manifest signer"))?,
+                )
+                .map_err(|_| crate::store::corrupt("projection manifest"))?;
+            Ok(Ok(manifest))
         })
         .await?
         .map_err(SdkError::Outcome)
@@ -286,9 +297,7 @@ pub(crate) fn requires_declassification(
         let held = crate::receive::message(ctx.tx, source.space, source.seq)?
             .filter(|held| held.reference() == *source)
             .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
-        let bytes = crate::receive::message_body(ctx.tx, source.space, source.seq)?
-            .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
-        let body = SealedBody::from_plaintext(&bytes)?;
+        let body = crate::receive::held_body(ctx.tx, &held)?;
         let record = crate::space::load(ctx.tx, source.space)?;
         let info = crate::space::info(ctx, source.space)?;
         let plan = rtk_delivery::cross_post_decision(&rtk_delivery::DerivationInput {
@@ -370,7 +379,7 @@ pub(crate) fn seed_fork(
                             .map(|ceiling| ctx.now.saturating_add(ceiling))
                     },
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?;
             crate::effect::record_disclosure(ctx, &intent)?;
             // This E1 projection queues local state atomically. Its actual signed attempt
@@ -396,7 +405,7 @@ pub(crate) fn seed_fork(
                         &effect,
                     )?),
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?;
             crate::label_state::record_event(
                 ctx,
@@ -429,7 +438,7 @@ pub(crate) fn seed_fork(
         )?;
         let burn = manifest.burn.clone();
         let content = DerivedContent {
-            manifest: Signed::sign(manifest, ctx.inner.keys.signing())?,
+            manifest: Signed::sign(manifest, ctx.inner.keys().signing())?,
             payloads,
         };
         let mut compose = Compose::new(
@@ -587,15 +596,17 @@ fn prepare(
         {
             return Err(Outcome::PolicyDenied.into());
         }
-        let bytes = crate::receive::message_body(ctx.tx, source, reference.seq)?
-            .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
+        if !new_fork || weaker {
+            crate::identity_journal::require_high_risk(ctx)?;
+        }
+        let bytes = crate::receive::held_plaintext(ctx.tx, &held)?;
         total = total
             .checked_add(bytes.len())
             .ok_or(SdkError::Outcome(Outcome::Overloaded))?;
         if total > 4 * 1024 * 1024 {
             return Err(Outcome::Overloaded.into());
         }
-        let body = SealedBody::from_plaintext(&bytes)?;
+        let body = crate::store::stored_body(&bytes)?;
         if matches!(body.payload, Payload::Secret(_)) {
             return Err(Outcome::PolicyDenied.into());
         }
@@ -714,6 +725,16 @@ impl ExternalSystem for ExportSystem {
                 if let Some(id) = ctx.tx.get::<OutboxId>(EXPORTED, &permit.ext_key.0)? {
                     return Ok(id);
                 }
+                // The selection was checked against the records this endpoint holds when the
+                // system was made: a record that is gone now is a fault of its storage.
+                for source in &plan.sources {
+                    crate::receive::held(ctx.tx, *source)?;
+                }
+                ctx.tx.require::<crate::space::SpaceRecord>(
+                    crate::store::kind::SPACE,
+                    plan.destination.as_bytes(),
+                    "destination space record",
+                )?;
                 let (payloads, mut manifest) = prepare(ctx, &plan, !attachments.is_empty(), false)?;
                 if manifest.host_operated != host_operated {
                     return Err(Outcome::PolicyInputStale.into());
@@ -722,7 +743,7 @@ impl ExternalSystem for ExportSystem {
                 let retained = manifest.retention;
                 let burn = manifest.burn.clone();
                 let content = DerivedContent {
-                    manifest: Signed::sign(manifest, ctx.inner.keys.signing())?,
+                    manifest: Signed::sign(manifest, ctx.inner.keys().signing())?,
                     payloads,
                 };
                 let mut compose = Compose::new(
@@ -973,12 +994,12 @@ impl Endpoint {
                 if !matches!(entry.state, crate::outbox::EntryState::Queued) {
                     return Err(Outcome::CasConflict.into());
                 }
-                let bytes = crate::outbox::body(ctx.tx, &entry)?.ok_or(Outcome::TargetBurned)?;
-                let body = SealedBody::from_plaintext(&bytes)?;
+                let bytes = crate::outbox::pending_body(ctx.tx, &entry)?;
+                let body = crate::store::stored_body(&bytes)?;
                 let Payload::External(value) = body.payload else {
                     return Err(Outcome::Malformed.into());
                 };
-                let content: DerivedContent = rtk_codec::from_slice(&value.content)?;
+                let content: DerivedContent = crate::store::stored("fork draft", &value.content)?;
                 let plan = content.manifest.statement.selection;
                 if plan.destination != destination || entry.space != destination {
                     return Err(Outcome::TargetMismatch.into());
@@ -1006,19 +1027,19 @@ impl Endpoint {
             if !matches!(entry.state, crate::outbox::EntryState::Queued) {
                 return Err(Outcome::CasConflict.into());
             }
-            let bytes = crate::outbox::body(ctx.tx, &entry)?
-                .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
-            let mut body = SealedBody::from_plaintext(&bytes)?;
+            let bytes = crate::outbox::pending_body(ctx.tx, &entry)?;
+            let mut body = crate::store::stored_body(&bytes)?;
             send_check(ctx, &body.payload)?;
             let Payload::External(value) = &mut body.payload else {
                 return Err(Outcome::Malformed.into());
             };
-            let mut content: DerivedContent = rtk_codec::from_slice(&value.content)?;
+            let mut content: DerivedContent = crate::store::stored("fork draft", &value.content)?;
             if content.manifest.statement.selection != plan {
                 return Err(Outcome::TargetMismatch.into());
             }
             content.manifest.statement.attachments = attachments.iter().map(|a| a.info()).collect();
-            content.manifest = Signed::sign(content.manifest.statement, ctx.inner.keys.signing())?;
+            content.manifest =
+                Signed::sign(content.manifest.statement, ctx.inner.keys().signing())?;
             value.content = rtk_codec::to_vec(&content)?;
             body.attachments = attachments.into_iter().map(|a| a.attachment).collect();
             let (_, bytes) = body.to_plaintext(&[])?;
@@ -1097,9 +1118,9 @@ impl Endpoint {
             if let Err(outcome) = crate::dispatch::retention_gate(ctx, reference)? {
                 return Ok(Err(outcome));
             }
-            let bytes = crate::receive::message_body(ctx.tx, reference.space, reference.seq)?
-                .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
-            let body = SealedBody::from_plaintext(&bytes)?;
+            let held = crate::receive::message(ctx.tx, reference.space, reference.seq)?
+                .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+            let body = crate::receive::held_body(ctx.tx, &held)?;
             let Payload::External(value) = body.payload else {
                 return Ok(Err(Outcome::NotFound));
             };

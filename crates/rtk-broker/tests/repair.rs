@@ -610,8 +610,93 @@ async fn pending_e1_blocks_stale_writes(env: Env) {
     broker.stop().await;
 }
 
+async fn standing_read_during_revocation() {
+    use rtk_proto::Frame;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    struct Service(AtomicUsize);
+    impl rtk_broker::FrameService for Service {
+        fn handle(
+            &self,
+            request: rtk_broker::ServiceRequest,
+        ) -> rtk_broker::Pending<'_, Vec<Frame>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { vec![request.frame] })
+        }
+    }
+    let service = Arc::new(Service(AtomicUsize::new(0)));
+    let cap: rtk_types::CapabilityId = rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap();
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (broker, primary, _) = counting::start(
+        &env,
+        Start {
+            services: vec![(cap.clone(), "service.effect", service.clone())],
+            ..Start::default()
+        },
+    )
+    .await;
+    for interrupted in [true, false] {
+        let device = env.org.identity();
+        let other = env.org.device_of(device.principal);
+        let mut controller = Client::connect(broker.addr, &env.ca, &other).await;
+        let mut https = Https::new(broker.addr, &env.ca);
+        https.establish(&device).await.unwrap();
+        let operation = Frame {
+            cap: cap.clone(),
+            op: "service.effect".into(),
+            corr: 8,
+            body: vec![],
+        };
+        let (read, resume) = primary.hold_standing(rtk_proto::Scope::Principal(device.principal));
+        let apply = async {
+            tokio::time::timeout(WAIT, read).await.unwrap().unwrap();
+            let point = if interrupted {
+                "journal.after_domain_write"
+            } else {
+                "broker.after_authority_commit"
+            };
+            failpoints::set(point, Action::Error);
+            let response = controller
+                .call(&RevokeSubmit {
+                    id: RevocationId::from_bytes(random16()),
+                    target: RevocationTarget::Principal(device.principal),
+                    compromised_since: None,
+                    requested_at: now(),
+                })
+                .await;
+            failpoints::remove(point);
+            assert_eq!(refused(&response), Outcome::JournalUnavailable);
+            resume.send(()).unwrap();
+        };
+        let (reply, ()) = tokio::join!(https.frames(vec![operation.clone()]), apply);
+        assert!(reply.iter().all(|frame| {
+            frame
+                .open::<rtk_proto::Refused>()
+                .is_ok_and(|r| r.outcome == Outcome::PolicyDenied)
+                || frame.open::<rtk_proto::SessionClose>().is_ok()
+        }));
+        assert_eq!(service.0.load(Ordering::SeqCst), 0);
+        controller.close().await;
+    }
+    let mut fresh = Https::new(broker.addr, &env.ca);
+    fresh.establish(&env.org.identity()).await.unwrap();
+    fresh
+        .frames(vec![Frame {
+            cap,
+            op: "service.effect".into(),
+            corr: 9,
+            body: vec![],
+        }])
+        .await;
+    assert_eq!(service.0.load(Ordering::SeqCst), 1);
+    broker.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_authority_event_is_in_force_from_its_append_and_nothing_acts_before_it_applies() {
+    Box::pin(standing_read_during_revocation()).await;
     // Poll each large fault scenario through a pointer so the serial driver does not
     // add their inline state to the same ordinary test-thread stack.
     for backend in [Backend::Sqlite, Backend::Postgres] {

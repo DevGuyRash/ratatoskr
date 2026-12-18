@@ -299,6 +299,8 @@ pub struct RequestReport {
     pub id: RequestId,
     pub state: rtk_delivery::RequestState,
     pub final_outcome: Option<Outcome>,
+    /// Ambiguous attempts retried with an at-least-once declaration (§10.2).
+    pub possible_duplicates: u64,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct MessageReport {

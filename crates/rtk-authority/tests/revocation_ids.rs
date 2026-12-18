@@ -355,6 +355,7 @@ async fn operator_cannot_consume_self_authenticating_openpgp_revocation_id() {
         &authorization,
         Some((&live, &fingerprint)),
         now,
+        None,
         now,
         defaults::KT_MAX_STALENESS,
         None,

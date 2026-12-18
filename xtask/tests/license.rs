@@ -124,10 +124,21 @@ fn exact_license_is_required_and_both_license_texts_are_staged() {
     std::fs::write(dependency.join("legal/LICENSE"), "fixture license text").unwrap();
     license::archive(root, &packages, &out, &archive).unwrap();
     let original = std::fs::read(&archive).unwrap();
-    std::fs::File::open(dependency.join("legal/LICENSE"))
+    std::fs::File::options()
+        .write(true)
+        .open(dependency.join("legal/LICENSE"))
         .unwrap()
         .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(123456))
         .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            dependency.join("legal/LICENSE"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
     license::archive(root, &packages, &out, &archive).unwrap();
     assert_eq!(
         original,
@@ -140,11 +151,12 @@ fn exact_license_is_required_and_both_license_texts_are_staged() {
             std::fs::read(root.join(name)).unwrap(),
             std::fs::read(out.join(name)).unwrap()
         );
-        let extracted = Command::new("tar")
+        let extracted = Command::new(std::env::var_os("TAR").unwrap_or_else(|| "tar".into()))
+            .env_remove("TAR_OPTIONS")
+            .stdin(std::fs::File::open(&archive).unwrap())
             .arg("--extract")
             .arg("--to-stdout")
-            .arg("--file")
-            .arg(&archive)
+            .arg("--file=-")
             .arg(format!("./{name}"))
             .output()
             .unwrap();

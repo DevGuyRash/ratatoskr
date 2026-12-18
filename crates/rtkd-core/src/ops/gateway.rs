@@ -54,6 +54,7 @@ impl Manager {
                     .arg("managed")
                     .arg(state.join("gateway.json"))
                     .env_clear()
+                    .envs(crate::process::child_environment())
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::inherit())
@@ -106,14 +107,7 @@ impl Manager {
     }
 }
 
-pub async fn dispatch(
-    operation: OperationId,
-    request: Request,
-    context: Arc<DispatchContext>,
-) -> Result<Value> {
-    if request.operation() != operation {
-        return Err(Error::malformed("gateway operation mismatch"));
-    }
+pub(super) async fn dispatch(request: Request, context: Arc<DispatchContext>) -> Result<Value> {
     context.endpoint()?;
     context.gateway.call(&context.state_dir, request).await
 }

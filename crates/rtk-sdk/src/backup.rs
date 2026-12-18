@@ -78,8 +78,11 @@ fn decode(
     key: Zeroizing<Vec<u8>>,
     now: Timestamp,
 ) -> Result<RestoredBackup> {
-    if envelope.expires() <= now || envelope.ciphertext.len() > 16 * 1024 * 1024 {
+    if envelope.expires() <= now {
         return Err(Outcome::TargetBurned.into());
+    }
+    if envelope.ciphertext.len() > 16 * 1024 * 1024 {
+        return Err(Outcome::Malformed.into());
     }
     let key = AeadKey::from_bytes(Zeroizing::new(
         key.as_slice()
@@ -239,7 +242,7 @@ fn cached(ctx: &crate::endpoint::Ctx<'_>, key: &[u8]) -> Result<Option<Vec<u8>>>
     let Some(bytes) = ctx.tx.get::<Vec<u8>>(DONE, key)? else {
         return Ok(None);
     };
-    let envelope: BackupEnvelope = rtk_codec::from_slice(&bytes)?;
+    let envelope: BackupEnvelope = crate::store::stored("backup envelope", &bytes)?;
     if envelope.plan.expires <= ctx.now {
         ctx.tx.delete(DONE, key)?;
         return Ok(None);
@@ -348,7 +351,9 @@ impl ExternalSystem for BackupSystem {
                         {
                             None
                         } else {
-                            crate::receive::message_body(ctx.tx, reference.space, reference.seq)?
+                            // A body this endpoint kept and cannot return fails the backup; it
+                            // is not left out of it, as if the message had been excluded.
+                            Some(crate::receive::held_plaintext(ctx.tx, &held)?)
                         }
                     } else {
                         None
@@ -424,12 +429,26 @@ impl ExternalSystem for BackupSystem {
     }
     async fn lookup(&self, permit: &EffectPermit) -> LookupAnswer {
         let key = permit.ext_key;
-        match self.endpoint.run(move |ctx| cached(ctx, &key.0)).await {
-            Ok(Some(body)) => LookupAnswer::Found(ExternalResponse {
-                status: Some(200),
-                body,
-            }),
-            Ok(None) => LookupAnswer::NotFound,
+        let expires = self.plan.expires;
+        match self
+            .endpoint
+            .run(move |ctx| {
+                // The immutable plan is the backup's declared retention (§7.9). Decide expiry
+                // with the same time as cache cleanup and lookup, including when this job waits.
+                if expires <= ctx.now {
+                    return Ok(LookupAnswer::Burned);
+                }
+                Ok(match cached(ctx, &key.0)? {
+                    Some(body) => LookupAnswer::Found(ExternalResponse {
+                        status: Some(200),
+                        body,
+                    }),
+                    None => LookupAnswer::NotFound,
+                })
+            })
+            .await
+        {
+            Ok(answer) => answer,
             Err(_) => LookupAnswer::Unknown,
         }
     }

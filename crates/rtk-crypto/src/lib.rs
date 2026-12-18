@@ -41,6 +41,9 @@
 //!   subkey binding and back-signature checks), and `opaque`
 //!   (`OpaqueServerSetup`, `OpaqueRecord`, `OpaqueClientRegistration`, `OpaqueClientLogin`,
 //!   `OpaqueServerLogin`). External signers sign the same [`signed_bytes`] a native key signs.
+//! - Passkeys (§4.2, §4.11), behind the `webauthn` feature: `WebAuthnRelyingParty` verifies an
+//!   ES256 authenticator's assertion over a caller's challenge, with user presence and user
+//!   verification.
 //!
 //! Errors are typed: [`CryptoError`], [`KeyStoreError`], [`PoolError`]. Each implements
 //! `rtk_types::HasOutcome`; for example [`CryptoError::BoundViolated`] carries a registered
@@ -61,11 +64,14 @@ mod opaque;
 mod openpgp;
 mod passphrase;
 mod pool;
+pub mod private_fs;
 mod rng;
 mod sign;
 #[cfg(feature = "sshsig")]
 mod sshsig;
 mod stream;
+#[cfg(feature = "webauthn")]
+mod webauthn;
 mod x25519;
 
 pub use aead::{AEAD_NONCE_LEN, AEAD_TAG_LEN, AeadKey, AeadNonce};
@@ -100,4 +106,6 @@ pub use stream::{
     AttachmentKey, AttachmentOpener, AttachmentSealer, CHUNK_SIZE, SEALED_CHUNK_SIZE,
     SealedAttachment, open_attachment, open_attachment_chunk, seal_attachment,
 };
+#[cfg(feature = "webauthn")]
+pub use webauthn::WebAuthnRelyingParty;
 pub use x25519::{X25519Public, X25519Secret};

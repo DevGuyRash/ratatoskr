@@ -43,6 +43,7 @@ on_both! {
     push_providers_come_from_the_configuration => push_configured;
     the_broker_enforces_header_claims_only => header_only;
     the_broker_orders_commits_and_routes_welcomes => delivery_service;
+    a_rotation_commit_moves_only_its_committers_own_key => key_rotation;
 }
 
 fn right(name: &str) -> Right {
@@ -983,7 +984,7 @@ async fn push_fcm(env: Env) {
 async fn push_configured(env: Env) {
     let fake = common::fcm::FcmFake::start(&env.cert).await;
     let state = env.path("state");
-    std::fs::create_dir_all(&state).unwrap();
+    broker_directory(&state);
     private_file(&state.join("fcm.json"), &fake.service_account());
     private_file(&state.join("apns.token"), &random16());
     let push = "[push]\nfcm_credentials = \"fcm.json\"\napns_credentials = \"apns.token\"\napns_topic = \"test.app\"\n";
@@ -1007,6 +1008,26 @@ async fn push_configured(env: Env) {
     client.close().await;
     process.stop().await;
 
+    let account_path = state.join("fcm.json");
+    let mut padded = fake.service_account();
+    padded.resize(128 * 1024 + 1, b' ');
+    assert!(serde_json::from_slice::<serde_json::Value>(&padded).is_ok());
+    private_file(&account_path, &padded);
+    let (status, stderr) = Process::refused(&config).await;
+    assert!(!status.success());
+    assert!(
+        stderr.contains("expected a private service account file"),
+        "{stderr}"
+    );
+    private_file(&account_path, &fake.service_account());
+    extra_reader(&account_path, true);
+    let (status, stderr) = Process::refused(&config).await;
+    assert!(!status.success());
+    assert!(
+        stderr.contains("expected a private service account file"),
+        "{stderr}"
+    );
+    extra_reader(&account_path, false);
     private_file(&state.join("fcm.json"), b"{}");
     let (status, stderr) = Process::refused(&config).await;
     assert!(!status.success());
@@ -1149,7 +1170,7 @@ async fn delivery_service(env: Env) {
     let Some(Item::Welcome(WelcomeDeliver { welcome, .. })) = first.first() else {
         panic!("the added device's first item is its Welcome: {first:?}");
     };
-    assert_eq!(welcome, &mls_welcome());
+    assert_eq!(welcome, &adding.welcome);
 
     let membership = rtk_proto_membership();
     let signed = header(&alice_id, space, &membership, b"commit");
@@ -1160,6 +1181,9 @@ async fn delivery_service(env: Env) {
         adds: Vec::new(),
         removes: Vec::new(),
         welcome: Vec::new(),
+        rotation: None,
+        consents: Vec::new(),
+        permissions: Vec::new(),
     };
     assert_eq!(
         refused(&alice.call(&framed_as_app).await),
@@ -1200,19 +1224,32 @@ async fn delivery_service(env: Env) {
     // The L3 service reuses rtk-links, which also provides endpoint-side MLS APIs. A
     // package graph includes those APIs even when the broker does not link or call them.
     // Inspect the actual executable to keep the key-schedule boundary checked.
-    let symbols = std::process::Command::new("nm")
-        .args(["--demangle", "--defined-only"])
-        .arg(env!("CARGO_BIN_EXE_rtk-broker"))
-        .output()
-        .expect("binutils nm is required to inspect the broker's linked code");
+    #[cfg(target_env = "msvc")]
+    let symbols = {
+        let map = std::fs::read(concat!(env!("OUT_DIR"), "/rtk-broker.map"))
+            .expect("MSVC linker map for this broker build");
+        String::from_utf8_lossy(&map)
+            .split_ascii_whitespace()
+            .filter_map(|word| rustc_demangle::try_demangle(word).ok())
+            .map(|symbol| format!("{symbol:#}\n"))
+            .collect::<String>()
+    };
+    #[cfg(not(target_env = "msvc"))]
+    let symbols = {
+        let symbols = std::process::Command::new("nm")
+            .args(["--demangle", "--defined-only"])
+            .arg(env!("CARGO_BIN_EXE_rtk-broker"))
+            .output()
+            .expect("binutils nm is required to inspect the broker's linked code");
+        assert!(
+            symbols.status.success(),
+            "{}",
+            String::from_utf8_lossy(&symbols.stderr)
+        );
+        String::from_utf8_lossy(&symbols.stdout).into_owned()
+    };
     assert!(
-        symbols.status.success(),
-        "{}",
-        String::from_utf8_lossy(&symbols.stderr)
-    );
-    let symbols = String::from_utf8_lossy(&symbols.stdout);
-    assert!(
-        symbols.contains("rtk_broker::"),
+        symbols.contains("rtk_broker::launch::") && symbols.contains("rtk_proto::"),
         "the test needs an unstripped broker executable"
     );
     assert!(
@@ -1307,9 +1344,37 @@ async fn push_apns(env: Env) {
         broker: broker.id,
         at: now(),
     };
+    private_file(&path, &[b'x'; 8193]);
+    let reader = push.clone();
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                // A saturated Tokio blocking pool must not delay validation of a rotated file.
+                let (started, running) = tokio::sync::oneshot::channel();
+                let (release, blocked) = std::sync::mpsc::channel::<()>();
+                let task = tokio::task::spawn_blocking(move || {
+                    started.send(()).unwrap();
+                    let _ = blocked.recv();
+                });
+                running.await.unwrap();
+                let result = tokio::time::timeout(WAIT, reader.ping(ping)).await;
+                drop(release);
+                task.await.unwrap();
+                assert_eq!(result.unwrap(), Err(Outcome::Malformed));
+            });
+    })
+    .join()
+    .unwrap();
     let rotated = data_encoding::HEXLOWER.encode(&random16());
     fake.rotate(rotated.clone());
     private_file(&path, rotated.as_bytes());
+    extra_reader(&path, true);
+    assert_eq!(push.ping(ping).await, Err(Outcome::CapabilityAbsent));
+    extra_reader(&path, false);
     assert_eq!(
         push.ping(ping).await,
         Ok(()),
@@ -1470,5 +1535,113 @@ async fn force_close_requests(env: Env) {
     );
     owner.close().await;
     worker.close().await;
+}
+
+/// §4.5: a member rotates its device key in a space with a commit carrying the rotation its
+/// roster key signed over the new key, and its certificate naming the new key, signed by it.
+/// A rotation another key signed, one of another device, and a certificate that changes more
+/// than the key are refused; a valid rotation moves the member to the new key in the roster, so
+/// the previous key no longer writes in the space and still reads it, to learn that its rotation
+/// landed.
+async fn key_rotation(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let alice_id = env.org.identity();
+    let bob_id = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let (space, added) = space_with(&mut alice, &mut [&mut bob]).await;
+    let next =
+        rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Device);
+    let certificate = |statement: rtk_proto::DeviceCertificate| {
+        rtk_proto::Signed::sign(statement, &next).unwrap()
+    };
+    let named = rtk_proto::DeviceCertificate {
+        device_key: next.verifying_key(),
+        admitted_by: rtk_proto::Admitter::Device(alice_id.device),
+        ..alice_id.certificate.statement.clone()
+    };
+    let rotating =
+        |rotation: rtk_identity::DeviceKeyRotation,
+         certificate: rtk_proto::Signed<rtk_proto::DeviceCertificate>| {
+            let mut rotating = commit(&alice_id, space, 1, Generation(1), &[], &[]);
+            rotating.rotation = Some(Box::new(rtk_broker::wire::KeyRotation {
+                rotation,
+                certificate,
+            }));
+            rotating
+        };
+    let sign = |device, old: &rtk_crypto::SigningKey| {
+        rtk_identity::DeviceKeyRotation::sign(device, old, next.verifying_key(), now()).unwrap()
+    };
+    let own = sign(alice_id.device, &alice_id.key);
+    for (rotation, certificate, refusal) in [
+        (
+            sign(alice_id.device, &bob_id.key),
+            certificate(named.clone()),
+            Outcome::Malformed,
+        ),
+        (
+            sign(bob_id.device, &alice_id.key),
+            certificate(named.clone()),
+            Outcome::Malformed,
+        ),
+        (
+            own.clone(),
+            certificate(rtk_proto::DeviceCertificate {
+                client_class: rtk_types::ClientClass::HostTrusting,
+                ..named.clone()
+            }),
+            Outcome::Malformed,
+        ),
+        (
+            own.clone(),
+            rtk_proto::Signed::sign(named.clone(), &alice_id.key).unwrap(),
+            Outcome::SignatureInvalid,
+        ),
+    ] {
+        assert_eq!(
+            refused(&alice.call(&rotating(rotation, certificate)).await),
+            refusal
+        );
+    }
+    let rotated = open_or_refusal::<SendAccepted>(
+        &alice.call(&rotating(own, certificate(named.clone()))).await,
+    )
+    .unwrap()
+    .annotation
+    .statement
+    .seq
+    .0;
+    assert_eq!(
+        items_through(&mut bob, rotated, WAIT)
+            .await
+            .last()
+            .map(Item::seq),
+        Some(rotated)
+    );
+    assert_eq!(
+        refused(
+            &alice
+                .call(&message(
+                    &alice_id,
+                    space,
+                    2,
+                    &Spec::text(),
+                    b"with the old key"
+                ))
+                .await
+        ),
+        Outcome::NotFound
+    );
+    resume(&mut alice, space, added).await;
+    assert_eq!(
+        items_through(&mut alice, rotated, WAIT)
+            .await
+            .last()
+            .map(Item::seq),
+        Some(rotated)
+    );
+    alice.close().await;
+    bob.close().await;
     broker.stop().await;
 }

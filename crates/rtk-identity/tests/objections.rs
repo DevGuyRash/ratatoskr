@@ -60,8 +60,8 @@ fn p1_external_members_do_not_block_a_threshold_controller_change() {
                 WINDOW,
                 &[],
                 None,
-                None,
-                None,
+                &[],
+                &[],
                 &f.devices,
                 &[],
                 &[],
@@ -236,12 +236,18 @@ fn all_multi_key_vetoers_are_checked_at_their_sequencing_position() {
                 (200, 201, false),
             ] {
                 let controllers = if kind == 0 {
-                    vec![(controller.clone(), at(veto_at))]
+                    vec![(controller.clone(), at(veto_at).into())]
                 } else {
                     vec![]
                 };
-                let devices = (kind == 1).then_some((&device, at(veto_at)));
-                let recoveries = (kind == 2).then_some((&recovery, at(veto_at)));
+                let devices: Vec<_> = (kind == 1)
+                    .then(|| (device.clone(), at(veto_at).into()))
+                    .into_iter()
+                    .collect();
+                let recoveries: Vec<_> = (kind == 2)
+                    .then(|| (recovery.clone(), at(veto_at).into()))
+                    .into_iter()
+                    .collect();
                 if high_risk {
                     let result = evaluate_high_risk_statement(
                         &set,
@@ -252,8 +258,8 @@ fn all_multi_key_vetoers_are_checked_at_their_sequencing_position() {
                         WINDOW,
                         &controllers,
                         None,
-                        devices,
-                        recoveries,
+                        &devices,
+                        &recoveries,
                         &f.devices,
                         &[],
                         &[],
@@ -279,8 +285,8 @@ fn all_multi_key_vetoers_are_checked_at_their_sequencing_position() {
                         WINDOW,
                         &controllers,
                         None,
-                        devices,
-                        recoveries,
+                        &devices,
+                        &recoveries,
                         &f.devices,
                         &[],
                         &[],
@@ -385,8 +391,8 @@ fn one_key_authority_veto_is_bound_to_root_digest_and_sequence_time() {
                     WINDOW,
                     &[],
                     evidence,
-                    None,
-                    None,
+                    &[],
+                    &[],
                     &f.devices,
                     &[],
                     &[],
@@ -405,8 +411,8 @@ fn one_key_authority_veto_is_bound_to_root_digest_and_sequence_time() {
                     WINDOW,
                     &[],
                     evidence,
-                    None,
-                    None,
+                    &[],
+                    &[],
                     &f.devices,
                     &[],
                     &[],
@@ -447,8 +453,8 @@ fn recovery_signer_veto_is_authenticated_and_timely_even_during_replay() {
             evaluate_recovery(
                 event.clone(),
                 at(now),
-                None,
-                Some((&veto, at(150))),
+                &[],
+                &[(veto.clone(), at(150).into())],
                 &f.devices
             )
             .unwrap(),
@@ -460,8 +466,8 @@ fn recovery_signer_veto_is_authenticated_and_timely_even_during_replay() {
             evaluate_recovery(
                 event.clone(),
                 at(END + 1),
-                None,
-                Some((&veto, at(veto_at))),
+                &[],
+                &[(veto.clone(), at(veto_at).into())],
                 &f.devices
             )
             .unwrap(),
@@ -476,8 +482,8 @@ fn recovery_signer_veto_is_authenticated_and_timely_even_during_replay() {
         evaluate_recovery(
             event,
             at(END + 1),
-            None,
-            Some((&forged, at(150))),
+            &[],
+            &[(forged.clone(), at(150).into())],
             &f.devices
         )
         .unwrap(),
@@ -498,8 +504,8 @@ fn threshold_changes_apply_immediately_and_removal_clamps_both_thresholds() {
         WINDOW,
         &[],
         None,
-        None,
-        None,
+        &[],
+        &[],
         &f.devices,
         &[],
         &[],
@@ -535,8 +541,8 @@ fn threshold_changes_apply_immediately_and_removal_clamps_both_thresholds() {
                 WINDOW,
                 &[],
                 None,
-                None,
-                None,
+                &[],
+                &[],
                 &f.devices,
                 &[],
                 &[],
@@ -579,8 +585,8 @@ fn replacing_a_controller_cannot_duplicate_another_member_key() {
                 WINDOW,
                 &[],
                 None,
-                None,
-                None,
+                &[],
+                &[],
                 &f.devices,
                 &[],
                 &[],
@@ -645,10 +651,10 @@ fn forged_cosigner_ids_cannot_suppress_vetoes_or_become_pending_signers() {
                     at(200),
                     at(100),
                     WINDOW,
-                    &[(veto, at(150))],
+                    &[(veto, at(150).into())],
                     None,
-                    None,
-                    None,
+                    &[],
+                    &[],
                     &f.devices,
                     &[],
                     &[],
@@ -668,8 +674,8 @@ fn forged_cosigner_ids_cannot_suppress_vetoes_or_become_pending_signers() {
                 WINDOW,
                 &[],
                 None,
-                None,
-                None,
+                &[],
+                &[],
                 &f.devices,
                 &[],
                 &[],
@@ -697,10 +703,10 @@ fn forged_cosigner_ids_cannot_suppress_vetoes_or_become_pending_signers() {
                     at(200),
                     at(100),
                     WINDOW,
-                    &[(veto, at(150))],
+                    &[(veto, at(150).into())],
                     None,
-                    None,
-                    None,
+                    &[],
+                    &[],
                     &f.devices,
                     &[],
                     &[],
@@ -720,8 +726,8 @@ fn forged_cosigner_ids_cannot_suppress_vetoes_or_become_pending_signers() {
                 WINDOW,
                 &[],
                 None,
-                None,
-                None,
+                &[],
+                &[],
                 &f.devices,
                 &[],
                 &[],

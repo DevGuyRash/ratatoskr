@@ -1,10 +1,13 @@
 mod common;
+#[path = "common/damage.rs"]
+mod damage;
 use common::{Member, Pki, WAIT, eventually, introduce, join};
+use damage::{Damage, DamagedBody, DamagedCall};
 use rtk_policy::{Right, SpaceTemplate};
 use rtk_proto::{Audience, Payload, PrincipalKind};
 use rtk_sdk::{
     AuthorityRules, BrokerClient, EffectOutcome, EffectRunner, EncryptedReport, REPORT_OPERATION,
-    ReportPlan, ReportingPolicy, RequestSpec, SpaceKind,
+    ReportPlan, ReportingPolicy, RequestSpec, SdkError, SpaceKind,
 };
 use rtk_types::{DurationMs, Generation, HasOutcome, Outcome, WakeLevel};
 use std::collections::BTreeSet;
@@ -196,6 +199,156 @@ async fn reporting<P, J>(
         .claim(&a, space, request, Generation(1))
         .await
         .unwrap();
+    // What Alice's own storage fails to return, or returns wrong, while the report is made is a
+    // fault of Alice's storage, not a refusal of the report: a source that does not decode, one
+    // that is gone, one that decodes but no longer opens the commitment it was validated under,
+    // and the key of the effect. None fails the request for good, and none is kept as a result
+    // of it: the report is made once the storage reads.
+    let canary = b"verifiable reported content";
+    let damage_attempt = || {
+        let key = [space.as_bytes().as_slice(), request.as_bytes().as_slice()].concat();
+        DamagedBody::record_changed(&alice, "attempt", key, |bytes| {
+            let field = rtk_codec::to_vec("args_commitment").unwrap();
+            let at = bytes.windows(field.len()).position(|w| w == field).unwrap() + field.len();
+            // A fixed-array byte is encoded directly, so changing it keeps the record decodable.
+            bytes[at] ^= 1;
+        })
+    };
+    let damage_intent = || {
+        let key = [space.as_bytes().as_slice(), request.as_bytes().as_slice()].concat();
+        DamagedBody::record_changed(&alice, "attempt", key, |bytes| {
+            let field = rtk_codec::to_vec("host_operated").unwrap();
+            let at = bytes.windows(field.len()).position(|w| w == field).unwrap() + field.len();
+            assert_eq!(bytes[at], 1);
+            bytes[at] = 0;
+        })
+    };
+    let damages: Vec<(&str, Damage<'_>)> = vec![
+        (
+            "a source that does not decode",
+            Box::new(|| DamagedBody::undecodable(&alice, source)),
+        ),
+        (
+            "a source that is gone",
+            Box::new(|| DamagedBody::missing(&alice, source)),
+        ),
+        (
+            "a source whose record is gone",
+            Box::new(|| DamagedBody::record_missing(&alice, source)),
+        ),
+        (
+            "a source that does not open its commitment",
+            Box::new(|| {
+                DamagedBody::new(&alice, source, |bytes| {
+                    let at = bytes
+                        .windows(canary.len())
+                        .position(|w| w == canary)
+                        .unwrap();
+                    bytes[at] = b'V';
+                })
+            }),
+        ),
+        (
+            "an effect key that is gone",
+            Box::new(|| DamagedBody::effect_key_missing(&alice, space, request)),
+        ),
+        (
+            "a stored signed attempt whose commitment is damaged",
+            Box::new(damage_attempt),
+        ),
+        (
+            "a stored signed disclosure whose recipient is damaged",
+            Box::new(damage_intent),
+        ),
+    ];
+    let unsent = damages.len();
+    for (what, damage) in damages {
+        let during = DamagedCall {
+            inner: &system,
+            damage,
+        };
+        let error = runner.run(&a, space, request, &during).await.unwrap_err();
+        assert_eq!(
+            error.outcome(),
+            Outcome::TargetUnavailable,
+            "{what}: {error:?}"
+        );
+    }
+    // The same signed baseline is used on resume, before the adapter is called.
+    let damage = damage_attempt();
+    let error = runner.run(&a, space, request, &system).await.unwrap_err();
+    assert!(matches!(error, SdkError::Store(_)), "{error:?}");
+    damage.lift();
+    let damage = damage_intent();
+    let error = runner.run(&a, space, request, &system).await.unwrap_err();
+    assert!(matches!(error, SdkError::Store(_)), "{error:?}");
+    damage.lift();
+    // A resumed attempt can reconstruct its intent from the ledger. The signed attempt's
+    // reference proves that this endpoint kept it, so a lost or damaged lookup is local too.
+    let attempt = *runner
+        .attempts(space, request)
+        .await
+        .unwrap()
+        .last()
+        .unwrap();
+    let intent = alice
+        .endpoint
+        .disclosures(space, None, 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.intent.statement.attempt_id == attempt)
+        .unwrap()
+        .intent;
+    let intent_key = [
+        space.as_bytes().as_slice(),
+        intent.statement.ledger_id.as_bytes().as_slice(),
+    ]
+    .concat();
+    for missing in [false, true] {
+        let key = [space.as_bytes().as_slice(), request.as_bytes().as_slice()].concat();
+        let log_damage = DamagedBody::record_changed(&alice, "attempt", key, |bytes| {
+            let field = rtk_codec::to_vec("disclosure").unwrap();
+            let next = rtk_codec::to_vec("duplicates").unwrap();
+            let at = bytes.windows(field.len()).position(|w| w == field).unwrap() + field.len();
+            let end = at
+                + bytes[at..]
+                    .windows(next.len())
+                    .position(|w| w == next)
+                    .unwrap();
+            assert_eq!(bytes[at], 1, "stored intent is present");
+            bytes.splice(at..end, [0]);
+        });
+        let intent_damage = if missing {
+            DamagedBody::taken_out(&alice, "disclosure-intent", intent_key.clone())
+        } else {
+            DamagedBody::record_changed(&alice, "disclosure-intent", intent_key.clone(), |bytes| {
+                let mut signed: rtk_proto::Signed<rtk_proto::DisclosureIntent> =
+                    rtk_codec::from_slice(bytes).unwrap();
+                signed.statement.host_operated = false;
+                *bytes = rtk_codec::to_vec(&signed).unwrap();
+            })
+        };
+        let error = runner.run(&a, space, request, &system).await.unwrap_err();
+        assert!(matches!(error, SdkError::Store(_)), "{error:?}");
+        intent_damage.lift();
+        log_damage.lift();
+    }
+    // The copies Alice keeps of the arguments and of the effect key are the ones her request
+    // message carries: a copy that differs was damaged, which is no more a refusal of the report
+    // than a copy that is gone. It is met before the attempt, which is not made at all.
+    for (what, damage) in [
+        (
+            "the arguments of the request",
+            DamagedBody::request_args_changed as fn(_, _, _) -> _,
+        ),
+        ("the effect key", DamagedBody::effect_key_changed),
+    ] {
+        let damage = damage(&alice, space, request);
+        let error = runner.run(&a, space, request, &system).await.unwrap_err();
+        assert!(matches!(error, SdkError::Store(_)), "{what}: {error:?}");
+        damage.lift();
+    }
     let EffectOutcome::Done { response, .. } =
         runner.run(&a, space, request, &system).await.unwrap()
     else {
@@ -217,11 +370,15 @@ async fn reporting<P, J>(
         alice.endpoint.preserved_report(source).await.unwrap(),
         packet
     );
+    // Each attempt that was not sent left its intent on the ledger with no outcome; the attempt
+    // that was made left its outcome.
     let evidence = alice.endpoint.disclosures(space, None, 10).await.unwrap();
-    assert_eq!(evidence.len(), 1);
-    assert!(evidence[0].intent.statement.host_operated);
+    assert_eq!(evidence.len(), unsent + 1);
+    let made: Vec<_> = evidence.iter().filter(|e| e.outcome.is_some()).collect();
+    assert_eq!(made.len(), 1);
+    assert!(made[0].intent.statement.host_operated);
     assert_eq!(
-        evidence[0].outcome.as_ref().unwrap().statement.status,
+        made[0].outcome.as_ref().unwrap().statement.status,
         rtk_proto::OutcomeStatus::Done
     );
     eventually(&bob.endpoint, || async {

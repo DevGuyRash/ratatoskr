@@ -1275,3 +1275,102 @@ async fn membership_maintenance_passes_held_drafts_without_releasing_their_conte
     c.close().await;
     d.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn welcome_selects_the_committed_key_package_when_an_invitation_was_answered_twice() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 8211, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 8212, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    let invitation = alice.endpoint.invite(space, bob.principal).await.unwrap();
+    let answer = async || {
+        let JoinDecision::Offer(offer) = bob
+            .endpoint
+            .consider_invitation(invitation.clone())
+            .await
+            .unwrap()
+        else {
+            panic!("expected a join offer")
+        };
+        *offer
+    };
+    let mut offers = [answer().await, answer().await];
+    offers.sort_by_key(|o| o.consent.statement.key_package_ref.0);
+    let [unused, chosen] = offers;
+    assert_ne!(
+        unused.consent.statement.key_package_ref,
+        chosen.consent.statement.key_package_ref
+    );
+    let pending = alice.endpoint.admit(chosen).await.unwrap();
+    a.wait_accepted(pending.commit, WAIT).await.unwrap();
+    let welcome = alice.endpoint.welcome(pending).await.unwrap();
+    assert_eq!(bob.endpoint.accept_welcome(welcome).await.unwrap(), space);
+    assert_eq!(bob.endpoint.space_info(space).await.unwrap().epoch, 1);
+    a.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_ask_requires_a_ceremony_before_parsing_the_welcome() {
+    use rtk_proto::ConsentAction::{Admission, Contact, Dispatch, Wake};
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 8221, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 8222, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    let invitation = alice.endpoint.invite(space, bob.principal).await.unwrap();
+    let JoinDecision::Offer(offer) = bob.endpoint.consider_invitation(invitation).await.unwrap()
+    else {
+        panic!("the original policy allows admission")
+    };
+    let pending = alice.endpoint.admit(*offer).await.unwrap();
+    a.wait_accepted(pending.commit, WAIT).await.unwrap();
+    let mut welcome = alice.endpoint.welcome(pending).await.unwrap();
+    bob.narrow_consent(
+        &pki,
+        vec![
+            rtk_proto::ConsentRule::new(
+                rtk_proto::ConsentSubject::Anyone,
+                Admission,
+                rtk_proto::ConsentDecision::Ask,
+                None,
+                rtk_proto::ConsentScope::Global,
+                Some(
+                    pki.now()
+                        .saturating_add(rtk_types::DurationMs::from_days(29)),
+                ),
+                false,
+                None,
+                None,
+            )
+            .unwrap(),
+        ],
+        &[Contact, Dispatch, Wake],
+    )
+    .await;
+    welcome.welcome.clear();
+    assert_eq!(
+        bob.endpoint
+            .accept_welcome(welcome)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotAdmitted
+    );
+    assert!(!bob.endpoint.spaces().await.unwrap().contains(&space));
+    a.close().await;
+}

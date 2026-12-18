@@ -626,6 +626,7 @@ impl DisclosureLedger {
         self.replay(EvidenceEvent::Attempt(Box::new(event)), position, history)?;
         if let Some(entry) = self.entries.get_mut(&id) {
             entry.exported_object = Some(object);
+            entry.revoked_at = self.revoked_objects.get(&object).copied();
         }
         Ok(())
     }
@@ -907,13 +908,9 @@ impl DisclosureLedger {
                     None => name,
                 };
             }
-            let object_revoked = e
-                .exported_object
-                .and_then(|object| self.revoked_objects.get(&object))
-                .copied();
-            state.1 |= !object_revoked.is_some_and(|at| at <= now) && e.live(now);
-            state.2 |= object_revoked
-                .or(e.revoked_at)
+            state.1 |= e.live(now);
+            state.2 |= e
+                .revoked_at
                 .is_some_and(|at| e.intent.expiry.is_none_or(|expiry| at < expiry));
             if e.intent.host_operated {
                 host_readable += 1;

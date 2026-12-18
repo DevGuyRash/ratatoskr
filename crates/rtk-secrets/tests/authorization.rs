@@ -597,3 +597,63 @@ fn reveal_policy_never_and_human_recipient_do_not_confer_agent_reveal() {
         assert!(!state.rotate_at_source());
     }
 }
+
+/// §7.11 veiled uses: a veiled use names where its cell's program finds the value. An
+/// environment variable is a portable name, a file an absolute path without `.` or `..`, and
+/// standard input names nothing; anything else, or a destination other than an executable, is
+/// refused. A `Veiled` form signed before the place was named keeps decoding (pinned bytes).
+#[test]
+fn veiled_uses_name_where_the_value_goes() {
+    let veiled = |form: ContainedForm, position: &str| {
+        let mut p = policy();
+        p.uses[0].form = UseForm::VeiledAt {
+            form,
+            position: position.into(),
+        };
+        p.uses[0].class = UseClass::Veiled;
+        p.uses[0].destination = Destination::Executable {
+            digest: [5; 32],
+            arguments: vec![],
+        };
+        p
+    };
+    for (form, position) in [
+        (ContainedForm::Env, "API_TOKEN"),
+        (ContainedForm::File, "/run/secret/token"),
+        (ContainedForm::Stdin, ""),
+    ] {
+        veiled(form, position).validate(now()).unwrap();
+    }
+    for (form, position) in [
+        (ContainedForm::Env, ""),
+        (ContainedForm::Env, "1TOKEN"),
+        (ContainedForm::Env, "API-TOKEN"),
+        (ContainedForm::File, "run/secret"),
+        (ContainedForm::File, "/run/../etc/passwd"),
+        (ContainedForm::File, "/run/secret/"),
+        (ContainedForm::Stdin, "API_TOKEN"),
+        (ContainedForm::HttpHeader, "authorization"),
+    ] {
+        assert!(
+            veiled(form, position).validate(now()).is_err(),
+            "{form:?} {position:?}"
+        );
+    }
+    let mut origin = veiled(ContainedForm::Env, "API_TOKEN");
+    origin.uses[0].destination = Destination::Origin {
+        origin: "https://api.example".into(),
+        identity_pin: [0; 32],
+    };
+    assert!(origin.validate(now()).is_err());
+    // `Veiled { form: Stdin }` as RCE encoded it before `VeiledAt` existed.
+    let old = [
+        0x06, 0x56, 0x65, 0x69, 0x6c, 0x65, 0x64, 0x01, 0x04, 0x66, 0x6f, 0x72, 0x6d, 0x05, 0x53,
+        0x74, 0x64, 0x69, 0x6e,
+    ];
+    assert_eq!(
+        rtk_codec::from_slice::<UseForm>(&old).unwrap(),
+        UseForm::Veiled {
+            form: ContainedForm::Stdin
+        }
+    );
+}

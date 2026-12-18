@@ -1,14 +1,11 @@
 use super::*;
 use rtk_sdk::identity_ops::IdentityDecision;
 
-pub async fn dispatch(
+pub(super) async fn dispatch(
     operation: OperationId,
     request: Request,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
-    if request.operation() != operation {
-        return Err(Error::malformed("device operation mismatch"));
-    }
     let runtime = context.endpoint()?;
     let endpoint = runtime.endpoint();
     match (operation, request) {
@@ -52,6 +49,10 @@ pub async fn dispatch(
             )
         }
         (OperationId::Enroll, Request::Enroll(input)) => {
+            if let Some(link) = input.link {
+                return crate::identity::enroll_link(&runtime, &context.lifecycle.shutdown, link)
+                    .await;
+            }
             let identity = endpoint.identity().await.map_err(domain)?;
             if input.new_device
                 || input.principal.is_some_and(|p| p != runtime.principal())
@@ -59,28 +60,37 @@ pub async fn dispatch(
                     .org
                     .is_some_and(|o| o != identity.credential.statement.org)
             {
-                return prepare(
+                // A device joins another principal only through an out-of-band link from one of
+                // that principal's devices.
+                return crate::api::reported(
                     operation,
-                    endpoint,
-                    IdentityDecision::Enroll {
-                        principal: input.principal,
-                        org: input.org,
-                        new_device: input.new_device,
-                    },
-                )
-                .await;
+                    Outcome::Malformed,
+                    None,
+                    Some(
+                        "PRD §4.3: a new device enrolls with a link invitation from a device of its principal",
+                    ),
+                );
             }
             runtime.set_display_name(input.display_name)?;
             let proposal = endpoint.prepare_recovery_handoff().await.map_err(domain)?;
             crate::api::completed(
                 operation,
                 rtk_api::dto::EnrollmentResult {
-                    proposal,
+                    pending_device_code: None,
+                    proposal: Some(proposal),
                     device: runtime.device(),
                     credential: Some(
                         rtk_api::dto::Rce::new(&identity.credential)
                             .map_err(|_| Error::malformed("credential"))?,
                     ),
+                    invitation: None,
+                    offer: None,
+                    code: None,
+                    approval: None,
+                    ticket: None,
+                    presentation: None,
+                    recovery_code: None,
+                    admission: None,
                 },
             )
         }

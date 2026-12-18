@@ -7,13 +7,11 @@ use rtk_crypto::{KeyClass, StatementClass, VerifyingKey};
 use rtk_policy::{Boundary, CapabilityToken, OperationRequest};
 use rtk_proto::{CapabilityRef, ControlPayload, IdempotencyKey, Payload, Signed, Statement};
 use rtk_types::{
-    Generation, HasOutcome, MessageRef, Outcome, PrincipalId, RequestId, SpaceId, ThreadId,
-    WakeLevel,
+    Generation, MessageRef, Outcome, PrincipalId, RequestId, SpaceId, ThreadId, WakeLevel,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::endpoint::Ctx;
-use crate::store::Tx;
 use crate::{Compose, Endpoint, OutboxId, Result, SdkError};
 
 pub(crate) const CONTROL: &str = "rtk-sdk.on-behalf-of";
@@ -93,6 +91,8 @@ pub struct DelegateRequestInfo {
     pub thread: ThreadId,
     pub deadline: rtk_types::Timestamp,
     pub claim: Option<(Generation, rtk_types::Timestamp)>,
+    /// Current deadline after all observed renewals.
+    pub claim_expires_at: Option<rtk_types::Timestamp>,
     pub result: Option<(rtk_proto::ResultStatus, MessageRef)>,
 }
 impl Endpoint {
@@ -122,13 +122,13 @@ impl Endpoint {
             if held.reference() != message {
                 return Err(Outcome::NotFound.into());
             }
-            attribution(
-                ctx.tx,
+            recorded_attribution(
+                ctx,
                 message.space,
                 held.header.statement.sender_device,
                 held.header.statement.idempotency_key,
             )
-            .map_err(SdkError::from)
+            .map(|signed| signed.map(|signed| signed.statement))
         })
         .await
     }
@@ -172,6 +172,7 @@ impl DelegatedEndpoint {
                     thread: held.header.statement.thread,
                     deadline: held.deadline,
                     claim: held.claim.map(|c| (c.generation, c.at)),
+                    claim_expires_at: held.claim.map(|c| c.expires()),
                     result: held.result,
                 })
             })
@@ -210,6 +211,19 @@ impl DelegatedEndpoint {
         request: RequestId,
         generation: Generation,
     ) -> Result<OutboxId> {
+        self.claim_for(space, thread, request, generation, crate::CLAIM_LEASE)
+            .await
+    }
+
+    /// Delegate the same lease the gateway was asked to claim.
+    pub async fn claim_for(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        request: RequestId,
+        generation: Generation,
+        lease: rtk_types::DurationMs,
+    ) -> Result<OutboxId> {
         self.authorize(OperationRequest {
             space: Some(space),
             thread: Some(thread),
@@ -226,7 +240,7 @@ impl DelegatedEndpoint {
             })
             .await?;
         self.endpoint
-            .claim(space, thread, request, generation)
+            .claim_for(space, thread, request, generation, lease)
             .await
     }
     pub async fn result(
@@ -276,7 +290,7 @@ pub(crate) fn authority_registry(ctx: &Ctx<'_>, op: &str) -> Result<rtk_policy::
 
 pub(crate) fn require(ctx: &Ctx<'_>, operation: &OperationRequest) -> Result<()> {
     let delegate = ctx.delegate.as_ref().ok_or(Outcome::PolicyDenied)?;
-    if delegate.bearer && delegate.holder != ctx.inner.keys.verifying_key() {
+    if delegate.bearer && delegate.holder != ctx.inner.keys().verifying_key() {
         return Err(Outcome::PolicyDenied.into());
     }
     crate::recovery_evidence::require_ready(ctx)?;
@@ -311,8 +325,7 @@ pub(crate) fn require(ctx: &Ctx<'_>, operation: &OperationRequest) -> Result<()>
         delegate.holder,
         Boundary::ToolCall,
         true,
-    )
-    .map_err(SdkError::from)?;
+    )?;
     if delegate.bearer && !rtk_policy::link_grants_allowed(&registry, &rights) {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -327,7 +340,7 @@ fn operation(compose: &Compose) -> Result<OperationRequest> {
             if compose
                 .state_change
                 .as_ref()
-                .is_some_and(|(change, _)| *change == rtk_proto::StateChange::Claim) =>
+                .is_some_and(|(change, _)| change.is_claim()) =>
         {
             "claim"
         }
@@ -400,7 +413,7 @@ pub(crate) fn before(ctx: &Ctx<'_>, compose: &Compose) -> Result<Option<OutboxId
     if compose
         .state_change
         .as_ref()
-        .is_some_and(|(change, _)| *change == rtk_proto::StateChange::Claim)
+        .is_some_and(|(change, _)| change.is_claim())
     {
         let request = compose
             .request
@@ -469,24 +482,13 @@ pub(crate) fn record(
         // removes its private proof without changing authority. The sealed transport form
         // has a different registry hash, so recipients cannot use it as HTTPS identity.
         // Authority decisions here and at receipt remain owned by rtk-policy.
-        let bytes = zeroize::Zeroizing::new(delegate.token.to_bytes());
         let root = crate::space::load(ctx.tx, compose.space)?
             .policy
             .capability_root;
-        let key = biscuit_auth::PublicKey::from_bytes(
-            root.as_bytes(),
-            biscuit_auth::builder::Algorithm::Ed25519,
-        )
-        .map_err(|_| SdkError::from(Outcome::PolicyDenied))?;
-        let biscuit = biscuit_auth::Biscuit::from(&bytes, key)
+        let sealed = delegate
+            .token
+            .sealed_bytes(root)
             .map_err(|_| SdkError::from(Outcome::PolicyDenied))?;
-        let sealed = biscuit
-            .seal()
-            .and_then(|b| b.to_vec())
-            .map_err(|_| SdkError::from(Outcome::PolicyDenied))?;
-        if sealed.as_slice() == bytes.as_slice() {
-            return Err(Outcome::PolicyDenied.into());
-        }
         CapabilityRef(sealed)
     } else {
         delegate.capability()
@@ -494,7 +496,7 @@ pub(crate) fn record(
     if compose
         .state_change
         .as_ref()
-        .is_some_and(|(change, _)| *change == rtk_proto::StateChange::Claim)
+        .is_some_and(|(change, _)| change.is_claim())
     {
         let request = compose
             .request
@@ -534,7 +536,7 @@ pub(crate) fn record(
             &delegate.principal,
         )?;
     }
-    let signed = Signed::sign(attribution.clone(), ctx.inner.keys.signing())?;
+    let signed = Signed::sign(attribution.clone(), ctx.inner.keys().signing())?;
     ctx.tx.put(
         ATTRIBUTION,
         &attribution_key(attribution.space, attribution.device, attribution.message)?,
@@ -571,17 +573,25 @@ fn attribution_key(
 ) -> Result<Vec<u8>> {
     Ok(rtk_codec::to_vec(&(space, device, message))?)
 }
-pub(crate) fn attribution(
-    tx: &Tx<'_>,
+/// The attribution a gateway recorded for `message`, if any; an error is this endpoint's own
+/// storage failing, never a verdict about the message.
+pub(crate) fn recorded_attribution(
+    ctx: &Ctx<'_>,
     space: SpaceId,
     device: rtk_types::DeviceId,
     message: IdempotencyKey,
-) -> std::result::Result<Option<DelegateAttribution>, Outcome> {
-    let key = attribution_key(space, device, message).map_err(|e| e.outcome())?;
-    Ok(tx
-        .get::<Signed<DelegateAttribution>>(ATTRIBUTION, &key)
-        .map_err(|e| e.outcome())?
-        .map(|s| s.statement))
+) -> Result<Option<Signed<DelegateAttribution>>> {
+    let key = attribution_key(space, device, message)?;
+    let signed: Option<Signed<DelegateAttribution>> = ctx.tx.get(ATTRIBUTION, &key)?;
+    if let Some(signed) = &signed {
+        signed
+            .verify(
+                &crate::receive::verdict(crate::evidence::historical_signer(ctx, device, signed))?
+                    .map_err(|_| crate::store::corrupt("delegate attribution signer"))?,
+            )
+            .map_err(|_| crate::store::corrupt("delegate attribution"))?;
+    }
+    Ok(signed)
 }
 pub(crate) fn receive(
     ctx: &Ctx<'_>,
@@ -602,23 +612,23 @@ pub(crate) fn receive(
         a.device,
     )?)?;
     let key = attribution_key(space, a.device, a.message)?;
-    if ctx
-        .tx
-        .get::<Signed<DelegateAttribution>>(ATTRIBUTION, &key)?
-        .is_some_and(|old| old != signed)
-    {
+    if recorded_attribution(ctx, space, a.device, a.message)?.is_some_and(|old| old != signed) {
         return Err(Outcome::PolicyDenied.into());
     }
     ctx.tx.put(ATTRIBUTION, &key, &signed)
 }
+/// Step 4 for a message a gateway delegated: `attribution` is what the gateway recorded for it,
+/// read by the caller (none for an ordinary message). An error of this endpoint's own storage
+/// is returned as such, not as a verdict about the message.
 pub(crate) fn check_received(
     ctx: &Ctx<'_>,
     record: &crate::space::SpaceRecord,
     header: &rtk_proto::PublicHeader,
     sender: &rtk_proto::DeviceCertificate,
     payload: &Payload,
-) -> std::result::Result<(), Outcome> {
-    let Some(a) = attribution(ctx.tx, record.space, sender.device, header.idempotency_key)? else {
+    attribution: Option<DelegateAttribution>,
+) -> Result<()> {
+    let Some(a) = attribution else {
         return Ok(());
     };
     let token = header
@@ -629,29 +639,31 @@ pub(crate) fn check_received(
         || a.capability_digest != rtk_crypto::sha256(&token.0)
         || header.wake_requested != WakeLevel::None
     {
-        return Err(Outcome::PolicyDenied);
+        return Err(Outcome::PolicyDenied.into());
     }
     let op = match payload {
         Payload::Text(_) => "send",
         Payload::Request(request) => &request.op,
         Payload::Progress(_)
-            if header.claimed_state_change == Some(rtk_proto::StateChange::Claim) =>
+            if header
+                .claimed_state_change
+                .is_some_and(rtk_proto::StateChange::is_claim) =>
         {
             "claim"
         }
         Payload::Progress(_) | Payload::Result(_) => "progress.send",
-        _ => return Err(Outcome::UnsupportedForReachClass),
+        _ => return Err(Outcome::UnsupportedForReachClass.into()),
     };
     if op != a.operation {
-        return Err(Outcome::PolicyDenied);
+        return Err(Outcome::PolicyDenied.into());
     }
     if a.bearer
         && !rtk_policy::link_grants_allowed(
-            &authority_registry(ctx, op).map_err(|e| e.outcome())?,
+            &authority_registry(ctx, op)?,
             &ctx.inner.registry.resolve(op).required_rights,
         )
     {
-        return Err(Outcome::PolicyDenied);
+        return Err(Outcome::PolicyDenied.into());
     }
     let operation = OperationRequest {
         space: Some(record.space),
@@ -698,16 +710,16 @@ pub(crate) fn recheck_queued(
     record: &crate::space::SpaceRecord,
     entry: &crate::outbox::OutboxEntry,
 ) -> Result<()> {
-    let Some(a) = attribution(
-        ctx.tx,
+    let Some(a) = recorded_attribution(
+        ctx,
         entry.space,
         ctx.inner.device,
         IdempotencyKey(entry.id.0),
-    )
-    .map_err(SdkError::from)?
+    )?
     else {
         return Ok(());
     };
+    let a = a.statement;
     if ctx
         .tx
         .get::<bool>(REVOKED, a.principal.as_bytes())?
@@ -725,15 +737,17 @@ pub(crate) fn recheck_queued(
         record,
         &ctx.identity()?.certificate.statement,
         &operation,
+        // The entry was queued with the capability its attribution was recorded for: a record
+        // that has the one and not the other was damaged in storage, and is not a refusal of the
+        // entry's authority.
         entry
             .meta
             .capability_ref
             .as_ref()
-            .ok_or(Outcome::PolicyDenied)?,
+            .ok_or_else(|| crate::store::corrupt("queued delegate entry"))?,
         a.holder,
         Boundary::ToolCall,
         true,
     )
     .map(|_| ())
-    .map_err(SdkError::from)
 }

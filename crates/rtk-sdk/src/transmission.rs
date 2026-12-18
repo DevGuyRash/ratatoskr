@@ -54,7 +54,9 @@ pub(crate) fn ready(ctx: &Ctx<'_>, id: OutboxId) -> Result<bool> {
 /// Persist admission before handing bytes to the transport. A crash before or after the
 /// write keeps the same immutable header/idempotency key and cannot reset the attempt cap.
 pub(crate) fn admit(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<bool> {
-    let entry = crate::outbox::load(ctx.tx, id)?.ok_or(Outcome::NotFound)?;
+    let entry = crate::store::kept(crate::outbox::load(ctx.tx, id)?, "outbox entry", || {
+        Ok(false)
+    })?;
     if !matches!(entry.state, crate::outbox::EntryState::Prepared { .. }) {
         return Ok(false);
     }
@@ -87,6 +89,9 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<bool> {
         RetryDecision::DeadLetter | RetryDecision::Quarantine => ctx.now,
     };
     ctx.tx.put(RETRY, &id.0, &retry)?;
+    // Peeks and offline export do not start a network attempt. Once admitted,
+    // an ambiguous send must retain exactly these bytes until a definite refusal.
+    ctx.tx.delete(crate::outbox::STALE, &id.0)?;
     Ok(true)
 }
 
@@ -117,6 +122,24 @@ pub(crate) fn definite_refusal(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
     }
     Ok(())
 }
+
+/// A frame could not be built, so this admission never reached the transport (§10.1).
+/// Keep earlier actual transmissions and the original redrive window, but charge this failure
+/// only to the client's preparation bound, not to the network's transmission budget.
+pub(crate) fn unadmit(tx: &Tx<'_>, id: OutboxId, now: Timestamp) -> Result<()> {
+    if let Some(mut retry) = tx.get::<Retry>(RETRY, &id.0)? {
+        retry.attempts = retry.attempts.saturating_sub(1);
+        if retry.attempts == 0 {
+            tx.delete(RETRY, &id.0)?;
+        } else {
+            retry.exhausted = false;
+            retry.due = now;
+            tx.put(RETRY, &id.0, &retry)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn redrive(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
     let previous = current(ctx, id)?.ok_or(Outcome::NotFound)?;
     if !previous.exhausted {
@@ -125,7 +148,7 @@ pub(crate) fn redrive(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
     let at = ctx
         .tx
         .get::<Timestamp>(EXHAUSTED_AT, &id.0)?
-        .ok_or(Outcome::Malformed)?;
+        .ok_or_else(|| crate::store::missing("transmission exhaustion time"))?;
     if ctx.now < at {
         return Err(Outcome::Malformed.into());
     }

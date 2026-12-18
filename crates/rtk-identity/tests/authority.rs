@@ -143,3 +143,86 @@ fn repeated_compromise_statements_never_shrink_the_suspect_range() {
         assert!(!root.statement_is_suspect(Timestamp::from_millis(earliest - 1)));
     }
 }
+
+#[test]
+fn sponsored_enrollment_binds_the_signed_first_device_without_admitting_its_sponsor() {
+    let mut rng = SeededRng::from_u64(704);
+    let root_key = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
+    let authority_key = SigningKey::generate(&mut rng, KeyClass::IdentityAuthority);
+    let sponsor = SigningKey::generate(&mut rng, KeyClass::Device);
+    let device_key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let org = OrgId::from_bytes([31; 16]);
+    let root = OrgRoot::new(org, root_key.verifying_key());
+    let now = Timestamp::from_millis(10);
+    let authority = IdentityAuthorityKeyCertificate::sign(
+        org,
+        authority_key.verifying_key(),
+        Timestamp::UNIX_EPOCH,
+        Timestamp::from_millis(20),
+        &root_key,
+    )
+    .unwrap();
+    let approver = DeviceId::from_bytes([32; 16]);
+    let device = DeviceId::from_bytes([33; 16]);
+    let first = Signed::sign(
+        DeviceCertificate {
+            principal: PrincipalId::from_bytes([30; 16]),
+            device,
+            device_key: device_key.verifying_key(),
+            client_class: ClientClass::Native,
+            key_custody: KeyCustody::PrincipalHeld,
+            admitted_by: Admitter::Device(approver),
+            issued_at: now,
+        },
+        &sponsor,
+    )
+    .unwrap();
+    let proof = Signed::sign(
+        rtk_proto::SponsoredAdmission::new(
+            org,
+            PrincipalKind::Agent,
+            sponsor.verifying_key(),
+            now,
+            &first,
+        )
+        .unwrap(),
+        &authority_key,
+    )
+    .unwrap();
+    let start = |certificate, kind, at| {
+        DeviceSet::from_sponsored(certificate, &proof, &authority, &root, at, kind, None)
+    };
+    let mut set = start(first.clone(), PrincipalKind::Agent, now).unwrap();
+    assert_eq!(set.active_devices().collect::<Vec<_>>(), vec![device]);
+    assert!(set.device(approver).is_none());
+    assert!(start(first.clone(), PrincipalKind::Human, now).is_err());
+    // An agent approval cannot be relabeled as a service approval.
+    assert!(start(first.clone(), PrincipalKind::Service, now).is_err());
+    assert!(
+        start(
+            first.clone(),
+            PrincipalKind::Agent,
+            Timestamp::from_millis(9)
+        )
+        .is_err()
+    );
+    assert!(start(first.clone(), PrincipalKind::Agent, authority.expiry).is_ok());
+    let mut another = first.statement;
+    another.device = DeviceId::from_bytes([34; 16]);
+    another.device_key = SigningKey::generate(&mut rng, KeyClass::Device).verifying_key();
+    let second = Signed::sign(another.clone(), &sponsor).unwrap();
+    assert!(start(second.clone(), PrincipalKind::Agent, now).is_err());
+    assert_eq!(
+        set.admit_certificate(second, &sponsor.verifying_key(), now)
+            .unwrap_err(),
+        IdentityError::NotAdmitted
+    );
+    another.admitted_by = Admitter::Device(device);
+    set.admit_certificate(
+        Signed::sign(another, &device_key).unwrap(),
+        &device_key.verifying_key(),
+        now,
+    )
+    .unwrap();
+    assert_eq!(set.active_devices().count(), 2);
+}

@@ -401,3 +401,171 @@ async fn redrive_window_starts_at_exhaustion_and_cannot_be_renewed() {
         Outcome::TimedOut
     );
 }
+
+/// PRD §§5, 10.1 and 15.3 W3. The next retry must include a membership
+/// commit that arrived after an epoch refusal but before its jitter expired.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn stale_send_follows_a_second_rotation_during_backoff_across_restart() {
+    stale_during_backoff(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn export_cannot_resurrect_a_quote_redacted_during_epoch_backoff() {
+    stale_during_backoff(true).await;
+}
+
+async fn stale_during_backoff(burn: bool) {
+    let clock = ManualClock::new(rtk_env::Clock::now(&rtk_env::SystemClock));
+    let pki = Pki::new(Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    let owner = Member::enroll(&pki, 8961, PrincipalKind::Agent).await;
+    let mut sender = Member::enroll(&pki, 8962, PrincipalKind::Agent).await;
+    let first = Member::enroll(&pki, 8963, PrincipalKind::Agent).await;
+    let second = Member::enroll(&pki, 8964, PrincipalKind::Agent).await;
+    let mut clients = Vec::new();
+    let members = [&owner, &sender, &first, &second];
+    for (index, member) in members.iter().enumerate() {
+        for peer in &members[..index] {
+            common::introduce(member, peer).await;
+        }
+        let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+        client.connected(WAIT).await.unwrap();
+        clients.push(client);
+    }
+    let space = owner
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Swarm),
+            SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    for next in &members[1..] {
+        common::join(&pki, &owner, &clients[0], next, space).await;
+    }
+    let initial = owner.endpoint.space_info(space).await.unwrap();
+    eventually(&sender.endpoint, || async {
+        sender.endpoint.space_info(space).await.unwrap().epoch == initial.epoch
+    })
+    .await;
+    let source = owner
+        .endpoint
+        .send_text(space, initial.main_thread, "quoted source".into())
+        .await
+        .unwrap();
+    clients[0].wait_accepted(source, WAIT).await.unwrap();
+    let source = owner.endpoint.sent_ref(source).await.unwrap();
+    eventually(&sender.endpoint, || async {
+        sender.endpoint.space_info(space).await.unwrap().cursor >= source.seq
+    })
+    .await;
+    clients.remove(1).close().await;
+    sender
+        .endpoint
+        .acknowledge_membership(space, None)
+        .await
+        .unwrap();
+    let id = sender
+        .endpoint
+        .reply(
+            source,
+            initial.main_thread,
+            "across rotations".into(),
+            Some("quoted source".into()),
+        )
+        .await
+        .unwrap();
+    let original = sender
+        .endpoint
+        .outbox_batch(1)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap()
+        .1;
+    let removed = owner
+        .endpoint
+        .remove_device(space, first.device)
+        .await
+        .unwrap();
+    clients[0].wait_accepted(removed, WAIT).await.unwrap();
+    let before = broker.send_attempts();
+    let b = BrokerClient::start(sender.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    eventually(&sender.endpoint, || async {
+        broker.send_attempts() > before
+            && sender.endpoint.space_info(space).await.unwrap().epoch == initial.epoch + 1
+    })
+    .await;
+    let exported = common::exported_messages(&sender, space).await;
+    assert_eq!(exported.len(), 1);
+    assert_eq!(exported[0].header, original.header);
+    assert_eq!(
+        rtk_mls::Envelope::decode(&exported[0].mls).unwrap().epoch,
+        initial.epoch + 1
+    );
+    assert!(exported[0].device_generation > original.device_generation);
+    if burn {
+        b.close().await;
+        sender.endpoint.burn_local(source).await.unwrap();
+        sender.reopen(&pki).await;
+        let messages = common::exported_messages(&sender, space).await;
+        assert!(messages.iter().all(|m| m.header != original.header));
+        assert_eq!(
+            sender.endpoint.outbox_status(id).await.unwrap(),
+            OutboxStatus::Failed(Outcome::BurnedBeforeDelivery)
+        );
+        for client in clients {
+            client.close().await;
+        }
+        return;
+    }
+    let removed = owner
+        .endpoint
+        .remove_device(space, second.device)
+        .await
+        .unwrap();
+    clients[0].wait_accepted(removed, WAIT).await.unwrap();
+    eventually(&sender.endpoint, || async {
+        sender.endpoint.space_info(space).await.unwrap().epoch == initial.epoch + 2
+    })
+    .await;
+    b.close().await;
+    assert!(sender.endpoint.outbox_batch(1).await.unwrap().is_empty());
+    sender.reopen(&pki).await;
+    clock.advance(DurationMs::from_secs(6));
+    let (retry_id, retry) = sender
+        .endpoint
+        .outbox_batch(1)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(retry_id, id);
+    assert!(retry.device_generation > exported[0].device_generation);
+    assert_eq!(
+        rtk_mls::Envelope::decode(&retry.mls).unwrap().epoch,
+        initial.epoch + 2
+    );
+    assert_eq!(retry.header, original.header);
+    assert_ne!(retry.mls, original.mls);
+    // A second peek before transmission must not seal another version.
+    assert_eq!(
+        sender.endpoint.outbox_batch(1).await.unwrap(),
+        vec![(id, retry)]
+    );
+    let client = BrokerClient::start(sender.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    client.wait_accepted(id, WAIT).await.unwrap();
+    let reference = sender.endpoint.sent_ref(id).await.unwrap();
+    eventually(&owner.endpoint, || async {
+        owner.endpoint.space_info(space).await.unwrap().cursor >= reference.seq
+    })
+    .await;
+    let received = owner.endpoint.visible_message(reference).await.unwrap();
+    assert!(matches!(received.payload,Payload::Text(body) if body.text=="across rotations"));
+    client.close().await;
+    for client in clients {
+        client.close().await;
+    }
+}

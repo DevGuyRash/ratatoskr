@@ -311,6 +311,16 @@ const CORE_SPECS: &[CoreSpec] = &[
         approval: false,
         ceremony: false,
     },
+    // §10.6: creating a secret by `exchange` is an E3 effect under the creator's
+    // `secret:create` right; the effect identity is the creation request's.
+    CoreSpec {
+        op: "secret.create",
+        rights: &["secret:create"],
+        class: OpClass::Act,
+        effect: EffectClass::E3,
+        approval: false,
+        ceremony: false,
+    },
     CoreSpec {
         op: "secret.relay",
         rights: &["secret:share"],

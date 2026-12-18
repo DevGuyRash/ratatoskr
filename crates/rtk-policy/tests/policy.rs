@@ -1,5 +1,5 @@
 use biscuit_auth::builder::Algorithm;
-use biscuit_auth::{Biscuit, BlockBuilder, KeyPair, PrivateKey};
+use biscuit_auth::{Biscuit, BlockBuilder, PrivateKey};
 use proptest::{prop_assert, prop_assert_eq};
 use rtk_crypto::{KeyClass, SeededRng, SigningKey};
 use rtk_policy::*;
@@ -70,11 +70,7 @@ fn right(value: &str) -> Right {
 
 fn public(seed: [u8; 32]) -> [u8; 32] {
     let private = PrivateKey::from_bytes(&seed, Algorithm::Ed25519).unwrap();
-    KeyPair::from(&private)
-        .public()
-        .to_bytes()
-        .try_into()
-        .unwrap()
+    private.public().to_bytes().try_into().unwrap()
 }
 
 #[test]
@@ -223,11 +219,7 @@ fn delegate_scope_facts_cannot_widen_an_existing_scope() {
     let now = Timestamp::from_millis(20_000);
     let issuer = CapabilityIssuer::from_bytes(&[64; 32]);
     let delegator = PrivateKey::from_bytes(&[65; 32], Algorithm::Ed25519).unwrap();
-    let delegator_holder: [u8; 32] = KeyPair::from(&delegator)
-        .public()
-        .to_bytes()
-        .try_into()
-        .unwrap();
+    let delegator_holder: [u8; 32] = delegator.public().to_bytes().try_into().unwrap();
     let first = SpaceId::from_bytes([66; 16]);
     let second = SpaceId::from_bytes([67; 16]);
     let mut claims = CapabilityClaims::new(
@@ -261,22 +253,22 @@ fn delegate_scope_facts_cannot_widen_an_existing_scope() {
         biscuit_auth::PublicKey::from_bytes(issuer.root().unwrap().as_bytes(), Algorithm::Ed25519)
             .unwrap();
     let biscuit = Biscuit::from(child.to_bytes(), root_key).unwrap();
-    let delegate = KeyPair::from(&PrivateKey::from_bytes(&[69; 32], Algorithm::Ed25519).unwrap());
+    let delegate = PrivateKey::from_bytes(&[69; 32], Algorithm::Ed25519).unwrap();
     let third_party = biscuit
         .third_party_request()
         .unwrap()
         .create_block(
-            &delegate.private(),
+            &delegate,
             BlockBuilder::new()
                 .code(format!("scope(\"space:{second}\");"))
                 .unwrap(),
         )
         .unwrap();
     let forged = biscuit
-        .append_third_party_with_keypair(
+        .append_third_party_with_key(
             delegate.public(),
             third_party,
-            KeyPair::from(&PrivateKey::from_bytes(&[71; 32], Algorithm::Ed25519).unwrap()),
+            PrivateKey::from_bytes(&[71; 32], Algorithm::Ed25519).unwrap(),
         )
         .unwrap();
     let forged = CapabilityToken::from_bytes(forged.to_vec().unwrap()).unwrap();
@@ -461,21 +453,9 @@ fn twice_attenuated_tokens_keep_holder_scope_and_lifetime_narrowing() {
     let root_private = PrivateKey::from_bytes(&[98; 32], Algorithm::Ed25519).unwrap();
     let child_private = PrivateKey::from_bytes(&[99; 32], Algorithm::Ed25519).unwrap();
     let grandchild_private = PrivateKey::from_bytes(&[100; 32], Algorithm::Ed25519).unwrap();
-    let root_holder: [u8; 32] = KeyPair::from(&root_private)
-        .public()
-        .to_bytes()
-        .try_into()
-        .unwrap();
-    let child_holder: [u8; 32] = KeyPair::from(&child_private)
-        .public()
-        .to_bytes()
-        .try_into()
-        .unwrap();
-    let grandchild_holder: [u8; 32] = KeyPair::from(&grandchild_private)
-        .public()
-        .to_bytes()
-        .try_into()
-        .unwrap();
+    let root_holder: [u8; 32] = root_private.public().to_bytes().try_into().unwrap();
+    let child_holder: [u8; 32] = child_private.public().to_bytes().try_into().unwrap();
+    let grandchild_holder: [u8; 32] = grandchild_private.public().to_bytes().try_into().unwrap();
     let first_expiry = now.saturating_add(rtk_types::DurationMs::from_mins(20));
     let second_expiry = first_expiry;
     let claims = CapabilityClaims::new(
@@ -1211,6 +1191,26 @@ fn link_verdicts_and_template_floor() {
         .outcome(),
         rtk_types::Outcome::SeparationRequired
     );
+}
+
+#[test]
+fn a_bare_url_reader_cannot_redeem_once_even_without_a_tool_restriction() {
+    let registry = OperationRegistry::core();
+    for level in [LinkLevel::L1, LinkLevel::L2, LinkLevel::L3] {
+        let request = LinkRequest {
+            level,
+            reader: ReachClass::R0,
+            retrieval: RetrievalMode::Once,
+            get_only_reader: false,
+            author_allows: true,
+            expiry: Some(Timestamp::from_millis(60_000)),
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_link(&registry, &request).unwrap().verdict,
+            LinkVerdict::NotAvailable
+        );
+    }
 }
 
 #[test]
@@ -2150,15 +2150,15 @@ fn attacker_appended_third_party_block_does_not_bind_holder() {
     let root_key =
         biscuit_auth::PublicKey::from_bytes(root.as_bytes(), Algorithm::Ed25519).unwrap();
     let biscuit = Biscuit::from(token.to_bytes(), root_key).unwrap();
-    let attacker = KeyPair::from(&PrivateKey::from_bytes(&[32; 32], Algorithm::Ed25519).unwrap());
-    let next = KeyPair::from(&PrivateKey::from_bytes(&[33; 32], Algorithm::Ed25519).unwrap());
+    let attacker = PrivateKey::from_bytes(&[32; 32], Algorithm::Ed25519).unwrap();
+    let next = PrivateKey::from_bytes(&[33; 32], Algorithm::Ed25519).unwrap();
     let third_party = biscuit
         .third_party_request()
         .unwrap()
-        .create_block(&attacker.private(), BlockBuilder::new().code("").unwrap())
+        .create_block(&attacker, BlockBuilder::new().code("").unwrap())
         .unwrap();
     let forged = biscuit
-        .append_third_party_with_keypair(attacker.public(), third_party, next)
+        .append_third_party_with_key(attacker.public(), third_party, next)
         .unwrap();
     let forged = CapabilityToken::from_bytes(forged.to_vec().unwrap()).unwrap();
     assert!(matches!(
@@ -2182,11 +2182,7 @@ fn attenuation_scope_and_constraint_are_checked_at_the_boundary() {
     let now = Timestamp::from_millis(10_000);
     let issuer = CapabilityIssuer::from_bytes(&[34; 32]);
     let delegator = PrivateKey::from_bytes(&[35; 32], Algorithm::Ed25519).unwrap();
-    let holder = KeyPair::from(&delegator)
-        .public()
-        .to_bytes()
-        .try_into()
-        .unwrap();
+    let holder = delegator.public().to_bytes().try_into().unwrap();
     let token = issuer
         .mint(
             &OperationRegistry::core(),
@@ -2353,5 +2349,49 @@ fn each_extension_capability_has_its_own_grant_operation_under_its_own_right() {
         rights.len(),
         operations.len(),
         "no two operations share a right"
+    );
+}
+
+#[test]
+fn an_unbound_mirror_is_withheld_even_if_an_attachment_has_the_zero_id() {
+    let author = rtk_types::PrincipalId::from_bytes([1; 16]);
+    let space = SpaceId::from_bytes([4; 16]);
+    let zero = rtk_types::RegistrationId::from_bytes([0; 16]);
+    let mut store = ProjectionStore::default();
+    store
+        .accept(ConsentProjection {
+            principal: author,
+            space,
+            cg: 1,
+            published_at: Timestamp::UNIX_EPOCH,
+            value: rtk_proto::DerivativeValue::Allow,
+            bridge_attachments: [zero].into(),
+        })
+        .unwrap();
+    let policy = rtk_proto::DerivativePolicy {
+        cross_post: rtk_proto::DerivativeValue::Allow,
+        bridge_platforms: ["chat".to_owned()].into(),
+        ..Default::default()
+    };
+    let decide = |id| {
+        evaluate_derivative_export_kind(
+            Timestamp::UNIX_EPOCH,
+            author,
+            space,
+            &policy,
+            &store,
+            DerivativeKind::Bridge {
+                platform: "chat".into(),
+            },
+            id,
+            rtk_types::DurationMs::from_hours(1),
+        )
+        .unwrap()
+    };
+    assert_eq!(decide(None), DerivativeExportDecision::Withheld);
+    assert_eq!(decide(Some(zero)), DerivativeExportDecision::Allowed);
+    assert_eq!(
+        decide(Some(rtk_types::RegistrationId::from_bytes([1; 16]))),
+        DerivativeExportDecision::Withheld
     );
 }

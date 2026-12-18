@@ -275,7 +275,8 @@ impl Leases {
     /// Renew every held lease; returns the scopes whose lease was lost. A single-node
     /// coordinator never loses its leases.
     pub async fn renew(&self) -> Vec<Scope> {
-        let lost = match &self.backend {
+        let snapshot = self.held.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut lost = match &self.backend {
             Backend::Single => Vec::new(),
             #[cfg(feature = "raft")]
             Backend::Raft {
@@ -284,10 +285,7 @@ impl Leases {
                 ttl,
                 ..
             } => {
-                let held: Vec<_> = self
-                    .held
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                let held: Vec<_> = snapshot
                     .iter()
                     .map(|(scope, lease)| (*scope, *lease))
                     .collect();
@@ -327,18 +325,23 @@ impl Leases {
             }
             #[cfg(feature = "postgres")]
             Backend::Postgres { pool, ttl, clock } => {
-                self.renew_rows(pool, *ttl, clock.now()).await
+                self.renew_rows(pool, *ttl, clock.as_ref(), &snapshot).await
             }
         };
         if !lost.is_empty() {
             let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-            for scope in &lost {
+            lost.retain(|scope| {
+                // A concurrent acquisition may already own a newer generation.
+                if held.get(scope) != snapshot.get(scope) {
+                    return false;
+                }
                 held.remove(scope);
                 tracing::warn!(
                     ?scope,
                     "sequencer lease lost; this broker stops sequencing it"
                 );
-            }
+                true
+            });
         }
         lost
     }
@@ -348,41 +351,71 @@ impl Leases {
         &self,
         pool: &deadpool_postgres::Pool,
         ttl: DurationMs,
-        now: rtk_types::Timestamp,
+        clock: &dyn Clock,
+        snapshot: &BTreeMap<Scope, SequencerLease>,
     ) -> Vec<Scope> {
         let mut lost = Vec::new();
         if rtk_env::failpoint!("lease.renew").is_err() {
             return lost;
         }
-        let held: Vec<(Scope, SequencerLease)> = self
-            .held
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .map(|(s, l)| (*s, *l))
-            .collect();
-        let expires = now.saturating_add(ttl);
-        for (scope, lease) in held {
-            let renewed = async {
+        // One durable UPDATE per page. Leave the next third of the TTL for
+        // scheduling and handover instead of waiting indefinitely for the pool.
+        const RENEW_BATCH: usize = 256;
+        let budget = std::time::Duration::from_millis((ttl.as_millis() / 3).max(1));
+        let deadline = tokio::time::Instant::now() + budget;
+        let start = clock.now();
+        let mut pending = snapshot.iter().peekable();
+        while pending.peek().is_some() {
+            let batch: Vec<_> = pending.by_ref().take(RENEW_BATCH).collect();
+            let update = async {
+                let mut scopes = Vec::with_capacity(batch.len());
+                let mut generations = Vec::with_capacity(batch.len());
+                for &(scope, lease) in &batch {
+                    scopes.push(scope_bytes(*scope).ok()?);
+                    generations.push(to_i64(lease.generation.0).ok()?);
+                }
                 let client = pool.get().await.ok()?;
-                client
-                    .execute(
-                        "UPDATE broker_leases SET expires_at = $1 WHERE scope = $2 AND holder = $3 AND generation = $4 AND expires_at > $5",
+                let now = clock.now();
+                let expires = to_i64(now.saturating_add(ttl).as_millis()).ok()?;
+                // Never let a single contested row stall unrelated scopes.
+                let sql = "WITH live AS (
+                    SELECT lease.scope FROM broker_leases AS lease
+                    JOIN unnest($2::bytea[], $3::bigint[]) AS wanted(scope,generation)
+                      ON lease.scope=wanted.scope AND lease.generation=wanted.generation
+                    WHERE lease.holder=$4 AND lease.expires_at>$5
+                    FOR UPDATE OF lease SKIP LOCKED)
+                    UPDATE broker_leases AS b SET expires_at=$1
+                    FROM live WHERE b.scope=live.scope RETURNING b.scope";
+                let rows = client
+                    .query(
+                        sql,
                         &[
-                            &to_i64(expires.as_millis()).ok()?,
-                            &scope_bytes(scope).ok()?,
+                            &expires,
+                            &scopes,
+                            &generations,
                             &self.holder.as_bytes().as_slice(),
-                            &to_i64(lease.generation.0).ok()?,
                             &to_i64(now.as_millis()).ok()?,
                         ],
                     )
                     .await
-                    .ok()
+                    .ok()?;
+                let live: std::collections::BTreeSet<Vec<u8>> =
+                    rows.iter().map(|row| row.get(0)).collect();
+                Some((scopes, live))
+            };
+            let Ok(Some((scopes, live))) = tokio::time::timeout_at(deadline, update).await else {
+                lost.extend(batch.into_iter().chain(pending).map(|(scope, _)| *scope));
+                break;
+            };
+            for ((scope, _), key) in batch.into_iter().zip(scopes) {
+                if !live.contains(&key) {
+                    lost.push(*scope);
+                }
             }
-            .await;
-            if renewed != Some(1) {
-                lost.push(scope);
-            }
+        }
+        let finished = clock.now();
+        if finished < start || finished >= start.saturating_add(ttl) {
+            return snapshot.keys().copied().collect();
         }
         lost
     }

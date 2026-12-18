@@ -213,7 +213,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         if record.revoked_devices.contains(&removal.device) {
             return Err(Error::Refused(Outcome::CasConflict));
         }
-        if let Some(mut set) = self.device_set(&record)? {
+        if let Some(mut set) = self.device_set(&record).await? {
             set.remove(request.clone(), &public)?;
         }
         let digest = rtk_proto::tagged_digest("ratatoskr.authority.device-removal", &request)?;
@@ -266,7 +266,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         if record.revoked_devices.contains(&removal.device) {
             return Err(Error::Refused(Outcome::CasConflict));
         }
-        if let Some(mut set) = self.device_set(&record)? {
+        if let Some(mut set) = self.device_set(&record).await? {
             set.remove_by_recovery(request.clone(), &public)?;
         }
         let digest =

@@ -44,6 +44,9 @@ pub struct ClassReport {
     pub basis: ClassBasis,
     #[schemars(with = "Vec<Via<CapabilityId>>")]
     pub unavailable: Vec<CapabilityId>,
+    /// Platform guidance for a user installation that cannot provide S2 custody.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s2_guidance: Option<String>,
 }
 
 /// Install the signed distribution; system installation requires OS consent.
@@ -67,6 +70,72 @@ pub struct DaemonStatus {
     pub retirement_overdue: bool,
     pub running: Vec<DaemonRole>,
     pub classes: ClassReport,
+    /// What the endpoint's broker client stopped at because it could not handle it. Absent while
+    /// nothing is held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<Held>,
+}
+
+/// What the endpoint's broker client stopped at. Handling it failed in the endpoint's own
+/// storage or runtime in every one of the client's bounded attempts (§10.1), or its MLS state or
+/// a record it stored is corrupt, so the client stopped reconnecting. A failure to handle an
+/// item is never silent (P8, §21.3: no message is lost silently). Nothing is denied, failed or
+/// skipped, and a broker client started again resumes and tries again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum Held {
+    /// A sequenced item the endpoint could not apply. The cursor stays before it: neither it nor
+    /// anything after it in the space is applied, and a mandatory control such as an andon is
+    /// never skipped.
+    Delivery {
+        #[schemars(with = "Via<SpaceId>")]
+        space: SpaceId,
+        /// The item's position in the space's sequence.
+        #[schemars(with = "Via<Seq>")]
+        seq: Seq,
+        /// The typed outcome of the last failed attempt.
+        #[schemars(with = "Via<Outcome>")]
+        outcome: Outcome,
+    },
+    /// A queued message the endpoint could not prepare for sending, or could not record the
+    /// broker's refusal of. It stays queued and durable, with everything queued behind it in its
+    /// space (a space's sends go in order), and is sent when the client is started again and the
+    /// endpoint can prepare it, and its refusal recorded if the broker refuses it again.
+    Send {
+        /// The message's space, when the failure was tied to one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "Option<Via<SpaceId>>")]
+        space: Option<SpaceId>,
+        /// The message, when the failure was tied to one; a failure of its space as a whole, or
+        /// of the outbox as a whole, names none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entry: Option<OutboxId>,
+        /// The typed outcome of the last failed attempt.
+        #[schemars(with = "Via<Outcome>")]
+        outcome: Outcome,
+    },
+    /// A step of the broker session the endpoint could not take. Nothing is lost: the receipts
+    /// and denials queued for the broker, the queued messages and the cursors are as they were,
+    /// and everything goes on when the client is started again and the endpoint can take the step.
+    Session {
+        /// The step that failed.
+        step: SessionStep,
+        /// The typed outcome of the last failed attempt.
+        #[schemars(with = "Via<Outcome>")]
+        outcome: Outcome,
+    },
+}
+
+/// A step of a broker session that only the endpoint's own storage or runtime can fail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum SessionStep {
+    /// Opening the session: reading the identity and the spaces.
+    Start,
+    /// Resuming the spaces: reading their cursors.
+    Resume,
+    /// Reporting the receipts and typed denials queued for the broker.
+    Reports,
 }
 
 /// Inspect a registered, capability-identified space template.
@@ -154,19 +223,236 @@ pub struct EnrollRequest {
     pub display_name: String,
     #[schemars(with = "Option<Via<OrgId>>")]
     pub org: Option<OrgId>,
+    /// An enrollment step, including native device-code requests to the org broker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<EnrollLink>,
+}
+
+/// Headless enrollment (§4.2) or a native handoff. Device-link artifacts (§4.3)
+/// are carried out of band, never through the broker.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "step", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum EnrollLink {
+    /// Prove a fresh device key and show a short code for a human approver.
+    DeviceCode,
+    /// Retrieve a separate device's approval with the original device signing key.
+    PollDeviceCode { ticket: String },
+    /// On a device of the principal: the invitation to show the new device.
+    Invite,
+    /// On the new device: answer the invitation with this device's key. Compare the returned
+    /// code with the one the inviting device shows.
+    Offer {
+        #[schemars(
+            description = "Canonical RCE artifact: LinkInvitation. Its expiry and the approving key are checked by the executor."
+        )]
+        invitation: Rce<rtk_identity::LinkInvitation>,
+    },
+    /// On the inviting device: propose admitting the device that made the offer in a
+    /// device-linking ceremony; once it is confirmed, the approval to carry back.
+    Approve {
+        #[schemars(
+            description = "Canonical RCE artifact: LinkInvitation. It must be one this device issued."
+        )]
+        invitation: Rce<rtk_identity::LinkInvitation>,
+        #[schemars(
+            description = "Canonical RCE artifact: Signed<LinkOffer>. Signed by the new device's own key, which the executor verifies."
+        )]
+        offer: Rce<rtk_proto::Signed<rtk_identity::LinkOffer>>,
+    },
+    /// On the new device: take on the identity the approval admits this device to, from a
+    /// linking device or from a redeemed enrollment ticket.
+    Install {
+        #[schemars(
+            description = "Canonical RCE artifact: LinkApproval. Its certificate, credential and device set are verified by the executor."
+        )]
+        approval: Rce<rtk_identity::LinkApproval>,
+    },
+    /// On a device of the issuing principal (§4.2): a short-lived, single-use enrollment ticket
+    /// for a new principal of this org. Its bearer token is returned sealed to `recipient`, the
+    /// requesting native client's X25519 key; the API never carries it in the clear.
+    IssueTicket {
+        #[serde(with = "super::intent::hex32")]
+        #[schemars(schema_with = "super::intent::hex32::schema")]
+        recipient: [u8; 32],
+        /// Whose first device the ticket enrolls.
+        principal: TicketPrincipal,
+        /// How long the ticket can be redeemed: 24 hours unless given, at most seven days.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "Option<Via<DurationMs>>")]
+        lifetime: Option<DurationMs>,
+    },
+    /// On the enrolling device: present the ticket with this device's locally generated key,
+    /// as the first device of the principal it names. The native client seals the ticket's
+    /// bearer token to the ticket's claim key, bound to the returned presentation, and carries
+    /// both to the issuing device.
+    PresentTicket {
+        #[schemars(
+            description = "Canonical RCE artifact: EnrollmentTicket. Its expiry and mode are checked by the executor."
+        )]
+        ticket: Rce<rtk_identity::EnrollmentTicket>,
+        /// For a human's first device: the X25519 key of the native client its recovery code
+        /// is released to, which the enrollment ceremony names.
+        #[serde(default, with = "super::intent::hex32_option")]
+        #[schemars(schema_with = "super::intent::hex32_option::schema")]
+        recipient: Option<[u8; 32]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(
+            description = "Canonical RCE artifact: Signed<CeremonyConfirmation> of the first-device enrollment proposal, signed on a separated channel."
+        )]
+        confirmation: Option<Rce<rtk_proto::Signed<rtk_proto::CeremonyConfirmation>>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(
+            description = "Canonical RCE artifact: EnrollmentAuthentication. The human's authenticator assertion over the enrollment."
+        )]
+        authentication: Option<Rce<rtk_identity::EnrollmentAuthentication>>,
+    },
+    /// On the issuing device: redeem the ticket once; returns the approval to carry back.
+    RedeemTicket {
+        #[schemars(
+            description = "Canonical RCE artifact: TicketClaim. The sealed bearer token, the ticket's expiry and single use and the proof of possession are checked by the executor."
+        )]
+        claim: Rce<rtk_identity::TicketClaim>,
+    },
+    /// On a new device, when every device of its principal was lost (§4.6): take part in the
+    /// recovery a native client authorized with the principal's recovery signer. Returns the
+    /// admission to carry to the principal's identity authority.
+    RecoverWithKey {
+        #[schemars(
+            description = "Canonical RCE artifact: Signed<DeviceCertificate> for this device, admitted and signed by the recovery signer."
+        )]
+        certificate: Rce<rtk_proto::Signed<rtk_proto::DeviceCertificate>>,
+        #[schemars(
+            description = "Canonical RCE artifact: Signed<RecoveryKeyRotation> to the key of a fresh code, signed by the recovery signer."
+        )]
+        rotation: Rce<rtk_proto::Signed<rtk_identity::RecoveryKeyRotation>>,
+    },
+    /// At the principal's identity authority: record a recovery admission in the principal's
+    /// device set and in KT; returns the approval to carry back to the new device.
+    AdmitRecovery {
+        #[schemars(
+            description = "Canonical RCE artifact: RecoveryAdmission. Its signatures are checked against the recovery signer the principal's device set holds."
+        )]
+        admission: Rce<rtk_identity::RecoveryAdmission>,
+    },
+    /// Propose releasing this principal's recovery code to the native client whose X25519 key
+    /// is `recipient`: the key is part of what the human confirms (§20.1).
+    RecoverySetup {
+        #[serde(with = "super::intent::hex32")]
+        #[schemars(schema_with = "super::intent::hex32::schema")]
+        recipient: [u8; 32],
+    },
+    /// Release the recovery code (§4.2, §4.6), once, to the native client a confirmed
+    /// recovery-setup or first-device enrollment proposal names, sealed to its key. A repeated
+    /// request receives the same envelope.
+    RecoveryCode {
+        #[schemars(
+            description = "Canonical RCE artifact: Signed<CeremonyConfirmation> of the proposal, signed on a separated channel."
+        )]
+        confirmation: Rce<rtk_proto::Signed<rtk_proto::CeremonyConfirmation>>,
+    },
+    /// At a principal's org identity authority, after its re-identification procedure for the
+    /// controller set (§4.6, §12.9): re-establish the contested controller set of `principal`.
+    /// The authority journals the re-establishment for the principal; it takes effect after its
+    /// objection window.
+    Reestablish {
+        #[schemars(with = "Via<PrincipalId>")]
+        principal: PrincipalId,
+        #[schemars(
+            description = "Canonical RCE artifact: ControllerSet. Its version must exceed the contested set's."
+        )]
+        controller_set: Rce<rtk_proto::ControllerSet>,
+    },
+    /// At a principal's org identity authority (§12.9): veto the pending change of a one-key
+    /// controller set shown under `proposal`; nobody else can veto it.
+    AuthorityVeto {
+        #[schemars(with = "Via<PrincipalId>")]
+        principal: PrincipalId,
+        #[schemars(with = "Via<ProposalId>")]
+        proposal: ProposalId,
+    },
+    /// At a principal's org identity authority, after its re-identification procedure (§4.6):
+    /// re-issue `principal`, whose devices were all lost, as a new principal without continuity.
+    /// The authority journals the re-issuance for `principal`, where a surviving device or its
+    /// recovery signer can veto it, and returns the ticket the new principal enrolls with once
+    /// that window closed unvetoed, its bearer token sealed to `recipient`.
+    Reissue {
+        #[schemars(with = "Via<PrincipalId>")]
+        principal: PrincipalId,
+        #[serde(with = "super::intent::hex32")]
+        #[schemars(schema_with = "super::intent::hex32::schema")]
+        recipient: [u8; 32],
+        /// The kind of principal the new one is.
+        kind: TicketPrincipal,
+    },
+}
+
+/// The kind of principal an enrollment ticket creates (§4.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum TicketPrincipal {
+    /// An agent: its device generates its key and two controller keys.
+    Agent,
+    /// A human's first device, which also sets up the recovery signer.
+    Human,
+}
+
+/// Public reference to a pending headless enrollment. Polling requires the device key.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PendingDeviceCode {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    pub ticket: String,
 }
 
 /// Public enrollment proposal, device and credential; secrets stay on the ceremony channel.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct EnrollmentResult {
-    #[schemars(with = "Via<ProposalId>")]
-    pub proposal: ProposalId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_device_code: Option<PendingDeviceCode>,
+    #[schemars(with = "Option<Via<ProposalId>>")]
+    pub proposal: Option<ProposalId>,
     #[schemars(with = "Via<DeviceId>")]
     pub device: DeviceId,
     #[schemars(
         description = "Canonical RCE artifact: Signed<PrincipalCredential>. Signatures and authority are verified by the executor."
     )]
     pub credential: Option<Rce<rtk_proto::Signed<rtk_proto::PrincipalCredential>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Canonical RCE artifact: LinkInvitation, to show the new device.")]
+    pub invitation: Option<Rce<rtk_identity::LinkInvitation>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Canonical RCE artifact: Signed<LinkOffer>, to carry to the inviting device."
+    )]
+    pub offer: Option<Rce<rtk_proto::Signed<rtk_identity::LinkOffer>>>,
+    /// The short authenticated string both devices show for the user to compare.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Canonical RCE artifact: LinkApproval, to carry back to the new device."
+    )]
+    pub approval: Option<Rce<rtk_identity::LinkApproval>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Canonical RCE artifact: TicketGrant. Its bearer token is sealed to the requesting native client."
+    )]
+    pub ticket: Option<Rce<rtk_identity::TicketGrant>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Canonical RCE artifact: TicketPresentation, which the sealed bearer token is bound to."
+    )]
+    pub presentation: Option<Rce<rtk_identity::TicketPresentation>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Canonical RCE artifact: HpkeEnvelope. The recovery code, sealed to the confirming native client and bound to the proposal."
+    )]
+    pub recovery_code: Option<Rce<rtk_crypto::HpkeEnvelope>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Canonical RCE artifact: RecoveryAdmission, to carry to the principal's identity authority."
+    )]
+    pub admission: Option<Rce<rtk_identity::RecoveryAdmission>>,
 }
 
 /// Canonical signed device certificate.
@@ -335,13 +621,48 @@ pub enum NarrowDecision {
     Deny,
 }
 
-/// Reference an existing controller/public key; no raw signing or decryption operation exists.
+/// Revoke an external key's role binding with its authorization; no raw signing or decryption
+/// operation exists.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct KeyRequest {
     #[schemars(with = "Via<PrincipalId>")]
     pub principal: PrincipalId,
     pub key: ControllerKeyId,
+    #[schemars(
+        description = "Canonical RCE artifact: BindingRevocationProof: controller signatures at the change threshold, a device and recovery-signer pair, or a self-authenticating OpenPGP revocation. Verified by the executor."
+    )]
+    pub proof: Rce<rtk_identity::BindingRevocationProof>,
+}
+
+/// Bind an external key to a role (§4.11): the controller-signed `RoleBinding` statement and
+/// both directions of the identity attestation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KeyBindRequest {
+    #[schemars(
+        description = "Canonical RCE artifact: SignedControllerStatement with a RoleBinding body. Signatures and threshold are verified by the executor."
+    )]
+    pub statement: Rce<rtk_proto::SignedControllerStatement>,
+    #[schemars(
+        description = "Canonical RCE artifact: BindingEvidence: the controller's and the external key's attestation signatures. Verified by the executor."
+    )]
+    pub evidence: Rce<rtk_identity::BindingEvidence>,
+}
+
+/// Veto a pending controller change or open recovery event of this principal (§4.6, §12.9).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct IdentityVetoRequest {
+    #[schemars(with = "Via<ProposalId>")]
+    pub proposal: ProposalId,
+    /// A veto by the principal's recovery signer, signed on a native recovery client; without
+    /// it, this device vetoes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Canonical RCE artifact: Signed<RecoveryControllerVeto>. Verified against the principal's recovery signer by the executor."
+    )]
+    pub recovery: Option<Rce<rtk_proto::Signed<rtk_identity::RecoveryControllerVeto>>>,
 }
 
 /// Public key material and its declared roles, never private material.
@@ -536,6 +857,10 @@ pub struct RunRequest {
     pub secrets: Vec<SecretMount>,
     #[schemars(with = "Via<EnforcementClass>")]
     pub enforcement: EnforcementClass,
+    /// The monetary ledger a provider adapter's calls reserve their defensible maximum
+    /// against before the call, and settle on with the provider's usage (§14.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<Rce<rtk_delivery::BudgetId>>,
 }
 
 /// A handle mounted only toward its declared adapter/origin.

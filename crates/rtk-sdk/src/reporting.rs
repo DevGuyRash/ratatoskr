@@ -107,7 +107,7 @@ impl Endpoint {
                     retention,
                     expires,
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?)
         })
         .await
@@ -312,10 +312,11 @@ impl ExternalSystem for ReportSystem {
                 if let Some(body) = ctx.tx.get::<Vec<u8>>(DONE, &permit.ext_key.0)? {
                     return Ok(body);
                 }
-                let current: ReportingPolicy = ctx
-                    .tx
-                    .get(POLICY, plan.source.space.as_bytes())?
-                    .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
+                // The policy this system was made with was found in the record: where the record
+                // is gone the storage failed, and only a policy that changed refuses.
+                let current: ReportingPolicy =
+                    ctx.tx
+                        .require(POLICY, plan.source.space.as_bytes(), "reporting policy")?;
                 if current != policy || !current.enabled {
                     return Err(Outcome::PolicyDenied.into());
                 }
@@ -327,20 +328,17 @@ impl ExternalSystem for ReportSystem {
                     Err(Outcome::PolicyDenied)
                 };
                 right.clone().map_err(SdkError::Outcome)?;
+                // The source was checked against the record this endpoint holds when the system
+                // was made: a record that is gone now is a fault of its storage.
+                crate::receive::held(ctx.tx, plan.source)?;
                 crate::dispatch::retention_gate(ctx, plan.source)?.map_err(SdkError::Outcome)?;
                 let held = crate::receive::message(ctx.tx, plan.source.space, plan.source.seq)?
                     .filter(|m| m.reference() == plan.source && m.has_content())
-                    .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
-                let bytes =
-                    crate::receive::message_body(ctx.tx, plan.source.space, plan.source.seq)?
-                        .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
-                let body = rtk_proto::SealedBody::from_plaintext(&bytes)?;
-                rtk_crypto::verify_opening(
-                    &held.header.statement.content_commitment,
-                    &body.franking_key,
-                    &held.header.statement.commitment_input()?,
-                    &body.encode()?,
-                )?;
+                    .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+                // The source is this endpoint's own record of a message it validated: its body is
+                // read, and opened against the commitment it was validated under, as the
+                // storage returns it.
+                let (_, body) = crate::receive::held_opened(ctx.tx, &held)?;
                 let recipient = &current.recipient.statement;
                 let report_policy = rtk_retention::report::ReportPolicy {
                     enabled: true,

@@ -220,6 +220,7 @@ fn revocation() -> RevocationReport {
 fn all_items() -> Vec<Item> {
     vec![
         Item::Request(RequestReport {
+            possible_duplicates: 0,
             id: attempt().record.request_id,
             state: rtk_delivery::RequestState::Submitted,
             final_outcome: None,
@@ -440,6 +441,7 @@ fn all_seventeen_kinds_have_typed_traces() {
 #[test]
 fn request_reports_effect_stance_journal_gap_wake_and_burn_authorization() {
     let item = Item::Request(RequestReport {
+        possible_duplicates: 0,
         id: attempt().record.request_id,
         state: rtk_delivery::RequestState::Submitted,
         final_outcome: None,
@@ -530,6 +532,7 @@ fn requests_show_budget_settlement_and_authority_for_each_delegation() {
         now(),
         Visibility::Object,
         &Item::Request(RequestReport {
+            possible_duplicates: 0,
             id: attempt.request_id,
             state: RequestState::Submitted,
             final_outcome: None,
@@ -597,9 +600,17 @@ fn key_reports_derive_status_freshness_from_verified_identity_bindings() {
     let controller = rtk_crypto::SigningKey::generate(&mut rng, rtk_crypto::KeyClass::Controller);
     let external = rtk_crypto::SigningKey::generate(&mut rng, rtk_crypto::KeyClass::Controller);
     let key = KeyMaterial::ExternalEd25519(external.verifying_key());
+    // Two keys of the set put the binding in force at once (F1).
+    let cosigner = rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::SeededRng::from_u64(707),
+        rtk_crypto::KeyClass::Controller,
+    );
     let set = ControllerSet::new(
         1,
-        vec![KeyMaterial::Ed25519(controller.verifying_key())],
+        vec![
+            KeyMaterial::Ed25519(controller.verifying_key()),
+            KeyMaterial::Ed25519(cosigner.verifying_key()),
+        ],
         1,
         1,
     )
@@ -627,7 +638,7 @@ fn key_reports_derive_status_freshness_from_verified_identity_bindings() {
                 status_sources: vec![],
             }),
         },
-        &[&controller],
+        &[&controller, &cosigner],
     )
     .unwrap();
     let mut binding = rtk_identity::ExternalRoleBinding::new_verified_ed25519(
@@ -639,6 +650,7 @@ fn key_reports_derive_status_freshness_from_verified_identity_bindings() {
         &authorization,
         &external.verifying_key(),
         now(),
+        None,
         now(),
         DurationMs::from_hours(1),
         None,

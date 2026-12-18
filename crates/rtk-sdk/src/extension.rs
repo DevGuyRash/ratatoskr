@@ -56,7 +56,7 @@ fn verify(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<VerifiedR
     }
     crate::dispatch::retention_gate(ctx, message)?.map_err(SdkError::Outcome)?;
     let validated =
-        crate::dispatch::revalidate(ctx, &record, message).map_err(SdkError::Outcome)?;
+        crate::dispatch::revalidated(ctx, &record, message)?.map_err(SdkError::Outcome)?;
     let Payload::Request(payload) = &validated.body().payload else {
         return Err(Outcome::PolicyDenied.into());
     };
@@ -71,8 +71,7 @@ fn verify(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<VerifiedR
         &payload.op,
         &payload.args,
         rtk_policy::Boundary::ToolCall,
-    )
-    .map_err(SdkError::Outcome)?;
+    )?;
     crate::approval::plan(ctx, &record, &held, &payload.op, &payload.args)?;
     let descriptor = ctx.inner.registry.resolve(&payload.op);
     Ok(VerifiedRequest {

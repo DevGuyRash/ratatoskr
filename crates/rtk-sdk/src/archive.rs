@@ -11,8 +11,8 @@ use rtk_crypto::{
     AeadKey, AeadNonce, HpkeEnvelope, KeyClass, StatementClass, X25519Public, X25519Secret,
 };
 use rtk_proto::{
-    DisclosedObject, DisclosurePath, RecipientClass, SealedBody, Signed, SignedAnnotation,
-    SignedHeader, Statement,
+    DisclosedObject, DisclosurePath, RecipientClass, Signed, SignedAnnotation, SignedHeader,
+    Statement,
 };
 use rtk_types::{DeviceId, DurationMs, MessageRef, Outcome, PrincipalId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -79,11 +79,9 @@ fn cached_response(ctx: &Ctx<'_>, key: &[u8]) -> Result<Option<Vec<u8>>> {
     let Some(bytes) = ctx.tx.get::<Vec<u8>>(DONE, key)? else {
         return Ok(None);
     };
-    let archive: ArchiveId = rtk_codec::from_slice(&bytes)?;
-    let (epoch, mut plan): (u64, ArchivePlan) = ctx
-        .tx
-        .get(EPOCH, &archive.0)?
-        .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
+    let archive: ArchiveId = crate::store::stored("archive completion", &bytes)?;
+    let (epoch, mut plan): (u64, ArchivePlan) =
+        ctx.tx.require(EPOCH, &archive.0, "archive epoch")?;
     let mut entries = Vec::new();
     for (at, entry) in ctx
         .tx
@@ -130,13 +128,11 @@ fn aad(id: ArchiveId, entry: &ArchivedCiphertext) -> Result<Vec<u8>> {
 fn epoch_key(tx: &Tx<'_>, id: ArchiveId) -> Result<AeadKey> {
     let bytes = tx
         .get_secret(EPOCH, &id.0)?
-        .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
-    Ok(AeadKey::from_bytes(Zeroizing::new(
-        bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| SdkError::Outcome(Outcome::Malformed))?,
-    )))
+        .ok_or_else(|| crate::store::missing("archive epoch key"))?;
+    Ok(AeadKey::from_bytes(Zeroizing::new(crate::store::exact(
+        &bytes,
+        "archive epoch key",
+    )?)))
 }
 fn validate(ctx: &mut Ctx<'_>, plan: &ArchivePlan) -> Result<()> {
     if plan.sources.len() > 64
@@ -153,6 +149,7 @@ fn validate(ctx: &mut Ctx<'_>, plan: &ArchivePlan) -> Result<()> {
     if !space.policy.holds(ctx.principal()?, "declassify") {
         return Err(Outcome::PolicyDenied.into());
     }
+    crate::identity_journal::require_high_risk(ctx)?;
     if !plan
         .custodians
         .iter()
@@ -200,15 +197,9 @@ fn source_bytes(
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    let bytes = crate::receive::message_body(ctx.tx, reference.space, reference.seq)?
-        .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
-    let body = SealedBody::from_plaintext(&bytes)?;
-    rtk_crypto::verify_opening(
-        &h.content_commitment,
-        &body.franking_key,
-        &h.commitment_input()?,
-        &body.encode()?,
-    )?;
+    // The source is this endpoint's own record of a message it validated: its body is read, and
+    // opened against the commitment it was validated under, as the storage returns it.
+    let (bytes, body) = crate::receive::held_opened(ctx.tx, &held)?;
     crate::derivation::author_consent(
         ctx,
         reference,
@@ -254,7 +245,7 @@ impl Endpoint {
                     retention,
                     expires,
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?)
         })
         .await
@@ -290,7 +281,7 @@ impl Endpoint {
             if package.entries.len() > 64 || package.shares.len() > 64 {
                 return Err(Outcome::Overloaded.into());
             }
-            let issuer = crate::facts::principal_of(ctx.tx, package.issuer)
+            let issuer = crate::facts::principal_of(ctx.tx, package.issuer)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
             if !crate::space::load(ctx.tx, package.plan.space)?
                 .policy
@@ -311,7 +302,7 @@ impl Endpoint {
                 .iter()
                 .find(|c| c.statement.device == ctx.inner.device)
                 .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
-            consent.verify(&ctx.inner.keys.verifying_key())?;
+            consent.verify(&ctx.inner.keys().verifying_key())?;
             if consent.statement.epoch != package.epoch
                 || consent.statement.archive != package.plan.archive
                 || consent.statement.space != package.plan.space
@@ -408,7 +399,7 @@ impl Endpoint {
                     &entry.ciphertext,
                 )?;
                 let sender =
-                    crate::facts::principal_of(ctx.tx, entry.header.statement.sender_device)
+                    crate::facts::principal_of(ctx.tx, entry.header.statement.sender_device)?
                         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
                 let sender_key = crate::facts::device_key(
                     ctx.tx,
@@ -475,28 +466,38 @@ impl Endpoint {
     ) -> Result<crate::SealedBodyView> {
         self.run_changed(move |ctx| {
             let at = entry_key(archive, source);
-            let entry: ArchivedCiphertext = ctx
-                .tx
-                .get(ENTRY, &at)?
-                .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
+            // An entry that is gone was erased where this endpoint recorded that it erased it;
+            // one it has no record of is not held.
+            let Some(entry) = ctx.tx.get::<ArchivedCiphertext>(ENTRY, &at)? else {
+                return if ctx.tx.exists(ERASED, &at)? {
+                    Ok(Err(Outcome::TargetBurned))
+                } else {
+                    Err(SdkError::Outcome(Outcome::NotFound))
+                };
+            };
             if entry.expires <= ctx.now {
                 ctx.tx.delete(ENTRY, &at)?;
                 erase_mark(ctx.tx, archive, &at)?;
                 return Ok(Err(Outcome::TargetBurned));
             }
-            let wrapped = epoch_key(ctx.tx, archive)?.open(
-                &AeadNonce(entry.wrapping_nonce),
-                &aad(archive, &entry)?,
-                &entry.wrapped_key,
-            )?;
-            let key = AeadKey::from_bytes(Zeroizing::new(
-                wrapped
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| SdkError::Outcome(Outcome::Malformed))?,
-            ));
-            let bytes = key.open(&AeadNonce::ZERO, &aad(archive, &entry)?, &entry.ciphertext)?;
-            let body = SealedBody::from_plaintext(&bytes)?;
+            // The entry opened when it was imported or made: what no longer opens was damaged
+            // in this endpoint's storage.
+            let damaged = |_| crate::store::corrupt("archive entry");
+            let wrapped = epoch_key(ctx.tx, archive)?
+                .open(
+                    &AeadNonce(entry.wrapping_nonce),
+                    &aad(archive, &entry)?,
+                    &entry.wrapped_key,
+                )
+                .map_err(damaged)?;
+            let key = AeadKey::from_bytes(Zeroizing::new(crate::store::exact(
+                &wrapped,
+                "archive entry key",
+            )?));
+            let bytes = key
+                .open(&AeadNonce::ZERO, &aad(archive, &entry)?, &entry.ciphertext)
+                .map_err(damaged)?;
+            let body = crate::store::stored_body(&bytes)?;
             Ok(Ok(crate::SealedBodyView::of(&body, None, None)))
         })
         .await?
@@ -517,7 +518,7 @@ impl Endpoint {
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
             let next = epoch
                 .checked_add(1)
-                .ok_or(SdkError::Outcome(Outcome::Malformed))?;
+                .ok_or_else(|| crate::store::corrupt("archive epoch"))?;
             let original: std::collections::BTreeSet<_> =
                 plan.custodians.iter().map(|c| c.statement.device).collect();
             if custodians
@@ -603,7 +604,7 @@ fn package(
             shares,
             entries,
         },
-        ctx.inner.keys.signing(),
+        ctx.inner.keys().signing(),
     )?)
 }
 pub struct ArchiveSystem {
@@ -662,6 +663,9 @@ impl ExternalSystem for ArchiveSystem {
                 let epoch = AeadKey::generate(ctx.rng);
                 let mut entries = Vec::new();
                 for source in &plan.sources {
+                    // The plan was checked against the sources this endpoint holds when the
+                    // system was made: a record that is gone now is a fault of its storage.
+                    crate::receive::held(ctx.tx, *source)?;
                     let (held, bytes) = source_bytes(ctx, &plan, *source)?;
                     let expires = held
                         .annotation
@@ -740,9 +744,8 @@ pub(crate) fn burn(tx: &Tx<'_>, source: MessageRef) -> Result<()> {
             if original == source {
                 let at = entry_key(archive, source);
                 tx.delete(ENTRY, &at)?;
-                let (epoch, _): (u64, ArchivePlan) = tx
-                    .get(EPOCH, &archive.0)?
-                    .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+                let (epoch, _): (u64, ArchivePlan) =
+                    tx.require(EPOCH, &archive.0, "archive epoch")?;
                 if !tx.exists(ERASED, &at)? {
                     tx.put(ERASED, &at, &epoch)?;
                 }
@@ -754,9 +757,7 @@ pub(crate) fn burn(tx: &Tx<'_>, source: MessageRef) -> Result<()> {
 }
 
 fn erase_mark(tx: &Tx<'_>, archive: ArchiveId, at: &[u8]) -> Result<()> {
-    let (epoch, _): (u64, ArchivePlan) = tx
-        .get(EPOCH, &archive.0)?
-        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    let (epoch, _): (u64, ArchivePlan) = tx.require(EPOCH, &archive.0, "archive epoch")?;
     if !tx.exists(ERASED, at)? {
         tx.put(ERASED, at, &epoch)?;
     }
