@@ -25,7 +25,7 @@ pub(super) async fn dispatch(
     }
     #[cfg(not(feature = "calls"))]
     {
-        let _ = context;
+        let _ = (request, context);
         crate::api::reported(
             operation,
             Outcome::CapabilityAbsent,

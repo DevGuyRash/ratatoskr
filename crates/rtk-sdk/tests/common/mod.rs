@@ -868,7 +868,7 @@ pub async fn released_welcome(
 ) -> rtk_sdk::Welcome {
     tokio::time::timeout(WAIT, async {
         loop {
-            match committer.endpoint.welcome(pending.clone()).await {
+            match committer.endpoint.welcome(*pending).await {
                 Ok(welcome) => return welcome,
                 Err(error)
                     if rtk_types::HasOutcome::outcome(&error)
