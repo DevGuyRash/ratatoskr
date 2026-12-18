@@ -3036,6 +3036,122 @@ async fn a_carrier_forwards_a_sealed_secret_unchanged_sqlite() {
     fixture.stop().await;
 }
 
+/// Stream `body` to a custodian handoff the daemon issued, as `rtk` does, and read its answer.
+#[cfg(target_os = "linux")]
+async fn hand_off(
+    plan: &SecretIngestPlan,
+    route: &str,
+    body: &[u8],
+) -> rtk_custodian::protocol::IngestAnswer {
+    use http_body_util::BodyExt;
+    let socket = Path::new(&plan.custodian_socket);
+    let token = std::fs::read_to_string(socket.with_extension("token")).unwrap();
+    let stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+            .await
+            .unwrap();
+    tokio::spawn(connection);
+    let request = http::Request::builder()
+        .method("PUT")
+        .uri(format!("/v1/{route}/{}", plan.request))
+        .header(http::header::HOST, "localhost")
+        .header(http::header::AUTHORIZATION, token.trim())
+        .body(http_body_util::Full::new(
+            hyper::body::Bytes::copy_from_slice(body),
+        ))
+        .unwrap();
+    let response = sender.send_request(request).await.unwrap();
+    assert_eq!(response.status(), http::StatusCode::OK);
+    let answer = response.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice(&answer).unwrap()
+}
+
+/// §7.11 "Backups": a restore replaces the custodian's whole store, so it goes only into a
+/// custodian that holds no secret, and nothing is accepted after that check. An upload through
+/// an import handoff the daemon issued before the restore is refused (`target-unavailable`), not
+/// accepted into the store about to be replaced and lost with it. Once the restarted custodian
+/// has adopted the restore, it takes imports again.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_custody_restore_takes_no_secret_before_it_replaces_the_store_sqlite() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    // An import handoff, issued and not used yet.
+    let issued = completed(
+        fixture
+            .daemon
+            .call::<ops::SecretPut>(&SecretPutRequest {
+                metadata: serde_json::from_value(fixture.metadata(canary.value().len(), |_| {}))
+                    .unwrap(),
+                generate: None,
+                exchange: None,
+                rotates: None,
+            })
+            .await,
+    );
+    let SecretPutResult::Handoff(import) = issued else {
+        panic!("an import is handed off to the custodian: {issued:?}");
+    };
+    // The opted-in backup of the empty custodian, and the handoff of its restore.
+    let seed = [5u8; 32];
+    let arguments = serde_json::json!({
+        "recovery_key": data_encoding::HEXLOWER.encode(
+            &rtk_custodian::backup::recovery_key(&seed)
+                .public_key()
+                .to_bytes(),
+        ),
+        "declaration": rtk_custodian::keys::BACKUP_DECLARATION,
+    })
+    .to_string();
+    let (status, backup) = fixture
+        .daemon
+        .cli(&["secret", "backup", "--args", &arguments], None)
+        .await;
+    assert!(status.success(), "backup: {backup}");
+    let restore = completed(
+        fixture
+            .daemon
+            .call::<ops::SecretRestore>(
+                &serde_json::from_value(
+                    serde_json::json!({"backup": backup["reply"]["result"]["backup"]}),
+                )
+                .unwrap(),
+            )
+            .await,
+    );
+    // The custodian, empty, takes the restore; then the import handoff carries a value at once.
+    let restored = hand_off(&restore, "restores", &seed).await;
+    assert!(
+        matches!(
+            restored,
+            rtk_custodian::protocol::IngestAnswer::Restored { .. }
+        ),
+        "{restored:?}"
+    );
+    let late = hand_off(&import, "imports", canary.value()).await;
+    assert_eq!(
+        late,
+        rtk_custodian::protocol::IngestAnswer::Refused(rtk_types::Outcome::TargetUnavailable),
+        "no secret is accepted into a store a restore replaces"
+    );
+    // The custodian restarts with the restored store, holding nothing, and imports again.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        if let Some(held) = listed(&fixture).await {
+            assert!(held.is_empty(), "{held:?}");
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the custodian restarts"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    fixture.import(&canary).await;
+    fixture.stop().await;
+}
+
 /// The handles `secret.list` shows, or none while the custodian is restarting.
 #[cfg(target_os = "linux")]
 async fn listed(fixture: &secret::Fixture) -> Option<Vec<rtk_types::SecretHandleId>> {

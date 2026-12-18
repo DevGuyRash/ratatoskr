@@ -1296,6 +1296,54 @@ async fn a_reveal_is_sealed_to_the_confirming_devices_key_only() {
     );
 }
 
+/// §7.11 "Backups": a restore replaces the custodian's whole store. The custodian stops for it
+/// only while it holds no secret, accepted or pending its activation, and from then on takes
+/// none (`target-unavailable`), until a restore that was not kept resumes it.
+#[tokio::test]
+async fn a_custodian_stopped_for_a_restore_takes_no_secret_until_it_resumes() {
+    let env = Env::new();
+    let custodian = env.open().await;
+    let creator = Creator::new(1);
+    let key = custodian.identity().custodian_key;
+    let value = bearer();
+    let imported = policy(
+        &creator,
+        key,
+        SecretKind::Token,
+        vec![token_clause(executable())],
+        None,
+        env.now(),
+    );
+    let context = creator.context();
+    let put = || {
+        custodian.put(
+            &context,
+            creator.request(&imported, IngestOrigin::Import, key, value.len(), env.now()),
+            Zeroizing::new(value.clone()),
+        )
+    };
+    custodian.stop_for_restore().await.unwrap();
+    assert_eq!(
+        put().await,
+        IngestAnswer::Refused(Outcome::TargetUnavailable)
+    );
+    assert_eq!(
+        custodian.stop_for_restore().await.unwrap_err().outcome,
+        Outcome::TargetUnavailable,
+        "one restore at a time"
+    );
+    custodian.resume_without_restore().await;
+    assert!(matches!(
+        put().await,
+        IngestAnswer::PendingActivation { .. }
+    ));
+    assert_eq!(
+        custodian.stop_for_restore().await.unwrap_err().outcome,
+        Outcome::PolicyDenied,
+        "a pending import is held"
+    );
+}
+
 /// SEC-7.11-BACKUP (§7.9 "Endpoint backups", §7.11 "Backups"): a custody backup holds the keys
 /// and the held secrets, sealed to the recovery key, on opt-in only; a secret with a partitioned
 /// budget slice is never in it. A new custodian on another host that adopts it is the same

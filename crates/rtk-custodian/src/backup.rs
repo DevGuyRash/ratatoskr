@@ -10,8 +10,9 @@
 //!
 //! A restore adopts the backed-up custodian identity in a custodian that holds nothing yet: the
 //! seeds are opened with the recovery key and wrapped under this host's key store, and the
-//! restored custodian holds the backed-up secrets again. It never re-mints leakage budget: each
-//! restored lineage is held with an empty slice here, so no charged release can spend bits the
+//! restored custodian holds the backed-up secrets again. The custodian being replaced stops,
+//! atomically with its check that it holds nothing, so nothing it accepts is lost with its
+//! store. It never re-mints leakage budget: each restored lineage is held with an empty slice here, so no charged release can spend bits the
 //! old custodian may already have spent; uncharged uses work as before.
 use crate::custodian::Custodian;
 use crate::error::{Error, Result};
@@ -24,6 +25,8 @@ use rtk_types::{Outcome, SecretHandleId, SpaceId};
 use serde::{Deserialize, Serialize};
 
 const HELD_INFO: &[u8] = b"ratatoskr.custodian.custody-backup";
+/// What every operation of a custodian stopped for a restore answers until it restarts.
+const REPLACED: Outcome = Outcome::TargetUnavailable;
 const RESTORE_AAD: &[u8] = b"ratatoskr.custodian.restored-secrets";
 
 /// One held secret in a backup: its `secret` message payload, and what accepting it needs.
@@ -188,11 +191,33 @@ impl Custodian {
         ))
     }
 
-    /// Whether this custodian holds any secret, accepted or pending its activation: a restore
-    /// goes only into a custodian that holds none.
-    pub async fn holds_secrets(&self) -> Result<bool> {
-        self.read(|state, _| Ok(!state.handles.is_empty() || !state.pending.is_empty()))
-            .await
+    /// Stop this custodian for a restore that replaces its whole store (§7.11 "Backups"), if it
+    /// holds no secret, accepted or pending its activation (`policy-denied` otherwise). The check
+    /// and the stop happen together under the commit lock, so no secret is accepted between
+    /// them: every later operation, ingest and acceptance included, is refused
+    /// (`target-unavailable`) until the custodian restarts and adopts the restore, or until
+    /// [`Custodian::resume_without_restore`] when the restore could not be kept.
+    pub async fn stop_for_restore(&self) -> Result<()> {
+        let mut durable = self.inner.durable.lock().await;
+        if let Some(outcome) = &durable.halted {
+            return Err(Error::new(outcome.clone(), "custodian halted"));
+        }
+        if !durable.state.handles.is_empty() || !durable.state.pending.is_empty() {
+            return Err(Error::new(
+                Outcome::PolicyDenied,
+                "a restore goes only into a custodian that holds no secret",
+            ));
+        }
+        durable.halted = Some(REPLACED);
+        Ok(())
+    }
+
+    /// Serve again after [`Custodian::stop_for_restore`], when the restore was not kept.
+    pub async fn resume_without_restore(&self) {
+        let mut durable = self.inner.durable.lock().await;
+        if durable.halted == Some(REPLACED) {
+            durable.halted = None;
+        }
     }
 
     /// Hold the secrets of a restored backup again (§7.11 "Backups"). Each is accepted as this
