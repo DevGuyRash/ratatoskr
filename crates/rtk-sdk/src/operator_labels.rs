@@ -10,6 +10,11 @@ impl Endpoint {
         self.run_changed(move |ctx| ctx.tx.put("label-member-embedded", b"current", &embedded))
             .await
     }
+    /// Was the most recently authenticated sequencer this member's own process (§17.5)?
+    pub async fn member_embedded_sequencer(&self) -> Result<bool> {
+        self.run(|ctx| embedded(ctx.tx)).await
+    }
+
     pub async fn record_operator_statement(
         &self,
         space: SpaceId,
@@ -160,4 +165,10 @@ pub(crate) fn record(
     )?;
     ctx.tx.put("label-operator-parties", storage, &parties)?;
     ctx.tx.put("label-operator-effects", storage, &effects)
+}
+
+pub(crate) fn embedded(tx: &crate::store::Tx<'_>) -> Result<bool> {
+    Ok(tx
+        .get("label-member-embedded", b"current")?
+        .unwrap_or(false))
 }

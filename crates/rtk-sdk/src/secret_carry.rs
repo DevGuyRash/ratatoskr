@@ -33,7 +33,7 @@ impl Endpoint {
 /// The secret payload of a `secret` message this endpoint holds the content of (one it sent, or
 /// one that passed its receive pipeline, its consent included), without a burn class, where the
 /// caller may share it.
-fn carried(ctx: &Ctx<'_>, source: MessageRef) -> Result<SecretPayload> {
+fn carried(ctx: &mut Ctx<'_>, source: MessageRef) -> Result<SecretPayload> {
     crate::secret_gate::gate_state(ctx, source.space, "secret:share")?.require()?;
     if let Err(outcome) = crate::dispatch::retention_gate(ctx, source)? {
         return Err(SdkError::Outcome(outcome));

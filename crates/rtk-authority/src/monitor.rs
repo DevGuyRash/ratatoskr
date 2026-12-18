@@ -22,6 +22,16 @@ impl StatusSource {
             Self::OpenPgp { url } | Self::SshForge { url } | Self::PublishedDocument { url } => url,
         }
     }
+    /// Status documents travel over HTTPS only; `Destination::parse` also accepts mail and
+    /// database schemes, which a status monitor must never dial.
+    fn destination(&self) -> Result<rtk_net::Destination> {
+        let destination = rtk_net::Destination::parse(self.url())?;
+        if destination.protocol() == rtk_net::Protocol::Https {
+            Ok(destination)
+        } else {
+            Err(denied())
+        }
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MonitorRegistration {
@@ -108,6 +118,18 @@ pub struct PollSchedule {
     pub next: Timestamp,
     pub stale: bool,
 }
+/// One bounded page of the durable polling index. Index entries commit with the watch and the
+/// KT update, so a crash cannot acknowledge a watch that is missing from the polling driver.
+#[derive(Debug, PartialEq, Eq)]
+pub struct MonitorPage {
+    /// Where the next page starts; `0` once the index has been covered.
+    pub next_cursor: u64,
+    /// Watches that are live and due according to [`poll_schedule`].
+    pub due: Vec<(PrincipalId, ControllerKeyId)>,
+    /// Index entries of this page whose watch could not be read or scheduled. One damaged
+    /// record never stops the page; the driver reports the count.
+    pub skipped: u32,
+}
 /// Pure schedule decision. Failures never advance the successful-poll high-water mark.
 pub fn poll_schedule(
     now: Timestamp,
@@ -135,6 +157,19 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         binding: rtk_identity::ExternalRoleBinding,
         authorization: BindingAuthorization,
     ) -> Result<()> {
+        self.register_binding(command, binding, authorization, None)
+            .await
+    }
+    /// `certificate` is the OpenPGP certificate `binding` was verified against, bounded by the
+    /// caller. It is kept beside the watch so a standalone revocation signature can later be
+    /// verified against it.
+    pub(crate) async fn register_binding(
+        &self,
+        command: Signed<OperatorCommand<MonitorRegistration>>,
+        binding: rtk_identity::ExternalRoleBinding,
+        authorization: BindingAuthorization,
+        certificate: Option<String>,
+    ) -> Result<()> {
         let mut tx = self.begin_kt().await?;
         let registration = self.operator(&command, &mut tx).await?;
         poll_schedule(
@@ -158,9 +193,35 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             return Err(denied());
         }
         for source in &registration.sources {
-            rtk_net::Destination::parse(source.url())?;
+            source.destination()?;
         }
         let id = registration.key.id()?;
+        if let Some(armored) = certificate {
+            tx.changes.push(
+                self.db
+                    .change(
+                        key("monitor-certificate", &(binding.principal(), id))?,
+                        &armored,
+                    )
+                    .await?,
+            );
+        }
+        let index_key = key("monitor-index-position", &(binding.principal(), id))?;
+        if self.db.raw(index_key).await?.is_none() {
+            let count_key = key("monitor-index-count", &())?;
+            let count: u64 = self.db.read(count_key).await?.unwrap_or(0);
+            tx.changes.push(
+                self.db
+                    .change(key("monitor-index", &count)?, &(binding.principal(), id))
+                    .await?,
+            );
+            tx.changes.push(self.db.change(index_key, &count).await?);
+            tx.changes.push(
+                self.db
+                    .change(count_key, &count.checked_add(1).ok_or_else(denied)?)
+                    .await?,
+            );
+        }
         let watch = Watch {
             registration,
             binding: binding.binding_id()?,
@@ -308,6 +369,69 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             stale,
         })
     }
+    /// Enumerate a bounded page of the polling index, returning the watches that are live and due
+    /// by the same pure [`poll_schedule`] explicit polling uses. A watch outside its validity
+    /// window is passed over; one that cannot be read or scheduled is counted in `skipped`
+    /// instead of failing the page. Store failures still fail it: they are not one item's fault.
+    pub async fn monitor_page(&self, from: u64, max: usize) -> Result<MonitorPage> {
+        if max == 0 || max > 128 {
+            return Err(Error::Refused(Outcome::Malformed));
+        }
+        self.db.sync().await?;
+        let count: u64 = self
+            .db
+            .read(key("monitor-index-count", &())?)
+            .await?
+            .unwrap_or(0);
+        let from = if from >= count { 0 } else { from };
+        let end = from.saturating_add(max as u64).min(count);
+        let now = self.clock.now();
+        let mut due = Vec::new();
+        let mut skipped = 0;
+        for position in from..end {
+            let target = match self
+                .db
+                .read::<(PrincipalId, ControllerKeyId)>(key("monitor-index", &position)?)
+                .await
+            {
+                Ok(Some(target)) => target,
+                Ok(None) | Err(Error::Codec(_)) => {
+                    skipped += 1;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let watch = match self.db.read::<Watch>(key("monitor", &target)?).await {
+                Ok(Some(watch)) => watch,
+                Ok(None) | Err(Error::Codec(_)) => {
+                    skipped += 1;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            if now < watch.validity_start || now >= watch.expiry {
+                continue;
+            }
+            match poll_schedule(
+                now,
+                watch
+                    .high_water
+                    .as_ref()
+                    .map(|head| head.statement.polled_at),
+                watch.next_attempt,
+                watch.registration.polling,
+            ) {
+                Ok(schedule) if schedule.due => due.push(target),
+                Ok(_) => {}
+                Err(_) => skipped += 1,
+            }
+        }
+        Ok(MonitorPage {
+            next_cursor: if end == count { 0 } else { end },
+            due,
+            skipped,
+        })
+    }
     /// Public binding metadata from applied KT and the status monitor, including revocations.
     /// A stale poll is disclosed by its high-water time and never erases a key from a listing.
     pub async fn key_bindings(
@@ -371,6 +495,8 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         self.db.sync().await?;
         self.require_external_binding(principal, id).await?;
         let initial: Watch = self.db.read(wk).await?.ok_or_else(missing)?;
+        #[cfg(feature = "openpgp")]
+        let certificate = self.watched_certificate(principal, id).await?;
         let fetch_now = self.clock.now();
         if fetch_now < initial.validity_start || fetch_now >= initial.expiry {
             return Err(denied());
@@ -392,7 +518,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         for source in &initial.registration.sources {
             let request = rtk_net::HttpRequest::new(
                 http::Method::GET,
-                rtk_net::Destination::parse(source.url())?,
+                source.destination()?,
                 zeroize::Zeroizing::new(vec![]),
             );
             let result = network
@@ -415,10 +541,12 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 #[cfg(feature = "openpgp")]
                 {
                     let material = initial.registration.key.clone();
+                    let certificate = certificate.clone();
                     let revoked = self
                         .compute
                         .submit(move || -> Result<Option<ExternalRevocation>> {
-                            if let Some(revocation) = verify_external_revocation(&material, &body)?
+                            if let Some(revocation) =
+                                revocation_evidence(&material, certificate.as_ref(), &body)?
                             {
                                 return Ok(Some(revocation));
                             }
@@ -516,11 +644,22 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         self.commit_kt(tx).await?;
         Ok(watermark)
     }
+    /// The binding is current: published, not revoked, and inside its validity window. This is
+    /// what authorizes a key to act, so the monitor serves only bindings that pass it.
     async fn require_external_binding(
         &self,
         principal: PrincipalId,
         id: ControllerKeyId,
     ) -> Result<()> {
+        let (binding, position) = self.external_binding(principal, id).await?;
+        rtk_kt::verify_role_binding(&binding, position, self.clock.now()).map_err(|_| denied())
+    }
+    /// The binding KT publishes for the key, and the KT position it was read at.
+    async fn external_binding(
+        &self,
+        principal: PrincipalId,
+        id: ControllerKeyId,
+    ) -> Result<(rtk_kt::ExternalKeyRoleBinding, u64)> {
         let record: PrincipalRecord = self
             .db
             .read(key("principal", &principal)?)
@@ -537,10 +676,53 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 rtk_kt::KtAttribute::ExternalKeyRole(b) if b.key_fingerprint == id.0 => Some(b),
                 _ => None,
             })
-            .ok_or_else(missing)?;
+            .ok_or_else(missing)?
+            .clone();
         let position = self.db.read(key("kt-count", &())?).await?.unwrap_or(0);
-        rtk_kt::verify_role_binding(binding, position, self.clock.now()).map_err(|_| denied())?;
-        Ok(())
+        Ok((binding, position))
+    }
+    /// The binding evidence is submitted against, and the KT position it was read at. Everything
+    /// that makes a binding current is asked except two things that evidence may still bear on:
+    /// whether its window is still open, and whether it was already revoked. Expiry ends what the
+    /// key may do from then on, and a revocation ends it from the head it was sequenced at;
+    /// neither ends the compromise of what the key signed while the binding was live, and KT can
+    /// mark that range suspect only if it learns the time (PRD §4.7, §4.11).
+    #[cfg(feature = "openpgp")]
+    async fn external_binding_for_evidence(
+        &self,
+        principal: PrincipalId,
+        id: ControllerKeyId,
+    ) -> Result<(rtk_kt::ExternalKeyRoleBinding, u64)> {
+        let (binding, position) = self.external_binding(principal, id).await?;
+        // Judged as if unrevoked, at the last instant of the window when the window has closed.
+        let now = self.clock.now();
+        let last_live = binding.expires_at.map_or(now, |expiry| {
+            now.min(Timestamp::from_millis(expiry.as_millis().saturating_sub(1)))
+        });
+        let unrevoked = rtk_kt::ExternalKeyRoleBinding {
+            revoked_at: None,
+            compromised_since: None,
+            ..binding.clone()
+        };
+        rtk_kt::verify_role_binding(&unrevoked, position, last_live).map_err(|_| denied())?;
+        Ok((binding, position))
+    }
+    /// Whether verified evidence says anything KT does not already hold about a binding that is
+    /// already revoked: a compromise point it lacks, or one earlier than the one it has. The role
+    /// stays revoked from the head where it was first revoked; only the range of statements
+    /// marked suspect can change, and only by growing, so the entries evidence can add are
+    /// bounded by the history that precedes the revocation.
+    #[cfg(feature = "openpgp")]
+    async fn narrows_compromise(
+        &self,
+        binding: &rtk_kt::ExternalKeyRoleBinding,
+        compromised_since: Option<Timestamp>,
+    ) -> Result<bool> {
+        let Some(time) = compromised_since else {
+            return Ok(false);
+        };
+        let point = self.kt_position_after(time).await?;
+        Ok(binding.compromised_since.is_none_or(|known| point < known))
     }
     #[cfg(feature = "openpgp")]
     async fn record_external_revocation(
@@ -568,8 +750,29 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         .await?;
         Ok(())
     }
-    /// Anyone may submit a self-authenticating revocation. A revoked source never becomes a
-    /// fresh success watermark, and unrelated or forged certificates have no effect.
+    /// The certificate a binding was registered against, if it was registered with one.
+    #[cfg(feature = "openpgp")]
+    async fn watched_certificate(
+        &self,
+        principal: PrincipalId,
+        id: ControllerKeyId,
+    ) -> Result<Option<rtk_crypto::OpenPgpCert>> {
+        let Some(armored) = self
+            .db
+            .read::<String>(key("monitor-certificate", &(principal, id))?)
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(
+            self.compute
+                .submit(move || rtk_crypto::OpenPgpCert::from_armored(&armored))?
+                .await??,
+        ))
+    }
+    /// Anyone may submit a self-authenticating revocation: a certificate carrying it, or the
+    /// standalone revocation signature itself. A revoked source never becomes a fresh success
+    /// watermark, and unrelated or forged evidence has no effect.
     #[cfg(feature = "openpgp")]
     pub async fn submit_external_revocation(
         &self,
@@ -578,17 +781,35 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         document: Vec<u8>,
     ) -> Result<()> {
         let mut tx = self.begin_kt().await?;
-        self.require_external_binding(principal, id).await?;
+        let (binding, _) = self.external_binding_for_evidence(principal, id).await?;
         let watch: Watch = self
             .db
             .read(key("monitor", &(principal, id))?)
             .await?
             .ok_or_else(missing)?;
+        let certificate = self.watched_certificate(principal, id).await?;
         let revocation = self
             .compute
-            .submit(move || verify_external_revocation(&watch.registration.key, &document))?
+            .submit(move || {
+                revocation_evidence(&watch.registration.key, certificate.as_ref(), &document)
+            })?
             .await??
             .ok_or_else(denied)?;
+        if revocation
+            .compromised_since
+            .is_some_and(|t| t > self.clock.now())
+        {
+            return Err(denied());
+        }
+        // Evidence for a binding that is already revoked is genuine and is accepted, but it is
+        // journaled only when it adds a restrictive fact; a repeat or a later point adds nothing.
+        if binding.revoked_at.is_some()
+            && !self
+                .narrows_compromise(&binding, revocation.compromised_since)
+                .await?
+        {
+            return Ok(());
+        }
         self.record_external_revocation(principal, id, revocation, &mut tx)
             .await?;
         self.commit_kt(tx).await
@@ -602,7 +823,10 @@ pub struct ExternalRevocation {
     pub compromised_since: Option<Timestamp>,
 }
 
-/// Uses rPGP's cryptographic revocation checks, not a text marker or an HTTP status.
+/// Uses rPGP's cryptographic revocation checks, not a text marker or an HTTP status. The
+/// document is a certificate that carries its own revocation: a valid revocation of the primary
+/// key revokes any key bound under it, whether or not the document repeats the bound subkey;
+/// a subkey revocation counts only for exactly the bound subkey.
 #[cfg(feature = "openpgp")]
 pub fn verify_external_revocation(
     material: &KeyMaterial,
@@ -637,12 +861,12 @@ pub fn verify_external_revocation(
             s.typ() == Some(SignatureType::KeyRevocation) && s.verify_key(&cert.primary_key).is_ok()
         })
         .collect();
-    if fingerprint != primary {
-        let sub = cert
+    if fingerprint != primary
+        && let Some(sub) = cert
             .public_subkeys
             .iter()
             .find(|s| s.key.fingerprint().as_bytes() == fingerprint)
-            .ok_or_else(denied)?;
+    {
         signatures.extend(sub.signatures.iter().filter(|s| {
             s.typ() == Some(SignatureType::SubkeyRevocation)
                 && s.verify_subkey_binding(&cert.primary_key, &sub.key).is_ok()
@@ -657,6 +881,40 @@ pub fn verify_external_revocation(
         .filter_map(|s| s.created())
         .map(|t| Timestamp::from_millis(u64::from(t.as_secs()) * 1000))
         .min();
+    Ok(Some(ExternalRevocation {
+        document_digest: rtk_crypto::sha256(document),
+        compromised_since,
+    }))
+}
+
+/// Revocation evidence in either published form: a certificate that carries it, or the
+/// standalone revocation signature GnuPG emits, verified by the crypto owner against the
+/// certificate the binding was registered with. A standalone signature without that certificate
+/// cannot be judged and is refused.
+#[cfg(feature = "openpgp")]
+fn revocation_evidence(
+    material: &KeyMaterial,
+    certificate: Option<&rtk_crypto::OpenPgpCert>,
+    document: &[u8],
+) -> Result<Option<ExternalRevocation>> {
+    match verify_external_revocation(material, document) {
+        Err(Error::Refused(Outcome::Malformed)) => {}
+        decided => return decided,
+    }
+    let (KeyMaterial::OpenPgp { fingerprint, .. }, Some(certificate)) = (material, certificate)
+    else {
+        return Err(Error::Refused(Outcome::Malformed));
+    };
+    let text = std::str::from_utf8(document).map_err(|_| Error::Refused(Outcome::Malformed))?;
+    let compromised_since = certificate
+        .verify_revocation(fingerprint, text)?
+        .map(|created| -> Result<Timestamp> {
+            let since = created
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| Error::Refused(Outcome::Malformed))?;
+            Ok(Timestamp::from_millis(since.as_millis() as u64))
+        })
+        .transpose()?;
     Ok(Some(ExternalRevocation {
         document_digest: rtk_crypto::sha256(document),
         compromised_since,

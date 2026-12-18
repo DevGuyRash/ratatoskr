@@ -110,7 +110,7 @@ mod implementation {
     struct Binding {
         endpoint: rtk_sdk::Endpoint,
         peer: crate::custody::CustodianPeer,
-        state: PathBuf,
+        policy_keys: Arc<rtk_crypto::FileKeyStore>,
         record: crate::secret_state::Record,
         /// The mounted clauses: the mount's own, or every allowed operation of a typed mount's
         /// adapter. A request names one of them.
@@ -154,20 +154,9 @@ mod implementation {
             model_reservation: Option<rtk_custodian::ModelReservation>,
         ) -> Result<UseCall> {
             let clause = self.clause(use_name)?;
-            if self
-                .endpoint
-                .secret_is_revoked(self.record.policy.handle)
-                .await
-                .map_err(domain)?
-            {
-                return Err(Error::refused(
-                    Outcome::SecretUseDenied { reason: None },
-                    "secret revoked",
-                ));
-            }
             let state = self
                 .endpoint
-                .secret_gate_state(self.record.space, "secret:use".into())
+                .secret_use_state(self.record.space, self.record.policy.handle)
                 .await
                 .map_err(domain)?;
             let mut nonce = [0; 32];
@@ -200,7 +189,7 @@ mod implementation {
             )
             .map_err(domain)?;
             let token = crate::secret_state::credential(
-                &self.state,
+                &self.policy_keys,
                 &self.record,
                 self.key.verifying_key().to_bytes(),
                 self.endpoint.now(),
@@ -347,7 +336,7 @@ mod implementation {
                 // order decide; a lost race shows only in the custodian's replay.
                 let held = self
                     .endpoint
-                    .space_info(self.record.space)
+                    .space_position(self.record.space)
                     .await
                     .map_err(domain)?
                     .cursor;
@@ -395,7 +384,7 @@ mod implementation {
             };
             rtk_env::failpoint!("secret.reserve.publish").map_err(|_| unreachable())?;
             let space = self.record.space;
-            let info = self.endpoint.space_info(space).await.map_err(domain)?;
+            let position = self.endpoint.space_position(space).await.map_err(domain)?;
             let value = rtk_codec::to_vec(proposal).map_err(domain)?;
             let intent =
                 rtk_proto::tagged_digest("ratatoskr.secret.spend-reservation/1", &(space, &value))
@@ -410,7 +399,7 @@ mod implementation {
                 .send_idempotent(
                     rtk_sdk::Compose::new(
                         space,
-                        info.main_thread,
+                        position.main_thread,
                         rtk_proto::Payload::State(rtk_proto::RegisterWrite {
                             register: rtk_secrets::sealed_register::register_name(
                                 self.record.policy.handle,
@@ -428,7 +417,7 @@ mod implementation {
                 Ok(seq) => Ok(seq),
                 Err(error) if error.outcome() == Outcome::CasConflict => Ok(self
                     .endpoint
-                    .space_info(space)
+                    .space_position(space)
                     .await
                     .map_err(domain)?
                     .cursor),
@@ -810,12 +799,6 @@ mod implementation {
                 .refresh_authority()
                 .await
                 .map_err(|error| Error::refused(error.outcome(), "secret use authority refresh"))?;
-            binding
-                .endpoint
-                .secret_gate_state(binding.record.space, "secret:use".into())
-                .await
-                .and_then(|state| state.require())
-                .map_err(|error| Error::refused(error.outcome(), "secret use authority"))?;
             let call = binding
                 .call(
                     random_id(),
@@ -881,9 +864,9 @@ mod implementation {
             .and_then(|state| state.require())
             .map_err(|error| Error::refused(error.outcome(), "secret effect authority"))?;
         let id = random_id();
-        let info = binding
+        let position = binding
             .endpoint
-            .space_info(binding.record.space)
+            .space_position(binding.record.space)
             .await
             .map_err(domain)?;
         let deadline = binding
@@ -905,7 +888,7 @@ mod implementation {
             .request_with_id(
                 RequestSpec {
                     space: binding.record.space,
-                    thread: info.main_thread,
+                    thread: position.main_thread,
                     op: "secret.use".into(),
                     args: content,
                     capability,
@@ -1019,6 +1002,7 @@ mod implementation {
         };
         let (clauses, origin, parameters) = mount_clauses(&record.policy, &mount.destination)?;
         let pass_through = |clause: &&UseClause| clause.class == UseClass::Mediated(MraClass::Mra4);
+        let policy_keys = endpoint.policy_keys(false).await?;
         if clauses
             .iter()
             .any(|clause| !pass_through(&clause) && clause.class != UseClass::Veiled)
@@ -1137,7 +1121,7 @@ mod implementation {
         let run_id = random_id();
         let result = async {
             peer.accept_in_cell(payload, AcceptFacts { creator_root: record.creator.root, space: record.space, sequencer: Some(endpoint.endpoint().secret_sequencer_key()), twin_of: None, origin: crate::ops::secret::creation_origin(&record)?, relay_signers: Vec::new(), activation: None }, cell).await?;
-            let binding = Binding { endpoint: endpoint.endpoint().clone(), peer: peer.clone(), state: context.state_dir.clone(), record, clauses, key, attestation, parameters, enforcement: report.x.class, budget };
+            let binding = Binding { endpoint: endpoint.endpoint().clone(), peer: peer.clone(), policy_keys, record, clauses, key, attestation, parameters, enforcement: report.x.class, budget };
             // D4: each mounted pass-through clause's grant is recorded before any use.
             for clause in binding.clauses.iter().filter(pass_through) {
                 let grant_call = binding.call(random_id(), UseEffect::Internal, &clause.name, None, None, None).await?;

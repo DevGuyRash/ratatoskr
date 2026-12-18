@@ -345,6 +345,10 @@ async fn own_request_acceptance_updates_the_projection_in_the_acceptance_transac
     policy.roles.get_mut("owner").unwrap().extend([
         rtk_policy::Right::new("secret:create").unwrap(),
         rtk_policy::Right::new("secret:use").unwrap(),
+        rtk_policy::Right::new("declassify").unwrap(),
+        rtk_policy::Right::new("link:create:L0").unwrap(),
+        rtk_policy::Right::new("link:create:L1").unwrap(),
+        rtk_policy::Right::new("link:create:L2").unwrap(),
     ]);
     let notice = rtk_broker::wire::Notice::Policy(Box::new(policy));
     let annotation = rtk_proto::Signed::sign(
@@ -462,6 +466,15 @@ async fn own_request_acceptance_updates_the_projection_in_the_acceptance_transac
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_source_burn_invalidates_an_offline_summary_before_any_send() {
+    burned_summaries(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_burn_withholds_the_prepared_suffix_then_relinks_unaffected_text() {
+    burned_summaries(true).await;
+}
+
+async fn burned_summaries(prepared: bool) {
     let pki = system_pki();
     let broker = pki.sqlite_broker();
     let mut member = Member::enroll(&pki, 1900, PrincipalKind::Human).await;
@@ -499,12 +512,44 @@ async fn a_source_burn_invalidates_an_offline_summary_before_any_send() {
         member.endpoint.outbox_status(draft).await.unwrap(),
         rtk_sdk::OutboxStatus::Queued
     );
+    let second = member
+        .endpoint
+        .summarize(space, thread, vec![source], "second summary".into())
+        .await
+        .unwrap();
+    let unaffected = member
+        .endpoint
+        .send_text(space, thread, "survives".into())
+        .await
+        .unwrap();
+    if prepared {
+        let before: Vec<_> = common::exported_messages(&member, space)
+            .await
+            .into_iter()
+            .map(|msg| rtk_sdk::OutboxId(msg.header.statement.idempotency_key.0))
+            .collect();
+        assert_eq!(before, vec![draft, second, unaffected]);
+    }
     member.endpoint.burn_local(source).await.unwrap();
     member.reopen(&pki).await;
-    assert_eq!(
-        member.endpoint.outbox_status(draft).await.unwrap(),
-        rtk_sdk::OutboxStatus::Failed(Outcome::TargetBurned)
+    if prepared {
+        let after = common::exported_messages(&member, space).await;
+        assert!(after.is_empty(), "old suffix must not leave the endpoint");
+    }
+    for id in [draft, second] {
+        assert_eq!(
+            member.endpoint.outbox_status(id).await.unwrap(),
+            rtk_sdk::OutboxStatus::Failed(Outcome::TargetBurned)
+        );
+    }
+    let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    client.wait_accepted(unaffected, WAIT).await.unwrap();
+    let message = member.endpoint.sent_ref(unaffected).await.unwrap();
+    assert!(
+        matches!(member.endpoint.visible_message(message).await.unwrap().payload,rtk_proto::Payload::Text(t) if t.text=="survives")
     );
+    client.close().await;
     assert!(
         !member
             .snapshot()
@@ -817,10 +862,8 @@ async fn pause_dispatch_allows_running_tools_and_blocks_new_claims_while_stop_bl
         .andon(
             space,
             rtk_sdk::AndonScope::Space,
-            rtk_sdk::Andon {
-                pause_dispatch: true,
-                stop_execution: false,
-            },
+            rtk_proto::AndonControl::PauseDispatch,
+            true,
         )
         .await
         .unwrap();
@@ -853,10 +896,8 @@ async fn pause_dispatch_allows_running_tools_and_blocks_new_claims_while_stop_bl
         .andon(
             space,
             rtk_sdk::AndonScope::Space,
-            rtk_sdk::Andon {
-                pause_dispatch: true,
-                stop_execution: true,
-            },
+            rtk_proto::AndonControl::StopExecution,
+            true,
         )
         .await
         .unwrap();

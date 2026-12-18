@@ -113,15 +113,20 @@ pub struct ThreadView {
     pub title: String,
 }
 
-/// Open or create a direct space, optionally replacing a bridged conversation without copying history.
+/// A direct target, or a source whose authenticated pair lock determines the peer (§6.11).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct DmRequest {
-    #[serde(default)]
-    pub new: bool,
-    pub target: PrincipalTarget,
-    #[schemars(with = "Option<Via<SpaceId>>")]
-    pub from_bridged: Option<SpaceId>,
+#[serde(untagged, deny_unknown_fields)]
+#[schemars(extend("type" = "object"))]
+pub enum DmRequest {
+    Direct {
+        target: PrincipalTarget,
+        #[serde(default)]
+        new: bool,
+    },
+    FromBridged {
+        #[schemars(with = "Via<SpaceId>")]
+        from_bridged: SpaceId,
+    },
 }
 
 /// Plaintext attachment for endpoint encryption. The caller reads files and uploads bytes.
@@ -488,6 +493,28 @@ pub struct NoticeRequest {
     pub notice: rtk_proto::NoticePayload,
 }
 
+/// Set a reminder on this device (§6.10). It fires here only, with no failover.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReminderSetRequest {
+    #[schemars(with = "Via<Timestamp>")]
+    pub at: Timestamp,
+    pub note: String,
+}
+
+/// A reminder this device holds: when it is due, and once it fired, when and whether late
+/// (it came due while the device was not running, or fired over a minute after it was due).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ReminderView {
+    pub reminder: ReminderId,
+    #[schemars(with = "Via<Timestamp>")]
+    pub at: Timestamp,
+    pub note: String,
+    #[schemars(with = "Option<Via<Timestamp>>")]
+    pub fired_at: Option<Timestamp>,
+    pub late: bool,
+}
+
 /// Scoped pause/resume/force-close control interpreted by the domain evaluator.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -601,6 +628,25 @@ pub struct LocatorResolveRequest {
         description = "Canonical RCE artifact: Locator. Signatures and authority are verified by the executor."
     )]
     pub locator: Rce<rtk_proto::Locator>,
+}
+
+/// Where a locator opens at the holder's endpoint (§6.12): a message in place (an edited one at
+/// its latest version, with `edited` naming the located original), a thread, or a space. Private,
+/// unknown and burned targets are typed refusals, never a result.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum LocatorView {
+    Message {
+        message: Box<MessageView>,
+        #[schemars(with = "Option<Via<MessageRef>>")]
+        edited: Option<MessageRef>,
+    },
+    Thread {
+        thread: ThreadView,
+    },
+    Space {
+        space: SpaceView,
+    },
 }
 
 /// Export bundles as caller-owned staged bytes; callers write files or render QR parts.

@@ -1,18 +1,77 @@
 # rtk command surface
 
-The CLI translates commands into the `rtk-api` catalogue and checks local Unix peer credentials before sending the per-client bearer. `RTK_SERVER_UID` selects a provisioned service identity; an invalid value fails closed. An owned `--start-daemon` child is authenticated as the current account and reaped on normal completion, SIGINT or SIGTERM, including cancellation during startup.
+The CLI translates commands into the `rtk-api` catalogue and uses the local Unix socket or Windows named pipe. On Unix, `RTK_SERVER_UID` selects a provisioned service identity for peer checks before the per-client bearer is sent. An invalid value fails closed. An owned `--start-daemon` child is authenticated as the current account and reaped on normal completion, SIGINT or SIGTERM, including cancellation during startup.
 
 `rtk open <url>` and `rtk link open <url>` fetch and decrypt L1/L2 boxes locally (PRD §13.4 and spec 11, LINK-13.4-RTK-OPEN). The fragment retains the age identity and final-origin pin on the client. `rtk-links::client::fetch_box` fetches the public target, preserves the fragment through a shortener, and refuses an unpinned redirect. `--redeem` explicitly selects POST for a once-mode box. L2 factors come from `--passphrase-file <path>` or `--passphrase-stdin`; terminal input has echo disabled, and neither factor enters an HTTP request. Age decryption, work-factor checks, KT freshness evaluation and provenance verification run on the bounded `rtk-crypto::ComputePool`.
 
-The installer or operator supplies `<state-dir>/kt-trust.rce`, a canonical RCE struct with `origin: String` (the C2SP log origin), `log_key: rtk_kt::TransparencyPublicKey`, `vrf: rtk_kt::VrfPublicKey`, and `witnesses: rtk_kt::WitnessPolicy`. `RTK_KT_TRUST` can select an explicitly provisioned file. These are pinned public trust inputs, delivered independently of the link server; witness keys and signed independence declarations follow PRD §7.6 and spec 05 E-7.6-5. The optional `<state-dir>/remote-broker.rce` uses the daemon's existing `rtkd_core::endpoint::RemoteBrokerProvision` format to supply the exact broker origin, private CA and internal-address grant. The native opener uses `rtk-net` for every outbound connection.
+Run `rtk --state-dir <state-dir> install --kt-trust <operator.rce>` to install public pins locally from an independently authenticated operator distribution. This mode performs no network requests or service installation. It checks declaration signatures and quorum independence, accepts an identical reinstall and refuses replacement with different pins. The operator authenticates the bundle itself before installation. The installed file is `<state-dir>/kt-trust.rce`, a canonical RCE struct with `origin: String` (the C2SP log origin), `log_key: rtk_kt::TransparencyPublicKey`, `vrf: rtk_kt::VrfPublicKey`, and `witnesses: rtk_kt::WitnessPolicy`. `RTK_KT_TRUST` can select an explicitly provisioned file. These are pinned public trust inputs, delivered independently of the link server; witness keys and signed independence declarations follow PRD §7.6 and spec 05 E-7.6-5. The optional `<state-dir>/remote-broker.rce` uses the daemon's existing `rtkd_core::endpoint::RemoteBrokerProvision` format to supply the exact broker origin, private CA and internal-address grant. The native opener uses `rtk-net` for every outbound connection.
 
 When `remote-broker.rce` is present, native box opening currently accepts only that provisioned origin and uses its private CA for every hop. A shortener must chain to that CA too; a shortener with a public CA cannot be combined with this private deployment. Use the original pinned link in that case. A state directory without remote provisioning uses public roots. This restriction fails closed with `policy-denied` for a different pinned origin; per-origin trust selection for mixed public/private hops remains an `rtk-net` integration dependency (PRD §§13.4 and 13.7).
 
-`rtk open <locator>` accepts the SDK's native `ratatoskr:loc/…` and web `https://<home-broker>/r#…` forms and sends the opaque locator to the authenticated local daemon for resolution (PRD §6.12). Message locators return the visible message; unknown and invisible targets retain the uniform `not-visible` refusal, and a locally held burn tombstone retains `target-burned`. The current local API returns `target-mismatch` for thread and space locators because its result type only represents messages; extending that API is recorded in `docs/FOLLOWUPS.md`. Locators use local membership state and do not need a link-box KT trust file.
+`rtk open <locator>` accepts the SDK's native `ratatoskr:loc/…` and web `https://<home-broker>/r#…` forms and sends the opaque locator to the authenticated local daemon for resolution (PRD §6.12). The `cli.json.locator.resolve/3` result identifies its target with `kind`. A message opens at its latest visible version, with `edited` naming the original when superseded. A thread opens with its title and parent space, and a space opens with its current metadata. Unknown and invisible targets receive the same `not-visible` response. A local tombstone returns `target-burned`. Locators use local membership state and do not need a link-box KT trust file.
 
 After decryption exposes only creator/device hints, the opener posts canonical RCE `LookupIdentifier::Principal` to `/v1/kt/lookup` and reads the signed note at `/v1/kt/checkpoint` on the pinned origin. It evaluates actual witness cosignatures against the provisioned policy, then calls `UnverifiedBox::verify_online`. Missing trust inputs or a stale/non-quorate head fail closed with `policy-input-stale` (PRD §4.11); no plaintext is released before authenticated provenance. A valid signature binds the link ID, creator, device, time, source label, level and content digest.
 
 Human output writes the verified content. Native JSON output identifies `cli.json.native-link-box/1` and the existing `link.l1` or `link.l2` capability. Its completed reply contains `content` as an array of byte values and `provenance` as the signed `rtk-links::linkbox::Provenance` record. This schema preserves opaque box content and its authenticated provenance. Typed refusals retain the catalogue operation's reported envelope and canonical exit code.
+
+## Enrolling a headless agent
+
+Follow the [operator and device setup](../rtkd-core/README.md#headless-enrollment) before opening a fresh agent state directory. Run `rtk enroll` or `rtk enroll --device-code` and show the code, principal, device and public ticket to the human approver. On a separate trusted human device use `rtk enroll --approve-device-code TICKET --args @approval.json`. On the agent use `rtk enroll --poll-device-code TICKET` with the public `pending_device_code.ticket` value. The CLI binds the workspace only when it receives the installed credential.
+
+## Working with the local API
+
+Set `space` to the space ID returned by `rtk up`. Run `rtk thread list --args "{\"space\":\"$space\",\"limit\":10}"` to find threads, or `rtk message search --args '{"query":"handoff","page":{"limit":10}}'` to search local history. Grouped commands such as `rtk request submit`, `rtk handling report`, `rtk inbox watch` and `rtk consent publish-derivatives` accept the same JSON argument objects as the local API. Pass `--args @file.json` to read one from a file. Use `--help` on a command group to see its actions. An action still needs the caller's authority and a configured service.
+
+For a local installation without a running daemon, pass the same `--state-dir` to `rtk up` and each subsequent `rtk --start-daemon` command. Ordinary local sends wait for the embedded broker's acknowledgment before that command exits. The `durably-queued` outcome means the endpoint has saved the message and its delivery remains pending. Retry with the original idempotency key.
+
+## Finding a space
+
+Run `rtk directory search --args '{"query":"project","page":{"limit":10}}'` to search published space cards. Unlisted spaces require the exact space ID. The CLI prints the host visibility warning before the first direct fetch. A configured oblivious relay keeps the request on the relayed path.
+
+## Webhook inventory
+
+Run `rtk webhook list --args '{"limit":10}'` to list declarations visible to this endpoint. Supply `space` to restrict the page or `cursor` to continue from the returned `next_cursor`. Use `rtk webhook get --args "{\"registration\":\"$registration\"}"` for a single registration. Only the registrant sees the full sink and outcome lookup URLs. The daemon checks the authority journal for removals, so a populated page needs a broker connection.
+
+### Receive encrypted member deliveries
+
+On an authenticated endpoint, set `space` to a space you belong to and `sink` to a controlled HTTPS receiver. This Bash example uses `jq` to encode the values. The receiver must understand Ratatoskr member frames.
+
+```sh
+args=$(jq -nc --arg space "$space" --arg sink "$sink" '{space:$space,kind:"member-delivery",sink_url:$sink,scope:"notify",stance:{class:"e3-at-most-once"},signing:"ed25519"}')
+rtk --json webhook register --args "$args"
+```
+
+Keep the returned `registration` ID. Serve the returned `challenge.token` at `challenge.url` on the same origin, then set the shell variable `registration` to the ID and run the following.
+
+```sh
+ref=$(jq -nc --arg registration "$registration" '{registration:$registration}')
+rtk --json webhook verify --args "$ref"
+rtk --json webhook get --args "$ref"
+```
+
+Check that the state is verified. Registration alone leaves delivery pending. Run `rtk --json webhook remove --args "$ref"` to retire it. Expired or revoked registrations appear as removed. This profile carries encrypted member frames. Other registration kinds, rotation and redrive still return `target-unavailable` without their service.
+
+## Requesting admission
+
+With a running daemon and a provisioned broker, use the space ID you received to request admission. The endpoint needs current verified identity information for the card signer.
+
+```sh
+rtk join --args "{\"space\":\"$space\",\"note\":\"Requesting access\"}"
+```
+
+The daemon seals the request to the space's admission key. A Listed space publishes its card in the directory. An Unlisted space makes the key available through an exact space lookup. After a change to the invite or admission holders, keep their daemons connected so they can exchange receiving keys and rotate the shared key. During rotation, the card can be unavailable.
+
+## Offline bundles
+
+Use `rtk bundle export --space "$space" --output-dir trip` to write the signed bundle files in transport order. The directory must be new. The client creates it privately and writes numbered files beginning with `000001.rtk`. Use `--after N` to start after a sequence number, `--include-outbox` to include prepared offline sends, or `--qr` to write encoded QR parts. The files contain ciphertext and visible transport metadata. Keep them private.
+
+Run `rtk bundle import --file trip/*.rtk` on the receiving endpoint. It verifies the manifest, reports each refusal and resumes from durable progress on a repeated import. A connected endpoint can carry the original device's signed sends to its sequencer. An offline importer can retry those items after reconnecting. A legacy outbound item without a signature covering the entire send is refused. The original `--args` interface still accepts staged transfer IDs for import and returns them for export without `--output-dir`.
+
+## Claims and reminders
+
+Use `rtk claim --args @claim.json`, `rtk claim renew --args @claim.json` and `rtk claim release --args @claim.json` with the request's space, request ID, fencing generation and lease in milliseconds. The default broker ceiling is ten minutes. The sequencer measures the lease from acceptance and refuses longer leases. Renewing preserves the later of the current expiry and the requested deadline. A generation that has already expired cannot be renewed.
+
+Use `rtk reminder set --args '{"at":1893456000000,"note":"check the handoff"}'` to schedule a note on this endpoint. The due time is Unix time in milliseconds. Run `rtk reminder list --args '{"limit":20}'` to see pending notes and the last seven days of firings. A running daemon fires reminders locally. A note due while the daemon is stopped fires on its next start with `late` set. Other devices never take it over.
 
 State watches emit each validated SSE response immediately. `--timeout-seconds` bounds connection setup and idle reads; it does not bound the entire watch lifetime. The CLI emits any terminal transport error after the responses already received and retains the canonical exit code. MCP stdio streams send standard `notifications/progress` messages when the caller supplies `_meta.progressToken`, and return a bounded batch of observed responses plus the terminal typed outcome when their 60-second call budget expires.
 

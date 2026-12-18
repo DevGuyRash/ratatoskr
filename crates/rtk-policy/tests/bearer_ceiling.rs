@@ -1,4 +1,4 @@
-use biscuit_auth::{Biscuit, KeyPair, PrivateKey, builder::Algorithm};
+use biscuit_auth::{Biscuit, PrivateKey, builder::Algorithm};
 use rtk_crypto::SeededRng;
 use rtk_policy::*;
 use rtk_types::{DurationMs, E3Stance, EffectClass, OpClass, Timestamp};
@@ -22,13 +22,13 @@ fn bearer_ceiling_covers_registry_classes_at_mint_and_verification() {
         )
         .unwrap();
     let issuer = CapabilityIssuer::from_bytes(&[1; 32]);
-    let key = KeyPair::from(&PrivateKey::from_bytes(&[1; 32], Algorithm::Ed25519).unwrap());
-    let holder: [u8; 32] =
-        KeyPair::from(&PrivateKey::from_bytes(&[2; 32], Algorithm::Ed25519).unwrap())
-            .public()
-            .to_bytes()
-            .try_into()
-            .unwrap();
+    let key = PrivateKey::from_bytes(&[1; 32], Algorithm::Ed25519).unwrap();
+    let holder: [u8; 32] = PrivateKey::from_bytes(&[2; 32], Algorithm::Ed25519)
+        .unwrap()
+        .public()
+        .to_bytes()
+        .try_into()
+        .unwrap();
     let holder_hex: String = holder.iter().map(|b| format!("{b:02x}")).collect();
     for class in [BearerClass::Link, BearerClass::Gateway] {
         for (right, op) in [
@@ -77,7 +77,11 @@ fn bearer_ceiling_covers_registry_classes_at_mint_and_verification() {
             let raw = Biscuit::builder()
                 .code(source)
                 .unwrap()
-                .build_with_rng(&key, Default::default(), &mut SeededRng::from_u64(2))
+                .build_with_key_pair(
+                    &key,
+                    Default::default(),
+                    &PrivateKey::from_bytes(&[3; 32], Algorithm::Ed25519).unwrap(),
+                )
                 .unwrap();
             let token = CapabilityToken::from_bytes(raw.to_vec().unwrap()).unwrap();
             assert!(

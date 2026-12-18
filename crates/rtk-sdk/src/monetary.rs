@@ -14,6 +14,9 @@ const RETIRED: &str = "monetary-reservation-retired";
 const STARTED: &str = "monetary-provider-started";
 fn load(ctx: &Ctx<'_>, id: BudgetId) -> Result<BudgetLedger> {
     let mut ledger: BudgetLedger = ctx.tx.get(LEDGER, &id.0)?.ok_or(Outcome::NotFound)?;
+    if ledger.id() != id {
+        return Err(crate::store::corrupt("monetary ledger id"));
+    }
     if ledger.reservations().next().is_some() {
         // Normalize the earlier monolithic row once, retaining every charge and binding.
         store(ctx, &mut ledger)?;
@@ -418,8 +421,9 @@ impl Endpoint {
     /// After a proxy crash, reservations remain charged at the maximum until direct usage reports reconcile them (§14.3).
     pub async fn recover_monetary_budgets(&self) -> Result<()> {
         self.run_changed(move |ctx| {
-            for (_, header) in ctx.tx.scan::<BudgetLedger>(LEDGER, &[])? {
-                let mut ledger = load(ctx, header.id())?;
+            ctx.recover_records(LEDGER, |ctx, key| {
+                let id = BudgetId(crate::store::exact(key, "monetary ledger key")?);
+                let mut ledger = load(ctx, id)?;
                 let reserved: Vec<_> = ledger
                     .reservations()
                     .filter(|r| r.state == rtk_delivery::ReservationState::Reserved)
@@ -428,9 +432,8 @@ impl Endpoint {
                 for id in reserved {
                     ledger.settle_ambiguous(id)?;
                 }
-                store(ctx, &mut ledger)?;
-            }
-            Ok(())
+                store(ctx, &mut ledger)
+            })
         })
         .await
     }

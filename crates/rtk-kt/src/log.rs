@@ -64,10 +64,27 @@ pub struct KtEntry {
     pub attributes: Vec<KtAttribute>,
 }
 
+impl KtEntry {
+    /// An ambiguous or missing enrollment confirmation cannot establish first admission.
+    pub fn sponsored_admission(&self) -> Option<&rtk_proto::Signed<rtk_proto::SponsoredAdmission>> {
+        let mut proofs = self
+            .attributes
+            .iter()
+            .filter_map(|attribute| match attribute {
+                KtAttribute::SponsoredAdmission(proof) => Some(proof.as_ref()),
+                _ => None,
+            });
+        let proof = proofs.next()?;
+        proofs.next().is_none().then_some(proof)
+    }
+}
+
 /// Attributes carried by a KT principal entry.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum KtAttribute {
+    /// The authority authenticated the first certificate's external admitting device (§4.2).
+    SponsoredAdmission(Box<rtk_proto::Signed<rtk_proto::SponsoredAdmission>>),
     /// A handle binding, live or retired.
     Handle(HandleBinding),
     /// An external key's role binding.

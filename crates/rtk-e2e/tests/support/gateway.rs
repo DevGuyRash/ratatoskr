@@ -5,7 +5,7 @@ use super::{
     support::{self, Daemon, completed},
 };
 use rtk_api::{dto::Reply, dto::*, ops};
-use rtk_crypto::{KeyClass, KeyStore, SeededRng, SigningKey};
+use rtk_crypto::{KeyClass, SigningKey};
 use rtk_gateway::{
     Declaration,
     launch::{GatewayConfig, TrustConfig},
@@ -16,25 +16,10 @@ use rtk_types::{DelegateClass, DeviceId, DurationMs, KeyCustody, PrincipalId};
 use std::os::unix::fs::PermissionsExt;
 
 async fn gateway_management(backend: Backend) {
+    support::binary("rtk-broker", "rtk-broker").await;
     support::binary("rtk-gateway", "rtk-gateway").await;
     let mut env = Env::new(backend).await.expect("PostgreSQL is required");
-    let mut pki = sdk::system_pki();
-    let mut signing_seed = zeroize::Zeroizing::new([0; 32]);
-    rtk_crypto::hkdf_sha256(
-        b"ratatoskr.broker.keys/1",
-        &env.seed,
-        b"ratatoskr.broker.signing",
-        &mut *signing_seed,
-    )
-    .unwrap();
-    pki.broker = SigningKey::generate(&mut SeededRng::from_seed(*signing_seed), KeyClass::Broker);
-    let anchor = rtk_broker::TrustAnchor {
-        org: pki.org,
-        root: pki.root.verifying_key(),
-        authorities: vec![pki.authority_cert.clone()],
-        namespace: None,
-        probationary: false,
-    };
+    let (pki, anchor) = super::broker_pki(&env);
     let operator: rtk_types::OperatingParty = "staging gateway operator".parse().unwrap();
     let member = sdk::Member::enroll_with_custody(
         &pki,
@@ -89,17 +74,6 @@ async fn gateway_management(backend: Backend) {
         )
         .await
         .unwrap();
-    let core_identity = Identity {
-        principal: member.principal,
-        device: member.device,
-        key: member
-            .keystore
-            .signing_key(rtk_sdk::DEVICE_KEY)
-            .unwrap()
-            .unwrap(),
-        certificate: identity.certificate.clone(),
-        credential: identity.credential.clone(),
-    };
     rtk_identity::verify_principal_credential(
         &identity.credential,
         &pki.authority_cert,
@@ -122,29 +96,16 @@ async fn gateway_management(backend: Backend) {
         entry.entry.devices,
         vec![identity.certificate.statement.clone()]
     );
-    let mut raw = Client::connect(address, &env.ca, &core_identity).await;
-    let frame = raw
-        .call(&rtk_broker::wire::SpaceCreate {
-            space,
-            epoch: 0,
-            policy: rtk_broker::SpacePolicy::new_private(member.principal),
-        })
-        .await;
-    assert!(
-        !frame.is::<rtk_proto::Refused>(),
-        "{:?}",
-        frame.open::<rtk_proto::Refused>()
-    );
-    raw.close().await;
-    let client = BrokerClient::start_gateway(
+    let client = BrokerClient::start_bootstrap(
         member.endpoint.clone(),
-        rtk_sdk::WssConnector::new(
+        super::pki::connector(
             sdk::loopback_network(&env.ca, pki.clock.clone(), &[address.port()]),
-            rtk_net::Destination::parse(&format!("wss://{address}/v1/ws")).unwrap(),
-            rtk_net::Limits::default(),
+            address,
         ),
     );
     client.connected(WAIT).await.unwrap();
+    member.endpoint.publish_space(&client, space).await.unwrap();
+    client.flush();
     let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
     let consent = member
         .endpoint

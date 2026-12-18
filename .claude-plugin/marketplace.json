@@ -1,0 +1,14 @@
+{
+  "name": "ratatoskr-tools",
+  "owner": {
+    "name": "Ratatoskr contributors"
+  },
+  "plugins": [
+    {
+      "name": "ratatoskr",
+      "source": "./plugins/ratatoskr",
+      "description": "Read your Ratatoskr inbox, send messages and acknowledge deliveries through a local encrypted endpoint."
+    }
+  ],
+  "description": "Local MCP server and inbox skill for Ratatoskr endpoints."
+}

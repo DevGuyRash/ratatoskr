@@ -921,3 +921,30 @@ fn complete_independence_facts_exclude_hosts_authorities_and_custodians() {
         2
     );
 }
+
+#[test]
+fn installed_witness_pins_require_unique_keys_names_and_an_independent_quorum() {
+    let policy = |other| {
+        WitnessPolicy::new(
+            2,
+            vec![witness("first", 1, "one", "a"), other],
+            host_statement(),
+        )
+        .unwrap()
+    };
+    policy(witness("second", 2, "two", "b"))
+        .validate_pins()
+        .unwrap();
+    for other in [
+        witness("first", 2, "two", "b"),
+        witness("second", 1, "two", "b"),
+        witness("second", 2, "one", "b"),
+        witness("second", 2, "two", "a"),
+        witness("second", 2, "host", "b"),
+    ] {
+        assert!(matches!(
+            policy(other).validate_pins(),
+            Err(KtError::WitnessListInvalid)
+        ));
+    }
+}

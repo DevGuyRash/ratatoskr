@@ -31,6 +31,32 @@ use crate::wire::AuthorityAck;
 /// A boxed future the seams return.
 pub type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// The supervised org authority serves only pre-admission device-code frames (§4.2).
+pub trait DeviceCodeService: Send + Sync {
+    /// Check standing with the issuing authority, including after broker restarts.
+    fn active(
+        &self,
+        principal: rtk_types::PrincipalId,
+        device: DeviceId,
+    ) -> Pending<'_, BrokerResult<bool>>;
+    fn exchange(
+        &self,
+        address: std::net::IpAddr,
+        body: Bytes,
+    ) -> Pending<'_, BrokerResult<DeviceCodeReply>>;
+}
+
+/// Only an approved poll has an admission to publish. The authority supplies the
+/// current entry independently of the requesting device.
+pub struct DeviceCodeReply {
+    pub body: zeroize::Zeroizing<Vec<u8>>,
+    pub admission: Option<(
+        rtk_identity::IdentityAuthorityKeyCertificate,
+        rtk_types::DeviceId,
+        rtk_kt::KtEntry,
+    )>,
+}
+
 /// The secret owner/custodian's authority check (§7.11, §18.6). The broker cannot infer
 /// entitlement from a public principal credential: secret ownership and policy are sealed.
 /// The assembler supplies the service that holds that policy. Absence or failure denies.
@@ -292,8 +318,28 @@ pub struct LinkRequest {
     pub accept: Option<String>,
     /// The body of a `POST` (a redeemer's fresh public key, a deposit's ciphertext).
     pub body: Bytes,
+    /// The `Authorization` header, if any: a drop-box deposit's descriptor credential travels
+    /// there and never in the URL (§13.4).
+    pub authorization: Option<String>,
+    /// The `x-rtk-request-id` header, if any: a poster names its deposit so that a retry of an
+    /// ambiguous `POST` is the same deposit.
+    pub idempotency_key: Option<String>,
+    /// The coarse class of the caller's address, which is all the broker records of it.
+    pub client: AddressClass,
     /// The authority journal: whether the link was revoked or expired, and ending it.
     pub authority: Authority,
+}
+
+/// The coarse address class the broker records for a link fetch (§13.8): enough for
+/// `rtk explain link` to say which kinds of network reached it, never an address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddressClass {
+    /// A public address.
+    Public,
+    /// A loopback, private or link-local address.
+    Private,
+    /// An oblivious relay forwarded the request, so no address is seen.
+    Oblivious,
 }
 
 /// A link's answer, served with `Referrer-Policy: no-referrer`, `X-Robots-Tag: noindex` and

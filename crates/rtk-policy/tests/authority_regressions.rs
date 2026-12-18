@@ -15,14 +15,13 @@ fn verified(
     right_name: &str,
     constraints: BTreeSet<Constraint>,
 ) -> TokenVerification {
-    let holder = biscuit_auth::KeyPair::from(
-        &biscuit_auth::PrivateKey::from_bytes(&[2; 32], biscuit_auth::builder::Algorithm::Ed25519)
-            .unwrap(),
-    )
-    .public()
-    .to_bytes()
-    .try_into()
-    .unwrap();
+    let holder =
+        biscuit_auth::PrivateKey::from_bytes(&[2; 32], biscuit_auth::builder::Algorithm::Ed25519)
+            .unwrap()
+            .public()
+            .to_bytes()
+            .try_into()
+            .unwrap();
     let issuer = CapabilityIssuer::from_bytes(&[1; 32]);
     let mut claims = CapabilityClaims::new(
         "issuer",

@@ -178,27 +178,32 @@ pub fn archive(
         return Err("release archive must be outside its staging directory".into());
     }
     let archive = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    // Windows also ships BSD tar, which lacks GNU tar's reproducibility flags.
+    let tar = std::env::var_os("TAR").unwrap_or_else(|| "tar".into());
     crate::supply::run(
-        Command::new("tar")
+        Command::new(&tar)
+            .env_remove("TAR_OPTIONS")
+            .current_dir(&staging)
+            .stdout(archive.reopen().map_err(|e| e.to_string())?)
             .args([
                 "--create",
+                "--format=gnu",
+                "--mode=u+rwX,go=rX",
                 "--sort=name",
                 "--mtime=@0",
                 "--owner=0",
                 "--group=0",
                 "--numeric-owner",
             ])
-            .arg("--file")
-            .arg(archive.path())
-            .arg("--directory")
-            .arg(&staging)
+            .arg("--file=-")
             .arg("."),
     )?;
     let entries = crate::supply::run(
-        Command::new("tar")
+        Command::new(&tar)
+            .env_remove("TAR_OPTIONS")
+            .stdin(archive.reopen().map_err(|e| e.to_string())?)
             .arg("--list")
-            .arg("--file")
-            .arg(archive.path()),
+            .arg("--file=-"),
     )?;
     let entries = String::from_utf8_lossy(&entries.stdout);
     for license in ["./LICENSE-APACHE", "./LICENSE-MIT"] {

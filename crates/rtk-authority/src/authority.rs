@@ -275,6 +275,7 @@ pub struct Authority<P, J, K> {
     pub(crate) kt_cache: Arc<std::sync::Mutex<Option<crate::transparency::CachedLog>>>,
     pub(crate) kt_guard: Arc<tokio::sync::Mutex<()>>,
     pub(crate) writer_guard: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) verifier_keys: Option<Arc<K>>,
     pub(crate) verifier_guard: tokio::sync::Mutex<()>,
 }
 impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, K> {
@@ -406,6 +407,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             config,
             configuration_signature,
             root,
+            verifier_keys: None,
             keys,
             authority_key,
             clock,
@@ -1003,12 +1005,37 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             record.reissued_from = Some(notice.old);
             record.high_risk_withheld_until = Some(notice.objection_until);
         }
+        let mut entry = crate::transparency::entry(&record);
+        let first = &result.certificate;
+        if let Admitter::Device(approver) = first.statement.admitted_by
+            && approver != first.statement.device
+        {
+            let signer = self.active_device(approver).await?;
+            let admission = self
+                .sign(rtk_proto::SponsoredAdmission::new(
+                    self.config.org,
+                    plan.kind,
+                    signer,
+                    result.credential.statement.issued_at,
+                    first,
+                )?)
+                .await?;
+            rtk_identity::DeviceSet::from_sponsored(
+                first.clone(),
+                &admission,
+                &self.config.authority,
+                &self.root,
+                self.clock.now(),
+                plan.kind,
+                plan.recovery_key,
+            )?;
+            entry
+                .attributes
+                .push(rtk_kt::KtAttribute::SponsoredAdmission(Box::new(admission)));
+        }
         self.stage_kt(
             tx,
-            vec![(
-                rtk_kt::LookupIdentifier::Principal(plan.principal),
-                crate::transparency::entry(&record),
-            )],
+            vec![(rtk_kt::LookupIdentifier::Principal(plan.principal), entry)],
         )
         .await?;
         tx.changes.push(self.db.change(pk, &record).await?);
@@ -1052,7 +1079,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         {
             return Err(denied());
         }
-        let set = self.device_set(&record)?.ok_or_else(denied)?;
+        let set = self.device_set(&record).await?.ok_or_else(denied)?;
         if set.principal() != principal {
             return Err(denied());
         }
@@ -1102,9 +1129,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             )));
         self.commit_kt(tx).await
     }
-    // The identity crate has no cross-principal first-admission constructor yet (M5).
-    // Reuse its chain validator for the first-admission forms it can represent.
-    pub(crate) fn device_set(
+    pub(crate) async fn device_set(
         &self,
         record: &PrincipalRecord,
     ) -> Result<Option<rtk_identity::DeviceSet>> {
@@ -1125,7 +1150,24 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 record.enrollment.credential.statement.kind,
                 record.recovery_key,
             )?,
-            _ => return Ok(None),
+            Admitter::Device(_) => {
+                let entry = self.kt_entry(record).await?;
+                let Some(proof) = entry.sponsored_admission() else {
+                    // Earlier records predate approval publication. They retain the existing
+                    // signed removal and addition checks, but cannot establish a new set.
+                    return Ok(None);
+                };
+                rtk_identity::DeviceSet::from_sponsored(
+                    first.clone(),
+                    proof,
+                    &record.authority_certificate,
+                    &self.root,
+                    record.enrollment.credential.statement.issued_at,
+                    record.enrollment.credential.statement.kind,
+                    record.recovery_key,
+                )?
+            }
+            Admitter::RecoverySigner(_) => return Err(denied()),
         };
         for certificate in record.devices.iter().skip(1) {
             let signer = match certificate.statement.admitted_by {
@@ -1417,7 +1459,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             }
             _ => return Err(denied()),
         };
-        if let Some(mut set) = self.device_set(&record)? {
+        if let Some(mut set) = self.device_set(&record).await? {
             set.admit_certificate(certificate.clone(), &signer, self.clock.now())?;
         } else {
             certificate.verify(&signer)?;

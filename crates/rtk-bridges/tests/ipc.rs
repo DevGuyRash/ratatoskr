@@ -1,4 +1,5 @@
-#![cfg(all(unix, feature = "slack"))]
+#![cfg(all(any(unix, windows), feature = "slack"))]
+#[cfg(feature = "openpgp")]
 use rtk_bridges::Platform;
 use rtk_crypto::{KeyClass, SeededRng, SigningKey};
 use rtk_custodian::protocol::{GateAnswer, GateCall, GateFacts, UseAnswer, UseCall};
@@ -62,14 +63,14 @@ async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gat
     use rtk_bridges::transport::CustodianPlatform;
     use rtk_custodian::adapter::platform::Profile;
     for platform in ["matrix", "matrix-encrypted", "telegram", "slack"] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = rtk_testkit::private_tempdir().unwrap();
         let socket = dir.path().join("custodian.sock");
         let mut rng = SeededRng::from_u64(301);
         let registry = rtk_ipc::TokenRegistry::new();
         let token = Arc::new(registry.mint(&mut rng).unwrap());
         let signer = SigningKey::generate(&mut rng, KeyClass::Session);
         let public = signer.verifying_key();
-        let listener = rtk_ipc::UnixIpcListener::bind(
+        let listener = rtk_ipc::IpcListener::bind(
             &socket,
             rtk_ipc::PeerAuthorization::for_current_user(registry),
         )
@@ -267,7 +268,7 @@ async fn signed_mail_replayed_under_a_new_uid_has_one_sdk_receipt() {
         )
         .await
         .unwrap();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = rtk_testkit::private_tempdir().unwrap();
     let store = BridgeStore::new(
         rtk_store::EndpointStore::open(dir.path().join("bridge.db")).unwrap(),
         pki.pool.clone(),
@@ -374,7 +375,7 @@ async fn signed_mail_replayed_under_a_new_uid_has_one_sdk_receipt() {
     let socket = dir.path().join("custodian.sock");
     let registry = rtk_ipc::TokenRegistry::new();
     let token = Arc::new(registry.mint(&mut rng).unwrap());
-    let listener = rtk_ipc::UnixIpcListener::bind(
+    let listener = rtk_ipc::IpcListener::bind(
         &socket,
         rtk_ipc::PeerAuthorization::for_current_user(registry),
     )
@@ -537,7 +538,7 @@ async fn mail_blob_failure_seals_the_text_and_an_attachment_refusal() {
         )
         .await
         .unwrap();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = rtk_testkit::private_tempdir().unwrap();
     let store = BridgeStore::new(
         rtk_store::EndpointStore::open(dir.path().join("bridge.db")).unwrap(),
         pki.pool.clone(),
@@ -791,12 +792,12 @@ async fn bound_fixture(
     rtk_bridges::transport::CustodianPlatform<Gate>,
     tokio::task::JoinHandle<()>,
 ) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = rtk_testkit::private_tempdir().unwrap();
     let socket = dir.path().join("custodian.sock");
     let mut rng = SeededRng::from_u64(401);
     let registry = rtk_ipc::TokenRegistry::new();
     let token = Arc::new(registry.mint(&mut rng).unwrap());
-    let listener = rtk_ipc::UnixIpcListener::bind(
+    let listener = rtk_ipc::IpcListener::bind(
         &socket,
         rtk_ipc::PeerAuthorization::for_current_user(registry),
     )

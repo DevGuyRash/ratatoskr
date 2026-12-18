@@ -12,7 +12,7 @@ pub async fn fetch_box(
     url: &mut OpenUrl,
     redeem: bool,
 ) -> Result<Zeroizing<Vec<u8>>> {
-    fetch_box_with(network, url, redeem, async |request, limits| {
+    fetch_box_with(network, url, redeem, |request, limits| async move {
         Ok(network
             .send(request, limits, SendProgress::default())
             .await?)
@@ -22,12 +22,16 @@ pub async fn fetch_box(
 
 /// Native fetchers provide their accepted OHTTP route and disclosure callback (§5, A4).
 /// The existing URL, size, origin and box parser guards remain shared with direct opening.
-pub async fn fetch_box_with(
+pub async fn fetch_box_with<F, Fut>(
     network: &Network,
     url: &mut OpenUrl,
     redeem: bool,
-    fetch: impl AsyncFn(HttpRequest, Limits) -> Result<rtk_net::HttpResponse>,
-) -> Result<Zeroizing<Vec<u8>>> {
+    fetch: F,
+) -> Result<Zeroizing<Vec<u8>>>
+where
+    F: Fn(HttpRequest, Limits) -> Fut,
+    Fut: std::future::Future<Output = Result<rtk_net::HttpResponse>>,
+{
     let limits = Limits {
         response_bytes: linkbox::MAX_BOX_BYTES,
         ..Limits::default()

@@ -15,7 +15,7 @@ serde_json.workspace = true
 url.workspace = true
 rtk-net.workspace = true
 rtk-crypto.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["stream"] }
 time.workspace = true
 rtk-types.workspace = true
 data-encoding.workspace = true

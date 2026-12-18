@@ -38,7 +38,18 @@ fn reference_ssh_and_openpgp_attestations_create_verified_external_bindings() {
     let mut rng = SeededRng::from_u64(708);
     let controller = SigningKey::generate(&mut rng, KeyClass::Controller);
     let controller_material = KeyMaterial::Ed25519(controller.verifying_key());
-    let set = ControllerSet::new(1, vec![controller_material.clone()], 1, 1).unwrap();
+    // Two keys of the set authorize each binding, which puts it in force at once (F1).
+    let cosigner = SigningKey::generate(&mut rng, KeyClass::Controller);
+    let set = ControllerSet::new(
+        1,
+        vec![
+            controller_material.clone(),
+            KeyMaterial::Ed25519(cosigner.verifying_key()),
+        ],
+        1,
+        1,
+    )
+    .unwrap();
     let pgp = OpenPgpCert::from_armored(include_str!("fixtures/openpgp.asc")).unwrap();
     let fingerprint = pgp.fingerprint();
     for (key, signature, bytes, certificate) in [
@@ -105,7 +116,7 @@ fn reference_ssh_and_openpgp_attestations_create_verified_external_bindings() {
                     status_sources: vec![],
                 }),
             },
-            &[&controller],
+            &[&controller, &cosigner],
         )
         .unwrap();
         let binding = ExternalRoleBinding::new_verified_external(
@@ -117,6 +128,7 @@ fn reference_ssh_and_openpgp_attestations_create_verified_external_bindings() {
             &authorization,
             certificate,
             at(2),
+            None,
             at(2),
             DurationMs::from_hours(1),
             None,
@@ -145,6 +157,7 @@ fn reference_ssh_and_openpgp_attestations_create_verified_external_bindings() {
                 &authorization,
                 certificate,
                 at(2),
+                None,
                 at(2),
                 DurationMs::from_hours(1),
                 None,
@@ -172,6 +185,7 @@ fn reference_ssh_and_openpgp_attestations_create_verified_external_bindings() {
                 &authorization,
                 certificate,
                 at(2),
+                None,
                 at(2),
                 DurationMs::from_hours(1),
                 None,
@@ -190,6 +204,7 @@ fn reference_ssh_and_openpgp_attestations_create_verified_external_bindings() {
                 &authorization,
                 certificate,
                 at(2),
+                None,
                 at(2),
                 DurationMs::from_hours(1),
                 None,

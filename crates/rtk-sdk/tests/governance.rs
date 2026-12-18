@@ -2,13 +2,22 @@ mod common;
 
 use common::{Member, WAIT, eventually, introduce, join};
 use rtk_policy::{Right, SpaceTemplate};
-use rtk_proto::PrincipalKind;
-use rtk_sdk::{BrokerClient, RoleMutation, SpaceKind};
+use rtk_proto::{AndonControl, ControlPayload, Payload, PrincipalKind};
+use rtk_sdk::{Andon, AndonScope, BrokerClient, Compose, RoleMutation, SpaceKind};
 use rtk_types::{DurationMs, Generation, HasOutcome};
 use std::collections::BTreeSet;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_request_can_be_approved_with_admit_without_invite() {
+    exercise_request(SpaceTemplate::Team).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn community_requires_admit_even_when_the_approver_can_invite() {
+    exercise_request(SpaceTemplate::Community).await;
+}
+
+async fn exercise_request(template: SpaceTemplate) {
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
     let alice = Member::enroll(&pki, 9151, PrincipalKind::Human).await;
@@ -25,7 +34,7 @@ async fn a_request_can_be_approved_with_admit_without_invite() {
     c.connected(WAIT).await.unwrap();
     let space = alice
         .endpoint
-        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .create_space(pki.template(template), SpaceKind::Group)
         .await
         .unwrap();
     join(&pki, &alice, &a, &bob, space).await;
@@ -35,34 +44,52 @@ async fn a_request_can_be_approved_with_admit_without_invite() {
         .await
         .unwrap()
         .rights;
-    rights.remove(&Right::new("invite").unwrap());
-    assert!(rights.contains(&Right::new("admit").unwrap()));
-    let id = alice
-        .endpoint
-        .publish_authority(
-            space,
-            alice.principal,
-            rtk_sdk::AuthorityRules {
-                rights: Some(rights),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let seq = a.wait_accepted(id, WAIT).await.unwrap();
-    eventually(&bob.endpoint, || async {
-        bob.endpoint.space_info(space).await.unwrap().cursor >= seq
-    })
-    .await;
-    assert_eq!(
-        alice
+    let owner_rights = rights.clone();
+    let publish = |rights| async {
+        let id = alice
             .endpoint
-            .invite(space, carol.principal)
+            .publish_authority(
+                space,
+                alice.principal,
+                rtk_sdk::AuthorityRules {
+                    rights: Some(rights),
+                    ..Default::default()
+                },
+            )
             .await
-            .unwrap_err()
-            .outcome(),
-        rtk_types::Outcome::PolicyDenied
-    );
+            .unwrap();
+        let seq = a.wait_accepted(id, WAIT).await.unwrap();
+        eventually(&bob.endpoint, || async {
+            bob.endpoint.space_info(space).await.unwrap().cursor >= seq
+        })
+        .await;
+    };
+    if template == SpaceTemplate::Community {
+        assert!(
+            bob.endpoint
+                .authority_view(space, bob.principal)
+                .await
+                .unwrap()
+                .rights
+                .contains(&Right::new("report").unwrap())
+        );
+        assert!(rights.remove(&Right::new("admit").unwrap()));
+        assert!(rights.contains(&Right::new("invite").unwrap()));
+        publish(rights).await;
+    } else {
+        assert!(rights.remove(&Right::new("invite").unwrap()));
+        assert!(rights.contains(&Right::new("admit").unwrap()));
+        publish(rights).await;
+        assert_eq!(
+            alice
+                .endpoint
+                .invite(space, carol.principal)
+                .await
+                .unwrap_err()
+                .outcome(),
+            rtk_types::Outcome::PolicyDenied
+        );
+    }
     let id = alice
         .endpoint
         .publish_admission_receiver(space)
@@ -83,6 +110,28 @@ async fn a_request_can_be_approved_with_admit_without_invite() {
         .await
         .unwrap();
     alice.endpoint.receive_join_request(bytes).await.unwrap();
+    if template == SpaceTemplate::Community {
+        assert_eq!(
+            alice
+                .endpoint
+                .queue_join_decision(request, true)
+                .await
+                .unwrap_err()
+                .outcome(),
+            rtk_types::Outcome::PolicyDenied
+        );
+        assert_eq!(
+            alice
+                .endpoint
+                .approve_join_request(request)
+                .await
+                .err()
+                .unwrap()
+                .outcome(),
+            rtk_types::Outcome::PolicyDenied
+        );
+        publish(owner_rights).await;
+    }
     let rtk_sdk::JoinHandoff::Invitation(invitation) =
         alice.endpoint.approve_join_request(request).await.unwrap()
     else {
@@ -112,6 +161,15 @@ async fn a_request_can_be_approved_with_admit_without_invite() {
             .members
             .contains(&carol.principal)
     );
+    eventually(&bob.endpoint, || async {
+        bob.endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .members
+            .contains(&carol.principal)
+    })
+    .await;
     a.close().await;
     b.close().await;
     c.close().await;
@@ -468,6 +526,262 @@ async fn a_rejected_queued_role_never_becomes_a_phantom_document() {
             .version,
         Generation(2)
     );
+    a.close().await;
+    b.close().await;
+}
+
+/// Two holders raise different controls without either having applied the other's: the
+/// controls merge in sequence order at every member, whichever was composed first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn andon_controls_from_two_holders_merge_in_sequence_order() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 9161, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 9162, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    // `incident` pre-wires `andon` for every member.
+    let space = alice
+        .endpoint
+        .create_audited_space(pki.template(SpaceTemplate::Incident), bob.principal)
+        .await
+        .unwrap();
+    join(&pki, &alice, &a, &bob, space).await;
+
+    // Bob composes his stop while offline, so it cannot see Alice's pause.
+    b.close().await;
+    let stop = bob
+        .endpoint
+        .andon(space, AndonScope::Space, AndonControl::StopExecution, true)
+        .await
+        .unwrap();
+    let pause = alice
+        .endpoint
+        .andon(space, AndonScope::Space, AndonControl::PauseDispatch, true)
+        .await
+        .unwrap();
+    a.wait_accepted(pause, WAIT).await.unwrap();
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    b.wait_accepted(stop, WAIT).await.unwrap();
+
+    let both = [(
+        AndonScope::Space,
+        Andon {
+            pause_dispatch: true,
+            stop_execution: true,
+        },
+    )];
+    for member in [&alice, &bob] {
+        eventually(&member.endpoint, || async {
+            member.endpoint.andons(space).await.unwrap() == both
+        })
+        .await;
+    }
+    // Clearing one control leaves the other in force at both.
+    let cleared = alice
+        .endpoint
+        .andon(space, AndonScope::Space, AndonControl::PauseDispatch, false)
+        .await
+        .unwrap();
+    a.wait_accepted(cleared, WAIT).await.unwrap();
+    for member in [&alice, &bob] {
+        eventually(&member.endpoint, || async {
+            member.endpoint.andons(space).await.unwrap()
+                == [(
+                    AndonScope::Space,
+                    Andon {
+                        pause_dispatch: false,
+                        stop_execution: true,
+                    },
+                )]
+        })
+        .await;
+    }
+    a.close().await;
+    b.close().await;
+}
+
+/// An andon control as the first release encoded it: `(scope, andon)`, the sender's whole record
+/// for the scope, under the name `rtk-sdk.andon`. The bytes are fixed so that no change to the
+/// types can make signed messages of that release undecodable.
+fn whole_record(space: rtk_types::SpaceId, thread: rtk_types::ThreadId, record: &str) -> Compose {
+    let body = (0..record.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&record[at..at + 2], 16).unwrap())
+        .collect();
+    Compose::new(
+        space,
+        thread,
+        Payload::Control(ControlPayload::Domain {
+            name: "rtk-sdk.andon".into(),
+            body,
+        }),
+    )
+}
+
+const PAUSE_ONLY: &str =
+    "055370616365020e70617573655f6469737061746368010e73746f705f657865637574696f6e00";
+const STOP_ONLY: &str =
+    "055370616365020e70617573655f6469737061746368000e73746f705f657865637574696f6e01";
+const BOTH: &str = "055370616365020e70617573655f6469737061746368010e73746f705f657865637574696f6e01";
+const NEITHER: &str =
+    "055370616365020e70617573655f6469737061746368000e73746f705f657865637574696f6e00";
+
+/// Messages signed in the first release's body are still queued, sequenced and bundled when a
+/// member upgrades. They keep the meaning they were signed with (§14.5): the whole record
+/// replaces the held one at its place in sequence order, whether it was queued before the
+/// upgrade, arrives live, or is retained in the log for a member that was away. A replay changes
+/// nothing, and later controls of the current version merge into what the legacy ones left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn andon_controls_in_the_first_body_still_apply_in_sequence_order() {
+    let in_force = |pause_dispatch, stop_execution| {
+        [(
+            AndonScope::Space,
+            Andon {
+                pause_dispatch,
+                stop_execution,
+            },
+        )]
+    };
+    // The vectors are what the first release's encoder produced for these records.
+    for (hex, record) in [
+        (PAUSE_ONLY, (true, false)),
+        (STOP_ONLY, (false, true)),
+        (BOTH, (true, true)),
+        (NEITHER, (false, false)),
+    ] {
+        let bytes = rtk_codec::to_vec(&(
+            AndonScope::Space,
+            Andon {
+                pause_dispatch: record.0,
+                stop_execution: record.1,
+            },
+        ))
+        .unwrap();
+        assert_eq!(
+            bytes.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            hex
+        );
+    }
+
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 9171, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 9172, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let mut b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(&pki, &alice, &a, &bob, space).await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let both_members = [&alice, &bob];
+
+    // Queued by the earlier release while the client was away; sent and accepted by this one.
+    a.close().await;
+    let queued = alice
+        .endpoint
+        .send(whole_record(space, thread, PAUSE_ONLY))
+        .await
+        .unwrap();
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.wait_accepted(queued, WAIT).await.unwrap();
+    for member in both_members {
+        eventually(&member.endpoint, || async {
+            member.endpoint.andons(space).await.unwrap() == in_force(true, false)
+        })
+        .await;
+    }
+
+    // A current control merges into what the legacy record left.
+    let stop = alice
+        .endpoint
+        .andon(space, AndonScope::Space, AndonControl::StopExecution, true)
+        .await
+        .unwrap();
+    a.wait_accepted(stop, WAIT).await.unwrap();
+    for member in both_members {
+        eventually(&member.endpoint, || async {
+            member.endpoint.andons(space).await.unwrap() == in_force(true, true)
+        })
+        .await;
+    }
+
+    // A legacy record replaces it: a record that lifts the pause also lifts nothing else.
+    let replace = alice
+        .endpoint
+        .send(whole_record(space, thread, STOP_ONLY))
+        .await
+        .unwrap();
+    a.wait_accepted(replace, WAIT).await.unwrap();
+    let replaced = alice.endpoint.sent_ref(replace).await.unwrap();
+    for member in both_members {
+        eventually(&member.endpoint, || async {
+            member.endpoint.andons(space).await.unwrap() == in_force(false, true)
+        })
+        .await;
+    }
+
+    // Retained in the log for a member that was away, and applied when it resumes.
+    b.close().await;
+    let away = alice
+        .endpoint
+        .send(whole_record(space, thread, BOTH))
+        .await
+        .unwrap();
+    a.wait_accepted(away, WAIT).await.unwrap();
+    assert_eq!(
+        bob.endpoint.andons(space).await.unwrap(),
+        in_force(false, true)
+    );
+    b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    for member in both_members {
+        eventually(&member.endpoint, || async {
+            member.endpoint.andons(space).await.unwrap() == in_force(true, true)
+        })
+        .await;
+    }
+
+    // Replaying an earlier legacy delivery, already behind the cursor, does not apply it again.
+    let earlier = broker
+        .log(space)
+        .await
+        .into_iter()
+        .find(|item| item.annotation.statement.seq == replaced.seq)
+        .unwrap();
+    assert!(
+        bob.endpoint
+            .process_delivery(earlier)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        bob.endpoint.andons(space).await.unwrap(),
+        in_force(true, true)
+    );
+
+    // A legacy record that lifts both controls releases the andon.
+    let release = alice
+        .endpoint
+        .send(whole_record(space, thread, NEITHER))
+        .await
+        .unwrap();
+    a.wait_accepted(release, WAIT).await.unwrap();
+    for member in both_members {
+        eventually(&member.endpoint, || async {
+            member.endpoint.andons(space).await.unwrap().is_empty()
+        })
+        .await;
+    }
     a.close().await;
     b.close().await;
 }

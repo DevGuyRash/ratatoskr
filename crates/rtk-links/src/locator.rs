@@ -1,4 +1,4 @@
-//! Local sealed references. Resolution grants no authority and performs no network request.
+//! Local sealed references (PRD §6.12). Resolution grants no authority and performs no network request.
 use crate::{Error, Result};
 use data_encoding::{BASE32_NOPAD, BASE64URL_NOPAD};
 use rtk_crypto::{AeadKey, AeadNonce, Rng};
@@ -43,17 +43,20 @@ impl LocatorKey {
         if locator.key_id != self.id || locator.sealed.len() > 1024 {
             return Err(hidden());
         }
-        let nonce = AeadNonce(
-            locator
-                .sealed
-                .get(..12)
-                .ok_or_else(hidden)?
-                .try_into()
-                .map_err(|_| hidden())?,
-        );
+        let (nonce, sealed) = locator
+            .sealed
+            .split_at_checked(rtk_crypto::AEAD_NONCE_LEN)
+            .ok_or_else(hidden)?;
+        let nonce = AeadNonce(nonce.try_into().map_err(|_| hidden())?);
         let plain = self
             .key
-            .open(&nonce, &self.id.0, &locator.sealed[12..])
+            .open(&nonce, &self.id.0, sealed)
+            .or_else(|_| {
+                // Older SDK locators authenticated a domain prefix in addition to the key ID.
+                let mut aad = b"ratatoskr.locator".to_vec();
+                aad.extend_from_slice(&self.id.0);
+                self.key.open(&nonce, &aad, sealed)
+            })
             .map_err(|_| hidden())?;
         rtk_codec::from_slice(&plain).map_err(|_| hidden())
     }
@@ -71,13 +74,14 @@ pub fn rotate(current: &mut Vec<LocatorKey>, space_admin: bool, rng: &mut dyn Rn
 pub fn native(locator: &Locator) -> String {
     format!("ratatoskr:loc/{}", fragment(locator))
 }
-pub fn web(locator: &Locator, origin: &rtk_net::Origin) -> String {
-    format!("{}/r#{}", origin.as_str(), fragment(locator))
+pub fn web(locator: &Locator, origin: &rtk_net::Origin) -> Result<String> {
+    crate::urls::require_https(origin)?;
+    Ok(format!("{}/r#{}", origin.as_str(), fragment(locator)))
 }
 fn fragment(locator: &Locator) -> String {
     format!(
         "{}.{}",
-        BASE32_NOPAD.encode(&locator.key_id.0),
+        BASE64URL_NOPAD.encode(&locator.key_id.0),
         BASE64URL_NOPAD.encode(&locator.sealed)
     )
 }
@@ -90,14 +94,22 @@ pub fn parse(input: &str) -> Result<Locator> {
     } else {
         let (public, fragment) = input.split_once('#').ok_or_else(hidden)?;
         let destination = rtk_net::Destination::parse(public).map_err(|_| hidden())?;
-        if public != format!("{}/r", destination.origin().as_str()) {
+        if destination.protocol() != rtk_net::Protocol::Https
+            || public != format!("{}/r", destination.origin().as_str())
+        {
             return Err(hidden());
         }
         fragment
     };
     let (id, ciphertext) = value.split_once('.').ok_or_else(hidden)?;
+    // Accept the original link library's unpadded base32 IDs on read.
+    let encoding = match id.len() {
+        22 => BASE64URL_NOPAD,
+        26 => BASE32_NOPAD,
+        _ => return Err(hidden()),
+    };
     let key_id = LocatorKeyId(
-        BASE32_NOPAD
+        encoding
             .decode(id.as_bytes())
             .map_err(|_| hidden())?
             .try_into()

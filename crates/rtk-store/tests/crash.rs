@@ -8,7 +8,8 @@ fn apply<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) -> ApplyFuture
 fn crash<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) -> ApplyFuture<'a> {
     Box::pin(async move {
         tx.put(entry.dedup_key(), entry.body().to_vec()).await?;
-        println!("RTK-DOMAIN-WRITTEN");
+        // Serial libtest leaves the test name on the current line.
+        println!("\nRTK-DOMAIN-WRITTEN");
         use std::io::Write;
         std::io::stdout().flush().unwrap();
         std::future::pending().await
@@ -49,7 +50,7 @@ async fn killing_after_domain_write_rolls_back_state_and_counter_then_replays_on
         .await
         .unwrap();
     let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "crash_child", "--nocapture"])
+        .args(["--exact", "crash_child", "--nocapture", "--test-threads=1"])
         .env("RTK_CRASH_PRIMARY", &pp)
         .env("RTK_CRASH_JOURNAL", &jp)
         .stdout(std::process::Stdio::piped())

@@ -11,8 +11,14 @@ use std::{path::Path, sync::Arc};
 const LIMIT: usize = dto::MAX_JSON_BYTES;
 
 pub(crate) struct Parent {
+    #[cfg(unix)]
     input: tokio::net::unix::pipe::Receiver,
+    #[cfg(windows)]
+    input: tokio::io::Stdin,
+    #[cfg(unix)]
     output: tokio::net::unix::pipe::Sender,
+    #[cfg(windows)]
+    output: tokio::io::Stdout,
     pub start: dto::GatewayRequest,
     pub started: bool,
     pub stopped: bool,
@@ -20,9 +26,19 @@ pub(crate) struct Parent {
 
 impl Parent {
     pub async fn open() -> Result<Self> {
+        #[cfg(windows)]
+        let (mut input, output) = {
+            use std::io::IsTerminal;
+            if std::io::stdin().is_terminal() || std::io::stdout().is_terminal() {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            (tokio::io::stdin(), tokio::io::stdout())
+        };
+        #[cfg(unix)]
         let mut input = tokio::net::unix::pipe::OpenOptions::new()
             .open_receiver("/dev/stdin")
             .map_err(|_| Error::from(Outcome::TargetUnavailable))?;
+        #[cfg(unix)]
         let output = tokio::net::unix::pipe::OpenOptions::new()
             .open_sender("/dev/stdout")
             .map_err(|_| Error::from(Outcome::TargetUnavailable))?;
@@ -56,7 +72,12 @@ impl Parent {
             .map_err(|e| Error::from(e.outcome()))?;
         ipc::write_frame(&mut self.output, &bytes, LIMIT)
             .await
-            .map_err(|e| Error::from(e.outcome()))
+            .map_err(|e| Error::from(e.outcome()))?;
+        #[cfg(windows)]
+        tokio::io::AsyncWriteExt::flush(&mut self.output)
+            .await
+            .map_err(|_| Error::from(Outcome::Failed))?;
+        Ok(())
     }
 
     pub async fn serve(&mut self, gateway: &Arc<Gateway>, state: &Path) -> Result<()> {
@@ -166,14 +187,10 @@ async fn create(
         .pool
         .submit(move || -> Result<()> {
             use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
             crate::custodian::secure_dir(&directory)?;
-            let mut expiry_file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(directory.join(format!("{proposal}.expires")))
-                .map_err(|_| Error::from(Outcome::Failed))?;
+            let mut expiry_file =
+                crypto::private_fs::create(directory.join(format!("{proposal}.expires")))
+                    .map_err(|_| Error::from(Outcome::Failed))?;
             let expiry_bytes = rtk_sdk::services::codec::to_vec(&input.expiry)
                 .map_err(|_| Error::from(Outcome::Malformed))?;
             expiry_file
@@ -182,17 +199,12 @@ async fn create(
                 .map_err(|_| Error::from(Outcome::Failed))?;
             // Commit the expiry marker before the bearer so a crash cannot strand a token
             // that the expiry sweep cannot identify.
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(directory.join(proposal.to_string()))
+            let mut file = crypto::private_fs::create(directory.join(proposal.to_string()))
                 .map_err(|_| Error::from(Outcome::Failed))?;
             file.write_all(&bytes)
                 .and_then(|()| file.sync_all())
                 .map_err(|_| Error::from(Outcome::Failed))?;
-            std::fs::File::open(directory)
-                .and_then(|dir| dir.sync_all())
+            crypto::private_fs::sync_directory(directory)
                 .map_err(|_| Error::from(Outcome::Failed))?;
             Ok(())
         })?
@@ -244,9 +256,7 @@ pub(crate) fn sweep_handoffs(directory: &Path, now: Timestamp) -> Result<()> {
         }
     }
     if removed {
-        std::fs::File::open(directory)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|_| Error::from(Outcome::Failed))?;
+        crypto::private_fs::sync_directory(directory).map_err(|_| Error::from(Outcome::Failed))?;
     }
     Ok(())
 }

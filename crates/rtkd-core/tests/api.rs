@@ -338,3 +338,339 @@ async fn foreign_uid_is_closed_before_any_http_operation_runs() {
     cancel.cancel();
     task.await.unwrap().unwrap();
 }
+
+/// A stand-in for the supervised authority role: it records every frame it is handed.
+struct Authority {
+    changes: watch::Sender<u64>,
+    frames: Mutex<Vec<Vec<u8>>>,
+}
+impl ApiExecutor for Authority {
+    async fn execute(&self, _caller: ApiCaller, request: Request) -> Result<serde_json::Value> {
+        reported(request.operation(), Outcome::PolicyDenied, None, None)
+    }
+    async fn authority_call(
+        &self,
+        _caller: ApiCaller,
+        frame: zeroize::Zeroizing<Vec<u8>>,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+        self.frames.lock().unwrap().push(frame.to_vec());
+        Ok(zeroize::Zeroizing::new(b"reply".to_vec()))
+    }
+    fn changes(&self) -> watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+}
+
+#[tokio::test]
+async fn authority_frames_need_the_uid_checked_socket_and_a_live_token() {
+    let port_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = port_probe.local_addr().unwrap();
+    drop(port_probe);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("api.sock");
+    let tokens = rtk_ipc::TokenRegistry::new();
+    let token = tokens.mint(&mut rand_core::OsRng).unwrap();
+    let (changes, _) = watch::channel(0);
+    let authority = Arc::new(Authority {
+        changes,
+        frames: Mutex::new(Vec::new()),
+    });
+    let server = LocalApi::bind(
+        &path,
+        nix::unistd::geteuid().as_raw(),
+        tokens.clone(),
+        authority.clone(),
+        &LoopbackConfig {
+            enabled: true,
+            address,
+            allowed_origins: vec![format!("http://{address}")],
+        },
+    )
+    .await
+    .unwrap();
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    let task = tokio::spawn(async move { server.run(stop.cancelled()).await });
+    let post = |host: String, origin: Option<String>, authorization: Option<String>| {
+        let mut request = format!(
+            "POST /v1/authority HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/octet-stream\r\nContent-Length: 3\r\nConnection: close\r\n"
+        );
+        if let Some(origin) = origin {
+            request.push_str(&format!("Origin: {origin}\r\n"));
+        }
+        if let Some(authorization) = authorization {
+            request.push_str(&format!("Authorization: {authorization}\r\n"));
+        }
+        request.push_str("\r\n\x01\x02\x03");
+        request.into_bytes()
+    };
+    let bearer = token.authorization_header().as_str().to_owned();
+    // No token: refused before the role is asked anything.
+    let response = raw(
+        tokio::net::UnixStream::connect(&path).await.unwrap(),
+        &post("localhost".into(), None, None),
+    )
+    .await;
+    assert!(response.starts_with(b"HTTP/1.1 401"));
+    // Over loopback HTTP, with or without a frontend's Origin: never served.
+    for origin in [None, Some(format!("http://{address}"))] {
+        let response = raw(
+            tokio::net::TcpStream::connect(address).await.unwrap(),
+            &post(address.to_string(), origin, Some(bearer.clone())),
+        )
+        .await;
+        assert!(response.starts_with(b"HTTP/1.1 403"));
+    }
+    assert!(authority.frames.lock().unwrap().is_empty());
+    // On the UID-checked socket the frame reaches the role byte for byte, and its reply returns
+    // as a binary body.
+    let response = raw(
+        tokio::net::UnixStream::connect(&path).await.unwrap(),
+        &post("localhost".into(), None, Some(bearer.clone())),
+    )
+    .await;
+    assert!(response.starts_with(b"HTTP/1.1 200"));
+    assert!(response.ends_with(b"reply"));
+    assert!(
+        String::from_utf8_lossy(&response).contains("application/octet-stream"),
+        "binary reply"
+    );
+    assert_eq!(*authority.frames.lock().unwrap(), vec![vec![1, 2, 3]]);
+    // A revoked token is refused with the frame unread.
+    tokens.revoke(token.id());
+    let response = raw(
+        tokio::net::UnixStream::connect(&path).await.unwrap(),
+        &post("localhost".into(), None, Some(bearer)),
+    )
+    .await;
+    assert!(response.starts_with(b"HTTP/1.1 401"));
+    assert_eq!(authority.frames.lock().unwrap().len(), 1);
+    cancel.cancel();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_frontend_origin_is_refused_on_the_authority_route_even_over_the_unix_socket() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("api.sock");
+    let tokens = rtk_ipc::TokenRegistry::new();
+    let token = tokens.mint(&mut rand_core::OsRng).unwrap();
+    let (changes, _) = watch::channel(0);
+    let authority = Arc::new(Authority {
+        changes,
+        frames: Mutex::new(Vec::new()),
+    });
+    let server = LocalApi::bind(
+        &path,
+        nix::unistd::geteuid().as_raw(),
+        tokens,
+        authority.clone(),
+        &LoopbackConfig::default(),
+    )
+    .await
+    .unwrap();
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    let task = tokio::spawn(async move { server.run(stop.cancelled()).await });
+    let post = |origin: Option<&str>| {
+        let origin = origin.map_or_else(String::new, |origin| format!("Origin: {origin}\r\n"));
+        format!(
+            "POST /v1/authority HTTP/1.1\r\nHost: localhost\r\nAuthorization: {}\r\n{origin}Content-Type: application/octet-stream\r\nContent-Length: 3\r\nConnection: close\r\n\r\n\x01\x02\x03",
+            token.authorization_header().as_str()
+        )
+    };
+    // A browser page reaches the socket's account with a valid token, and is still refused: the
+    // authority's frames carry bearers and are not for frontend code.
+    for origin in ["https://frontend.example", "null"] {
+        let response = raw(
+            tokio::net::UnixStream::connect(&path).await.unwrap(),
+            post(Some(origin)).as_bytes(),
+        )
+        .await;
+        assert!(response.starts_with(b"HTTP/1.1 403"), "{origin}");
+    }
+    assert!(authority.frames.lock().unwrap().is_empty());
+    // The same request without an Origin is the local program's, and is served.
+    let response = raw(
+        tokio::net::UnixStream::connect(&path).await.unwrap(),
+        post(None).as_bytes(),
+    )
+    .await;
+    assert!(response.starts_with(b"HTTP/1.1 200"));
+    assert_eq!(authority.frames.lock().unwrap().len(), 1);
+    cancel.cancel();
+    task.await.unwrap().unwrap();
+}
+
+#[cfg(feature = "opaque")]
+#[tokio::test]
+async fn bridge_grants_authorize_one_exact_session_call_and_expire_with_the_caller() {
+    use rtkd_core::roles::bridge::SessionRequest;
+    use zeroize::Zeroizing;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("rtkd.sock");
+    let tokens = rtk_ipc::TokenRegistry::new();
+    let token = tokens.mint(&mut rand_core::OsRng).unwrap();
+    let (changes, _) = watch::channel(0);
+    let authority = Arc::new(Authority {
+        changes,
+        frames: Mutex::new(Vec::new()),
+    });
+    let server = LocalApi::bind(
+        &path,
+        nix::unistd::geteuid().as_raw(),
+        tokens.clone(),
+        authority.clone(),
+        &LoopbackConfig::default(),
+    )
+    .await
+    .unwrap();
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    let task = tokio::spawn(async move { server.run(stop.cancelled()).await });
+    let post = async |route: &str, auth: &str, body: &[u8]| {
+        let header = Zeroizing::new(format!(
+            "POST /v1/{route} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nAuthorization: {auth}\r\nConnection: close\r\n\r\n",
+            body.len()
+        ));
+        let mut wire = Zeroizing::new(Vec::with_capacity(header.len() + body.len()));
+        wire.extend_from_slice(header.as_bytes());
+        wire.extend_from_slice(body);
+        Zeroizing::new(raw(tokio::net::UnixStream::connect(&path).await.unwrap(), &wire).await)
+    };
+    let start = SessionRequest::Start {
+        principal: rtk_types::PrincipalId::from_bytes([1; 16]),
+        request: vec![1, 2],
+    };
+    let frame = [&[0u8][..], &rtk_codec::to_vec(&start).unwrap()].concat();
+    let issue = async || {
+        let grant = post(
+            "bridge/grant",
+            token.authorization_header().as_str(),
+            &rtk_crypto::sha256(&frame),
+        )
+        .await;
+        assert!(grant.starts_with(b"HTTP/1.1 200"));
+        let offset = grant.windows(4).position(|s| s == b"\r\n\r\n").unwrap() + 4;
+        Zeroizing::new(std::str::from_utf8(&grant[offset..]).unwrap().to_owned())
+    };
+    let permit = issue().await;
+    assert!(
+        post("authority", &permit, &frame)
+            .await
+            .starts_with(b"HTTP/1.1 401")
+    );
+    assert!(
+        post("bridge/redeem", &permit, b"different")
+            .await
+            .starts_with(b"HTTP/1.1 403")
+    );
+    assert!(
+        post("bridge/redeem", &permit, &frame)
+            .await
+            .starts_with(b"HTTP/1.1 401")
+    );
+    let permit = issue().await;
+    assert!(
+        post("bridge/redeem", &permit, &frame)
+            .await
+            .ends_with(b"reply")
+    );
+    assert!(
+        post("bridge/redeem", &permit, &frame)
+            .await
+            .starts_with(b"HTTP/1.1 401")
+    );
+    let permit = issue().await;
+    tokens.revoke(token.id());
+    assert!(
+        post("bridge/redeem", &permit, &frame)
+            .await
+            .starts_with(b"HTTP/1.1 403")
+    );
+    assert_eq!(authority.frames.lock().unwrap().len(), 1);
+    cancel.cancel();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_grant_requires_its_original_connection_and_a_live_parent_token() {
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, Full};
+    use hyper_util::rt::TokioIo;
+    use rtk_env::{Clock, SystemClock};
+    use rtkd_core::api::mcp::{Holder, PREFIX};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("api.sock");
+    let tokens = rtk_ipc::TokenRegistry::new();
+    let token = tokens.mint(&mut rand_core::OsRng).unwrap();
+    let inbox = Arc::new(Inbox {
+        changes: watch::channel(0).0,
+        callers: Mutex::new(vec![]),
+    });
+    let server = LocalApi::bind(
+        &path,
+        nix::unistd::geteuid().as_raw(),
+        tokens.clone(),
+        inbox.clone(),
+        &LoopbackConfig::default(),
+    )
+    .await
+    .unwrap();
+    let stop = CancellationToken::new();
+    let cancel = stop.clone();
+    let task = tokio::spawn(async move { server.run(cancel.cancelled()).await });
+    let connect = async || {
+        let stream = tokio::net::UnixStream::connect(&path).await.unwrap();
+        let (sender, driver) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .unwrap();
+        (sender, tokio::spawn(driver))
+    };
+    let (mut first, driver) = connect().await;
+    let (mut second, other) = connect().await;
+    let (holder, payload) = Holder::prepare(
+        b"{}",
+        SystemClock.now().saturating_add(DurationMs::from_secs(30)),
+    );
+    let grant = first
+        .send_request(
+            http::Request::post(format!("{PREFIX}/daemon.status"))
+                .header("host", "localhost")
+                .header("authorization", token.authorization_header().as_str())
+                .body(Full::new(Bytes::from(payload)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(grant.status(), 200);
+    let grant = holder
+        .present(zeroize::Zeroizing::new(
+            grant
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        ))
+        .unwrap();
+    let invoke = || {
+        http::Request::post("/v1/operations/daemon.status")
+            .header("host", "localhost")
+            .header("authorization", &grant)
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from_static(b"{}")))
+            .unwrap()
+    };
+    assert_eq!(second.send_request(invoke()).await.unwrap().status(), 401);
+    tokens.revoke(token.id());
+    first.ready().await.unwrap();
+    assert_eq!(first.send_request(invoke()).await.unwrap().status(), 401);
+    assert!(inbox.callers.lock().unwrap().is_empty());
+    drop((first, second));
+    driver.await.unwrap().unwrap();
+    other.await.unwrap().unwrap();
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}

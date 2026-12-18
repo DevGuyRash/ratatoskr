@@ -849,6 +849,12 @@ fn quarantined_outbound_redrive_expires_seven_days_after_quarantine() {
         &mut SeededRng::from_u64(1),
     )
     .unwrap();
+    let before = m.snapshot().unwrap();
+    assert_eq!(
+        m.dead_letter_quarantine(t(1)).unwrap_err().outcome(),
+        Outcome::Malformed
+    );
+    assert_eq!(m.snapshot().unwrap(), before);
     for days in [6, 7, 400] {
         let mut m = OutboundMachine::restore(&m.snapshot().unwrap()).unwrap();
         let transferred_at = quarantined_at.saturating_add(DurationMs::from_days(days));

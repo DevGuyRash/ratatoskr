@@ -765,6 +765,7 @@ async fn unusable_secret_forms_and_operations_are_absent_capabilities() {
         .call::<ops::Preflight>(
             &PreflightRequest {
                 action: PreflightAction::Secret(SecretPutRequest {
+                    source: Default::default(),
                     metadata: veiled.clone(),
                     generate: None,
                     exchange: None,
@@ -799,6 +800,7 @@ async fn unusable_secret_forms_and_operations_are_absent_capabilities() {
             .client
             .call::<ops::SecretPut>(
                 &SecretPutRequest {
+                    source: Default::default(),
                     metadata,
                     generate: None,
                     exchange: None,
@@ -938,6 +940,7 @@ async fn upload(daemon: &Daemon, metadata: SecretMetadataInput) -> SecretHandleI
         .client
         .call::<ops::SecretPut>(
             &SecretPutRequest {
+                source: Default::default(),
                 metadata,
                 generate: None,
                 exchange: None,
@@ -1071,6 +1074,7 @@ async fn import_plan_uploads_directly_and_does_not_skip_activation() {
         .client
         .call::<ops::SecretPut>(
             &SecretPutRequest {
+                source: Default::default(),
                 metadata,
                 generate: None,
                 exchange: None,
@@ -1141,6 +1145,7 @@ async fn a_stray_file_beside_the_policy_records_leaves_proposals_readable() {
         .client
         .call::<ops::SecretPut>(
             &SecretPutRequest {
+                source: Default::default(),
                 metadata: import_metadata(&up),
                 generate: None,
                 exchange: None,
@@ -1205,6 +1210,7 @@ async fn import_preparation_rejects_excessive_ceiling_and_wrong_recipient() {
         .client
         .call::<ops::SecretPut>(
             &SecretPutRequest {
+                source: Default::default(),
                 metadata: input,
                 generate: None,
                 exchange: None,
@@ -1226,6 +1232,7 @@ async fn import_preparation_rejects_excessive_ceiling_and_wrong_recipient() {
         .client
         .call::<ops::SecretPut>(
             &SecretPutRequest {
+                source: Default::default(),
                 metadata: input,
                 generate: None,
                 exchange: None,
@@ -1235,13 +1242,7 @@ async fn import_preparation_rejects_excessive_ceiling_and_wrong_recipient() {
         )
         .await
         .unwrap();
-    assert!(matches!(
-        response.reply,
-        Reply::Reported {
-            outcome: Outcome::NotAdmitted,
-            ..
-        }
-    ));
+    assert_eq!(response.reply.outcome(), Some(&Outcome::NotAdmitted));
     daemon.stop().await;
 }
 
@@ -1474,6 +1475,7 @@ async fn a_configured_remote_custodian_serves_the_daemon_over_its_use_api() {
         .client
         .call::<ops::SecretPut>(
             &SecretPutRequest {
+                source: Default::default(),
                 metadata: import_metadata(&up),
                 generate: None,
                 exchange: None,

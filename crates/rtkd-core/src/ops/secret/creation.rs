@@ -135,7 +135,7 @@ pub(super) async fn create(
         },
         declared_entropy_bits: decision.declared_entropy_bits,
         policy: crate::secret_state::policy_bundle(
-            &context.state_dir,
+            endpoint.policy_keys(false).await?.as_ref(),
             record,
             endpoint.endpoint().now(),
         )?,

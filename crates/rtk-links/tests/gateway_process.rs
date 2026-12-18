@@ -17,14 +17,14 @@ fn post_link() -> (NewLink, GatewayCredential) {
     )
 }
 
-async fn send(stream: &mut tokio::net::UnixStream, bytes: &[u8]) {
+async fn send(stream: &mut rtk_ipc::LocalStream, bytes: &[u8]) {
     stream
         .write_u32(bytes.len().try_into().unwrap())
         .await
         .unwrap();
     stream.write_all(bytes).await.unwrap();
 }
-async fn receive(stream: &mut tokio::net::UnixStream) -> Vec<u8> {
+async fn receive(stream: &mut rtk_ipc::LocalStream) -> Vec<u8> {
     let len = stream.read_u32().await.unwrap();
     assert!(len < 8192);
     let mut bytes = vec![0; len as usize];
@@ -35,7 +35,9 @@ async fn receive(stream: &mut tokio::net::UnixStream) -> Vec<u8> {
 async fn gateway_process_never_sends_plaintext_or_bearer_to_broker_and_obeys_revoke() {
     let directory = tempfile::tempdir().unwrap();
     let socket = directory.path().join("broker.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let listener = rtk_ipc::PeerListener::bind(&socket, rtk_ipc::current_user_id())
+        .await
+        .unwrap();
     let primary = SqlitePrimaryStore::in_memory().unwrap();
     let journal = SqliteJournalStore::in_memory().unwrap();
     let clock = rtk_env::ManualClock::new(NOW);
@@ -82,11 +84,12 @@ async fn gateway_process_never_sends_plaintext_or_bearer_to_broker_and_obeys_rev
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let (mut stream, _) =
+    let (mut stream, peer) =
         tokio::time::timeout(std::time::Duration::from_secs(30), listener.accept())
             .await
             .unwrap()
             .unwrap();
+    assert_eq!(peer.pid, child.id());
     for turn in 0..2 {
         let bytes = receive(&mut stream).await;
         assert!(
@@ -150,7 +153,11 @@ async fn separate_gateway_endpoint() {
     let Some(socket) = std::env::var_os("RTK_LINKS_GATEWAY_SOCKET") else {
         return;
     };
-    let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+    let mut stream = rtk_ipc::connect_stream(socket).await.unwrap();
+    assert_eq!(
+        rtk_ipc::peer_credentials(&stream).unwrap().uid,
+        rtk_ipc::current_user_id()
+    );
     let private = EndpointStore::in_memory().unwrap();
     let (link, credential) = row(120, LinkLevel::L3, RetrievalMode::Repeatable);
     let declaration = link.declaration().clone();
@@ -177,7 +184,7 @@ async fn separate_gateway_endpoint() {
                 &signer(),
             )
             .unwrap();
-            let ledger = ledger_from_event(event);
+            let ledger = ledger_from_event(event, None);
             GatewayRead::authorized(&declaration, &ledger, lid, body, &effect_key(), NOW)
         };
         let request = ServeRequest {

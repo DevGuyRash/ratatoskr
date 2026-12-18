@@ -11,6 +11,8 @@ use rtk_store::{JournalApplier, JournalStore};
 use rtk_types::{DeviceId, Generation, Outcome, Timestamp};
 use serde::{Deserialize, Serialize};
 
+use std::sync::Arc;
+
 pub const VERIFIER_KEY: &str = "rtk-authority.verifier";
 pub const VERIFIER_BOOTSTRAP_LABEL: &str =
     "operator-run V bootstrap exception: Q_L is not enforced against the operator";
@@ -263,11 +265,24 @@ pub fn verify_redemption_quorum(
 }
 
 impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, K> {
+    /// Bind the supervised verifier's dedicated signing key and rollback counter
+    /// before serving. An unprovisioned role must never use another service's store.
+    pub fn with_verifier_store(mut self, store: Option<Arc<K>>) -> Self {
+        self.verifier_keys = store;
+        self
+    }
+
+    fn verifier_store(&self) -> Result<&Arc<K>> {
+        self.verifier_keys
+            .as_ref()
+            .ok_or(Error::Refused(Outcome::TargetUnavailable))
+    }
+
     async fn verifier_sign<T: Statement + Send + 'static>(
         &self,
         statement: T,
     ) -> Result<Signed<T>> {
-        let keys = self.keys.clone();
+        let keys = self.verifier_store()?.clone();
         self.compute
             .submit(move || {
                 let signer = keys.signing_key(VERIFIER_KEY)?.ok_or_else(missing)?;
@@ -290,7 +305,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .read(key("verifier-state", &())?)
             .await?
             .ok_or_else(missing)?;
-        if self.keys.state_counter() > state.anchor
+        if self.verifier_store()?.state_counter() > state.anchor
             || (state.configuration.trusted_clock && self.clock.now() < state.last_time)
         {
             return Err(Error::Refused(Outcome::BrokerRecordRegressed));
@@ -308,7 +323,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         self.db.commit(tx).await?;
         // Journal is committed first. Cancellation before this step is repaired by the next
         // operation. A keystore counter ahead of replayed journal state is a rollback refusal.
-        let keys = self.keys.clone();
+        let keys = self.verifier_store()?.clone();
         self.compute
             .submit(move || -> Result<()> {
                 while keys.state_counter() < state.anchor {
@@ -329,7 +344,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let configuration = self.operator(&command, &mut tx).await?;
         configuration.validate()?;
         if self.db.raw(key("verifier-state", &())?).await?.is_some()
-            || self.keys.state_counter() != 0
+            || self.verifier_store()?.state_counter() != 0
         {
             return Err(denied());
         }
@@ -1261,7 +1276,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let mut tx = self.begin_write().await?;
         let configuration = self.operator(&command, &mut tx).await?;
         if self.db.raw(key("verifier-state", &())?).await?.is_some()
-            || self.keys.state_counter() != 0
+            || self.verifier_store()?.state_counter() != 0
             || evidence.entry.scope() != self.db.scope
             || handover != evidence.transition.state
         {

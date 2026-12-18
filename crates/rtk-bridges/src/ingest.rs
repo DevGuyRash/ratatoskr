@@ -23,7 +23,7 @@ pub enum Verifier {
     },
     #[cfg(feature = "github")]
     Github {
-        registration: rtk_webhooks::ingest::IngestRegistration,
+        registration: Box<rtk_webhooks::ingest::IngestRegistration>,
     },
     #[cfg(feature = "discord")]
     Discord {
@@ -31,7 +31,7 @@ pub enum Verifier {
     },
     #[cfg(feature = "sms")]
     Telnyx {
-        registration: rtk_webhooks::ingest::IngestRegistration,
+        registration: Box<rtk_webhooks::ingest::IngestRegistration>,
     },
     #[cfg(feature = "teams")]
     Teams(TeamsKeys),
@@ -254,6 +254,25 @@ fn id_at(v: &serde_json::Value, pointer: &str) -> Result<String> {
     Ok(id)
 }
 impl Verifier {
+    /// Fetch Microsoft’s published signing keys over the supplied network policy.
+    #[cfg(feature = "teams")]
+    pub async fn microsoft_teams(
+        audience: String,
+        network: rtk_net::Network,
+        now: Timestamp,
+        pool: &ComputePool,
+    ) -> Result<Self> {
+        TeamsKeys::discover(
+            audience,
+            network,
+            rtk_net::Origin::parse("https://login.botframework.com").map_err(mapped)?,
+            now,
+            pool,
+        )
+        .await
+        .map(Self::Teams)
+    }
+
     // All real match arms are removed in a build without HTTP ingest features.
     #[allow(unreachable_code, unused_variables)]
     pub async fn verify(
@@ -382,10 +401,22 @@ impl Verifier {
             }
             #[cfg(feature = "teams")]
             Self::Teams(keys) => {
-                keys.verify(header(headers, "authorization")?, now, pool)
-                    .await?;
                 let json: serde_json::Value = serde_json::from_slice(&body).map_err(malformed)?;
-                if json.pointer("/from/role").and_then(|v| v.as_str()) == Some("bot") {
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(
+                        rtk_types::defaults::INGEST_ACK_DEADLINE.as_millis(),
+                    ),
+                    keys.verify(header(headers, "authorization")?, &json, now, pool),
+                )
+                .await
+                .map_err(|_| Error(Outcome::TargetUnavailable))??;
+                let supported = match json.get("type").and_then(|v| v.as_str()) {
+                    Some("message") => true,
+                    Some("invoke") => json.get("value").is_some_and(|v| v.is_object()),
+                    _ => false,
+                };
+                if !supported || json.pointer("/from/role").and_then(|v| v.as_str()) == Some("bot")
+                {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 let id = id_at(&json, "/id")?;
@@ -882,131 +913,13 @@ fn parse_message(platform: Platform, json: &serde_json::Value) -> Result<Inbound
 }
 
 #[cfg(feature = "teams")]
-/// Pinned Bot Framework RS256 issuer/audience/key verification. This ingress verifier does
-/// not validate the `serviceurl` claim or channel endorsements. Activities cannot select a
-/// reply endpoint: outbound calls use only the creator-fixed custodian origin. Do not reuse
-/// this verifier to authorize activity-supplied service URLs or cross-channel bot routing.
-pub struct TeamsKeys {
-    issuer: String,
-    audience: String,
-    keys: std::collections::BTreeMap<String, rsa::RsaPublicKey>,
-}
+mod teams;
 #[cfg(feature = "teams")]
-impl TeamsKeys {
-    /// `jwks` must be fetched from the operator-pinned Bot Framework discovery origin via
-    /// rtk-net. An arbitrary URL or a JWT's untrusted jku/x5u is never followed.
-    pub fn from_published_keys(issuer: String, audience: String, jwks: &[u8]) -> Result<Self> {
-        if jwks.len() > 64 * 1024 || issuer.is_empty() || audience.is_empty() {
-            return Err(Outcome::Malformed.into());
-        }
-        let json: serde_json::Value = serde_json::from_slice(jwks).map_err(malformed)?;
-        let items = json
-            .get("keys")
-            .and_then(|v| v.as_array())
-            .ok_or(Error(Outcome::Malformed))?;
-        if items.len() > 16 {
-            return Err(Outcome::Malformed.into());
-        }
-        let mut keys = std::collections::BTreeMap::new();
-        for k in items {
-            if k.get("kty").and_then(|v| v.as_str()) != Some("RSA") {
-                continue;
-            }
-            let decode = |name: &str| -> Result<Vec<u8>> {
-                let encoded = k
-                    .pointer(name)
-                    .and_then(|v| v.as_str())
-                    .filter(|s| s.len() <= 1400)
-                    .ok_or(Error(Outcome::Malformed))?;
-                data_encoding::BASE64URL_NOPAD
-                    .decode(encoded.as_bytes())
-                    .map_err(malformed)
-            };
-            let n = decode("/n")?;
-            let e = decode("/e")?;
-            if !(256..=1024).contains(&n.len()) || e.len() > 8 {
-                return Err(Outcome::Malformed.into());
-            }
-            let key = rsa::RsaPublicKey::new(
-                rsa::BigUint::from_bytes_be(&n),
-                rsa::BigUint::from_bytes_be(&e),
-            )
-            .map_err(malformed)?;
-            if keys.insert(text_at(k, "/kid")?.into(), key).is_some() {
-                return Err(Outcome::Malformed.into());
-            }
-        }
-        if keys.is_empty() {
-            return Err(Outcome::SignatureInvalid.into());
-        }
-        Ok(Self {
-            issuer,
-            audience,
-            keys,
-        })
-    }
-    async fn verify(&self, authorization: &str, now: Timestamp, pool: &ComputePool) -> Result<()> {
-        use rsa::signature::Verifier;
-        let token = authorization
-            .strip_prefix("Bearer ")
-            .ok_or(Error(Outcome::SignatureInvalid))?;
-        if token.len() > 16 * 1024 {
-            return Err(Outcome::Malformed.into());
-        }
-        let pieces: Vec<_> = token.split('.').collect();
-        if pieces.len() != 3 {
-            return Err(Outcome::Malformed.into());
-        }
-        let decode = |v: &str| {
-            data_encoding::BASE64URL_NOPAD
-                .decode(v.as_bytes())
-                .map_err(malformed)
-        };
-        let header: serde_json::Value =
-            serde_json::from_slice(&decode(pieces[0])?).map_err(malformed)?;
-        if header.get("alg").and_then(|v| v.as_str()) != Some("RS256") {
-            return Err(Outcome::SignatureInvalid.into());
-        }
-        let key = self
-            .keys
-            .get(text_at(&header, "/kid")?)
-            .ok_or(Error(Outcome::SignatureInvalid))?
-            .clone();
-        let signature =
-            rsa::pkcs1v15::Signature::try_from(decode(pieces[2])?.as_slice()).map_err(malformed)?;
-        let signed = format!("{}.{}", pieces[0], pieces[1]);
-        pool.submit(move || {
-            rsa::pkcs1v15::VerifyingKey::<rsa::sha2::Sha256>::new(key)
-                .verify(signed.as_bytes(), &signature)
-        })
-        .map_err(mapped)?
-        .await
-        .map_err(mapped)?
-        .map_err(|_| Error(Outcome::SignatureInvalid))?;
-        let claims: serde_json::Value =
-            serde_json::from_slice(&decode(pieces[1])?).map_err(malformed)?;
-        let sec = now.as_millis() / 1000;
-        let skew = rtk_types::defaults::SIGNATURE_FRESHNESS.as_millis() / 1000;
-        if claims.get("iss").and_then(|v| v.as_str()) != Some(&self.issuer)
-            || claims.get("aud").and_then(|v| v.as_str()) != Some(&self.audience)
-            || claims
-                .get("exp")
-                .and_then(|v| v.as_u64())
-                .is_none_or(|t| t.saturating_add(skew) <= sec)
-            || claims
-                .get("nbf")
-                .and_then(|v| v.as_u64())
-                .is_some_and(|t| t > sec.saturating_add(skew))
-        {
-            return Err(Outcome::SignatureInvalid.into());
-        }
-        Ok(())
-    }
-}
+pub use teams::TeamsKeys;
 
 /// Only the authenticated custodian IPC driver can construct a connection-authenticated
 /// event. Its caller never supplies a boolean asserting that a session is authenticated.
-#[cfg(all(unix, feature = "custodian-http"))]
+#[cfg(all(any(unix, windows), feature = "custodian-http"))]
 pub(crate) fn connection_event(
     platform: Platform,
     source: &str,
@@ -1143,7 +1056,7 @@ pub(crate) fn connection_event(
     Ok(event)
 }
 
-#[cfg(all(unix, feature = "custodian-http"))]
+#[cfg(all(any(unix, windows), feature = "custodian-http"))]
 pub(crate) fn connection_fresh(created_seconds: i64, now: Timestamp) -> bool {
     // The authenticated live connection supplies attempt freshness. Creation time instead
     // limits replay to the deployment's full E4 retention; delayed legitimate events are
@@ -1159,7 +1072,7 @@ pub(crate) fn connection_fresh(created_seconds: i64, now: Timestamp) -> bool {
         && now < created.saturating_add(rtk_types::defaults::DEDUP_RETENTION)
 }
 
-#[cfg(all(unix, feature = "email"))]
+#[cfg(all(any(unix, windows), feature = "email"))]
 impl Ingest {
     /// Native attachments from the authenticated mailbox, deduplicated by account/UIDVALIDITY/
     /// UID. From and DKIM alone remain bridge-asserted. Signature verification belongs on the
@@ -1313,7 +1226,7 @@ impl Ingest {
     }
 }
 
-#[cfg(all(unix, feature = "sms"))]
+#[cfg(all(any(unix, windows), feature = "sms"))]
 pub(crate) fn twilio_event(source: &str, json: serde_json::Value) -> Result<VerifiedEvent> {
     check_id(source)?;
     let id = id_at(&json, "/data/payload/id")?;

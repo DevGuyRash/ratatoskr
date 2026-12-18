@@ -94,6 +94,9 @@ fn policy_shape(policy: &SpacePolicy, group: &GroupPolicy) -> Result<()> {
     document.signature = vec![0; 64];
     document.policy = policy.policy.clone();
     document.validate()?;
+    if policy.policy.join_mode == rtk_proto::JoinMode::AutoAdmit {
+        return Err(Outcome::CapabilityAbsent.into());
+    }
     if policy.policy.confidentiality == rtk_types::Confidentiality::Transparent {
         return Err(Outcome::UnsupportedRequirementUnqualified.into());
     }
@@ -194,9 +197,6 @@ fn plan_named(
         planned.policy.kt_max_staleness = age;
     }
     policy_shape(&planned.policy, &planned.group)?;
-    for granted in planned.policy.rights.values_mut() {
-        *granted = BTreeSet::new();
-    }
     let principals: Vec<_> = planned.policy.rights.keys().copied().collect();
     for principal in principals {
         let rights = space::expected_rights(&planned.policy, principal);
@@ -209,11 +209,11 @@ fn plan_named(
             creator_device: ctx.inner.device,
             digest: space::policy_digest(&planned.policy)?,
         },
-        ctx.inner.keys.signing(),
+        ctx.inner.keys().signing(),
     )?;
     Ok(planned)
 }
-fn create_named(
+pub(crate) fn create_named(
     ctx: &mut Ctx<'_>,
     template: TemplateDocument,
     kind: SpaceKind,
@@ -243,7 +243,7 @@ impl Endpoint {
             if invitation.statement.inviter != ctx.principal()? {
                 return Err(Outcome::PolicyDenied.into());
             }
-            invitation.verify(&ctx.inner.keys.verifying_key())?;
+            invitation.verify(&ctx.inner.keys().verifying_key())?;
             let proposal = crate::ceremony::proposal(
                 invitation.statement.invitee,
                 &crate::TypedDecision::OutgoingInvitation {
@@ -278,7 +278,7 @@ impl Endpoint {
             let destination_label =
                 space::earned_label(ctx, planned.space, &planned.policy, &[certificate], 0)?.label;
             let audience = BTreeSet::from([ctx.principal()?]);
-            let weaker = crate::derivation::requires_declassification(
+            let mut weaker = crate::derivation::requires_declassification(
                 ctx,
                 &sources,
                 &planned.policy,
@@ -292,8 +292,12 @@ impl Endpoint {
                 if !record.policy.holds(ctx.principal()?, "project") {
                     return Err(Outcome::PolicyDenied.into());
                 }
-                if weaker && !record.policy.holds(ctx.principal()?, "declassify") {
-                    return Err(Outcome::PolicyDenied.into());
+                if destination_label > space::info(ctx, source.space)?.label {
+                    weaker = true;
+                    if !record.policy.holds(ctx.principal()?, "declassify") {
+                        return Err(Outcome::PolicyDenied.into());
+                    }
+                    crate::identity_journal::require_high_risk(ctx)?;
                 }
                 crate::dispatch::retention_gate(ctx, *source)?.map_err(SdkError::Outcome)?;
             }
@@ -490,7 +494,10 @@ impl Endpoint {
                     .retention_options
                     .as_ref()
                     .is_none_or(|o| o.force_mls_update),
-                reporting_enabled: next.retention_options.as_ref().is_some_and(|o| o.reporting),
+                reporting_enabled: next
+                    .retention_options
+                    .as_ref()
+                    .map_or(next.policy.community_reporting, |o| o.reporting),
             }
             .validate_content_audit(
                 &space::roster(ctx, space)?
@@ -505,7 +512,7 @@ impl Endpoint {
                     creator_device: ctx.inner.device,
                     digest: space::policy_digest(&next)?,
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?;
             let change = Change {
                 base,
@@ -528,7 +535,8 @@ impl Endpoint {
                 crate::outbox::prepare_membership(ctx, space, Some(carrier))?;
                 record = space::load(ctx.tx, space)?;
                 let header = crate::outbox::commit_header(ctx, &mut record)?;
-                let signer = ctx.inner.keys.mls();
+                let keys = ctx.inner.keys();
+                let signer = keys.mls();
                 let commit = with_mls(ctx, |p, v| {
                     Ok(Group::from_space(space).update_policy(p, signer, &header, &group, v)?)
                 })?;
@@ -652,10 +660,26 @@ impl Endpoint {
         let (policy, retention) = self
             .run(move |ctx| {
                 let record = space::load(ctx.tx, space)?;
-                Ok((
-                    crate::local_broker::initial_policy(&record)?,
-                    record.policy.envelope()?.retention,
-                ))
+                let stored = ctx
+                    .tx
+                    .get::<rtk_broker::SpacePolicy>(crate::join::BROKER_POLICY, space.as_bytes())?;
+                // A listing change must preserve the broker's role assignments and budget slices.
+                let mut policy = match &stored {
+                    Some(previous) => previous.clone(),
+                    None => crate::local_broker::initial_policy(&record)?,
+                };
+                policy.visibility = record.policy.policy.discoverability;
+                policy.confidentiality = record.policy.policy.confidentiality;
+                crate::join::apply_listing(ctx, &record, stored.as_ref(), &mut policy)?;
+                // The broker fences on its own generation, which a listing or floor change
+                // advances without a sealed policy revision: publish its successor.
+                if let Some(stored) = &stored {
+                    policy.generation = stored
+                        .generation
+                        .next()
+                        .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
+                }
+                Ok((policy, record.policy.envelope()?.retention))
             })
             .await?;
         let generation = policy.generation;
@@ -821,7 +845,7 @@ pub(crate) fn apply(
     if change.policy.creator != record.policy.creator
         || change.policy.kind != record.policy.kind
         || change.group.membership != record.group.membership
-        || crate::facts::principal_of(ctx.tx, change.statement.statement.creator_device)
+        || crate::facts::principal_of(ctx.tx, change.statement.statement.creator_device)?
             != Some(sender)
     {
         return Err(Outcome::PolicyDenied.into());
@@ -897,7 +921,7 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let record = space::load(ctx.tx, space)?;
             if let Some(id) = record.pending_commit && native_commit(ctx.tx, id)? {
-                let entry = crate::outbox::load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
+                let entry = crate::outbox::load(ctx.tx, id)?.ok_or_else(|| crate::store::missing("pending commit entry"))?;
                 if matches!(entry.kind, crate::outbox::EntryKind::Commit(ref purpose) if matches!(**purpose, space::CommitPurpose::Remove { device: target } if target == device)) { return Ok(id); }
             }
             let id = space::remove_device(ctx, space, device, false)?;
@@ -927,8 +951,9 @@ impl Endpoint {
         }
         let commit = self
             .run(move |ctx| {
-                let entry =
-                    crate::outbox::load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
+                // The marker binds this endpoint's own commit entry, which is there.
+                let entry = crate::outbox::load(ctx.tx, id)?
+                    .ok_or_else(|| crate::store::missing("native commit entry"))?;
                 if let crate::outbox::EntryState::Accepted { seq, .. } = entry.state {
                     return Ok(Err(seq));
                 }
@@ -941,11 +966,18 @@ impl Endpoint {
                     return Err(Outcome::PolicyInputStale.into());
                 };
                 let crate::outbox::EntryKind::Commit(purpose) = entry.kind else {
-                    return Err(Outcome::PolicyDenied.into());
+                    return Err(crate::store::corrupt("native commit entry"));
                 };
+                let mut rotation = None;
+                let mut consents = Vec::new();
+                let mut permissions = Vec::new();
                 let (adds, removes, welcome) = match *purpose {
                     space::CommitPurpose::Remove { device } => (vec![], vec![device], vec![]),
                     space::CommitPurpose::Update => (vec![], vec![], vec![]),
+                    space::CommitPurpose::Rotate(ref rotated) => {
+                        rotation = Some(rotated.clone());
+                        (vec![], vec![], vec![])
+                    }
                     space::CommitPurpose::Add {
                         ref consent,
                         ref welcome,
@@ -965,6 +997,15 @@ impl Endpoint {
                             .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
                             .certificate
                             .clone();
+                        // The device's consent goes with it: the evidence of its admission the
+                        // space's sequencer gives the broker homing its principal (§4.6).
+                        if let Some(permission) = ctx.tx.get(
+                            "identity-join-permission",
+                            &crate::native_broker::permission_key(consent)?,
+                        )? {
+                            permissions.push(permission);
+                        }
+                        consents.push((**consent).clone());
                         (vec![certificate], vec![], welcome.clone())
                     }
                 };
@@ -975,6 +1016,9 @@ impl Endpoint {
                     adds,
                     removes,
                     welcome,
+                    rotation,
+                    consents,
+                    permissions,
                 }))
             })
             .await?;
@@ -1249,6 +1293,9 @@ pub(crate) async fn self_remove_frame(
                     adds: vec![],
                     removes: vec![device],
                     welcome: vec![],
+                    rotation: None,
+                    consents: vec![],
+                    permissions: vec![],
                 },
             )
             .map_err(SdkError::from)

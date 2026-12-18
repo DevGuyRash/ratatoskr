@@ -175,6 +175,8 @@ pub enum SecretParameterRule {
     Boolean {},
 }
 
+// Each tagged rule uses a remote derive to deserialize the original enum after
+// object validation. Calling the enum's own Deserialize here would recurse.
 impl<'de> Deserialize<'de> for SecretParameterRule {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
@@ -190,10 +192,7 @@ impl<'de> Deserialize<'de> for SecretParameterRule {
             Enumeration { values: Vec<String> },
             Boolean {},
         }
-        let json = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
-        if !json.get().trim_start().starts_with('{') {
-            return Err(serde::de::Error::custom("expected a tagged object"));
-        }
+        let json = crate::registry::object_json(deserializer)?;
         Fields::deserialize(&mut serde_json::Deserializer::from_str(json.get()))
             .map_err(serde::de::Error::custom)
     }
@@ -236,10 +235,7 @@ impl<'de> Deserialize<'de> for ContainedForm {
             File { path: String },
             Stdin {},
         }
-        let json = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
-        if !json.get().trim_start().starts_with('{') {
-            return Err(serde::de::Error::custom("expected a tagged object"));
-        }
+        let json = crate::registry::object_json(deserializer)?;
         Fields::deserialize(&mut serde_json::Deserializer::from_str(json.get()))
             .map_err(serde::de::Error::custom)
     }
@@ -284,10 +280,7 @@ impl<'de> Deserialize<'de> for SecretDestination {
                 arguments: Vec<String>,
             },
         }
-        let json = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
-        if !json.get().trim_start().starts_with('{') {
-            return Err(serde::de::Error::custom("expected a tagged object"));
-        }
+        let json = crate::registry::object_json(deserializer)?;
         Fields::deserialize(&mut serde_json::Deserializer::from_str(json.get()))
             .map_err(serde::de::Error::custom)
     }
@@ -330,10 +323,7 @@ impl<'de> Deserialize<'de> for VeiledForm {
             File { path: String },
             Stdin {},
         }
-        let json = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
-        if !json.get().trim_start().starts_with('{') {
-            return Err(serde::de::Error::custom("expected a tagged object"));
-        }
+        let json = crate::registry::object_json(deserializer)?;
         Fields::deserialize(&mut serde_json::Deserializer::from_str(json.get()))
             .map_err(serde::de::Error::custom)
     }
@@ -379,10 +369,7 @@ impl<'de> Deserialize<'de> for SecretBudgetInput {
                 slices: Vec<SecretBudgetSlice>,
             },
         }
-        let json = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
-        if !json.get().trim_start().starts_with('{') {
-            return Err(serde::de::Error::custom("expected a tagged object"));
-        }
+        let json = crate::registry::object_json(deserializer)?;
         Fields::deserialize(&mut serde_json::Deserializer::from_str(json.get()))
             .map_err(serde::de::Error::custom)
     }
@@ -458,6 +445,16 @@ impl From<ControllerKeyId> for rtk_proto::ControllerKeyId {
     }
 }
 
+/// Lowercase hexadecimal text for the 16-byte ID of an entry in the endpoint's outbox, which is
+/// also the idempotency key its send carries on the wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+pub struct OutboxId(
+    #[serde(with = "hex16")]
+    #[schemars(schema_with = "hex16::schema")]
+    pub [u8; 16],
+);
+
 /// Lowercase hexadecimal text for the protocol's 16-byte LedgerId.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(transparent)]
@@ -486,6 +483,15 @@ pub struct TransferId(
     pub [u8; 16],
 );
 
+/// An endpoint-local reminder (§6.10), named only on the device that holds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+pub struct ReminderId(
+    #[serde(with = "hex16")]
+    #[schemars(schema_with = "hex16::schema")]
+    pub [u8; 16],
+);
+
 mod hex16 {
     use serde::Deserialize;
     pub fn serialize<S: serde::Serializer>(bytes: &[u8; 16], s: S) -> Result<S::Ok, S::Error> {
@@ -504,6 +510,29 @@ mod hex16 {
     }
     pub fn schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
         schemars::json_schema!({"type":"string","pattern":"^[0-9a-f]{32}$"})
+    }
+}
+
+/// An optional 32-byte value as lowercase hex.
+pub(super) mod hex32_option {
+    use serde::{Deserialize, Serialize};
+    #[derive(Serialize, Deserialize)]
+    #[serde(transparent)]
+    struct Hex(#[serde(with = "super::hex32")] [u8; 32]);
+    pub fn serialize<S: serde::Serializer>(
+        bytes: &Option<[u8; 32]>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        bytes.map(Hex).serialize(s)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<[u8; 32]>, D::Error> {
+        Ok(Option::<Hex>::deserialize(d)?.map(|hex| hex.0))
+    }
+    pub fn schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let _ = generator;
+        schemars::json_schema!({"type":["string","null"],"pattern":"^[0-9a-f]{64}$"})
     }
 }
 

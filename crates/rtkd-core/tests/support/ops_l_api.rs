@@ -35,6 +35,17 @@ impl Api {
         path: &std::path::Path,
         runtime: Arc<rtkd_core::endpoint::EndpointRuntime>,
     ) -> Self {
+        Self::start_with_peers(path, runtime, vec![]).await
+    }
+
+    pub async fn start_with_peers(
+        path: &std::path::Path,
+        runtime: Arc<rtkd_core::endpoint::EndpointRuntime>,
+        peers: Vec<(
+            rtkd_core::process::ProcessRole,
+            rtkd_core::supervisor::RoleHandle,
+        )>,
+    ) -> Self {
         let pool = Arc::new(
             rtk_crypto::ComputePool::new(1.try_into().unwrap(), 16.try_into().unwrap()).unwrap(),
         );
@@ -55,10 +66,11 @@ impl Api {
                 controller: rtk_types::ControllerSeparation::Cc3,
                 delegate: rtk_types::DelegateClass::D2,
                 basis: rtk_api::dto::ClassBasis::Declared,
+                s2_guidance: None,
                 unavailable: vec![],
             },
             running: vec![rtk_api::dto::DaemonRole::Endpoint],
-            peers: vec![],
+            peers,
             custodian: None,
             state_dir: path.to_owned(),
             embedded_broker: false,
@@ -95,6 +107,10 @@ impl Api {
             stop,
             task: Some(task),
         }
+    }
+    /// The dispatch context the daemon's background owners run against.
+    pub fn context(&self) -> Arc<DispatchContext> {
+        self.context.clone()
     }
     pub fn another_client(&self) -> LocalClient {
         let token = self.tokens.mint(&mut rand_core::OsRng).unwrap();
@@ -142,18 +158,25 @@ pub async fn broker_runtime() -> (
             .await
             .unwrap(),
     );
+    let (endpoint, server) = provision_broker(&state, &runtime).await;
+    let (space, info) = runtime.ensure_solo().await.unwrap();
+    runtime.start_remote_broker(&endpoint).await.unwrap();
+    (state, runtime, server, space, info)
+}
+
+pub async fn provision_broker(
+    state: &tempfile::TempDir,
+    runtime: &rtkd_core::endpoint::EndpointRuntime,
+) -> (String, rtk_sdk::local_broker::LocalSequencer) {
     let directory = state.path().join("broker");
     let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     rtk_sdk::local_broker::prepare(&directory, runtime.broker_anchor().await.unwrap(), port)
         .unwrap();
     drop(listener);
-    rtk_sdk::local_broker::provision_identity(
-        &directory,
-        &runtime.endpoint().identity().await.unwrap(),
-    )
-    .await
-    .unwrap();
+    rtk_sdk::local_broker::provision_endpoint(&directory, runtime.endpoint())
+        .await
+        .unwrap();
     let ca = std::fs::read(directory.join("tls.der")).unwrap();
     let tls = rtk_net::tls::TlsIdentity::from_pkcs8(
         vec![ca.clone().into()],
@@ -182,7 +205,5 @@ pub async fn broker_runtime() -> (
         rtk_codec::to_vec(&provision).unwrap(),
     )
     .unwrap();
-    let (space, info) = runtime.ensure_solo().await.unwrap();
-    runtime.start_remote_broker(&endpoint).await.unwrap();
-    (state, runtime, server, space, info)
+    (endpoint, server)
 }

@@ -8,6 +8,7 @@ proptest! {
     #[test]
     fn arbitrary_mls_policy_keypackage_and_welcome_input_never_panics(bytes in proptest::collection::vec(any::<u8>(),0..2048)) {
         let _=Envelope::decode(&bytes);
+        let _=Group::welcome_recipient(&bytes);
         if let Ok(policy)=GroupPolicy::decode(&bytes) {prop_assert_eq!(policy.encode().unwrap(),bytes.clone());}
         let w=World::new();let mut alice=w.device(1);let mut bob=w.device(2);
         let group=alice.create(&w,space(),GroupPolicy::default());let header=alice.header(space());

@@ -1,0 +1,155 @@
+//! PRD §§4.9 and 17.5. The same caller contract over Unix IPC or a Windows named pipe.
+#![cfg(any(target_os = "linux", target_os = "macos", windows))]
+use rtk_ipc::{
+    IpcListener, PeerAuthorization, PeerListener, TokenRegistry, connect_local, connect_stream,
+    current_user_id, peer_credentials,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::time::{Duration, timeout};
+
+#[tokio::test]
+async fn peer_verified_stream_has_real_process_identity_and_duplex_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test α").join("local.sock");
+    let listener = PeerListener::bind(&path, current_user_id()).await.unwrap();
+    let server = async {
+        let (mut stream, peer) = listener.accept().await.unwrap();
+        assert_eq!(peer.uid, current_user_id());
+        assert_eq!(peer.pid, Some(std::process::id()));
+        assert_eq!(stream.read_u32().await.unwrap(), 1024);
+        stream.write_u32(2048).await.unwrap();
+    };
+    let client = async {
+        let mut stream = connect_stream(&path).await.unwrap();
+        let peer = peer_credentials(&stream).unwrap();
+        assert_eq!(peer.uid, current_user_id());
+        assert_eq!(peer.pid, Some(std::process::id()));
+        stream.write_u32(1024).await.unwrap();
+        assert_eq!(stream.read_u32().await.unwrap(), 2048);
+    };
+    timeout(Duration::from_secs(8), async {
+        tokio::join!(server, client)
+    })
+    .await
+    .unwrap();
+    assert!(PeerListener::bind(&path, current_user_id()).await.is_err());
+}
+
+#[tokio::test]
+async fn local_authentication_refuses_revoked_tokens_and_allows_reconnect() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("local").join("framed.sock");
+    let registry = TokenRegistry::new();
+    use rand_chacha::rand_core::SeedableRng;
+    let mut rng = rand_chacha::ChaCha20Rng::from_seed([3; 32]);
+    let former = registry.mint(&mut rng).unwrap();
+    let active = registry.mint(&mut rng).unwrap();
+    registry.revoke(former.id());
+    let authorization = PeerAuthorization::for_current_user(registry);
+    let lease = authorization.required_peer();
+    let listener = IpcListener::bind(&path, authorization).await.unwrap();
+    let server = async {
+        assert!(
+            listener
+                .accept()
+                .await
+                .unwrap()
+                .authenticate()
+                .await
+                .is_err()
+        );
+        assert!(lease.check().is_err());
+        for _ in 0..2 {
+            let mut peer = listener
+                .accept()
+                .await
+                .unwrap()
+                .authenticate()
+                .await
+                .unwrap();
+            lease.check().unwrap();
+            assert_eq!(peer.token_id(), active.id());
+            assert_eq!(peer.recv().await.unwrap(), b"ping");
+            peer.send(b"pong").await.unwrap();
+            assert!(peer.recv().await.is_err());
+            assert!(lease.check().is_err());
+        }
+    };
+    let client = async {
+        assert!(connect_local(&path, &former).await.is_err());
+        for _ in 0..2 {
+            let mut stream = connect_local(&path, &active).await.unwrap();
+            stream.send(b"ping").await.unwrap();
+            assert_eq!(stream.recv().await.unwrap(), b"pong");
+        }
+    };
+    timeout(Duration::from_secs(8), async {
+        tokio::join!(server, client)
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_user_pipes_never_translate_arbitrary_unix_uids() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(matches!(
+        PeerListener::bind(dir.path().join("host.sock"), 1).await,
+        Err(rtk_ipc::IpcError::CapabilityAbsent)
+    ));
+}
+
+#[tokio::test]
+async fn a_disconnect_before_accept_does_not_block_the_next_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ipc").join("early.sock");
+    let listener = PeerListener::bind(&path, current_user_id()).await.unwrap();
+    drop(connect_stream(&path).await.unwrap());
+    let _ = timeout(Duration::from_secs(2), listener.accept()).await;
+    let server = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), 3);
+        stream.write_u8(5).await.unwrap();
+    };
+    let client = async {
+        let mut stream = connect_stream(&path).await.unwrap();
+        stream.write_u8(3).await.unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), 5);
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::join!(server, client)
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn local_peers_observe_each_others_process_ids() {
+    const PATH: &str = "RTK_TEST_PEER_PATH";
+    if let Some(socket) = std::env::var_os(PATH) {
+        let mut stream = connect_stream(socket).await.unwrap();
+        let peer = peer_credentials(&stream).unwrap();
+        stream.write_u32(peer.pid.unwrap()).await.unwrap();
+        assert_eq!(stream.read_u32().await.unwrap(), std::process::id());
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("process").join("peer.sock");
+    let listener = PeerListener::bind(&path, current_user_id()).await.unwrap();
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "local_peers_observe_each_others_process_ids"])
+        .env(PATH, &path)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    timeout(Duration::from_secs(15), async {
+        let (mut stream, peer) = listener.accept().await.unwrap();
+        assert_eq!(peer.pid, child.id());
+        assert_eq!(stream.read_u32().await.unwrap(), std::process::id());
+        stream.write_u32(peer.pid.unwrap()).await.unwrap();
+        assert!(child.wait().await.unwrap().success());
+    })
+    .await
+    .unwrap();
+}

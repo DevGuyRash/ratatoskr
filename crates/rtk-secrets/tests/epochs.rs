@@ -287,6 +287,23 @@ fn anchored_commit_rejects_a_fenced_out_custodian_without_redeeming_authorizatio
         command,
         signers: BTreeSet::from([principal(1)]),
     };
+    let release = v
+        .authorize(
+            AuthorizationId([2; 16]),
+            command,
+            Some(ReleaseId([3; 16])),
+            Some(&proof),
+        )
+        .unwrap();
+    assert_eq!(
+        anchor
+            .commit(2, digest, &mut v, &release, Some(&proof))
+            .unwrap_err()
+            .outcome(),
+        Outcome::EpochStale
+    );
+    assert_eq!(anchor.head(), &before);
+    v.redeem(&release, command, Some(&proof)).unwrap();
     let auth = v
         .authorize(AuthorizationId([1; 16]), command, None, Some(&proof))
         .unwrap();

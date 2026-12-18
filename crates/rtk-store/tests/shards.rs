@@ -32,12 +32,9 @@ async fn hot_space_move_resumes_after_interruptions_and_restart() {
     tx.append_ciphertext(DedupKey([1; 32]), vec![1])
         .await
         .unwrap();
-    tx.queue_pointer(QueuePointer {
-        recipient: DeviceId::from_bytes([3; 16]),
-        seq: Seq(1),
-    })
-    .await
-    .unwrap();
+    tx.queue_recipients(Seq(1), vec![DeviceId::from_bytes([3; 16])], 128)
+        .await
+        .unwrap();
     tx.set_cursor(DeviceId::from_bytes([3; 16]), Seq(1))
         .await
         .unwrap();
@@ -103,6 +100,12 @@ async fn hot_space_move_resumes_after_interruptions_and_restart() {
     rtk_env::failpoints::remove("sqlite.move_after_retire");
     assert!(source.sequenced(space, lease).await.is_err());
     assert!(target.sequenced(space, lease).await.is_err());
+    for inactive in [&source, &target] {
+        assert!(matches!(
+            inactive.read_register(space, DedupKey([4; 32])).await,
+            Err(StoreError::Fenced)
+        ));
+    }
     drop(router);
     drop(source);
     drop(target);
@@ -180,6 +183,13 @@ async fn hot_space_move_resumes_after_interruptions_and_restart() {
     let source = SqlitePrimaryStore::open(&paths[0]).unwrap();
     let router = SqliteShardRouter::new(vec![source]).unwrap();
     let hot = router.route(space).await.unwrap();
+    assert_eq!(
+        router
+            .read_register(space, DedupKey([4; 32]))
+            .await
+            .unwrap(),
+        Some(vec![4])
+    );
     assert_eq!(
         hot.label_records(space, LabelRecordKind::History, 0, 10)
             .await
@@ -319,7 +329,9 @@ async fn initial_shards_keep_their_routes_when_the_directory_moves() {
             .collect::<Vec<_>>();
         if legacy {
             // Previous releases stored one hash of the absolute path list in every shard.
-            let names = paths
+            // Windows canonical paths carry a verbatim drive prefix in the original layout.
+            let canonical = paths.each_ref().map(|p| std::fs::canonicalize(p).unwrap());
+            let names = canonical
                 .iter()
                 .map(|path| path.to_str().unwrap())
                 .collect::<Vec<_>>();

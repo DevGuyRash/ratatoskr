@@ -11,23 +11,28 @@ pub use error::{Error, Result};
 
 mod authority;
 pub use authority::*;
+mod bearer;
+pub use bearer::{BearerRng, EnrollmentBearer};
 mod device_code;
 pub use device_code::*;
 mod transparency;
 pub use transparency::STORAGE_KEY;
 mod handles;
 pub use handles::{
-    ControllerHandleRequest, Forward, ForwardRequest, HandleAction, HandleEvent, Resolution,
+    ControllerHandleRequest, Forward, ForwardRequest, HandleAction, HandleEvent, HandleLookup,
+    Resolution,
 };
 mod revocation;
 pub use revocation::*;
 mod monitor;
 pub use monitor::{
-    BindingAuthorization, ExternalStatus, MonitorRegistration, PollSchedule,
+    BindingAuthorization, ExternalStatus, MonitorPage, MonitorRegistration, PollSchedule,
     RecoveryRoleBindingAuthorization, StatusHighWater, StatusSource, poll_schedule,
 };
 #[cfg(feature = "openpgp")]
 pub use monitor::{ExternalRevocation, verify_external_revocation};
+mod binding;
+pub use binding::{BindingSignature, ExternalBindingEvidence};
 mod approval;
 pub use approval::*;
 mod opaque;

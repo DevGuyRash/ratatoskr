@@ -701,9 +701,11 @@ fn appendix_g_rotation_and_replacement_count_one_term_per_lineage() {
         RegistrationResult::Registered(first)
     );
     let mut replacement = registration(3);
+    replacement.version = VersionId([0; 16]);
     replacement.replaces = Some(VersionId([2; 16]));
     register(&mut r, &mut v, replacement, 3).unwrap();
     let recovery = r.recovery(registration(1).slot, now());
+    assert_eq!(recovery.terms.last().unwrap().0, VersionId([0; 16]));
     assert_eq!(recovery.unevidenced_live_values, 2);
     assert_eq!(recovery.probability, 2f64.powi(-80) + 2f64.powi(-128));
     assert_eq!(

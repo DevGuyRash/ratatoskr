@@ -63,3 +63,43 @@ proptest! {
         prop_assert_eq!(rtk_codec::from_slice::<RequestPayload>(&bytes).unwrap(), request);
     }
 }
+
+#[test]
+fn result_retry_counts_are_canonical_and_preserve_existing_outputs() {
+    use rtk_proto::{ResultPayload, ResultStatus};
+    use rtk_types::RequestId;
+
+    #[derive(serde::Serialize)]
+    struct LegacyResult {
+        request: RequestId,
+        status: ResultStatus,
+        #[serde(with = "serde_bytes")]
+        output: Vec<u8>,
+    }
+    let bytes = rtk_codec::to_vec(&LegacyResult {
+        request: RequestId::from_bytes([1; 16]),
+        status: ResultStatus::Completed,
+        output: vec![11, 22],
+    })
+    .unwrap();
+    let mut report: ResultPayload = rtk_codec::from_slice(&bytes).unwrap();
+    assert_eq!(report.possible_duplicates, 0);
+    assert_eq!(rtk_codec::to_vec(&report).unwrap(), bytes);
+    report.possible_duplicates = 2;
+    let extended = rtk_codec::to_vec(&report).unwrap();
+    let restored: ResultPayload = rtk_codec::from_slice(&extended).unwrap();
+    assert_eq!(restored.possible_duplicates, 2);
+    assert_eq!(restored.output, [11, 22]);
+    let mut ambiguous = serde_json::to_value(report).unwrap();
+    ambiguous["possible_duplicates"] = serde_json::json!(0);
+    assert!(serde_json::from_value::<ResultPayload>(ambiguous).is_err());
+}
+
+proptest! {
+    #[test]
+    fn result_payloads_reject_noncanonical_encodings(bytes in prop::collection::vec(any::<u8>(), 0..1024)) {
+        if let Ok(result) = rtk_codec::from_slice::<rtk_proto::ResultPayload>(&bytes) {
+            prop_assert_eq!(rtk_codec::to_vec(&result).unwrap(), bytes);
+        }
+    }
+}

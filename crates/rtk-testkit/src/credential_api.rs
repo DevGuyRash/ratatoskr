@@ -15,6 +15,7 @@ use zeroize::Zeroizing;
 
 struct ApiState {
     expected: Zeroizing<Vec<u8>>,
+    workload: Vec<(Zeroizing<Vec<u8>>, AtomicUsize)>,
     authorized: AtomicUsize,
     refused: AtomicUsize,
     redeemed: AtomicUsize,
@@ -36,7 +37,16 @@ pub struct CredentialApi {
 }
 impl CredentialApi {
     pub async fn start(ca: &TestCa, expected: &[u8]) -> Self {
+        Self::with_bearers(ca, expected, &[]).await
+    }
+
+    /// The W8 handles carry independent values, one per policy and use form.
+    pub async fn with_bearers(ca: &TestCa, expected: &[u8], additional: &[&[u8]]) -> Self {
         let state = Arc::new(ApiState {
+            workload: additional
+                .iter()
+                .map(|value| (Zeroizing::new(value.to_vec()), AtomicUsize::new(0)))
+                .collect(),
             expected: Zeroizing::new(expected.to_vec()),
             authorized: AtomicUsize::new(0),
             refused: AtomicUsize::new(0),
@@ -48,6 +58,7 @@ impl CredentialApi {
         });
         let router = Router::new()
             .route("/resource", get(resource))
+            .route("/resource/workload/{sample}", get(measured_resource))
             .route("/resource/echo", get(echo))
             .route("/resource/named", get(named))
             .route("/resource/reflect", get(reflect))
@@ -67,6 +78,13 @@ impl CredentialApi {
     }
     pub fn spki(&self) -> [u8; 32] {
         self.server.spki()
+    }
+    pub fn additional_counts(&self) -> Vec<usize> {
+        self.state
+            .workload
+            .iter()
+            .map(|(_, n)| n.load(Ordering::SeqCst))
+            .collect()
     }
     pub fn authorized(&self) -> usize {
         self.state.authorized.load(Ordering::SeqCst)
@@ -174,15 +192,9 @@ async fn resource(
     State(state): State<Arc<ApiState>>,
     headers: HeaderMap,
 ) -> (StatusCode, &'static str) {
-    if headers
-        .get("authorization")
-        .and_then(|header| header.as_bytes().strip_prefix(b"Bearer "))
-        == Some(state.expected.as_slice())
-    {
-        state.authorized.fetch_add(1, Ordering::SeqCst);
+    if presented(&state, &headers) {
         (StatusCode::OK, "{\"authorized\":true}")
     } else {
-        state.refused.fetch_add(1, Ordering::SeqCst);
         (StatusCode::UNAUTHORIZED, "credential-refused")
     }
 }
@@ -200,16 +212,10 @@ fn acme(
     answer: impl FnOnce() -> (StatusCode, String),
 ) -> Json {
     let json = [(CONTENT_TYPE, "application/json")];
-    if headers
-        .get("authorization")
-        .and_then(|header| header.as_bytes().strip_prefix(b"Bearer "))
-        == Some(state.expected.as_slice())
-    {
-        state.authorized.fetch_add(1, Ordering::SeqCst);
+    if presented(state, headers) {
         let (status, body) = answer();
         (status, json, body)
     } else {
-        state.refused.fetch_add(1, Ordering::SeqCst);
         (
             StatusCode::UNAUTHORIZED,
             json,
@@ -222,12 +228,65 @@ async fn get_order(
     headers: HeaderMap,
     Path(order): Path<String>,
 ) -> Json {
-    acme(&state, &headers, || {
-        let body = serde_json::json!({
+    acme(&state, &headers, || (StatusCode::OK, order_body(&order)))
+}
+
+// PRD §15.3 W8. Pad valid JSON with insignificant whitespace so the adapter's
+// projected fields stay identical as the amount of input it must inspect grows.
+fn sized(mut body: String, sample: &str) -> String {
+    let bytes = match sample {
+        "w8-256" => 256,
+        "w8-4096" => 4096,
+        "w8-16384" => 16_384,
+        _ => return body,
+    };
+    body.extend(std::iter::repeat_n(' ', bytes - body.len()));
+    body
+}
+
+fn order_body(order: &str) -> String {
+    sized(
+        serde_json::json!({
             "id": order, "status": "paid", "total_cents": 4200, "request_id": "r1"
-        });
-        (StatusCode::OK, body.to_string())
-    })
+        })
+        .to_string(),
+        order,
+    )
+}
+
+async fn measured_resource(
+    state: State<Arc<ApiState>>,
+    headers: HeaderMap,
+    Path(sample): Path<String>,
+) -> (StatusCode, String) {
+    let (status, body) = resource(state, headers).await;
+    (status, sized(body.to_owned(), &sample))
+}
+
+/// A separate HTTPS origin serving the same two public workload documents
+/// without any credential checks. It has no access to the protected service.
+pub struct PublicReference(HttpsServer);
+
+impl PublicReference {
+    pub async fn start(ca: &TestCa) -> Self {
+        let router = Router::new()
+            .route(
+                "/resource/workload/{sample}",
+                get(|Path(sample): Path<String>| async move {
+                    sized(r#"{"authorized":true}"#.to_owned(), &sample)
+                }),
+            )
+            .route(
+                "/v1/orders/{order}",
+                get(|Path(order): Path<String>| async move {
+                    ([(CONTENT_TYPE, "application/json")], order_body(&order))
+                }),
+            );
+        Self(HttpsServer::start(ca, router).await)
+    }
+    pub fn origin(&self) -> String {
+        self.0.base_url()
+    }
 }
 async fn create_order(State(state): State<Arc<ApiState>>, headers: HeaderMap) -> Json {
     acme(&state, &headers, || {
@@ -337,10 +396,17 @@ async fn echo(State(state): State<Arc<ApiState>>, headers: HeaderMap) -> (Status
 
 /// Whether the request presents the expected value as its bearer credential, counted.
 fn presented(state: &ApiState, headers: &HeaderMap) -> bool {
-    let presented = headers
+    let value = headers
         .get("authorization")
-        .and_then(|header| header.as_bytes().strip_prefix(b"Bearer "))
-        == Some(state.expected.as_slice());
+        .and_then(|header| header.as_bytes().strip_prefix(b"Bearer "));
+    let presented = value == Some(state.expected.as_slice())
+        || state.workload.iter().any(|(expected, n)| {
+            if value != Some(expected.as_slice()) {
+                return false;
+            }
+            n.fetch_add(1, Ordering::SeqCst);
+            true
+        });
     let counter = if presented {
         &state.authorized
     } else {

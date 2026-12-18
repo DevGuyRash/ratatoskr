@@ -217,6 +217,21 @@ impl CreationPlan {
             BTreeSet::new(),
         )?)
     }
+    /// An L0 handle discloses no content and grants nothing (§13.5), and its operation is the
+    /// broker's own E1 transaction, so it has no attempt to journal and no disclosure intent. It
+    /// is named by a ledger ID derived from the link, which the broker's one-ledger-one-link rule
+    /// then holds unique.
+    pub fn activate_handle(self) -> Result<LedgeredLink> {
+        let d = &self.declaration;
+        if d.level != LinkLevel::L0
+            || d.verb != LinkVerb::View
+            || d.admission_key.is_none()
+            || d.ledger != handle_ledger(d.link)
+        {
+            return Err(Error::denied());
+        }
+        Ok(LedgeredLink(self.declaration))
+    }
     /// A label ledger entry can reach Possible only after its signed intent was durably
     /// acknowledged. This guard precedes storage of the live row and sealed declaration.
     pub fn activate(
@@ -247,6 +262,10 @@ impl CreationPlan {
         }
         Ok(LedgeredLink(self.declaration))
     }
+}
+/// The ledger ID an L0 handle carries: no disclosure was ledgered, so the link names its own.
+pub fn handle_ledger(link: LinkId) -> rtk_proto::LedgerId {
+    rtk_proto::LedgerId::from_bytes(*link.as_bytes())
 }
 pub struct LedgeredLink(pub(crate) Declaration);
 impl LedgeredLink {
@@ -371,7 +390,7 @@ pub fn prepare_with_defaults(
         if !authority.gateway_accepted {
             return Err(Error::denied());
         }
-        rtk_net::Origin::parse(&gateway.origin)?;
+        crate::urls::require_https(&rtk_net::Origin::parse(&gateway.origin)?)?;
     } else if spec.gateway.is_some() {
         return Err(Error::denied());
     }
@@ -379,7 +398,7 @@ pub fn prepare_with_defaults(
         if ticket {
             return Err(Error::denied());
         }
-        rtk_net::Origin::parse(shortener)?;
+        crate::urls::require_https(&rtk_net::Origin::parse(shortener)?)?;
     }
     let (parameter, default) = lifetime(spec.level, ticket, settings);
     let requested = spec
@@ -535,7 +554,8 @@ pub(crate) fn check_ledger(
         .entry(declaration.ledger)
         .ok_or_else(|| Error::new(Outcome::JournalUnavailable, "missing disclosure intent"))?;
     let intent = entry.intent();
-    if entry.state() != DisclosureState::Possible
+    if entry.exported_object() != Some(rtk_labels::ledger::ExportedObjectId::Link(declaration.link))
+        || entry.state() != DisclosureState::Possible
         || !entry.live(now)
         || intent.space != declaration.space
         || intent.actor != declaration.device
@@ -844,6 +864,8 @@ impl ServingGate {
 /// Computed by the serving assembler from current authenticated policy/burn projections.
 #[derive(Clone, Debug)]
 pub struct ActionFacts {
+    /// The current public key from the sequenced policy, for L0 instructions only.
+    pub admission_key: Option<rtk_crypto::X25519Public>,
     pub creator_authorized: bool,
     pub revoked_capabilities: BTreeSet<Vec<u8>>,
     pub visible: bool,

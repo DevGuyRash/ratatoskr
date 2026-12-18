@@ -28,11 +28,46 @@ fn apply<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) -> ApplyFuture
         Ok(())
     })
 }
+async fn batched_journal_state<P: JournalApplier>(primary: &P) {
+    let scope = Scope::Deployment;
+    let kind = JournalKind::Authority;
+    let a = DedupKey([7; 32]);
+    let b = DedupKey([3; 32]);
+    let missing = DedupKey([2; 32]);
+    let keys = [a, missing, b, a];
+    let read = || primary.states(kind, scope, &keys);
+    assert_eq!(read().await.unwrap(), vec![None; 4]);
+    let mut tx = primary.begin_apply(kind, scope, None).await.unwrap();
+    tx.put_many([(a, vec![1]), (b, vec![2])].into())
+        .await
+        .unwrap();
+    let expected = vec![Some(vec![1]), None, Some(vec![2]), Some(vec![1])];
+    assert_eq!(tx.get_many(&keys).await.unwrap(), expected);
+    tx.commit().await.unwrap();
+    assert_eq!(read().await.unwrap(), expected);
+    assert_eq!(
+        primary
+            .states(JournalKind::Evidence, scope, &keys)
+            .await
+            .unwrap(),
+        vec![None; 4]
+    );
+    let mut tx = primary.begin_apply(kind, scope, None).await.unwrap();
+    tx.put_many([(a, vec![4]), (missing, vec![5])].into())
+        .await
+        .unwrap();
+    assert_eq!(tx.get(a).await.unwrap(), Some(vec![4]));
+    drop(tx);
+    assert_eq!(read().await.unwrap(), expected);
+    assert!(primary.states(kind, scope, &[]).await.unwrap().is_empty());
+}
+
 pub async fn conformance<P: JournalApplier, J: JournalStore>(
     primary: &P,
     journal: &J,
     claim: SeqClaim,
 ) {
+    batched_journal_state(primary).await;
     messages(primary, journal).await;
     let space = SpaceId::from_bytes([124; 16]);
     let lease = SequencerLease::new(Generation(1), BrokerId::from_bytes([124; 32]));
@@ -50,12 +85,9 @@ pub async fn conformance<P: JournalApplier, J: JournalStore>(
         .append_ciphertext(DedupKey([124; 32]), b"ciphertext".to_vec())
         .await
         .unwrap();
-    tx.queue_pointer(QueuePointer {
-        recipient,
-        seq: item.seq,
-    })
-    .await
-    .unwrap();
+    tx.queue_recipients(item.seq, vec![recipient], 128)
+        .await
+        .unwrap();
     tx.put_claim(claim).await.unwrap();
     tx.put(StateTable::LedgerSlices, DedupKey([124; 32]), vec![2])
         .await

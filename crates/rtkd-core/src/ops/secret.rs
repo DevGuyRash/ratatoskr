@@ -17,9 +17,7 @@ use rtk_secrets::{
     },
 };
 use rtk_types::{EffectClass, Generation, LineageId, MraClass, SecretHandleId, UseClass};
-use std::{
-    collections::BTreeMap, fs::OpenOptions, io::Write, os::unix::fs::OpenOptionsExt, path::Path,
-};
+use std::{collections::BTreeMap, io::Write, path::Path};
 
 mod creation;
 #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
@@ -31,15 +29,11 @@ pub use creation::{CreationDecision, activation_decision};
 /// Import preparation exchanges metadata only. The CLI uploads the value directly to the
 /// custodian child, whose independent activation ceremony remains mandatory. A completed plan
 /// is not an activated secret or permission to use it.
-pub async fn dispatch(
+pub(super) async fn dispatch(
     operation: OperationId,
     request: Request,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
-    if request.operation() != operation {
-        return Err(Error::malformed("secret operation mismatch"));
-    }
-
     match request {
         Request::SecretGet(request) => {
             if operation != OperationId::SecretGet {
@@ -327,11 +321,7 @@ async fn restore(
     let connection = peer(&context)?.http_creator(endpoint.principal()).await?;
     let plan = stage_restore(connection.socket(), connection.token(), &backup).await?;
     let token_path = connection.socket().with_extension("token");
-    let mut token_file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&token_path)?;
+    let mut token_file = rtk_crypto::private_fs::create(&token_path)?;
     token_file.write_all(
         connection
             .token()
@@ -526,12 +516,15 @@ async fn prepare_put(
                 .map_err(|_| Error::refused(Outcome::Failed, "policy entropy"))?;
             let issuer = CapabilityIssuer::from_bytes(&issuer_seed);
             let root = issuer.root().map_err(domain)?;
-            let wrapped =
-                crate::secret_state::wrap(&context.state_dir, policy.handle, &issuer_seed)?;
+            let wrapped = crate::secret_state::wrap(
+                endpoint.policy_keys(true).await?.as_ref(),
+                policy.handle,
+                &issuer_seed,
+            )?;
             (issuer, wrapped, root)
         }
         Some(current) => (
-            crate::secret_state::issuer(&context.state_dir, current)?,
+            crate::secret_state::issuer(endpoint.policy_keys(false).await?.as_ref(), current)?,
             current.issuer.clone(),
             current.creator.root,
         ),
@@ -573,8 +566,12 @@ async fn prepare_put(
     let creator = CreatorContext {
         principal,
         root,
-        source: ValueSource::Stdin,
-        unconfined_same_user_agent: context.classes.enforcement == rtk_types::EnforcementClass::X0,
+        source: match input.source {
+            rtk_api::dto::SecretInputSource::Stdin => ValueSource::Stdin,
+            rtk_api::dto::SecretInputSource::Terminal => ValueSource::Terminal,
+            rtk_api::dto::SecretInputSource::File => ValueSource::File,
+        },
+        unconfined_same_user_agent: context.classes.enforcement != rtk_types::EnforcementClass::X2,
     };
     // An import's proposal decides the bare policy; any other path's, the creation too.
     let decision = match &created {
@@ -671,11 +668,7 @@ async fn prepare_put(
     let import = crate::ingest_http::HttpImport { creator, request };
     let plan = prepare_import(connection.socket(), connection.token(), &import).await?;
     let token_path = connection.socket().with_extension("token");
-    let mut token_file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&token_path)?;
+    let mut token_file = rtk_crypto::private_fs::create(&token_path)?;
     token_file.write_all(
         connection
             .token()
@@ -716,9 +709,9 @@ async fn custodian_request(
     use http_body_util::{BodyExt, Full};
     use hyper::Request;
     use hyper_util::rt::TokioIo;
-    let stream = tokio::net::UnixStream::connect(socket).await?;
+    let stream = rtk_ipc::connect_stream(socket).await?;
     let peer = rtk_ipc::peer_credentials(&stream)?;
-    if peer.uid != nix::unistd::geteuid().as_raw() {
+    if peer.uid != rtk_ipc::current_user_id() {
         return Err(Error::refused(
             Outcome::PolicyDenied,
             "custodian creator peer",
@@ -2088,7 +2081,12 @@ async fn confirm_reveal(
     };
     // The reveal credential is held by the confirming device the value is sealed to.
     let holder = key.to_bytes();
-    let token = crate::secret_state::credential(&context.state_dir, &record, holder, now)?;
+    let token = crate::secret_state::credential(
+        endpoint.policy_keys(false).await?.as_ref(),
+        &record,
+        holder,
+        now,
+    )?;
     let answer = peer(context)?
         .gate(rtk_custodian::protocol::GateCall::Reveal(Box::new(
             rtk_custodian::protocol::RevealCall {
@@ -2183,7 +2181,7 @@ pub(crate) async fn post_ledger(
     space: rtk_types::SpaceId,
     ledger: &rtk_proto::Signed<rtk_custodian::UseLedgerEntry>,
 ) -> Result<rtk_types::Seq> {
-    let info = endpoint.space_info(space).await.map_err(domain)?;
+    let position = endpoint.space_position(space).await.map_err(domain)?;
     let body = rtk_codec::to_vec(ledger).map_err(domain)?;
     let intent = rtk_proto::tagged_digest("ratatoskr.secret.use-ledger-post", &(space, &body))
         .map_err(domain)?;
@@ -2196,7 +2194,7 @@ pub(crate) async fn post_ledger(
         .send_idempotent(
             rtk_sdk::Compose::new(
                 space,
-                info.main_thread,
+                position.main_thread,
                 rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
                     name: "rtk.secret.use-ledger/1".into(),
                     body,

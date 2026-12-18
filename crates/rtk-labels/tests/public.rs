@@ -471,6 +471,49 @@ fn reattestation_clears_provenance_without_an_epoch_advance_but_removal_does_not
 }
 
 #[test]
+fn enrollment_stays_visible_on_short_labels_without_repeating_the_sealed_path() {
+    let org = rtk_types::OrgId::from_bytes([29; 16]);
+    let mut input = base_input();
+    let mut certificate = unsafe_cert();
+    certificate.admitted_by = rtk_proto::Admitter::OrgEnrollment(org);
+    input.roster.push(inventory::Member {
+        certificate,
+        custodian_class: rtk_types::CustodianClass::Sc1,
+        admission: AdmissionProvenance::new(Epoch(1), "org enrollment".into(), true, true),
+    });
+    let note = format!("admitted by {org} enrollment");
+    let assert_note = |input: &LabelInputs, expected| {
+        let decision = labels::evaluate(input, Timestamp::UNIX_EPOCH);
+        assert_eq!(decision.label, expected);
+        let lines = decision.render_lines(
+            &LabelHistory::new(),
+            &inventory::PlaintextInventory {
+                destinations: vec![],
+                notify: vec![],
+                members: vec![],
+            },
+            &ledger::ExportedObjects {
+                live: BTreeMap::new(),
+                historical: BTreeMap::new(),
+                revoked: BTreeMap::new(),
+                host_readable_disclosures: 0,
+            },
+        );
+        assert_eq!(lines.label.matches(&note).count(), 1);
+    };
+    assert_note(&input, ConfidentialityLabel::Sealed);
+    input.member_embedded_sequencer = true;
+    input.kt.independent_witnesses = 0;
+    assert_note(&input, ConfidentialityLabel::Sealed);
+    input.violated_bounds.insert(Param::KtWitnessK);
+    assert_note(&input, ConfidentialityLabel::Sealed);
+    input.admission = AdmissionPolicy::Open;
+    assert_note(&input, ConfidentialityLabel::OpenSealed);
+    input.broker_readable = true;
+    assert_note(&input, ConfidentialityLabel::Transparent);
+}
+
+#[test]
 fn removing_a_host_operated_enrollment_service_requires_a_new_epoch() {
     let mut input = base_input();
     input.roster = vec![inventory::Member {
@@ -3200,6 +3243,7 @@ fn broker_observations_require_matching_kind_and_path() {
         false,
     );
     let link_attempt = link.record().statement.clone();
+    let link_id = LinkId::from_bytes([13; 16]);
     let mut ledger = DisclosureLedger::new(space);
     let mut history = LabelHistory::new();
     ledger
@@ -3210,8 +3254,9 @@ fn broker_observations_require_matching_kind_and_path() {
         )
         .unwrap();
     ledger
-        .replay(
-            rtk_proto::EvidenceEvent::Attempt(Box::new(link)),
+        .replay_for_exported_object(
+            link,
+            ledger::ExportedObjectId::Link(link_id),
             Seq(2),
             &mut history,
         )
@@ -3237,6 +3282,22 @@ fn broker_observations_require_matching_kind_and_path() {
                     ReceiptSubject::Effect {
                         effect_id: webhook_attempt.effect_id,
                         attempt_id: webhook_attempt.attempt_id,
+                    },
+                ),
+                &broker_key.verifying_key(),
+            )
+            .unwrap_err()
+            .outcome(),
+        rtk_types::Outcome::NotFound
+    );
+    assert_eq!(
+        ledger
+            .observe(
+                receipt(
+                    ReceiptKind::WebhookDelivered,
+                    ReceiptSubject::Link {
+                        link: link_id,
+                        ip_class: "public".into(),
                     },
                 ),
                 &broker_key.verifying_key(),
@@ -3436,6 +3497,42 @@ fn exported_object_identity_correlates_receipts_counts_and_visibility() {
 }
 
 #[test]
+fn a_replayed_disclosure_cannot_reopen_a_revoked_link() {
+    let key = SigningKey::generate(&mut SeededRng::from_u64(410), KeyClass::Device);
+    let space = SpaceId::from_bytes([1; 16]);
+    let mut ledger = DisclosureLedger::new(space);
+    let mut history = LabelHistory::new();
+    let object = ledger::ExportedObjectId::Link(LinkId::from_bytes([3; 16]));
+    let revoked = Timestamp::from_millis(2_000);
+    let now = Timestamp::from_millis(3_000);
+    let path = DisclosurePath::Link(rtk_types::LinkLevel::L1);
+    for number in [1, 2] {
+        let attempt = disclosure_event(&key, number, space, path.clone(), false);
+        let id = attempt.disclosure().unwrap().statement.ledger_id;
+        ledger
+            .replay_for_exported_object(attempt, object, Seq(number.into()), &mut history)
+            .unwrap();
+        if number == 1 {
+            ledger.revoke_exported_object(object, revoked).unwrap();
+        }
+        let entry = ledger.entry(id).unwrap();
+        assert!(!entry.live(now));
+        assert_eq!(entry.retention(now, None).exposure_end, Some(revoked));
+        let access = ledger::DisclosureAccess {
+            inspect_disclosure: true,
+            ..Default::default()
+        };
+        let view = ledger.visible_entry(id, access).unwrap();
+        assert_eq!(view.revoked_at, Some(revoked));
+        assert_eq!(view.state, DisclosureState::Possible);
+    }
+    let counts = ledger.exported_objects(now);
+    assert!(counts.live.is_empty());
+    assert_eq!(counts.historical["sealed link"], 1);
+    assert_eq!(counts.revoked["sealed link"], 1);
+}
+
+#[test]
 fn revoked_exported_objects_stay_historical_and_reject_later_intents() {
     use ledger::ExportedObjectId;
     let mut rng = SeededRng::from_u64(408);
@@ -3592,6 +3689,14 @@ fn host_ingest_is_gated_by_the_label_without_the_exports_policy_flag() {
     let mut input = base_input();
     input.admission = AdmissionPolicy::Open;
     let mut history = LabelHistory::new();
+    let path = HostDisclosurePath::HostTerminatedIngest;
+    assert_eq!(
+        history
+            .check_host_disclosure(path, Generation(1))
+            .unwrap_err()
+            .outcome(),
+        rtk_types::Outcome::PolicyInputStale
+    );
     history
         .advance(
             Position {
@@ -3607,11 +3712,14 @@ fn host_ingest_is_gated_by_the_label_without_the_exports_policy_flag() {
         history.current().unwrap().decision.label,
         ConfidentialityLabel::OpenSealed
     );
-    assert!(
+    assert_eq!(
         history
-            .check_host_disclosure(HostDisclosurePath::HostTerminatedIngest, Generation(1))
-            .is_ok()
+            .check_host_disclosure(path, Generation(0))
+            .unwrap_err()
+            .outcome(),
+        rtk_types::Outcome::Fenced
     );
+    history.check_host_disclosure(path, Generation(1)).unwrap();
 }
 
 #[test]

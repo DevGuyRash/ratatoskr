@@ -28,6 +28,8 @@ pub mod platform;
 pub mod postgres;
 pub(crate) mod registry;
 pub mod schema;
+#[cfg(feature = "adapter-http")]
+pub mod shlink;
 #[cfg(feature = "adapter-ssh")]
 pub mod ssh;
 

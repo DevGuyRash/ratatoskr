@@ -1,3 +1,4 @@
+//! Attachment integrity and retained copies (PRD §7.9, §8.5 and P8).
 mod common;
 use common::{Member, Pki, WAIT, direct_space, eventually, introduce};
 use rtk_proto::{Payload, PrincipalKind, TextPayload};
@@ -59,6 +60,13 @@ where
             supersedes: None,
         }),
     );
+    let deadline = pki
+        .now()
+        .saturating_add(rtk_types::DurationMs::from_hours(2));
+    compose.burn = Some(rtk_proto::HeaderBurnClass {
+        triggers: rtk_types::BurnClass::new([rtk_types::BurnTrigger::AtTime { at: deadline }]),
+        hide_until_floor: false,
+    });
     compose.attachments.push(first);
     let id = alice.endpoint.send(compose).await.unwrap();
     a.wait_accepted(id, WAIT).await.unwrap();
@@ -78,6 +86,51 @@ where
             .unwrap()
             .as_slice(),
         bytes
+    );
+    // A public SDK caller supplies no separate lineage. The prepared copy carries its
+    // source and inherits the absolute burn deadline even when sent as ordinary text.
+    let copied = alice
+        .endpoint
+        .copy_stored_attachment(
+            message,
+            0,
+            space,
+            "copy.txt".into(),
+            "text/plain".into(),
+            quota,
+            &blobs,
+        )
+        .await
+        .unwrap();
+    assert_ne!(copied.info().ciphertext_hash, info.ciphertext_hash);
+    let mut forwarded = Compose::new(
+        space,
+        thread,
+        Payload::Text(TextPayload {
+            text: "file copy".into(),
+            supersedes: None,
+        }),
+    );
+    forwarded.attachments.push(copied);
+    let outbox = alice.endpoint.send(forwarded).await.unwrap();
+    a.wait_accepted(outbox, WAIT).await.unwrap();
+    let reference = alice.endpoint.sent_ref(outbox).await.unwrap();
+    let copy = alice.endpoint.body(reference).await.unwrap();
+    assert_eq!(copy.lineage.derived_from, [message].into());
+    let header = broker
+        .log(space)
+        .await
+        .into_iter()
+        .find(|item| item.annotation.statement.message_ref() == reference)
+        .unwrap()
+        .header;
+    assert!(
+        header
+            .statement
+            .burn_class
+            .triggers
+            .triggers()
+            .contains(&rtk_types::BurnTrigger::AtTime { at: deadline })
     );
     let before = blobs.reads();
     let (range, total) = bob
@@ -284,4 +337,130 @@ async fn stream_attachments_over_tls_on_postgresql() {
         return;
     };
     attachments(&pki, &broker).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_overlapping_download_clears_the_verified_cache_marker() {
+    use rtk_sdk::BlobTransport;
+    use rtk_types::{HasOutcome, MessageRef, Outcome, SpaceId};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::Notify;
+
+    struct RacingBlobHost<'a> {
+        inner: &'a common::blobs::Blobs,
+        first: AtomicBool,
+        offered: Notify,
+        release: Notify,
+    }
+    impl BlobTransport for RacingBlobHost<'_> {
+        async fn put(
+            &self,
+            space: SpaceId,
+            hash: [u8; 32],
+            index: u32,
+            ciphertext: Vec<u8>,
+        ) -> rtk_sdk::Result<()> {
+            self.inner.put(space, hash, index, ciphertext).await
+        }
+        async fn seal(&self, space: SpaceId, hash: [u8; 32], chunks: u32) -> rtk_sdk::Result<()> {
+            self.inner.seal(space, hash, chunks).await
+        }
+        async fn get(
+            &self,
+            space: SpaceId,
+            hash: [u8; 32],
+            index: u32,
+        ) -> rtk_sdk::Result<Vec<u8>> {
+            let mut bytes = self.inner.get(space, hash, index).await?;
+            if !self.first.swap(true, Ordering::SeqCst) {
+                self.offered.notify_one();
+                self.release.notified().await;
+                bytes[0] ^= 1;
+            }
+            Ok(bytes)
+        }
+        async fn delete(
+            &self,
+            space: SpaceId,
+            hash: [u8; 32],
+            message: MessageRef,
+        ) -> rtk_sdk::Result<()> {
+            self.inner.delete(space, hash, message).await
+        }
+    }
+
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 4521, PrincipalKind::Human).await;
+    let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let space = member
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Team),
+            rtk_sdk::SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    let blobs = common::blobs::Blobs::start(&pki).await;
+    let plaintext = b"attachment verified by the honest overlapping read".to_vec();
+    let prepared = member
+        .endpoint
+        .prepare_attachment(
+            space,
+            std::io::Cursor::new(plaintext.clone()),
+            "overlap.txt".into(),
+            "text/plain".into(),
+            plaintext.len() as u64,
+            &blobs,
+        )
+        .await
+        .unwrap();
+    let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
+    let mut compose = Compose::new(
+        space,
+        thread,
+        Payload::Text(TextPayload {
+            text: "attached".into(),
+            supersedes: None,
+        }),
+    );
+    compose.attachments.push(prepared);
+    let id = member.endpoint.send(compose).await.unwrap();
+    client.wait_accepted(id, WAIT).await.unwrap();
+    let message = member.endpoint.sent_ref(id).await.unwrap();
+    client.close().await;
+    let race = RacingBlobHost {
+        inner: &blobs,
+        first: AtomicBool::new(false),
+        offered: Notify::new(),
+        release: Notify::new(),
+    };
+    let length = plaintext.len() as u32;
+    let (bad, ()) = tokio::time::timeout(WAIT, async {
+        tokio::join!(
+            member
+                .endpoint
+                .read_attachment_range(message, 0, 0, length, &race),
+            async {
+                race.offered.notified().await;
+                let honest = member
+                    .endpoint
+                    .read_attachment_range(message, 0, 0, length, &race)
+                    .await
+                    .unwrap();
+                assert_eq!(honest.0.as_slice(), plaintext.as_slice());
+                race.release.notify_one();
+            }
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(bad.unwrap_err().outcome(), Outcome::DecryptFailed);
+    let restored = member
+        .endpoint
+        .read_attachment_range(message, 0, 0, length, &blobs)
+        .await
+        .unwrap();
+    assert_eq!(restored.0.as_slice(), plaintext.as_slice());
 }

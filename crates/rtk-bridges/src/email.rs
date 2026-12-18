@@ -193,6 +193,56 @@ impl ProtectedMail {
     }
 }
 #[cfg(feature = "openpgp")]
+fn encoded_subject(mut text: &str) -> String {
+    // Fold between RFC 2047 encoded words. Each word contains whole UTF-8 characters.
+    let mut header = String::new();
+    while !text.is_empty() {
+        let at = text.floor_char_boundary(39);
+        if !header.is_empty() {
+            header.push_str("\r\n ");
+        }
+        header.push_str("=?UTF-8?B?");
+        header.push_str(&data_encoding::BASE64.encode(&text.as_bytes()[..at]));
+        header.push_str("?=");
+        text = &text[at..];
+    }
+    header
+}
+
+fn mime_parts(
+    message: &mut String,
+    boundary: &str,
+    text: &str,
+    files: &[crate::outbound::File],
+    max_file: usize,
+) -> Result<()> {
+    if text.len() > 32 * 1024 || files.len() > 16 {
+        return Err(Outcome::Malformed.into());
+    }
+    message.push_str(&format!("--{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n"));
+    let encode = |out: &mut String, body: &[u8]| {
+        if body.is_empty() {
+            out.push_str("\r\n");
+        } else {
+            out.push_str(&data_encoding::BASE64_MIME.encode(body));
+        }
+    };
+    encode(message, text.as_bytes());
+    for file in files {
+        if file.name.len() > 255
+            || file.name.chars().any(char::is_control)
+            || file.bytes.len() > max_file
+        {
+            return Err(Outcome::Malformed.into());
+        }
+        message.push_str(&format!("--{boundary}\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename*=UTF-8''{}\r\nContent-Transfer-Encoding: base64\r\n\r\n",filename_parameter(&file.name)));
+        encode(message, &file.bytes);
+    }
+    message.push_str(&format!("--{boundary}--\r\n"));
+    Ok(())
+}
+
+#[cfg(feature = "openpgp")]
 #[allow(clippy::too_many_arguments)]
 pub fn protect(
     from: &str,
@@ -211,42 +261,18 @@ pub fn protect(
     if now >= key.valid_until {
         return Err(Outcome::PolicyInputStale.into());
     }
-    if date.len() > 78
+    if date.is_empty()
+        || !date.is_ascii()
+        || date.len() > 78
         || date.chars().any(char::is_control)
         || subject.len() > 998
         || subject.chars().any(char::is_control)
-        || files.len() > 16
-        || text.len() > 32 * 1024
     {
         return Err(Outcome::Malformed.into());
     }
     let mut nonce = [0; 16];
     rng.fill_bytes(&mut nonce);
     let boundary = data_encoding::HEXLOWER.encode(&nonce);
-    let mut inner = zeroize::Zeroizing::new(format!(
-        "From: {from}\r\nTo: {to}\r\nDate: {date}\r\nSubject: =?UTF-8?B?{}?=\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; protected-headers=\"v1\"; boundary=\"{boundary}\"\r\n\r\n--{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",
-        data_encoding::BASE64.encode(subject.as_bytes()),
-        data_encoding::BASE64.encode(text.as_bytes())
-    ));
-    for file in files {
-        if file.name.len() > 255
-            || file.name.chars().any(char::is_control)
-            || file.bytes.len() > 16 * 1024 * 1024
-        {
-            return Err(Outcome::Malformed.into());
-        }
-        inner.push_str(&format!("--{boundary}\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename*=UTF-8''{}\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",filename_parameter(&file.name),data_encoding::BASE64.encode(&file.bytes)));
-    }
-    inner.push_str(&format!("--{boundary}--\r\n"));
-    let mut rng = rng;
-    let mut builder = pgp::composed::MessageBuilder::from_bytes("", inner.as_bytes().to_vec())
-        .seipd_v1(&mut rng, pgp::crypto::sym::SymmetricKeyAlgorithm::AES256);
-    builder
-        .encrypt_to_key(&mut rng, &key.key)
-        .map_err(malformed)?;
-    let encrypted = builder
-        .to_armored_string(&mut rng, Default::default())
-        .map_err(malformed)?;
     rng.fill_bytes(&mut nonce);
     let id = data_encoding::HEXLOWER.encode(&nonce);
     let ancestors = parent
@@ -261,24 +287,57 @@ pub fn protect(
     if ancestors.len() > 32 {
         return Err(Outcome::Malformed.into());
     }
-    let threading = parent
-        .map(|p| {
-            format!(
-                "In-Reply-To: <{}@ratatoskr.invalid>\r\nReferences: {}\r\n",
-                p.id,
-                ancestors
-                    .iter()
-                    .map(|id| format!("<{id}@ratatoskr.invalid>"))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            )
-        })
-        .unwrap_or_default();
+    // RFC 9788 §5.2.1: render non-structural fields once, recording every
+    // visible value in the encrypted payload, including the obscured subject.
+    let mut fields = vec![
+        ("From", from.to_owned()),
+        ("To", to.to_owned()),
+        ("Date", date.to_owned()),
+        ("Subject", OUTER_SUBJECT.to_owned()),
+        ("Message-ID", format!("<{id}@ratatoskr.invalid>")),
+    ];
+    if let Some(parent) = parent {
+        fields.push(("In-Reply-To", format!("<{}@ratatoskr.invalid>", parent.id)));
+        fields.push((
+            "References",
+            ancestors
+                .iter()
+                .map(|id| format!("<{id}@ratatoskr.invalid>"))
+                .collect::<Vec<_>>()
+                .join("\r\n "),
+        ));
+    }
+    let mut public = String::new();
+    let mut inner = zeroize::Zeroizing::new(String::new());
+    for (name, value) in &fields {
+        public.push_str(&format!("{name}: {value}\r\n"));
+        let actual = if *name == "Subject" {
+            encoded_subject(subject)
+        } else {
+            value.clone()
+        };
+        inner.push_str(&format!(
+            "{name}: {actual}\r\nHP-Outer: {name}: {value}\r\n"
+        ));
+    }
+    inner.push_str(&format!(
+        "Content-Type: multipart/mixed; hp=\"cipher\"; boundary=\"{boundary}\"\r\n\r\n"
+    ));
+    mime_parts(&mut inner, &boundary, text, files, 16 * 1024 * 1024)?;
+    let mut rng = rng;
+    let mut builder = pgp::composed::MessageBuilder::from_bytes("", inner.as_bytes().to_vec())
+        .seipd_v1(&mut rng, pgp::crypto::sym::SymmetricKeyAlgorithm::AES256);
+    builder
+        .encrypt_to_key(&mut rng, &key.key)
+        .map_err(malformed)?;
+    let encrypted = builder
+        .to_armored_string(&mut rng, Default::default())
+        .map_err(malformed)?;
     rng.fill_bytes(&mut nonce);
     let outer = data_encoding::HEXLOWER.encode(&nonce);
     // PGP/MIME's control part carries only its version; the sole content-bearing part is encrypted.
     let wire = format!(
-        "From: {from}\r\nTo: {to}\r\nDate: {date}\r\nSubject: {OUTER_SUBJECT}\r\nMessage-ID: <{id}@ratatoskr.invalid>\r\n{threading}MIME-Version: 1.0\r\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"{outer}\"\r\n\r\n--{outer}\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--{outer}\r\nContent-Type: application/octet-stream\r\n\r\n{encrypted}\r\n--{outer}--\r\n"
+        "{public}MIME-Version: 1.0\r\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"{outer}\"\r\n\r\n--{outer}\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--{outer}\r\nContent-Type: application/octet-stream\r\n\r\n{encrypted}\r\n--{outer}--\r\n"
     );
     Ok(ProtectedMail {
         bytes: wire.into_bytes(),
@@ -297,22 +356,15 @@ pub fn mirror_mail(
     address(to)?;
     let boundary = "ratatoskr-mirror-part";
     let mut message = format!(
-        "From: {from}\r\nTo: {to}\r\nSubject: Ratatoskr message\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n--{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",
-        data_encoding::BASE64.encode(text.as_bytes())
+        "From: {from}\r\nTo: {to}\r\nSubject: Ratatoskr message\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n"
     );
-    if text.len() > 32768 || files.len() > 16 {
-        return Err(Outcome::Malformed.into());
-    }
-    for file in files {
-        if file.name.len() > 255
-            || file.name.chars().any(char::is_control)
-            || file.bytes.len() > rtk_custodian::adapter::platform::MAX_FILE
-        {
-            return Err(Outcome::Malformed.into());
-        }
-        message.push_str(&format!("--{boundary}\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename*=UTF-8''{}\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",filename_parameter(&file.name),data_encoding::BASE64.encode(&file.bytes)));
-    }
-    message.push_str(&format!("--{boundary}--\r\n"));
+    mime_parts(
+        &mut message,
+        boundary,
+        text,
+        files,
+        rtk_custodian::adapter::platform::MAX_FILE,
+    )?;
     Ok(message.into_bytes())
 }
 

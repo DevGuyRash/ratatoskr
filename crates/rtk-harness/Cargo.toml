@@ -8,6 +8,10 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[[example]]
+name = "coverage"
+test = true
+
 [dependencies]
 rtk-types.workspace = true
 rtk-codec.workspace = true
@@ -15,6 +19,23 @@ rtk-env.workspace = true
 rtk-crypto.workspace = true
 rtk-proto.workspace = true
 rtk-delivery.workspace = true
+rtk-adapters.workspace = true
+rtk-sdk.workspace = true
+rtk-mls = { workspace = true, features = ["test-support"] }
+rtk-broker.workspace = true
+rtk-store-pg.workspace = true
+rtk-wasm.workspace = true
+rtk-api.workspace = true
+rtk-explain.workspace = true
+rtk-custodian = { workspace = true, features = ["adapter-reference"] }
+rtk-identity = { workspace = true, features = ["openpgp"] }
+rtk-ipc.workspace = true
+rtk-bridges = { workspace = true, features = ["openpgp","slack"] }
+rtk-net.workspace = true
+rtk-webhooks.workspace = true
+rtk-links.workspace = true
+rtk-policy.workspace = true
+rtk-secrets.workspace = true
 rtk-retention.workspace = true
 rtk-wake.workspace = true
 rtk-labels.workspace = true
@@ -26,13 +47,29 @@ tokio.workspace = true
 rusqlite = { workspace = true, features = ["backup"] }
 tempfile.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+http.workspace = true
+wat.workspace = true
+age.workspace = true
+rcgen.workspace = true
+tokio-rustls.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true
 data-encoding.workspace = true
 
 [dev-dependencies]
+futures = { workspace = true, features = ["std", "async-await"] }
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["server", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+tokio-tungstenite.workspace = true
+rtk-authority.workspace = true
+rtk-testkit.workspace = true
+rtk-calls = { workspace = true, features = ["test-support"] }
+tokio-postgres.workspace = true
+deadpool-postgres.workspace = true
+rustls.workspace = true
 proptest.workspace = true
-serde_json.workspace = true
 
 [lints]
 workspace = true

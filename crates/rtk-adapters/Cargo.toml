@@ -32,6 +32,9 @@ vt100 = { workspace = true, optional = true }
 filedescriptor = { workspace = true, optional = true }
 nix = { workspace = true, features = ["fs"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
 [dev-dependencies]
 ct-merkle.workspace = true
 data-encoding.workspace = true

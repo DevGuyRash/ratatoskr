@@ -2,14 +2,11 @@ use super::*;
 use rtk_policy::SpaceTemplate;
 use rtk_sdk::SpaceKind;
 
-pub async fn dispatch(
+pub(super) async fn dispatch(
     operation: OperationId,
     request: Request,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
-    if request.operation() != operation {
-        return Err(Error::malformed("space operation mismatch"));
-    }
     let endpoint = context.endpoint()?;
     match (operation, request) {
         (OperationId::SpaceList, Request::SpaceList(input)) => {
@@ -18,7 +15,7 @@ pub async fn dispatch(
                 if input.space.is_some_and(|selected| selected != space) {
                     continue;
                 }
-                items.push(view(
+                items.push(space_view(
                     &endpoint
                         .endpoint()
                         .space_info(space)
@@ -30,7 +27,7 @@ pub async fn dispatch(
         }
         (OperationId::SpaceGet, Request::SpaceGet(input)) => crate::api::completed(
             operation,
-            view(
+            space_view(
                 &endpoint
                     .endpoint()
                     .space_info(input.space)
@@ -249,31 +246,35 @@ pub async fn dispatch(
             remove(operation, input.space, endpoint.principal(), &endpoint).await
         }
         (OperationId::Dm, Request::Dm(input)) => {
-            let peer = match input.target {
-                rtk_api::dto::PrincipalTarget::Id { principal } => principal,
-                rtk_api::dto::PrincipalTarget::Handle { handle } => endpoint
-                    .endpoint()
-                    .resolve_known_handle(handle)
-                    .await
-                    .map_err(domain)?,
-            };
+            use rtk_api::dto::{DmRequest, PrincipalTarget};
             let template = endpoint.release_template(SpaceTemplate::Direct)?;
-            let direct = if let Some(source) = input.from_bridged {
-                endpoint
-                    .endpoint()
-                    .open_direct_from_bridged(source, template)
-                    .await
-            } else {
-                endpoint
-                    .endpoint()
-                    .open_direct(template, peer, input.new, None)
-                    .await
+            let direct = match input {
+                DmRequest::FromBridged { from_bridged } => {
+                    endpoint
+                        .endpoint()
+                        .open_direct_from_bridged(from_bridged, template)
+                        .await
+                }
+                DmRequest::Direct { target, new } => {
+                    let peer = match target {
+                        PrincipalTarget::Id { principal } => principal,
+                        PrincipalTarget::Handle { handle } => endpoint
+                            .endpoint()
+                            .resolve_known_handle(handle)
+                            .await
+                            .map_err(domain)?,
+                    };
+                    endpoint
+                        .endpoint()
+                        .open_direct(template, peer, new, None)
+                        .await
+                }
             }
             .map_err(domain)?;
             match direct {
                 rtk_sdk::DirectSpace::Existing(space) => crate::api::completed(
                     operation,
-                    view(
+                    space_view(
                         &endpoint
                             .endpoint()
                             .space_info(space)
@@ -337,7 +338,7 @@ pub async fn dispatch(
             }
             crate::api::completed(
                 operation,
-                view(
+                space_view(
                     &endpoint
                         .endpoint()
                         .space_info(space)
@@ -430,7 +431,7 @@ async fn create(
         .send_modify(|value| *value = value.wrapping_add(1));
     crate::api::completed(
         operation,
-        view(
+        space_view(
             &endpoint
                 .endpoint()
                 .space_info(space)
@@ -438,12 +439,6 @@ async fn create(
                 .map_err(domain)?,
         ),
     )
-}
-
-fn view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
-    let mut view = super::space_view(info);
-    view.required_capabilities = info.required_capabilities.clone();
-    view
 }
 
 fn profile_for(profile: rtk_api::dto::CryptoProfile) -> rtk_mls::Profile {
@@ -501,7 +496,7 @@ pub(super) async fn commit_policy(
     if operation == OperationId::SpaceUpdate {
         crate::api::completed(
             operation,
-            view(
+            space_view(
                 &endpoint
                     .endpoint()
                     .space_info(space)
@@ -652,4 +647,33 @@ async fn creation_options(
         witness_k,
         kt_max_staleness: input.kt_max_staleness,
     })
+}
+
+impl DispatchContext {
+    /// Drive admission-key rotation (§13.9) for the owner and managed agents.
+    pub async fn run_admission(self: Arc<Self>) {
+        let stop = &self.lifecycle.shutdown;
+        let mut beat = tokio::time::interval(std::time::Duration::from_secs(2));
+        beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => return,
+                _ = beat.tick() => {}
+            }
+            let agents = self.agents.endpoints().await;
+            for runtime in self.endpoint.iter().chain(&agents) {
+                if let Ok(client) = runtime.sequencer().await {
+                    tokio::select! {
+                        () = stop.cancelled() => return,
+                        result = runtime.endpoint().maintain_admission_keys(&client) => {
+                            if let Err(error) = result {
+                                tracing::warn!(outcome = %error.outcome(), "admission key upkeep deferred");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

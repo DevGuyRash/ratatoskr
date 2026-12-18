@@ -1,6 +1,8 @@
 //! §7.7/§18.5: compare authenticated views, attribute actual contradictions, never clear them
 //! with later matching input. Exercise the network receive path on both primary backends.
 mod common;
+#[path = "common/damage.rs"]
+mod damage;
 use common::{Member, Pki, WAIT, direct_space, eventually, introduce};
 use rtk_crypto::KeyStore;
 use rtk_proto::{Payload, PrincipalKind, Signed};
@@ -120,6 +122,24 @@ where
         carry: vec![carried],
         template: pki.template(rtk_policy::SpaceTemplate::Solo),
     };
+    // P8: verify the signed local checkpoint before comparing it to the peer's plan.
+    let key = [
+        space.as_bytes().as_slice(),
+        &plan.checkpoint.statement.position.0.to_be_bytes(),
+    ]
+    .concat();
+    let damage = damage::DamagedBody::record_changed(&alice, "own-checkpoint", key, |bytes| {
+        let mut checkpoint: Signed<rtk_proto::Checkpoint> = rtk_codec::from_slice(bytes).unwrap();
+        checkpoint.statement.epoch_authenticator[0] ^= 1;
+        *bytes = rtk_codec::to_vec(&checkpoint).unwrap();
+    });
+    let error = alice
+        .endpoint
+        .agree_reinitialization(plan.clone(), None)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, rtk_sdk::SdkError::Store(_)), "{error:?}");
+    damage.lift();
     let mut bad = plan.clone();
     bad.carry.push(post);
     assert_eq!(

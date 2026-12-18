@@ -6,6 +6,27 @@ use rtk_store::{EndpointStore, StoreError};
 use rtk_types::{Generation, HasOutcome};
 use rusqlite::OptionalExtension;
 
+struct SourceEvent {
+    source: [u8; 32],
+    event: AuditEvent,
+    generation: Generation,
+}
+
+#[derive(Clone, Copy)]
+enum Stream {
+    Authority,
+    Messages,
+}
+
+impl Stream {
+    fn column(self) -> &'static str {
+        match self {
+            Self::Authority => "authority",
+            Self::Messages => "messages",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AuditStore {
     db: EndpointStore,
@@ -13,6 +34,19 @@ pub struct AuditStore {
 fn sql(error: impl std::fmt::Display) -> StoreError {
     StoreError::Backend(error.to_string())
 }
+fn verified_head(
+    bytes: &[u8],
+    scope: Scope,
+    broker: &rtk_crypto::VerifyingKey,
+) -> Result<JournalHead, StoreError> {
+    let signed: Signed<AuditHead> = rtk_codec::from_slice(bytes).map_err(sql)?;
+    let claimed = signed.verify(broker).map_err(sql)?;
+    if claimed.broker != rtk_proto::BrokerId::from_key(broker) || claimed.head.scope != scope {
+        return Err(StoreError::Refused(rtk_types::Outcome::JournalUnavailable));
+    }
+    Ok(claimed.head)
+}
+
 impl AuditStore {
     pub fn open(path: impl AsRef<std::path::Path>) -> BrokerResult<Self> {
         let db = EndpointStore::open(path)?;
@@ -24,9 +58,9 @@ impl AuditStore {
         Ok(Self { db })
     }
 
-    pub(crate) fn collection_cursor(&self, scope: Scope, messages: bool) -> BrokerResult<u64> {
+    fn collection_cursor(&self, scope: Scope, stream: Stream) -> BrokerResult<u64> {
         Ok(self.db.with_txn(|tx| {
-            let column = if messages { "messages" } else { "authority" };
+            let column = stream.column();
             let cursor: Option<i64> = tx
                 .query_row(
                     &format!("SELECT {column} FROM audit_collection WHERE scope=?1"),
@@ -37,21 +71,6 @@ impl AuditStore {
                 .map_err(sql)?;
             u64::try_from(cursor.unwrap_or(1)).map_err(sql)
         })?)
-    }
-
-    pub(crate) fn collected_through(
-        &self,
-        scope: Scope,
-        messages: bool,
-        next: u64,
-    ) -> BrokerResult<()> {
-        self.db.with_txn(|tx| {
-            let column = if messages { "messages" } else { "authority" };
-            tx.execute(&format!("INSERT INTO audit_collection(scope,{column}) VALUES(?1,?2) ON CONFLICT(scope) DO UPDATE SET {column}=MAX({column},excluded.{column})"),
-                rusqlite::params![rtk_codec::to_vec(&scope).map_err(sql)?, i64::try_from(next).map_err(sql)?]).map_err(sql)?;
-            Ok(())
-        })?;
-        Ok(())
     }
 
     /// Startup verifies complete chains. During publication, append validates every new
@@ -95,15 +114,73 @@ impl AuditStore {
         generation: Generation,
         key: &rtk_crypto::SigningKey,
     ) -> BrokerResult<()> {
+        self.append_page(
+            scope,
+            &[SourceEvent {
+                source,
+                event,
+                generation,
+            }],
+            None,
+            key,
+        )
+    }
+
+    // Each bounded page, its signed head and the cursor are one commit. Concurrent
+    // collectors can see overlapping pages, including a send recovered from a burn proof.
+    fn append_page(
+        &self,
+        scope: Scope,
+        events: &[SourceEvent],
+        progress: Option<(Stream, u64)>,
+        key: &rtk_crypto::SigningKey,
+    ) -> BrokerResult<()> {
+        let scope_bytes = rtk_codec::to_vec(&scope).map_err(sql)?;
+        let verifier = key.verifying_key();
         self.db.with_txn(|tx| {
-            if tx.query_row("SELECT 1 FROM audit_records WHERE source=?1", [source.as_slice()], |_| Ok(())).optional().map_err(sql)?.is_some() { return Ok(()); }
-            let scope_bytes = rtk_codec::to_vec(&scope).map_err(sql)?;
-            let prior: Option<Vec<u8>> = tx.query_row("SELECT value FROM audit_heads WHERE scope=?1", [&scope_bytes], |r| r.get(0)).optional().map_err(sql)?;
-            let mut log = match prior { Some(bytes) => { let signed: Signed<AuditHead> = rtk_codec::from_slice(&bytes).map_err(sql)?; AuditLog::from_head(signed.verify(&key.verifying_key()).map_err(sql)?.head) }, None => AuditLog::new(scope) };
-            let record = log.prepare(event, generation.max(log.head().generation), key).map_err(|e| StoreError::Refused(e.outcome()))?;
-            log.apply(&record, &key.verifying_key()).map_err(|e| StoreError::Refused(e.outcome()))?;
-            tx.execute("INSERT INTO audit_records(scope,position,source,record) VALUES(?1,?2,?3,?4)", rusqlite::params![scope_bytes, i64::try_from(record.statement.entry.position()).map_err(sql)?, source.as_slice(), rtk_codec::to_vec(&record).map_err(sql)?]).map_err(sql)?;
-            tx.execute("INSERT INTO audit_heads(scope,value) VALUES(?1,?2) ON CONFLICT(scope) DO UPDATE SET value=excluded.value", rusqlite::params![scope_bytes, rtk_codec::to_vec(&log.signed_head(key).map_err(sql)?).map_err(sql)?]).map_err(sql)?;
+            let mut seen = tx.prepare("SELECT 1 FROM audit_records WHERE source=?1").map_err(sql)?;
+            let mut insert = tx.prepare(
+                "INSERT INTO audit_records(scope,position,source,record) VALUES(?1,?2,?3,?4)"
+            ).map_err(sql)?;
+            let mut chain = None;
+            for entry in events {
+                if seen.exists([entry.source.as_slice()]).map_err(sql)? {
+                    continue;
+                }
+                let log = match &mut chain {
+                    Some(log) => log,
+                    None => {
+                        let prior: Option<Vec<u8>> = tx.query_row(
+                            "SELECT value FROM audit_heads WHERE scope=?1",
+                            [&scope_bytes], |r| r.get(0),
+                        ).optional().map_err(sql)?;
+                        chain.insert(match prior {
+                            Some(bytes) => AuditLog::from_head(verified_head(&bytes, scope, &verifier)?),
+                            None => AuditLog::new(scope),
+                        })
+                    }
+                };
+                let generation = entry.generation.max(log.head().generation);
+                let record = log.prepare(entry.event.clone(), generation, key)
+                    .map_err(|e| StoreError::Refused(e.outcome()))?;
+                log.apply(&record, &verifier).map_err(|e| StoreError::Refused(e.outcome()))?;
+                insert.execute(rusqlite::params![
+                    scope_bytes, i64::try_from(record.statement.entry.position()).map_err(sql)?,
+                    entry.source.as_slice(), rtk_codec::to_vec(&record).map_err(sql)?
+                ]).map_err(sql)?;
+            }
+            if let Some(log) = chain {
+                let head = log.signed_head(key).map_err(sql)?;
+                tx.execute(
+                    "INSERT INTO audit_heads(scope,value) VALUES(?1,?2) ON CONFLICT(scope) DO UPDATE SET value=excluded.value",
+                    rusqlite::params![scope_bytes, rtk_codec::to_vec(&head).map_err(sql)?],
+                ).map_err(sql)?;
+            }
+            if let Some((stream, next)) = progress {
+                let column = stream.column();
+                tx.execute(&format!("INSERT INTO audit_collection(scope,{column}) VALUES(?1,?2) ON CONFLICT(scope) DO UPDATE SET {column}=MAX({column},excluded.{column})"),
+                    rusqlite::params![scope_bytes, i64::try_from(next).map_err(sql)?]).map_err(sql)?;
+            }
             Ok(())
         })?;
         Ok(())
@@ -118,17 +195,21 @@ impl AuditStore {
     ) -> BrokerResult<Vec<JournalHead>> {
         Ok(self.db.with_txn(|tx| {
             let mut query = tx
-                .prepare("SELECT value FROM audit_heads ORDER BY scope")
+                .prepare("SELECT scope,value FROM audit_heads ORDER BY scope")
                 .map_err(sql)?;
             let mut rows = query.query([]).map_err(sql)?;
             let mut heads = Vec::new();
             while let Some(row) = rows.next().map_err(sql)? {
-                let bytes: Vec<u8> = row.get(0).map_err(sql)?;
-                let signed: Signed<AuditHead> = rtk_codec::from_slice(&bytes).map_err(sql)?;
-                if let Some(broker) = broker {
-                    signed.verify(broker).map_err(sql)?;
-                }
-                heads.push(signed.statement.head);
+                let bytes: Vec<u8> = row.get(1).map_err(sql)?;
+                heads.push(if let Some(broker) = broker {
+                    let scope: Vec<u8> = row.get(0).map_err(sql)?;
+                    verified_head(&bytes, rtk_codec::from_slice(&scope).map_err(sql)?, broker)?
+                } else {
+                    rtk_codec::from_slice::<Signed<AuditHead>>(&bytes)
+                        .map_err(sql)?
+                        .statement
+                        .head
+                });
             }
             Ok(heads)
         })?)
@@ -152,13 +233,7 @@ impl AuditStore {
                 let scope_bytes: Vec<u8> = row.get(0).map_err(sql)?;
                 let scope: Scope = rtk_codec::from_slice(&scope_bytes).map_err(sql)?;
                 let bytes: Vec<u8> = row.get(1).map_err(sql)?;
-                let signed: Signed<AuditHead> = rtk_codec::from_slice(&bytes).map_err(sql)?;
-                let claimed = signed.verify(broker).map_err(sql)?;
-                if claimed.broker != rtk_proto::BrokerId::from_key(broker)
-                    || claimed.head.scope != scope
-                {
-                    return Err(StoreError::Refused(rtk_types::Outcome::JournalUnavailable));
-                }
+                let claimed = verified_head(&bytes, scope, broker)?;
                 let mut log = AuditLog::new(scope);
                 let anchors: Vec<_> = witnessed.iter().filter(|h| h.scope == scope).collect();
                 let mut matched = 0usize;
@@ -186,7 +261,7 @@ impl AuditStore {
                         }
                     }
                 }
-                if log.head() != claimed.head || matched != anchors.len() {
+                if log.head() != claimed || matched != anchors.len() {
                     return Err(StoreError::Refused(rtk_types::Outcome::JournalUnavailable));
                 }
                 seen.insert(scope);
@@ -226,21 +301,22 @@ impl AuditStore {
     }
 }
 
-pub(crate) async fn record<P, J>(
+async fn commit_page<P, J>(
     shared: &std::sync::Arc<crate::context::Shared<P, J>>,
     scope: Scope,
-    source: [u8; 32],
-    event: AuditEvent,
-    generation: Generation,
+    events: Vec<SourceEvent>,
+    stream: Stream,
+    next: u64,
 ) -> BrokerResult<()>
 where
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Clone + 'static,
     J: rtk_store::JournalStore + Clone + 'static,
 {
+    shared.check_running()?;
     let audit = shared.audit.clone();
     let keys = shared.keys.clone();
     crate::space::run_compute(shared, move || {
-        audit.append(scope, source, event.clone(), generation, keys.signing())
+        audit.append_page(scope, &events, Some((stream, next)), keys.signing())
     })
     .await
 }
@@ -255,12 +331,16 @@ where
     J: rtk_store::JournalStore + Clone + 'static,
 {
     use rtk_retention::audit::{AuditKind as K, AuditSubject as S};
+    // Shutdown can discard a page in preparation, but waits for a submitted commit.
     for scope in shared.journals.authority.scopes().await? {
+        shared.check_running()?;
         let audit = shared.audit.clone();
-        let mut from =
-            crate::space::run_compute(shared, move || audit.collection_cursor(scope, false))
-                .await?;
+        let mut from = crate::space::run_compute(shared, move || {
+            audit.collection_cursor(scope, Stream::Authority)
+        })
+        .await?;
         loop {
+            shared.check_running()?;
             let entries = shared
                 .journals
                 .authority
@@ -269,7 +349,11 @@ where
             if entries.is_empty() {
                 break;
             }
+            let mut events = Vec::with_capacity(entries.len());
             for entry in entries {
+                // Bound synchronous decoding to one record per poll even for a full page.
+                tokio::task::yield_now().await;
+                shared.check_running()?;
                 from = entry
                     .position()
                     .checked_add(1)
@@ -282,14 +366,12 @@ where
                 let (kind, subject) = match event {
                     rtk_proto::AuthorityEvent::Burn(notice) => {
                         if let Some(proof) = &data.burn_proof {
-                            record(
-                                shared,
-                                scope,
-                                rtk_proto::tagged_digest(
+                            events.push(SourceEvent {
+                                source: rtk_proto::tagged_digest(
                                     "ratatoskr.audit.sent",
                                     &(notice.space, notice.seq),
                                 )?,
-                                AuditEvent {
+                                event: AuditEvent {
                                     kind: K::Sent,
                                     subject: S::Message(proof.1.statement.message_ref()),
                                     actor: Some(
@@ -297,9 +379,8 @@ where
                                     ),
                                     at: proof.1.statement.delivered_at,
                                 },
-                                entry.generation(),
-                            )
-                            .await?;
+                                generation: entry.generation(),
+                            });
                         }
                         (
                             K::Burned,
@@ -377,31 +458,29 @@ where
                     ),
                     _ => continue,
                 };
-                record(
-                    shared,
-                    scope,
-                    entry.hash().0,
-                    AuditEvent {
+                events.push(SourceEvent {
+                    source: entry.hash().0,
+                    event: AuditEvent {
                         kind,
                         subject,
                         actor: None,
                         at,
                     },
-                    entry.generation(),
-                )
-                .await?;
+                    generation: entry.generation(),
+                });
             }
-            let audit = shared.audit.clone();
-            crate::space::run_compute(shared, move || audit.collected_through(scope, false, from))
-                .await?;
+            commit_page(shared, scope, events, Stream::Authority, from).await?;
         }
         if let Scope::Space(space) = scope {
             let audit = shared.audit.clone();
             let mut from = rtk_types::Seq(
-                crate::space::run_compute(shared, move || audit.collection_cursor(scope, true))
-                    .await?,
+                crate::space::run_compute(shared, move || {
+                    audit.collection_cursor(scope, Stream::Messages)
+                })
+                .await?,
             );
             loop {
+                shared.check_running()?;
                 let page = shared
                     .journals
                     .primary
@@ -410,7 +489,10 @@ where
                 if page.is_empty() {
                     break;
                 }
+                let mut events = Vec::with_capacity(page.len());
                 for item in page {
+                    tokio::task::yield_now().await;
+                    shared.check_running()?;
                     from = rtk_types::Seq(
                         item.seq
                             .0
@@ -419,11 +501,12 @@ where
                     );
                     let message = crate::wire::LogRecord::decode(&item.ciphertext)?;
                     if let Some(sender) = message.sender() {
-                        record(
-                            shared,
-                            scope,
-                            rtk_proto::tagged_digest("ratatoskr.audit.sent", &(space, item.seq))?,
-                            AuditEvent {
+                        events.push(SourceEvent {
+                            source: rtk_proto::tagged_digest(
+                                "ratatoskr.audit.sent",
+                                &(space, item.seq),
+                            )?,
+                            event: AuditEvent {
                                 kind: K::Sent,
                                 subject: S::Message(rtk_types::MessageRef {
                                     space,
@@ -433,16 +516,11 @@ where
                                 actor: Some(sender),
                                 at: message.accepted_at(),
                             },
-                            item.generation,
-                        )
-                        .await?;
+                            generation: item.generation,
+                        });
                     }
                 }
-                let audit = shared.audit.clone();
-                crate::space::run_compute(shared, move || {
-                    audit.collected_through(scope, true, from.0)
-                })
-                .await?;
+                commit_page(shared, scope, events, Stream::Messages, from.0).await?;
             }
         }
     }

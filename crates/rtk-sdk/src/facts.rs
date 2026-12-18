@@ -77,6 +77,16 @@ pub struct RecoveryChange {
     pub device_signature: rtk_crypto::Signature,
 }
 
+/// A device-key continuity rotation in its authenticated position relative to certificate
+/// admissions (§4.5).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyRotationRecord {
+    /// Number of certificates admitted before this rotation.
+    pub after_certificates: usize,
+    /// The rotation, signed by the device's previous key.
+    pub rotation: rtk_identity::DeviceKeyRotation,
+}
+
 /// Initial recovery verifier, bound by the first device before replaying the device-set chain.
 /// Later replacements require both the previous recovery key and an active device.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,9 +103,9 @@ impl Statement for RecoveryBinding {
 }
 
 /// What the endpoint knows, authenticated, about one principal: its credential, its
-/// device-set chain in order (the first entry a self-admitted first device), and KT inclusion
+/// device-set chain in order (starting with the verified enrollment), and KT inclusion
 /// evidence for its devices.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PrincipalFacts {
     /// The principal credential.
     pub credential: Signed<PrincipalCredential>,
@@ -114,6 +124,44 @@ pub struct PrincipalFacts {
     pub kt: Vec<KtProof>,
     /// Append-only device removal transitions; they cannot disappear in a later snapshot.
     pub removals: Vec<DeviceRemoval>,
+    /// Append-only device-key continuity rotations (§4.5). Facts without any keep the shape
+    /// stored before rotations existed (`rtk_broker::wire::compat`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rotations: Vec<KeyRotationRecord>,
+}
+
+impl<'de> Deserialize<'de> for PrincipalFacts {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        use rtk_broker::wire::compat;
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            credential: Signed<PrincipalCredential>,
+            authority: IdentityAuthorityKeyCertificate,
+            chain: Vec<ChainEntry>,
+            recovery_key: Option<VerifyingKey>,
+            recovery_binding: Option<Signed<RecoveryBinding>>,
+            recovery_changes: Vec<RecoveryChange>,
+            kt: Vec<KtProof>,
+            removals: Vec<DeviceRemoval>,
+            #[serde(default)]
+            rotations: compat::Newer<Vec<KeyRotationRecord>>,
+        }
+        let fields: Fields = compat::fields(deserializer)?;
+        Ok(PrincipalFacts {
+            credential: fields.credential,
+            authority: fields.authority,
+            chain: fields.chain,
+            recovery_key: fields.recovery_key,
+            recovery_binding: fields.recovery_binding,
+            recovery_changes: fields.recovery_changes,
+            kt: fields.kt,
+            removals: fields.removals,
+            rotations: fields.rotations.0,
+        })
+    }
 }
 
 impl PrincipalFacts {
@@ -122,10 +170,22 @@ impl PrincipalFacts {
         self.credential.statement.principal_id
     }
 
-    /// Rebuild the authenticated device set, verifying every signature in the chain.
-    pub(crate) fn device_set(&self, now: Timestamp) -> Result<DeviceSet> {
-        self.rebuild_device_set(now, None)
+    pub(crate) fn sponsored_admission(&self) -> Option<&Signed<rtk_proto::SponsoredAdmission>> {
+        let first = self.chain.first()?;
+        self.kt
+            .iter()
+            .filter(|proof| {
+                proof.lookup.identifier == rtk_kt::LookupIdentifier::Principal(self.principal())
+                    && proof
+                        .lookup
+                        .entry
+                        .devices
+                        .contains(&first.certificate.statement)
+            })
+            .find_map(|proof| proof.lookup.entry.sponsored_admission())
     }
+
+    /// Rebuild the authenticated device set, verifying every signature in the chain.
     pub(crate) fn device_set_with_trust(
         &self,
         now: Timestamp,
@@ -184,30 +244,47 @@ impl PrincipalFacts {
                 self.credential.statement.kind,
                 self.recovery_key,
             )?
+        } else if let rtk_proto::Admitter::Device(id) = first.certificate.statement.admitted_by
+            && id != first.certificate.statement.device
+        {
+            let trust = trust.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+            let admission = self
+                .sponsored_admission()
+                .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+            if admission.statement.signer != first.signer {
+                return Err(Outcome::NotAdmitted.into());
+            }
+            DeviceSet::from_sponsored(
+                first.certificate.clone(),
+                admission,
+                &self.authority,
+                trust.root(self.credential.statement.org)?,
+                now,
+                self.credential.statement.kind,
+                self.recovery_key,
+            )?
         } else {
             DeviceSet::from_initial(first.certificate.clone(), &first.signer, self.recovery_key)?
         };
-        let mut changes: Vec<_> = self
-            .removals
-            .iter()
-            .enumerate()
-            .map(|(i, r)| {
-                (
-                    r.after_certificates,
-                    r.removal.statement.removed_at,
-                    false,
-                    i,
+        // Each change in its position: a removal (0), a recovery-signer rotation (1) or a
+        // device-key rotation (2).
+        let mut changes: Vec<_> =
+            self.removals
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (r.after_certificates, r.removal.statement.removed_at, 0u8, i))
+                .chain(
+                    self.recovery_changes.iter().enumerate().map(|(i, r)| {
+                        (r.after_certificates, r.rotation.statement.rotated_at, 1, i)
+                    }),
                 )
-            })
-            .chain(self.recovery_changes.iter().enumerate().map(|(i, r)| {
-                (
-                    r.after_certificates,
-                    r.rotation.statement.rotated_at,
-                    true,
-                    i,
+                .chain(
+                    self.rotations
+                        .iter()
+                        .enumerate()
+                        .map(|(i, r)| (r.after_certificates, r.rotation.rotated_at, 2, i)),
                 )
-            }))
-            .collect();
+                .collect();
         changes.sort_by_key(|(position, at, _, _)| (*position, *at));
         if changes
             .iter()
@@ -221,10 +298,12 @@ impl PrincipalFacts {
         let mut changes = changes.into_iter().peekable();
         for position in 1..=self.chain.len() {
             while changes.peek().is_some_and(|change| change.0 == position) {
-                let (_, _, recovery, index) = changes
+                let (_, _, kind, index) = changes
                     .next()
                     .ok_or(SdkError::Outcome(Outcome::Malformed))?;
-                if recovery {
+                if kind == 2 {
+                    set.apply_device_key_rotation(self.rotations[index].rotation.clone())?;
+                } else if kind == 1 {
                     let rotation = &self.recovery_changes[index];
                     if self.recovery_binding.as_ref().is_some_and(|binding| {
                         rotation.rotation.statement.rotated_at <= binding.statement.bound_at
@@ -280,19 +359,22 @@ impl PrincipalFacts {
             .find(|entry| entry.certificate.statement.device == device)
     }
 
-    /// The newest KT evidence for `device`.
+    /// The newest KT evidence for `device`, as it stands after its key rotations (§4.5).
     pub(crate) fn kt_evidence(
         &self,
         device: DeviceId,
         trust: &KtTrust,
+        org_trust: &TrustAnchors,
         now: Timestamp,
         max_age: rtk_types::DurationMs,
     ) -> Result<KtAdmissionEvidence> {
+        self.entry(device)
+            .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
         let certificate = &self
-            .entry(device)
-            .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
-            .certificate
-            .statement;
+            .device_set_with_trust(now, org_trust)?
+            .device(device)
+            .map(rtk_identity::Device::current_certificate)
+            .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
         let proof = self
             .kt
             .iter()
@@ -424,14 +506,13 @@ pub(crate) fn record(
     if facts.kt.len() > 4096
         || facts.chain.len() > 4096
         || facts.removals.len() > 4096
+        || facts.rotations.len() > 4096
         || facts.recovery_changes.len() > 4096
     {
         return Err(SdkError::Outcome(Outcome::Malformed));
     }
-    let root = trust.root(facts.credential.statement.org)?;
     let credential =
-        rtk_identity::verify_principal_credential(&facts.credential, &facts.authority, root, now)?;
-    facts.device_set_with_trust(now, trust)?;
+        crate::trust::verify_credential(tx, trust, &facts.credential, &facts.authority, now)?;
     for proof in &facts.kt {
         if proof.checkpoint.head().origin != trust.kt.origin
             || proof.checkpoint.head() != &proof.lookup.head
@@ -443,6 +524,9 @@ pub(crate) fn record(
         if entry.principal != credential.principal_id {
             return Err(SdkError::Outcome(Outcome::NotAdmitted));
         }
+    }
+    facts.device_set_with_trust(now, trust)?;
+    for proof in &facts.kt {
         if let Some((left, right)) =
             crate::verification::kt_conflict(tx, &trust.kt, &proof.checkpoint, now)?
         {
@@ -499,7 +583,9 @@ pub(crate) fn record(
         {
             return Err(Outcome::PolicyInputStale.into());
         }
-        if !facts.removals.starts_with(&old.removals) {
+        if !facts.removals.starts_with(&old.removals)
+            || !facts.rotations.starts_with(&old.rotations)
+        {
             return Err(SdkError::Outcome(Outcome::PolicyInputStale));
         }
         if facts.chain.len() < old.chain.len() || facts.chain[..old.chain.len()] != old.chain[..] {
@@ -526,19 +612,36 @@ pub(crate) fn check_certificate(
     trust: &TrustAnchors,
     cert: &DeviceCertificate,
 ) -> std::result::Result<(), rtk_mls::Error> {
-    let Ok(Some(facts)) = load(tx, cert.principal) else {
-        return Err(rtk_mls::Error::Refused(Outcome::PolicyInputStale));
+    let facts = match load(tx, cert.principal) {
+        Ok(Some(facts)) => facts,
+        Ok(None) => return Err(rtk_mls::Error::Refused(Outcome::PolicyInputStale)),
+        // Facts that cannot be read are this endpoint's fault, not input that is stale.
+        Err(_) => return Err(rtk_mls::Error::Storage(rtk_mls::KvError::Unavailable)),
     };
     let set = facts
+        .clone()
         .device_set_at(now, trust)
         .map_err(|_| rtk_mls::Error::Credential)?;
+    // The certificate as it stands after the device's authenticated key rotations (§4.5).
     match set.device(cert.device) {
+        Some(device) if device.is_active() && device.current_certificate() == *cert => Ok(()),
+        // The device's certificate naming a key it never held here: the rotation that
+        // announced the key has not reached this endpoint yet, so the check waits for it.
         Some(device)
             if device.is_active()
-                && device.certificate() == cert
-                && device.current_key() == cert.device_key =>
+                && DeviceCertificate {
+                    device_key: cert.device_key,
+                    admitted_by: rtk_proto::Admitter::Device(cert.device),
+                    ..device.certificate().clone()
+                } == *cert
+                && cert.device_key != device.certificate().device_key
+                && !facts.rotations.iter().any(|record| {
+                    record.rotation.device == cert.device
+                        && (record.rotation.old_key == cert.device_key
+                            || record.rotation.new_key == cert.device_key)
+                }) =>
         {
-            Ok(())
+            Err(rtk_mls::Error::Refused(Outcome::PolicyInputStale))
         }
         _ => Err(rtk_mls::Error::Credential),
     }
@@ -560,14 +663,44 @@ pub(crate) fn device_key(
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))
 }
 
-/// The principal a device belongs to, from the recorded chains.
-pub(crate) fn principal_of(tx: &Tx<'_>, device: DeviceId) -> Option<PrincipalId> {
-    let records: Vec<(Vec<u8>, PrincipalFacts)> = tx.scan(kind::PEER, &[]).ok()?;
-    records.into_iter().find_map(|(_, facts)| {
-        facts
-            .entry(device)
-            .map(|entry| entry.certificate.statement.principal)
-    })
+/// The principal a device belongs to, from the recorded chains: `Ok(None)` for a device no
+/// recorded chain certifies. An `Err` is this endpoint's own storage failing to be read, which
+/// says nothing about the device, and is never "not certified".
+pub(crate) fn principal_of(tx: &Tx<'_>, device: DeviceId) -> Result<Option<PrincipalId>> {
+    if let Some(principal) = tx.get::<PrincipalId>(kind::DEVICE_PRINCIPAL, device.as_bytes())? {
+        let facts: PrincipalFacts =
+            tx.require(kind::PEER, principal.as_bytes(), "device principal")?;
+        if facts.principal() != principal
+            || facts
+                .entry(device)
+                .is_none_or(|e| e.certificate.statement.principal != principal)
+        {
+            return Err(crate::store::corrupt("device principal"));
+        }
+        return Ok(Some(principal));
+    }
+    // Rebuild from the same ordered records as a cold lookup. Preserve the first
+    // principal in key order if historical chains mention the same device.
+    let mut owners = std::collections::BTreeMap::new();
+    for (key, facts) in tx.scan::<PrincipalFacts>(kind::PEER, &[])? {
+        for entry in &facts.chain {
+            let certificate = &entry.certificate.statement;
+            if key != certificate.principal.as_bytes() || facts.principal() != certificate.principal
+            {
+                return Err(crate::store::corrupt("device principal"));
+            }
+            owners
+                .entry(certificate.device)
+                .or_insert(certificate.principal);
+        }
+    }
+    if !owners.contains_key(&device) {
+        return Ok(None);
+    }
+    for (id, principal) in &owners {
+        tx.put(kind::DEVICE_PRINCIPAL, id.as_bytes(), principal)?;
+    }
+    Ok(owners.get(&device).copied())
 }
 
 fn admission_key(
@@ -616,10 +749,24 @@ pub(crate) fn committer_admission(
     package: KeyPackageRef,
     generation: u64,
 ) -> Result<Option<Signed<CommitterAdmission>>> {
-    tx.get(
+    let admission: Option<Signed<CommitterAdmission>> = tx.get(
         kind::ADMISSION,
         &admission_key(space, candidate, committer, package, generation),
-    )
+    )?;
+    if let Some(admission) = &admission {
+        let facts = load(tx, admission.statement.committer_principal)?
+            .ok_or_else(|| crate::store::corrupt("committer admission signer"))?;
+        let key = facts
+            .entry(committer)
+            .ok_or_else(|| crate::store::corrupt("committer admission device"))?
+            .certificate
+            .statement
+            .device_key;
+        admission
+            .verify(&key)
+            .map_err(|_| crate::store::corrupt("committer admission"))?;
+    }
+    Ok(admission)
 }
 
 /// A head may advance or stay; a lower position is a rollback and the same position with
@@ -720,6 +867,10 @@ pub(crate) fn apply_feeds(ctx: &Ctx<'_>, signed: Signed<AuthorityFeeds>) -> Resu
 /// nothing and acts on no loosening. Every such action calls this first; the refusal is
 /// `policy-input-stale`.
 pub(crate) fn require_fresh_authority(tx: &Tx<'_>, now: Timestamp) -> Result<()> {
+    fresh_authority_marks(tx, now).map(drop)
+}
+
+pub(crate) fn fresh_authority_marks(tx: &Tx<'_>, now: Timestamp) -> Result<Marks> {
     // An authenticated log fork is sticky evidence, not an ordinary stale/offline condition.
     // Every effect/secret boundary using this common gate stops with the affected spaces.
     if tx.exists(kind::SINGLETON, b"kt-contradiction")? {
@@ -740,7 +891,7 @@ pub(crate) fn require_fresh_authority(tx: &Tx<'_>, now: Timestamp) -> Result<()>
         tracing::info!(target: "rtk_sdk", "refused an effect-starting action under stale authority");
         return Err(SdkError::Outcome(Outcome::PolicyInputStale));
     }
-    Ok(())
+    Ok(marks)
 }
 
 /// Verify a broker-signed tombstone's authorization (§8.6) against the target's broker
@@ -769,7 +920,7 @@ pub(crate) fn verify_tombstone_with(
     };
     let author = match &held {
         Some(held) => Some(held.sender),
-        None => principal_of(ctx.tx, statement.signed_header.statement.sender_device),
+        None => principal_of(ctx.tx, statement.signed_header.statement.sender_device)?,
     };
     // Explicit/time authorizations do not carry a policy generation. Keep only a reference
     // to the authenticated history used at first verification; later holds cannot invalidate

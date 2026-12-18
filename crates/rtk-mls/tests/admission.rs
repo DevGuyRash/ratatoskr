@@ -62,6 +62,11 @@ fn consent_is_bound_and_rechecked_before_any_welcome_processing() {
             |_| Ok(()),
         )
         .unwrap();
+    assert_eq!(
+        Group::welcome_recipient(&messages.welcome).unwrap(),
+        kp.reference()
+    );
+    assert!(Group::welcome_recipient(&messages.commit).is_err());
     group
         .merge_pending(
             &p,

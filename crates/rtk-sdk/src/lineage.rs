@@ -1,7 +1,7 @@
 //! Sender-authenticated lineage on every message and inherited classes on controlled derivations (PRD §14.8, §6.6 and §8.8).
 use crate::endpoint::Ctx;
 use crate::{Compose, Result, SdkError};
-use rtk_proto::{HeaderBurnClass, MessageLineage, Payload, SealedBody, TrustFloor};
+use rtk_proto::{HeaderBurnClass, MessageLineage, Payload, TrustFloor};
 use rtk_types::Outcome;
 
 pub(crate) fn compose(
@@ -11,6 +11,12 @@ pub(crate) fn compose(
     burn: &mut HeaderBurnClass,
 ) -> Result<MessageLineage> {
     let mut sources = compose.derived_from.clone();
+    sources.extend(
+        compose
+            .attachments
+            .iter()
+            .filter_map(|attachment| attachment.source),
+    );
     if let Some(source) = compose.reply_to
         && crate::receive::message(ctx.tx, source.space, source.seq)?
             .is_some_and(|m| m.reference() == source && m.has_content())
@@ -48,9 +54,7 @@ pub(crate) fn compose(
         let held = crate::receive::message(ctx.tx, reference.space, reference.seq)?
             .filter(|m| m.reference() == reference)
             .ok_or(SdkError::Outcome(Outcome::DependencyMissing))?;
-        let bytes = crate::receive::message_body(ctx.tx, reference.space, reference.seq)?
-            .ok_or(SdkError::Outcome(Outcome::DependencyBurned))?;
-        let source = SealedBody::from_plaintext(&bytes)?;
+        let source = crate::receive::held_body(ctx.tx, &held)?;
         result.derived_from.extend(source.lineage.derived_from);
         result.trust_floor = result.trust_floor.min(source.lineage.trust_floor);
         classes.push(rtk_retention::derivatives::SourceClass {
@@ -85,10 +89,10 @@ pub(crate) fn check(
     ctx: &Ctx<'_>,
     opened: &rtk_proto::Opened,
     sender: &rtk_proto::DeviceCertificate,
-) -> std::result::Result<(), Outcome> {
+) -> Result<()> {
     let body = opened.body();
     if body.lineage.derived_from.len() > 1024 {
-        return Err(Outcome::Malformed);
+        return Err(Outcome::Malformed.into());
     }
     let sender_floor = if matches!(body.payload, Payload::External(_)) {
         TrustFloor::External
@@ -98,40 +102,33 @@ pub(crate) fn check(
         TrustFloor::MemberVerified
     };
     if body.lineage.trust_floor > sender_floor {
-        return Err(Outcome::HeaderMismatch);
+        return Err(Outcome::HeaderMismatch.into());
     }
     let header = &opened.header().statement;
     for reference in &body.lineage.derived_from {
         if reference.space == header.space && reference.seq >= opened.annotation().statement.seq {
-            return Err(Outcome::HeaderMismatch);
+            return Err(Outcome::HeaderMismatch.into());
         }
-        let Some(held) = crate::receive::message(ctx.tx, reference.space, reference.seq)
-            .map_err(|e| rtk_types::HasOutcome::outcome(&e))?
-        else {
+        let Some(held) = crate::receive::message(ctx.tx, reference.space, reference.seq)? else {
             continue;
         };
         if held.reference() != *reference {
-            return Err(Outcome::TargetMismatch);
+            return Err(Outcome::TargetMismatch.into());
         }
-        if let Some(bytes) = crate::receive::message_body(ctx.tx, reference.space, reference.seq)
-            .map_err(|e| rtk_types::HasOutcome::outcome(&e))?
-        {
-            let source = SealedBody::from_plaintext(&bytes)
-                .map_err(|e| rtk_types::HasOutcome::outcome(&e))?;
+        if held.has_content() {
+            let source = crate::receive::held_body(ctx.tx, &held)?;
             if body.lineage.trust_floor > source.lineage.trust_floor
                 || !source
                     .lineage
                     .derived_from
                     .is_subset(&body.lineage.derived_from)
             {
-                return Err(Outcome::HeaderMismatch);
+                return Err(Outcome::HeaderMismatch.into());
             }
         }
         let source_header = &held.header.statement;
-        let record = crate::space::load(ctx.tx, header.space)
-            .map_err(|e| rtk_types::HasOutcome::outcome(&e))?;
-        let envelope = crate::space_management::thread_envelope(ctx.tx, &record, header.thread)
-            .map_err(|e| rtk_types::HasOutcome::outcome(&e))?;
+        let record = crate::space::load(ctx.tx, header.space)?;
+        let envelope = crate::space_management::thread_envelope(ctx.tx, &record, header.thread)?;
         rtk_retention::derivatives::check_quote_class(
             &rtk_retention::derivatives::SourceClass {
                 source: opened.annotation().statement.message_ref(),
@@ -146,8 +143,7 @@ pub(crate) fn check(
                 retention: source_header.retention_class,
             },
             &envelope,
-        )
-        .map_err(|e| rtk_types::HasOutcome::outcome(&e))?;
+        )?;
     }
     Ok(())
 }

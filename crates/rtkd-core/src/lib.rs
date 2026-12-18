@@ -6,50 +6,91 @@
 //! that child. Endpoint enrollment and broker-control assembly remain separate integration seams.
 #![forbid(unsafe_code)]
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod api;
 pub mod ceremony;
 pub mod config;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod custody;
 #[cfg(target_os = "linux")]
 pub(crate) mod descriptor;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod endpoint;
 mod error;
 pub mod forms;
 pub mod frontend;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
+pub mod identity;
+#[cfg(any(unix, windows))]
 mod identity_authority;
 #[cfg(feature = "lan")]
 pub mod lan;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod monitoring;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod ops;
 pub mod platform;
 pub mod process;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod release;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod roles;
 pub mod sandbox;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod secret_confirmation;
 #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
 pub(crate) mod secret_proxy;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) mod secret_run;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) mod secret_state;
 pub mod service;
 pub mod supervisor;
 pub use error::{Error, Result};
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod ingest_http;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod label_runtime;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use label_runtime::wait_for_label_maintenance_tick;
+
+/// Read and validate independently installed KT pins (§7.6) for native clients and daemons.
+pub fn read_trust_bundle(
+    path: &std::path::Path,
+) -> std::result::Result<rtk_sdk::KtTrust, rtk_types::Outcome> {
+    use rtk_types::Outcome;
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nix::libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|_| Outcome::PolicyInputStale)?;
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return Err(Outcome::Malformed);
+    }
+    file.take(rtk_codec::Limits::DEFAULT.max_size as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Outcome::PolicyInputStale)?;
+    let trust: rtk_sdk::KtTrust = rtk_codec::from_slice(&bytes).map_err(|_| Outcome::Malformed)?;
+    rtk_kt::LogHead::empty(trust.origin.clone()).map_err(|_| Outcome::Malformed)?;
+    rtk_kt::VrfPublicKey::from_bytes(trust.vrf.to_bytes()).map_err(|_| Outcome::Malformed)?;
+    trust
+        .witnesses
+        .validate_pins()
+        .map_err(|_| Outcome::PolicyDenied)?;
+    if trust
+        .witnesses
+        .witnesses
+        .iter()
+        .any(|w| w.public_key.to_bytes() == trust.log_key.to_bytes())
+    {
+        return Err(Outcome::PolicyDenied);
+    }
+    Ok(trust)
+}

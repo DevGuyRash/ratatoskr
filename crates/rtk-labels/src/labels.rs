@@ -147,6 +147,26 @@ impl LabelDecision {
         }
     }
     pub fn render(&self) -> String {
+        let mut rendered = self.render_base();
+        if self.label != ConfidentialityLabel::Sealed
+            || self.bound_unavailable_for_label()
+            || self.member_embedded_without_witnesses
+        {
+            self.append_device_disclosures(&mut rendered);
+        }
+        rendered
+    }
+
+    /// Short labels, including bridged conversations, omit the ordinary sealed path list.
+    pub fn append_device_disclosures(&self, rendered: &mut String) {
+        for path in &self.open_paths {
+            if path.path == Some(DisclosurePath::FraudulentDevice) {
+                rendered.push_str(&format!(" {}.", path.description));
+            }
+        }
+    }
+
+    fn render_base(&self) -> String {
         if self.bound_unavailable_for_label() {
             return format!(
                 "Host-confidential unavailable: {}.",
@@ -236,8 +256,8 @@ pub fn evaluate(input: &LabelInputs, now: Timestamp) -> LabelDecision {
             add(
                 Some(DisclosurePath::FraudulentDevice),
                 format!(
-                    "admitted by {} enrollment (same party as host)",
-                    admitter_text(member.certificate.admitted_by)
+                    "{} (same party as host)",
+                    enrollment_disclosure(member.certificate.admitted_by)
                 ),
             );
         }
@@ -357,12 +377,14 @@ fn removal_requires_epoch(
     })
 }
 
-fn admitter_text(admitter: Admitter) -> String {
-    match admitter {
+/// The §4.2 enrollment line shared by space labels and signed directory cards.
+pub fn enrollment_disclosure(admitter: Admitter) -> String {
+    let source = match admitter {
         Admitter::Device(device) => format!("device {device}"),
         Admitter::RecoverySigner(principal) => format!("recovery signer {principal}"),
-        Admitter::OrgEnrollment(org) => format!("org enrollment {org}"),
-    }
+        Admitter::OrgEnrollment(org) => org.to_string(),
+    };
+    format!("admitted by {source} enrollment")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

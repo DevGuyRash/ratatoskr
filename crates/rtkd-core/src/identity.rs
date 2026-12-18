@@ -1,0 +1,1057 @@
+//! The principal identity lifecycle at the daemon (§4.3, §4.5, §4.6, §7.6, §12.9).
+//!
+//! The daemon keeps its principal's identity journal current and, when it holds the principal's
+//! org identity-authority key (a local deployment is its own org), publishes the result in KT:
+//! the controller set an objection window matured into, a linked or removed device, an
+//! installed external-key binding. Identity proposals complete here once their ceremony is
+//! confirmed, and the out-of-band device-link steps of `enroll` run here.
+
+use crate::api::{completed, reported};
+use crate::{Error, Result, endpoint::EndpointRuntime, ops::domain};
+use rtk_api::OperationId;
+use rtk_api::dto::{EnrollLink, EnrollmentResult, Rce, TicketPrincipal};
+use rtk_broker::wire::{
+    AuthorityAccess, IdentityAuthorityAccess, KtCurrent, KtPublication, KtPublish, KtPublished,
+    KtRead, kt_entry_digest,
+};
+use rtk_crypto::{KeyStore, SigningKey};
+use rtk_proto::Signed;
+use rtk_sdk::{
+    BrokerClient, ControllerWrite, Endpoint, IdentityOutcome, LinkProposal, TicketPresented,
+};
+use rtk_types::{Outcome, ProposalId};
+use serde_json::Value;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+/// The daemon key that signs its local org's identity-authority statements.
+const AUTHORITY_KEY: &str = "daemon-identity-authority";
+/// The daemon's working and offline controller keys.
+const WORKING_CONTROLLER_KEY: &str = "daemon-working-controller";
+const RECOVERY_CONTROLLER_KEY: &str = "daemon-recovery-controller";
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+/// How often a running daemon reads its principal's identity journal and publishes the result.
+pub const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
+/// How long after start the first round runs, once the broker session had time to attach.
+const FIRST_MAINTENANCE: Duration = Duration::from_secs(5);
+
+/// The adopted WebAuthn verifier for the relying party this daemon is configured with (§4.2,
+/// §4.11): a human's first device enrolls only with a passkey assertion it verifies, made with
+/// user verification over the enrollment's challenge, and a passkey bound to a controller role
+/// signs only with assertions it verifies over the digest of each statement.
+struct PasskeyVerifier(rtk_crypto::WebAuthnRelyingParty);
+
+impl rtk_identity::WebAuthnVerifier for PasskeyVerifier {
+    fn verify(
+        &self,
+        credential_id: &[u8],
+        cose_key: &[u8],
+        challenge: [u8; 32],
+        authenticator_data: &[u8],
+        client_data_json: &[u8],
+        signature: &[u8],
+    ) -> std::result::Result<(), rtk_identity::IdentityError> {
+        self.0
+            .verify_assertion(
+                credential_id,
+                cose_key,
+                &challenge,
+                authenticator_data,
+                client_data_json,
+                signature,
+            )
+            .map_err(|_| rtk_identity::IdentityError::SignatureInvalid)
+    }
+}
+
+/// Verify passkey assertions for `relying_party` at `endpoint` (§4.2, §4.11): the configured
+/// WebAuthn relying party.
+pub fn install_webauthn(
+    endpoint: &Endpoint,
+    relying_party: rtk_crypto::WebAuthnRelyingParty,
+) -> Result<()> {
+    endpoint
+        .set_webauthn_verifier(Arc::new(PasskeyVerifier(relying_party)))
+        .map_err(domain)
+}
+
+/// The org identity-authority key this daemon holds, if it holds one.
+fn authority_key(runtime: &EndpointRuntime) -> Result<Option<SigningKey>> {
+    match runtime.identity_keys() {
+        Ok(keys) => keys.signing_key(AUTHORITY_KEY).map_err(domain),
+        // A runtime assembled around an SDK endpoint holds no daemon keys.
+        Err(_) => Ok(None),
+    }
+}
+
+/// Bring this daemon's principal identity current: read its identity journal from the
+/// sequencer and, holding the org's identity-authority key, publish the principal's state in
+/// KT. Returns the publication, if one was made.
+pub async fn maintain(runtime: &EndpointRuntime) -> Result<Option<KtPublished>> {
+    let client = runtime.sequencer().await?;
+    let authority = authority_key(runtime)?;
+    maintain_with(runtime.endpoint(), &client, authority.as_ref()).await
+}
+
+/// [`maintain`] for an endpoint, its sequencer session and the identity-authority key it holds.
+/// A key that does not certify the principal's credential publishes nothing: another org's
+/// identity authority publishes that principal. A rotated device key is taken into use once KT
+/// lists it (§4.5); a rotation this round cannot finish goes on at the next.
+pub async fn maintain_with(
+    endpoint: &Endpoint,
+    client: &BrokerClient,
+    authority: Option<&SigningKey>,
+) -> Result<Option<KtPublished>> {
+    let published = publish_with(endpoint, client, authority).await;
+    let _ = endpoint.finish_device_rotation(client).await;
+    published
+}
+
+async fn publish_with(
+    endpoint: &Endpoint,
+    client: &BrokerClient,
+    authority: Option<&SigningKey>,
+) -> Result<Option<KtPublished>> {
+    // A recovered identity opens its objection window as soon as it reaches the sequencer. Until
+    // it does, its high-risk rights stay withheld, so a refusal here only delays them; the next
+    // round tries again.
+    let _ = endpoint.announce_recovery(client).await;
+    // The device-set changes this device made go to the principal's journal, where every other
+    // device of the principal and the org's identity authority read them.
+    endpoint
+        .submit_device_set_changes(client)
+        .await
+        .map_err(domain)?;
+    endpoint.sync_identity(client).await.map_err(domain)?;
+    // The other principals of this device's spaces may have no device left to broadcast a
+    // recovery or re-issuance: their journals are read here too (§4.6, §12.9).
+    endpoint
+        .sync_member_identities(client)
+        .await
+        .map_err(domain)?;
+    let Some(authority) = authority else {
+        return Ok(None);
+    };
+    let identity = endpoint.identity().await.map_err(domain)?;
+    if identity.authority.key != authority.verifying_key() {
+        return Ok(None);
+    }
+    let principal = identity.certificate.statement.principal;
+    let current: KtCurrent = client
+        .request(&KtRead { principal }, REQUEST_TIMEOUT)
+        .await
+        .map_err(domain)?;
+    let previous = current
+        .entry
+        .as_ref()
+        .map(kt_entry_digest)
+        .transpose()
+        .map_err(domain)?;
+    let published = match endpoint
+        .kt_entry(current.entry, current.size)
+        .await
+        .map_err(domain)?
+    {
+        None => None,
+        Some(entry) => {
+            let publication = Signed::sign(
+                KtPublication {
+                    org: identity.credential.statement.org,
+                    entry,
+                    previous,
+                    journal: endpoint.identity_journal_through().await.map_err(domain)?,
+                    issued_at: endpoint.now(),
+                },
+                authority,
+            )
+            .map_err(domain)?;
+            Some(
+                client
+                    .request(&KtPublish { publication }, REQUEST_TIMEOUT)
+                    .await
+                    .map_err(domain)?,
+            )
+        }
+    };
+    // As the org's identity authority, publish what the other principals it certified have
+    // journaled since: a device one of them linked or removed has no authority key of its own.
+    // One that cannot be read or published now is tried again next round.
+    for other in endpoint
+        .certified_principals(authority.verifying_key())
+        .await
+        .map_err(domain)?
+    {
+        let _ = publish_principal(endpoint, client, authority, other).await;
+    }
+    Ok(published)
+}
+
+/// This daemon as `principal`'s org identity authority: its authority key, its sequencer
+/// session and its access to the principal's journal, which it has read up to now.
+async fn authority_for(
+    runtime: &EndpointRuntime,
+    principal: rtk_types::PrincipalId,
+) -> Result<(SigningKey, Arc<BrokerClient>, AuthorityAccess)> {
+    let authority = org_authority(runtime).await?;
+    let client = runtime.sequencer().await?;
+    let endpoint = runtime.endpoint();
+    let access = authority_access(endpoint, &authority, principal).await?;
+    if principal == runtime.principal() {
+        endpoint.sync_identity(&client).await.map_err(domain)?;
+    } else {
+        endpoint
+            .authority_sync(&client, access.clone())
+            .await
+            .map_err(domain)?;
+    }
+    // A principal a re-issuance ended is replaced by a new one: nothing is done for it any more.
+    if endpoint.identity_ended(principal).await.map_err(domain)? {
+        return Err(Error::refused(Outcome::PolicyDenied, "re-issued identity"));
+    }
+    Ok((authority, client, access))
+}
+
+/// The proposal a recovery event journaled for `principal` is shown and vetoed under.
+async fn recovery_proposal(
+    endpoint: &Endpoint,
+    principal: rtk_types::PrincipalId,
+    notice: &rtk_sdk::IdentityNotice,
+) -> Result<Option<ProposalId>> {
+    let Ok(Some(rtk_identity::IdentityEvent::Record(rtk_identity::IdentityRecord::Recovery {
+        announcement,
+        ..
+    }))) = rtk_identity::IdentityEvent::from_authority(&notice.event)
+    else {
+        return Ok(None);
+    };
+    Ok(endpoint
+        .identity_events(principal)
+        .await
+        .map_err(domain)?
+        .recoveries
+        .into_iter()
+        .find(|record| record.announcement == announcement)
+        .and_then(|record| record.event)
+        .and_then(|event| event.digest().ok())
+        .map(|digest| rtk_sdk::proposal_id(&digest)))
+}
+
+/// A recovery-event announcement this identity authority signs for `principal` (§4.6): a
+/// re-issuance, naming the new principal's first `device` when it is journaled for that one,
+/// or the re-establishment of its contested controller set as `controller_set`.
+async fn authority_announcement(
+    endpoint: &Endpoint,
+    authority: &SigningKey,
+    principal: rtk_types::PrincipalId,
+    kind: rtk_identity::RecoveryEventKind,
+    device: Option<rtk_types::DeviceId>,
+    controller_set: Option<rtk_proto::ControllerSet>,
+) -> Result<rtk_identity::IdentityRecord> {
+    let identity = endpoint.identity().await.map_err(domain)?;
+    Ok(rtk_identity::IdentityRecord::Recovery {
+        announcement: Signed::sign(
+            rtk_identity::RecoveryAnnouncement {
+                principal,
+                kind,
+                signer: rtk_identity::AnnouncementSigner::Authority,
+                device,
+                approving_device: None,
+                removed_device: None,
+                org: Some(identity.credential.statement.org),
+                controller_set,
+                proposed_at: endpoint.now(),
+            },
+            authority,
+        )
+        .map_err(domain)?,
+        authority: Some(identity.authority),
+        certificate: None,
+    })
+}
+
+/// A new principal took `previous`'s place through its re-identification (§4.6): the identity
+/// `previous` names has ended, so no device authenticates as it any more, and the new one is
+/// marked `reissued — no continuity` by the re-issuance journaled for it, which its devices
+/// carry to every space it is readmitted to and which withholds its high-risk rights through
+/// its own objection window.
+async fn reissued(
+    endpoint: &Endpoint,
+    client: &BrokerClient,
+    authority: &SigningKey,
+    previous: rtk_types::PrincipalId,
+    approval: &rtk_identity::LinkApproval,
+) -> Result<()> {
+    let current: KtCurrent = client
+        .request(
+            &KtRead {
+                principal: previous,
+            },
+            REQUEST_TIMEOUT,
+        )
+        .await
+        .map_err(domain)?;
+    if let Some(entry) = current.entry {
+        let previous_digest = kt_entry_digest(&entry).map_err(domain)?;
+        let journal = endpoint
+            .authority_sync(
+                client,
+                authority_access(endpoint, authority, previous).await?,
+            )
+            .await
+            .map_err(domain)?;
+        if let Some(closed) = endpoint.closed_kt_entry(entry).await.map_err(domain)? {
+            let publication = Signed::sign(
+                KtPublication {
+                    org: approval.credential.statement.org,
+                    entry: closed,
+                    previous: Some(previous_digest),
+                    journal,
+                    issued_at: endpoint.now(),
+                },
+                authority,
+            )
+            .map_err(domain)?;
+            let _: KtPublished = client
+                .request(&KtPublish { publication }, REQUEST_TIMEOUT)
+                .await
+                .map_err(domain)?;
+        }
+    }
+    let principal = approval.credential.statement.principal_id;
+    let record = authority_announcement(
+        endpoint,
+        authority,
+        principal,
+        rtk_identity::RecoveryEventKind::IdentityReissued,
+        Some(approval.certificate.statement.device),
+        None,
+    )
+    .await?;
+    endpoint
+        .authority_submit(
+            client,
+            authority_access(endpoint, authority, principal).await?,
+            record,
+        )
+        .await
+        .map_err(domain)?;
+    Ok(())
+}
+
+/// This org identity authority's access to `principal`'s identity journal, signed now with
+/// `authority`, the key that certifies this daemon's own credential.
+async fn authority_access(
+    endpoint: &Endpoint,
+    authority: &SigningKey,
+    principal: rtk_types::PrincipalId,
+) -> Result<AuthorityAccess> {
+    let identity = endpoint.identity().await.map_err(domain)?;
+    Ok(AuthorityAccess {
+        access: Signed::sign(
+            IdentityAuthorityAccess {
+                org: identity.credential.statement.org,
+                principal,
+                issued_at: endpoint.now(),
+            },
+            authority,
+        )
+        .map_err(domain)?,
+        authority: identity.authority,
+    })
+}
+
+/// Run [`maintain`] shortly after the daemon starts, so a recovered identity announces itself
+/// at once, and then every [`MAINTENANCE_INTERVAL`] until `stop` is cancelled. A round that
+/// cannot reach the sequencer is retried at the next one.
+pub async fn run_maintenance(runtime: Arc<EndpointRuntime>, stop: CancellationToken) {
+    let mut wait = FIRST_MAINTENANCE;
+    loop {
+        tokio::select! {
+            () = stop.cancelled() => return,
+            () = tokio::time::sleep(wait) => {}
+        }
+        wait = MAINTENANCE_INTERVAL;
+        // Nothing is lost by a failed round: the journal and KT are read afresh next time.
+        let _ = maintain(&runtime).await;
+    }
+}
+
+/// Complete a confirmed identity proposal and publish what it changed.
+pub(crate) async fn confirm(
+    runtime: &EndpointRuntime,
+    proposal: ProposalId,
+    confirmation: Signed<rtk_proto::CeremonyConfirmation>,
+) -> Result<Value> {
+    let client = runtime.sequencer().await?;
+    let outcome = runtime
+        .endpoint()
+        .confirm_identity(&client, proposal, confirmation)
+        .await
+        .map_err(domain)?;
+    // Publish the grown or shrunk device set, or the binding, at once; a failed publication is
+    // retried by the next maintenance round, so it does not undo the completed decision.
+    let _ = maintain(runtime).await;
+    match outcome {
+        IdentityOutcome::Bound(ControllerWrite::Pending(change)) => reported(
+            OperationId::Confirm,
+            Outcome::DurablyQueued,
+            Some(rtk_sdk::proposal_id(&change.digest)),
+            Some("PRD §12.9: the binding takes effect after its objection window"),
+        ),
+        IdentityOutcome::Bound(ControllerWrite::Vetoed | ControllerWrite::Contested) => {
+            reported(OperationId::Confirm, Outcome::PolicyDenied, None, None)
+        }
+        IdentityOutcome::Linked(_)
+        | IdentityOutcome::Recovered { .. }
+        | IdentityOutcome::Bound(ControllerWrite::Applied)
+        | IdentityOutcome::Revoked
+        | IdentityOutcome::Rotated => {
+            reported(OperationId::Confirm, Outcome::DurablyQueued, None, None)
+        }
+    }
+}
+
+pub(crate) fn result(runtime: &EndpointRuntime) -> EnrollmentResult {
+    EnrollmentResult {
+        pending_device_code: None,
+        proposal: None,
+        device: runtime.device(),
+        credential: None,
+        invitation: None,
+        offer: None,
+        code: None,
+        approval: None,
+        ticket: None,
+        presentation: None,
+        recovery_code: None,
+        admission: None,
+    }
+}
+
+/// The org identity-authority key that certified this daemon's own credential: only a daemon
+/// holding it issues and redeems enrollment tickets for its org.
+async fn org_authority(runtime: &EndpointRuntime) -> Result<SigningKey> {
+    let identity = runtime.endpoint().identity().await.map_err(domain)?;
+    authority_key(runtime)?
+        .filter(|key| key.verifying_key() == identity.authority.key)
+        .ok_or_else(|| {
+            Error::refused(
+                Outcome::TargetUnavailable,
+                "organization identity authority",
+            )
+        })
+}
+
+/// The controller set this daemon brings to the principal it enrolls as with a ticket (§4.2,
+/// §12.9): its working and offline controller keys, either of which uses the controller and
+/// both of which change the set without an objection window.
+fn controller_set(runtime: &EndpointRuntime) -> Result<rtk_proto::ControllerSet> {
+    let keys = runtime.identity_keys()?;
+    let key = |name: &str| {
+        keys.signing_key(name)
+            .map_err(domain)?
+            .map(|key| rtk_proto::KeyMaterial::Ed25519(key.verifying_key()))
+            .ok_or_else(|| Error::denied("controller key"))
+    };
+    rtk_proto::ControllerSet::new(
+        1,
+        vec![key(WORKING_CONTROLLER_KEY)?, key(RECOVERY_CONTROLLER_KEY)?],
+        1,
+        2,
+    )
+    .map_err(domain)
+}
+
+/// As the org identity authority of `principal`, another principal than this daemon's own,
+/// publish in KT the device set this daemon recorded for it (a principal enrolled by a ticket
+/// it redeemed, one a recovery signer recovered through it) with every change the principal's
+/// devices journaled since, read under this authority's access, so a new device can
+/// authenticate as it. Returns the publication, if the log did not already say this.
+async fn publish_principal(
+    endpoint: &Endpoint,
+    client: &BrokerClient,
+    authority: &SigningKey,
+    principal: rtk_types::PrincipalId,
+) -> Result<Option<KtPublished>> {
+    let current: KtCurrent = client
+        .request(&KtRead { principal }, REQUEST_TIMEOUT)
+        .await
+        .map_err(domain)?;
+    // A principal the log does not name yet has no device that could have journaled anything.
+    let journal = match &current.entry {
+        None => 0,
+        Some(_) => endpoint
+            .authority_sync(
+                client,
+                authority_access(endpoint, authority, principal).await?,
+            )
+            .await
+            .map_err(domain)?,
+    };
+    let previous = current
+        .entry
+        .as_ref()
+        .map(kt_entry_digest)
+        .transpose()
+        .map_err(domain)?;
+    let Some(entry) = endpoint
+        .principal_kt_entry(principal, current.entry, current.size)
+        .await
+        .map_err(domain)?
+    else {
+        return Ok(None);
+    };
+    let publication = Signed::sign(
+        KtPublication {
+            org: endpoint
+                .identity()
+                .await
+                .map_err(domain)?
+                .credential
+                .statement
+                .org,
+            entry,
+            previous,
+            journal,
+            issued_at: endpoint.now(),
+        },
+        authority,
+    )
+    .map_err(domain)?;
+    client
+        .request(&KtPublish { publication }, REQUEST_TIMEOUT)
+        .await
+        .map(Some)
+        .map_err(domain)
+}
+
+fn artifact<T: serde::Serialize + serde::de::DeserializeOwned>(
+    value: &T,
+    name: &'static str,
+) -> Result<Rce<T>> {
+    Rce::new(value).map_err(|_| Error::malformed(name))
+}
+
+/// One step of an out-of-band device link (§4.3).
+pub(crate) async fn enroll_link(
+    runtime: &EndpointRuntime,
+    shutdown: &CancellationToken,
+    link: EnrollLink,
+) -> Result<Value> {
+    let endpoint = runtime.endpoint();
+    let operation = OperationId::Enroll;
+    match link {
+        EnrollLink::DeviceCode | EnrollLink::PollDeviceCode { .. } => {
+            let ticket = match link {
+                EnrollLink::PollDeviceCode { ticket } => Some(ticket),
+                _ => None,
+            };
+            let mut reply = result(runtime);
+            match crate::roles::enrollment::enroll(runtime, ticket, &mut reply).await {
+                Ok(()) => completed(operation, reply),
+                Err(failure) => crate::roles::enrollment::reported(failure),
+            }
+        }
+        EnrollLink::Invite => {
+            let invitation = endpoint.link_invitation().await.map_err(domain)?;
+            completed(
+                operation,
+                EnrollmentResult {
+                    invitation: Some(artifact(&invitation, "link invitation")?),
+                    ..result(runtime)
+                },
+            )
+        }
+        EnrollLink::Offer { invitation } => {
+            let invitation = invitation
+                .decode()
+                .map_err(|_| Error::malformed("link invitation"))?;
+            let (offer, code) = endpoint.link_offer(invitation).await.map_err(domain)?;
+            completed(
+                operation,
+                EnrollmentResult {
+                    offer: Some(artifact(&offer, "link offer")?),
+                    code: Some(code),
+                    ..result(runtime)
+                },
+            )
+        }
+        EnrollLink::Approve { invitation, offer } => {
+            let invitation = invitation
+                .decode()
+                .map_err(|_| Error::malformed("link invitation"))?;
+            let offer = offer.decode().map_err(|_| Error::malformed("link offer"))?;
+            match endpoint
+                .propose_link(invitation, offer)
+                .await
+                .map_err(domain)?
+            {
+                LinkProposal::Pending(proposal) => reported(
+                    operation,
+                    Outcome::CeremonyRequired,
+                    Some(proposal),
+                    Some("PRD §4.3: compare the device-linking code in a separated ceremony"),
+                ),
+                LinkProposal::Approved(approval) => completed(
+                    operation,
+                    EnrollmentResult {
+                        approval: Some(artifact(&*approval, "link approval")?),
+                        ..result(runtime)
+                    },
+                ),
+            }
+        }
+        EnrollLink::IssueTicket {
+            recipient,
+            principal,
+            lifetime,
+        } => {
+            org_authority(runtime).await?;
+            let kind = match principal {
+                TicketPrincipal::Agent => rtk_proto::PrincipalKind::Agent,
+                TicketPrincipal::Human => rtk_proto::PrincipalKind::Human,
+            };
+            let grant = endpoint
+                .issue_enrollment_ticket(
+                    rtk_crypto::X25519Public::from_bytes(recipient),
+                    kind,
+                    lifetime,
+                )
+                .await
+                .map_err(domain)?;
+            completed(
+                operation,
+                EnrollmentResult {
+                    ticket: Some(artifact(&grant, "enrollment ticket")?),
+                    ..result(runtime)
+                },
+            )
+        }
+        EnrollLink::PresentTicket {
+            ticket,
+            recipient,
+            confirmation,
+            authentication,
+        } => {
+            let ticket = ticket
+                .decode()
+                .map_err(|_| Error::malformed("enrollment ticket"))?;
+            let confirmation = confirmation
+                .map(|confirmation| confirmation.decode())
+                .transpose()
+                .map_err(|_| Error::malformed("ceremony confirmation"))?;
+            let authentication = authentication
+                .map(|authentication| authentication.decode())
+                .transpose()
+                .map_err(|_| Error::malformed("enrollment authentication"))?;
+            match endpoint
+                .present_enrollment_ticket(
+                    ticket,
+                    controller_set(runtime)?,
+                    recipient.map(rtk_crypto::X25519Public::from_bytes),
+                    confirmation,
+                    authentication,
+                )
+                .await
+                .map_err(domain)?
+            {
+                TicketPresented::Ceremony(proposal) => reported(
+                    operation,
+                    Outcome::CeremonyRequired,
+                    Some(proposal),
+                    Some(
+                        "PRD §4.2, §20.1: confirm the first-device enrollment on a separated channel and authenticate",
+                    ),
+                ),
+                TicketPresented::Presentation(presentation) => completed(
+                    operation,
+                    EnrollmentResult {
+                        presentation: Some(artifact(&*presentation, "ticket presentation")?),
+                        ..result(runtime)
+                    },
+                ),
+            }
+        }
+        EnrollLink::RedeemTicket { claim } => {
+            let claim = claim
+                .decode()
+                .map_err(|_| Error::malformed("ticket claim"))?;
+            let authority = org_authority(runtime).await?;
+            let client = runtime.sequencer().await?;
+            // A re-issuance ticket redeems once the re-issuance it carries out stood unvetoed
+            // through its objection window, as the replaced principal's journal now says.
+            let reissue = endpoint
+                .reissued_by(claim.presentation.proof.ticket)
+                .await
+                .map_err(domain)?;
+            if let Some((previous, _)) = &reissue {
+                endpoint
+                    .authority_sync(
+                        &client,
+                        authority_access(endpoint, &authority, *previous).await?,
+                    )
+                    .await
+                    .map_err(domain)?;
+            }
+            let approval = endpoint
+                .redeem_enrollment_ticket(claim, authority.clone())
+                .await
+                .map_err(domain)?;
+            let principal = approval.credential.statement.principal_id;
+            publish_principal(endpoint, &client, &authority, principal).await?;
+            if let Some((previous, _)) = reissue {
+                reissued(endpoint, &client, &authority, previous, &approval).await?;
+            }
+            completed(
+                operation,
+                EnrollmentResult {
+                    approval: Some(artifact(&approval, "enrollment approval")?),
+                    ..result(runtime)
+                },
+            )
+        }
+        EnrollLink::RecoverWithKey {
+            certificate,
+            rotation,
+        } => {
+            let certificate = certificate
+                .decode()
+                .map_err(|_| Error::malformed("recovered device certificate"))?;
+            let rotation = rotation
+                .decode()
+                .map_err(|_| Error::malformed("recovery signer rotation"))?;
+            let admission = endpoint
+                .prepare_recovery_admission(certificate, rotation)
+                .await
+                .map_err(domain)?;
+            completed(
+                operation,
+                EnrollmentResult {
+                    admission: Some(artifact(&admission, "recovery admission")?),
+                    ..result(runtime)
+                },
+            )
+        }
+        EnrollLink::AdmitRecovery { admission } => {
+            let admission = admission
+                .decode()
+                .map_err(|_| Error::malformed("recovery admission"))?;
+            let principal = admission.certificate.statement.principal;
+            // The principal's journal is read first: a re-issuance that ended it refuses this.
+            let (authority, _, _) = authority_for(runtime, principal).await?;
+            let approval = endpoint
+                .admit_recovered_device(admission, authority.verifying_key())
+                .await
+                .map_err(domain)?;
+            publish_principal(
+                endpoint,
+                runtime.sequencer().await?.as_ref(),
+                &authority,
+                principal,
+            )
+            .await?;
+            completed(
+                operation,
+                EnrollmentResult {
+                    approval: Some(artifact(&approval, "recovery approval")?),
+                    ..result(runtime)
+                },
+            )
+        }
+        EnrollLink::RecoverySetup { recipient } => {
+            let proposal = endpoint
+                .prepare_recovery_handoff_to(rtk_crypto::X25519Public::from_bytes(recipient))
+                .await
+                .map_err(domain)?;
+            reported(
+                operation,
+                Outcome::CeremonyRequired,
+                Some(proposal),
+                Some("PRD §4.6, §20.1: confirm releasing the recovery code on a separated channel"),
+            )
+        }
+        EnrollLink::RecoveryCode { confirmation } => {
+            let confirmation = confirmation
+                .decode()
+                .map_err(|_| Error::malformed("ceremony confirmation"))?;
+            let sealed = endpoint
+                .seal_recovery_handoff(confirmation)
+                .await
+                .map_err(domain)?;
+            completed(
+                operation,
+                EnrollmentResult {
+                    recovery_code: Some(artifact(&sealed, "recovery code")?),
+                    ..result(runtime)
+                },
+            )
+        }
+        EnrollLink::Reestablish {
+            principal,
+            controller_set,
+        } => {
+            let set = controller_set
+                .decode()
+                .map_err(|_| Error::malformed("controller set"))?;
+            let (authority, client, access) = authority_for(runtime, principal).await?;
+            // Only a contested set is re-established, and only to a later version of it.
+            let state = endpoint.identity_events(principal).await.map_err(domain)?;
+            if !state.contested() {
+                return reported(
+                    operation,
+                    Outcome::PolicyDenied,
+                    None,
+                    Some("PRD §4.6, §12.9: only a contested controller set is re-established"),
+                );
+            }
+            if state
+                .controller_set
+                .as_ref()
+                .is_none_or(|held| set.version() <= held.version())
+            {
+                return Err(Error::refused(Outcome::Malformed, "controller set version"));
+            }
+            let record = authority_announcement(
+                endpoint,
+                &authority,
+                principal,
+                rtk_identity::RecoveryEventKind::ControllerSetReestablished,
+                None,
+                Some(set),
+            )
+            .await?;
+            let notice = endpoint
+                .authority_submit(&client, access, record)
+                .await
+                .map_err(domain)?;
+            // It takes effect after its objection window, shown and vetoed under this proposal.
+            completed(
+                operation,
+                EnrollmentResult {
+                    proposal: recovery_proposal(endpoint, principal, &notice).await?,
+                    ..result(runtime)
+                },
+            )
+        }
+        EnrollLink::AuthorityVeto {
+            principal,
+            proposal,
+        } => {
+            let (authority, client, access) = authority_for(runtime, principal).await?;
+            let state = endpoint.identity_events(principal).await.map_err(domain)?;
+            let change = state
+                .pending()
+                .find(|record| rtk_sdk::proposal_id(&record.digest) == proposal)
+                .ok_or_else(|| Error::refused(Outcome::NotFound, "pending change"))?
+                .digest;
+            let identity = endpoint.identity().await.map_err(domain)?;
+            let veto = Signed::sign(
+                rtk_identity::IdentityAuthorityVeto { principal, change },
+                &authority,
+            )
+            .map_err(domain)?;
+            endpoint
+                .authority_submit(
+                    &client,
+                    access,
+                    rtk_identity::IdentityRecord::AuthorityVeto {
+                        veto,
+                        authority: identity.authority,
+                    },
+                )
+                .await
+                .map_err(domain)?;
+            // Only a one-key set's change is the authority's to veto; any other stands.
+            let vetoed = endpoint
+                .identity_events(principal)
+                .await
+                .map_err(domain)?
+                .statements
+                .iter()
+                .any(|record| {
+                    record.digest == change && record.state == rtk_identity::StatementState::Vetoed
+                });
+            if !vetoed {
+                return reported(operation, Outcome::PolicyDenied, None, None);
+            }
+            completed(
+                operation,
+                EnrollmentResult {
+                    proposal: Some(proposal),
+                    ..result(runtime)
+                },
+            )
+        }
+        EnrollLink::Reissue {
+            principal,
+            recipient,
+            kind,
+        } => {
+            if principal == runtime.principal() {
+                return Err(Error::denied("re-issue of the authority's own principal"));
+            }
+            let (authority, client, access) = authority_for(runtime, principal).await?;
+            let record = authority_announcement(
+                endpoint,
+                &authority,
+                principal,
+                rtk_identity::RecoveryEventKind::IdentityReissued,
+                None,
+                None,
+            )
+            .await?;
+            let rtk_identity::IdentityRecord::Recovery { announcement, .. } = &record else {
+                return Err(Error::malformed("re-issuance announcement"));
+            };
+            let announcement = announcement.clone();
+            let notice = endpoint
+                .authority_submit(&client, access, record)
+                .await
+                .map_err(domain)?;
+            let grant = endpoint
+                .issue_reissue_ticket(
+                    rtk_crypto::X25519Public::from_bytes(recipient),
+                    match kind {
+                        TicketPrincipal::Agent => rtk_proto::PrincipalKind::Agent,
+                        TicketPrincipal::Human => rtk_proto::PrincipalKind::Human,
+                    },
+                    principal,
+                    announcement,
+                )
+                .await
+                .map_err(domain)?;
+            completed(
+                operation,
+                EnrollmentResult {
+                    proposal: recovery_proposal(endpoint, principal, &notice).await?,
+                    ticket: Some(artifact(&grant, "enrollment ticket")?),
+                    ..result(runtime)
+                },
+            )
+        }
+        EnrollLink::Install { approval } => {
+            let approval = approval
+                .decode()
+                .map_err(|_| Error::malformed("link approval"))?;
+            let identity = endpoint.install_link(approval).await.map_err(domain)?;
+            // The running daemon was assembled around its first identity; it stops so that its
+            // next start serves the linked one.
+            shutdown.cancel();
+            completed(
+                operation,
+                EnrollmentResult {
+                    credential: Some(artifact(&identity.credential, "credential")?),
+                    ..result(runtime)
+                },
+            )
+        }
+    }
+}
+
+/// Veto a pending controller change or open recovery event: as this device, or with the
+/// recovery signer's veto a native recovery client signed (§4.6, §12.9).
+pub(crate) async fn veto(
+    runtime: &EndpointRuntime,
+    proposal: ProposalId,
+    recovery: Option<Rce<Signed<rtk_identity::RecoveryControllerVeto>>>,
+) -> Result<Value> {
+    let operation = OperationId::IdentityVeto;
+    let client = runtime.sequencer().await?;
+    let endpoint = runtime.endpoint();
+    endpoint.sync_identity(&client).await.map_err(domain)?;
+    match recovery {
+        None => endpoint
+            .veto_as_device(&client, proposal)
+            .await
+            .map_err(domain)?,
+        Some(veto) => {
+            let veto = veto
+                .decode()
+                .map_err(|_| Error::malformed("recovery veto"))?;
+            if rtk_sdk::proposal_id(&veto.statement.change) != proposal {
+                return reported(operation, Outcome::Malformed, None, Some("veto target"));
+            }
+            endpoint
+                .submit_identity_record(&client, rtk_identity::IdentityRecord::RecoveryVeto(veto))
+                .await
+                .map_err(domain)?;
+        }
+    }
+    reported(operation, Outcome::DurablyQueued, None, None)
+}
+
+/// The controller-key vetoes in this principal's identity journal, for `explain`.
+pub(crate) async fn controller_vetoes(
+    endpoint: &Endpoint,
+) -> Result<Vec<Rce<rtk_proto::SignedControllerStatement>>> {
+    endpoint
+        .controller_veto_records()
+        .await
+        .map_err(domain)?
+        .iter()
+        .map(|veto| artifact(veto, "controller veto"))
+        .collect()
+}
+
+/// This principal's controller keys with a declared `compromised-since` time, for `explain`.
+pub(crate) async fn suspect_ranges(endpoint: &Endpoint) -> Result<Vec<rtk_api::dto::SuspectRange>> {
+    Ok(endpoint
+        .controller_suspect_ranges()
+        .await
+        .map_err(domain)?
+        .into_iter()
+        .map(|(key, start)| rtk_api::dto::SuspectRange {
+            key: key.into(),
+            start,
+            end: None,
+        })
+        .collect())
+}
+
+/// What a revoked external key's declared compromise left behind (§4.7, §4.11): each statement
+/// it signed inside its suspect range, for `explain revocation`. Other revocations list none.
+pub(crate) async fn suspect_range_actions(
+    endpoint: &Endpoint,
+    target: &rtk_proto::RevocationTarget,
+) -> Result<Vec<String>> {
+    let rtk_proto::RevocationTarget::ExternalBinding { principal, key } = target else {
+        return Ok(Vec::new());
+    };
+    if endpoint
+        .identity()
+        .await
+        .map_err(domain)?
+        .certificate
+        .statement
+        .principal
+        != *principal
+    {
+        return Ok(Vec::new());
+    }
+    Ok(endpoint
+        .suspect_actions_of(*key)
+        .await
+        .map_err(domain)?
+        .into_iter()
+        .map(|action| {
+            format!(
+                "proposal {} sequenced at {} (compromised since {}): {}",
+                action.proposal,
+                action.sequenced_at.as_millis(),
+                action.compromised_since.as_millis(),
+                match action.remedy {
+                    rtk_explain::explain::SuspectRemedy::RevertControllerSet => {
+                        "the controller set returned to its version before the range"
+                    }
+                    rtk_explain::explain::SuspectRemedy::NarrowAuthority => {
+                        "the consent manifest returned to its version before the range"
+                    }
+                    rtk_explain::explain::SuspectRemedy::Quarantine => {
+                        "already acted on; it cannot be undone"
+                    }
+                }
+            )
+        })
+        .collect())
+}

@@ -192,10 +192,7 @@ impl Request {
             }
             Self::Notify { target, notice } => {
                 atom(target, 256)?;
-                if notice.len() > 512 {
-                    return Err(outside());
-                }
-                std::str::from_utf8(notice).map_err(|_| outside())?;
+                rtk_links::notify::validate(notice).map_err(|_| outside())?;
             }
             Self::Post {
                 target,
@@ -504,11 +501,15 @@ impl Custodian {
             Request::Notify { target, notice } if plan.platform == "email" => {
                 mail::address(&plan.account)?;
                 mail::address(target)?;
-                let mime = format!(
-                    "From: {}\r\nTo: {target}\r\nSubject: Ratatoskr activity\r\nMIME-Version: 1.0\r\nContent-Type: application/json\r\n\r\n{}\r\n",
-                    plan.account,
-                    std::str::from_utf8(notice).map_err(|_| outside())?
+                let mut mime = format!(
+                    "From: {}\r\nTo: {target}\r\nSubject: Ratatoskr activity\r\nMIME-Version: 1.0\r\nContent-Type: application/json; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n",
+                    plan.account
                 );
+                // RFC 2045 §6.8. 57 bytes give one 76-character line.
+                for chunk in notice.chunks(57) {
+                    data_encoding::BASE64.encode_append(chunk, &mut mime);
+                    mime.push_str("\r\n");
+                }
                 self.platform_mail(
                     plan,
                     destination,

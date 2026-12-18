@@ -130,12 +130,39 @@ fn schemas_match_real_dtos_and_reject_wrong_ids_or_ceremony() {
     assert!(!validator.is_valid(&reply));
 }
 
+fn check_integer_bounds(node: &Value) {
+    match node {
+        Value::Object(map) => {
+            let kind = &node["type"];
+            if kind == "integer"
+                || kind
+                    .as_array()
+                    .is_some_and(|types| types.iter().any(|t| t == "integer"))
+            {
+                assert!(
+                    node["minimum"].is_number() && node["maximum"].is_number(),
+                    "{node}"
+                );
+            }
+            map.values().for_each(check_integer_bounds);
+        }
+        Value::Array(values) => values.iter().for_each(check_integer_bounds),
+        _ => {}
+    }
+}
+
 #[test]
 fn integer_bounds_cover_responses_and_native_retention_durations() {
     let api = openapi();
     let tools = mcp_tools();
+    check_integer_bounds(&api);
+    for tool in &tools {
+        check_integer_bounds(&tool.input_schema);
+    }
     let beyond_u64: Value = serde_json::from_str("18446744073709551616").unwrap();
     for spec in operations() {
+        check_integer_bounds(&spec.request_schema());
+        check_integer_bounds(&spec.response_schema());
         let mime = if spec.streaming {
             "text/event-stream"
         } else {
@@ -479,6 +506,8 @@ fn governance_mutations_can_report_their_durable_queue_status() {
         ControllerChange,
         ControllerVeto,
         ControllerRevert,
+        IdentityVeto,
+        Confirm,
     ] {
         assert!(operation.spec().allows(&Outcome::DurablyQueued));
     }

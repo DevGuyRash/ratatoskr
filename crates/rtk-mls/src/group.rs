@@ -240,6 +240,24 @@ impl Group {
         )?;
         Ok(handle)
     }
+    /// Routing hint for a single Add (§4.3). Reads only the public KeyPackage reference.
+    /// The caller must still authenticate the consent and Welcome through [Self::join].
+    pub fn welcome_recipient(bytes: &[u8]) -> Result<KeyPackageRef, Error> {
+        let MlsMessageBodyIn::Welcome(welcome) = decode_message(bytes)?.extract() else {
+            return Err(Error::Malformed);
+        };
+        let [recipient] = welcome.secrets() else {
+            return Err(Error::Malformed);
+        };
+        Ok(KeyPackageRef(
+            recipient
+                .new_member()
+                .as_slice()
+                .try_into()
+                .map_err(|_| Error::Malformed)?,
+        ))
+    }
+
     /// Run the invitee's fresh manifest decision before parsing/decrypting the Welcome or
     /// consuming its KeyPackage. A refusal means discard the Welcome and request a Remove.
     pub fn join<K: MlsKv>(
@@ -461,6 +479,52 @@ impl Group {
         group
             .self_update(p, signer, params)
             .map_err(|_| Error::Protocol("self update"))?
+            .into_commit()
+            .to_bytes()
+            .map_err(|_| Error::Malformed)
+    }
+    /// Rotate this device's own leaf to its new key (§4.5): a self-update whose update path
+    /// installs `certificate` (this device's certificate naming the new key, admitted by the
+    /// device itself) with the signer `next`, in a commit signed with the current key `signer`
+    /// (members verify a commit against the committer's leaf before it). The header is signed
+    /// with the current key too.
+    pub fn rotate_signer<K: MlsKv>(
+        &self,
+        p: &Provider<'_, K>,
+        signer: &DeviceSigner,
+        next: &DeviceSigner,
+        certificate: &DeviceCertificate,
+        header: &SignedHeader,
+        v: &Validation<'_>,
+    ) -> Result<Vec<u8>, Error> {
+        let mut group = self.operational(p, v)?;
+        let own = self.own(&group, signer, v)?;
+        if certificate.device_key == own.device_key
+            || *certificate
+                != (DeviceCertificate {
+                    device_key: certificate.device_key,
+                    admitted_by: rtk_proto::Admitter::Device(own.device),
+                    ..own.clone()
+                })
+        {
+            return Err(Error::Credential);
+        }
+        group.set_aad(self.header(header, &own)?);
+        let params = LeafNodeParameters::builder()
+            .with_capabilities(policy::capabilities())
+            .with_extensions(policy::leaf_extensions(v.supported)?)
+            .build();
+        group
+            .self_update_with_new_signer(
+                p,
+                signer,
+                NewSignerBundle {
+                    signer: next,
+                    credential_with_key: next.credential(certificate)?,
+                },
+                params,
+            )
+            .map_err(|_| Error::Protocol("rotate signer"))?
             .into_commit()
             .to_bytes()
             .map_err(|_| Error::Malformed)

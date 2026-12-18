@@ -34,6 +34,22 @@ pub struct Directory {
 }
 
 impl Directory {
+    /// §13.9. Project a persisted card into the public directory only while listed.
+    pub fn project(
+        &self,
+        subject: CardSubject,
+        visibility: rtk_types::Discoverability,
+        card: Option<Signed<Card>>,
+    ) {
+        self.set(
+            subject,
+            card.filter(|item| {
+                item.statement.subject == subject
+                    && visibility == rtk_types::Discoverability::Listed
+            }),
+        );
+    }
+
     /// Record a subject's current card: present when Listed, absent otherwise.
     pub fn set(&self, subject: CardSubject, card: Option<Signed<Card>>) {
         let mut cards = self.cards.write().unwrap_or_else(|e| e.into_inner());

@@ -16,7 +16,7 @@ use rtk_sdk::{
     AuthorityFeeds, BrokerClient, Endpoint, EndpointConfig, Identity, KtTrust, PrincipalFacts,
     StartupState, TrustAnchors, WssConnector,
 };
-use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, pem::PemObject};
+use rustls::pki_types::{CertificateDer, pem::PemObject};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -142,33 +142,32 @@ fn public_file<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     })
 }
 fn private_file(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
-    let metadata = std::fs::symlink_metadata(path).map_err(|_| Error::from(Outcome::NotFound))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
-            return Err(Error::new(
-                Outcome::PolicyDenied,
-                "private file permissions",
-            ));
-        }
-    }
-    let bytes = Zeroizing::new(std::fs::read(path).map_err(|_| Error::from(Outcome::NotFound))?);
+    use std::io::Read;
+    let denied = |error: std::io::Error| {
+        Error::from(if error.kind() == std::io::ErrorKind::NotFound {
+            Outcome::NotFound
+        } else {
+            Outcome::PolicyDenied
+        })
+    };
+    let file = crypto::private_fs::open(path).map_err(denied)?;
+    let mut bytes = Zeroizing::new(Vec::new());
+    file.take(8 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Error::from(Outcome::Failed))?;
     if bytes.len() > 8 * 1024 * 1024 {
         return Err(Outcome::Malformed.into());
     }
     Ok(bytes)
 }
 fn tls_identity(config: &GatewayConfig) -> Result<net::tls::TlsIdentity> {
-    let pem = std::fs::read(&config.tls_certificate).map_err(|_| Error::from(Outcome::NotFound))?;
-    let chain = CertificateDer::pem_slice_iter(&pem)
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|_| Error::from(Outcome::Malformed))?;
-    let key = private_file(&config.tls_key)?;
-    let key =
-        PrivatePkcs8KeyDer::from_pem_slice(&key).map_err(|_| Error::from(Outcome::Malformed))?;
-    net::tls::TlsIdentity::from_pkcs8(chain, Zeroizing::new(key.secret_pkcs8_der().to_vec()))
-        .map_err(|e| Error::from(e.outcome()))
+    net::tls::TlsIdentity::from_files(&config.tls_certificate, &config.tls_key).map_err(|error| {
+        match error.kind() {
+            std::io::ErrorKind::PermissionDenied => Error::from(Outcome::PolicyDenied),
+            std::io::ErrorKind::NotFound => Error::from(Outcome::NotFound),
+            _ => Error::from(Outcome::Malformed),
+        }
+    })
 }
 async fn endpoint(
     config: &GatewayConfig,

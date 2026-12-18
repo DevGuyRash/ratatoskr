@@ -1,0 +1,1572 @@
+//! The principal identity lifecycle at the endpoint (§4.5, §4.6, §12.9, F1, §19).
+//!
+//! Controller-set changes, one-key high-risk statements, vetoes and recovery announcements are
+//! authority events: a device submits each to the principal's sequencer, which journals it
+//! under the principal's scope and returns a broker-signed receipt of its position and time.
+//! This module keeps every journal entry it verified: the receipts of its own submissions, the
+//! sequencer's identity log (how every device of the principal learns of a proposal), and the
+//! sealed notices other devices broadcast. The controller set in force and the state of every
+//! objection window are never stored: they are derived from those entries by
+//! [`rtk_identity::replay_identity`], which runs the identity crate's evaluators at the
+//! sequencer's times.
+//!
+//! A proposal is broadcast when it is proposed: the proposing device seals a notice into every
+//! space the principal belongs to, and every device of the principal, as soon as it holds the
+//! event (from the principal's journal or from a notice in a shared space), seals it into each of
+//! its own spaces it has not reached from there, once per space. A device that joins a space
+//! while an event's window is open carries the event there. Members of those spaces record the
+//! notices of other principals, so they see the event and, for a recovery, withhold the
+//! recovered principal's high-risk rights until its window closes.
+//!
+//! A principal that lost every device has none left to broadcast its recovery or re-issuance.
+//! Its journal reaches every space it belongs to all the same: in each identity maintenance
+//! round, every member of a space reads the identity journal of each other principal of the
+//! space from the sequencer, through the space, and records what it reads as it records a
+//! broadcast notice, each entry authenticated by its journal receipt and its own signatures. No
+//! member depends on another member, or on the identity authority sharing a space with the
+//! principal, to learn of it. A principal whose org a peer of this endpoint's broker homes has
+//! its journal sequenced there, and its receipts signed with that peer's key, which this
+//! endpoint takes from the peer directory its own broker signs (§18.1).
+
+use rtk_broker::wire::{
+    AuthorityAccess, IdentityLog, IdentityLogProgress, IdentityLogRead, IdentityReceipt,
+    IdentitySequenced, IdentitySubmit, PeerDirectory, PeerDirectoryRead, PeerDirectoryResult,
+};
+use rtk_identity::{
+    DeviceControllerVeto, DeviceSetChange, IdentityContext, IdentityEvent, IdentityRecord,
+    IdentityState, JournaledIdentity, RecoveryState, StatementState,
+};
+use rtk_proto::{
+    AuthorityEvent, ControlPayload, ControllerStatementBody, Payload, Signed,
+    SignedControllerStatement,
+};
+use rtk_types::{Outcome, PrincipalId, ProposalId, SpaceId, Timestamp};
+use serde::{Deserialize, Serialize};
+
+use crate::endpoint::Ctx;
+use crate::store::{Tx, kind};
+use crate::{BrokerClient, Endpoint, Result, SdkError};
+
+/// The domain control name of a broadcast identity notice.
+pub(crate) const IDENTITY_CONTROL: &str = "rtk-sdk.identity";
+const CURSOR: &[u8] = b"identity-cursor";
+const NOTICE_LIMITS: rtk_codec::Limits = rtk_codec::Limits {
+    max_size: 256 * 1024,
+    max_depth: 24,
+    max_seq_len: 256,
+};
+/// How long an identity submission waits for the sequencer's receipt.
+const SUBMIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+/// Identity-log pages one read of a journal takes at most, each of at most the broker's page of
+/// entries.
+const MAX_LOG_PAGES: usize = 64;
+/// Identity-journal pages one maintenance round reads for all the other principals of this
+/// device's spaces together: the bound one round has for this device's own principal's journal.
+/// Each page holds at most the broker's page of entries (128), and each request has its own
+/// timeout, so a round's member reads stay within this many requests whatever the membership.
+const MEMBER_READ_PAGES: usize = MAX_LOG_PAGES;
+/// The principal after which the next round's member reads start.
+const MEMBER_NEXT: &[u8] = b"member-identity-next";
+/// The peer directory this endpoint's broker signed last.
+const PEER_DIRECTORY: &[u8] = b"peer-directory";
+
+/// A journaled identity event and the sequencer's signed receipt for it: the copy each device
+/// keeps and the body of a broadcast notice.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityNotice {
+    /// The sequencer's signed receipt of position and time.
+    pub receipt: Signed<IdentitySequenced>,
+    /// The event.
+    pub event: AuthorityEvent,
+}
+
+/// What a controller statement submission did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ControllerWrite {
+    /// The statement is in effect.
+    Applied,
+    /// One valid controller signature opened the objection window; it has no effect yet.
+    Pending(rtk_identity::PendingChange),
+    /// A valid, timely veto stopped it.
+    Vetoed,
+    /// It and a competing change vetoed one another: only the identity authority's
+    /// re-identification resolves the controller set now (§12.9).
+    Contested,
+}
+
+/// The proposal ID a pending statement or recovery event is shown and vetoed by.
+pub fn proposal_id(digest: &[u8; 32]) -> ProposalId {
+    let mut id = [0; 16];
+    id.copy_from_slice(&digest[..16]);
+    ProposalId::from_bytes(id)
+}
+
+/// The key of the broker that sequences `principal`'s identity journal, its home broker: this
+/// endpoint's own broker, unless the peer directory that broker signed names a peer homing the
+/// principal's org, whose key then signs every receipt of that journal (§18.1).
+fn journal_key(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<rtk_crypto::VerifyingKey> {
+    let home = ctx.inner.trust.broker;
+    if principal == ctx.principal()? {
+        return Ok(home);
+    }
+    let Some(org) =
+        crate::facts::load(ctx.tx, principal)?.map(|facts| facts.credential.statement.org)
+    else {
+        return Ok(home);
+    };
+    Ok(ctx
+        .tx
+        .get::<Signed<PeerDirectory>>(kind::SINGLETON, PEER_DIRECTORY)?
+        .and_then(|directory| {
+            directory
+                .statement
+                .peers
+                .into_iter()
+                .find(|peer| peer.orgs.contains(&org))
+        })
+        .map_or(home, |peer| peer.key))
+}
+
+fn verify(ctx: &Ctx<'_>, notice: &IdentityNotice) -> Result<IdentityEvent> {
+    notice
+        .receipt
+        .verify(&journal_key(ctx, notice.receipt.statement.principal)?)?;
+    let event = IdentityEvent::from_authority(&notice.event)?
+        .ok_or(SdkError::Outcome(Outcome::Malformed))?;
+    if notice.receipt.statement.event != notice.event.dedup_key()?.0
+        || event.principal() != notice.receipt.statement.principal
+    {
+        return Err(Outcome::SignatureInvalid.into());
+    }
+    Ok(event)
+}
+
+/// The position a page of `principal`'s journal, read after `after`, lets this endpoint read on
+/// from (§4.6): the page's progress must verify with the key this endpoint expects for that
+/// principal's journal, name the principal, the position read after and the page's last
+/// position, and cover exactly the page's receipts, each of them inside the range. Any other
+/// page is refused (`signature-invalid`), and the position held stays where it was: no broker
+/// that forwards a page moves a reader on through it, nor holds back an entry it covers.
+fn page_through(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    after: u64,
+    page: &IdentityLog,
+) -> Result<u64> {
+    let invalid = || SdkError::Outcome(Outcome::SignatureInvalid);
+    let progress = page
+        .progress
+        .as_ref()
+        .ok_or_else(invalid)?
+        .verify(&journal_key(ctx, principal)?)?;
+    if progress.principal != principal
+        || progress.after != after
+        || progress.through != page.through
+        || progress.receipts != IdentityLogProgress::receipts(&page.entries)?
+    {
+        return Err(invalid());
+    }
+    let mut last = after;
+    for entry in &page.entries {
+        let position = entry.receipt.statement.position;
+        if position <= last || position > progress.through {
+            return Err(invalid());
+        }
+        last = position;
+    }
+    // A journal behind the position held here.
+    if progress.through < after {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    Ok(progress.through)
+}
+
+fn position_key(principal: PrincipalId, position: u64) -> Vec<u8> {
+    [principal.as_bytes().as_slice(), &position.to_be_bytes()].concat()
+}
+
+/// Record a verified entry of `principal`'s journal; `true` when it was new here. Two different
+/// events at one position are equivocation by the sequencer and are refused.
+fn record(tx: &Tx<'_>, store: &str, notice: &IdentityNotice) -> Result<bool> {
+    let key = position_key(
+        notice.receipt.statement.principal,
+        notice.receipt.statement.position,
+    );
+    match tx.get::<IdentityNotice>(store, &key)? {
+        Some(held) if held.receipt.statement == notice.receipt.statement => Ok(false),
+        Some(_) => {
+            tracing::warn!(target: "rtk_sdk", "two identity events at one journal position");
+            Err(Outcome::PolicyDenied.into())
+        }
+        None => {
+            tx.put(store, &key, notice)?;
+            Ok(true)
+        }
+    }
+}
+
+/// The journal notices this endpoint holds for `principal`, in position order.
+fn entries_of(tx: &Tx<'_>, principal: PrincipalId, own: bool) -> Result<Vec<IdentityNotice>> {
+    let store = if own {
+        kind::IDENTITY_JOURNAL
+    } else {
+        kind::IDENTITY_NOTICE
+    };
+    Ok(tx
+        .scan::<IdentityNotice>(store, principal.as_bytes())?
+        .into_iter()
+        .map(|(_, notice)| notice)
+        .collect())
+}
+
+/// Where the recovery or re-issuance `announcement` journaled for `principal` stands here at
+/// `now`, decided from the journal entries this endpoint holds; `None` when it holds none.
+pub(crate) fn recovery_state(
+    tx: &Tx<'_>,
+    trust: &crate::endpoint::TrustAnchors,
+    now: Timestamp,
+    principal: PrincipalId,
+    own: bool,
+    announcement: &Signed<rtk_identity::RecoveryAnnouncement>,
+) -> Result<Option<RecoveryState>> {
+    let Some(facts) = crate::facts::load(tx, principal)? else {
+        return Ok(None);
+    };
+    let device_set = facts.device_set_with_trust(now, trust)?;
+    let root = crate::receive::verdict(crate::trust::root_in(
+        tx,
+        trust,
+        facts.credential.statement.org,
+    ))?
+    .ok();
+    Ok(rtk_identity::replay_recoveries(
+        &entries(tx, principal, own)?,
+        principal,
+        &device_set,
+        root.as_ref(),
+        rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
+        now,
+    )?
+    .into_iter()
+    .find(|record| record.announcement == *announcement)
+    .map(|record| record.state))
+}
+
+/// The journal entries this endpoint holds for `principal`, in position order.
+fn entries(tx: &Tx<'_>, principal: PrincipalId, own: bool) -> Result<Vec<JournaledIdentity>> {
+    let store = if own {
+        kind::IDENTITY_JOURNAL
+    } else {
+        kind::IDENTITY_NOTICE
+    };
+    let mut entries = Vec::new();
+    for (_, notice) in tx.scan::<IdentityNotice>(store, principal.as_bytes())? {
+        let Ok(Some(event)) = IdentityEvent::from_authority(&notice.event) else {
+            continue;
+        };
+        entries.push(JournaledIdentity {
+            position: notice.receipt.statement.position,
+            sequenced_at: notice.receipt.statement.sequenced_at,
+            event,
+        });
+    }
+    entries.sort_by_key(|entry| entry.position);
+    Ok(entries)
+}
+
+/// The entries of `principal`'s identity journal held here, each authenticated by its receipt
+/// when it was recorded, in position order: this endpoint's own journal for its own principal
+/// (`own`), the entries read or received for any other.
+pub(crate) fn journal_entries(
+    tx: &Tx<'_>,
+    principal: PrincipalId,
+    own: bool,
+) -> Result<Vec<JournaledIdentity>> {
+    entries(tx, principal, own)
+}
+
+/// `facts` with only the device-key rotations its principal's identity journal holds here
+/// (this endpoint's own journal for its own principal, the entries read or received for any
+/// other): what KT publishes follows the journal, so a rotation members learned in a space ahead
+/// of it is published once it is journaled, after every space carries the new key (§4.5).
+pub(crate) fn journaled_rotations(
+    tx: &Tx<'_>,
+    mut facts: crate::PrincipalFacts,
+    own: bool,
+) -> Result<crate::PrincipalFacts> {
+    let journaled: Vec<rtk_identity::DeviceKeyRotation> = entries(tx, facts.principal(), own)?
+        .into_iter()
+        .filter_map(|entry| match entry.event {
+            IdentityEvent::Record(IdentityRecord::DeviceSet(DeviceSetChange::KeyRotated {
+                rotation,
+                ..
+            })) => Some(rotation),
+            _ => None,
+        })
+        .collect();
+    facts
+        .rotations
+        .retain(|record| journaled.contains(&record.rotation));
+    Ok(facts)
+}
+
+/// Replay `principal`'s identity journal at `ctx.now`: this endpoint's own journal for its own
+/// principal, the notices it received for any other principal it shares a space with.
+pub(crate) fn state_of(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<IdentityState> {
+    let own = principal == ctx.principal()?;
+    replay(ctx, principal, own, None)
+}
+
+/// Whether `principal`'s high-risk rights (`invite`, `admit`, `declassify`, `secret:share`,
+/// spending) are withheld from its `device` at `now` (§4.6): a recovery or re-issuance window
+/// of the principal is open, or the recovery that admitted `device` was vetoed. Decided from the
+/// journal entries held here (this endpoint's own journal for its own principal, the broadcast
+/// notices for any other) for every principal, whether or not it has a controller set.
+pub(crate) fn withheld_from(
+    tx: &Tx<'_>,
+    trust: &crate::endpoint::TrustAnchors,
+    now: Timestamp,
+    principal: PrincipalId,
+    device: rtk_types::DeviceId,
+) -> Result<bool> {
+    Ok(held_recoveries(tx, trust, now, principal)?
+        .iter()
+        .any(|record| match record.state {
+            RecoveryState::WindowOpen { .. } => true,
+            RecoveryState::Vetoed => record.announcement.statement.device == Some(device),
+            RecoveryState::Applied { .. } | RecoveryState::Refused(_) => false,
+        }))
+}
+
+/// The recovery and re-issuance events of `principal` in the journal entries held here (this
+/// endpoint's own journal for its own principal, the entries read or received for any other),
+/// with where each stands at `now`, for every principal, whether or not it has a controller set.
+fn held_recoveries(
+    tx: &Tx<'_>,
+    trust: &crate::endpoint::TrustAnchors,
+    now: Timestamp,
+    principal: PrincipalId,
+) -> Result<Vec<rtk_identity::RecoveryRecord>> {
+    let Some(facts) = crate::facts::load(tx, principal)? else {
+        return Ok(Vec::new());
+    };
+    let mut held = entries(tx, principal, true)?;
+    if held.is_empty() {
+        held = entries(tx, principal, false)?;
+    }
+    if held.is_empty() {
+        return Ok(Vec::new());
+    }
+    let device_set = facts.device_set_with_trust(now, trust)?;
+    let root = crate::receive::verdict(crate::trust::root_in(
+        tx,
+        trust,
+        facts.credential.statement.org,
+    ))?
+    .ok();
+    Ok(rtk_identity::replay_recoveries(
+        &held,
+        principal,
+        &device_set,
+        root.as_ref(),
+        rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
+        now,
+    )?)
+}
+
+/// Whether `principal`'s identity has ended (§4.6): its identity authority re-issued it (the
+/// re-issuance journaled for the replaced principal names no device; the one that marks the new
+/// principal names its first device) and that re-issuance stood unvetoed through its objection
+/// window, so a new principal took its place without continuity. It is terminal: KT lists no
+/// device of an ended principal, and nothing is authorized for it any more.
+pub(crate) fn ended(
+    tx: &Tx<'_>,
+    trust: &crate::endpoint::TrustAnchors,
+    now: Timestamp,
+    principal: PrincipalId,
+) -> Result<bool> {
+    Ok(held_recoveries(tx, trust, now, principal)?
+        .iter()
+        .any(|record| {
+            record.announcement.statement.kind == rtk_identity::RecoveryEventKind::IdentityReissued
+                && record.announcement.statement.device.is_none()
+                && matches!(record.state, RecoveryState::Applied { .. })
+        }))
+}
+
+/// Refuse what would act for `principal` once its identity has ended (§4.6).
+pub(crate) fn require_not_ended(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<()> {
+    if ended(ctx.tx, &ctx.inner.trust, ctx.now, principal)? {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(())
+}
+
+/// This principal's identity state, with the local effect of every statement that took effect
+/// applied exactly once (a matured consent loosening, a bridge opt-in, a role binding, …). An
+/// effect whose input has not reached this device yet (a binding's evidence, a fresh KT head) is
+/// tried again on a later call, never recorded as done.
+pub(crate) fn settle(ctx: &Ctx<'_>) -> Result<IdentityState> {
+    let principal = ctx.principal()?;
+    let mut state = state_of(ctx, principal)?;
+    // An installed binding or a recorded revocation changes what the journal is evaluated
+    // against, so the journal is replayed again until neither changes.
+    for _ in 0..4 {
+        let mut changed = false;
+        for record in &state.statements {
+            if matches!(record.state, StatementState::Applied { .. })
+                && !matches!(
+                    record.statement.statement.body,
+                    ControllerStatementBody::ControllerChange { .. }
+                )
+                && !ctx.tx.exists(kind::IDENTITY_EFFECT, &record.digest)?
+            {
+                let refused = crate::governance::apply_effect(ctx, &record.statement)
+                    .err()
+                    .map(|error| rtk_types::HasOutcome::outcome(&error));
+                match &refused {
+                    Some(Outcome::NotFound | Outcome::PolicyInputStale) => continue,
+                    Some(outcome) => {
+                        tracing::info!(target: "rtk_sdk", %outcome, "a matured controller statement could not take local effect");
+                    }
+                    None => {
+                        changed |= matches!(
+                            record.statement.statement.body,
+                            ControllerStatementBody::RoleBinding(_)
+                        );
+                    }
+                }
+                ctx.tx
+                    .put(kind::IDENTITY_EFFECT, &record.digest, &refused)?;
+            }
+        }
+        changed |= crate::identity_bindings::apply_journaled_revocations(ctx, principal, &state)?;
+        if !changed {
+            break;
+        }
+        state = state_of(ctx, principal)?;
+    }
+    crate::identity_bindings::revert_suspect(ctx, &state)?;
+    Ok(state)
+}
+
+/// As the org identity authority of `principal`, another principal than this endpoint's own,
+/// whose journal it read: the principal's identity state, with the external-key role bindings
+/// its journal installed, renewed and revoked applied here as its own devices apply them, so the
+/// authority evaluates its controller statements and publishes its bindings in KT from the same
+/// inputs (§4.11). The other local effects of its statements are its devices' own.
+pub(crate) fn settle_peer(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<IdentityState> {
+    let mut state = state_of(ctx, principal)?;
+    for _ in 0..4 {
+        let mut changed = false;
+        for record in &state.statements {
+            if matches!(record.state, StatementState::Applied { .. })
+                && matches!(
+                    record.statement.statement.body,
+                    ControllerStatementBody::RoleBinding(_)
+                )
+                && !ctx.tx.exists(kind::IDENTITY_EFFECT, &record.digest)?
+            {
+                let refused = crate::identity_bindings::install_authorized(ctx, &record.statement)
+                    .err()
+                    .map(|error| rtk_types::HasOutcome::outcome(&error));
+                match &refused {
+                    // Its input has not reached this endpoint yet: tried again on a later call.
+                    Some(Outcome::NotFound | Outcome::PolicyInputStale) => continue,
+                    Some(outcome) => {
+                        tracing::info!(target: "rtk_sdk", %principal, %outcome, "a principal's role binding could not be installed");
+                    }
+                    None => changed = true,
+                }
+                ctx.tx
+                    .put(kind::IDENTITY_EFFECT, &record.digest, &refused)?;
+            }
+        }
+        changed |= crate::identity_bindings::apply_journaled_revocations(ctx, principal, &state)?;
+        if !changed {
+            break;
+        }
+        state = state_of(ctx, principal)?;
+    }
+    Ok(state)
+}
+
+/// The identity records of `principal`'s journal held here, with their sequencing times: this
+/// endpoint's own journal for its own principal (`own`), the entries read or received for any
+/// other.
+pub(crate) fn journal_records(
+    tx: &Tx<'_>,
+    principal: PrincipalId,
+    own: bool,
+) -> Result<Vec<(Timestamp, IdentityRecord)>> {
+    Ok(entries(tx, principal, own)?
+        .into_iter()
+        .filter_map(|entry| match entry.event {
+            IdentityEvent::Record(record) => Some((entry.sequenced_at, record)),
+            IdentityEvent::Statement(_) | IdentityEvent::ControllerVeto(_) => None,
+        })
+        .collect())
+}
+
+/// The position through which this endpoint has read `principal`'s identity journal in order
+/// from its sequencer: its own principal's, or another's as its identity authority or a member
+/// of its spaces. Entries beyond it may have arrived ahead of earlier ones it does not hold yet.
+pub(crate) fn read_through(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<u64> {
+    Ok(if principal == ctx.principal()? {
+        ctx.tx.get::<u64>(kind::SINGLETON, CURSOR)?
+    } else {
+        ctx.tx
+            .get::<u64>(kind::AUTHORITY_CURSOR, principal.as_bytes())?
+    }
+    .unwrap_or(0))
+}
+
+/// The controller set in force for this principal.
+pub(crate) fn current_controller_set(ctx: &Ctx<'_>) -> Result<rtk_proto::ControllerSet> {
+    settle(ctx)?
+        .controller_set
+        .ok_or(SdkError::Outcome(Outcome::NotFound))
+}
+
+/// Whether `principal`'s high-risk rights are withheld from its `device` here (§4.6).
+pub(crate) fn withholds_high_risk(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    device: rtk_types::DeviceId,
+) -> Result<bool> {
+    // A recovered identity whose announcement has not reached the sequencer has opened no
+    // window yet.
+    if ctx.principal()? == principal && crate::identity_recovery::unannounced(ctx)? {
+        return Ok(true);
+    }
+    withheld_from(ctx.tx, &ctx.inner.trust, ctx.now, principal, device)
+}
+
+/// Refuse a high-risk action by this endpoint while its principal's recovery window is open,
+/// or after the recovery that admitted this device was vetoed.
+pub(crate) fn require_high_risk(ctx: &Ctx<'_>) -> Result<()> {
+    if withholds_high_risk(ctx, ctx.principal()?, ctx.inner.device)? {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(())
+}
+
+/// Refuse `right` while it is one of the high-risk rights §4.6 withholds from this device:
+/// `invite`, `admit`, `declassify`, `secret:share` and spending (`spend`, `spend:<ledger>`).
+pub(crate) fn require_right(ctx: &Ctx<'_>, right: &str) -> Result<()> {
+    if matches!(
+        right,
+        "invite" | "admit" | "declassify" | "secret:share" | "spend"
+    ) || right.starts_with("spend:")
+    {
+        require_high_risk(ctx)?;
+    }
+    Ok(())
+}
+
+/// Seal `body` under the domain control `name` into every operational space of this endpoint:
+/// the ordinary message path every member of those spaces, and every other device of this
+/// principal, receives. Members deduplicate what they already hold.
+pub(crate) fn broadcast(ctx: &mut Ctx<'_>, name: &str, body: &[u8]) -> Result<()> {
+    for record in crate::space::all(ctx.tx)? {
+        if !record.is_operational() {
+            continue;
+        }
+        crate::outbox::queue(
+            ctx,
+            crate::Compose::new(
+                record.space,
+                record.main_thread,
+                Payload::Control(ControlPayload::Domain {
+                    name: name.into(),
+                    body: body.to_vec(),
+                }),
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+/// Seal one of this principal's journaled events into every operational space of this device
+/// it has not reached from here yet, once per space: an event is broadcast to every space the
+/// principal belongs to when it is proposed (§12.9), whichever path brought it to this device.
+/// The space it arrived in already holds it.
+fn deliver(ctx: &mut Ctx<'_>, notice: &IdentityNotice, arrived_in: Option<SpaceId>) -> Result<()> {
+    let event = position_key(
+        notice.receipt.statement.principal,
+        notice.receipt.statement.position,
+    );
+    let mut body = None;
+    for record in crate::space::all(ctx.tx)? {
+        if !record.is_operational() {
+            continue;
+        }
+        let key = [event.as_slice(), record.space.as_bytes()].concat();
+        if ctx.tx.exists(kind::IDENTITY_DELIVERED, &key)? {
+            continue;
+        }
+        if arrived_in != Some(record.space) {
+            let body = match &body {
+                Some(body) => body,
+                None => body.insert(rtk_codec::to_vec(notice)?),
+            };
+            crate::outbox::queue(
+                ctx,
+                crate::Compose::new(
+                    record.space,
+                    record.main_thread,
+                    Payload::Control(ControlPayload::Domain {
+                        name: IDENTITY_CONTROL.into(),
+                        body: body.clone(),
+                    }),
+                ),
+            )?;
+        }
+        ctx.tx.put(kind::IDENTITY_DELIVERED, &key, &())?;
+    }
+    Ok(())
+}
+
+/// Seal every event of this principal whose window is still open into the spaces of this
+/// device it has not reached yet: a device that joins a space later (a device recovered after
+/// every other was lost, readmitted to its principal's spaces) carries the events members there
+/// must still see. Closed events are not relayed.
+fn relay_open(ctx: &mut Ctx<'_>, state: &IdentityState) -> Result<()> {
+    let principal = ctx.principal()?;
+    let open = state
+        .pending()
+        .map(|record| record.position)
+        .chain(state.recoveries.iter().filter_map(|record| {
+            matches!(record.state, RecoveryState::WindowOpen { .. }).then_some(record.position)
+        }))
+        .collect::<Vec<_>>();
+    for position in open {
+        if let Some(notice) = ctx
+            .tx
+            .get::<IdentityNotice>(kind::IDENTITY_JOURNAL, &position_key(principal, position))?
+        {
+            deliver(ctx, &notice, None)?;
+        }
+    }
+    Ok(())
+}
+
+/// Learn what a newly recorded journal entry says about its principal's device set: the
+/// device a recovery admitted, an admission, a removal or a recovery-signer rotation.
+fn learn(ctx: &Ctx<'_>, event: &rtk_proto::AuthorityEvent) -> Result<()> {
+    crate::identity_recovery::learn(ctx, event)?;
+    if let Ok(Some(IdentityEvent::Record(IdentityRecord::DeviceSet(change)))) =
+        IdentityEvent::from_authority(event)
+    {
+        apply_device_set(ctx, &change)?;
+    }
+    Ok(())
+}
+
+/// Apply a journaled change of a principal's device set to this endpoint's view of that set,
+/// checked as the chain checks every change (§4.1): one this view already holds is skipped, and
+/// one that does not check against it is left out.
+pub(crate) fn apply_device_set(ctx: &Ctx<'_>, change: &DeviceSetChange) -> Result<()> {
+    let principal = change.principal();
+    let Some(mut facts) = crate::facts::load(ctx.tx, principal)? else {
+        return Ok(());
+    };
+    match change {
+        DeviceSetChange::Admitted {
+            certificate,
+            signer,
+        } => {
+            if facts
+                .chain
+                .iter()
+                .any(|entry| entry.certificate.statement.device == certificate.statement.device)
+            {
+                return Ok(());
+            }
+            facts.chain.push(crate::ChainEntry {
+                certificate: certificate.clone(),
+                signer: *signer,
+            });
+        }
+        DeviceSetChange::Removed { removal, signer } => {
+            if facts
+                .removals
+                .iter()
+                .any(|held| held.removal.statement.device == removal.statement.device)
+            {
+                return Ok(());
+            }
+            facts.removals.push(crate::facts::DeviceRemoval {
+                after_certificates: facts.chain.len(),
+                removal: removal.clone(),
+                signer: *signer,
+            });
+        }
+        DeviceSetChange::KeyRotated { rotation, .. } => {
+            if facts
+                .rotations
+                .iter()
+                .any(|held| held.rotation == *rotation)
+            {
+                return Ok(());
+            }
+            facts.rotations.push(crate::facts::KeyRotationRecord {
+                after_certificates: facts.chain.len(),
+                rotation: rotation.clone(),
+            });
+        }
+        DeviceSetChange::RecoveryRotated {
+            rotation,
+            device_signature,
+            signer,
+        } => {
+            if facts
+                .recovery_changes
+                .iter()
+                .any(|held| held.rotation == *rotation)
+            {
+                return Ok(());
+            }
+            facts.recovery_changes.push(crate::facts::RecoveryChange {
+                after_certificates: facts.chain.len(),
+                signer: *signer,
+                rotation: rotation.clone(),
+                device_signature: *device_signature,
+            });
+        }
+    }
+    if let Err(error) = crate::facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts) {
+        tracing::info!(target: "rtk_sdk", %principal, %error, "a journaled device-set change did not check");
+    }
+    Ok(())
+}
+
+/// Queue a change this device made to its principal's device set for the principal's journal.
+pub(crate) fn journal_device_set(ctx: &Ctx<'_>, change: DeviceSetChange) -> Result<()> {
+    let next = ctx
+        .tx
+        .get::<u64>(kind::SINGLETON, b"device-set-pending-next")?
+        .unwrap_or(0);
+    ctx.tx
+        .put(kind::DEVICE_SET_PENDING, &next.to_be_bytes(), &change)?;
+    ctx.tx.put(
+        kind::SINGLETON,
+        b"device-set-pending-next",
+        &next.saturating_add(1),
+    )
+}
+
+/// Record and broadcast one of this principal's journaled events.
+fn accept_own(ctx: &mut Ctx<'_>, notice: &IdentityNotice) -> Result<bool> {
+    verify(ctx, notice)?;
+    if notice.receipt.statement.principal != ctx.principal()? {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let new = record(ctx.tx, kind::IDENTITY_JOURNAL, notice)?;
+    if new {
+        learn(ctx, &notice.event)?;
+    }
+    deliver(ctx, notice, None)?;
+    Ok(new)
+}
+
+/// A sealed identity notice delivered in `space` by a device of `sender`.
+pub(crate) fn receive(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    sender: PrincipalId,
+    bytes: &[u8],
+) -> Result<()> {
+    let notice: IdentityNotice = rtk_codec::from_slice_with_limits(bytes, NOTICE_LIMITS)?;
+    verify(ctx, &notice)?;
+    // Only a principal's own devices broadcast its identity events.
+    if notice.receipt.statement.principal != sender {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    if sender == ctx.principal()? {
+        if record(ctx.tx, kind::IDENTITY_JOURNAL, &notice)? {
+            learn(ctx, &notice.event)?;
+            settle(ctx)?;
+        }
+        // This device carries it on into its other spaces at once, without waiting to read
+        // the journal itself.
+        return deliver(ctx, &notice, Some(space));
+    }
+    if record(ctx.tx, kind::IDENTITY_NOTICE, &notice)? {
+        learn(ctx, &notice.event)?;
+    }
+    Ok(())
+}
+
+/// Record a page of `principal`'s identity journal, another principal than this endpoint's own,
+/// read after `after` from its sequencer: its progress verified ([`page_through`]), each entry
+/// authenticated by its receipt and about that principal, recorded as its broadcast notice
+/// would be, and the position read through. Returns that position.
+fn record_read(
+    ctx: &mut Ctx<'_>,
+    principal: PrincipalId,
+    after: u64,
+    page: IdentityLog,
+) -> Result<u64> {
+    let through = page_through(ctx, principal, after, &page)?;
+    for entry in page.entries {
+        let notice = IdentityNotice {
+            receipt: entry.receipt,
+            event: entry.event,
+        };
+        verify(ctx, &notice)?;
+        if notice.receipt.statement.principal != principal {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        if record(ctx.tx, kind::IDENTITY_NOTICE, &notice)? {
+            learn(ctx, &notice.event)?;
+        }
+    }
+    ctx.tx
+        .put(kind::AUTHORITY_CURSOR, principal.as_bytes(), &through)?;
+    Ok(through)
+}
+
+/// The digest of a pending statement or open recovery event shown under `proposal`.
+fn target_of(state: &IdentityState, proposal: ProposalId) -> Result<[u8; 32]> {
+    state
+        .pending()
+        .map(|record| record.digest)
+        .chain(state.recoveries.iter().filter_map(|record| {
+            matches!(record.state, RecoveryState::WindowOpen { .. })
+                .then(|| record.event.as_ref()?.digest().ok())
+                .flatten()
+        }))
+        .find(|digest| proposal_id(digest) == proposal)
+        .ok_or(SdkError::Outcome(Outcome::NotFound))
+}
+
+/// The replay inputs for this endpoint's view of `principal`, with `extra` appended after the
+/// journal entries held here.
+fn replay(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    own: bool,
+    extra: Option<&IdentityEvent>,
+) -> Result<IdentityState> {
+    let facts =
+        crate::facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    let device_set = facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+    let root =
+        crate::receive::verdict(crate::trust::root(ctx, facts.credential.statement.org))?.ok();
+    let mut entries = entries(ctx.tx, principal, own)?;
+    if let Some(event) = extra {
+        let last = entries.last();
+        entries.push(JournaledIdentity {
+            position: last.map_or(1, |entry| entry.position.saturating_add(1)),
+            sequenced_at: last.map_or(ctx.now, |entry| entry.sequenced_at.max(ctx.now)),
+            event: event.clone(),
+        });
+    }
+    // A principal whose credential carries no controller set (§4.1 attaches one for agents and
+    // services) has no controller statement in effect: its recovery events, their vetoes and
+    // its device-set changes are what its journal decides, by the recovery evaluator alone.
+    let Some(initial) = facts.credential.statement.controller_set.as_ref() else {
+        return Ok(IdentityState {
+            controller_set: None,
+            history: Vec::new(),
+            statements: Vec::new(),
+            recoveries: rtk_identity::replay_recoveries(
+                &entries,
+                principal,
+                &device_set,
+                root.as_ref(),
+                rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
+                ctx.now,
+            )?,
+            revocations: Vec::new(),
+        });
+    };
+    let bindings = crate::identity_bindings::live(ctx, principal)?;
+    let recorded = crate::identity_bindings::recorded_revocations(ctx, principal, &entries)?;
+    let suspect = crate::identity_bindings::suspect(ctx, principal)?;
+    let kt_head_at = crate::facts::marks(ctx.tx)?
+        .kt_at
+        .unwrap_or(Timestamp::from_millis(0));
+    let cx = IdentityContext {
+        owner: principal,
+        initial_set: initial,
+        device_set: &device_set,
+        root: root.as_ref(),
+        bindings: &bindings,
+        kt_head_at,
+        kt_max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
+        window: rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
+        suspect: &suspect,
+        recorded: &recorded,
+        verifier: ctx.inner.webauthn(),
+    };
+    Ok(rtk_identity::replay_identity(&entries, &cx, ctx.now)?)
+}
+
+/// Dry-run a candidate event at `ctx.now` against this principal's journal, so a statement the
+/// evaluators would refuse is refused before it is journaled.
+fn dry_run(ctx: &Ctx<'_>, event: &IdentityEvent) -> Result<IdentityState> {
+    replay(ctx, ctx.principal()?, true, Some(event))
+}
+
+/// The order one maintenance round reads the other principals' journals in: principal order,
+/// from the first principal after `from`, the last one the previous round read, around to it.
+fn member_turns(
+    members: &std::collections::BTreeMap<PrincipalId, SpaceId>,
+    from: Option<PrincipalId>,
+) -> std::collections::VecDeque<(PrincipalId, SpaceId)> {
+    let (before, after): (Vec<_>, Vec<_>) = members
+        .iter()
+        .map(|(principal, space)| (*principal, *space))
+        .partition(|(principal, _)| from.is_none_or(|from| *principal <= from));
+    after.into_iter().chain(before).collect()
+}
+
+/// The result of a statement as the replay decided it.
+fn write_of(state: &IdentityState, digest: [u8; 32]) -> Result<ControllerWrite> {
+    let record = state
+        .statements
+        .iter()
+        .rev()
+        .find(|record| record.digest == digest)
+        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    match &record.state {
+        StatementState::Applied { .. } => Ok(ControllerWrite::Applied),
+        StatementState::Pending(change) => Ok(ControllerWrite::Pending(change.clone())),
+        StatementState::Vetoed => Ok(ControllerWrite::Vetoed),
+        StatementState::Deadlocked => Ok(ControllerWrite::Contested),
+        StatementState::Suspect => Err(Outcome::PolicyDenied.into()),
+        StatementState::Refused(error) => Err(SdkError::Identity(error.clone())),
+    }
+}
+
+/// Whether the target of a veto stopped in the replay.
+fn stopped(state: &IdentityState, target: [u8; 32]) -> bool {
+    state.statements.iter().any(|record| {
+        record.digest == target
+            && matches!(
+                record.state,
+                StatementState::Vetoed | StatementState::Deadlocked
+            )
+    }) || state.recoveries.iter().any(|record| {
+        record.state == RecoveryState::Vetoed
+            && record
+                .event
+                .as_ref()
+                .and_then(|event| event.digest().ok())
+                .is_some_and(|digest| digest == target)
+    })
+}
+
+/// Refuse a binding revocation whose proof the replay did not find authorizes it at its
+/// journal position (§4.11): its journal receipt would grant it nothing.
+fn authorized(
+    state: &IdentityState,
+    proof: &rtk_identity::BindingRevocationProof,
+    revocation: &rtk_identity::BindingRevocation,
+) -> Result<()> {
+    match state
+        .revocations
+        .iter()
+        .rev()
+        .find(|record| record.proof == *proof && record.revocation == *revocation)
+        .map(|record| &record.state)
+    {
+        Some(rtk_identity::RevocationState::Authorized) => Ok(()),
+        Some(rtk_identity::RevocationState::Refused(error)) => {
+            Err(SdkError::Identity(error.clone()))
+        }
+        Some(rtk_identity::RevocationState::Unbound) | None => Err(Outcome::NotFound.into()),
+    }
+}
+
+/// Refuse a binding revocation of this principal that its proof would not authorize if it were
+/// journaled now, so nothing is submitted for it that its journal would not honor.
+pub(crate) fn require_authorized_revocation(
+    ctx: &Ctx<'_>,
+    proof: &rtk_identity::BindingRevocationProof,
+    revocation: &rtk_identity::BindingRevocation,
+) -> Result<()> {
+    let state = dry_run(
+        ctx,
+        &IdentityEvent::Record(IdentityRecord::BindingRevocation {
+            proof: proof.clone(),
+            revocation: revocation.clone(),
+        }),
+    )?;
+    authorized(&state, proof, revocation)
+}
+
+/// What an identity submission is.
+enum Submission {
+    Statement([u8; 32]),
+    Veto([u8; 32]),
+    Record,
+}
+
+impl Endpoint {
+    /// Journal one of this principal's identity events at its sequencer, record the receipt
+    /// and broadcast the event into every space it belongs to. The event must already be what
+    /// the caller means: the dry run refuses what the evaluators would refuse.
+    async fn submit_identity(
+        &self,
+        client: &BrokerClient,
+        event: IdentityEvent,
+        submission: Submission,
+    ) -> Result<IdentityState> {
+        let authority = event.to_authority()?;
+        let check = event.clone();
+        let submitted = self
+            .run(move |ctx| {
+                if check.principal() != ctx.principal()? {
+                    return Err(SdkError::Outcome(Outcome::NotAdmitted));
+                }
+                let state = dry_run(ctx, &check)?;
+                match submission {
+                    Submission::Statement(digest) => {
+                        write_of(&state, digest)?;
+                        if let IdentityEvent::Statement(statement) = &check {
+                            crate::governance::check_effect(ctx, statement)?;
+                        }
+                    }
+                    Submission::Veto(target) if !stopped(&state, target) => {
+                        return Err(Outcome::PolicyDenied.into());
+                    }
+                    Submission::Veto(_) => {}
+                    Submission::Record => {
+                        if let IdentityEvent::Record(IdentityRecord::BindingRevocation {
+                            proof,
+                            revocation,
+                        }) = &check
+                        {
+                            authorized(&state, proof, revocation)?;
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .await;
+        submitted?;
+        let receipt: IdentityReceipt = client
+            .request(
+                &IdentitySubmit {
+                    event: authority.clone(),
+                    authority: None,
+                },
+                SUBMIT_TIMEOUT,
+            )
+            .await?;
+        self.run_changed(move |ctx| {
+            accept_own(
+                ctx,
+                &IdentityNotice {
+                    receipt: receipt.receipt,
+                    event: authority,
+                },
+            )?;
+            settle(ctx)
+        })
+        .await
+    }
+
+    /// Submit a controller statement (§12.9, F1). A controller-set change, and a high-risk
+    /// statement signed by fewer than two keys, is journaled at the principal's sequencer and
+    /// broadcast when proposed; it takes effect at once on path 1, or after an unvetoed objection
+    /// window measured from the sequencer's time. A veto is journaled the same way and must stop
+    /// its target. Routine statements apply at this endpoint at once.
+    pub async fn submit_controller_statement(
+        &self,
+        client: &BrokerClient,
+        statement: SignedControllerStatement,
+    ) -> Result<ControllerWrite> {
+        let digest = statement.digest()?;
+        match &statement.statement.body {
+            ControllerStatementBody::Veto { change } => {
+                let target = *change;
+                self.submit_identity(
+                    client,
+                    IdentityEvent::ControllerVeto(statement),
+                    Submission::Veto(target),
+                )
+                .await?;
+                Ok(ControllerWrite::Applied)
+            }
+            body if rtk_identity::statement_risk(&statement.statement)
+                == rtk_identity::StatementRisk::Routine
+                && !matches!(body, ControllerStatementBody::ControllerChange { .. }) =>
+            {
+                self.apply_controller_statement(statement).await
+            }
+            _ => {
+                let state = self
+                    .submit_identity(
+                        client,
+                        IdentityEvent::Statement(statement),
+                        Submission::Statement(digest),
+                    )
+                    .await?;
+                write_of(&state, digest)
+            }
+        }
+    }
+
+    /// Veto, as this device of the principal, the pending statement or open recovery event shown
+    /// under `proposal` (§4.6, §12.9). A device veto needs no controller key.
+    pub async fn veto_as_device(&self, client: &BrokerClient, proposal: ProposalId) -> Result<()> {
+        let (record, target) = self
+            .run(move |ctx| {
+                let state = settle(ctx)?;
+                let target = target_of(&state, proposal)?;
+                let veto = Signed::sign(
+                    DeviceControllerVeto {
+                        principal: ctx.principal()?,
+                        change: target,
+                    },
+                    ctx.inner.keys().signing(),
+                )?;
+                Ok((IdentityRecord::DeviceVeto(veto), target))
+            })
+            .await?;
+        self.submit_identity(
+            client,
+            IdentityEvent::Record(record),
+            Submission::Veto(target),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Journal an identity record signed elsewhere: a recovery-signer veto signed by the native
+    /// recovery client, an identity-authority veto, or a recovery announcement (§4.6, §12.9).
+    pub async fn submit_identity_record(
+        &self,
+        client: &BrokerClient,
+        record: IdentityRecord,
+    ) -> Result<IdentityState> {
+        let submission = match record.target() {
+            Some(target) => Submission::Veto(target),
+            None => Submission::Record,
+        };
+        self.submit_identity(client, IdentityEvent::Record(record), submission)
+            .await
+    }
+
+    /// Read this principal's identity journal from the sequencer and record every entry this
+    /// device has not seen: how each device of the principal learns of a proposal, a veto or a
+    /// recovery event when it is journaled. Newly learned events are broadcast into this
+    /// device's own spaces.
+    pub async fn sync_identity(&self, client: &BrokerClient) -> Result<IdentityState> {
+        let principal = self.run(|ctx| ctx.principal()).await?;
+        for _ in 0..MAX_LOG_PAGES {
+            let after = self
+                .run(|ctx| Ok(ctx.tx.get::<u64>(kind::SINGLETON, CURSOR)?.unwrap_or(0)))
+                .await?;
+            let page: IdentityLog = client
+                .request(
+                    &IdentityLogRead {
+                        principal,
+                        after,
+                        authority: None,
+                        space: None,
+                        org: None,
+                    },
+                    SUBMIT_TIMEOUT,
+                )
+                .await?;
+            let done = self
+                .run_changed(move |ctx| {
+                    let through = page_through(ctx, principal, after, &page)?;
+                    let done = page.entries.is_empty() && through == after;
+                    for entry in page.entries {
+                        accept_own(
+                            ctx,
+                            &IdentityNotice {
+                                receipt: entry.receipt,
+                                event: entry.event,
+                            },
+                        )?;
+                    }
+                    ctx.tx.put(kind::SINGLETON, CURSOR, &through)?;
+                    Ok(done)
+                })
+                .await?;
+            if done {
+                break;
+            }
+        }
+        self.run_changed(|ctx| {
+            let state = settle(ctx)?;
+            relay_open(ctx, &state)?;
+            Ok(state)
+        })
+        .await
+    }
+
+    /// Journal the changes this device made to its principal's device set (a device it linked,
+    /// one it removed, a recovery it took part in), in the order it made them, so every other
+    /// device of the principal and its identity authority apply them too (§4.1).
+    pub async fn submit_device_set_changes(&self, client: &BrokerClient) -> Result<()> {
+        loop {
+            let next = self
+                .run(|ctx| {
+                    Ok(ctx
+                        .tx
+                        .scan_after::<DeviceSetChange>(kind::DEVICE_SET_PENDING, &[], None, 1)?
+                        .into_iter()
+                        .next())
+                })
+                .await?;
+            let Some((key, change)) = next else {
+                return Ok(());
+            };
+            self.submit_identity_record(client, IdentityRecord::DeviceSet(change))
+                .await?;
+            self.run(move |ctx| ctx.tx.delete(kind::DEVICE_SET_PENDING, &key))
+                .await?;
+        }
+    }
+
+    /// The last position of this principal's identity journal this device has read: the
+    /// position a KT publication of what it read reflects.
+    pub async fn identity_journal_through(&self) -> Result<u64> {
+        self.run(|ctx| Ok(ctx.tx.get::<u64>(kind::SINGLETON, CURSOR)?.unwrap_or(0)))
+            .await
+    }
+
+    /// As the org identity authority of `access`'s principal, another principal than this
+    /// endpoint's own: read that principal's identity journal under the access and record what
+    /// it holds, as a member records a principal's broadcast notices, with every device-set
+    /// change applied to this endpoint's view of the principal (§4.1, §4.6). Returns the journal
+    /// position read through, which a KT publication for the principal reflects.
+    pub async fn authority_sync(
+        &self,
+        client: &BrokerClient,
+        access: AuthorityAccess,
+    ) -> Result<u64> {
+        let principal = access.access.statement.principal;
+        if principal == self.run(|ctx| ctx.principal()).await? {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        for _ in 0..MAX_LOG_PAGES {
+            let after = self
+                .run(move |ctx| {
+                    Ok(ctx
+                        .tx
+                        .get::<u64>(kind::AUTHORITY_CURSOR, principal.as_bytes())?
+                        .unwrap_or(0))
+                })
+                .await?;
+            let page: IdentityLog = client
+                .request(
+                    &IdentityLogRead {
+                        principal,
+                        after,
+                        authority: Some(access.clone()),
+                        space: None,
+                        org: None,
+                    },
+                    SUBMIT_TIMEOUT,
+                )
+                .await?;
+            let empty = page.entries.is_empty();
+            let through = self
+                .run_changed(move |ctx| record_read(ctx, principal, after, page))
+                .await?;
+            if empty && through == after {
+                return Ok(through);
+            }
+        }
+        Err(Outcome::Overloaded.into())
+    }
+
+    /// Upgrade existing native memberships before device loss (§4.6, §18.2). Each pass
+    /// handles at most 64 spaces, isolates a refusal, and backs off that space for an hour.
+    /// Successful upgrades need no further device traffic and are kept by the sequencer.
+    async fn upgrade_journal_memberships(&self, client: &BrokerClient) -> Result<()> {
+        let upgrades = self
+            .run(|ctx| {
+                let identity = ctx.identity()?;
+                let mut upgrades = Vec::new();
+                let after = ctx.tx.get::<Vec<u8>>(kind::SINGLETON, b"identity-membership-scan")?;
+                let page: Vec<(Vec<u8>, Vec<u8>)> = ctx.tx.raw().prepare(
+                    "SELECT key,value FROM sdk_records WHERE kind=?1 AND key>?2 ORDER BY key LIMIT ?3"
+                )?.query_map(rusqlite::params![kind::SPACE, after.unwrap_or_default(), MEMBER_READ_PAGES as i64], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<std::result::Result<_, _>>()?;
+                if let Some((last, _)) = page.last() {
+                    ctx.tx.put(kind::SINGLETON, b"identity-membership-scan", last)?;
+                } else {
+                    ctx.tx.delete(kind::SINGLETON, b"identity-membership-scan")?;
+                }
+                for (key, bytes) in page {
+                    if ctx.tx.get::<Timestamp>("identity-membership-retry", &key)?
+                        .is_some_and(|next| next > ctx.now) { continue; }
+                    let record: crate::space::SpaceRecord = crate::store::stored(kind::SPACE, &bytes)?;
+                    if !record.is_operational()
+                        || !ctx.tx.exists(
+                            crate::native_broker::PUBLISHED_SPACE,
+                            record.space.as_bytes(),
+                        )?
+                        || ctx
+                            .tx
+                            .exists("identity-membership-upgraded", record.space.as_bytes())?
+                    {
+                        continue;
+                    }
+                    let permission = Signed::sign(
+                        rtk_broker::identity_admission::JournalPermission {
+                            principal: identity.certificate.statement.principal,
+                            org: identity.credential.statement.org,
+                            device: ctx.inner.device,
+                            space: record.space,
+                            sequencer: rtk_proto::BrokerId::from_key(&ctx.inner.trust.broker),
+                            expires: ctx.now.saturating_add(rtk_types::DurationMs::from_hours(1)),
+                            consent: None,
+                        },
+                        ctx.inner.keys().signing(),
+                    )?;
+                    upgrades.push(rtk_broker::wire::IdentityMembership { permission });
+                }
+                Ok(upgrades)
+            })
+            .await?;
+        for upgrade in upgrades {
+            let space = upgrade.permission.statement.space;
+            let result: Result<rtk_broker::wire::IdentityMembershipAccepted> =
+                client.request(&upgrade, SUBMIT_TIMEOUT).await;
+            self.run(move |ctx| {
+                if let Ok(accepted) = &result
+                    && accepted.receipt.verify(&ctx.inner.trust.broker).is_ok()
+                    && accepted.receipt.statement.validation.statement.permission == upgrade.permission
+                {
+                    ctx.tx.put("identity-membership-upgraded", space.as_bytes(), &accepted.receipt)?;
+                    ctx.tx.delete("identity-membership-retry", space.as_bytes())?;
+                } else {
+                    ctx.tx.put("identity-membership-retry", space.as_bytes(), &ctx.now.saturating_add(rtk_types::DurationMs::from_hours(1)))?;
+                    tracing::warn!(target: "rtk_sdk", %space, "identity membership upgrade held; retry after one hour");
+                }
+                Ok(())
+            }).await?;
+        }
+        Ok(())
+    }
+
+    /// Read the identity journal of the other principals of this device's spaces, through a
+    /// space it shares with each, and record what it holds as a broadcast notice is recorded
+    /// (§4.6, §12.9): a principal that lost every device has none left to broadcast a recovery
+    /// or re-issuance into its spaces, and its members withhold its high-risk rights while one is
+    /// open all the same. One round reads at most 64 pages (`MEMBER_READ_PAGES`) for all of them
+    /// together, one page of each in turn, in principal order from where the last round stopped,
+    /// so every principal is reached in turn however many there are; the rest is read in later
+    /// rounds. A journal that cannot be read now (the principal left the space) is tried again
+    /// in a later round.
+    pub async fn sync_member_identities(&self, client: &BrokerClient) -> Result<()> {
+        self.upgrade_journal_memberships(client).await?;
+        let (members, from) = self
+            .run(|ctx| {
+                let own = ctx.principal()?;
+                let mut members = std::collections::BTreeMap::new();
+                for record in crate::space::all(ctx.tx)? {
+                    if !record.is_operational() {
+                        continue;
+                    }
+                    for member in crate::space::roster(ctx, record.space)? {
+                        if member.principal != own {
+                            members.entry(member.principal).or_insert(record.space);
+                        }
+                    }
+                }
+                let from = ctx.tx.get::<PrincipalId>(kind::SINGLETON, MEMBER_NEXT)?;
+                Ok((members, from))
+            })
+            .await?;
+        // The broker's peer directory, for the receipts of principals its peers home; without
+        // a fresh one, the one held still serves.
+        if let Err(error) = self.read_peer_directory(client).await {
+            tracing::info!(target: "rtk_sdk", outcome = %rtk_types::HasOutcome::outcome(&error), "the broker's peer directory was not read");
+        }
+        let mut turn = member_turns(&members, from);
+        let mut last = None;
+        for _ in 0..MEMBER_READ_PAGES {
+            let Some((principal, space)) = turn.pop_front() else {
+                break;
+            };
+            last = Some(principal);
+            match self.read_member_page(client, principal, space).await {
+                Ok(true) => turn.push_back((principal, space)),
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::info!(target: "rtk_sdk", %principal, outcome = %rtk_types::HasOutcome::outcome(&error), "a member's identity journal was not read");
+                }
+            }
+        }
+        if let Some(last) = last {
+            self.run(move |ctx| ctx.tx.put(kind::SINGLETON, MEMBER_NEXT, &last))
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Read and keep the directory of the brokers this endpoint's broker federates with, signed
+    /// with the broker key it pins.
+    async fn read_peer_directory(&self, client: &BrokerClient) -> Result<()> {
+        let result: PeerDirectoryResult = client
+            .request(&PeerDirectoryRead {}, SUBMIT_TIMEOUT)
+            .await?;
+        self.run_changed(move |ctx| {
+            result.directory.verify(&ctx.inner.trust.broker)?;
+            ctx.tx
+                .put(kind::SINGLETON, PEER_DIRECTORY, &result.directory)
+        })
+        .await
+    }
+
+    /// Read one page of `principal`'s identity journal after where this endpoint read it
+    /// through, as a member of `space`; `true` when more may follow it. The read names the
+    /// principal's org, so a space's sequencer that does not home the principal reaches the
+    /// broker that does (§18.1).
+    async fn read_member_page(
+        &self,
+        client: &BrokerClient,
+        principal: PrincipalId,
+        space: SpaceId,
+    ) -> Result<bool> {
+        let (after, org) = self
+            .run(move |ctx| {
+                Ok((
+                    ctx.tx
+                        .get::<u64>(kind::AUTHORITY_CURSOR, principal.as_bytes())?
+                        .unwrap_or(0),
+                    crate::facts::load(ctx.tx, principal)?
+                        .map(|facts| facts.credential.statement.org),
+                ))
+            })
+            .await?;
+        let page: IdentityLog = client
+            .request(
+                &IdentityLogRead {
+                    principal,
+                    after,
+                    authority: None,
+                    space: Some(space),
+                    org,
+                },
+                SUBMIT_TIMEOUT,
+            )
+            .await?;
+        let more = !page.entries.is_empty();
+        self.run_changed(move |ctx| record_read(ctx, principal, after, page))
+            .await?;
+        Ok(more)
+    }
+
+    /// As the org identity authority of `access`'s principal, journal its own `record` there:
+    /// a re-issuance or the re-establishment of a contested controller set it announces, or its
+    /// veto of a one-key set's change (§4.6, §12.9). Returns the journaled notice.
+    pub async fn authority_submit(
+        &self,
+        client: &BrokerClient,
+        access: AuthorityAccess,
+        own: IdentityRecord,
+    ) -> Result<IdentityNotice> {
+        let principal = access.access.statement.principal;
+        if own.principal() != principal {
+            return Err(Outcome::Malformed.into());
+        }
+        // The authority's own principal journals it like any of its events.
+        if principal == self.run(|ctx| ctx.principal()).await? {
+            let event = IdentityEvent::Record(own.clone()).to_authority()?;
+            self.submit_identity_record(client, own).await?;
+            return self
+                .run(move |ctx| {
+                    entries_of(ctx.tx, principal, true)?
+                        .into_iter()
+                        .rev()
+                        .find(|notice| notice.event == event)
+                        .ok_or(SdkError::Outcome(Outcome::NotFound))
+                })
+                .await;
+        }
+        let event = IdentityEvent::Record(own).to_authority()?;
+        let receipt: IdentityReceipt = client
+            .request(
+                &IdentitySubmit {
+                    event: event.clone(),
+                    authority: Some(access),
+                },
+                SUBMIT_TIMEOUT,
+            )
+            .await?;
+        let notice = IdentityNotice {
+            receipt: receipt.receipt,
+            event,
+        };
+        let held = notice.clone();
+        self.run_changed(move |ctx| {
+            verify(ctx, &held)?;
+            if record(ctx.tx, kind::IDENTITY_NOTICE, &held)? {
+                learn(ctx, &held.event)?;
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(notice)
+    }
+
+    /// This principal's identity state now: the controller set in force, every journaled
+    /// statement and recovery event and where its window stands.
+    pub async fn identity_state(&self) -> Result<IdentityState> {
+        self.run(|ctx| settle(ctx)).await
+    }
+
+    /// The identity events of `principal` this endpoint holds, as a member sees them: its own
+    /// journal for this principal, the broadcast notices for any other.
+    pub async fn identity_events(&self, principal: PrincipalId) -> Result<IdentityState> {
+        self.run(move |ctx| state_of(ctx, principal)).await
+    }
+
+    /// Whether `principal`'s identity has ended here: a re-issuance of it stood unvetoed through
+    /// its objection window, and a new principal took its place without continuity (§4.6).
+    pub async fn identity_ended(&self, principal: PrincipalId) -> Result<bool> {
+        self.run(move |ctx| ended(ctx.tx, &ctx.inner.trust, ctx.now, principal))
+            .await
+    }
+
+    /// Whether `principal`'s high-risk rights are withheld here from its acting `device`: a
+    /// recovery or re-issuance window of the principal is open, or the recovery that admitted
+    /// `device` was vetoed (§4.6).
+    pub async fn high_risk_withheld(
+        &self,
+        principal: PrincipalId,
+        device: rtk_types::DeviceId,
+    ) -> Result<bool> {
+        self.run(move |ctx| withholds_high_risk(ctx, principal, device))
+            .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_round_reads_members_from_the_one_after_where_the_last_round_stopped() {
+        let member = |n: u8| PrincipalId::from_bytes([n; 16]);
+        let order = |members: &[u8], from: Option<u8>| {
+            let members = members
+                .iter()
+                .map(|n| (member(*n), SpaceId::from_bytes([0; 16])))
+                .collect();
+            member_turns(&members, from.map(member))
+                .into_iter()
+                .map(|(principal, _)| principal)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(order(&[1, 2, 3, 4], None), [1, 2, 3, 4].map(member));
+        assert_eq!(order(&[1, 2, 3, 4], Some(2)), [3, 4, 1, 2].map(member));
+        assert_eq!(order(&[1, 2, 3, 4], Some(4)), [1, 2, 3, 4].map(member));
+        // The principal the last round stopped at has left every space since.
+        assert_eq!(order(&[1, 3, 4], Some(2)), [3, 4, 1].map(member));
+        assert_eq!(order(&[], Some(2)), []);
+    }
+}

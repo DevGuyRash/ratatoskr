@@ -30,6 +30,9 @@ where
             Ok(None) => {}
             Err(error) => retry(shared, space, &error),
         }
+        if let Err(error) = crate::member_hook::recover(shared, space).await {
+            tracing::warn!(%space,%error,"member transport recovery deferred");
+        }
     }
     let worker = shared.clone();
     shared.tracker.spawn(async move {
@@ -251,19 +254,39 @@ where
         let mut next_deadline = None;
 
         let mut from = Seq(1);
-        let mut requested = targets.map(BTreeSet::into_iter);
+        let mut requested = targets;
         // Each page is bounded. The space actor owns the full scan so sends, delivery and
         // burns cannot interleave between a decision and its journal-first commit.
         loop {
             let page = match requested.as_mut() {
                 Some(requested) => {
-                    let Some(seq) = requested.next() else { break };
+                    let Some(seq) = requested.pop_first() else {
+                        break;
+                    };
+                    // A cursor page usually covers one contiguous run. Group
+                    // only its neighbours so sparse handoffs stay bounded.
+                    let mut limit = 1;
+                    for next in requested.iter().take(127) {
+                        if next.0 - seq.0 != limit as u64 {
+                            break;
+                        }
+                        limit += 1;
+                    }
                     let mut page = shared
                         .journals
                         .primary
-                        .read_space_from(self.space, seq, 1)
+                        .read_space_from(self.space, seq, limit)
                         .await?;
-                    page.retain(|item| item.seq == seq);
+                    // The ordered scan omits burns and can overshoot this run.
+                    // Retire covered gaps too, even if every target burned.
+                    let through = page.last().map(|row| row.seq);
+                    page.retain(|item| item.seq == seq || requested.contains(&item.seq));
+                    while requested
+                        .first()
+                        .is_some_and(|next| through.is_none_or(|end| *next <= end))
+                    {
+                        requested.pop_first();
+                    }
                     page
                 }
                 None => {
@@ -353,9 +376,8 @@ where
                     WakeLevel::None,
                 )?;
                 let event = rtk_proto::AuthorityEvent::Burn(tombstone.statement.notice()?);
-                let history_key = crate::delivery_outcome::key(item.seq);
                 let mut tx = self.begin(lease).await?;
-                let (prior, history) = crate::delivery_outcome::for_burn(&mut tx, target).await?;
+                let (inputs, history) = crate::delivery_outcome::for_burn(&mut tx, target).await?;
                 drop(tx);
                 shared
                     .journals
@@ -368,23 +390,7 @@ where
                             burn_proof: Some(Box::new((tombstone, annotation))),
                             ..Default::default()
                         },
-                        move |tx| {
-                            Box::pin(async move {
-                                if rtk_store::ApplyTxn::get_sequenced(
-                                    tx,
-                                    StateTable::Registers,
-                                    history_key,
-                                )
-                                .await?
-                                    != prior
-                                {
-                                    return Err(rtk_store::StoreError::Refused(
-                                        Outcome::CasConflict,
-                                    ));
-                                }
-                                Ok(())
-                            })
-                        },
+                        move |tx| inputs.validate(tx),
                     )
                     .await?;
                 self.burns.burn(item.seq);

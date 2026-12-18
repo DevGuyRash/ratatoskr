@@ -1,0 +1,483 @@
+//! Shortening a live link and cleaning the short URL up (PRD §13.7, §10.6, E5).
+//!
+//! Only the creating endpoint calls a shortener, never the broker, and only after the link is
+//! live: the long URL it sends is the public URL without its fragment. Both calls are mediated
+//! external effects of their own, journaled before they happen. They run on the common
+//! [`EffectRunner`](crate::EffectRunner) as typed requests of this endpoint's creator, so the
+//! shlink key never reaches this crate: the caller supplies the [`ExternalSystem`] that makes
+//! the call, and the system is the endpoint's custodian using its bound shlink adapter with the
+//! journaled attempt (`EffectPermit::custodian_effect`). The adapter derives the short alias
+//! from the journaled external key, so a retry of the same effect asks for the same alias, and
+//! this module accepts a short URL only when it ends in exactly that alias.
+//!
+//! The fragment is appended after shortening ([`short_share_url`]); the shortener never sees a
+//! key. The shortener's expiry is cosmetic: revocation at the broker is authoritative, and
+//! removing the short name is best-effort cleanup whose failure cannot undo the revocation.
+use super::{Saved, WAIT, public_url, saved};
+use crate::endpoint::Ctx;
+use crate::{
+    BrokerClient, CallResult, EffectOutcome, EffectPermit, EffectRunner, Endpoint,
+    ExternalDeclaration, ExternalResponse, ExternalSystem, LookupAnswer, Result, SdkError,
+};
+use rtk_links::LinkVerb;
+use rtk_policy::{OperationDescriptor, OperationRegistry, Right};
+use rtk_proto::Audience;
+use rtk_types::*;
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+/// The typed request that creates a link's short URL.
+pub const SHORTEN: &str = "link.shorten";
+/// The typed request that deletes it.
+pub const UNSHORTEN: &str = "link.unshorten";
+const STATE: &str = "link-shortener";
+/// The most tags a shortened link carries, and the longest tag.
+pub const MAX_TAGS: usize = 32;
+pub const MAX_TAG_BYTES: usize = 128;
+
+/// What a creator asks to have shortened (§13.7): the shortener's HTTPS origin, the sealed
+/// handle of its own shlink key in the endpoint's custody, a visit limit and tags.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShortenSpec {
+    pub origin: String,
+    pub credential: SecretHandleId,
+    pub max_visits: u32,
+    pub tags: Vec<String>,
+}
+
+impl ShortenSpec {
+    /// A shortener that can be attached to a link of this level and verb: only a sealed `view`
+    /// or a drop box, never a ticket (§13.7) and never a handle or a gateway link, with an
+    /// exact HTTPS origin, a visit limit and bounded tags.
+    pub fn check(&self, level: LinkLevel, verb: LinkVerb) -> Result<()> {
+        if matches!(verb, LinkVerb::JoinGuest | LinkVerb::Enroll)
+            || !matches!(level, LinkLevel::L1 | LinkLevel::L2)
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let origin = rtk_net::Origin::parse(&self.origin)?;
+        if origin.as_str() != self.origin
+            || !self.origin.starts_with("https://")
+            || self.max_visits == 0
+            || self.tags.len() > MAX_TAGS
+            || self
+                .tags
+                .iter()
+                .any(|tag| tag.len() > MAX_TAG_BYTES || tag.chars().any(char::is_control))
+            || self
+                .tags
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                != self.tags.len()
+        {
+            return Err(Outcome::Malformed.into());
+        }
+        Ok(())
+    }
+}
+
+/// The journaled arguments of the create call: everything the shortener receives, and the handle
+/// that names the key in custody. There is no fragment, no key and no credential here.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShortenArgs {
+    pub link: LinkId,
+    pub origin: String,
+    pub credential: SecretHandleId,
+    /// The public URL of the link, without its fragment.
+    pub long_url: String,
+    /// The link's own expiry; the shortener's lifetime is rounded down from it.
+    pub expiry: Timestamp,
+    pub max_visits: u32,
+    pub tags: Vec<String>,
+}
+
+/// The journaled arguments of the delete call.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnshortenArgs {
+    pub link: LinkId,
+    pub origin: String,
+    pub credential: SecretHandleId,
+    pub short_url: String,
+}
+
+/// The operations of this module, for the assembler's registry: both are E3 `at-most-once`
+/// (a deterministic alias is no retention horizon, so a write is never silently repeated) and
+/// need the creator's declassification right, which only the link's creator exercises.
+pub(crate) fn register_operations(registry: &mut OperationRegistry) -> Result<()> {
+    for op in [SHORTEN, UNSHORTEN] {
+        if registry.contains(op) {
+            continue;
+        }
+        registry.register(OperationDescriptor::new(
+            op,
+            format!("{op}/1"),
+            [Right::new("declassify")?],
+            OpClass::Act,
+            EffectClass::E3,
+            E3Stance::AtMostOnce,
+            false,
+            false,
+        )?)?;
+    }
+    Ok(())
+}
+
+/// The short URL of a link, as the shortener released it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShortUrl(String);
+
+impl ShortUrl {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// The URL to share for a shortened link: the short URL with the link's key appended as its
+/// fragment, which the shortener never sees (§13.7).
+pub fn short_share_url(
+    short: &ShortUrl,
+    credential: &super::LinkCredential,
+) -> Result<Zeroizing<String>> {
+    credential
+        .fragment
+        .share(short.as_str())
+        .map_err(super::mapped)
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct State {
+    create: RequestId,
+    create_outbox: crate::OutboxId,
+    args: ShortenArgs,
+    short: Option<ShortUrl>,
+    delete: Option<(RequestId, crate::OutboxId)>,
+    deleted: bool,
+}
+
+/// Wraps the caller's system so that only a result bound to this effect's journaled key is
+/// released. A mismatch is ambiguous, never done: the write may have happened.
+struct Bound<'a, S> {
+    inner: &'a S,
+    origin: &'a str,
+    create: bool,
+}
+
+impl<S: ExternalSystem> ExternalSystem for Bound<'_, S> {
+    fn declaration(&self) -> ExternalDeclaration {
+        // A deterministic alias is no retention horizon (§10.6): the write is E3.
+        ExternalDeclaration {
+            durable_external_keys: false,
+            external_lookup: false,
+            external_retention: DurationMs::ZERO,
+            duplicate_tolerant: false,
+        }
+    }
+    fn target(&self) -> &str {
+        self.inner.target()
+    }
+    async fn call(&self, permit: &EffectPermit, op: &str, args: &[u8]) -> CallResult {
+        let result = self.inner.call(permit, op, args).await;
+        if !self.create {
+            return result;
+        }
+        match result {
+            CallResult::Done(response) => match released(&response, self.origin, permit) {
+                Some(_) => CallResult::Done(response),
+                None => CallResult::Ambiguous(response),
+            },
+            other => other,
+        }
+    }
+    async fn lookup(&self, _: &EffectPermit) -> LookupAnswer {
+        LookupAnswer::Unknown
+    }
+}
+
+/// What the call returns in its response body: the custodian's bounded projection of a created
+/// short URL, as one RCE value. Nothing else of the shortener's answer is released.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShortReleased {
+    pub short_url: String,
+}
+
+impl ShortReleased {
+    /// The response body that carries this projection.
+    pub fn body(&self) -> Result<Vec<u8>> {
+        Ok(rtk_codec::to_vec(self)?)
+    }
+}
+
+/// The short URL a response released: under the shortener's origin, one 52-character alias,
+/// nothing else.
+fn parse_short(response: &ExternalResponse, origin: &str) -> Option<(ShortUrl, String)> {
+    if response.body.len() > 4096 {
+        return None;
+    }
+    let projection: ShortReleased = rtk_codec::from_slice(&response.body).ok()?;
+    let alias = projection
+        .short_url
+        .strip_prefix(origin)?
+        .strip_prefix('/')?
+        .to_owned();
+    (alias.len() == 52
+        && alias
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7')))
+    .then_some((ShortUrl(projection.short_url), alias))
+}
+
+/// The short URL released for exactly this effect: its alias is the one derived from the
+/// journaled external key.
+fn released(response: &ExternalResponse, origin: &str, permit: &EffectPermit) -> Option<ShortUrl> {
+    let (short, alias) = parse_short(response, origin)?;
+    (alias == rtk_links::shortener::custody_alias(&permit.ext_key)).then_some(short)
+}
+
+impl Endpoint {
+    /// The short URL of a link this endpoint shortened, while it exists.
+    pub async fn link_short_url(&self, link: LinkId) -> Result<Option<ShortUrl>> {
+        self.run(move |ctx| {
+            Ok(ctx
+                .tx
+                .get::<State>(STATE, link.as_bytes())?
+                .filter(|state| !state.deleted)
+                .and_then(|state| state.short))
+        })
+        .await
+    }
+
+    /// Links whose serving ended (revoked, invalidated or expired) and whose short URL has not
+    /// been removed: what [`BrokerClient::unshorten_link`] still has to clean up.
+    pub async fn links_to_unshorten(&self) -> Result<Vec<LinkId>> {
+        self.run(|ctx| {
+            let mut due = Vec::new();
+            for (_, state) in ctx.tx.scan::<State>(STATE, &[])? {
+                if state.short.is_none() || state.deleted {
+                    continue;
+                }
+                let link = state.args.link;
+                if let Some(saved) = ctx.tx.get::<Saved>(super::RECORD, link.as_bytes())?
+                    && (saved.ended.is_some() || saved.draft.expiry <= ctx.now)
+                {
+                    due.push(link);
+                }
+            }
+            Ok(due)
+        })
+        .await
+    }
+}
+
+/// A token for this device's request about its own link, limited to rights the creator holds.
+fn own_capability(ctx: &mut Ctx<'_>, state: &Saved) -> Result<rtk_proto::CapabilityRef> {
+    super::mint_own_capability(
+        ctx,
+        state.input.space,
+        super::required_rights(&state.input)?,
+    )
+}
+
+fn queue(
+    ctx: &mut Ctx<'_>,
+    state: &Saved,
+    op: &str,
+    args: Vec<u8>,
+    request: RequestId,
+) -> Result<crate::OutboxId> {
+    let record = crate::space::load(ctx.tx, state.input.space)?;
+    let capability = own_capability(ctx, state)?;
+    let (outbox, _) = crate::ops::queue_request(
+        ctx,
+        crate::RequestSpec {
+            space: state.input.space,
+            thread: record.main_thread,
+            op: op.to_owned(),
+            args,
+            capability,
+            deadline: ctx.now.saturating_add(DurationMs::from_mins(10)),
+            parent: None,
+            // Only the creator's endpoints see its own cleanup of its own short name.
+            audience: Audience::Principals([ctx.principal()?].into()),
+            wake: WakeLevel::None,
+            wake_targets: Default::default(),
+        },
+        None,
+        Some(request),
+        false,
+    )?;
+    Ok(outbox)
+}
+
+impl BrokerClient {
+    /// Create the short URL of a live link through `system`, once: the request is journaled
+    /// before the call, a retry returns the short URL already released, and an ambiguous call
+    /// is `outcome-unknown` while the link stays valid without its short name (§10.6).
+    pub async fn shorten_link<S: ExternalSystem>(
+        &self,
+        link: LinkId,
+        system: &S,
+    ) -> Result<ShortUrl> {
+        let (state, space) = self
+            .endpoint
+            .run_changed(move |ctx| {
+                let held = saved(ctx, link)?;
+                let spec = held.input.shortener.clone().ok_or(Outcome::PolicyDenied)?;
+                if !held.committed || held.ended.is_some() || held.draft.expiry <= ctx.now {
+                    return Err(Outcome::NotFound.into());
+                }
+                if let Some(state) = ctx.tx.get::<State>(STATE, link.as_bytes())? {
+                    return Ok((state, held.input.space));
+                }
+                if held.draft.shortener.as_deref() != Some(spec.origin.as_str()) {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                let args = ShortenArgs {
+                    link,
+                    origin: spec.origin.clone(),
+                    credential: spec.credential,
+                    long_url: public_url(&held.draft, &held.origin)?,
+                    expiry: held.draft.expiry,
+                    max_visits: spec.max_visits,
+                    tags: spec.tags.clone(),
+                };
+                let request = RequestId::from_bytes(ctx.random());
+                let outbox = queue(ctx, &held, SHORTEN, rtk_codec::to_vec(&args)?, request)?;
+                let state = State {
+                    create: request,
+                    create_outbox: outbox,
+                    args,
+                    short: None,
+                    delete: None,
+                    deleted: false,
+                };
+                ctx.tx.put(STATE, link.as_bytes(), &state)?;
+                Ok((state, held.input.space))
+            })
+            .await?;
+        if let Some(short) = state.short.clone() {
+            return Ok(short);
+        }
+        let outcome = self
+            .run_effect(
+                space,
+                state.create,
+                state.create_outbox,
+                &state.args.origin,
+                true,
+                system,
+            )
+            .await?;
+        let response = match outcome {
+            EffectOutcome::Done { response, .. } => response,
+            EffectOutcome::FailedDefinite { response, .. } => {
+                return Err(refusal(&response).into());
+            }
+            _ => return Err(Outcome::OutcomeUnknown { reason: None }.into()),
+        };
+        let origin = state.args.origin.clone();
+        let (short, _) = parse_short(&response, &origin)
+            .ok_or(SdkError::from(Outcome::OutcomeUnknown { reason: None }))?;
+        let kept = short.clone();
+        self.endpoint
+            .run_changed(move |ctx| {
+                let mut state: State = ctx
+                    .tx
+                    .get(STATE, link.as_bytes())?
+                    .ok_or(Outcome::NotFound)?;
+                state.short = Some(kept);
+                ctx.tx.put(STATE, link.as_bytes(), &state)
+            })
+            .await?;
+        Ok(short)
+    }
+
+    /// Delete the short URL after the link's serving ended (§10.6): best-effort cleanup whose
+    /// failure never undoes the revocation, which is authoritative at the broker. Idempotent.
+    pub async fn unshorten_link<S: ExternalSystem>(&self, link: LinkId, system: &S) -> Result<()> {
+        let pending = self
+            .endpoint
+            .run_changed(move |ctx| {
+                let held = saved(ctx, link)?;
+                let mut state: State = ctx
+                    .tx
+                    .get(STATE, link.as_bytes())?
+                    .ok_or(Outcome::NotFound)?;
+                let short = state.short.clone().ok_or(Outcome::NotFound)?;
+                if state.deleted {
+                    return Ok(None);
+                }
+                // Removing the short name is for a link that no longer serves.
+                if held.ended.is_none() && held.draft.expiry > ctx.now {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                let (request, outbox) = match state.delete {
+                    Some(pending) => pending,
+                    None => {
+                        let args = UnshortenArgs {
+                            link,
+                            origin: state.args.origin.clone(),
+                            credential: state.args.credential,
+                            short_url: short.0,
+                        };
+                        let request = RequestId::from_bytes(ctx.random());
+                        let outbox =
+                            queue(ctx, &held, UNSHORTEN, rtk_codec::to_vec(&args)?, request)?;
+                        state.delete = Some((request, outbox));
+                        ctx.tx.put(STATE, link.as_bytes(), &state)?;
+                        (request, outbox)
+                    }
+                };
+                Ok(Some((held.input.space, request, outbox, state.args.origin)))
+            })
+            .await?;
+        let Some((space, request, outbox, origin)) = pending else {
+            return Ok(());
+        };
+        match self
+            .run_effect(space, request, outbox, &origin, false, system)
+            .await?
+        {
+            EffectOutcome::Done { .. } => {}
+            EffectOutcome::FailedDefinite { response, .. } => return Err(refusal(&response).into()),
+            _ => return Err(Outcome::OutcomeUnknown { reason: None }.into()),
+        }
+        self.endpoint
+            .run_changed(move |ctx| {
+                let mut state: State = ctx
+                    .tx
+                    .get(STATE, link.as_bytes())?
+                    .ok_or(Outcome::NotFound)?;
+                state.deleted = true;
+                ctx.tx.put(STATE, link.as_bytes(), &state)
+            })
+            .await
+    }
+
+    async fn run_effect<S: ExternalSystem>(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+        outbox: crate::OutboxId,
+        origin: &str,
+        create: bool,
+        system: &S,
+    ) -> Result<EffectOutcome> {
+        self.wait_accepted(outbox, WAIT).await?;
+        let runner = EffectRunner::new(self.endpoint.clone());
+        self.ensure_claim(&runner, space, request).await?;
+        let bound = Bound {
+            inner: system,
+            origin,
+            create,
+        };
+        runner.run(self, space, request, &bound).await
+    }
+}
+
+fn refusal(response: &ExternalResponse) -> Outcome {
+    std::str::from_utf8(&response.body)
+        .ok()
+        .and_then(|text| text.parse::<Outcome>().ok())
+        .unwrap_or(Outcome::Failed)
+}

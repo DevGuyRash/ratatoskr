@@ -1,9 +1,7 @@
 //! B2: real custody process, authenticated IPC and stable build-bound declarations.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn custody_is_separate_and_its_signed_conformance_survives_restart() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let dir = rtk_testkit::private_tempdir().unwrap();
     let binary = std::path::Path::new(env!("CARGO_BIN_EXE_rtk-gateway"));
     let principal = rtk_sdk::services::types::PrincipalId::from_bytes([93; 16]);
     let process = rtk_gateway::CustodianProcess::spawn(binary, dir.path(), principal)

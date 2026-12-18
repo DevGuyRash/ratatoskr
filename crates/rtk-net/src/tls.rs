@@ -102,6 +102,76 @@ pub struct TlsIdentity {
     key: Zeroizing<Vec<u8>>,
 }
 impl TlsIdentity {
+    /// Read an operator-installed TLS identity. Check the opened file itself and
+    /// refuse insecure permissions before reading key bytes.
+    pub fn from_files(chain: &std::path::Path, key: &std::path::Path) -> std::io::Result<Self> {
+        use std::io::{self, Read};
+        let read = |path: &std::path::Path, private: bool| {
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                let no_follow = if private { nix::libc::O_NOFOLLOW } else { 0 };
+                options.custom_flags(no_follow | nix::libc::O_NONBLOCK);
+            }
+            #[cfg(windows)]
+            let file = if private {
+                rtk_crypto::private_fs::open(path)?
+            } else {
+                options.open(path)?
+            };
+            #[cfg(not(windows))]
+            let file = options.open(path)?;
+            let meta = file.metadata()?;
+            if !meta.is_file() {
+                return Err(io::Error::other("TLS input must be a regular file"));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                if private
+                    && (meta.permissions().mode() & 0o077 != 0
+                        || meta.uid() != nix::unistd::geteuid().as_raw())
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "TLS key must be owner-only",
+                    ));
+                }
+            }
+            #[cfg(not(any(unix, windows)))]
+            if private {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "private TLS file permissions unavailable",
+                ));
+            }
+            let limit = if private { 128 * 1024 } else { 2 * 1024 * 1024 };
+            let mut bytes = Zeroizing::new(Vec::new());
+            file.take(limit + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > limit {
+                return Err(io::Error::other("TLS input exceeds size limit"));
+            }
+            Ok(bytes)
+        };
+        Self::from_pem(&read(chain, false)?, &read(key, true)?)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid TLS identity"))
+    }
+
+    /// Decode a PEM certificate chain and unencrypted PKCS#8 key with the same
+    /// size and key matching checks used by DER callers.
+    pub fn from_pem(chain: &[u8], key: &[u8]) -> Result<Self> {
+        use rustls::pki_types::pem::PemObject;
+        let chain = CertificateDer::pem_slice_iter(chain)
+            .take(17)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|_| Error::new(ErrorKind::InvalidTlsConfiguration))?;
+        let key = PrivatePkcs8KeyDer::from_pem_slice(key)
+            .map_err(|_| Error::new(ErrorKind::InvalidTlsConfiguration))?;
+        Self::from_pkcs8(chain, Zeroizing::new(key.secret_pkcs8_der().to_vec()))
+    }
+
     pub fn from_pkcs8(
         chain: Vec<CertificateDer<'static>>,
         key: Zeroizing<Vec<u8>>,

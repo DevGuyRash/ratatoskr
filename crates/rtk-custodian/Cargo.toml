@@ -63,6 +63,7 @@ rtk-policy.workspace = true
 rtk-secrets.workspace = true
 rtk-delivery.workspace = true
 rtk-net.workspace = true
+rtk-links.workspace = true
 rtk-ipc.workspace = true
 serde.workspace = true
 serde_bytes.workspace = true

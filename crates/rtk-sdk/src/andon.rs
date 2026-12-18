@@ -1,16 +1,24 @@
 //! Andon (§14.5): two controls kept separate. Pausing dispatch stops new work from starting;
 //! stopping execution interrupts work already running. Each is scoped to the whole space or to
 //! one principal's work in it, acts as a mandatory restriction (§12.1) and is outside consent
-//! (§12.9): a member's recourse against it is to leave. A holder of `andon` pulls or releases it
-//! with a sealed control, and every member applies it in sequence order. `incident` pre-wires
-//! the right for every member.
+//! (§12.9): a member's recourse against it is to leave. A holder of `andon` raises or clears one
+//! control with a sealed control message that names only that control, and every member merges
+//! it into the controls it holds in sequence order. The merge happens at the members, not at
+//! the sender, so a control issued before the sender has applied the previous one (by one holder
+//! or by several) never overwrites it. `incident` pre-wires the right for every member.
+//!
+//! The first version of the message carried the sender's whole record for a scope under the name
+//! `LEGACY_ANDON_CONTROL`. Such messages are still queued in outboxes, sequenced in logs and
+//! carried in bundles, and they are mandatory restrictions as signed (§14.5): they keep their
+//! meaning, the whole record replaces the held one at their place in sequence order, and new
+//! controls are sent under their own version, `ANDON_CONTROL`.
 //!
 //! At this endpoint an andon in force for its principal (the space's, or its own) means: no
 //! message starts automated work (`next_dispatch` passes the space by, an agent's explicit
 //! dispatch is refused, nothing is consumed), no effect starts or continues, and under
 //! `stop-execution` no tool call of work already running is authorized.
 
-use rtk_proto::{ControlPayload, Payload};
+use rtk_proto::{AndonControl, ControlPayload, Payload};
 use rtk_types::{Outcome, PrincipalId, SpaceId};
 use serde::{Deserialize, Serialize};
 
@@ -45,7 +53,10 @@ impl Andon {
     }
 }
 
-pub(crate) const ANDON_CONTROL: &str = "rtk-sdk.andon";
+/// The control that raises or clears one andon control: `(scope, control, raised)`.
+pub(crate) const ANDON_CONTROL: &str = "rtk-sdk.andon/2";
+/// The first version of the control: `(scope, andon)`, the sender's whole record for the scope.
+pub(crate) const LEGACY_ANDON_CONTROL: &str = "rtk-sdk.andon";
 
 fn key(space: SpaceId, scope: AndonScope) -> Vec<u8> {
     let mut key = space.as_bytes().to_vec();
@@ -59,23 +70,40 @@ fn key(space: SpaceId, scope: AndonScope) -> Vec<u8> {
     key
 }
 
-/// Apply a sequenced andon control from `sender`: only a holder of `andon` pulls or releases
-/// one; anything else is ignored.
+/// Apply a sequenced andon control `name` from `sender`: only a holder of `andon` raises or
+/// clears one; anything else is ignored. A current control is merged into the record this
+/// endpoint holds, here and in sequence order, never carried as a whole record from the sender's
+/// view of it; a legacy control replaces the held record, as it always did.
 pub(crate) fn apply(
     tx: &Tx<'_>,
     record: &SpaceRecord,
     sender: PrincipalId,
+    name: &str,
     body: &[u8],
 ) -> Result<()> {
     if !record.policy.holds(sender, "andon") {
         tracing::info!(target: "rtk_sdk", "ignored an andon from a principal without the right");
         return Ok(());
     }
-    let (scope, andon): (AndonScope, Andon) = rtk_codec::from_slice(body)?;
-    if andon.engaged() {
-        tx.put(kind::ANDON, &key(record.space, scope), &andon)
+    let (scope, andon) = if name == LEGACY_ANDON_CONTROL {
+        rtk_codec::from_slice::<(AndonScope, Andon)>(body)?
     } else {
-        tx.delete(kind::ANDON, &key(record.space, scope))
+        let (scope, control, raised): (AndonScope, AndonControl, bool) =
+            rtk_codec::from_slice(body)?;
+        let mut andon: Andon = tx
+            .get(kind::ANDON, &key(record.space, scope))?
+            .unwrap_or_default();
+        match control {
+            AndonControl::PauseDispatch => andon.pause_dispatch = raised,
+            AndonControl::StopExecution => andon.stop_execution = raised,
+        }
+        (scope, andon)
+    };
+    let key = key(record.space, scope);
+    if andon.engaged() {
+        tx.put(kind::ANDON, &key, &andon)
+    } else {
+        tx.delete(kind::ANDON, &key)
     }
 }
 
@@ -92,8 +120,17 @@ pub(crate) fn in_force(tx: &Tx<'_>, space: SpaceId, principal: PrincipalId) -> R
 }
 
 impl Endpoint {
-    /// Pull (or, with both controls off, release) an andon in a space (§14.5). Requires `andon`.
-    pub async fn andon(&self, space: SpaceId, scope: AndonScope, andon: Andon) -> Result<OutboxId> {
+    /// Raise `control` (or, with `raised` false, clear it) in `scope` of a space (§14.5). The
+    /// message names only that control: members merge it into what they hold in sequence order,
+    /// so it neither depends on nor overwrites another control, whether or not this endpoint has
+    /// applied that one yet. Requires `andon`.
+    pub async fn andon(
+        &self,
+        space: SpaceId,
+        scope: AndonScope,
+        control: AndonControl,
+        raised: bool,
+    ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
             let record = space::load(ctx.tx, space)?;
             if !record.policy.holds(ctx.principal()?, "andon") {
@@ -106,7 +143,7 @@ impl Endpoint {
                     record.main_thread,
                     Payload::Control(ControlPayload::Domain {
                         name: ANDON_CONTROL.into(),
-                        body: rtk_codec::to_vec(&(scope, andon))?,
+                        body: rtk_codec::to_vec(&(scope, control, raised))?,
                     }),
                 ),
             )
@@ -123,12 +160,10 @@ impl Endpoint {
                 let scope = match key.get(16..) {
                     Some([0]) => AndonScope::Space,
                     Some([1, principal @ ..]) => {
-                        let principal: [u8; 16] = principal
-                            .try_into()
-                            .map_err(|_| SdkError::Invalid("andon key"))?;
+                        let principal: [u8; 16] = crate::store::exact(principal, "andon key")?;
                         AndonScope::Principal(PrincipalId::from_bytes(principal))
                     }
-                    _ => return Err(SdkError::Invalid("andon key")),
+                    _ => return Err(crate::store::undecodable("andon key")),
                 };
                 andons.push((scope, andon));
             }

@@ -115,7 +115,15 @@ async fn local_api_reference_groups_round_trip_after_up_and_broker_dies_with_par
                             break;
                         }
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                    // A broker reaped between opening and reading stat yields ESRCH.
+                    Err(error)
+                        if matches!(
+                            error.raw_os_error(),
+                            Some(nix::libc::ENOENT | nix::libc::ESRCH)
+                        ) =>
+                    {
+                        break;
+                    }
                     Err(error) => panic!("broker process state: {error}"),
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;

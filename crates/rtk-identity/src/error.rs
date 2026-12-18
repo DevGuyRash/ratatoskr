@@ -72,6 +72,10 @@ pub enum IdentityError {
     /// Pairing is deliberately unavailable until the review gate has a §22.4 record.
     #[error("capability-absent: pairing.cpace (no §22.4 record)")]
     PairingUnavailable,
+    /// Verifying a passkey assertion needs the adopted WebAuthn verifier, which this endpoint
+    /// does not have.
+    #[error("capability-absent: webauthn")]
+    WebAuthnUnavailable,
 }
 
 impl HasOutcome for IdentityError {
@@ -93,9 +97,9 @@ impl HasOutcome for IdentityError {
             IdentityError::HandleUnavailable => Outcome::HandleUnavailable,
             IdentityError::HandleRetired => Outcome::HandleRetired,
             IdentityError::PolicyDenied => Outcome::PolicyDenied,
-            IdentityError::PairingUnavailable | IdentityError::OpenPgpUnavailable => {
-                Outcome::CapabilityAbsent
-            }
+            IdentityError::PairingUnavailable
+            | IdentityError::OpenPgpUnavailable
+            | IdentityError::WebAuthnUnavailable => Outcome::CapabilityAbsent,
         }
     }
 }

@@ -174,7 +174,12 @@ fn dispatch_preserves_duplicate_field_rejection_and_accepts_either_envelope_orde
 #[test]
 fn dispatch_envelopes_require_objects_and_operation_strings() {
     let (_, args) = inputs(policy()).remove(0);
+    let duplicate =
+        format!(r#"{{"operation":"secret.put","operation":"secret.put","arguments":{args}}}"#);
+    assert!(Request::from_json(duplicate.as_bytes()).is_err());
+    assert!(serde_json::from_str::<Request>(&duplicate).is_err());
     for envelope in [
+        json!({"operation":"secret.put","arguments":args,"extra":true}),
         json!(["secret.put", args]),
         json!({"operation":{"secret.put":null},"arguments":args}),
         json!({"operation":0,"arguments":args}),

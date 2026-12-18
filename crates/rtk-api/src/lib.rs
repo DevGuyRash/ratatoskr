@@ -13,10 +13,10 @@
 //! Execution, including authorization and all domain decisions, belongs to the daemon.
 #![forbid(unsafe_code)]
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod client;
 mod sse;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use client::{LocalClient, LocalStream};
 pub use sse::{SSE_END, SseDecoder, SseEvent, encode_sse_response};
 

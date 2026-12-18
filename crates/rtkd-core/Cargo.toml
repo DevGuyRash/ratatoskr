@@ -10,10 +10,12 @@ publish.workspace = true
 
 [features]
 default = []
+openpgp = ["rtk-authority/openpgp"]
+opaque = ["rtk-authority/opaque"]
 acme = ["rtk-broker/acme"]
 ohttp = ["rtk-sdk/ohttp", "rtk-broker/ohttp"]
 lan = ["dep:mdns-sd"]
-postgres = ["rtk-custodian/postgres", "dep:deadpool-postgres", "dep:tokio-postgres"]
+postgres = ["rtk-broker/postgres", "rtk-custodian/postgres", "dep:deadpool-postgres", "dep:tokio-postgres", "dep:rtk-store-pg"]
 notify = ["dep:rtk-bridges", "rtk-bridges/email"]
 egress-proxy = ["rtk-custodian/egress-proxy"]
 adapter-aws = ["rtk-custodian/adapter-aws"]
@@ -33,10 +35,11 @@ adapter-llm = ["rtk-custodian/adapter-llm"]
 adapter-reference = ["rtk-custodian/adapter-reference"]
 
 [dependencies]
+rtk-custodian.workspace = true
 tracing.workspace = true
 rtk-api.workspace = true
 rtk-codec.workspace = true
-rtk-crypto.workspace = true
+rtk-crypto = { workspace = true, features = ["webauthn"] }
 rtk-proto.workspace = true
 rtk-secrets.workspace = true
 rtk-net.workspace = true
@@ -61,6 +64,7 @@ bytes.workspace = true
 data-encoding.workspace = true
 deadpool-postgres = { workspace = true, optional = true }
 tokio-postgres = { workspace = true, optional = true }
+rtk-store-pg = { workspace = true, optional = true }
 futures = { workspace = true, features = ["std", "async-await"] }
 rtk-env.workspace = true
 rtk-ipc.workspace = true
@@ -83,7 +87,6 @@ url.workspace = true
 mdns-sd = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
-rtk-custodian.workspace = true
 nix = { workspace = true, features = ["fs", "process", "signal"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -95,6 +98,7 @@ rustix.workspace = true
 [dev-dependencies]
 rtk-custodian = { workspace = true, features = ["remote-custodian"] }
 rtk-net.workspace = true
+rusqlite.workspace = true
 proptest.workspace = true
 rand_chacha.workspace = true
 rtk-testkit.workspace = true
@@ -107,6 +111,10 @@ deadpool-postgres.workspace = true
 rustls.workspace = true
 tokio-tungstenite.workspace = true
 http-body-util.workspace = true
+# A software ES256 authenticator for passkey assertions in the enrollment tests.
+rcgen.workspace = true
+# An SSH key signing `sshsig` attestations in the identity tests.
+ssh-key.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 nix = { workspace = true, features = ["ptrace", "uio"] }

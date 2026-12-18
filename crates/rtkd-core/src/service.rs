@@ -20,6 +20,7 @@ pub struct InstallFile {
 #[derive(Clone, Debug)]
 pub struct SystemInstall {
     pub files: Vec<InstallFile>,
+    #[cfg(target_os = "linux")]
     request: SystemInstallRequest,
 }
 fn identity(role: ProcessRole) -> String {
@@ -68,15 +69,13 @@ impl SystemInstall {
             .executable
             .to_str()
             .ok_or_else(|| Error::malformed("service executable"))?;
-        if !request.executable.is_absolute()
+        // The generated unit always names a Unix executable, even when staged on Windows.
+        if !executable.starts_with('/')
             || executable.len() > 4096
             || !executable
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"/_-.".contains(&c))
-            || request
-                .executable
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
+            || executable.split('/').any(|part| part == "..")
         {
             return Err(Error::malformed(
                 "service executable must be an absolute literal path",
@@ -135,6 +134,7 @@ impl SystemInstall {
         });
         Ok(Self {
             files,
+            #[cfg(target_os = "linux")]
             request: request.clone(),
         })
     }

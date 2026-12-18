@@ -48,7 +48,7 @@ impl Canary {
 pub struct CanaryId(pub usize);
 
 /// Representation found in a sink.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Encoding {
     Raw,
     Base64,
@@ -164,7 +164,8 @@ impl CanaryScanner {
     pub fn scan(&self, bytes: &[u8]) -> Vec<Leak> {
         let mut leaks = Vec::new();
         self.scan_window(bytes, 0, 0, &mut leaks);
-        leaks.sort_by_key(|leak| (leak.offset, leak.canary.0));
+        leaks.sort_by_key(|leak| (leak.offset, leak.canary.0, leak.encoding));
+        leaks.dedup();
         leaks
     }
 
@@ -190,7 +191,8 @@ impl CanaryScanner {
             let tail = Zeroizing::new(window[window.len() - keep..].to_vec());
             window = tail;
         }
-        leaks.sort_by_key(|leak| (leak.offset, leak.canary.0));
+        leaks.sort_by_key(|leak| (leak.offset, leak.canary.0, leak.encoding));
+        leaks.dedup();
         Ok(leaks)
     }
 
@@ -230,7 +232,10 @@ impl CanaryScanner {
                 }
             }
         }
-        leaks.sort_by(|(a, x), (b, y)| (a, x.offset, x.canary.0).cmp(&(b, y.offset, y.canary.0)));
+        leaks.sort_by(|(a, x), (b, y)| {
+            (a, x.offset, x.canary.0, x.encoding).cmp(&(b, y.offset, y.canary.0, y.encoding))
+        });
+        leaks.dedup();
         Ok(leaks)
     }
 

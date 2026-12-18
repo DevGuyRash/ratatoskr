@@ -4,6 +4,9 @@
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
 #[cfg(target_os = "linux")]
+#[path = "support/custody_scale.rs"]
+mod custody_scale;
+#[cfg(target_os = "linux")]
 #[path = "support/secret.rs"]
 mod secret;
 mod support;
@@ -1639,6 +1642,7 @@ async fn generated_key(backend: common::Backend) {
     let refused = fixture
         .daemon
         .call::<ops::SecretPut>(&SecretPutRequest {
+            source: Default::default(),
             metadata: serde_json::from_value(metadata).unwrap(),
             generate: Some(SecretGenerateInput::Token { bytes: 32 }),
             exchange: None,
@@ -1726,6 +1730,7 @@ async fn rotated_key(backend: common::Backend) {
     let early = fixture
         .daemon
         .call::<ops::SecretPut>(&SecretPutRequest {
+            source: Default::default(),
             metadata: serde_json::from_value(metadata).unwrap(),
             generate: Some(SecretGenerateInput::Ed25519SigningKey {}),
             exchange: None,
@@ -2349,6 +2354,7 @@ async fn veiled_run(backend: common::Backend) {
             .daemon
             .call::<ops::Preflight>(&PreflightRequest {
                 action: PreflightAction::Secret(SecretPutRequest {
+                    source: Default::default(),
                     metadata: serde_json::from_value(
                         fixture.metadata(canary.value().len(), veiled),
                     )
@@ -2825,10 +2831,8 @@ async fn bootstrap_boundary(boundary: &str) {
     use std::io::Write;
     let state = tempfile::tempdir().unwrap();
     let binary = support::binary("rtkd", "rtkd").await;
-    let mut command = Command::new("/bin/sh");
+    let mut command = rtk_testkit::crash_command(binary);
     command
-        .args(["-c", "ulimit -c 0; exec \"$0\" \"$@\""])
-        .arg(binary)
         .args(["run", "--state-dir"])
         .arg(state.path())
         .arg("--token-stdin")
@@ -3082,6 +3086,7 @@ async fn a_custody_restore_takes_no_secret_before_it_replaces_the_store_sqlite()
         fixture
             .daemon
             .call::<ops::SecretPut>(&SecretPutRequest {
+                source: Default::default(),
                 metadata: serde_json::from_value(fixture.metadata(canary.value().len(), |_| {}))
                     .unwrap(),
                 generate: None,

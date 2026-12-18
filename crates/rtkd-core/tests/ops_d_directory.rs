@@ -273,7 +273,7 @@ async fn a_pinned_directory_origin_cannot_supply_a_forged_owner_or_signature_or_
     ));
     api.close().await;
     drop(runtime);
-    Arc::try_unwrap(client).ok().unwrap().close().await;
+    common::close_broker_client(client).await;
     stop.cancel();
     server.await.unwrap();
 }

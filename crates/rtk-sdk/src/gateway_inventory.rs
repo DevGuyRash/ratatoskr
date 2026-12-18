@@ -161,7 +161,7 @@ impl Endpoint {
                         })
                         .unwrap_or_default(),
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?;
             crate::egress::check_publication(ctx, space, &declaration)?;
             let inventory = Signed::sign(
@@ -172,7 +172,7 @@ impl Endpoint {
                         .map(|inventory| inventory.statement.host_parties)
                         .unwrap_or_default(),
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?;
             crate::outbox::queue(
                 ctx,
@@ -220,14 +220,14 @@ impl Endpoint {
                     ],
                     unknown_paths: Vec::new(),
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?;
             SequencedDeclaration::verify(
-                declaration.clone(), &ctx.inner.keys.verifying_key(), Seq(0), None,
+                declaration.clone(), &ctx.inner.keys().verifying_key(), Seq(0), None,
             ).map_err(|e| SdkError::from(e.outcome()))?;
             crate::egress::check_publication(ctx, space, &declaration)?;
             let inventory = Signed::sign(
-                GatewayInventory { declaration, host_parties, org_attestation: None }, ctx.inner.keys.signing(),
+                GatewayInventory { declaration, host_parties, org_attestation: None }, ctx.inner.keys().signing(),
             )?;
             crate::outbox::queue(ctx, Compose::new(
                 space,
@@ -249,12 +249,26 @@ impl Endpoint {
     }
 }
 pub(crate) fn records(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Signed<GatewayInventory>>> {
-    Ok(ctx
-        .tx
+    ctx.tx
         .scan::<Signed<GatewayInventory>>(RECORD, space.as_bytes())?
         .into_iter()
-        .map(|(_, v)| v)
-        .collect())
+        .map(|(_, v)| {
+            let d = &v.statement.declaration;
+            let facts = crate::facts::load(ctx.tx, d.statement.member)?
+                .ok_or_else(|| crate::store::corrupt("gateway inventory principal"))?;
+            let key = crate::receive::verdict(crate::evidence::historical_signer_in(
+                &facts,
+                d.statement.device,
+                &v,
+            ))?
+            .map_err(|_| crate::store::corrupt("gateway inventory signer"))?;
+            v.verify(&key)
+                .map_err(|_| crate::store::corrupt("gateway inventory"))?;
+            d.verify(&key)
+                .map_err(|_| crate::store::corrupt("gateway declaration"))?;
+            Ok(v)
+        })
+        .collect()
 }
 pub(crate) fn apply(
     ctx: &Ctx<'_>,
@@ -302,7 +316,7 @@ pub(crate) fn apply(
             .credential
             .statement
             .org;
-        let posture = crate::posture::current(ctx.tx, d.device, ctx.now)?
+        let posture = crate::posture::current(ctx.tx, &ctx.inner.trust, d.device, ctx.now)?
             .ok_or(SdkError::from(Outcome::PolicyInputStale))?;
         SequencedDeclaration::verify(
             value.declaration.clone(),
@@ -310,7 +324,7 @@ pub(crate) fn apply(
             seq,
             Some((
                 attestation,
-                &ctx.inner.trust.root(org)?.key(),
+                &crate::trust::root(ctx, org)?.key(),
                 posture.declaration.enforcement,
                 attestation.statement.org_managed_policy,
                 &org,

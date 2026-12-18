@@ -63,6 +63,9 @@ async fn twenty_messages_to_six_recipients_use_bounded_primary_commit_batches() 
         got.iter().filter_map(Item::body).collect::<Vec<_>>(),
         (0..20).map(|n| vec![n]).collect::<Vec<_>>()
     );
+    let last = got.last().unwrap().annotation().statement.message_ref();
+    let registers = || env.query_count(Db::Primary, "SELECT count(*) FROM registers", &[]);
+    let after_owner = registers().await;
     for reader in &recipients {
         let got = tokio::time::timeout(WAIT, async {
             let mut bodies = Vec::new();
@@ -83,6 +86,15 @@ async fn twenty_messages_to_six_recipients_use_bounded_primary_commit_batches() 
         assert_eq!(got, (0..20).map(|n| vec![n]).collect::<Vec<_>>());
     }
     let batches = commits.count() - before;
+    // The owner delivered the entire page first. Five further readers must
+    // be recorded individually without allocating another 100 registers.
+    assert_eq!(registers().await, after_owner);
+    for device in std::iter::once(owner.id.device).chain(identities.iter().map(|id| id.device)) {
+        assert_eq!(
+            broker.running.delivery_outcome(last, device).await,
+            Some(rtk_retention::copy::CopyState::Delivered)
+        );
+    }
     eprintln!(
         "120 deliveries / {batches} primary commit batches ({:.2} batches/message)",
         batches as f64 / 20.0
@@ -100,12 +112,14 @@ async fn twenty_messages_to_six_recipients_use_bounded_primary_commit_batches() 
 async fn a_cursor_or_subscription_page_commits_its_decisions_once() {
     for cursor in [true, false] {
         let env = Env::new(Backend::Sqlite).await.unwrap();
-        let broker = env
-            .start(Start {
+        let (broker, primary, _) = counting::start(
+            &env,
+            Start {
                 clock: Some(std::sync::Arc::new(rtk_env::ManualClock::new(now()))),
                 ..Start::default()
-            })
-            .await;
+            },
+        )
+        .await;
         let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
         let reader_id = env.org.identity();
         let space = create_space(&mut owner).await;
@@ -118,6 +132,7 @@ async fn a_cursor_or_subscription_page_commits_its_decisions_once() {
         reader.establish(&reader_id).await.unwrap();
         let commits = wal::Commits::new(&env);
         let before = commits.count();
+        primary.take_reads();
         let started = tokio::time::Instant::now();
         let frames = if cursor {
             let frames = reader
@@ -175,8 +190,113 @@ async fn a_cursor_or_subscription_page_commits_its_decisions_once() {
             started.elapsed()
         );
         assert_eq!(batches, 1, "one durable decision commit per released page");
+        let reads: Vec<_> = primary
+            .take_reads()
+            .into_iter()
+            .filter(|(scope, _)| *scope == rtk_proto::Scope::Space(space))
+            .collect();
+        // One cursor read or the notice/items/tail passes, plus one
+        // retention page. There must be no per-message primary reads.
+        assert!(
+            !reads.is_empty() && reads.len() <= 6,
+            "space reads: {reads:?}"
+        );
         drop(commits);
         owner.close().await;
         broker.stop().await;
     }
+}
+
+async fn live_space(sender: &mut Client, reader: &mut Client) -> (rtk_types::SpaceId, u64) {
+    let (space, added) = space_with(sender, &mut [&mut *reader]).await;
+    // After the commit and Welcome, catch-up can still need an empty items page
+    // and a tail check. Three separate replies guarantee two delivery passes
+    // between them without changing either subscription.
+    for client in [&mut *sender, &mut *reader] {
+        for _ in 0..3 {
+            let reply = client.call(&SessionResume { cursors: vec![] }).await;
+            open_or_refusal::<rtk_broker::wire::Accepted>(&reply).unwrap();
+        }
+    }
+    // Consume the delivery after the last request-driven standing check.
+    let warm = send_text(sender, space, 1, b"warm").await;
+    let first = warm.annotation.statement.seq.0;
+    assert_eq!(first, added + 1);
+    for client in [sender, reader] {
+        let got = items_through(client, first, WAIT).await;
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].seq(), first);
+        assert_eq!(got[0].body().unwrap(), b"warm");
+    }
+    (space, first)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_live_delivery_checks_standing_without_a_second_idle_read() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (broker, primary, _) = counting::start(&env, Start::default()).await;
+    let mut sender = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let mut reader = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let (space, first) = live_space(&mut sender, &mut reader).await;
+    let scope = rtk_proto::Scope::Principal(reader.id.principal);
+    // No two messages can share a page when each waits for the last delivery.
+    let before = primary.standing_reads(scope);
+    for i in 1u8..=12 {
+        let sent = send_text(&mut sender, space, 1, &[i]).await;
+        let seq = first + u64::from(i);
+        assert_eq!(sent.annotation.statement.seq.0, seq);
+        let got = items_through(&mut reader, seq, WAIT).await;
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].seq(), seq);
+        assert_eq!(got[0].body().unwrap(), &[i]);
+        assert_eq!(primary.standing_reads(scope) - before, usize::from(i));
+    }
+    broker.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wss_drains_buffered_pages_and_idle_timeout_survives_unavailable_standing() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let mut start = Start::default();
+    start.limits.max_body_bytes = 256 * 1024;
+    let idle = std::time::Duration::from_secs(5);
+    start.limits.idle_timeout_ms = idle.as_millis() as u64;
+    let (broker, primary, _) = counting::start(&env, start).await;
+    let mut sender = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let mut reader = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let subscribed = tokio::time::Instant::now();
+    let (space, first) = live_space(&mut sender, &mut reader).await;
+    let scope = rtk_proto::Scope::Principal(reader.id.principal);
+    let (read, release) = primary.hold_standing(scope);
+    send_text(&mut sender, space, 1, &vec![0; 60 * 1024]).await;
+    tokio::time::timeout(WAIT, read).await.unwrap().unwrap();
+    for i in 1u8..10 {
+        send_text(&mut sender, space, 1, &vec![i; 60 * 1024]).await;
+    }
+    // The sender's tenth delivery proves fan-out offered at least nine to
+    // the stalled reader. Only four fit per page. Send nothing to wake it.
+    let sent = items_through(&mut sender, first + 10, WAIT).await;
+    assert_eq!(sent.last().map(Item::seq), Some(first + 10));
+    release.send(()).unwrap();
+    let got = items_through(&mut reader, first + 10, WAIT).await;
+    assert_eq!(got.len(), 10);
+    for (i, item) in got.iter().enumerate() {
+        assert_eq!(item.seq(), first + 1 + i as u64);
+        assert_eq!(item.body().unwrap(), vec![i as u8; 60 * 1024]);
+    }
+
+    let before = primary.standing_reads(scope);
+    primary.refuse_standing(scope);
+    send_text(&mut sender, space, 1, b"no standing").await;
+    // Watch for unsolicited frames until the connection closes, including
+    // during retries. The idle deadline must still end the connection.
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        assert!(reader.next(WAIT).await.is_none());
+        assert_eq!(reader.ended(WAIT).await, Some(None));
+    })
+    .await
+    .expect("idle timeout while standing remains unavailable");
+    assert!(subscribed.elapsed() >= idle);
+    assert!(primary.standing_reads(scope) > before + 1);
+    broker.stop().await;
 }

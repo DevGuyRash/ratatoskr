@@ -13,6 +13,15 @@ const MAX_NOTICE_RETRIES: u8 = 3;
 const MAX_PENDING_NOTICES: usize = 64;
 const MAX_PENDING_NOTICES_PER_KIND: usize = MAX_PENDING_NOTICES / 2;
 
+pub(crate) fn permission_key(
+    consent: &rtk_proto::Signed<rtk_proto::JoinConsent>,
+) -> Result<[u8; 32]> {
+    Ok(rtk_proto::tagged_digest(
+        "ratatoskr.identity.join-permission",
+        consent,
+    )?)
+}
+
 pub(crate) async fn outbox_frame(
     endpoint: &Endpoint,
     id: OutboxId,
@@ -21,7 +30,8 @@ pub(crate) async fn outbox_frame(
 ) -> Result<Frame> {
     endpoint
         .run(move |ctx| {
-            let entry = crate::outbox::load(ctx.tx, id)?.ok_or(Outcome::NotFound)?;
+            let entry = crate::outbox::load(ctx.tx, id)?
+                .ok_or_else(|| crate::store::missing("outbox entry"))?;
             let crate::outbox::EntryKind::Commit(purpose) = entry.kind else {
                 return Ok(Frame::wrap(corr, &message)?);
             };
@@ -32,6 +42,9 @@ pub(crate) async fn outbox_frame(
                 adds: Vec::new(),
                 removes: Vec::new(),
                 welcome: Vec::new(),
+                rotation: None,
+                consents: Vec::new(),
+                permissions: Vec::new(),
             };
             match *purpose {
                 crate::space::CommitPurpose::Add {
@@ -57,10 +70,20 @@ pub(crate) async fn outbox_frame(
                         certificate.statement.device,
                     )?;
                     commit.adds.push(certificate);
+                    // The device's consent goes with it: the evidence of its admission the
+                    // space's sequencer gives the broker homing its principal (§4.6).
+                    if let Some(permission) = ctx.tx.get(
+                        "identity-join-permission",
+                        &crate::native_broker::permission_key(&consent)?,
+                    )? {
+                        commit.permissions.push(permission);
+                    }
+                    commit.consents.push(*consent);
                     commit.welcome = welcome;
                 }
                 crate::space::CommitPurpose::Remove { device } => commit.removes.push(device),
                 crate::space::CommitPurpose::Update => {}
+                crate::space::CommitPurpose::Rotate(rotation) => commit.rotation = Some(rotation),
             }
             Frame::wrap(corr, &commit).map_err(SdkError::from)
         })
@@ -80,6 +103,27 @@ pub(crate) fn apply_notice(
     {
         return Err(Outcome::SignatureInvalid.into());
     }
+    let key = crate::store::seq_key(annotation.space, annotation.seq);
+    if let Some(old) = ctx
+        .tx
+        .get::<rtk_broker::wire::NoticeDeliver>("native-broker-notice", &key)?
+    {
+        old.annotation
+            .verify(&ctx.inner.trust.broker)
+            .map_err(|_| crate::store::corrupt("broker notice"))?;
+        if old
+            .notice
+            .digest()
+            .map_err(|_| crate::store::corrupt("broker notice"))?
+            != old.annotation.statement.header_digest
+        {
+            return Err(crate::store::corrupt("broker notice"));
+        }
+        if old != notice {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        return Ok(());
+    }
     crate::receive::observe_generation(ctx.tx, annotation.space, annotation.generation)?;
     if let rtk_broker::wire::Notice::Policy(policy) = &notice.notice
         && annotation.seq == rtk_types::Seq(1)
@@ -94,14 +138,6 @@ pub(crate) fn apply_notice(
         if annotation.epoch != crate::space::info(ctx, annotation.space)?.epoch {
             return Err(Outcome::EpochStale.into());
         }
-    }
-    let key = crate::store::seq_key(annotation.space, annotation.seq);
-    if let Some(old) = ctx
-        .tx
-        .get::<rtk_broker::wire::NoticeDeliver>("native-broker-notice", &key)?
-        && old != notice
-    {
-        return Err(Outcome::PolicyDenied.into());
     }
     // A notice's sealed payload is untrusted airlock data. Roll back item failures without
     // blocking the authenticated log; retain transient admission and burn failures for retry.
@@ -132,10 +168,24 @@ pub(crate) fn apply_notice(
                     if let Some(parked) = ctx.tx.get::<rtk_broker::wire::NoticeDeliver>(
                         "native-broker-notice",
                         pending_key,
-                    )? && std::mem::discriminant(&parked.notice)
-                        == std::mem::discriminant(&notice.notice)
-                    {
-                        same_kind += 1;
+                    )? {
+                        parked
+                            .annotation
+                            .verify(&ctx.inner.trust.broker)
+                            .map_err(|_| crate::store::corrupt("pending broker notice"))?;
+                        if parked
+                            .notice
+                            .digest()
+                            .map_err(|_| crate::store::corrupt("pending broker notice"))?
+                            != parked.annotation.statement.header_digest
+                        {
+                            return Err(crate::store::corrupt("pending broker notice"));
+                        }
+                        if std::mem::discriminant(&parked.notice)
+                            == std::mem::discriminant(&notice.notice)
+                        {
+                            same_kind += 1;
+                        }
                     }
                 }
                 // Reserve half the shared budget for each kind so admission traffic cannot
@@ -194,6 +244,18 @@ fn apply_notice_payload(
     ctx: &mut crate::endpoint::Ctx<'_>,
     notice: &rtk_broker::wire::NoticeDeliver,
 ) -> Result<()> {
+    notice
+        .annotation
+        .verify(&ctx.inner.trust.broker)
+        .map_err(|_| crate::store::corrupt("broker notice payload"))?;
+    if notice
+        .notice
+        .digest()
+        .map_err(|_| crate::store::corrupt("broker notice payload"))?
+        != notice.annotation.statement.header_digest
+    {
+        return Err(crate::store::corrupt("broker notice payload"));
+    }
     let annotation = &notice.annotation.statement;
     match &notice.notice {
         rtk_broker::wire::Notice::RequestForceClosed { report, .. } => {

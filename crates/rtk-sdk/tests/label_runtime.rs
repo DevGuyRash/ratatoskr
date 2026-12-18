@@ -1054,9 +1054,14 @@ async fn org_managed_admission_conservatively_records_the_enrollment_path() {
         .find(|m| m.certificate.device == bob.device)
         .unwrap();
     assert!(member.admission.enrollment_host_operated);
+    let info = alice.endpoint.space_info(space).await.unwrap();
     assert_ne!(
-        alice.endpoint.space_info(space).await.unwrap().label,
+        info.label,
         rtk_types::ConfidentialityLabel::HostConfidential
+    );
+    assert!(
+        info.label_text
+            .contains(&format!("admitted by {} enrollment", pki.org))
     );
     assert!(
         view.history
