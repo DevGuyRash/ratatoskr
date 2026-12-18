@@ -165,6 +165,55 @@ impl BoundEncryptionKey {
     }
 }
 #[cfg(feature = "openpgp")]
+impl BoundEncryptionKey {
+    /// The encryption subkey of the certificate a live mail-encryption binding names (PRD §4.11,
+    /// §17.6). The binding names the certificate's signing key with its primary, so the
+    /// certificate is the bound one only when one of its keys, with its primary, is that key; the
+    /// certificate's own verified binding signatures then tie the encryption subkey to it. Where
+    /// the certificate came from therefore does not matter, and nothing outside it is trusted.
+    pub fn from_binding(armored: &str, binding: &rtk_sdk::MailEncryptionBinding) -> Result<Self> {
+        use pgp::{
+            composed::{Deserializable, SignedPublicKey},
+            types::KeyDetails,
+        };
+        if armored.len() > 1024 * 1024 {
+            return Err(Outcome::Malformed.into());
+        }
+        let valid_until = binding.expires_at.ok_or(Error(Outcome::PolicyDenied))?;
+        let (cert, _) = SignedPublicKey::from_string(armored).map_err(malformed)?;
+        cert.verify_bindings()
+            .map_err(|_| Error(Outcome::SignatureInvalid))?;
+        let primary = cert.primary_key.fingerprint().as_bytes().to_vec();
+        let named = |fingerprint: &[u8]| {
+            rtk_proto::KeyMaterial::OpenPgp {
+                fingerprint: fingerprint.to_vec(),
+                primary: primary.clone(),
+            }
+            .id()
+            .is_ok_and(|id| id.0.as_slice() == binding.fingerprint.as_slice())
+        };
+        if !named(&primary)
+            && !cert
+                .public_subkeys
+                .iter()
+                .any(|sub| named(sub.key.fingerprint().as_bytes()))
+        {
+            return Err(Outcome::SignatureInvalid.into());
+        }
+        let encryption = cert
+            .public_subkeys
+            .iter()
+            .find(|sub| {
+                sub.signatures
+                    .iter()
+                    .any(|s| s.key_flags().encrypt_comms() || s.key_flags().encrypt_storage())
+            })
+            .map(|sub| sub.key.fingerprint().as_bytes().to_vec())
+            .ok_or(Error(Outcome::PolicyDenied))?;
+        Self::parse(armored, &encryption, binding.principal, valid_until)
+    }
+}
+#[cfg(feature = "openpgp")]
 pub struct ProtectedMail {
     bytes: Vec<u8>,
     thread: MailThread,
