@@ -381,6 +381,7 @@ impl Endpoint {
             if !record.policy.rights.contains_key(&principal) {
                 return Err(Outcome::NotFound.into());
             }
+            crate::authority_admission::require_established(ctx, space)?;
             let decision = match action {
                 Some(action) => {
                     let decision = decide(
@@ -428,6 +429,7 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
             let record = crate::space::load(ctx.tx, space)?;
+            crate::authority_admission::require_established(ctx, space)?;
             if ctx.principal()? != record.policy.creator
                 || !record.policy.rights.contains_key(&principal)
             {

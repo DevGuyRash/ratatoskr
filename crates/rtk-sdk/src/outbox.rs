@@ -691,6 +691,10 @@ fn admission_carrier(ctx: &Ctx<'_>, space: SpaceId, payload: &Payload) -> Result
             body,
         ))?
         .is_ok()
+    } else if name == crate::authority_admission::VOUCH_CONTROL
+        || name == crate::authority_admission::REQUEST_CONTROL
+    {
+        crate::authority_admission::admission_fact(ctx, space, name, body)?
     } else {
         false
     })

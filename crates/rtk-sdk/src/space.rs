@@ -131,6 +131,9 @@ pub struct SpacePolicy {
     pub grants: Vec<Signed<crate::governance::GrantIssuance>>,
     /// The replacement authority in force (§12.2), once an emergency loosening issued one.
     pub replacement: Option<crate::governance::Replacement>,
+    /// Capability identifiers revoked in this space (§4.10, §12.3), each kept until the latest
+    /// expiry of a token it can name.
+    pub revoked: BTreeMap<Vec<u8>, Timestamp>,
 }
 // PRD §4.2 / §22.8: this changed record has an explicit version. RCE defaults cannot
 // migrate a signed field layout; legacy records are refused before decoding the payload.
@@ -186,6 +189,8 @@ struct SpacePolicyFieldsV2 {
     grants: Vec<Signed<crate::governance::GrantIssuance>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     replacement: Option<crate::governance::Replacement>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    revoked: BTreeMap<Vec<u8>, Timestamp>,
 }
 #[derive(Serialize)]
 struct SpacePolicyRef<'a>(#[serde(with = "SpacePolicyFieldsV2")] &'a SpacePolicy);
@@ -594,6 +599,7 @@ pub(crate) fn policy_digest(policy: &SpacePolicy) -> Result<[u8; 32]> {
     unsigned.roles.clear();
     unsigned.grants.clear();
     unsigned.replacement = None;
+    unsigned.revoked.clear();
     unsigned.generation = Generation(1);
     Ok(rtk_proto::tagged_digest(
         "ratatoskr.sdk.space-policy",
@@ -1943,6 +1949,7 @@ pub(crate) fn plan_space(
         roles: BTreeMap::new(),
         grants: Vec::new(),
         replacement: None,
+        revoked: BTreeMap::new(),
     };
     for principal in principals {
         let granted = expected_rights(&policy, principal);
@@ -2204,6 +2211,7 @@ fn invite_with_intent(
     let me = identity.certificate.statement.principal;
     let record = load(ctx.tx, space)?;
     require_sendable(&record)?;
+    crate::authority_admission::require_established(ctx, space)?;
     if !record.policy.holds(me, "invite")
         && !(join_intent.is_some() && record.policy.holds(me, "admit"))
     {
@@ -2328,7 +2336,7 @@ fn verify_invitation_signature(ctx: &Ctx<'_>, invitation: &Signed<Invitation>) -
             statement.invitee,
         )?;
     }
-    let (policy, _) = crate::governance::carried(ctx, statement.space, statement.policy.clone())?;
+    let policy = crate::governance::carried(ctx, statement.space, statement.policy.clone())?;
     if !policy.holds(statement.inviter, "invite")
         && !(statement.join_intent.is_some() && policy.holds(statement.inviter, "admit"))
     {
@@ -2953,6 +2961,7 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, offer: JoinOffer) -> Result<PendingAdmiss
     }
     let mut record = load(ctx.tx, space)?;
     require_sendable(&record)?;
+    crate::authority_admission::require_established(ctx, space)?;
     if record.pending_commit.is_some() {
         return Err(SdkError::Outcome(Outcome::CasConflict));
     }
@@ -3255,8 +3264,13 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<Spac
         .find(|head| head.sender == ctx.inner.device)
         .copied();
     let previous = find(ctx.tx, space)?;
-    let (policy, unproven) = crate::governance::carried(ctx, space, statement.policy.clone())?;
-    crate::governance::keep_unproven(ctx, &unproven)?;
+    // The carried authority state is a provisional view only: the device's authority state is
+    // unestablished until the members present at its admission agree on it (§12.2).
+    let policy = crate::governance::carried(ctx, space, statement.policy.clone())?;
+    // Identifiers the inviter says were revoked only ever refuse more (§4.10).
+    for id in policy.revoked.keys() {
+        ctx.tx.put(kind::GRANT_REVOKED, id, &())?;
+    }
     let record = SpaceRecord {
         space,
         policy,
@@ -3311,6 +3325,21 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<Spac
         commit.delivered_at,
     )?;
     crate::label_state::advance(ctx, space)?;
+    let present = members
+        .iter()
+        .filter(|member| member.device != ctx.inner.device)
+        .map(|member| member.principal)
+        .collect();
+    crate::authority_admission::admitted(
+        ctx,
+        space,
+        ctx.inner.device,
+        identity.certificate.statement.principal,
+        commit_seq,
+        statement.inviter,
+        present,
+        true,
+    )?;
     // The broker sequenced the commit this Welcome follows, so the space is published there
     // whichever device of this principal created it.
     ctx.tx
@@ -3401,6 +3430,23 @@ pub(crate) fn commit_accepted(
                 .rights
                 .entry(*candidate)
                 .or_insert(candidate_rights);
+            let added = data.certificate.statement.device;
+            let present = snapshot
+                .members
+                .iter()
+                .filter(|member| member.device != added)
+                .map(|member| member.principal)
+                .collect();
+            crate::authority_admission::admitted(
+                ctx,
+                space,
+                added,
+                *candidate,
+                seq,
+                me.principal,
+                present,
+                false,
+            )?;
             for device in roster_devices(ctx, space)? {
                 if device != me.device {
                     crate::chain::start(ctx.tx, space, device)?;
@@ -3426,6 +3472,7 @@ pub(crate) fn commit_accepted(
         }
         CommitPurpose::Remove { device } => {
             crate::rejoin::consume_readmission(ctx.tx, space, me.device, *device)?;
+            crate::authority_admission::removed(ctx, space, *device)?;
             let leaving_direct = if matches!(record.group.membership, MembershipLock::Pair(..)) {
                 match facts::principal_of(ctx.tx, *device)? {
                     Some(principal) => crate::space_management::self_remove_requested(
@@ -3450,7 +3497,6 @@ pub(crate) fn commit_accepted(
         // The newcomer gets the space's current locator key, so locators made from now on
         // resolve for it too (§6.12).
         crate::ops::redistribute_locator_key(ctx, space)?;
-        crate::governance::redistribute_grant_revocations(ctx, space)?;
     }
     Ok(())
 }
@@ -3543,7 +3589,7 @@ pub(crate) fn process_commit(
 /// Record a merged commit's effects on the space: new members' default rights and the
 /// membership generation, this device's own removal, and the cursor.
 pub(crate) fn record_commit(
-    ctx: &Ctx<'_>,
+    ctx: &mut Ctx<'_>,
     space: SpaceId,
     summary: &CommitSummary,
     seq: Seq,
@@ -3557,6 +3603,7 @@ pub(crate) fn record_commit(
             summary.committer.device,
             removed.device,
         )?;
+        crate::authority_admission::removed(ctx, space, removed.device)?;
     }
     if !summary.adds.is_empty() {
         record.membership_generation = record.membership_generation.saturating_add(1);
@@ -3578,6 +3625,26 @@ pub(crate) fn record_commit(
                 .or_insert(added_rights);
             // Its chain starts here (a re-added device continues its own).
             crate::chain::start(ctx.tx, space, added.certificate.device)?;
+        }
+    }
+    let mut admissions = Vec::new();
+    if !summary.adds.is_empty() {
+        let added: BTreeSet<DeviceId> = summary
+            .adds
+            .iter()
+            .map(|added| added.certificate.device)
+            .collect();
+        let present: BTreeSet<PrincipalId> = roster(ctx, space)?
+            .into_iter()
+            .filter(|member| !added.contains(&member.device))
+            .map(|member| member.principal)
+            .collect();
+        for add in &summary.adds {
+            admissions.push((
+                add.certificate.device,
+                add.certificate.principal,
+                present.clone(),
+            ));
         }
     }
     let me = ctx.inner.device;
@@ -3604,7 +3671,20 @@ pub(crate) fn record_commit(
         summary.committer.device,
         &summary.policy,
     )?;
-    store(ctx.tx, &record)
+    store(ctx.tx, &record)?;
+    for (device, principal, present) in admissions {
+        crate::authority_admission::admitted(
+            ctx,
+            space,
+            device,
+            principal,
+            seq,
+            summary.committer.principal,
+            present,
+            false,
+        )?;
+    }
+    Ok(())
 }
 
 /// Move a space to `contradicted` naming the kind of conflicting evidence (§7.7).
