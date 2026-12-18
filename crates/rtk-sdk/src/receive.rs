@@ -1475,18 +1475,17 @@ pub(crate) fn observe_generation(
     facts::put_sequencer_generation(tx, space, high.map_or(generation, |g| g.max(generation)))
 }
 
-/// Record the broker's acceptance of an outbox entry: the message joins the history, a commit
-/// is merged, a register write is resolved. Idempotent.
 /// Settle this device's own entry once the broker has sequenced it. A sequenced entry never
-/// goes back to the queue: when its own local effect is refused (a consent projection that is not
-/// newer than the one held, say), the entry fails with that outcome, as every other member
-/// refuses the item, instead of staying pending and holding up every later send in its space.
-/// A header that is not the entry's is not this entry's acceptance, and is still an error.
+/// goes back to the queue: when settling it is refused here, it fails with that outcome by the
+/// same rule as a refused local effect ([`refuse_own`]), instead of staying pending and holding
+/// up every later send in its space. A header that is not the entry's is not this entry's
+/// acceptance, and is still an error.
 fn settle_own(
     ctx: &mut Ctx<'_>,
     entry: outbox::OutboxEntry,
     annotation: SignedAnnotation,
 ) -> Result<()> {
+    let seq = annotation.verify(&ctx.inner.trust.broker)?.seq;
     ctx.tx.raw().execute_batch("SAVEPOINT rtk_settle")?;
     let refused = entry.clone();
     match verdict(accept_entry(ctx, entry, annotation)) {
@@ -1498,11 +1497,11 @@ fn settle_own(
             ctx.tx
                 .raw()
                 .execute_batch("ROLLBACK TO rtk_settle; RELEASE rtk_settle")?;
+            let EntryState::Prepared { header, .. } = refused.state.clone() else {
+                return Err(SdkError::Outcome(outcome));
+            };
             tracing::warn!(target: "rtk_sdk", %outcome, "a sequenced entry of this device was refused here");
-            outbox::unlink_refused(ctx, &refused)?;
-            let mut failed = refused;
-            failed.state = EntryState::Failed(outcome);
-            outbox::store(ctx.tx, &failed)
+            refuse_own(ctx, refused, seq, &header, outcome)
         }
         Ok(Err(outcome)) => {
             ctx.tx
@@ -1519,6 +1518,27 @@ fn settle_own(
     }
 }
 
+/// This device's own entry was sequenced, and its local effect is refused here as at every other
+/// member. Every member took the item, so it stays in this device's sender chain (§8.6, §9.1):
+/// the chain is appended, never stepped back, the entry fails with the refusal, and the cursor
+/// moves past it.
+fn refuse_own(
+    ctx: &mut Ctx<'_>,
+    mut entry: outbox::OutboxEntry,
+    seq: rtk_types::Seq,
+    header: &SignedHeader,
+    outcome: Outcome,
+) -> Result<()> {
+    crate::chain::append(ctx, seq, header)?;
+    entry.state = EntryState::Failed(outcome);
+    outbox::store(ctx.tx, &entry)?;
+    let mut record = space::load(ctx.tx, entry.space)?;
+    record.cursor = record.cursor.max(seq);
+    space::store(ctx.tx, &record)
+}
+
+/// Record the broker's acceptance of an outbox entry: the message joins the history, a commit
+/// is merged, a register write is resolved. Idempotent.
 pub(crate) fn accept_entry(
     ctx: &mut Ctx<'_>,
     mut entry: outbox::OutboxEntry,
@@ -1603,13 +1623,7 @@ pub(crate) fn accept_entry(
                     false,
                 )?;
                 if let Some(outcome) = outcome {
-                    crate::chain::append(ctx, statement.seq, &header)?;
-                    entry.state = EntryState::Failed(outcome);
-                    outbox::store(ctx.tx, &entry)?;
-                    let mut record = space::load(ctx.tx, entry.space)?;
-                    record.cursor = record.cursor.max(statement.seq);
-                    space::store(ctx.tx, &record)?;
-                    return Ok(());
+                    return refuse_own(ctx, entry, statement.seq, &header, outcome);
                 }
             }
         }

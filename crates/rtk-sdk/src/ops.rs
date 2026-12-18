@@ -484,7 +484,13 @@ pub(crate) fn apply_sequenced(
                 )?;
             }
             crate::derivation::CONSENT_CONTROL if !history_only => {
-                crate::derivation::apply_consent(ctx, record.space, sender, bytes)?;
+                // A projection that is not newer than the one held is refused alike at every
+                // member, the author's own devices included: a void effect, not a fault.
+                if let Err(error) =
+                    crate::derivation::apply_consent(ctx, record.space, sender, bytes)
+                {
+                    return Ok(Some(void(error)?));
+                }
             }
             crate::admission_key::RECEIVER_CONTROL | crate::admission_key::KEY_CONTROL
                 if !history_only =>
