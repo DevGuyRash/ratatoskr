@@ -245,6 +245,59 @@ async fn burning_a_mirrored_message_requests_deletion_with_the_platforms_own_pos
     );
 }
 
+/// PRD §8 with §17.6: the bridge's own copy of a mirrored message, the request in its carrier
+/// that took the words to the platform, burns when the message burns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_bridges_carried_copy_of_a_mirrored_message_burns_with_it() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    let registration = s.adopted().await;
+    s.opts_in(&s.alice, &s.a).await;
+    let words = "a thought that must not outlive its burn";
+    let message = s.says(&s.alice, &s.a, words).await;
+    assert_eq!(s.bridge.mirror_pass(&registration).await.unwrap().posted, 1);
+    assert_eq!(
+        carried(&s, words).await,
+        1,
+        "the carrier holds the posted copy"
+    );
+    let request = s.alice.endpoint.request_burn(message).await.unwrap();
+    s.a.burn(request).await.unwrap();
+    sdk::eventually(&s.member.endpoint, || async {
+        s.member.endpoint.message_facts(message).await.is_err()
+    })
+    .await;
+    let report = s.bridge.mirror_pass(&registration).await.unwrap();
+    assert_eq!(report.deletions.len(), 1, "{report:?}");
+    sdk::eventually(&s.member.endpoint, || async {
+        carried(&s, words).await == 0
+    })
+    .await;
+}
+
+/// How many messages the bridge holds in its carrier whose request carries `words`.
+async fn carried(s: &Scenario, words: &str) -> usize {
+    let rows = s
+        .member
+        .endpoint
+        .deliverable_after(s.carrier, rtk_types::Seq(0), 1024)
+        .await
+        .unwrap();
+    let mut count = 0;
+    for row in rows {
+        if let Ok(view) = s.member.endpoint.bridge_message(row.message).await
+            && let rtk_proto::Payload::Request(request) = view.payload
+            && request
+                .args
+                .windows(words.len())
+                .any(|window| window == words.as_bytes())
+        {
+            count += 1;
+        }
+    }
+    count
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_burn_is_still_watched_after_more_posts_than_a_pass_looks_at() {
     let _serial = SERIAL.lock().await;

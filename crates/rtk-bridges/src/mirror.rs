@@ -50,11 +50,13 @@ struct Flight {
     request: RequestId,
     deletion: bool,
 }
-/// A mirrored post whose message may still burn: one record each, so the watch is as long as
-/// the posts and is read a page at a time.
+/// A mirrored message that may still burn: one record each, so the watch is as long as the
+/// deliveries and is read a page at a time. `request` is the carrier request that holds the
+/// bridge's copy of what it posted; it burns with the message (PRD §8).
 #[derive(Clone, Serialize, Deserialize)]
 struct Posted {
     message: MessageRef,
+    request: RequestId,
 }
 
 /// Watched posts one pass looks at. A pass is bounded; the cursor carries the rest to the next.
@@ -356,6 +358,9 @@ impl<T: PlatformTransport> Bridge<T> {
             }),
         )
         .await?;
+        // Watched from before its request exists: whether or not it is ever posted, the copy
+        // in the carrier burns when the message does.
+        self.watch(config.id, row.message, request).await?;
         let executor = self.principal().await?;
         delivery
             .submit(
@@ -563,7 +568,6 @@ impl<T: PlatformTransport> Bridge<T> {
                         Delivery::deletion_notice(registration.config().platform, at),
                     ));
                 } else {
-                    self.remember_posted(id, message).await?;
                     if placeholder == Some(true) {
                         report.withheld += 1;
                     } else {
@@ -678,6 +682,7 @@ impl<T: PlatformTransport> Bridge<T> {
             if !burned {
                 continue;
             }
+            self.burn_carried(&posted).await?;
             let delivery = match Delivery::burn_delete(registration, posted.message, now).await {
                 Ok(delivery) => delivery.carried_in(self.carrier),
                 // Posted as a placeholder or never recorded by the platform: nothing to delete.
@@ -780,10 +785,39 @@ impl<T: PlatformTransport> Bridge<T> {
         self.store.put(cursor_key, next).await?;
         Ok(page.into_iter().map(|(_, posted)| posted).collect())
     }
-    async fn remember_posted(&self, id: RegistrationId, message: MessageRef) -> Result<()> {
+    async fn watch(
+        &self,
+        id: RegistrationId,
+        message: MessageRef,
+        request: RequestId,
+    ) -> Result<()> {
         self.store
-            .put(watch_key(id, message), Posted { message })
+            .put(watch_key(id, message), Posted { message, request })
             .await
+    }
+    /// Burn the carrier request holding this bridge's copy of a burned message (PRD §8). A
+    /// request that was never authored, or is already burned, leaves nothing to burn.
+    async fn burn_carried(&self, posted: &Posted) -> Result<()> {
+        let copy = match self
+            .endpoint
+            .request_message(self.carrier, posted.request)
+            .await
+        {
+            Ok(copy) => copy,
+            Err(rtk_sdk::SdkError::Outcome(Outcome::NotFound)) => return Ok(()),
+            Err(error) => return Err(mapped(error)),
+        };
+        if matches!(
+            self.endpoint.message_facts(copy).await,
+            Err(rtk_sdk::SdkError::Outcome(
+                Outcome::TargetBurned | Outcome::NotVisible
+            ))
+        ) {
+            return Ok(());
+        }
+        // The carrier holds only this bridge's own devices: erasing its copy here, with the
+        // epoch update a sender's burn forces, removes the words everywhere they could be read.
+        self.endpoint.burn_local(copy).await.map_err(mapped)
     }
     /// The deletion obligation of this post is met: it leaves the burn watch.
     async fn retire(&self, id: RegistrationId, message: MessageRef) -> Result<()> {

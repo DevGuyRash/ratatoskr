@@ -8,7 +8,7 @@
 use crate::{Endpoint, Result, SdkError};
 use rtk_policy::ProjectionStore;
 use rtk_proto::{DerivativePolicy, Payload, SealedBody};
-use rtk_types::{Kind, MessageRef, Outcome, PrincipalId, SpaceId, ThreadId, Timestamp};
+use rtk_types::{Kind, MessageRef, Outcome, PrincipalId, RequestId, SpaceId, ThreadId, Timestamp};
 use std::collections::BTreeSet;
 
 /// Non-content facts of one held message. Available for view-limited messages without
@@ -154,6 +154,14 @@ impl Endpoint {
                 .collect())
         })
         .await
+    }
+
+    /// The message that carries `request` in `space`, as this endpoint holds it. A bridge
+    /// burns its own carrier request, which holds a copy of the message it mirrored, when that
+    /// message burns (PRD §8, §17.6).
+    pub async fn request_message(&self, space: SpaceId, request: RequestId) -> Result<MessageRef> {
+        self.run(move |ctx| Ok(crate::request::require(ctx.tx, space, request)?.message()))
+            .await
     }
 
     /// The consent projections the named authors published in `space`, as this endpoint holds
