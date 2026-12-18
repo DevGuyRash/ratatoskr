@@ -167,12 +167,11 @@ fn contact(subject: ConsentSubject, decision: ConsentDecision, pki: &sdk::Pki) -
     .unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_platform_user_who_messages_the_bridge_gets_a_bridged_pair_with_the_counterpart() {
-    Box::pin(
-        a_platform_user_who_messages_the_bridge_gets_a_bridged_pair_with_the_counterpart_world(),
-    )
-    .await;
+#[test]
+fn a_platform_user_who_messages_the_bridge_gets_a_bridged_pair_with_the_counterpart() {
+    world::on_large_stack(
+        a_platform_user_who_messages_the_bridge_gets_a_bridged_pair_with_the_counterpart_world,
+    );
 }
 async fn a_platform_user_who_messages_the_bridge_gets_a_bridged_pair_with_the_counterpart_world() {
     let _serial = SERIAL.lock().await;
@@ -215,12 +214,11 @@ async fn a_platform_user_who_messages_the_bridge_gets_a_bridged_pair_with_the_co
     assert_eq!(j.counterpart(&j.s.bob).await, Default::default());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_pairing_code_or_a_handle_that_cannot_be_reached_is_told_so_and_creates_nothing() {
-    Box::pin(
-        a_pairing_code_or_a_handle_that_cannot_be_reached_is_told_so_and_creates_nothing_world(),
-    )
-    .await;
+#[test]
+fn a_pairing_code_or_a_handle_that_cannot_be_reached_is_told_so_and_creates_nothing() {
+    world::on_large_stack(
+        a_pairing_code_or_a_handle_that_cannot_be_reached_is_told_so_and_creates_nothing_world,
+    );
 }
 async fn a_pairing_code_or_a_handle_that_cannot_be_reached_is_told_so_and_creates_nothing_world() {
     let _serial = SERIAL.lock().await;
@@ -272,12 +270,11 @@ async fn a_pairing_code_or_a_handle_that_cannot_be_reached_is_told_so_and_create
     assert_eq!(j.counterpart(&j.s.carol).await, Default::default());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_user_with_an_enrolled_device_is_offered_a_direct_space_and_chooses_the_platform() {
-    Box::pin(
-        a_user_with_an_enrolled_device_is_offered_a_direct_space_and_chooses_the_platform_world(),
-    )
-    .await;
+#[test]
+fn a_user_with_an_enrolled_device_is_offered_a_direct_space_and_chooses_the_platform() {
+    world::on_large_stack(
+        a_user_with_an_enrolled_device_is_offered_a_direct_space_and_chooses_the_platform_world,
+    );
 }
 async fn a_user_with_an_enrolled_device_is_offered_a_direct_space_and_chooses_the_platform_world() {
     let _serial = SERIAL.lock().await;
@@ -309,10 +306,11 @@ async fn a_user_with_an_enrolled_device_is_offered_a_direct_space_and_chooses_th
     ));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_counterpart_who_asks_decides_in_the_airlock_and_a_deny_reaches_the_user_as_unreachable()
-{
-    Box::pin(a_counterpart_who_asks_decides_in_the_airlock_and_a_deny_reaches_the_user_as_unreachable_world()).await;
+#[test]
+fn a_counterpart_who_asks_decides_in_the_airlock_and_a_deny_reaches_the_user_as_unreachable() {
+    world::on_large_stack(
+        a_counterpart_who_asks_decides_in_the_airlock_and_a_deny_reaches_the_user_as_unreachable_world,
+    );
 }
 async fn a_counterpart_who_asks_decides_in_the_airlock_and_a_deny_reaches_the_user_as_unreachable_world()
  {
@@ -367,9 +365,9 @@ async fn a_counterpart_who_asks_decides_in_the_airlock_and_a_deny_reaches_the_us
     assert_eq!(j.joined(&j.s.carol).await, pair);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_bridge_says_what_it_would_create_before_it_creates_anything() {
-    Box::pin(says_first_world()).await;
+#[test]
+fn the_bridge_says_what_it_would_create_before_it_creates_anything() {
+    world::on_large_stack(says_first_world);
 }
 
 async fn says_first_world() {
@@ -398,9 +396,9 @@ async fn says_first_world() {
     assert_eq!(report.offered.len(), 1);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn only_the_counterpart_can_decline_a_pair_made_for_it() {
-    Box::pin(only_the_counterpart_world()).await;
+#[test]
+fn only_the_counterpart_can_decline_a_pair_made_for_it() {
+    world::on_large_stack(only_the_counterpart_world);
 }
 
 async fn only_the_counterpart_world() {

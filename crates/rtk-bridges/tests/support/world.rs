@@ -1202,3 +1202,23 @@ pub async fn link_bob(s: &Scenario) {
     .unwrap();
     assert_eq!(verdict(s, confirm).await, None);
 }
+
+/// Run a whole journey on an 8 MiB thread. Its debug-build futures nest deeper than a test
+/// thread's 2 MiB stack allows, as the repository's other process-scale tests found
+/// (rtk-links tests/serving.rs, rtkd-core tests/ops_identity_native_members.rs).
+#[allow(dead_code)]
+pub fn on_large_stack<F: std::future::Future<Output = ()> + 'static>(journey: fn() -> F) {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(journey())
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}

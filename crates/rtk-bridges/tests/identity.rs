@@ -23,8 +23,11 @@ use world::{
     link_bob, until, verdict,
 };
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_unlinked_user_is_bridge_asserted_and_a_linked_one_speaks_via_the_bridge_for_its_principal()
+#[test]
+fn an_unlinked_user_is_bridge_asserted_and_a_linked_one_speaks_via_the_bridge_for_its_principal() {
+    world::on_large_stack(an_unlinked_user_is_bridge_asserted_and_a_linked_one_speaks_via_the_bridge_for_its_principal_journey);
+}
+async fn an_unlinked_user_is_bridge_asserted_and_a_linked_one_speaks_via_the_bridge_for_its_principal_journey()
  {
     let _serial = SERIAL.lock().await;
     let s = Scenario::new().await;
@@ -64,8 +67,11 @@ async fn an_unlinked_user_is_bridge_asserted_and_a_linked_one_speaks_via_the_bri
     assert_eq!(linked["on_behalf_of"], s.bob.principal.to_string());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_wrong_code_a_lapsed_code_and_a_shared_shell_do_not_link() {
+#[test]
+fn a_wrong_code_a_lapsed_code_and_a_shared_shell_do_not_link() {
+    world::on_large_stack(a_wrong_code_a_lapsed_code_and_a_shared_shell_do_not_link_journey);
+}
+async fn a_wrong_code_a_lapsed_code_and_a_shared_shell_do_not_link_journey() {
     let _serial = SERIAL.lock().await;
     let clock = OffsetClock::default();
     let s = Scenario::with_clock(Arc::new(clock.clone())).await;
@@ -125,8 +131,11 @@ async fn a_wrong_code_a_lapsed_code_and_a_shared_shell_do_not_link() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_typed_operation_from_a_linked_account_runs_only_after_its_principal_confirms_it_once() {
+#[test]
+fn a_typed_operation_from_a_linked_account_runs_only_after_its_principal_confirms_it_once() {
+    world::on_large_stack(a_typed_operation_from_a_linked_account_journey);
+}
+async fn a_typed_operation_from_a_linked_account_journey() {
     let _serial = SERIAL.lock().await;
     let s = Scenario::new().await;
     let registration = s.adopted().await;
@@ -260,8 +269,13 @@ async fn crowd(s: &Scenario) {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn linking_and_confirming_keep_working_after_more_than_a_page_of_dialogue() {
+#[test]
+fn linking_and_confirming_keep_working_after_more_than_a_page_of_dialogue() {
+    world::on_large_stack(
+        linking_and_confirming_keep_working_after_more_than_a_page_of_dialogue_journey,
+    );
+}
+async fn linking_and_confirming_keep_working_after_more_than_a_page_of_dialogue_journey() {
     let _serial = SERIAL.lock().await;
     let s = Scenario::new().await;
     let registration = s.adopted().await;
