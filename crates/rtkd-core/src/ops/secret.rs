@@ -409,7 +409,14 @@ async fn disclose_backup(
         .map_err(|error| Error::refused(error.outcome(), "custody backup claim"))?;
     match Box::pin(runner.run(&client, space, id, &Disclosed { args }))
         .await
-        .map_err(|error| Error::refused(error.outcome(), "custody backup disclosure"))?
+        .map_err(|error| match error.outcome() {
+            // The journaled backup is dispatched like any operation: the user's consent decides.
+            outcome @ Outcome::DeclinedByRecipientPolicy => Error::refused(
+                outcome,
+                "a custody backup is journaled as rtk.sdk.backup; add it to your consent policy's operation allow-list",
+            ),
+            outcome => Error::refused(outcome, "custody backup disclosure"),
+        })?
     {
         EffectOutcome::Done { .. } => Ok(()),
         _ => Err(Error::refused(
