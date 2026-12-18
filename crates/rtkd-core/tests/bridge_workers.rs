@@ -630,15 +630,14 @@ async fn a_mirrored_post_and_its_deletion_reach_the_platform_only_through_the_br
         Some(keys),
     )
     .await;
-    // The bridge's own space is its ledger space, where `rtk up` on the bridge process puts the
-    // operator and where the credential is imported.
+    // The bridge keeps its platform credential for itself, in its note-to-self space (PRD §6.11).
     let runtime = bridge_daemon.context.endpoint().unwrap();
-    let (home, _) = runtime.ensure_home().await.unwrap();
+    let (solo, _) = runtime.ensure_solo().await.unwrap();
     let handle = credential(
         &bridge_daemon,
         &base.member,
         &second,
-        home,
+        solo,
         &platform,
         &["send", "receive", "upload", "download"],
     )
