@@ -485,11 +485,16 @@ pub(crate) fn apply_sequenced(
             }
             crate::derivation::CONSENT_CONTROL if !history_only => {
                 // A projection that is not newer than the one held is refused alike at every
-                // member, the author's own devices included: a void effect, not a fault.
-                if let Err(error) =
-                    crate::derivation::apply_consent(ctx, record.space, sender, bytes)
-                {
-                    return Ok(Some(void(error)?));
+                // member, the author's own devices included: a void effect, not a fault. Another
+                // projection of the author's took this generation first, so the author's entry
+                // fails with `cas-conflict`, as a lost conditional register write does, and the
+                // author publishes the decision again (§12.9).
+                match crate::derivation::apply_consent(ctx, record.space, sender, bytes) {
+                    Ok(()) => {}
+                    Err(SdkError::Policy(rtk_policy::PolicyError::ProjectionRegressed)) => {
+                        return Ok(Some(Outcome::CasConflict));
+                    }
+                    Err(error) => return Ok(Some(void(error)?)),
                 }
             }
             crate::admission_key::RECEIVER_CONTROL | crate::admission_key::KEY_CONTROL

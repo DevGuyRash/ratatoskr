@@ -107,8 +107,6 @@ async fn a_generation_two_devices_published_at_once_is_refused_alike_and_contrad
     p.wait_accepted(handset, WAIT).await.unwrap();
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
     b.connected(WAIT).await.unwrap();
-    // Sequenced second, the laptop's projection repeats the generation: it is refused.
-    assert!(b.wait_accepted(laptop, WAIT).await.is_err());
     let thread = bob.endpoint.space_info(space).await.unwrap().main_thread;
     // Whatever the endpoint asks Bob to confirm before he sends, he confirms.
     let next = loop {
@@ -125,6 +123,16 @@ async fn a_generation_two_devices_published_at_once_is_refused_alike_and_contrad
         }
     };
     b.wait_accepted(next, WAIT).await.unwrap();
+    // Sequenced after the handset's, the laptop's projection repeats the generation: it is
+    // refused, and the laptop learns, typed, that its tightening lost to a concurrent projection
+    // and must be published again (review MINOR-4).
+    assert_eq!(
+        b.wait_accepted(laptop, WAIT)
+            .await
+            .map_err(|error| rtk_types::HasOutcome::outcome(&error))
+            .unwrap_err(),
+        rtk_types::Outcome::CasConflict
+    );
     let message = bob.endpoint.sent_ref(next).await.unwrap();
     for member in [&alice, &phone] {
         eventually(&member.endpoint, || async {
