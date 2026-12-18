@@ -772,19 +772,28 @@ async fn run(
     } else if enrollment {
         tracing::warn!(outcome = %Outcome::CapabilityAbsent, "enrollment broker requires broker support and a provisioned authority");
     }
-    let supervisor = Supervisor::start_in(
-        plan,
-        RestartPolicy {
-            start_timeout: std::time::Duration::from_secs(30),
-            ..Default::default()
-        },
-        Arc::new(rtk_env::SystemClock),
-        state_dir.clone(),
-    )?;
+    // With a remote custodian and no authority, nothing is supervised.
+    let supervisor = if plan.children.is_empty() {
+        None
+    } else {
+        Some(Supervisor::start_in(
+            plan,
+            RestartPolicy {
+                start_timeout: std::time::Duration::from_secs(30),
+                ..Default::default()
+            },
+            Arc::new(rtk_env::SystemClock),
+            state_dir.clone(),
+        )?)
+    };
+    let supervised = |role: ProcessRole| match &supervisor {
+        Some(supervisor) => supervisor.role(role),
+        None => Err(Error::refused(Outcome::Malformed, "unsupervised role")),
+    };
     let result = async {
         let (custodian_peer, mut peers) = match &remote {
             None => {
-                let mut custodian = supervisor.role(ProcessRole::Custodian)?;
+                let mut custodian = supervised(ProcessRole::Custodian)?;
                 custodian.wait_running().await?;
                 let peer = rtkd_core::custody::CustodianPeer::Local(custodian.clone());
                 peer.describe().await?;
@@ -868,11 +877,11 @@ async fn run(
             // Its readiness is not awaited: the endpoint binds its API whether or not it starts.
             peers.push((
                 ProcessRole::Authority,
-                supervisor.role(ProcessRole::Authority)?,
+                supervised(ProcessRole::Authority)?,
             ));
         }
         if enrollment_enabled {
-            peers.push((ProcessRole::Broker, supervisor.role(ProcessRole::Broker)?));
+            peers.push((ProcessRole::Broker, supervised(ProcessRole::Broker)?));
         }
         // Only up can bootstrap a local installation. Missing stores must not be recreated
         // when a caller is just opening an existing endpoint for a single command.
@@ -997,6 +1006,9 @@ async fn run(
         signal_result.map_err(Error::from)
     }
     .await;
-    let cleanup = supervisor.shutdown().await;
+    let cleanup = match supervisor {
+        Some(supervisor) => supervisor.shutdown().await,
+        None => Ok(()),
+    };
     result.and(cleanup)
 }
