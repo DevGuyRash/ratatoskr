@@ -363,6 +363,8 @@ async fn pg_journals(
     Ok((authority, evidence))
 }
 
+// The two optional services each come from a different assembler (enrollment, the header policy).
+#[allow(clippy::too_many_arguments)]
 async fn start<P, J>(
     config: &BrokerConfig,
     primary: P,
