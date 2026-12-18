@@ -2851,9 +2851,13 @@ async fn an_exchange_is_bound_before_the_issuer_is_called_and_never_redeemed_twi
         0,
         "never redeemed under a key that may have been sent"
     );
+    // The code is credential material: no Debug rendering of the exchange shows it.
+    let mut shown = spec(random32());
+    shown.code = "a-code-never-shown".into();
+    assert!(!format!("{shown:?}").contains("a-code-never-shown"));
     // A first redemption under a fresh key needs its code; without one nothing is sent.
     let mut codeless = spec(random32());
-    codeless.code.clear();
+    codeless.code = "".into();
     assert_eq!(
         custodian
             .exchange(&creator.context(), request.clone(), codeless)

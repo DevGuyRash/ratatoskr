@@ -1004,11 +1004,11 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
                             Err(_) => None,
                         };
                         let (code, code_verifier) = staged.map_or_else(
-                            || (String::new(), None),
+                            || (String::new().into(), None),
                             |staged| {
                                 (
-                                    staged.code.as_str().to_owned(),
-                                    staged.verifier.map(|verifier| verifier.as_str().to_owned()),
+                                    staged.code.as_str().into(),
+                                    staged.verifier.map(|verifier| verifier.as_str().into()),
                                 )
                             },
                         );

@@ -13,7 +13,9 @@
 use crate::custodian::Custodian;
 use crate::envelope::{self, PolicyBundle};
 use crate::error::{Error, Result};
-use crate::protocol::{CreatorContext, ExchangeSpec, GenerateSpec, IngestAnswer, ValueSource};
+use crate::protocol::{
+    CreatorContext, ExchangeSpec, GenerateSpec, IngestAnswer, SecretText, ValueSource,
+};
 use crate::state::PendingImport;
 use crate::value::SecretValue;
 use rtk_proto::{
@@ -207,7 +209,7 @@ impl Custodian {
                 }
                 // Only a retry under a bound key answers without its code; a first redemption
                 // needs one.
-                if spec.code.is_empty() {
+                if spec.code.expose().is_empty() {
                     return Err(Error::malformed("an exchange needs its authorization code"));
                 }
                 txn.put_attempt(
@@ -233,7 +235,11 @@ impl Custodian {
         }
         rtk_env::failpoint!("custodian.exchange.after_bind")?;
         let issued = self
-            .redeem_code(&spec, &spec.code, spec.code_verifier.as_deref())
+            .redeem_code(
+                &spec,
+                spec.code.expose(),
+                spec.code_verifier.as_ref().map(SecretText::expose),
+            )
             .await;
         let (value, expires_in, issuer_scope) = match issued {
             Ok(v) => v,
@@ -256,8 +262,12 @@ impl Custodian {
         let twin = match &spec.twin {
             Some(twin) => Some((
                 twin.request.clone(),
-                self.redeem_code(&spec, &twin.code, twin.code_verifier.as_deref())
-                    .await?,
+                self.redeem_code(
+                    &spec,
+                    twin.code.expose(),
+                    twin.code_verifier.as_ref().map(SecretText::expose),
+                )
+                .await?,
             )),
             None => None,
         };

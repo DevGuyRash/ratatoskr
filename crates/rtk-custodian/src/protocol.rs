@@ -87,6 +87,48 @@ impl GenerateSpec {
     }
 }
 
+/// Credential text that crosses the creator channel to the custodian, such as an authorization
+/// code or a PKCE verifier: zeroized when dropped and never shown by `Debug`. It is serialized
+/// only to reach the custodian over its authenticated channel.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretText(zeroize::Zeroizing<String>);
+impl SecretText {
+    /// The text, for the one call that sends it.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+impl From<String> for SecretText {
+    fn from(text: String) -> Self {
+        Self(zeroize::Zeroizing::new(text))
+    }
+}
+impl From<&str> for SecretText {
+    fn from(text: &str) -> Self {
+        Self::from(text.to_owned())
+    }
+}
+impl std::fmt::Debug for SecretText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretText(..)")
+    }
+}
+impl Serialize for SecretText {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+impl<'de> Deserialize<'de> for SecretText {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        String::deserialize(deserializer).map(Self::from)
+    }
+}
+
 /// What `exchange` asks an issuer for (§7.11 "exchange": the custodian performs the issuance
 /// itself through the network policy; the value is seen by the issuer and the custodian only).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,11 +138,11 @@ pub struct ExchangeSpec {
     /// The OAuth client identifier.
     pub client_id: String,
     /// An authorization code obtained by the creator's browser (single-use).
-    pub code: String,
+    pub code: SecretText,
     /// The redirect URI the code was issued for.
     pub redirect_uri: String,
     /// The PKCE code verifier, if the code was issued with a challenge.
-    pub code_verifier: Option<String>,
+    pub code_verifier: Option<SecretText>,
     /// For a twin (MRA-2): the twin's own request and a second code from the same account and
     /// scope; the custodian mints both and arms twin gating.
     pub twin: Option<Box<TwinExchange>>,
@@ -116,9 +158,9 @@ pub struct TwinExchange {
     /// The twin secret's metadata and policy.
     pub request: IngestRequest,
     /// The second authorization code.
-    pub code: String,
+    pub code: SecretText,
     /// Its PKCE verifier.
-    pub code_verifier: Option<String>,
+    pub code_verifier: Option<SecretText>,
 }
 
 /// Calls on the ingest socket.
