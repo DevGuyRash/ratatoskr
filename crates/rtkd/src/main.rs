@@ -986,25 +986,30 @@ async fn run(
             .configure_operational_defaults(config.operational())
             .await?;
         context.resume_joins().await;
-        // The recipient's own endpoint delivers its notify registrations (PRD §17.6).
+        // A bridge process serves its platform's attachments through its custodian, and nothing
+        // else: a bridge is no recipient of notices, attaches no bridges and has no note-to-self
+        // space (PRD §6.11, §17.6). Every other daemon delivers its own notify registrations and
+        // runs the attaching principal's side of its bridges.
         #[cfg(feature = "notify")]
-        let notify = rtkd_core::notify_worker::NotifyWorker::start(
-            context.clone(),
-            custodian_peer.clone(),
-        );
-        // A bridge process serves its platform's attachments through the same custodian.
-        #[cfg(feature = "notify")]
-        let bridge_service = match bridge {
-            Some(role) => Some(rtkd_core::bridge_role::BridgeServiceWorker::start(
-                context.clone(),
-                custodian_peer,
-                role,
-            )?),
-            None => None,
+        let (notify, bridges, bridge_service) = match bridge {
+            Some(role) => (
+                None,
+                None,
+                Some(rtkd_core::bridge_role::BridgeServiceWorker::start(
+                    context.clone(),
+                    custodian_peer,
+                    role,
+                )?),
+            ),
+            None => (
+                Some(rtkd_core::notify_worker::NotifyWorker::start(
+                    context.clone(),
+                    custodian_peer,
+                )),
+                Some(rtkd_core::bridge_worker::BridgeWorker::start(context.clone())),
+                None,
+            ),
         };
-        // The attaching principal's bridges: admission, announcement and author consent.
-        #[cfg(feature = "notify")]
-        let bridges = rtkd_core::bridge_worker::BridgeWorker::start(context.clone());
         #[cfg(not(feature = "notify"))]
         drop(custodian_peer);
         // Keep the principal's identity journal current and publish its state in KT.
@@ -1087,8 +1092,12 @@ async fn run(
             .await;
         #[cfg(feature = "notify")]
         {
-            notify.shutdown().await;
-            bridges.shutdown().await;
+            if let Some(notify) = notify {
+                notify.shutdown().await;
+            }
+            if let Some(bridges) = bridges {
+                bridges.shutdown().await;
+            }
             if let Some(service) = bridge_service {
                 service.shutdown().await;
             }
