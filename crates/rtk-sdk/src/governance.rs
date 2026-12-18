@@ -442,7 +442,7 @@ impl Endpoint {
                 revocation: token.revocation_ids(record.policy.capability_root)?,
                 capability: capability.clone(),
             };
-            check_grant_issuance(ctx, &record.policy, &issuance)?;
+            check_grant_issuance(ctx, &record, &issuance)?;
             let signed = Signed::sign(issuance, ctx.inner.keys().signing())?;
             crate::outbox::queue(
                 ctx,
@@ -1147,9 +1147,10 @@ pub(crate) fn apply_role_update(
 /// issuer that holds `grant:issue` and every right it grants (§12.3).
 fn check_grant_issuance(
     ctx: &Ctx<'_>,
-    policy: &SpacePolicy,
+    record: &SpaceRecord,
     issuance: &GrantIssuance,
 ) -> Result<()> {
+    let policy = &record.policy;
     let Some(first) = issuance.grants.first() else {
         return Err(Outcome::Malformed.into());
     };
@@ -1196,6 +1197,18 @@ fn check_grant_issuance(
     {
         return Err(Outcome::PolicyDenied.into());
     }
+    if policy.kind == crate::SpaceKind::Group {
+        // A grant newly conferring a template-floor right needs its holder to meet the floor,
+        // as a role does (§25 F1).
+        let before = policy.rights_at(first.grantee, first.issued_at);
+        let newly: BTreeSet<Right> = issuance
+            .grants
+            .iter()
+            .map(|grant| grant.right.clone())
+            .filter(|right| !before.iter().any(|old| old.covers(right)))
+            .collect();
+        crate::authority::require_floor(ctx, record, first.grantee, &newly)?;
+    }
     Ok(())
 }
 
@@ -1215,7 +1228,7 @@ pub(crate) fn verify_grant_issuance(
     }
     let key = crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, sender, issuance.device)?;
     signed.verify(&key)?;
-    check_grant_issuance(ctx, &record.policy, issuance)?;
+    check_grant_issuance(ctx, record, issuance)?;
     Ok(signed)
 }
 

@@ -793,3 +793,52 @@ async fn a_mandatory_restriction_on_an_issuer_reaches_its_grants_and_its_edits()
     t.a.close().await;
     t.b.close().await;
 }
+
+/// The template floor (§25 F1) holds for a grant as for a role: a member whose controllers are
+/// not separated (CC-3) is given `role:edit` neither by a role nor by a scoped grant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grant_cannot_confer_a_floor_right_on_a_member_below_the_floor() {
+    use rtk_proto::Signed;
+    let t = team(9771).await;
+    let mut posture = t
+        .bob
+        .endpoint
+        .posture(t.bob.device)
+        .await
+        .unwrap()
+        .unwrap()
+        .statement;
+    posture.generation = Generation(posture.generation.0 + 1);
+    posture.declaration.controller_separation = rtk_types::ControllerSeparation::Cc3;
+    for key in &mut posture.controllers {
+        key.separation = rtk_types::ControllerSeparation::Cc3;
+        key.on_agent_host = true;
+    }
+    let signed = Signed::sign(posture, &t.pki.root).unwrap();
+    for member in [&t.alice, &t.bob] {
+        member
+            .endpoint
+            .record_posture(signed.clone())
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        t.alice
+            .endpoint
+            .write_role(
+                t.space,
+                write("editor", 0, &["role:edit"], &[t.bob.principal]),
+                RoleMutation::Create,
+            )
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::SeparationRequired
+    );
+    assert_eq!(
+        t.grant(&["role:edit"], None).await.unwrap_err().outcome(),
+        Outcome::SeparationRequired
+    );
+    t.a.close().await;
+    t.b.close().await;
+}
