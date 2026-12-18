@@ -526,13 +526,6 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(void(error)?));
                 }
                 crate::authority::apply(ctx, &mut record.clone(), bytes)?;
-                #[cfg(feature = "calls")]
-                crate::calls::authority_changed(
-                    ctx,
-                    record.space,
-                    annotation.statement.seq,
-                    annotation.statement.delivered_at,
-                )?;
             }
             space::THREAD_CONTROL | space::RETAINED_THREAD_CONTROL => {
                 if let Err(error) = crate::space_management::apply_thread(

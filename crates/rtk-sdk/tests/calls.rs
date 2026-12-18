@@ -384,13 +384,11 @@ async fn the_newcomers_label_follows_the_policy_it_is_handed() {
                 .any(|r| r.id.to_string() == "LR-17")
         }
     };
-    // Admitted, the newcomer reads its label before it holds the policy: hidden speaking.
+    // The newcomer takes the policy with its admission, so its label shows visible speaking at
+    // once, as the others' does.
     let c = t.admit_unconfirmed(15003, &[]).await;
-    assert!(!visible(&c.member.endpoint).await);
-    // Once the members have vouched for the policy, its label follows it as the others' does.
-    t.catch_up_and_confirm().await;
-    t.synchronized(&c).await;
     assert!(visible(&c.member.endpoint).await);
+    t.catch_up_and_confirm().await;
     assert!(visible(&t.a.endpoint).await);
     // The label history it keeps goes on from the policy too (§3.5): it records the label the
     // others record from the item that handed it the policy on.
@@ -1142,10 +1140,12 @@ async fn a_device_admitted_with_no_call_running_takes_the_speaking_policy() {
     t.close().await;
 }
 
-/// The synchronization messages are internal to the endpoint, so a test that forges one writes
-/// the same record by hand.
+/// What a member could say about the state, in the layout of the earlier protocol in which
+/// newcomers took the state from members' votes. A newcomer now takes no member's word, so such
+/// a control changes nothing; the probes below send it to show that.
 #[derive(serde::Serialize)]
 enum Forged {
+    #[allow(dead_code)]
     Request,
     State {
         request: rtk_types::Seq,
@@ -1169,10 +1169,14 @@ struct ForgedCall {
     recordings: std::collections::BTreeMap<rtk_types::DeviceId, rtk_proto::LedgerId>,
 }
 const SYNC: &str = "rtk-sdk.call-sync/1";
-const CONTROL: &str = "rtk-sdk.call/1";
-fn request_body() -> Vec<u8> {
-    rtk_codec::to_vec(&Forged::Request).unwrap()
+/// A newcomer's report of the state it took with its Welcome.
+const HANDOFF: &str = "rtk-sdk.call-handoff/1";
+#[derive(serde::Serialize)]
+struct Held {
+    commit: rtk_types::Seq,
+    digest: [u8; 32],
 }
+
 /// A state `member` could vouch for the request `request` of `newcomer`: no call, and the
 /// speaking policy `generation` set to visible.
 fn false_vote(
@@ -1195,6 +1199,7 @@ fn false_vote(
     })
     .unwrap()
 }
+
 /// A start `roster[0]` made in `space` at `epoch` over `roster`, as a vote would carry it.
 fn forged_call(
     space: rtk_types::SpaceId,
@@ -1232,321 +1237,16 @@ fn forged_call(
         recordings: Default::default(),
     }
 }
+
 fn driven_clock() -> std::sync::Arc<rtk_env::ManualClock> {
     use rtk_env::Clock;
     std::sync::Arc::new(rtk_env::ManualClock::new(rtk_env::SystemClock.now()))
 }
-fn seconds(s: u64) -> rtk_types::DurationMs {
-    rtk_types::DurationMs::from_secs(s)
-}
-/// The position of the first request `device` sequenced, once it has.
-async fn requested(t: &Team, device: rtk_types::DeviceId) -> rtk_types::Seq {
-    tokio::time::timeout(WAIT, async {
-        loop {
-            if let Some(seq) = t.sequenced_by(device).await.first().copied() {
-                return seq;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the newcomer asked")
-}
+
 /// The members agree on the call and on the policy, and `c` is one of them.
 async fn all_agree(t: &Team, c: &fixture::Guest, message: rtk_types::MessageRef) {
     holds(&c.member.endpoint, message).await;
     agree(&[&t.a.endpoint, &t.b.endpoint, &c.member.endpoint], message).await;
-}
-
-#[tokio::test]
-async fn until_a_device_holds_the_call_state_it_refuses_every_call_operation() {
-    let t = Team::new().await;
-    let message = t.start().await;
-    // Admitted, and nobody has asked for the call yet, so no barrier stands anywhere: only the
-    // device's own lack of the call state refuses.
-    let c = t.admit_without_asking(15003, &[]).await;
-    let e = &c.member.endpoint;
-    assert!(!e.call_synchronized(t.space).await.unwrap());
-    let refused = |outcome: rtk_types::Outcome| assert_eq!(outcome, Outcome::PolicyInputStale);
-    refused(e.call_session(message).await.err().unwrap().outcome());
-    refused(e.call_speaking_policy(t.space).await.unwrap_err().outcome());
-    refused(e.prepare_call_media(message).await.err().unwrap().outcome());
-    refused(e.call_epoch_keys(message).await.err().unwrap().outcome());
-    refused(
-        e.propose_call_recording(message, c.member.principal)
-            .await
-            .unwrap_err()
-            .outcome(),
-    );
-    refused(
-        e.call_command(
-            t.space,
-            t.thread,
-            CallCommand::End {
-                announcement: message,
-            },
-        )
-        .await
-        .unwrap_err()
-        .outcome(),
-    );
-    // It asks and the members vouch (B's human confirms the larger audience first), and the
-    // device holds the call.
-    fixture::ask(&c.member).await;
-    t.catch_up_and_confirm().await;
-    t.synchronized(&c).await;
-    assert!(e.call_synchronized(t.space).await.unwrap());
-    all_agree(&t, &c, message).await;
-    c.close().await;
-    t.close().await;
-}
-
-#[tokio::test]
-async fn call_controls_are_void_for_every_member_while_a_synchronization_is_open() {
-    let t = Team::new().await;
-    let message = t.start().await;
-    let c = t.admit_unconfirmed(15003, &[]).await;
-    // The newcomer asked and A vouched; B has not, so the barrier stays open.
-    requested(&t, c.member.device).await;
-    t.settled().await;
-    let join = t.join_command(&t.a, message).await;
-    assert_eq!(
-        t.a.endpoint
-            .call_command(t.space, t.thread, join.clone())
-            .await
-            .unwrap_err()
-            .outcome(),
-        Outcome::PolicyInputStale
-    );
-    t.raw(&t.a, &t.ac, join.clone(), Outcome::PolicyInputStale)
-        .await;
-    // Once it completes, the same control applies, and the newcomer holds the call with it.
-    t.catch_up_and_confirm().await;
-    t.synchronized(&c).await;
-    t.command(&t.a, &t.ac, join).await;
-    eventually(&c.member.endpoint, || async {
-        c.member
-            .endpoint
-            .call_session(message)
-            .await
-            .unwrap()
-            .call
-            .participants()
-            .contains_key(&t.a.device)
-    })
-    .await;
-    all_agree(&t, &c, message).await;
-    c.close().await;
-    t.close().await;
-}
-
-#[tokio::test]
-async fn a_synchronized_member_cannot_open_a_barrier() {
-    let t = Team::new().await;
-    let message = t.start().await;
-    t.raw_control(&t.b, &t.bc, SYNC, request_body(), Outcome::PolicyDenied)
-        .await;
-    // Nothing is held up: a call control applies at once.
-    t.rights(t.b.principal, false, true).await;
-    t.command(&t.b, &t.bc, t.join_command(&t.b, message).await)
-        .await;
-    t.close().await;
-}
-
-#[tokio::test]
-async fn a_synchronization_that_skips_part_of_the_roster_is_void() {
-    let t = Team::new().await;
-    let c = t.admit_unconfirmed(15003, &[]).await;
-    let id = t
-        .send_control_to(&c.member, SYNC, request_body(), [c.member.principal].into())
-        .await;
-    assert_eq!(
-        c.client
-            .wait_accepted(id, WAIT)
-            .await
-            .unwrap_err()
-            .outcome(),
-        Outcome::PolicyDenied
-    );
-    c.close().await;
-    t.close().await;
-}
-
-/// The adversarial case of the review: a correctly addressed, request-bound state that is false
-/// is sequenced before the genuine ones.
-#[tokio::test]
-async fn a_false_state_sequenced_before_the_genuine_one_is_not_adopted() {
-    use rtk_types::Generation;
-    let clock = driven_clock();
-    let t = Team::on(common::Pki::new(clock.clone())).await;
-    t.command(
-        &t.a,
-        &t.ac,
-        CallCommand::SpeakingMode {
-            generation: Generation(0),
-            mode: SpeakingMode::Visible,
-        },
-    )
-    .await;
-    let message = t.start().await;
-    t.rights(t.b.principal, false, true).await;
-    t.command(&t.b, &t.bc, t.join_command(&t.b, message).await)
-        .await;
-    let c = t.admit_without_asking(15003, &[]).await;
-    t.catch_up_and_confirm().await;
-    t.settled().await;
-    // A, the committer, and B hear nothing from here on, so neither has answered the
-    // newcomer's request when it is made.
-    t.gate.hold();
-    t.gate_b.hold();
-    fixture::ask(&c.member).await;
-    let request = requested(&t, c.member.device).await;
-    // A vouches for no call and a policy that was never set, before anyone's genuine word.
-    let everyone = [t.a.principal, t.b.principal, c.member.principal].into();
-    let vote = false_vote(c.member.device, request, None, 9);
-    t.send_control_to(&t.a, SYNC, vote, everyone).await;
-    sequenced_after(&t, t.a.device, request, 1).await;
-    // Now both hear the request: B answers genuinely, and A does too, after its false word.
-    t.gate.release();
-    t.gate_b.release();
-    sequenced_after(&t, t.a.device, request, 2).await;
-    sequenced_after(&t, t.b.device, request, 1).await;
-    all_caught_up(&t, &[&c]).await;
-    // A's false state and B's genuine one disagree (and A's later, genuine word does not
-    // replace its first), so the newcomer holds nothing, and what the members hold has not
-    // moved.
-    assert!(!c.member.endpoint.call_synchronized(t.space).await.unwrap());
-    let a = t.a.endpoint.call_speaking_policy(t.space).await.unwrap();
-    assert_eq!(
-        (a.mode, a.generation),
-        (SpeakingMode::Visible, Generation(1))
-    );
-    agree(&[&t.a.endpoint, &t.b.endpoint], message).await;
-    // It asks again, when it may, and this time A's first word is its genuine one.
-    clock.advance(seconds(61));
-    assert_eq!(fixture::ask(&c.member).await.len(), 1);
-    t.synchronized(&c).await;
-    all_agree(&t, &c, message).await;
-    let policy = c
-        .member
-        .endpoint
-        .call_speaking_policy(t.space)
-        .await
-        .unwrap();
-    assert_eq!(
-        (policy.mode, policy.generation),
-        (SpeakingMode::Visible, Generation(1))
-    );
-    c.close().await;
-    t.close().await;
-}
-
-/// Both existing members vouch first, in their own words, for `make`'s state, before either has
-/// heard the newcomer's request (so neither has answered it genuinely yet).
-async fn two_vouch_first_for(
-    make: impl Fn(&Team, &fixture::Guest, u64, rtk_types::MessageRef) -> ForgedCall,
-) -> (Team, fixture::Guest) {
-    let t = Team::new().await;
-    let message = t.start().await;
-    let c = t.admit_without_asking(15003, &[]).await;
-    t.catch_up_and_confirm().await;
-    t.settled().await;
-    // Neither member hears anything from here on.
-    t.gate.hold();
-    t.gate_b.hold();
-    fixture::ask(&c.member).await;
-    let request = requested(&t, c.member.device).await;
-    let epoch =
-        t.a.endpoint
-            .call_session(message)
-            .await
-            .unwrap()
-            .call
-            .epoch();
-    let everyone: std::collections::BTreeSet<_> =
-        [t.a.principal, t.b.principal, c.member.principal].into();
-    for member in [&t.a, &t.b] {
-        let vote = false_vote(
-            c.member.device,
-            request,
-            Some(make(&t, &c, epoch, message)),
-            1,
-        );
-        t.send_control_to(member, SYNC, vote, everyone.clone())
-            .await;
-        sequenced_after(&t, member.device, request, 1).await;
-    }
-    t.gate.release();
-    t.gate_b.release();
-    // Both answer the request genuinely as well, once they hear it.
-    sequenced_after(&t, t.a.device, request, 2).await;
-    sequenced_after(&t, t.b.device, request, 2).await;
-    all_caught_up(&t, &[&c]).await;
-    (t, c)
-}
-/// Two members who agree on a state that is not this group's still do not give it to a
-/// newcomer: every receiver judges the state the same way.
-async fn two_agree_on_a_state_that_is_not_the_groups(
-    make: impl Fn(&Team, &fixture::Guest, u64, rtk_types::MessageRef) -> ForgedCall,
-) {
-    let (t, c) = two_vouch_first_for(make).await;
-    assert!(!c.member.endpoint.call_synchronized(t.space).await.unwrap());
-    assert!(c.member.endpoint.call_sessions().await.unwrap().is_empty());
-    c.close().await;
-    t.close().await;
-}
-/// The same two words, over this group, are the rule working as it says: agreement of two
-/// principals on a state that describes the group is what gives a newcomer a state, whatever
-/// the others hold (the limit that an anchor in the group would close).
-#[tokio::test]
-async fn two_members_who_agree_on_a_state_that_describes_the_group_give_it_to_the_newcomer() {
-    let (t, c) = two_vouch_first_for(|t, c, epoch, message| {
-        forged_call(
-            t.space,
-            epoch,
-            &[t.a.device, t.b.device, c.member.device],
-            message,
-            t.thread,
-        )
-    })
-    .await;
-    assert!(c.member.endpoint.call_synchronized(t.space).await.unwrap());
-    assert_eq!(c.member.endpoint.call_sessions().await.unwrap().len(), 1);
-    c.close().await;
-    t.close().await;
-}
-#[tokio::test]
-async fn a_state_over_the_wrong_roster_is_not_adopted_even_when_two_members_agree() {
-    two_agree_on_a_state_that_is_not_the_groups(|t, _, epoch, message| {
-        forged_call(t.space, epoch, &[t.a.device, t.b.device], message, t.thread)
-    })
-    .await;
-}
-#[tokio::test]
-async fn a_state_for_another_space_is_not_adopted_even_when_two_members_agree() {
-    two_agree_on_a_state_that_is_not_the_groups(|t, c, epoch, message| {
-        forged_call(
-            rtk_types::SpaceId::from_bytes([9; 16]),
-            epoch,
-            &[t.a.device, t.b.device, c.member.device],
-            message,
-            t.thread,
-        )
-    })
-    .await;
-}
-#[tokio::test]
-async fn a_state_from_another_epoch_is_not_adopted_even_when_two_members_agree() {
-    two_agree_on_a_state_that_is_not_the_groups(|t, c, epoch, message| {
-        forged_call(
-            t.space,
-            epoch + 1,
-            &[t.a.device, t.b.device, c.member.device],
-            message,
-            t.thread,
-        )
-    })
-    .await;
 }
 
 /// Wait for the broker's log to stop growing, so that what the members have just sent is in it.
@@ -1559,6 +1259,7 @@ async fn quiet(t: &Team) -> rtk_types::Seq {
         }
     }
 }
+
 /// `device` has sequenced `n` things after position `after`.
 async fn sequenced_after(t: &Team, device: rtk_types::DeviceId, after: rtk_types::Seq, n: usize) {
     tokio::time::timeout(WAIT, async {
@@ -1578,6 +1279,7 @@ async fn sequenced_after(t: &Team, device: rtk_types::DeviceId, after: rtk_types
     .await
     .expect("the member sent what it was expected to send");
 }
+
 /// Everything sent so far is sequenced, and the members and `guests` have applied all of it: what
 /// a test asserts after this has had every chance to happen.
 async fn all_caught_up(t: &Team, guests: &[&fixture::Guest]) {
@@ -1592,342 +1294,21 @@ async fn all_caught_up(t: &Team, guests: &[&fixture::Guest]) {
         .await;
     }
 }
-/// A has applied everything sequenced so far (B may be deaf).
-async fn a_has_applied_all(t: &Team) {
-    let tip = quiet(t).await;
-    eventually(&t.a.endpoint, || async {
-        t.a.endpoint.space_info(t.space).await.unwrap().cursor >= tip
-    })
-    .await;
-}
-fn policy_change(generation: u64, mode: SpeakingMode) -> Vec<u8> {
-    rtk_codec::to_vec(&CallCommand::SpeakingMode {
-        generation: rtk_types::Generation(generation),
-        mode,
-    })
-    .unwrap()
-}
-async fn policy_is(
-    e: &rtk_sdk::Endpoint,
-    space: rtk_types::SpaceId,
-    mode: SpeakingMode,
-    generation: u64,
-) {
-    eventually(e, || async {
-        let policy = e.call_speaking_policy(space).await.unwrap();
-        (policy.mode, policy.generation) == (mode, rtk_types::Generation(generation))
-    })
-    .await;
-}
-/// After a recovery: the newcomer is in the ongoing call, and the next compare-and-set of the
-/// policy applies to it, as it expects the generation the members hold.
-async fn joins_and_follows_the_policy(
-    t: &Team,
-    c: &fixture::Guest,
-    message: rtk_types::MessageRef,
-    generation: u64,
-    to: SpeakingMode,
-) {
-    t.rights(c.member.principal, false, true).await;
-    eventually(&c.member.endpoint, || async {
-        c.member
-            .endpoint
-            .authority_view(t.space, c.member.principal)
-            .await
-            .is_ok_and(|v| {
-                v.rights
-                    .contains(&rtk_policy::Right::new("call:join").unwrap())
-            })
-    })
-    .await;
-    t.command(
-        &c.member,
-        &c.client,
-        t.join_command(&c.member, message).await,
-    )
-    .await;
-    eventually(&t.a.endpoint, || async {
-        t.a.endpoint
-            .call_session(message)
-            .await
-            .unwrap()
-            .call
-            .participants()
-            .contains_key(&c.member.device)
-    })
-    .await;
-    t.command(
-        &t.a,
-        &t.ac,
-        CallCommand::SpeakingMode {
-            generation: rtk_types::Generation(generation),
-            mode: to,
-        },
-    )
-    .await;
-    policy_is(&c.member.endpoint, t.space, to, generation + 1).await;
-    all_agree(t, c, message).await;
-}
 
 #[tokio::test]
-async fn a_request_inside_a_barrier_in_force_changes_nothing_for_anyone() {
-    let clock = driven_clock();
-    let t = Team::on(common::Pki::new(clock.clone())).await;
-    t.start().await;
-    // B hears nothing, so the newcomer's barrier stays open until it runs out.
-    t.gate_b.hold();
-    let c = t.admit_unconfirmed(15003, &[]).await;
-    requested(&t, c.member.device).await;
-    a_has_applied_all(&t).await;
-    // C asks a second time while its first barrier is in force. The members void it and C
-    // judges it by the same rule, so no new barrier opens...
-    clock.advance(seconds(20));
-    let id = t.send_control(&c.member, SYNC, request_body()).await;
-    c.client.wait_accepted(id, WAIT).await.unwrap();
-    a_has_applied_all(&t).await;
-    // ...and the first one ends 30 s after the first request, not after the second.
-    clock.advance(seconds(11));
-    let id = t
-        .send_control(&t.a, CONTROL, policy_change(0, SpeakingMode::Visible))
-        .await;
-    t.ac.wait_accepted(id, WAIT).await.unwrap();
-    policy_is(&t.a.endpoint, t.space, SpeakingMode::Visible, 1).await;
-    c.close().await;
-    t.close().await;
-}
-
-#[tokio::test]
-async fn a_newcomer_whose_second_request_is_void_completes_on_the_votes_for_its_first() {
+async fn a_join_right_revoked_after_an_admission_reaches_the_newcomer() {
     let t = Team::new().await;
-    t.start().await;
-    let c = t.admit_unconfirmed(15003, &[]).await;
-    requested(&t, c.member.device).await;
-    a_has_applied_all(&t).await;
-    // C asks a second time while its first barrier is in force: it judges that request void like
-    // the members do, and keeps waiting for the votes for the first.
-    let id = t.send_control(&c.member, SYNC, request_body()).await;
-    c.client.wait_accepted(id, WAIT).await.unwrap();
-    quiet(&t).await;
-    t.catch_up_and_confirm().await;
-    t.synchronized(&c).await;
-    c.close().await;
-    t.close().await;
-}
-
-#[tokio::test]
-async fn a_vote_sequenced_after_the_barrier_counts_for_nothing() {
-    let clock = driven_clock();
-    let t = Team::on(common::Pki::new(clock.clone())).await;
-    t.start().await;
-    // B hears nothing, so the second of the two votes comes late.
-    t.gate_b.hold();
-    let c = t.admit_unconfirmed(15003, &[]).await;
-    let request = requested(&t, c.member.device).await;
-    a_has_applied_all(&t).await;
-    clock.advance(seconds(31));
-    t.gate_b.release();
-    t.catch_up_and_confirm().await;
-    sequenced_after(&t, t.b.device, request, 1).await;
-    all_caught_up(&t, &[&c]).await;
-    assert!(!c.member.endpoint.call_synchronized(t.space).await.unwrap());
-    c.close().await;
-    t.close().await;
-}
-
-#[tokio::test]
-async fn a_synchronization_that_runs_out_of_positions_is_asked_for_again() {
-    let clock = driven_clock();
-    let t = Team::on(common::Pki::new(clock.clone())).await;
-    t.command(
-        &t.a,
-        &t.ac,
-        CallCommand::SpeakingMode {
-            generation: rtk_types::Generation(0),
-            mode: SpeakingMode::Visible,
-        },
-    )
-    .await;
     let message = t.start().await;
     t.rights(t.b.principal, false, true).await;
     t.command(&t.b, &t.bc, t.join_command(&t.b, message).await)
         .await;
-    // B hears nothing, so only one of the two members who must vouch for the newcomer can.
-    t.gate_b.hold();
     let c = t.admit_unconfirmed(15003, &[]).await;
-    let request = requested(&t, c.member.device).await;
-    a_has_applied_all(&t).await;
-    // The barrier covers 256 positions after the request. A fills all but the last with
-    // controls that are void, and the last is void too...
-    let junk = rtk_codec::to_vec(&CallCommand::Leave {
-        announcement: message,
-    })
-    .unwrap();
-    let mut last = None;
-    for _ in quiet(&t).await.0..request.0 + 255 {
-        last = Some(t.send_control(&t.a, CONTROL, junk.clone()).await);
-    }
-    if let Some(last) = last {
-        t.ac.wait_accepted(last, WAIT).await.unwrap_err();
-    }
-    assert_eq!(t.tip().await.0, request.0 + 255);
-    t.raw_control(&t.a, &t.ac, CONTROL, junk, Outcome::PolicyInputStale)
-        .await;
-    // ...but the next position is past it: a policy change applies at A, though the newcomer
-    // still holds nothing.
-    let id = t
-        .send_control(&t.a, CONTROL, policy_change(1, SpeakingMode::Hidden))
-        .await;
-    t.ac.wait_accepted(id, WAIT).await.unwrap();
-    policy_is(&t.a.endpoint, t.space, SpeakingMode::Hidden, 2).await;
-    assert!(!c.member.endpoint.call_synchronized(t.space).await.unwrap());
-    // B hears again and its human confirms; the newcomer asks once more, when it may. What it
-    // is given is the state of the members now, not the state at its admission.
-    clock.advance(seconds(61));
-    t.gate_b.release();
-    t.catch_up_and_confirm().await;
-    assert_eq!(fixture::ask(&c.member).await.len(), 1);
-    t.synchronized(&c).await;
-    policy_is(&c.member.endpoint, t.space, SpeakingMode::Hidden, 2).await;
-    all_agree(&t, &c, message).await;
-    joins_and_follows_the_policy(&t, &c, message, 2, SpeakingMode::Visible).await;
-    c.close().await;
-    t.close().await;
-}
-
-#[tokio::test]
-async fn a_synchronization_that_runs_out_of_time_is_asked_for_again_when_it_may() {
-    let clock = driven_clock();
-    let t = Team::on(common::Pki::new(clock.clone())).await;
-    t.command(
-        &t.a,
-        &t.ac,
-        CallCommand::SpeakingMode {
-            generation: rtk_types::Generation(0),
-            mode: SpeakingMode::Visible,
-        },
-    )
-    .await;
-    let message = t.start().await;
-    t.rights(t.b.principal, false, true).await;
-    t.command(&t.b, &t.bc, t.join_command(&t.b, message).await)
-        .await;
-    t.gate_b.hold();
-    let c = t.admit_unconfirmed(15003, &[]).await;
-    requested(&t, c.member.device).await;
-    a_has_applied_all(&t).await;
-    // While the barrier is live the device waits: it does not ask again after its retry time.
-    clock.advance(seconds(11));
-    assert!(fixture::ask(&c.member).await.is_empty());
-    quiet(&t).await;
-    assert_eq!(t.sequenced_by(c.member.device).await.len(), 1);
-    // Past the barrier's time a policy change applies at A, though the newcomer holds nothing.
-    clock.advance(seconds(20));
-    let id = t
-        .send_control(&t.a, CONTROL, policy_change(1, SpeakingMode::Hidden))
-        .await;
-    t.ac.wait_accepted(id, WAIT).await.unwrap();
-    policy_is(&t.a.endpoint, t.space, SpeakingMode::Hidden, 2).await;
-    // The device asks again, but nobody may open a barrier so soon after one ran out: its
-    // request is void, and calls are not held up by it.
-    assert_eq!(fixture::ask(&c.member).await.len(), 1);
-    quiet(&t).await;
-    assert_eq!(t.sequenced_by(c.member.device).await.len(), 2);
-    let id = t
-        .send_control(&t.a, CONTROL, policy_change(2, SpeakingMode::Visible))
-        .await;
-    t.ac.wait_accepted(id, WAIT).await.unwrap();
-    policy_is(&t.a.endpoint, t.space, SpeakingMode::Visible, 3).await;
-    assert!(!c.member.endpoint.call_synchronized(t.space).await.unwrap());
-    // Later it may: B hears again, and the newcomer is given the state of the members now. (Its
-    // void request left it believing a barrier of its own was open until 30 s after it.)
-    clock.advance(seconds(31));
-    t.gate_b.release();
-    t.catch_up_and_confirm().await;
-    assert_eq!(fixture::ask(&c.member).await.len(), 1);
-    t.synchronized(&c).await;
-    policy_is(&c.member.endpoint, t.space, SpeakingMode::Visible, 3).await;
-    all_agree(&t, &c, message).await;
-    joins_and_follows_the_policy(&t, &c, message, 3, SpeakingMode::Hidden).await;
-    c.close().await;
-    t.close().await;
-}
-#[tokio::test]
-async fn a_barrier_covers_exactly_thirty_seconds_of_sequenced_time() {
-    let clock = driven_clock();
-    let t = Team::on(common::Pki::new(clock.clone())).await;
-    let message = t.start().await;
-    t.gate_b.hold();
-    let c = t.admit_unconfirmed(15003, &[]).await;
-    requested(&t, c.member.device).await;
-    a_has_applied_all(&t).await;
-    let junk = rtk_codec::to_vec(&CallCommand::Leave {
-        announcement: message,
-    })
-    .unwrap();
-    // Thirty seconds after the request is still inside the barrier...
-    clock.advance(seconds(30));
-    t.raw_control(&t.a, &t.ac, CONTROL, junk, Outcome::PolicyInputStale)
-        .await;
-    // ...and a moment later it is over: a policy change applies at A, newcomer or not.
-    clock.advance(rtk_types::DurationMs::from_millis(1));
-    let id = t
-        .send_control(&t.a, CONTROL, policy_change(0, SpeakingMode::Visible))
-        .await;
-    t.ac.wait_accepted(id, WAIT).await.unwrap();
-    policy_is(&t.a.endpoint, t.space, SpeakingMode::Visible, 1).await;
-    assert!(!c.member.endpoint.call_synchronized(t.space).await.unwrap());
-    c.close().await;
-    t.close().await;
-}
-#[tokio::test]
-async fn a_membership_commit_ends_a_barrier() {
-    let t = Team::new().await;
-    let c = t.admit_unconfirmed(15003, &[]).await;
-    requested(&t, c.member.device).await;
-    a_has_applied_all(&t).await;
-    // C's barrier is open: B has not vouched. A second device is admitted, and the commit ends
-    // the barrier; if it did not, D's request would be void while C's barrier ran out.
-    let d = t.admit(15004, &[&c]).await;
-    assert!(d.member.endpoint.call_synchronized(t.space).await.unwrap());
-    assert!(!c.member.endpoint.call_synchronized(t.space).await.unwrap());
-    d.close().await;
-    c.close().await;
-    t.close().await;
-}
-
-#[tokio::test]
-async fn a_join_right_revoked_while_a_synchronization_is_open_reaches_the_newcomer() {
-    let clock = driven_clock();
-    let t = Team::on(common::Pki::new(clock.clone())).await;
-    let message = t.start().await;
-    t.rights(t.b.principal, false, true).await;
-    t.command(&t.b, &t.bc, t.join_command(&t.b, message).await)
-        .await;
-    // C asks. A answers at once; B's answer, the call as it stands at the request, waits for
-    // B's human to confirm the larger audience.
-    let c = t.admit_unconfirmed(15003, &[]).await;
-    let request = requested(&t, c.member.device).await;
-    sequenced_after(&t, t.a.device, request, 1).await;
-    eventually(&t.b.endpoint, || async {
-        t.b.endpoint.space_info(t.space).await.unwrap().cursor >= request
-    })
-    .await;
-    // B loses `call:join` inside the barrier, and both members take B out of the call there.
+    holds(&c.member.endpoint, message).await;
+    // B loses `call:join` right after the admission: every member, the newcomer included,
+    // takes B out of the call at that position.
     t.rights(t.b.principal, false, false).await;
-    for endpoint in [&t.a.endpoint, &t.b.endpoint] {
-        let state = endpoint.call_session(message).await.unwrap();
-        assert!(state.call.participants().is_empty());
-    }
-    // Now B's answer goes out. The two answers agree, but on the call before the revocation,
-    // so they give the newcomer nothing.
-    t.confirm_growth().await;
-    sequenced_after(&t, t.b.device, request, 1).await;
+    t.catch_up_and_confirm().await;
     all_caught_up(&t, &[&c]).await;
-    assert!(!c.member.endpoint.call_synchronized(t.space).await.unwrap());
-    // Asked again when it may, the members answer with the call as they hold it now.
-    clock.advance(seconds(11));
-    assert_eq!(fixture::ask(&c.member).await.len(), 1);
-    t.synchronized(&c).await;
     all_agree(&t, &c, message).await;
     let call = c.member.endpoint.call_session(message).await.unwrap().call;
     assert!(call.participants().is_empty());
@@ -1935,240 +1316,44 @@ async fn a_join_right_revoked_while_a_synchronization_is_open_reaches_the_newcom
     t.close().await;
 }
 
-/// C is waiting, its barrier ended by the admission of D, and its human has not yet confirmed
-/// D's arrival: what it queues stays with it.
-async fn c_waits_after_d_is_admitted(t: &Team) -> (fixture::Guest, fixture::Guest) {
-    let c = t.admit_unconfirmed(15003, &[]).await;
-    requested(t, c.member.device).await;
-    a_has_applied_all(t).await;
-    let d = t.admit(15004, &[&c]).await;
-    (c, d)
-}
 #[tokio::test]
-async fn a_device_does_not_ask_again_before_its_retry_time() {
-    let clock = driven_clock();
-    let t = Team::on(common::Pki::new(clock.clone())).await;
-    let (c, d) = c_waits_after_d_is_admitted(&t).await;
-    // Its barrier is over and its last request was accepted, but it was only just made.
-    assert!(fixture::ask(&c.member).await.is_empty());
-    t.confirm_growth_of(&c.member).await;
-    quiet(&t).await;
-    assert_eq!(t.sequenced_by(c.member.device).await.len(), 1);
-    d.close().await;
-    c.close().await;
-    t.close().await;
-}
-#[tokio::test]
-async fn a_device_keeps_one_request_waiting_not_many() {
-    let clock = driven_clock();
-    let t = Team::on(common::Pki::new(clock.clone())).await;
-    let (c, d) = c_waits_after_d_is_admitted(&t).await;
-    // Its retry time has come, twice over, but what it queued the first time is still waiting
-    // for its human to confirm D, and it does not queue another.
-    clock.advance(seconds(11));
-    assert_eq!(fixture::ask(&c.member).await.len(), 1);
-    clock.advance(seconds(11));
-    assert!(fixture::ask(&c.member).await.is_empty());
-    t.confirm_growth_of(&c.member).await;
-    quiet(&t).await;
-    assert_eq!(t.sequenced_by(c.member.device).await.len(), 2);
-    d.close().await;
-    c.close().await;
-    t.close().await;
-}
-
-#[tokio::test]
-async fn a_space_that_cannot_be_asked_in_does_not_keep_the_others_from_being_asked() {
-    let t = Team::new().await;
-    let c = t.admit_without_asking(15003, &[]).await;
-    // C is a member of a second space as well, where A alone can vouch for it.
-    let other =
-        t.a.endpoint
-            .create_space(
-                t.pki.template(rtk_policy::SpaceTemplate::Team),
-                rtk_sdk::SpaceKind::Group,
-            )
-            .await
-            .unwrap();
-    common::join(&t.pki, &t.a, &t.ac, &c.member, other).await;
-    // C may no longer read in whichever of the two spaces it asks in first.
-    let (first, second) = if t.space < other {
-        (t.space, other)
-    } else {
-        (other, t.space)
-    };
-    let mut rights =
-        t.a.endpoint
-            .authority_view(first, c.member.principal)
-            .await
-            .unwrap()
-            .rights;
-    rights.remove(&rtk_policy::Right::new("read").unwrap());
-    let id =
-        t.a.endpoint
-            .publish_authority(
-                first,
-                c.member.principal,
-                rtk_sdk::AuthorityRules {
-                    rights: Some(rights),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-    t.ac.wait_accepted(id, WAIT).await.unwrap();
-    eventually(&c.member.endpoint, || async {
-        c.member.endpoint.call_synchronized(first).await.is_err()
-    })
-    .await;
-    // It still asks where it can.
-    let queued = fixture::ask(&c.member).await;
-    assert_eq!(queued.len(), 1);
-    c.client.wait_accepted(queued[0], WAIT).await.unwrap();
-    assert!(
-        t._broker
-            .log(second)
-            .await
-            .iter()
-            .any(|d| d.header.statement.sender_device == c.member.device)
-    );
-    c.close().await;
-    t.close().await;
-}
-
-#[tokio::test]
-async fn a_late_vote_for_an_earlier_request_counts_for_nothing_in_the_next_barrier() {
-    let clock = driven_clock();
-    let t = Team::on(common::Pki::new(clock.clone())).await;
-    t.start().await;
-    // B hears nothing, so the newcomer's first barrier runs out with B's vote for it unsent.
-    t.gate_b.hold();
-    let c = t.admit_unconfirmed(15003, &[]).await;
-    requested(&t, c.member.device).await;
-    a_has_applied_all(&t).await;
-    clock.advance(seconds(31));
-    let id = t
-        .send_control(&t.a, CONTROL, policy_change(0, SpeakingMode::Visible))
-        .await;
-    t.ac.wait_accepted(id, WAIT).await.unwrap();
-    policy_is(&t.a.endpoint, t.space, SpeakingMode::Visible, 1).await;
-    clock.advance(seconds(31));
-    // B hears it all and has its vote for the first request ready, held until its human
-    // confirms the larger audience. The newcomer asks again before that, and B applies the new
-    // request too.
-    t.gate_b.release();
-    let epoch = t.a.endpoint.space_info(t.space).await.unwrap().epoch;
-    eventually(&t.b.endpoint, || async {
-        t.b.endpoint.space_info(t.space).await.unwrap().epoch == epoch
-    })
-    .await;
-    assert_eq!(fixture::ask(&c.member).await.len(), 1);
-    quiet(&t).await;
-    t.settled().await;
-    // B's human confirms: its vote for the first request (the state before the change) goes
-    // out ahead of its vote for the second, and counts for nothing in the second barrier.
-    t.confirm_growth().await;
-    t.synchronized(&c).await;
-    policy_is(&c.member.endpoint, t.space, SpeakingMode::Visible, 1).await;
-    c.close().await;
-    t.close().await;
-}
-
-#[tokio::test]
-async fn a_member_who_left_before_the_request_is_not_waited_for() {
+async fn a_newcomer_report_of_a_state_the_members_do_not_hold_contradicts_the_space() {
     let t = Team::new().await;
     t.start().await;
-    let c = t.admit_without_asking(15003, &[]).await;
+    let c = t.admit_unconfirmed(15003, &[]).await;
     t.catch_up_and_confirm().await;
-    // B leaves before the newcomer asks: of the two who could have vouched for it, one is left.
-    let removed =
-        t.a.endpoint
-            .remove_device(t.space, t.b.device)
-            .await
-            .unwrap();
-    t.ac.wait_accepted(removed, WAIT).await.unwrap();
-    fixture::ask(&c.member).await;
-    eventually(&c.member.endpoint, || async {
-        c.member.endpoint.call_synchronized(t.space).await.unwrap()
+    let commit = t
+        ._broker
+        .log(t.space)
+        .await
+        .iter()
+        .rfind(|d| d.header.statement.op_class == rtk_types::OpClass::Membership)
+        .unwrap()
+        .annotation
+        .statement
+        .seq;
+    // The newcomer's own report, the state the members hold, contradicts nothing.
+    all_caught_up(&t, &[&c]).await;
+    for endpoint in [&t.a.endpoint, &t.b.endpoint] {
+        assert_eq!(
+            endpoint.space_info(t.space).await.unwrap().state,
+            rtk_sdk::SpaceState::Active
+        );
+    }
+    // A report of another state for the same admission is evidence that the newcomer was handed
+    // a state the group does not hold.
+    let body = rtk_codec::to_vec(&Held {
+        commit,
+        digest: [7; 32],
     })
-    .await;
-    c.close().await;
-    t.close().await;
-}
-
-#[tokio::test]
-async fn a_vote_when_no_barrier_is_open_is_void() {
-    let t = Team::new().await;
-    let c = t.admit_without_asking(15003, &[]).await;
-    // Nobody has asked, so nobody can have been asked for a state.
-    let vote = false_vote(c.member.device, rtk_types::Seq(1), None, 1);
-    t.raw_control(&t.a, &t.ac, SYNC, vote, Outcome::PolicyDenied)
+    .unwrap();
+    t.send_control(&c.member, HANDOFF, body).await;
+    for endpoint in [&t.a.endpoint, &t.b.endpoint] {
+        eventually(endpoint, || async {
+            endpoint.space_info(t.space).await.unwrap().state == rtk_sdk::SpaceState::Contradicted
+        })
         .await;
-    c.close().await;
-    t.close().await;
-}
-
-#[tokio::test]
-async fn a_device_that_was_removed_before_it_synchronized_is_no_longer_waited_for() {
-    let t = Team::new().await;
-    let c = t.admit_unconfirmed(15003, &[]).await;
-    let removed =
-        t.a.endpoint
-            .remove_device(t.space, c.member.device)
-            .await
-            .unwrap();
-    t.ac.wait_accepted(removed, WAIT).await.unwrap();
-    // The next device is vouched for with a state that no longer lists the removed one.
-    let d = t.admit(15004, &[]).await;
-    assert!(d.member.endpoint.call_synchronized(t.space).await.unwrap());
-    d.close().await;
-    c.close().await;
-    t.close().await;
-}
-
-#[tokio::test]
-async fn only_principals_who_were_in_the_space_at_the_admission_can_vouch_for_a_device() {
-    let clock = driven_clock();
-    let t = Team::on(common::Pki::new(clock.clone())).await;
-    t.start().await;
-    let c = t.admit_unconfirmed(15003, &[]).await;
-    // D is admitted after C; its own admission ends C's barrier, and it is vouched for by A and B.
-    let d = t.admit(15004, &[&c]).await;
-    assert!(!c.member.endpoint.call_synchronized(t.space).await.unwrap());
-    // C's human confirms the larger audience, so that C can speak again.
-    t.confirm_growth_of(&c.member).await;
-    // C asks again while A hears nothing. B, who was there before C, vouches genuinely; A and D
-    // vouch for the same false state. D was not in the space when C was admitted, so its word is
-    // not counted, and two matching votes never come.
-    t.gate.hold();
-    clock.advance(seconds(11));
-    assert_eq!(fixture::ask(&c.member).await.len(), 1);
-    let request = tokio::time::timeout(WAIT, async {
-        loop {
-            if let Some(seq) = t.sequenced_by(c.member.device).await.get(1).copied() {
-                return seq;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("C asked again");
-    let everyone: std::collections::BTreeSet<_> = [
-        t.a.principal,
-        t.b.principal,
-        c.member.principal,
-        d.member.principal,
-    ]
-    .into();
-    let vote = false_vote(c.member.device, request, None, 9);
-    t.send_control_to(&t.a, SYNC, vote.clone(), everyone.clone())
-        .await;
-    t.send_control_to(&d.member, SYNC, vote, everyone).await;
-    t.gate.release();
-    quiet(&t).await;
-    t.settled().await;
-    assert!(!c.member.endpoint.call_synchronized(t.space).await.unwrap());
-    d.close().await;
+    }
     c.close().await;
     t.close().await;
 }
@@ -2215,4 +1400,159 @@ fn call_policy_control_has_a_pinned_canonical_layout() {
     assert_eq!(rtk_codec::to_vec(&command).unwrap(), bytes);
     let decoded: CallCommand = rtk_codec::from_slice(bytes).unwrap();
     assert_eq!(rtk_codec::to_vec(&decoded).unwrap(), bytes);
+}
+
+// ---- Round-3 conformance probes (R3-1, R3-2) ----
+
+/// Every endpoint in `endpoints` has applied everything sequenced so far.
+async fn caught_up(t: &Team, endpoints: &[&rtk_sdk::Endpoint]) {
+    let tip = quiet(t).await;
+    for endpoint in endpoints {
+        eventually(endpoint, || async {
+            endpoint.space_info(t.space).await.unwrap().cursor >= tip
+        })
+        .await;
+    }
+}
+/// The newcomer and `holder` hold the same speaking policy.
+async fn same_policy(
+    holder: &rtk_sdk::Endpoint,
+    newcomer: &rtk_sdk::Endpoint,
+    space: rtk_types::SpaceId,
+) {
+    let held = holder.call_speaking_policy(space).await.unwrap();
+    let taken = newcomer.call_speaking_policy(space).await.unwrap();
+    assert_eq!(
+        (taken.mode, taken.generation),
+        (held.mode, held.generation),
+        "the newcomer holds the policy the existing member holds"
+    );
+}
+
+#[tokio::test]
+async fn a_newcomer_takes_the_state_when_its_committer_is_absent_and_one_other_holder_remains() {
+    let t = Team::new().await;
+    let message = t.start().await;
+    t.rights(t.b.principal, false, true).await;
+    t.command(&t.b, &t.bc, t.join_command(&t.b, message).await)
+        .await;
+    let c = t.admit_unconfirmed(15003, &[]).await;
+    // A, which committed the Add, hears nothing from here on; B is the only other holder.
+    t.gate.hold();
+    t.catch_up_and_confirm().await;
+    holds(&c.member.endpoint, message).await;
+    agree(&[&t.b.endpoint, &c.member.endpoint], message).await;
+    t.gate.release();
+    c.close().await;
+    t.close().await;
+}
+
+#[tokio::test]
+async fn one_eligible_principal_sequencing_a_false_state_does_not_fork_the_newcomer() {
+    let t = Team::new().await;
+    let message = t.start().await;
+    // B leaves: A is the only principal that could vouch for the newcomer.
+    let removed =
+        t.a.endpoint
+            .remove_device(t.space, t.b.device)
+            .await
+            .unwrap();
+    t.ac.wait_accepted(removed, WAIT).await.unwrap();
+    let c = t.admit_unconfirmed(15003, &[]).await;
+    // A hears nothing for now, so its genuine word cannot come first.
+    t.gate.hold();
+    // A false state from A's device: no call, visible speaking at generation 9.
+    let everyone = [t.a.principal, c.member.principal].into();
+    let vote = false_vote(c.member.device, rtk_types::Seq(1), None, 9);
+    let before = t.tip().await;
+    t.send_control_to(&t.a, SYNC, vote, everyone).await;
+    sequenced_after(&t, t.a.device, before, 1).await;
+    t.gate.release();
+    caught_up(&t, &[&t.a.endpoint, &c.member.endpoint]).await;
+    same_policy(&t.a.endpoint, &c.member.endpoint, t.space).await;
+    holds(&c.member.endpoint, message).await;
+    agree(&[&t.a.endpoint, &c.member.endpoint], message).await;
+    c.close().await;
+    t.close().await;
+}
+
+#[tokio::test]
+async fn two_colluding_principals_without_call_rights_do_not_fork_the_newcomer() {
+    let t = Team::new().await;
+    let d = t.admit(15004, &[]).await;
+    let message = t.start().await;
+    for endpoint in [&t.b.endpoint, &d.member.endpoint] {
+        holds(endpoint, message).await;
+    }
+    let c = t.admit_unconfirmed(15003, &[&d]).await;
+    t.catch_up_and_confirm().await;
+    let epoch = t.a.endpoint.space_info(t.space).await.unwrap().epoch;
+    eventually(&d.member.endpoint, || async {
+        d.member.endpoint.space_info(t.space).await.unwrap().epoch == epoch
+    })
+    .await;
+    t.confirm_growth_of(&d.member).await;
+    // Nobody hears anything for now, so the two false words come first.
+    t.gate.hold();
+    t.gate_b.hold();
+    d.gate.hold();
+    // B and D, neither holding call:start, call:join or space:admin, send the same invented
+    // call: another ID, visible speaking.
+    let everyone: std::collections::BTreeSet<_> = [
+        t.a.principal,
+        t.b.principal,
+        d.member.principal,
+        c.member.principal,
+    ]
+    .into();
+    let roster: Vec<_> =
+        t.a.endpoint
+            .call_session(message)
+            .await
+            .unwrap()
+            .call
+            .roster()
+            .iter()
+            .copied()
+            .collect();
+    let before = t.tip().await;
+    for member in [&t.b, &d.member] {
+        let mut call = forged_call(t.space, epoch, &roster, message, t.thread);
+        call.call
+            .set_speaking_mode(
+                rtk_calls::machine::Authority {
+                    device: roster[0],
+                    start: true,
+                    join: true,
+                    administer: true,
+                },
+                SpeakingMode::Visible,
+            )
+            .unwrap();
+        let vote = false_vote(c.member.device, rtk_types::Seq(1), Some(call), 9);
+        t.send_control_to(member, SYNC, vote, everyone.clone())
+            .await;
+    }
+    for member in [&t.b, &d.member] {
+        sequenced_after(&t, member.device, before, 1).await;
+    }
+    t.gate.release();
+    t.gate_b.release();
+    d.gate.release();
+    caught_up(
+        &t,
+        &[
+            &t.a.endpoint,
+            &t.b.endpoint,
+            &d.member.endpoint,
+            &c.member.endpoint,
+        ],
+    )
+    .await;
+    holds(&c.member.endpoint, message).await;
+    same_policy(&t.a.endpoint, &c.member.endpoint, t.space).await;
+    agree(&[&t.a.endpoint, &c.member.endpoint], message).await;
+    d.close().await;
+    c.close().await;
+    t.close().await;
 }

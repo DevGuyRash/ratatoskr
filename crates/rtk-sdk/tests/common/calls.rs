@@ -110,13 +110,6 @@ impl Team {
     /// admitted before it) and admit it through the ordinary invite / commit / welcome flow,
     /// which commits a new MLS epoch. Nothing waits for the other members to react.
     pub async fn admit_unconfirmed(&self, seed: u64, earlier: &[&Guest]) -> Guest {
-        let guest = self.admit_without_asking(seed, earlier).await;
-        ask(&guest.member).await;
-        guest
-    }
-    /// The same, but the newcomer has not asked the members for the call state: whatever drives
-    /// the device (the call driver of a daemon) has to.
-    pub async fn admit_without_asking(&self, seed: u64, earlier: &[&Guest]) -> Guest {
         let member = Member::enroll(&self.pki, seed, PrincipalKind::Human).await;
         introduce(&self.a, &member).await;
         introduce(&self.b, &member).await;
@@ -162,7 +155,7 @@ impl Team {
             .seq
     }
     /// The same, then the other existing member applies the commit and its human confirms the
-    /// larger audience (§4.3), after which its answers reach the newcomer; returns once the
+    /// larger audience (§4.3), after which its controls reach the newcomer; returns once the
     /// newcomer holds the space's call state.
     pub async fn admit(&self, seed: u64, earlier: &[&Guest]) -> Guest {
         let guest = self.admit_unconfirmed(seed, earlier).await;
@@ -179,8 +172,8 @@ impl Team {
         .await;
         self.confirm_growth().await;
     }
-    /// Wait until the newcomer holds the call state, and the members have closed the
-    /// synchronization that gave it.
+    /// Wait until the newcomer holds the call state, and the members have applied everything
+    /// sequenced so far.
     pub async fn synchronized(&self, guest: &Guest) {
         eventually(&guest.member.endpoint, || async {
             guest
@@ -274,7 +267,6 @@ impl Team {
             .await
             .unwrap();
         join(&pki, &a, &ac, &b, space).await;
-        ask(&b).await;
         let thread = a.endpoint.space_info(space).await.unwrap().main_thread;
         let team = Self {
             pki,
@@ -314,7 +306,7 @@ impl Team {
             team.b.endpoint.space_info(team.space).await.unwrap().cursor >= seq
         })
         .await;
-        // B was admitted too: it holds the space's call state once A has vouched for it.
+        // B was admitted too: it holds the space's call state from its Welcome.
         eventually(&team.b.endpoint, || async {
             team.b.endpoint.call_synchronized(team.space).await.unwrap()
         })
@@ -523,12 +515,6 @@ impl Team {
         stop(self.ac).await;
         stop(self.bc).await;
     }
-}
-
-/// What the call driver of a daemon does: a device admitted into a space asks the members for
-/// the space's call state.
-pub async fn ask(member: &Member) -> Vec<rtk_sdk::OutboxId> {
-    member.endpoint.request_call_states().await.unwrap()
 }
 
 async fn stop(mut client: std::sync::Arc<BrokerClient>) {

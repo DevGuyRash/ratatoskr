@@ -199,37 +199,41 @@ pub(crate) fn commit_applied(
     tx.delete(crate::store::LABEL_INPUT_CACHE, space.as_bytes())
 }
 
-/// A sequenced membership commit: the synchronization bookkeeping follows it at the same point
-/// of the order everywhere (see [`sync`]).
+/// A sequenced membership commit, applied with its effect on the call: each added device is
+/// expected to report the state as it stands now (see [`sync`]).
 pub(crate) fn membership_changed(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     commit: Seq,
-    at: Timestamp,
     adds: &[DeviceId],
     removes: &[DeviceId],
 ) -> Result<()> {
-    sync::commit(ctx, space, commit, at, adds, removes)
+    sync::commit(ctx, space, commit, adds, removes)
 }
 
-/// This device was admitted into `space` by the Welcome for the commit at `commit`: it holds no
-/// call state yet.
-pub(crate) fn admitted(ctx: &mut Ctx<'_>, space: SpaceId, commit: Seq) -> Result<()> {
-    sync::admitted(ctx, space, commit)
+/// The signed state this committer puts in the Welcome of the device its Add at `commit`
+/// admitted.
+pub(crate) fn handoff(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    commit: Seq,
+) -> Result<rtk_proto::Signed<crate::space::CallHandoff>> {
+    sync::handoff(ctx, space, commit)
 }
 
-/// A sequenced authority change at `seq`: it ends a synchronization in force at every member
-/// (see [`sync`]), whatever it does to the call.
-pub(crate) fn authority_changed(
+/// This device was admitted into `space` by the Welcome for the commit at `commit`: it takes
+/// the state `handoff` carries, signed by the committer's device key `committer`.
+pub(crate) fn admitted(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
-    seq: Seq,
-    at: Timestamp,
+    commit: Seq,
+    handoff: Option<&rtk_proto::Signed<crate::space::CallHandoff>>,
+    committer: &rtk_crypto::VerifyingKey,
 ) -> Result<()> {
-    sync::authority_changed(ctx, space, seq, at)
+    sync::admitted(ctx, space, commit, handoff, committer)
 }
 
-/// A sealed synchronization message, sequenced.
+/// A newcomer's report of the state it took, sequenced.
 pub(crate) fn receive_sync(
     ctx: &mut Ctx<'_>,
     annotation: &rtk_proto::SignedAnnotation,
@@ -302,9 +306,6 @@ pub(crate) fn receive(
         if header.statement.audience != rtk_proto::Audience::Principals(roster) {
             return Err(Outcome::PolicyDenied.into());
         }
-        // A device that holds no call yet, or a synchronization in progress, makes every
-        // member refuse the control alike.
-        sync::refuse(ctx, message.space, message.seq, at)?;
         apply(ctx, message, thread, sender, device, command, at)
     })();
     ctx.now = local_now;
@@ -778,11 +779,7 @@ impl Endpoint {
         command: CallCommand,
     ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
-            // This device holding no call yet, or a synchronization in progress, would void
-            // the control at every member once it is sequenced: say so now instead.
             ready(ctx, space)?;
-            let cursor = space::load(ctx.tx, space)?.cursor;
-            sync::preview(ctx, space, cursor)?;
             ctx.tx.raw().execute_batch("SAVEPOINT call_preview")?;
             let preview = apply(
                 ctx,
@@ -815,23 +812,9 @@ impl Endpoint {
         .await
     }
 
-    /// Ask the members for the call state of every space this device waits in, where its last
-    /// request has had its time (a device admitted into a space starts without the space's call
-    /// and speaking policy, and learns them from the members, never from one alone). The
-    /// members that hold the state answer; this device holds it once two of those who were in
-    /// the space at its admission agree (one, where only one was), and until then every call
-    /// operation answers `policy-input-stale`. Returns the requests queued, if any were due.
-    pub async fn request_call_states(&self) -> Result<Vec<OutboxId>> {
-        let queued = self.run(sync::ask_all).await?;
-        if !queued.is_empty() {
-            self.notify();
-        }
-        Ok(queued)
-    }
-
-    /// Whether this device holds the space's call state. A device admitted into a space starts
-    /// without it and gets it from the members' synchronization; until then every call
-    /// operation answers `policy-input-stale`.
+    /// Whether this device holds the space's call state. A device admitted into a space takes it
+    /// from its Welcome; one whose committer's build has no calls holds none, and every call
+    /// operation there answers `policy-input-stale`.
     pub async fn call_synchronized(&self, space: SpaceId) -> Result<bool> {
         self.run(move |ctx| {
             readable(ctx, space)?;
