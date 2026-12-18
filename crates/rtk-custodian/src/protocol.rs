@@ -88,8 +88,8 @@ impl GenerateSpec {
 }
 
 /// Credential text that crosses the creator channel to the custodian, such as an authorization
-/// code or a PKCE verifier: zeroized when dropped and never shown by `Debug`. It is serialized
-/// only to reach the custodian over its authenticated channel.
+/// code or a PKCE verifier: zeroized when dropped, never shown by `Debug`, and serialized only
+/// as a field of an ingest call (see `secret_text`).
 #[derive(Clone, PartialEq, Eq)]
 pub struct SecretText(zeroize::Zeroizing<String>);
 impl SecretText {
@@ -113,19 +113,37 @@ impl std::fmt::Debug for SecretText {
         f.write_str("SecretText(..)")
     }
 }
-impl Serialize for SecretText {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.0)
+/// The one serialized form of a [`SecretText`]: a field of an ingest call, which crosses only
+/// the creator channel to the custodian, whose receiver holds each frame in zeroizing memory.
+/// The type itself is not `Serialize`, so nothing else can embed it in a serialized value.
+mod secret_text {
+    use super::SecretText;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(text: &SecretText, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(text.expose())
     }
-}
-impl<'de> Deserialize<'de> for SecretText {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        String::deserialize(deserializer).map(Self::from)
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<SecretText, D::Error> {
+        String::deserialize(deserializer).map(SecretText::from)
+    }
+    pub mod option {
+        use super::SecretText;
+        use serde::{Deserialize, Deserializer, Serializer};
+
+        pub fn serialize<S: Serializer>(
+            text: &Option<SecretText>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            match text {
+                Some(text) => serializer.serialize_some(text.expose()),
+                None => serializer.serialize_none(),
+            }
+        }
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<SecretText>, D::Error> {
+            Option::<String>::deserialize(deserializer).map(|text| text.map(SecretText::from))
+        }
     }
 }
 
@@ -138,10 +156,12 @@ pub struct ExchangeSpec {
     /// The OAuth client identifier.
     pub client_id: String,
     /// An authorization code obtained by the creator's browser (single-use).
+    #[serde(with = "secret_text")]
     pub code: SecretText,
     /// The redirect URI the code was issued for.
     pub redirect_uri: String,
     /// The PKCE code verifier, if the code was issued with a challenge.
+    #[serde(with = "secret_text::option")]
     pub code_verifier: Option<SecretText>,
     /// For a twin (MRA-2): the twin's own request and a second code from the same account and
     /// scope; the custodian mints both and arms twin gating.
@@ -158,8 +178,10 @@ pub struct TwinExchange {
     /// The twin secret's metadata and policy.
     pub request: IngestRequest,
     /// The second authorization code.
+    #[serde(with = "secret_text")]
     pub code: SecretText,
     /// Its PKCE verifier.
+    #[serde(with = "secret_text::option")]
     pub code_verifier: Option<SecretText>,
 }
 
