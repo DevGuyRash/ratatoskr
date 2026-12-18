@@ -157,6 +157,10 @@ impl Daemon {
     pub async fn start() -> Self {
         Self::resume(tempfile::tempdir().unwrap()).await
     }
+    /// The `rtkd` executable this daemon runs.
+    pub fn executable(&self) -> &std::path::Path {
+        &self.executable
+    }
     /// PRD §15.4: inject failures into the real daemon, including before readiness.
     pub async fn start_with_failpoints(spec: &str) -> Self {
         let executable = binary("rtkd", "rtkd").await;

@@ -1,5 +1,6 @@
 //! Direct creator-to-custodian HTTP ingestion (§17.5). This listener exists only in the
 //! custodian child. The endpoint and its HTTP server never proxy or buffer this request body.
+use crate::custody::{Restores, StagedCodes};
 use crate::{Error, Result};
 use axum::{
     Router,
@@ -44,6 +45,8 @@ struct Shared {
     tokens: TokenRegistry,
     principal: PrincipalId,
     plans: Mutex<BTreeMap<RequestId, HttpImport>>,
+    codes: StagedCodes,
+    restores: Restores,
     stop: CancellationToken,
 }
 pub(crate) struct HttpIngest {
@@ -51,12 +54,15 @@ pub(crate) struct HttpIngest {
     shared: Arc<Shared>,
 }
 impl HttpIngest {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn bind(
         socket: &FsPath,
         uid: u32,
         tokens: TokenRegistry,
         principal: PrincipalId,
         custodian: Custodian,
+        codes: StagedCodes,
+        restores: Restores,
         stop: CancellationToken,
     ) -> Result<Self> {
         Ok(Self {
@@ -66,6 +72,8 @@ impl HttpIngest {
                 tokens,
                 principal,
                 plans: Mutex::new(BTreeMap::new()),
+                codes,
+                restores,
                 stop,
             }),
         })
@@ -75,6 +83,8 @@ impl HttpIngest {
         let router = Router::new()
             .route("/v1/imports", post(prepare))
             .route("/v1/imports/{request}", put(upload))
+            .route("/v1/restores", post(stage_restore))
+            .route("/v1/restores/{request}", put(restore))
             .with_state(self.shared.clone());
         let expires = tokio::time::sleep(lease);
         tokio::pin!(expires);
@@ -143,10 +153,13 @@ async fn prepare(State(shared): State<Arc<Shared>>, request: Request) -> Respons
     if import.creator.principal != shared.principal {
         return refused(Outcome::PolicyDenied);
     }
-    if import.request.origin != rtk_proto::IngestOrigin::Import
-        || import.request.value_len == 0
-        || import.request.value_len > rtk_custodian::serve::MAX_VALUE_BYTES
-    {
+    // An import uploads its value; an exchange, its authorization code (§7.11 "exchange").
+    let limit = match import.request.origin {
+        rtk_proto::IngestOrigin::Import => rtk_custodian::serve::MAX_VALUE_BYTES,
+        rtk_proto::IngestOrigin::Exchange => crate::custody::MAX_CODE_BYTES as u64,
+        _ => return refused(Outcome::Malformed),
+    };
+    if import.request.value_len == 0 || import.request.value_len > limit {
         return refused(Outcome::Malformed);
     }
     let mut plans = shared.plans.lock().await;
@@ -183,6 +196,10 @@ async fn upload(
         Ok(value) => value,
         Err(error) => return refused(error.outcome()),
     };
+    if import.request.origin == rtk_proto::IngestOrigin::Exchange {
+        // The code waits in custody for the activation that journals and performs the exchange.
+        return answer(shared.codes.stage(&import.request, value).await);
+    }
     // Only this custodian task has value bytes. put applies the existing signed policy,
     // registration, custody floor and independent activation rules without a second evaluator.
     answer(
@@ -191,6 +208,44 @@ async fn upload(
             .put(&import.creator, import.request, value)
             .await,
     )
+}
+/// Stage a custody backup for a restore (§7.9, §7.11 "Backups"): only ciphertext arrives here,
+/// and only into a custodian that holds no secret.
+async fn stage_restore(State(shared): State<Arc<Shared>>, request: Request) -> Response {
+    if !authorized(&shared, &request) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Ok(bytes) =
+        axum::body::to_bytes(request.into_body(), rtk_custodian::protocol::MAX_CALL_BYTES).await
+    else {
+        return refused(Outcome::Malformed);
+    };
+    let Ok(backup) = serde_json::from_slice::<rtk_proto::CustodyBackup>(&bytes) else {
+        return refused(Outcome::Malformed);
+    };
+    match shared.restores.stage(backup).await {
+        Ok(id) => json(HttpImportPlan { request: id }),
+        Err(outcome) => refused(outcome),
+    }
+}
+/// Open a staged custody backup with the recovery seed the CLI streams here, never through the
+/// endpoint; the custodian then restarts and adopts it.
+async fn restore(
+    State(shared): State<Arc<Shared>>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Response {
+    if !authorized(&shared, &request) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Ok(id) = id.parse::<RequestId>() else {
+        return refused(Outcome::Malformed);
+    };
+    let seed = match value_body(request.into_body(), 32).await {
+        Ok(seed) => seed,
+        Err(error) => return refused(error.outcome()),
+    };
+    answer(shared.restores.open(&shared.custodian, id, seed).await)
 }
 async fn value_body(body: Body, expected: usize) -> Result<Zeroizing<Vec<u8>>> {
     let mut value = Zeroizing::new(Vec::with_capacity(expected));

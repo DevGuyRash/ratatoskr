@@ -93,6 +93,8 @@ mod implementation {
         time::Duration,
     };
     const WAIT: Duration = Duration::from_secs(30);
+    /// The mount destination of a secret's veiled uses (`--secret VAR=<handle>@veiled`).
+    const VEILED: &str = "veiled";
     /// Reservations one use makes before it gives up on a contended spend register.
     const RESERVE_ROUNDS: usize = 8;
 
@@ -117,6 +119,13 @@ mod implementation {
         attestation: Vec<u8>,
         parameters: BTreeMap<String, Parameter>,
         enforcement: EnforcementClass,
+        /// The run's monetary ledger, for a provider adapter's calls (§14.3).
+        budget: Option<rtk_delivery::BudgetId>,
+    }
+    /// A provider call's reservation: the ledger and the durable reservation of its maximum.
+    struct ProviderBudget {
+        ledger: rtk_delivery::BudgetId,
+        reservation: rtk_delivery::Reservation,
     }
     impl Binding {
         /// The mounted clause a request names.
@@ -142,6 +151,7 @@ mod implementation {
             use_name: &str,
             typed: Option<&BTreeMap<String, Parameter>>,
             content_digest: Option<[u8; 32]>,
+            model_reservation: Option<rtk_custodian::ModelReservation>,
         ) -> Result<UseCall> {
             let clause = self.clause(use_name)?;
             let state = self
@@ -154,6 +164,13 @@ mod implementation {
             let mut parameters = typed.unwrap_or(&self.parameters).clone();
             if let Some(digest) = &content_digest {
                 parameters.insert("content_sha256".to_owned(), Parameter::Text(hex(digest)));
+            }
+            // A provider call names the reservation its maximum is held under (§14.3).
+            if let Some(reservation) = &model_reservation {
+                parameters.insert(
+                    "reservation_sha256".to_owned(),
+                    Parameter::Text(reservation.digest().map_err(domain)?),
+                );
             }
             let passport = Signed::sign(
                 UseRequest {
@@ -181,7 +198,7 @@ mod implementation {
                 passport,
                 token,
                 facts: GateFacts {
-                    model_reservation: None,
+                    model_reservation,
                     caller_is_agent: state.caller_is_agent,
                     enforcement: self.enforcement,
                     authority_allowed: state.authority_allowed,
@@ -200,6 +217,77 @@ mod implementation {
                 content: None,
                 register: None,
             })
+        }
+        /// §14.3: a provider adapter's call is admitted only after its defensible maximum is
+        /// reserved against the run's ledger: every input token the conversation can hold, and
+        /// the output the provider's own limit is set to.
+        async fn provider_budget(
+            &self,
+            system: &ProxyEffect<'_>,
+            request: RequestId,
+        ) -> Result<Option<ProviderBudget>> {
+            let clause = self.clause(&system.use_name)?;
+            let UseForm::Bound {
+                adapter, operation, ..
+            } = &clause.form
+            else {
+                return Ok(None);
+            };
+            let Some(operation) = rtk_custodian::adapter::built(adapter)
+                .and_then(|manifest| manifest.operation(operation).ok())
+            else {
+                return Ok(None);
+            };
+            if !operation
+                .params
+                .iter()
+                .any(|param| param.name == "reservation_sha256")
+            {
+                return Ok(None);
+            }
+            let ledger = self.budget.ok_or_else(|| {
+                Error::refused(
+                    Outcome::BudgetDenied,
+                    "a provider call reserves against the run's budget ledger",
+                )
+            })?;
+            let max_output = match system
+                .parameters
+                .as_ref()
+                .and_then(|parameters| parameters.get("max_tokens"))
+            {
+                Some(Parameter::Integer(tokens)) if *tokens > 0 => *tokens as u64,
+                _ => return Err(Error::malformed("a provider call names its output limit")),
+            };
+            self.endpoint
+                .monetary_budget(rtk_delivery::BudgetCommand::Reserve {
+                    ledger,
+                    space: self.record.space,
+                    request,
+                    input: rtk_delivery::CostInput {
+                        // A token is at least one byte of the conversation.
+                        max_input: operation.content_max,
+                        max_output: Some(max_output),
+                        provider_output_cap: true,
+                        // A provider call declares no tool or side effect beyond itself.
+                        tool_cost: Some(0),
+                    },
+                })
+                .await
+                .map_err(|error| Error::refused(error.outcome(), "provider budget reservation"))?;
+            let reservation = self
+                .endpoint
+                .model_cost_binding(ledger, request)
+                .await
+                .map_err(domain)?
+                .reservation
+                .ok_or_else(|| {
+                    Error::refused(Outcome::BudgetUnboundable, "provider call maximum")
+                })?;
+            Ok(Some(ProviderBudget {
+                ledger,
+                reservation,
+            }))
         }
         async fn ledger(
             &self,
@@ -426,6 +514,8 @@ mod implementation {
         decided: AtomicBool,
         /// Why the gate refused a use it never sent: the typed outcome and its reason.
         refused: Mutex<Option<(Outcome, &'static str)>>,
+        /// A provider call's reservation, made once its request is sequenced.
+        provider: Mutex<Option<ProviderBudget>>,
     }
     impl ExternalSystem for ProxyEffect<'_> {
         fn declaration(&self) -> ExternalDeclaration {
@@ -446,6 +536,62 @@ mod implementation {
             {
                 return CallResult::NotSent;
             }
+            // A provider call carries its reservation, bound to this attempt's external key
+            // and the conversation's digest, and is marked started before the custodian may
+            // call the provider (§14.3).
+            let provider = self
+                .provider
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .map(|budget| (budget.ledger, budget.reservation.clone()));
+            let model_reservation = match &provider {
+                Some((ledger, reservation)) => {
+                    let model = self
+                        .content_digest
+                        .ok_or_else(|| Error::malformed("a provider call names its conversation"))
+                        .and_then(|digest| {
+                            rtk_custodian::ModelReservation::from_reserved(
+                                reservation,
+                                permit.ext_key,
+                                digest,
+                            )
+                            .map_err(domain)
+                        });
+                    match model {
+                        Ok(model) => Some((*ledger, model)),
+                        Err(error) => return self.not_sent(error).await,
+                    }
+                }
+                None => None,
+            };
+            // A provider call is marked started only just before the custodian may call the
+            // provider; every way out settles it (§14.3, spec 12 §4.3).
+            let (result, answer, started) = self.send_use(permit, model_reservation).await;
+            if let Some((ledger, _)) = provider {
+                self.settle(ledger, permit.request, started, answer.as_ref())
+                    .await;
+            }
+            result
+        }
+        async fn lookup(&self, _: &EffectPermit) -> LookupAnswer {
+            LookupAnswer::Unknown
+        }
+    }
+    impl ProxyEffect<'_> {
+        /// Ask the custodian to perform the use and publish its use ledger. Returns the effect's
+        /// result and the custodian's answer, when one arrived.
+        /// Whether a provider call was marked started comes back too: until then, the provider
+        /// cannot have been called.
+        async fn send_use(
+            &self,
+            permit: &EffectPermit,
+            model_reservation: Option<(rtk_delivery::BudgetId, rtk_custodian::ModelReservation)>,
+        ) -> (CallResult, Option<UseAnswer>, bool) {
+            let (ledger, model_reservation) = match model_reservation {
+                Some((ledger, model)) => (Some(ledger), Some(model)),
+                None => (None, None),
+            };
             let call = match self
                 .binding
                 .call(
@@ -454,11 +600,12 @@ mod implementation {
                     &self.use_name,
                     self.parameters.as_ref(),
                     self.content_digest,
+                    model_reservation,
                 )
                 .await
             {
                 Ok(call) => call,
-                Err(error) => return self.not_sent(error).await,
+                Err(error) => return (self.not_sent(error).await, None, false),
             };
             // A sequenced use wins its slot before the tool's pending request gets its one
             // decision: the custodian's use, or this refusal.
@@ -466,46 +613,122 @@ mod implementation {
             {
                 match self.binding.reserve(&call, &self.proxy, self.client).await {
                     Ok(None) => {}
-                    Ok(Some(answer)) => return self.refused_use(answer).await,
-                    Err(error) => return self.not_sent(error).await,
+                    Ok(Some(answer)) => {
+                        let refusal = answer.clone();
+                        return (self.refused_use(answer).await, Some(refusal), false);
+                    }
+                    Err(error) => return (self.not_sent(error).await, None, false),
                 }
             }
+            if let Some(ledger) = ledger
+                && let Err(error) = self
+                    .binding
+                    .endpoint
+                    .begin_provider_usage(ledger, permit.request)
+                    .await
+            {
+                return (self.not_sent(domain(error)).await, None, false);
+            }
+            let started = ledger.is_some();
             self.decided.store(true, Ordering::SeqCst);
-            let reply = self.proxy.authorize(call).await;
-            let answer = match reply {
+            let answer = match self.proxy.authorize(call).await {
                 Ok(answer) => answer,
+                // The custodian's reply was lost: whether it reached the provider is unknown.
                 Err(_) => {
-                    return CallResult::Ambiguous(ExternalResponse {
-                        status: None,
-                        body: Vec::new(),
-                    });
+                    return (
+                        CallResult::Ambiguous(ExternalResponse {
+                            status: None,
+                            body: Vec::new(),
+                        }),
+                        None,
+                        started,
+                    );
                 }
             };
             if let Some(ledger) = answer.ledger.clone()
                 && self.binding.ledger(ledger, self.client).await.is_err()
             {
-                return CallResult::Ambiguous(ExternalResponse {
-                    status: None,
-                    body: Vec::new(),
-                });
+                return (
+                    CallResult::Ambiguous(ExternalResponse {
+                        status: None,
+                        body: Vec::new(),
+                    }),
+                    Some(answer),
+                    started,
+                );
             }
             let response = ExternalResponse {
                 status: None,
                 body: rtk_codec::to_vec(&answer).unwrap_or_default(),
             };
-            match answer.result {
+            let result = match answer.result {
                 UseResult::Done { .. } => CallResult::Done(response),
                 UseResult::Refused(Outcome::OutcomeUnknown { .. } | Outcome::TimedOut) => {
                     CallResult::Ambiguous(response)
                 }
                 _ => CallResult::Refused(response),
+            };
+            (result, Some(answer), started)
+        }
+        /// Settle a provider call's reservation (§14.3, spec 12 §4.3). A call never marked
+        /// started cannot have reached the provider: it is cancelled, which releases the
+        /// reservation. A started call settles on the provider's usage as the custodian received
+        /// it over its authenticated channel, or on none when the custodian states it refused the
+        /// use at admission, with nothing sent for it.
+        /// Anything else, a lost answer or a failure after admission, is held at the reserved
+        /// maximum, disputed until usage reports reconcile it. Settlement does not wait on the
+        /// use ledger's publication.
+        async fn settle(
+            &self,
+            ledger: rtk_delivery::BudgetId,
+            request: RequestId,
+            started: bool,
+            answer: Option<&UseAnswer>,
+        ) {
+            let endpoint = &self.binding.endpoint;
+            if !started {
+                cancel_unstarted(endpoint, ledger, request).await;
+                return;
+            }
+            let usage = match answer {
+                Some(UseAnswer {
+                    result: UseResult::Done { output, .. },
+                    ..
+                }) => serde_json::from_slice::<serde_json::Value>(output)
+                    .ok()
+                    .and_then(|usage| {
+                        Some((
+                            usage["input_tokens"].as_u64()?,
+                            usage["output_tokens"].as_u64()?,
+                        ))
+                    }),
+                // The custodian states that it refused at admission and sent nothing (spec 12
+                // §4.3): no provider work was accepted. Every other refusal, a failure after
+                // the call included, is ambiguous and held at the maximum (spec 12 §6, 15–16).
+                Some(UseAnswer {
+                    result: UseResult::Refused(_),
+                    before_call: true,
+                    ..
+                }) => Some((0, 0)),
+                _ => None,
+            };
+            let settled = match usage {
+                Some((input, output)) => endpoint
+                    .settle_provider_usage(ledger, request, input, output)
+                    .await
+                    .map(|_| ()),
+                None => Err(rtk_sdk::SdkError::Outcome(Outcome::OutcomeUnknown {
+                    reason: None,
+                })),
+            };
+            if settled.is_err()
+                && let Err(error) = endpoint
+                    .monetary_budget(rtk_delivery::BudgetCommand::Ambiguous { ledger, request })
+                    .await
+            {
+                tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "provider reservation stays reserved until recovery settles it");
             }
         }
-        async fn lookup(&self, _: &EffectPermit) -> LookupAnswer {
-            LookupAnswer::Unknown
-        }
-    }
-    impl ProxyEffect<'_> {
         /// The gate refuses a use it never sent; the run reports this typed outcome.
         async fn not_sent(&self, error: Error) -> CallResult {
             self.decided.store(true, Ordering::SeqCst);
@@ -581,6 +804,7 @@ mod implementation {
             client,
             decided: AtomicBool::new(false),
             refused: Mutex::new(None),
+            provider: Mutex::new(None),
         };
         let result = Box::pin(perform_request(binding, &system, arguments, client)).await;
         if let Err(error) = &result
@@ -613,6 +837,7 @@ mod implementation {
                     &request.use_name,
                     request.parameters.as_ref(),
                     request.content_digest,
+                    None,
                 )
                 .await?;
             let answer = match binding.record.policy.budget.mode {
@@ -715,12 +940,33 @@ mod implementation {
             .wait_accepted(outbox, WAIT)
             .await
             .map_err(|error| Error::refused(error.outcome(), "secret effect request acceptance"))?;
+        if let Some(budget) = binding.provider_budget(system, id).await? {
+            *system
+                .provider
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(budget);
+        }
         let runner = EffectRunner::new(binding.endpoint.clone());
-        runner
+        let claimed = runner
             .claim(client, binding.record.space, id, rtk_types::Generation(1))
-            .await
-            .map_err(|error| Error::refused(error.outcome(), "secret effect claim"))?;
-        let outcome = match Box::pin(runner.run(client, binding.record.space, id, system)).await {
+            .await;
+        let ran = match claimed {
+            Ok(_) => Box::pin(runner.run(client, binding.record.space, id, system))
+                .await
+                .map_err(|error| Error::refused(error.outcome(), "secret effect runner")),
+            Err(error) => Err(Error::refused(error.outcome(), "secret effect claim")),
+        };
+        // A reservation the call never reached is released; a settled one stays as it is.
+        let provider = system
+            .provider
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|budget| budget.ledger);
+        if let Some(ledger) = provider {
+            cancel_unstarted(&binding.endpoint, ledger, id).await;
+        }
+        let outcome = match ran {
             Ok(outcome) => outcome,
             Err(error) => {
                 // A use the gate refused before sending ends the attempt as not sent; the
@@ -732,7 +978,7 @@ mod implementation {
                     .take();
                 return Err(match refused {
                     Some((outcome, reason)) => Error::refused(outcome, reason),
-                    None => Error::refused(error.outcome(), "secret effect runner"),
+                    None => error,
                 });
             }
         };
@@ -777,6 +1023,22 @@ mod implementation {
         }
     }
 
+    /// Cancel a provider call's reservation (§14.3, spec 12 §4.3): one the call never marked
+    /// started was proved never sent and is released; a started one still reserved is held at
+    /// its maximum, disputed; a settled or disputed one is left as it is.
+    async fn cancel_unstarted(
+        endpoint: &rtk_sdk::Endpoint,
+        ledger: rtk_delivery::BudgetId,
+        request: RequestId,
+    ) {
+        if let Err(error) = endpoint
+            .monetary_budget(rtk_delivery::BudgetCommand::Cancel { ledger, request })
+            .await
+        {
+            tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "provider reservation stays reserved until recovery settles it");
+        }
+    }
+
     pub(super) async fn run(input: RunRequest, context: Arc<DispatchContext>) -> Result<Value> {
         let endpoint = context.endpoint()?;
         if input.secrets.len() != 1 || input.command.is_empty() {
@@ -785,6 +1047,12 @@ mod implementation {
             ));
         }
         let mount = &input.secrets[0];
+        let budget = input
+            .budget
+            .as_ref()
+            .map(|ledger| ledger.decode())
+            .transpose()
+            .map_err(|_| Error::malformed("budget ledger"))?;
         let record = crate::secret_state::load(&context.state_dir, mount.handle)?;
         let Some(payload) = record.payload.clone() else {
             return crate::api::reported(
@@ -795,10 +1063,11 @@ mod implementation {
             );
         };
         let (clauses, origin, parameters) = mount_clauses(&record.policy, &mount.destination)?;
+        let pass_through = |clause: &&UseClause| clause.class == UseClass::Mediated(MraClass::Mra4);
         let policy_keys = endpoint.policy_keys(false).await?;
         if clauses
             .iter()
-            .any(|clause| clause.class != UseClass::Mediated(MraClass::Mra4))
+            .any(|clause| !pass_through(&clause) && clause.class != UseClass::Veiled)
         {
             return Err(Error::refused(
                 Outcome::SecretUseDenied {
@@ -807,7 +1076,7 @@ mod implementation {
                 "tool adapter grammar",
             ));
         }
-        if !clauses.iter().all(|clause| {
+        if !clauses.iter().filter(pass_through).all(|clause| {
             record
                 .grants
                 .iter()
@@ -865,7 +1134,9 @@ mod implementation {
                 request
             }
         };
-        let launcher = SandboxLauncher::new(std::env::current_exe()?);
+        // E cells never run on the custodian's L-cell cores (§7.11 T-CELL).
+        let launcher = SandboxLauncher::new(std::env::current_exe()?)
+            .excluding_cores(peer.describe().await?.cell_cores);
         let (gate, child_gate) = std::os::unix::net::UnixStream::pair()?;
         gate.set_read_timeout(Some(WAIT))?;
         gate.set_write_timeout(Some(WAIT))?;
@@ -911,11 +1182,11 @@ mod implementation {
             .await?;
         let run_id = random_id();
         let result = async {
-            peer.accept_in_cell(payload, AcceptFacts { creator_root: record.creator.root, space: record.space, sequencer: Some(endpoint.endpoint().secret_sequencer_key()), twin_of: None, origin: rtk_proto::IngestOrigin::Import, relay_signers: Vec::new(), activation: None }, cell).await?;
-            let binding = Binding { endpoint: endpoint.endpoint().clone(), peer: peer.clone(), policy_keys, record, clauses, key, attestation, parameters, enforcement: report.x.class };
-            // D4: each mounted clause's pass-through grant is recorded before any use.
-            for clause in &binding.clauses {
-                let grant_call = binding.call(random_id(), UseEffect::Internal, &clause.name, None, None).await?;
+            peer.accept_in_cell(payload, AcceptFacts { creator_root: record.creator.root, space: record.space, sequencer: Some(endpoint.endpoint().secret_sequencer_key()), twin_of: None, origin: crate::ops::secret::creation_origin(&record)?, relay_signers: Vec::new(), activation: None }, cell).await?;
+            let binding = Binding { endpoint: endpoint.endpoint().clone(), peer: peer.clone(), policy_keys, record, clauses, key, attestation, parameters, enforcement: report.x.class, budget };
+            // D4: each mounted pass-through clause's grant is recorded before any use.
+            for clause in binding.clauses.iter().filter(pass_through) {
+                let grant_call = binding.call(random_id(), UseEffect::Internal, &clause.name, None, None, None).await?;
                 match peer.gate(GateCall::RecordGrant(Box::new(grant_call))).await? {
                     GateAnswer::Grant(ledger) => binding.ledger(ledger, &client).await?,
                     GateAnswer::Refused(outcome) => return Err(Error::refused(outcome, "creator pass-through grant")),
@@ -994,7 +1265,8 @@ mod implementation {
     /// whose grammar decides what reaches that origin; its fixed parameters are the creator's
     /// single enumerated values. Every other built adapter's uses are typed: the tool sends
     /// `secret.use{use, parameters}` to its session naming any operation of the adapter the
-    /// policy allows (no origin, no fixed parameters).
+    /// policy allows (no origin, no fixed parameters). `veiled` mounts the policy's veiled uses
+    /// the same way: the tool names one, and its program runs in a fresh T-CELL cell.
     fn mount_clauses(policy: &rtk_secrets::policy::UsePolicy, destination: &str) -> Result<Mount> {
         let unknown = || {
             Error::refused(
@@ -1002,6 +1274,18 @@ mod implementation {
                 "secret mount destination",
             )
         };
+        if destination == VEILED {
+            let clauses: Vec<_> = policy
+                .uses
+                .iter()
+                .filter(|clause| clause.form.is_veiled() && clause.class == UseClass::Veiled)
+                .cloned()
+                .collect();
+            if clauses.is_empty() {
+                return Err(unknown());
+            }
+            return Ok((clauses, None, BTreeMap::new()));
+        }
         if let Ok(origin) = rtk_net::Origin::parse(destination) {
             let clause = policy
                 .uses

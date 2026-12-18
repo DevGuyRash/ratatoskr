@@ -60,10 +60,11 @@ pub fn check_variable(variable: &str) -> Result<()> {
     }
     Ok(())
 }
-/// A Linux X2 namespace sandbox is not a T-CELL hardware-virtualized L cell. This build has
-/// no hypervisor backend and must refuse before accepting a launch plan or value delivery.
+/// A Linux X2 namespace sandbox is not a T-CELL hardware-virtualized L cell. Veiled programs
+/// run only in the custodian's own KVM cells (`rtk run --secret NAME=<handle>@veiled`); the
+/// namespace sandbox refuses before accepting a launch plan or value delivery for one.
 pub fn require_veiled_launch_support() -> Result<()> {
     Err(Error::absent(
-        "T-CELL hardware-virtualized veiled execution is not built",
+        "the namespace sandbox is not a T-CELL cell; veiled execution runs in the custodian",
     ))
 }

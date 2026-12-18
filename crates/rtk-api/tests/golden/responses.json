@@ -8288,7 +8288,21 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.run/3"
+    "schema": "cli.json.run/4"
+  },
+  "secret.forward": {
+    "operation": "secret.forward",
+    "reply": {
+      "result": {
+        "message": {
+          "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "seq": 7,
+          "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.secret.forward/1"
   },
   "secret.get": {
     "operation": "secret.get",
@@ -8298,7 +8312,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.secret.get/2"
+    "schema": "cli.json.secret.get/3"
   },
   "secret.list": {
     "operation": "secret.list",
@@ -8313,7 +8327,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.secret.list/2"
+    "schema": "cli.json.secret.list/3"
   },
   "secret.policy": {
     "operation": "secret.policy",
@@ -8336,7 +8350,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.secret.put/7"
+    "schema": "cli.json.secret.put/9"
   },
   "secret.relay": {
     "operation": "secret.relay",
@@ -8346,7 +8360,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.secret.relay/7"
+    "schema": "cli.json.secret.relay/8"
   },
   "secret.reserve": {
     "operation": "secret.reserve",

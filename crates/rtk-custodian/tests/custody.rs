@@ -1346,3 +1346,202 @@ async fn a_reveal_is_sealed_to_the_confirming_devices_key_only() {
         "a revealed secret is S3: rotate it at its source"
     );
 }
+
+/// §7.11 "Backups": a restore replaces the custodian's whole store. The custodian stops for it
+/// only while it holds no secret, accepted or pending its activation, and from then on takes
+/// none (`target-unavailable`), until a restore that was not kept resumes it.
+#[tokio::test]
+async fn a_custodian_stopped_for_a_restore_takes_no_secret_until_it_resumes() {
+    let env = Env::new();
+    let custodian = env.open().await;
+    let creator = Creator::new(1);
+    let key = custodian.identity().custodian_key;
+    let value = bearer();
+    let imported = policy(
+        &creator,
+        key,
+        SecretKind::Token,
+        vec![token_clause(executable())],
+        None,
+        env.now(),
+    );
+    let context = creator.context();
+    let put = || {
+        custodian.put(
+            &context,
+            creator.request(&imported, IngestOrigin::Import, key, value.len(), env.now()),
+            Zeroizing::new(value.clone()),
+        )
+    };
+    custodian.stop_for_restore().await.unwrap();
+    assert_eq!(
+        put().await,
+        IngestAnswer::Refused(Outcome::TargetUnavailable)
+    );
+    assert_eq!(
+        custodian.stop_for_restore().await.unwrap_err().outcome,
+        Outcome::TargetUnavailable,
+        "one restore at a time"
+    );
+    custodian.resume_without_restore().await;
+    assert!(matches!(
+        put().await,
+        IngestAnswer::PendingActivation { .. }
+    ));
+    assert_eq!(
+        custodian.stop_for_restore().await.unwrap_err().outcome,
+        Outcome::PolicyDenied,
+        "a pending import is held"
+    );
+}
+
+/// SEC-7.11-BACKUP (§7.9 "Endpoint backups", §7.11 "Backups"): a custody backup holds the keys
+/// and the held secrets, sealed to the recovery key, on opt-in only; a secret with a partitioned
+/// budget slice is never in it. A new custodian on another host that adopts it is the same
+/// custodian, holds the backed-up secret and uses it, gets no charged-channel budget for it
+/// (a restore never re-mints leakage), and never accepts the left-out partitioned secret again,
+/// so no restore re-spends its count, nor a revoked secret, so none is revived. A custodian with
+/// state adopts no backup.
+#[tokio::test]
+async fn a_custody_backup_restores_the_held_secrets_but_never_a_partitioned_slice() {
+    let env = Env::new();
+    let custodian = env.open().await;
+    let creator = Creator::new(1);
+    let key = custodian.identity().custodian_key;
+    let mut uncounted = policy(
+        &creator,
+        key,
+        SecretKind::Token,
+        vec![token_clause(executable())],
+        None,
+        env.now(),
+    );
+    // A signed charged-channel ceiling below the default.
+    uncounted.q_l = Some(16);
+    let sliced = policy(
+        &creator,
+        key,
+        SecretKind::Token,
+        vec![token_clause(executable())],
+        Some(3),
+        env.now(),
+    );
+    let revoked = policy(
+        &creator,
+        key,
+        SecretKind::Token,
+        vec![token_clause(executable())],
+        None,
+        env.now(),
+    );
+    let payload = import_payload(&custodian, &creator, &sliced, &bearer(), env.now()).await;
+    let kept = import_payload(&custodian, &creator, &uncounted, &bearer(), env.now()).await;
+    let gone = import_payload(&custodian, &creator, &revoked, &bearer(), env.now()).await;
+    for message in [&kept, &payload, &gone] {
+        custodian
+            .accept(message.clone(), creator.facts(IngestOrigin::Import))
+            .await
+            .unwrap();
+    }
+    custodian.revoke(revoked.handle).await.unwrap();
+    let seed = [42u8; 32];
+    let recovery = rtk_custodian::backup::recovery_key(&seed).public_key();
+    assert_eq!(
+        custodian
+            .backup_custody(recovery, "back up my keys")
+            .await
+            .unwrap_err()
+            .outcome,
+        Outcome::CeremonyRequired
+    );
+    let (backup, included) = custodian
+        .backup_custody(recovery, BACKUP_DECLARATION)
+        .await
+        .unwrap();
+    assert_eq!(
+        included
+            .iter()
+            .map(|(handle, _)| *handle)
+            .collect::<Vec<_>>(),
+        vec![uncounted.handle],
+        "the partitioned and the revoked secrets are left out"
+    );
+    let elsewhere = Env::new();
+    let other = rtk_crypto::MemoryKeyStore::new();
+    // Another recovery key opens nothing.
+    assert!(
+        rtk_custodian::backup::RestoredCustody::open(&backup, &[7; 32], &other, &mut OsRng)
+            .is_err()
+    );
+    let restored = rtk_custodian::backup::RestoredCustody::open(
+        &backup,
+        &seed,
+        elsewhere.key_store.as_ref(),
+        &mut OsRng,
+    )
+    .unwrap();
+    // A custodian with state adopts no backup.
+    assert!(
+        Custodian::open_restored(env.config(), &restored)
+            .await
+            .is_err()
+    );
+    // Nor does a deployment member: its seeds are the deployment's, not one custodian's.
+    let member_env = Env::new();
+    let mut member = member_env.config();
+    member.deployment_keys = Some(std::sync::Arc::new(rtk_crypto::MemoryKeyStore::new()));
+    let opened = rtk_custodian::backup::RestoredCustody::open(
+        &backup,
+        &seed,
+        member_env.key_store.as_ref(),
+        &mut OsRng,
+    )
+    .unwrap();
+    assert_eq!(
+        Custodian::open_restored(member, &opened)
+            .await
+            .err()
+            .unwrap()
+            .outcome,
+        Outcome::CapabilityAbsent
+    );
+    let adopted = Custodian::open_restored(elsewhere.config(), &restored)
+        .await
+        .unwrap();
+    assert_eq!(adopted.identity(), custodian.identity());
+    let explanation = adopted.explain(uncounted.handle).await.unwrap();
+    assert_eq!(
+        explanation.remaining_bits, 0.0,
+        "a restore re-mints no leakage budget"
+    );
+    // The backed-up secret's message, delivered again, is the generation held: nothing changes.
+    adopted
+        .accept(kept, creator.facts(IngestOrigin::Import))
+        .await
+        .unwrap();
+    assert_eq!(
+        adopted
+            .explain(uncounted.handle)
+            .await
+            .unwrap()
+            .remaining_bits,
+        0.0
+    );
+    assert!(adopted.explain(sliced.handle).await.is_err());
+    // The partitioned secret's message, delivered again, is never accepted here.
+    assert!(
+        adopted
+            .accept(payload, creator.facts(IngestOrigin::Import))
+            .await
+            .is_err()
+    );
+    assert!(adopted.explain(sliced.handle).await.is_err());
+    // Nor is the revoked one revived.
+    assert!(
+        adopted
+            .accept(gone, creator.facts(IngestOrigin::Import))
+            .await
+            .is_err()
+    );
+    assert!(adopted.explain(revoked.handle).await.is_err());
+}

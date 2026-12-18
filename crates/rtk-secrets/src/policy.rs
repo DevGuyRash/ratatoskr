@@ -102,6 +102,19 @@ pub enum UseForm {
     Veiled {
         form: ContainedForm,
     },
+    /// A veiled use that names where the cell's program finds the value (§7.11 "veiled
+    /// uses"): the environment variable for `env`, the file path for `file`, and nothing for
+    /// `stdin`. `Veiled` policies signed before this variant keep their meaning.
+    VeiledAt {
+        form: ContainedForm,
+        position: String,
+    },
+}
+impl UseForm {
+    /// Whether the use runs veiled, in a no-egress, no-persistent-write cell.
+    pub fn is_veiled(&self) -> bool {
+        matches!(self, Self::Veiled { .. } | Self::VeiledAt { .. })
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UseClause {
@@ -306,6 +319,37 @@ impl UsePolicy {
                     UseClass::Veiled,
                 ) => {
                     if self.evidence.hard_floor()
+                        || !matches!(u.destination, Destination::Executable { .. })
+                    {
+                        return Err(Error::policy("invalid veiled capability or destination"));
+                    }
+                }
+                (UseForm::VeiledAt { form, position }, UseClass::Veiled) => {
+                    let placed = match form {
+                        ContainedForm::Env => {
+                            !position.is_empty()
+                                && position.len() <= 128
+                                && !position.as_bytes()[0].is_ascii_digit()
+                                && position
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        }
+                        ContainedForm::File => {
+                            position.starts_with('/')
+                                && position.len() <= 255
+                                && !position.ends_with('/')
+                                && position.split('/').skip(1).all(|part| {
+                                    !part.is_empty()
+                                        && part != "."
+                                        && part != ".."
+                                        && !part.bytes().any(|b| b.is_ascii_control())
+                                })
+                        }
+                        ContainedForm::Stdin => position.is_empty(),
+                        _ => false,
+                    };
+                    if !placed
+                        || self.evidence.hard_floor()
                         || !matches!(u.destination, Destination::Executable { .. })
                     {
                         return Err(Error::policy("invalid veiled capability or destination"));

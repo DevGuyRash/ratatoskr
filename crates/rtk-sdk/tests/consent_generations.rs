@@ -149,36 +149,6 @@ async fn a_generation_two_devices_published_at_once_is_refused_alike_and_contrad
     }
 }
 
-/// The member confirms, in a ceremony on a separated device, the membership its endpoint asks it
-/// to confirm before it sends (§4.3).
-async fn acknowledge(member: &Member, space: rtk_types::SpaceId) {
-    let changes = member.endpoint.membership_changes(space).await.unwrap();
-    let Some(proposal) = changes.proposal else {
-        return;
-    };
-    let key = rtk_crypto::KeyStore::signing_key(&*member.keystore, rtk_sdk::DEVICE_KEY)
-        .unwrap()
-        .unwrap();
-    let confirmation = rtk_proto::Signed::sign(
-        rtk_proto::CeremonyConfirmation {
-            proposal: proposal.id,
-            class: rtk_proto::CeremonyClass::DestinationGrowth,
-            decision: rtk_proto::CeremonyDecision::Confirm,
-            rendered: rtk_proto::rendered_digest(&proposal, &changes.rendered).unwrap(),
-            channel: rtk_proto::CeremonyChannel::SeparateDevice,
-            device: member.device,
-            confirmed_at: member.endpoint.now(),
-        },
-        &key,
-    )
-    .unwrap();
-    member
-        .endpoint
-        .acknowledge_membership(space, Some(confirmation))
-        .await
-        .unwrap();
-}
-
 /// The member confirms `proposal` in a ceremony on a separated device.
 async fn confirm(member: &Member, space: rtk_types::SpaceId, proposal: rtk_types::ProposalId) {
     let rendered = member.endpoint.proposal(proposal).await.unwrap();

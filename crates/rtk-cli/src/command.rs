@@ -474,6 +474,10 @@ pub struct RunArgs {
     pub secrets: Vec<String>,
     #[arg(long, default_value = "X0")]
     pub enforcement: String,
+    /// The monetary ledger (its RCE encoding in base64) a provider adapter's calls reserve
+    /// against (§14.3).
+    #[arg(long)]
+    pub budget: Option<String>,
     #[arg(long = "args")]
     pub args: Option<String>,
     #[arg(last = true)]
@@ -486,6 +490,18 @@ pub struct SecretPutArgs {
     pub metadata: Option<String>,
     #[arg(long = "value-file")]
     pub value_file: Option<PathBuf>,
+}
+
+/// `rtk secret restore`: the sealed backup, and the recovery key that opens it, which goes
+/// straight to the custodian.
+#[derive(Args, Debug)]
+pub struct SecretRestoreArgs {
+    /// A file holding the backup `secret backup` returned (its base64 `backup`).
+    #[arg(long = "backup")]
+    pub backup: PathBuf,
+    /// A file holding the 32-byte recovery key seed.
+    #[arg(long = "recovery-key-file")]
+    pub recovery_key_file: PathBuf,
 }
 
 #[derive(Args, Debug)]
@@ -669,10 +685,13 @@ pub enum SecretCommand {
     Get(JsonArgs),
     Use(JsonArgs),
     Relay(JsonArgs),
+    Forward(JsonArgs),
     Reserve(JsonArgs),
     Policy(JsonArgs),
     Revoke(JsonArgs),
     Reveal(JsonArgs),
+    Backup(JsonArgs),
+    Restore(SecretRestoreArgs),
 }
 
 fn generic(operation: OperationId, args: &JsonArgs) -> Result<Invocation, SurfaceError> {
@@ -975,10 +994,18 @@ fn run_invocation(args: &RunArgs) -> Result<Invocation, SurfaceError> {
         .enforcement
         .parse::<EnforcementClass>()
         .map_err(|_| SurfaceError::Malformed)?;
+    // The ledger is spelled as the API spells it: its RCE encoding in base64.
+    let budget = args
+        .budget
+        .as_ref()
+        .map(|ledger| serde_json::from_value(Value::String(ledger.clone())))
+        .transpose()
+        .map_err(|_| SurfaceError::Malformed)?;
     let request = RunRequest {
         command: args.command.clone(),
         secrets: parse_secret_mounts(args)?,
         enforcement,
+        budget,
     };
     Ok(Invocation::new(
         OperationId::Run,
@@ -1459,6 +1486,16 @@ fn secret_put_invocation(args: &SecretPutArgs) -> Result<Invocation, SurfaceErro
         serde_json::from_value(serde_json::json!({ "metadata": raw }))
             .map_err(|_| SurfaceError::Malformed)?
     };
+    // A generated value is created inside the custodian (§7.11 "generate"): nothing is read.
+    if request.generate.is_some() {
+        if request.metadata.value_len != 0 || args.value_file.is_some() {
+            return Err(SurfaceError::Malformed);
+        }
+        return Ok(Invocation::new(
+            OperationId::SecretPut,
+            serde_json::to_vec(&request).map_err(|_| SurfaceError::Malformed)?,
+        ));
+    }
     request.source = if args.value_file.is_some() {
         SecretInputSource::File
     } else if io::stdin().is_terminal() {
@@ -1477,6 +1514,23 @@ fn secret_put_invocation(args: &SecretPutArgs) -> Result<Invocation, SurfaceErro
         serde_json::to_vec(&request).map_err(|_| SurfaceError::Malformed)?,
     );
     invocation.secret_value = Some(value);
+    Ok(invocation)
+}
+
+/// `secret.restore` carries only the sealed backup; the recovery key seed is read here and
+/// streamed to the custodian's handoff, never sent to the daemon.
+fn secret_restore_invocation(args: &SecretRestoreArgs) -> Result<Invocation, SurfaceError> {
+    let backup = std::fs::read_to_string(&args.backup).map_err(|_| SurfaceError::Malformed)?;
+    let request = serde_json::json!({"backup": backup.trim()});
+    let seed = read_secret_value_with_capacity(Some(args.recovery_key_file.as_path()), Some(32))?;
+    if seed.len() != 32 {
+        return Err(SurfaceError::Malformed);
+    }
+    let mut invocation = Invocation::new(
+        OperationId::SecretRestore,
+        serde_json::to_vec(&request).map_err(|_| SurfaceError::Malformed)?,
+    );
+    invocation.secret_value = Some(seed);
     Ok(invocation)
 }
 
@@ -1614,10 +1668,13 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
             SecretCommand::Get(a) => generic(OperationId::SecretGet, &a),
             SecretCommand::Use(a) => generic(OperationId::SecretUse, &a),
             SecretCommand::Relay(a) => generic(OperationId::SecretRelay, &a),
+            SecretCommand::Forward(a) => generic(OperationId::SecretForward, &a),
             SecretCommand::Reserve(a) => generic(OperationId::SecretReserve, &a),
             SecretCommand::Policy(a) => generic(OperationId::SecretPolicy, &a),
             SecretCommand::Revoke(a) => generic(OperationId::SecretRevoke, &a),
             SecretCommand::Reveal(a) => generic(OperationId::SecretReveal, &a),
+            SecretCommand::Backup(a) => generic(OperationId::SecretBackup, &a),
+            SecretCommand::Restore(a) => secret_restore_invocation(&a),
         }
         .map(Some),
         Command::Webhook { command } => generic(operation, command.request().1).map(Some),
@@ -1743,10 +1800,13 @@ fn operation_hint(command: &Command) -> OperationId {
             SecretCommand::Get(_) => OperationId::SecretGet,
             SecretCommand::Use(_) => OperationId::SecretUse,
             SecretCommand::Relay(_) => OperationId::SecretRelay,
+            SecretCommand::Forward(_) => OperationId::SecretForward,
             SecretCommand::Reserve(_) => OperationId::SecretReserve,
             SecretCommand::Policy(_) => OperationId::SecretPolicy,
             SecretCommand::Revoke(_) => OperationId::SecretRevoke,
             SecretCommand::Reveal(_) => OperationId::SecretReveal,
+            SecretCommand::Backup(_) => OperationId::SecretBackup,
+            SecretCommand::Restore(_) => OperationId::SecretRestore,
         },
         Command::Webhook { command } => command.request().0,
         Command::Bridge { command } => command.request().0,
@@ -2127,6 +2187,7 @@ fn operation_hint_from_args(args: &[std::ffi::OsString]) -> OperationId {
 async fn stream_secret_plan(
     value: Zeroizing<Vec<u8>>,
     plan: &SecretIngestPlan,
+    route: &str,
 ) -> Result<IngestAnswer, SurfaceError> {
     // Explicit operator provisioning remains authoritative. Otherwise the authenticated
     // daemon's direct-custodian plan uses its one-shot, owner-only token handoff.
@@ -2143,7 +2204,8 @@ async fn stream_secret_plan(
         let custodian_uid = std::env::var_os("RTK_CUSTODIAN_UID")
             .and_then(|value| value.to_str().and_then(|text| text.parse::<u32>().ok()))
             .ok_or(SurfaceError::TargetUnavailable)?;
-        return stream_secret_plan_to(value, plan, &token, &trusted_socket, custodian_uid).await;
+        return stream_secret_plan_to(value, plan, route, &token, &trusted_socket, custodian_uid)
+            .await;
     }
     use std::io::Read;
     #[cfg(unix)]
@@ -2175,6 +2237,7 @@ async fn stream_secret_plan(
     stream_secret_plan_to(
         value,
         plan,
+        route,
         &token,
         &trusted_socket,
         expected_uid_from_environment(),
@@ -2185,6 +2248,7 @@ async fn stream_secret_plan(
 async fn stream_secret_plan_to(
     value: Zeroizing<Vec<u8>>,
     plan: &SecretIngestPlan,
+    route: &str,
     token: &Zeroizing<String>,
     trusted_socket: &Path,
     custodian_uid: u32,
@@ -2209,7 +2273,7 @@ async fn stream_secret_plan_to(
         let auth = HeaderValue::from_str(token).map_err(|_| SurfaceError::Authentication)?;
         let request = http::Request::builder()
             .method("PUT")
-            .uri(format!("/v1/imports/{}", plan.request))
+            .uri(format!("/v1/{route}/{}", plan.request))
             .header(header::HOST, "localhost")
             .header(header::CONTENT_TYPE, "application/octet-stream")
             .header(header::AUTHORIZATION, auth)
@@ -2247,10 +2311,32 @@ async fn stream_secret_plan_to(
     .map_err(|_| SurfaceError::TimedOut)?
 }
 
-fn apply_ingest_answer(value: &mut Value, answer: IngestAnswer) -> Result<(), SurfaceError> {
+fn apply_ingest_answer(
+    operation: OperationId,
+    value: &mut Value,
+    answer: IngestAnswer,
+) -> Result<(), SurfaceError> {
     match answer {
         IngestAnswer::Refused(outcome) => {
-            *value = reported(OperationId::SecretPut, outcome, Some("custodian ingestion"));
+            *value = reported(operation, outcome, Some("custodian ingestion"));
+        }
+        IngestAnswer::Restored { custodian } => {
+            let result = value
+                .get_mut("reply")
+                .and_then(Value::as_object_mut)
+                .and_then(|reply| reply.get_mut("result"))
+                .and_then(Value::as_object_mut)
+                .ok_or(SurfaceError::OutcomeUnknown)?;
+            result.insert(
+                "restored_custodian".to_owned(),
+                serde_json::json!(
+                    custodian
+                        .to_bytes()
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>()
+                ),
+            );
         }
         IngestAnswer::PendingActivation { exposure } => {
             *value = reported(
@@ -2697,15 +2783,22 @@ where
                 return response_exit_code(&value);
             }
         };
-        if operation == OperationId::SecretPut
-            && value["reply"]["status"] == "completed"
+        if matches!(
+            operation,
+            OperationId::SecretPut | OperationId::SecretRestore
+        ) && value["reply"]["status"] == "completed"
             && let Some(secret_value) = invocation.secret_value.take()
             && let Ok(plan) =
                 serde_json::from_value::<SecretIngestPlan>(value["reply"]["result"].clone())
         {
-            match stream_secret_plan(secret_value, &plan).await {
+            let route = if operation == OperationId::SecretRestore {
+                "restores"
+            } else {
+                "imports"
+            };
+            match stream_secret_plan(secret_value, &plan, route).await {
                 Ok(answer) => {
-                    if let Err(error) = apply_ingest_answer(&mut value, answer) {
+                    if let Err(error) = apply_ingest_answer(operation, &mut value, answer) {
                         value = reported(operation, error.outcome(), Some("custodian ingestion"));
                     } else if value["reply"]["outcome"]
                         == serde_json::json!(Outcome::ImportedPendingActivation)
@@ -2829,6 +2922,7 @@ mod tests {
             "reply": {"status": "completed", "result": {"request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa"}}
         });
         apply_ingest_answer(
+            OperationId::SecretPut,
             &mut pending,
             IngestAnswer::PendingActivation {
                 exposure: vec!["the rtk process".to_owned()],
@@ -2857,6 +2951,7 @@ mod tests {
             "reply": {"status": "completed", "result": {"request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa"}}
         });
         apply_ingest_answer(
+            OperationId::SecretPut,
             &mut sealed,
             IngestAnswer::Sealed {
                 payload: rtk_proto::SecretPayload {
@@ -2963,6 +3058,7 @@ mod tests {
             parse_secret_mounts(&RunArgs {
                 secrets: vec!["NAME=secret:aaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned()],
                 enforcement: "X0".to_owned(),
+                budget: None,
                 args: None,
                 command: vec!["true".to_owned()],
             })
@@ -3020,7 +3116,12 @@ mod tests {
         let mut value = serde_json::json!({
             "reply": {"status": "completed", "result": {}}
         });
-        apply_ingest_answer(&mut value, IngestAnswer::Refused(Outcome::PolicyDenied)).unwrap();
+        apply_ingest_answer(
+            OperationId::SecretPut,
+            &mut value,
+            IngestAnswer::Refused(Outcome::PolicyDenied),
+        )
+        .unwrap();
         assert_eq!(value["reply"]["outcome"], "policy-denied");
         assert_eq!(response_exit_code(&value), 3);
     }
@@ -3031,6 +3132,7 @@ mod tests {
             "reply": {"status": "completed", "result": {}}
         });
         apply_ingest_answer(
+            OperationId::SecretPut,
             &mut value,
             IngestAnswer::NeedsPolicy {
                 lineage: rtk_types::LineageId::from_bytes([1; 16]),
@@ -3135,6 +3237,7 @@ mod tests {
         let received = stream_secret_plan_to(
             Zeroizing::new(expected),
             &plan,
+            "imports",
             &token,
             &socket_path,
             nix::unistd::geteuid().as_raw(),
@@ -3163,6 +3266,7 @@ mod tests {
         let mismatch = stream_secret_plan_to(
             Zeroizing::new(b"value".to_vec()),
             &wrong_plan,
+            "imports",
             &token,
             &trusted_path,
             nix::unistd::geteuid().as_raw(),
@@ -3188,6 +3292,7 @@ mod tests {
         let wrong_uid = stream_secret_plan_to(
             Zeroizing::new(b"value".to_vec()),
             &plan,
+            "imports",
             &token,
             &peer_path,
             nix::unistd::geteuid().as_raw().saturating_add(1),

@@ -518,6 +518,87 @@ impl IssuanceBook {
                     && !h.issuer_expires.is_some_and(|e| now >= e)
             }))
     }
+    /// AF5 (§7.11): authority an issuer lists that the gate did not create. The items the book
+    /// does not hold yet join it as one terminal detection record whose closure stays open, so
+    /// its lineage shows "authority possibly live", until each item is confirmed revoked
+    /// (closure semantics 4). An item the issuer stops listing is no evidence of its death.
+    /// Returns the items newly quarantined; none when the book already holds them all.
+    pub fn quarantine_detected(
+        &mut self,
+        detection: Intent,
+        types: BTreeSet<String>,
+        items: &BTreeSet<AuthorityHandleId>,
+        policy_digest: [u8; 32],
+        now: Timestamp,
+    ) -> Result<BTreeSet<AuthorityHandleId>> {
+        let fresh: BTreeSet<_> = items
+            .iter()
+            .filter(|item| !self.owners.contains_key(item))
+            .copied()
+            .collect();
+        if fresh.is_empty() {
+            return Ok(fresh);
+        }
+        let id = detection.instance;
+        if self.instances.contains_key(&id) || self.closures.contains_key(&id) {
+            return Err(Error::denied("detection record already exists"));
+        }
+        let detected = String::from("detected");
+        self.instances.insert(
+            id,
+            Instance {
+                protocol: IssuanceProtocol {
+                    issuer: detection.issuer.clone(),
+                    initial: detected.clone(),
+                    states: BTreeSet::from([detected.clone()]),
+                    terminal: BTreeSet::from([detected.clone()]),
+                    transitions: BTreeMap::new(),
+                    emitted_types: types,
+                    retrieval_operations: BTreeSet::new(),
+                    enumerable: true,
+                    idempotency: false,
+                    issuer_supports_expiry: false,
+                    revocable_with_evidence: false,
+                    scope_confined: false,
+                    authority_lifetime: None,
+                },
+                intent: detection,
+                state: detected,
+                started: now,
+                in_flight: None,
+                unknown: false,
+                aborting: false,
+                terminal: true,
+                closure: id,
+                policy_digest,
+            },
+        );
+        self.closures.insert(
+            id,
+            Closure {
+                records: BTreeSet::from([id]),
+                handles: fresh
+                    .iter()
+                    .map(|item| {
+                        (
+                            *item,
+                            EmittedHandle {
+                                id: *item,
+                                declared_type: None,
+                                authority: true,
+                                issuer_expires: None,
+                                confirmed_revoked: false,
+                            },
+                        )
+                    })
+                    .collect(),
+            },
+        );
+        for item in &fresh {
+            self.owners.insert(*item, id);
+        }
+        Ok(fresh)
+    }
     pub fn targets_closure(&self, handle: AuthorityHandleId) -> bool {
         self.owners.contains_key(&handle)
     }

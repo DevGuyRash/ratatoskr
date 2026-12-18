@@ -163,6 +163,8 @@ pub async fn dispatch_with_caller(
                 | OperationId::GatewayStop
                 | OperationId::DelegateCreate
                 | OperationId::DelegateRevoke
+                | OperationId::SecretBackup
+                | OperationId::SecretRestore
         ) && !matches!(&request, Request::BudgetApply(input) if matches!(input.command.decode(), Ok(rtk_delivery::BudgetCommand::SelfReport { .. })))
             && context.agents.is_managed().await
             && !context.agents.is_owner(caller.token).await
@@ -393,10 +395,9 @@ pub async fn dispatch_with_caller(
         | Result
         | Accept
         | Reconcile => request::dispatch(operation, request, context).await,
-        SecretPut | SecretList | SecretGet | SecretUse | SecretRelay | SecretReserve
-        | SecretPolicy | SecretRevoke | SecretReveal | Run => {
-            secret::dispatch(operation, request, context).await
-        }
+        SecretPut | SecretList | SecretGet | SecretUse | SecretRelay | SecretForward
+        | SecretReserve | SecretPolicy | SecretRevoke | SecretReveal | SecretBackup
+        | SecretRestore | Run => secret::dispatch(operation, request, context).await,
         RoleList
         | RoleGet
         | RoleCreate

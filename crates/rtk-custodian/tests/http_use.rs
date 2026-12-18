@@ -9,7 +9,9 @@ use rtk_custodian::protocol::{ExchangeSpec, IngestAnswer, TwinExchange, UseAnswe
 use rtk_custodian::{Custodian, LedgerEvent};
 use rtk_proto::{ExtKey, ExternalClass, IngestOrigin, UseEffect, UseResult};
 use rtk_secrets::policy::{Destination, Parameter, ParameterRule, UseClause, UsePolicy};
-use rtk_types::{AttemptId, EffectClass, Generation, MraClass, Outcome, SecretKind, UseClass};
+use rtk_types::{
+    AttemptId, DurationMs, EffectClass, Generation, MraClass, Outcome, SecretKind, UseClass,
+};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -39,6 +41,10 @@ struct Acme {
     twin_scope: Option<String>,
     omit_subject: bool,
     omit_scope: bool,
+    /// The account's API keys as `GET /v1/keys` lists them, by issuer identifier.
+    listed: Vec<String>,
+    /// `GET /v1/keys` fails.
+    listing_fails: bool,
 }
 
 fn acme(state: Arc<Mutex<Acme>>) -> impl Fn(&Seen) -> Reply + Send + Sync + 'static {
@@ -115,6 +121,12 @@ fn acme(state: Arc<Mutex<Acme>>) -> impl Fn(&Seen) -> Reply + Send + Sync + 'sta
                 meet.notify_one();
             }
             reply
+        } else if seen.path == "/v1/keys" && seen.method == "GET" {
+            if s.listing_fails {
+                return Reply::Json(500, json!({"error": "unavailable"}));
+            }
+            let keys: Vec<_> = s.listed.iter().map(|id| json!({"id": id})).collect();
+            Reply::Json(200, json!({"keys": keys}))
         } else if let Some(prefix) = seen.path.strip_prefix("/v1/keys/verify-prefix/") {
             Reply::Json(200, json!({"match": key.starts_with(prefix)}))
         } else {
@@ -934,7 +946,11 @@ async fn held_back(
     let release = Arc::new(tokio::sync::Notify::new());
     let fake = Fake::start(ca, {
         let (entered, release) = (entered.clone(), release.clone());
-        move |_| {
+        move |seen| {
+            // The custodian's AF5 listing at acceptance is answered at once: only uses wait.
+            if seen.path == "/v1/keys" {
+                return Reply::Json(200, json!({"keys": []}));
+            }
             entered.notify_one();
             Reply::Wait(release.clone(), Box::new(reply()))
         }
@@ -2214,6 +2230,560 @@ async fn a_rotation_keeps_the_lineage_and_retires_the_old_generation() {
     );
 }
 
+/// Whether the handle panel shows "authority possibly live".
+async fn possibly_live(custodian: &Custodian, handle: rtk_types::SecretHandleId) -> bool {
+    custodian
+        .explain(handle)
+        .await
+        .unwrap()
+        .handle
+        .labels()
+        .contains(&rtk_secrets::labels::AUTHORITY_POSSIBLY_LIVE.to_owned())
+}
+
+/// The counts of every AF5 detection in the signed use ledger of `handle`.
+async fn detections(custodian: &Custodian, handle: rtk_types::SecretHandleId) -> Vec<u64> {
+    custodian
+        .ledger(handle, 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|entry| match entry.statement.event {
+            LedgerEvent::AuthorityDetected { count } => Some(count),
+            _ => None,
+        })
+        .collect()
+}
+
+/// SEC-7.11-ORP-AF (AF5, AT-71): "The custodian diffs issuer-side authority sets ... against
+/// what the gate created, at least every `orp-monitor-cadence`." What the gate created comes
+/// from its own record: the inventory the custodian listed with the credential when it accepted
+/// it, before any use. A key minted at the issuer after the activation is detected at the first
+/// listing, within the cadence, recorded in the signed use ledger, and held "authority possibly
+/// live" in the permanent issuance quarantine: an issuer that stops listing it is no evidence
+/// that it is dead, and a key it lists again is not detected twice.
+#[tokio::test]
+async fn af5_reports_from_the_first_listing_what_the_gate_did_not_create() {
+    let world = World::start(true).await;
+    world.acme.lock().unwrap().listed = vec!["key-1".into()];
+    let (policy, _) = world
+        .secret(vec![create_order(world.fake.destination())], Some(5))
+        .await;
+    assert_eq!(
+        world.fake.listings(),
+        1,
+        "listed at acceptance, before any use"
+    );
+    // A key minted at the issuer outside the gate, after the credential became usable.
+    world.acme.lock().unwrap().listed.push("key-2".into());
+    world.custodian.monitor_authority().await.unwrap();
+    assert_eq!(world.fake.listings(), 1, "not listed again at once");
+    // Listed again a minute before its cadence runs out: a pass that starts late and takes
+    // its longest still lists it within the cadence.
+    world
+        .env
+        .clock
+        .advance(rtk_types::defaults::ORP_MONITOR_CADENCE.saturating_sub(DurationMs::from_mins(1)));
+    world.custodian.monitor_authority().await.unwrap();
+    assert_eq!(world.fake.listings(), 2);
+    assert_eq!(detections(&world.custodian, policy.handle).await, vec![1]);
+    assert!(possibly_live(&world.custodian, policy.handle).await);
+    // The issuer stops listing it, then lists it again: still possibly live, detected once.
+    for listed in [vec!["key-1"], vec!["key-1", "key-2"]] {
+        world.acme.lock().unwrap().listed = listed.into_iter().map(str::to_owned).collect();
+        world
+            .env
+            .clock
+            .advance(rtk_types::defaults::ORP_MONITOR_CADENCE);
+        world.custodian.monitor_authority().await.unwrap();
+        assert!(possibly_live(&world.custodian, policy.handle).await);
+        assert_eq!(detections(&world.custodian, policy.handle).await, vec![1]);
+    }
+}
+
+/// SEC-7.11-ORP-AF: without a record from acceptance (its listing failed), nothing the issuer
+/// lists counts as created by the gate: the first listing that succeeds reports every item.
+#[tokio::test]
+async fn af5_without_an_acceptance_inventory_reports_everything_listed() {
+    let world = World::start(true).await;
+    world.acme.lock().unwrap().listing_fails = true;
+    let (policy, _) = world
+        .secret(vec![create_order(world.fake.destination())], Some(5))
+        .await;
+    assert!(!possibly_live(&world.custodian, policy.handle).await);
+    {
+        let mut acme = world.acme.lock().unwrap();
+        acme.listing_fails = false;
+        acme.listed = vec!["key-1".into(), "key-2".into()];
+    }
+    world
+        .env
+        .clock
+        .advance(rtk_types::defaults::ORP_MONITOR_CADENCE);
+    world.custodian.monitor_authority().await.unwrap();
+    assert_eq!(detections(&world.custodian, policy.handle).await, vec![2]);
+    assert!(possibly_live(&world.custodian, policy.handle).await);
+}
+
+/// SEC-7.11-ORP-AF with SEC-7.11-ROTATE: a rotation launders no authority. A newer generation
+/// keeps the record its destination has had since the handle was first accepted, so a key minted
+/// at the issuer while the older generation was usable is still reported after the rotation.
+#[tokio::test]
+async fn af5_keeps_reporting_authority_minted_before_a_rotation() {
+    let world = World::start(true).await;
+    world.acme.lock().unwrap().listed = vec!["key-1".into()];
+    let (first, _) = world
+        .secret(vec![create_order(world.fake.destination())], Some(5))
+        .await;
+    world.acme.lock().unwrap().listed.push("key-2".into());
+    let rotated = bearer();
+    world
+        .acme
+        .lock()
+        .unwrap()
+        .keys
+        .push(String::from_utf8(rotated.clone()).unwrap());
+    let mut second = first.clone();
+    second.generation = Generation(2);
+    import(
+        &world.custodian,
+        &world.creator,
+        &second,
+        &rotated,
+        world.env.now(),
+    )
+    .await;
+    world
+        .env
+        .clock
+        .advance(rtk_types::defaults::ORP_MONITOR_CADENCE);
+    world.custodian.monitor_authority().await.unwrap();
+    assert_eq!(detections(&world.custodian, first.handle).await, vec![1]);
+    assert!(possibly_live(&world.custodian, first.handle).await);
+}
+
+/// SEC-7.11-ORP-AF: every destination where an adapter lists enumerable authority is watched,
+/// not only the first one a policy names. Listings run concurrently, each within its own
+/// deadline: an issuer slower than that deadline delays no other destination's listing, a pass
+/// over several slow issuers takes about one deadline, and the slow one is listed again, and
+/// its mint detected, once it answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn af5_watches_every_destination_and_a_slow_issuer_delays_no_other() {
+    let mut env = Env::new();
+    env.key_store = key_file(env.dir.path());
+    let ca = rtk_testkit::TestCa::new();
+    let (first, second) = (
+        Arc::new(Mutex::new(Acme::default())),
+        Arc::new(Mutex::new(Acme::default())),
+    );
+    let fast = Fake::start(&ca, acme(first.clone())).await;
+    let slow = Fake::start(&ca, acme(second.clone())).await;
+    let mut config = env.config();
+    config.network = Some(network(
+        &ca,
+        &[fast.origin.as_str(), slow.origin.as_str()],
+        env.clock.clone(),
+    ));
+    config.reviewed_adapters = BTreeSet::from([common::reviewed("acme-http")]);
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let mut handles = Vec::new();
+    for _ in 0..3 {
+        let value = bearer();
+        for state in [&first, &second] {
+            state
+                .lock()
+                .unwrap()
+                .keys
+                .push(String::from_utf8(value.clone()).unwrap());
+        }
+        // One credential, two destinations: an order write at one origin, a read at the other.
+        let policy = policy(
+            &creator,
+            custodian.identity().custodian_key,
+            SecretKind::Token,
+            vec![
+                create_order(fast.destination()),
+                get_order(slow.destination(), MraClass::Mra3, None),
+            ],
+            Some(5),
+            env.now(),
+        );
+        import(&custodian, &creator, &policy, &value, env.now()).await;
+        handles.push(policy.handle);
+    }
+    assert_eq!(fast.listings(), 3, "each credential's first destination");
+    assert_eq!(slow.listings(), 3, "and its second");
+    // Every listing at the slow issuer now outlasts the listing deadline.
+    second.lock().unwrap().delay_ms = 15_000;
+    second.lock().unwrap().listed = vec!["minted".into()];
+    env.clock.advance(rtk_types::defaults::ORP_MONITOR_CADENCE);
+    let started = Instant::now();
+    custodian.monitor_authority().await.unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(14),
+        "three slow listings ran side by side within one deadline: {elapsed:?}"
+    );
+    assert_eq!(
+        fast.listings(),
+        6,
+        "the slow issuer delayed no other listing"
+    );
+    assert_eq!(slow.listings(), 6, "the slow issuer was asked");
+    for handle in &handles {
+        assert!(detections(&custodian, *handle).await.is_empty());
+    }
+    // It answers again: still due, it is listed at the next pass and its mint detected.
+    second.lock().unwrap().delay_ms = 0;
+    custodian.monitor_authority().await.unwrap();
+    assert_eq!(fast.listings(), 6, "the fast destination is not due again");
+    assert_eq!(slow.listings(), 9);
+    for handle in &handles {
+        assert_eq!(detections(&custodian, *handle).await, vec![1]);
+    }
+}
+
+/// SEC-7.11-ORP-AF: the custodian admits no more watched destinations than it can list within
+/// the cadence when every listing takes its whole deadline (128); the credential that would
+/// exceed that is refused `overloaded`, and nothing of it is held.
+#[tokio::test]
+async fn af5_refuses_more_destinations_than_it_can_list_within_the_cadence() {
+    let world = World::start(true).await;
+    let destination = |index: usize| Destination::Origin {
+        origin: format!("https://issuer-{index}.test"),
+        identity_pin: [9; 32],
+    };
+    let accept = |index: usize| {
+        let world = &world;
+        async move {
+            let policy = policy(
+                &world.creator,
+                world.key(),
+                SecretKind::Token,
+                vec![
+                    create_order(destination(2 * index)),
+                    get_order(destination(2 * index + 1), MraClass::Mra3, None),
+                ],
+                Some(5),
+                world.env.now(),
+            );
+            // Generated in custody: no import counts against N_import.
+            let request = world.creator.request(
+                &policy,
+                IngestOrigin::Generate,
+                world.key(),
+                0,
+                world.env.now(),
+            );
+            let payload = sealed(
+                world
+                    .custodian
+                    .generate(
+                        &world.creator.context(),
+                        request,
+                        rtk_custodian::protocol::GenerateSpec::Token { bytes: 32 },
+                    )
+                    .await,
+            );
+            (
+                policy.handle,
+                world
+                    .custodian
+                    .accept(payload, world.creator.facts(IngestOrigin::Generate))
+                    .await,
+            )
+        }
+    };
+    // Two destinations each: 64 credentials fill the 128 watched destinations.
+    for index in 0..64 {
+        accept(index).await.1.unwrap();
+    }
+    let (handle, refused) = accept(64).await;
+    assert_eq!(refused.unwrap_err().outcome, Outcome::Overloaded);
+    assert!(world.custodian.explain(handle).await.is_err());
+}
+
+/// SEC-7.11-ORP-AF: the limit is on the destinations the monitor lists, not on how many
+/// credentials a custodian ever held. A revoked, burned or expired credential is never listed
+/// again, so its destinations are free for a new credential at once; the live ones stay capped.
+#[tokio::test]
+async fn af5_frees_the_destinations_of_a_revoked_burned_or_expired_credential() {
+    let world = World::start(true).await;
+    let destination = |index: usize| Destination::Origin {
+        origin: format!("https://issuer-{index}.test"),
+        identity_pin: [9; 32],
+    };
+    let accept = |index: usize, lifetime: DurationMs| {
+        let world = &world;
+        async move {
+            let mut policy = policy(
+                &world.creator,
+                world.key(),
+                SecretKind::Token,
+                vec![
+                    create_order(destination(2 * index)),
+                    get_order(destination(2 * index + 1), MraClass::Mra3, None),
+                ],
+                Some(5),
+                world.env.now(),
+            );
+            policy.expires = world.env.now().saturating_add(lifetime);
+            let request = world.creator.request(
+                &policy,
+                IngestOrigin::Generate,
+                world.key(),
+                0,
+                world.env.now(),
+            );
+            let payload = sealed(
+                world
+                    .custodian
+                    .generate(
+                        &world.creator.context(),
+                        request,
+                        rtk_custodian::protocol::GenerateSpec::Token { bytes: 32 },
+                    )
+                    .await,
+            );
+            world
+                .custodian
+                .accept(payload, world.creator.facts(IngestOrigin::Generate))
+                .await
+                .map(|_| policy.handle)
+                .map_err(|error| error.outcome)
+        }
+    };
+    let day = DurationMs::from_days(1);
+    // 64 credentials, two destinations each, fill the 128; one of them expires within the hour.
+    let mut held = Vec::new();
+    for index in 0..63 {
+        held.push(accept(index, day).await.unwrap());
+    }
+    accept(63, DurationMs::from_mins(60)).await.unwrap();
+    assert_eq!(accept(64, day).await, Err(Outcome::Overloaded));
+    world.custodian.revoke(held[0]).await.unwrap();
+    accept(65, day)
+        .await
+        .expect("a revoked credential frees its destinations");
+    assert_eq!(accept(66, day).await, Err(Outcome::Overloaded));
+    world.custodian.burn(held[1]).await.unwrap();
+    accept(67, day)
+        .await
+        .expect("a burned credential frees its destinations");
+    assert_eq!(accept(68, day).await, Err(Outcome::Overloaded));
+    world.env.clock.advance(DurationMs::from_mins(61));
+    accept(69, day)
+        .await
+        .expect("an expired credential frees its destinations");
+    assert_eq!(accept(70, day).await, Err(Outcome::Overloaded));
+}
+
+/// Run `pass` with the injected clock following real time, as the monitor's driver lives it.
+async fn in_real_time<T>(
+    clock: &rtk_env::ManualClock,
+    pass: impl std::future::Future<Output = T>,
+) -> T {
+    tokio::pin!(pass);
+    let started = Instant::now();
+    let mut followed = 0;
+    let mut follow = || {
+        let elapsed = started.elapsed().as_millis() as u64;
+        clock.advance(DurationMs::from_millis(elapsed - followed));
+        followed = elapsed;
+    };
+    loop {
+        tokio::select! {
+            output = &mut pass => {
+                follow();
+                return output;
+            }
+            () = tokio::time::sleep(Duration::from_millis(20)) => follow(),
+        }
+    }
+}
+
+/// SEC-7.11-ORP-AF (AF5): every destination is listed "at least every `orp-monitor-cadence`",
+/// whatever the passes around it do. A pass lists what is due when it starts. Here a healthy
+/// destination falls due just after one starts, behind passes as long as they can be: 127
+/// issuers that never answer within the listing deadline, the healthy one last in every pass,
+/// and the driver's wake-up interval between passes. It is still listed within its cadence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn af5_lists_a_healthy_destination_within_its_cadence_behind_the_longest_passes() {
+    let mut env = Env::new();
+    env.key_store = key_file(env.dir.path());
+    let ca = rtk_testkit::TestCa::new();
+    // An issuer that answers no listing within the deadline once the credentials are held.
+    let stalled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let slow = Fake::start(&ca, {
+        let stalled = stalled.clone();
+        move |_: &Seen| {
+            let reply = Reply::Json(503, json!({"error": "unavailable"}));
+            if stalled.load(std::sync::atomic::Ordering::SeqCst) {
+                Reply::Delayed(15_000, Box::new(reply))
+            } else {
+                reply
+            }
+        }
+    })
+    .await;
+    // A healthy issuer, which notes on the custodian's clock when it is asked.
+    let healthy = Arc::new(Mutex::new(Acme::default()));
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let fast = Fake::start(&ca, {
+        let (answer, asked, clock) = (acme(healthy.clone()), asked.clone(), env.clock.clone());
+        move |seen: &Seen| {
+            if seen.path == "/v1/keys" {
+                asked
+                    .lock()
+                    .unwrap()
+                    .push(rtk_env::Clock::now(clock.as_ref()));
+            }
+            answer(seen)
+        }
+    })
+    .await;
+    let mut config = env.config();
+    config.network = Some(network(
+        &ca,
+        &[fast.origin.as_str(), slow.origin.as_str()],
+        env.clock.clone(),
+    ));
+    config.reviewed_adapters = BTreeSet::from([common::reviewed("acme-http")]);
+    let custodian = Custodian::open(config).await.unwrap();
+    let key = custodian.identity().custodian_key;
+    let creator = Creator::new(1);
+    // 127 credentials for the stalled issuer, generated in custody.
+    for _ in 0..127 {
+        let policy = policy(
+            &creator,
+            key,
+            SecretKind::Token,
+            vec![create_order(slow.destination())],
+            Some(5),
+            env.now(),
+        );
+        let request = creator.request(&policy, IngestOrigin::Generate, key, 0, env.now());
+        let payload = sealed(
+            custodian
+                .generate(
+                    &creator.context(),
+                    request,
+                    rtk_custodian::protocol::GenerateSpec::Token { bytes: 32 },
+                )
+                .await,
+        );
+        custodian
+            .accept(payload, creator.facts(IngestOrigin::Generate))
+            .await
+            .unwrap();
+    }
+    // 61 s later the healthy credential, with the last handle: every pass lists it last.
+    env.clock.advance(DurationMs::from_secs(61));
+    let value = bearer();
+    healthy
+        .lock()
+        .unwrap()
+        .keys
+        .push(String::from_utf8(value.clone()).unwrap());
+    let mut last = policy(
+        &creator,
+        key,
+        SecretKind::Token,
+        vec![create_order(fast.destination())],
+        Some(5),
+        env.now(),
+    );
+    last.handle = rtk_types::SecretHandleId::from_bytes([0xff; 16]);
+    import(&custodian, &creator, &last, &value, env.now()).await;
+    assert_eq!(asked.lock().unwrap().len(), 1, "listed at acceptance");
+    // The stalled credentials fall due, and a pass starts while the healthy one is 239 s old.
+    stalled.store(true, std::sync::atomic::Ordering::SeqCst);
+    env.clock.advance(DurationMs::from_secs(239));
+    in_real_time(&env.clock, custodian.monitor_authority())
+        .await
+        .unwrap();
+    // The driver sleeps its 20 s wake-up interval, then runs its next pass.
+    env.clock.advance(DurationMs::from_secs(20));
+    in_real_time(&env.clock, custodian.monitor_authority())
+        .await
+        .unwrap();
+    let mut times = asked.lock().unwrap().clone();
+    times.push(env.now());
+    for pair in times.windows(2) {
+        let waited = pair[1].checked_since(pair[0]).unwrap();
+        assert!(
+            waited <= rtk_types::defaults::ORP_MONITOR_CADENCE,
+            "the healthy destination went {} ms without a listing: {times:?}",
+            waited.as_millis()
+        );
+    }
+}
+
+/// SEC-7.11-ROTATE: a rotation is the creator's own. A newer generation of a held handle that is
+/// signed under another root than the held generation's replaces nothing: it is refused, and
+/// the held generation keeps working.
+#[tokio::test]
+async fn a_rotation_signed_under_another_root_replaces_nothing() {
+    let world = World::start(true).await;
+    let value = bearer();
+    world
+        .acme
+        .lock()
+        .unwrap()
+        .keys
+        .push(String::from_utf8(value.clone()).unwrap());
+    let now = world.env.now();
+    let first = policy(
+        &world.creator,
+        world.key(),
+        SecretKind::Token,
+        vec![create_order(world.fake.destination())],
+        Some(5),
+        now,
+    );
+    import(&world.custodian, &world.creator, &first, &value, now).await;
+    // The same principal, but a policy issuer the held generation was never signed by.
+    let issuer = rtk_policy::CapabilityIssuer::from_bytes(&[0x5a; 32]);
+    let other = Creator {
+        principal: world.creator.principal,
+        root: issuer.root().unwrap(),
+        issuer,
+    };
+    let mut second = first.clone();
+    second.generation = Generation(2);
+    let payload = import_payload(&world.custodian, &other, &second, &bearer(), now).await;
+    assert_eq!(
+        world
+            .custodian
+            .accept(payload, other.facts(IngestOrigin::Import))
+            .await
+            .unwrap_err()
+            .outcome,
+        Outcome::PolicyDenied
+    );
+    let cell = Cell::register(&world.custodian, now).await;
+    done(
+        &world
+            .custodian
+            .use_secret(cell.call(
+                &world.creator,
+                &first,
+                "bound:acme-http:create_order",
+                &order(1),
+                journaled(),
+                None,
+                now,
+            ))
+            .await,
+    );
+    assert_eq!(
+        world.fake.seen().pop().unwrap().authorization.unwrap(),
+        ["Bearer ", std::str::from_utf8(&value).unwrap()].concat(),
+        "the held generation's value is still the one used"
+    );
+}
+
 /// MED-10.6-SECRET, SEC-7.11-CREATE-GEN-EXCH: an exchange is an E3 effect. It is bound to the
 /// endpoint's journaled key before the issuer is called; killed after binding, the retry under
 /// that key is `outcome-unknown` and the code is never redeemed by the custodian again. A new
@@ -2281,6 +2851,20 @@ async fn an_exchange_is_bound_before_the_issuer_is_called_and_never_redeemed_twi
         0,
         "never redeemed under a key that may have been sent"
     );
+    // The code is credential material: no Debug rendering of the exchange shows it.
+    let mut shown = spec(random32());
+    shown.code = "a-code-never-shown".into();
+    assert!(!format!("{shown:?}").contains("a-code-never-shown"));
+    // A first redemption under a fresh key needs its code; without one nothing is sent.
+    let mut codeless = spec(random32());
+    codeless.code = "".into();
+    assert_eq!(
+        custodian
+            .exchange(&creator.context(), request.clone(), codeless)
+            .await,
+        IngestAnswer::Refused(Outcome::Malformed)
+    );
+    assert_eq!(tokens(), 0);
     let answer = custodian
         .exchange(&creator.context(), request, spec(random32()))
         .await;
@@ -3267,4 +3851,74 @@ async fn destroying_a_cell_after_commit_does_not_block_reopen() {
         2.0
     );
     assert_eq!(probes(&fake), 2);
+}
+
+/// Spec 12 §4.3 and §6 items 15–16: the custodian states which refusals sent nothing. A use it
+/// refuses at admission says so (`before_call`); a use whose call reached the destination and
+/// then failed does not, though its answer is a refusal like any other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_an_admission_refusal_says_nothing_was_sent() {
+    // Failpoints are process-global; isolate the post-call failure from other tests.
+    const CHILD: &str = "RTK_BEFORE_CALL_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "only_an_admission_refusal_says_nothing_was_sent",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let world = World::start(true).await;
+    let (p, _) = world
+        .secret(vec![create_order(world.fake.destination())], Some(1))
+        .await;
+    let cell = Cell::register(&world.custodian, world.env.now()).await;
+    let place = || {
+        cell.call(
+            &world.creator,
+            &p,
+            "bound:acme-http:create_order",
+            &order(1),
+            journaled(),
+            None,
+            world.env.now(),
+        )
+    };
+    // The call reaches the destination; the custodian fails after it.
+    rtk_env::failpoints::set(
+        "custodian.use.after_call",
+        rtk_env::failpoints::Action::Error,
+    );
+    let failed = world.custodian.use_secret(place()).await;
+    rtk_env::failpoints::remove("custodian.use.after_call");
+    assert_eq!(
+        world.fake.seen().len(),
+        1,
+        "the order reached the destination"
+    );
+    assert!(matches!(failed.result, UseResult::Refused(_)), "{failed:?}");
+    assert!(
+        !failed.before_call,
+        "a failure after the call never says nothing was sent"
+    );
+    // The single use is spent: the next is refused at admission, and nothing is sent.
+    let refused = world.custodian.use_secret(place()).await;
+    assert_eq!(world.fake.seen().len(), 1);
+    assert!(
+        matches!(refused.result, UseResult::Refused(_)),
+        "{refused:?}"
+    );
+    assert!(refused.before_call, "an admission refusal sent nothing");
 }

@@ -33,6 +33,11 @@ adapter-crypto = ["rtk-custodian/adapter-crypto"]
 adapter-decrypt = ["rtk-custodian/adapter-decrypt"]
 adapter-git = ["rtk-custodian/adapter-git"]
 adapter-registry = ["rtk-custodian/adapter-registry"]
+adapter-ci = ["rtk-custodian/adapter-ci"]
+# Configured selection of a remote custodian's use API (§17.5, SC-1).
+remote-custodian = ["rtk-custodian/remote-custodian"]
+# T-CELL veiled cells on Linux KVM hosts (§7.11); `rtk-cell-init` ships beside `rtkd`.
+cell-hypervisor = ["rtk-custodian/cell-hypervisor"]
 adapter-ssh = ["rtk-custodian/adapter-ssh"]
 adapter-postgres = ["rtk-custodian/adapter-postgres"]
 adapter-llm = ["rtk-custodian/adapter-llm"]
@@ -100,6 +105,8 @@ seccompiler.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]
+rtk-custodian = { workspace = true, features = ["remote-custodian"] }
+rtk-net.workspace = true
 rusqlite.workspace = true
 proptest.workspace = true
 rand_chacha.workspace = true
@@ -134,8 +141,3 @@ name = "ops_identity_native_members"
 path = "tests/ops_identity_native_members.rs"
 harness = false
 
-[[test]]
-name = "bridge_workers"
-path = "tests/bridge_workers.rs"
-harness = false
-required-features = ["notify"]

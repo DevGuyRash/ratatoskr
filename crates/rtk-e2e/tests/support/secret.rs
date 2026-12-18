@@ -497,6 +497,99 @@ impl Fixture {
         // A cold optimized CLI build can exceed the import policy lifetime.
         // Start that clock only after the command is available.
         crate::support::binary("rtk-cli", "rtk").await;
+        let metadata = self.metadata(value.len(), adjust);
+        self.daemon
+            .cli(
+                &["secret", "put", "--metadata", &metadata.to_string()],
+                Some(value),
+            )
+            .await
+    }
+    /// Have the custodian generate `generate` (§7.11 "generate") under the fixture's policy,
+    /// adjusted by `adjust`: nothing is uploaded. The put creates the secret at once, or, when
+    /// the policy carries pass-through uses whose controller grants need the ceremony, asks for
+    /// its activation. `rotates` names the handle whose next generation this is (§7.11
+    /// "rotate").
+    pub async fn generate(
+        &self,
+        generate: serde_json::Value,
+        rotates: Option<SecretHandleId>,
+        adjust: impl FnOnce(&mut serde_json::Value),
+    ) -> (SecretHandleId, Result<SecretCreated, rtk_proto::Proposal>) {
+        let metadata = self.metadata(0, |metadata| {
+            metadata["origin"] = "generate".into();
+            metadata["declared_entropy_bits"] = serde_json::Value::Null;
+            adjust(metadata);
+        });
+        let mut request = serde_json::json!({"metadata": metadata, "generate": generate});
+        if let Some(handle) = rotates {
+            request["rotates"] = serde_json::json!(handle);
+        }
+        let (status, response) = self
+            .daemon
+            .cli(&["secret", "put", "--metadata", &request.to_string()], None)
+            .await;
+        if status.success() {
+            let created: SecretCreated =
+                serde_json::from_value(response["reply"]["result"].clone())
+                    .unwrap_or_else(|_| panic!("a generated secret: {response}"));
+            return (created.secret.handle.decode().unwrap().id(), Ok(created));
+        }
+        assert_eq!(
+            response["reply"]["outcome"],
+            "ceremony-required",
+            "generate decision: {response}; daemon diagnostics: {}",
+            String::from_utf8_lossy(&self.daemon.process.as_ref().unwrap().stderr())
+        );
+        let (handle, proposal) = self.proposal(&response).await;
+        (handle, Err(proposal))
+    }
+    /// Have the custodian redeem `code` (`code [LF verifier]`) at the fixture API's token
+    /// endpoint (§7.11 "exchange"): the CLI streams the code straight to the custodian, which
+    /// holds it until the activation.
+    pub async fn exchange(&self, code: &[u8]) -> (SecretHandleId, rtk_proto::Proposal) {
+        // The issuer documents its tokens as 64 hexadecimal characters: 256 bits.
+        let metadata = self.metadata(code.len(), |metadata| {
+            metadata["origin"] = "exchange".into();
+        });
+        let request = serde_json::json!({
+            "metadata": metadata,
+            "exchange": {
+                "token_url": format!("{}/oauth/token", self.api.origin()),
+                "client_id": rtk_testkit::credential_api::OAUTH_CLIENT,
+                "redirect_uri": "https://localhost/callback"
+            }
+        });
+        let (status, response) = self
+            .daemon
+            .cli(
+                &["secret", "put", "--metadata", &request.to_string()],
+                Some(code),
+            )
+            .await;
+        self.pending(status, response).await
+    }
+    /// The proposal a put named.
+    async fn proposal(
+        &self,
+        response: &serde_json::Value,
+    ) -> (SecretHandleId, rtk_proto::Proposal) {
+        let proposal = serde_json::from_value(response["reply"]["proposal_id"].clone()).unwrap();
+        let view = completed(
+            self.daemon
+                .call::<ops::ProposalGet>(&ProposalRequest { proposal })
+                .await,
+        );
+        let proposal = view.proposal.decode().unwrap();
+        let (policy, _) = rtkd_core::ops::secret::activation_decision(&proposal.decision).unwrap();
+        (policy.handle, proposal)
+    }
+    /// The fixture's import metadata for a value of `value_len` bytes, adjusted by `adjust`.
+    pub fn metadata(
+        &self,
+        value_len: usize,
+        adjust: impl FnOnce(&mut serde_json::Value),
+    ) -> serde_json::Value {
         let golden: serde_json::Value = serde_json::from_slice(include_bytes!(
             "../../../rtk-api/tests/golden/requests.json"
         ))
@@ -506,7 +599,7 @@ impl Fixture {
         metadata["recipients"] = serde_json::json!([self.up.principal]);
         metadata["display_name"] = "pinned e2e credential".into();
         metadata["origin"] = "import".into();
-        metadata["value_len"] = value.len().into();
+        metadata["value_len"] = value_len.into();
         metadata["declared_entropy_bits"] = 256.into();
         metadata["policy"]["budget"] = serde_json::json!({"mode":"partitioned","uses":2,"slices":[{"recipient":self.up.principal,"size":2}]});
         metadata["policy"]["expiry"] = serde_json::json!(
@@ -520,12 +613,7 @@ impl Fixture {
         adjust(&mut metadata);
         let _: SecretMetadataInput = serde_json::from_value(metadata.clone())
             .expect("fixture uses the public secret metadata contract");
-        self.daemon
-            .cli(
-                &["secret", "put", "--metadata", &metadata.to_string()],
-                Some(value),
-            )
-            .await
+        metadata
     }
     /// The proposal an import left pending activation.
     async fn pending(
@@ -540,16 +628,7 @@ impl Fixture {
             "import metadata decision: {response}; daemon diagnostics: {}",
             String::from_utf8_lossy(&self.daemon.process.as_ref().unwrap().stderr())
         );
-        let proposal = serde_json::from_value(response["reply"]["proposal_id"].clone()).unwrap();
-        let view = completed(
-            self.daemon
-                .call::<ops::ProposalGet>(&ProposalRequest { proposal })
-                .await,
-        );
-        let proposal = view.proposal.decode().unwrap();
-        let policy: rtk_secrets::policy::UsePolicy =
-            rtk_codec::from_slice(&proposal.decision).unwrap();
-        (policy.handle, proposal)
+        self.proposal(&response).await
     }
     pub async fn confirm(&self, proposal: &rtk_proto::Proposal) -> ConfirmRequest {
         let binary = self.binary.clone();
@@ -585,11 +664,16 @@ impl Fixture {
                 );
                 std::thread::sleep(Duration::from_millis(10));
             };
-            assert!(
+            // A pass-through use is shown reveal-equivalent; a policy without one is not.
+            let (policy, _) =
+                rtkd_core::ops::secret::activation_decision(&proposal.decision).unwrap();
+            assert_eq!(
                 rendered["rendered"]
                     .as_str()
                     .unwrap()
-                    .contains("reveal-equivalent")
+                    .contains("reveal-equivalent"),
+                policy.uses.iter().any(|clause| clause.class
+                    == rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4))
             );
             // The test plays the human: it types back the code this device printed. A real
             // human compares the code shown on both sides (§20.1); the digest is checked below.
@@ -631,8 +715,7 @@ impl Fixture {
         &self,
         proposal: &rtk_proto::Proposal,
     ) -> Vec<rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>> {
-        let policy: rtk_secrets::policy::UsePolicy =
-            rtk_codec::from_slice(&proposal.decision).unwrap();
+        let (policy, _) = rtkd_core::ops::secret::activation_decision(&proposal.decision).unwrap();
         policy
             .uses
             .iter()

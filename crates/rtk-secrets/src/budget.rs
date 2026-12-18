@@ -10,6 +10,13 @@ pub enum BudgetMode {
     Partitioned,
     Sequenced,
 }
+impl BudgetMode {
+    /// Whether a secret under this budget may be backed up (§7.11 "Backups"): a partitioned
+    /// slice never is, so a restore cannot re-spend its uses.
+    pub fn backed_up(self) -> bool {
+        self != BudgetMode::Partitioned
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SliceGrant {
@@ -330,7 +337,7 @@ impl CountBudget {
         }
     }
     pub fn backup_allowed(&self) -> bool {
-        self.mode != BudgetMode::Partitioned
+        self.mode.backed_up()
     }
 }
 

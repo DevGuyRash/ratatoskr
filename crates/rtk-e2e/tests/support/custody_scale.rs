@@ -180,6 +180,7 @@ async fn run_agent(
             command: command(program, agent.form, start, uses, origin),
             secrets: vec![mount],
             enforcement: EnforcementClass::X2,
+            budget: None,
         };
         let response = fixture
             .daemon
@@ -465,6 +466,7 @@ async fn a_bound_tool_disconnected_before_the_permit_is_unavailable() {
             destination: "acme-http".into(),
         }],
         enforcement: EnforcementClass::X2,
+        budget: None,
     };
     let result = fixture.daemon.call::<ops::Run>(&request).await;
     let calls = (fixture.api.authorized(), fixture.api.refused());

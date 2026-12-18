@@ -295,6 +295,10 @@ pub struct VeiledUseInput {
     pub executable_digest: [u8; 32],
     /// Exact permitted argument vector, including order.
     pub arguments: Vec<String>,
+    /// The declared alphabet of each release: 2^bits symbols, of which `sealed` and the error
+    /// symbol are two; every release is charged this many bits (§7.11 C1, CI-5).
+    #[schemars(range(min = 2, max = 16))]
+    pub alphabet_bits: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]

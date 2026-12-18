@@ -1,4 +1,5 @@
 //! Value-free identity and authority facts for the daemon's §7.11 custodian driver.
+use crate::endpoint::Ctx;
 use crate::{Endpoint, Result, SdkError};
 use rtk_broker::endpoint_feeds::FeedCursor;
 use rtk_crypto::VerifyingKey;
@@ -111,8 +112,10 @@ fn revoked(tx: &crate::store::Tx<'_>, handle: rtk_types::SecretHandleId) -> Resu
         .unwrap_or(false))
 }
 
-fn gate_state(
-    ctx: &mut crate::endpoint::Ctx<'_>,
+/// The gate facts for `right` in `space`, read in the caller's transaction: the endpoint's
+/// current authenticated rights, feed freshness, restore and andon gates.
+pub(crate) fn gate_state(
+    ctx: &mut Ctx<'_>,
     space: SpaceId,
     right: &str,
 ) -> Result<SecretGateState> {

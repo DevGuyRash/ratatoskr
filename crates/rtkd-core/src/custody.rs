@@ -14,9 +14,10 @@ use rtk_custodian::{
 use rtk_env::{Clock, SystemClock};
 use rtk_ipc::{ClientToken, TokenRegistry};
 use rtk_secrets::custody::Conformance;
-use rtk_types::{CustodianClass, HasOutcome, Outcome, PrincipalId};
+use rtk_types::{CustodianClass, HasOutcome, Outcome, PrincipalId, SecretHandleId};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::Arc,
@@ -27,6 +28,355 @@ use zeroize::Zeroizing;
 
 const MAX_CREATORS: usize = 32;
 const CREATOR_LEASE: Duration = Duration::from_secs(3600);
+/// The longest authorization code, with its PKCE verifier, an exchange stages.
+pub(crate) const MAX_CODE_BYTES: usize = 4096;
+/// How many exchanges may wait for their activation at once.
+const MAX_STAGED_CODES: usize = 32;
+/// How long an uploaded authorization code waits for its activation: an activation proposal's
+/// own lifetime. Issuers expire codes sooner.
+const CODE_LIFETIME: Duration = Duration::from_secs(15 * 60);
+
+/// The OAuth 2.0 authorization-code redemption an `exchange` creation performs (§7.11).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExchangeTarget {
+    /// The issuer's token endpoint.
+    pub token_url: String,
+    /// The OAuth client identifier.
+    pub client_id: String,
+    /// The redirect URI the code was issued for.
+    pub redirect_uri: String,
+}
+
+/// Authorization codes uploaded for `exchange` creations (§7.11 "exchange", §10.6), held in the
+/// custodian child until the activation that journals the exchange redeems them. Each is taken
+/// once, the set is bounded in size and age, and nothing of it is persisted.
+#[derive(Clone, Default)]
+pub(crate) struct StagedCodes(Arc<tokio::sync::Mutex<BTreeMap<SecretHandleId, StagedCode>>>);
+struct StagedCode {
+    code: Zeroizing<String>,
+    verifier: Option<Zeroizing<String>>,
+    staged: tokio::time::Instant,
+}
+impl StagedCodes {
+    /// Hold the uploaded `code [LF code_verifier]` for the exchange `request` creates.
+    pub(crate) async fn stage(
+        &self,
+        request: &rtk_proto::IngestRequest,
+        value: Zeroizing<Vec<u8>>,
+    ) -> rtk_custodian::protocol::IngestAnswer {
+        use rtk_custodian::protocol::IngestAnswer;
+        let Ok(bundle) = rtk_custodian::PolicyBundle::decode(&request.policy) else {
+            return IngestAnswer::Refused(Outcome::Malformed);
+        };
+        let Ok(text) = std::str::from_utf8(&value) else {
+            return IngestAnswer::Refused(Outcome::Malformed);
+        };
+        let (code, verifier) = match text.split_once('\n') {
+            Some((code, verifier)) => (code, Some(verifier)),
+            None => (text, None),
+        };
+        // RFC 6749 §4.1.2: a code is visible ASCII; RFC 7636 §4.1: a verifier is 43 to 128
+        // unreserved characters.
+        if code.is_empty()
+            || !code.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
+            || verifier.is_some_and(|verifier| {
+                !(43..=128).contains(&verifier.len())
+                    || !verifier.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
+                    })
+            })
+        {
+            return IngestAnswer::Refused(Outcome::Malformed);
+        }
+        let mut codes = self.0.lock().await;
+        codes.retain(|_, staged| staged.staged.elapsed() < CODE_LIFETIME);
+        let handle = bundle.policy.handle;
+        if codes.len() >= MAX_STAGED_CODES && !codes.contains_key(&handle) {
+            return IngestAnswer::Refused(Outcome::Overloaded);
+        }
+        codes.insert(
+            handle,
+            StagedCode {
+                code: Zeroizing::new(code.to_owned()),
+                verifier: verifier.map(|verifier| Zeroizing::new(verifier.to_owned())),
+                staged: tokio::time::Instant::now(),
+            },
+        );
+        IngestAnswer::PendingActivation {
+            exposure: vec![
+                "the authorization code reached only the custodian; once activated, the issuer and the custodian alone see the value".to_owned(),
+            ],
+        }
+    }
+    /// The code staged for `handle`, once. A retry under an already bound key needs none.
+    async fn take(&self, handle: SecretHandleId) -> Option<StagedCode> {
+        let mut codes = self.0.lock().await;
+        codes.retain(|_, staged| staged.staged.elapsed() < CODE_LIFETIME);
+        codes.remove(&handle)
+    }
+}
+
+/// Where a custody backup opened with its recovery key waits for the custodian's next start.
+const RESTORE_FILE: &str = "restore.rce";
+/// Written once the original store is wholly set aside for a restore.
+const RESTORE_STARTED: &str = "restore.started";
+/// The custodian's SQLite store files.
+const STORE_FILES: [&str; 3] = ["custodian.db", "custodian.db-wal", "custodian.db-shm"];
+
+/// The custody backup staged for a restore (§7.9, §7.11 "Backups"), held in the custodian child
+/// until the CLI streams the recovery key for it; a newer one replaces it. Opening it writes it,
+/// sealed under the restored identity's own keys, where the custodian adopts it on its next
+/// start, and then restarts the custodian.
+#[derive(Clone)]
+pub(crate) struct Restores {
+    staged: Arc<tokio::sync::Mutex<Option<(rtk_types::RequestId, rtk_proto::CustodyBackup)>>>,
+    directory: PathBuf,
+    keys: Arc<FileKeyStore>,
+    /// A PostgreSQL store is not replaced by a restore.
+    sqlite: bool,
+    restart: tokio_util::sync::CancellationToken,
+}
+impl Restores {
+    /// Hold `backup` for a restore, in place of any staged before.
+    pub(crate) async fn stage(
+        &self,
+        backup: rtk_proto::CustodyBackup,
+    ) -> std::result::Result<rtk_types::RequestId, Outcome> {
+        if !self.sqlite {
+            return Err(Outcome::CapabilityAbsent);
+        }
+        let mut id = [0; 16];
+        rand_core::OsRng
+            .try_fill_bytes(&mut id)
+            .map_err(|_| Outcome::Failed)?;
+        let id = rtk_types::RequestId::from_bytes(id);
+        *self.staged.lock().await = Some((id, backup));
+        Ok(id)
+    }
+    /// Open the backup staged as `id` with the recovery seed, keep it for the next start, and
+    /// restart the custodian, which then adopts it. Refused (`policy-denied`) while the
+    /// custodian holds a secret: a restore replaces its whole store. The custodian stops,
+    /// together with that check, before the restore is kept, and takes no secret until the
+    /// restart has adopted it: the next start adopts a kept restore before serving anything.
+    pub(crate) async fn open(
+        &self,
+        custodian: &Custodian,
+        id: rtk_types::RequestId,
+        seed: Zeroizing<Vec<u8>>,
+    ) -> rtk_custodian::protocol::IngestAnswer {
+        use rtk_custodian::protocol::IngestAnswer;
+        let Some((_, backup)) = self
+            .staged
+            .lock()
+            .await
+            .take_if(|(staged, _)| *staged == id)
+        else {
+            return IngestAnswer::Refused(Outcome::NotFound);
+        };
+        let Ok(seed) = <[u8; 32]>::try_from(seed.as_slice()) else {
+            return IngestAnswer::Refused(Outcome::Malformed);
+        };
+        let seed = Zeroizing::new(seed);
+        let restored = match rtk_custodian::backup::RestoredCustody::open(
+            &backup,
+            &seed,
+            self.keys.as_ref(),
+            &mut rand_core::OsRng,
+        ) {
+            Ok(restored) => restored,
+            Err(error) => return IngestAnswer::Refused(error.outcome),
+        };
+        if let Err(error) = custodian.stop_for_restore().await {
+            return IngestAnswer::Refused(error.outcome);
+        }
+        let written = (|| -> Result<()> {
+            let bytes = rtk_codec::to_vec(&restored).map_err(domain)?;
+            let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
+            std::io::Write::write_all(&mut file, &bytes)?;
+            file.as_file().sync_all()?;
+            file.persist(self.directory.join(RESTORE_FILE))
+                .map_err(|error| Error::Io(error.error))?;
+            std::fs::File::open(&self.directory)?.sync_all()?;
+            Ok(())
+        })();
+        if let Err(error) = written {
+            custodian.resume_without_restore().await;
+            return IngestAnswer::Refused(error.outcome());
+        }
+        // The answer goes out before the custodian restarts and adopts the restored identity.
+        let restart = self.restart.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            restart.cancel();
+        });
+        IngestAnswer::Restored {
+            custodian: restored.custodian(),
+        }
+    }
+}
+
+/// Open the custodian, adopting a restored custody backup when one waits (§7.9, §7.11
+/// "Backups"): the store the custodian had is set aside while it is restored into a new one,
+/// and put back if the restore fails. See [`set_aside`] and [`put_back`] for why no crash
+/// loses the original store or opens a partial restored one as live.
+async fn open_custodian(config: CustodianConfig, directory: &Path) -> Result<Custodian> {
+    let pending = directory.join(RESTORE_FILE);
+    let bytes = match std::fs::read(&pending) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            put_back(directory)?;
+            return Custodian::open(config).await.map_err(domain);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let restored: rtk_custodian::backup::RestoredCustody =
+        rtk_codec::from_slice(&bytes).map_err(|_| Error::malformed("restored custody backup"))?;
+    set_aside(directory)?;
+    match Custodian::open_restored(config, &restored).await {
+        Ok(custodian) => {
+            // The aside copy, then the marker, then the restore: a crash before the restore
+            // is removed restores again from the original being aside, or from nothing.
+            for name in STORE_FILES {
+                remove_if_present(&aside(directory, name))?;
+            }
+            remove_if_present(&directory.join(RESTORE_STARTED))?;
+            remove_if_present(&pending)?;
+            rtk_crypto::private_fs::sync_directory(directory)?;
+            Ok(custodian)
+        }
+        Err(error) => {
+            tracing::warn!(outcome = %error.outcome, "custody backup not restored; the custodian keeps its store");
+            // The original first, and only then the restore.
+            put_back(directory)?;
+            remove_if_present(&pending)?;
+            rtk_crypto::private_fs::sync_directory(directory)?;
+            Err(domain(error))
+        }
+    }
+}
+
+fn aside(directory: &Path, name: &str) -> PathBuf {
+    directory.join(format!("{name}.before-restore"))
+}
+
+fn remove_if_present(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Make room for a restore. Until the marker is written nothing of the restore exists, so a
+/// file still in place is the original's (a crash part-way through moving them leaves some in
+/// place) and is moved aside too; the marker then records that the original is wholly aside,
+/// so anything in place after it is a restore's own, partial until it succeeds, and goes.
+fn set_aside(directory: &Path) -> Result<()> {
+    let marker = directory.join(RESTORE_STARTED);
+    if marker.exists() {
+        for name in STORE_FILES {
+            remove_if_present(&directory.join(name))?;
+        }
+    } else {
+        for name in STORE_FILES {
+            if directory.join(name).exists() {
+                std::fs::rename(directory.join(name), aside(directory, name))?;
+            }
+        }
+        rtk_crypto::private_fs::sync_directory(directory)?;
+        std::fs::File::create(&marker)?.sync_all()?;
+    }
+    rtk_crypto::private_fs::sync_directory(directory)?;
+    Ok(())
+}
+
+/// Put an original store that is aside back in place, over whatever partial restored store is
+/// there, and clear the marker.
+fn put_back(directory: &Path) -> Result<()> {
+    if STORE_FILES
+        .iter()
+        .any(|name| aside(directory, name).exists())
+    {
+        for name in STORE_FILES {
+            remove_if_present(&directory.join(name))?;
+            if aside(directory, name).exists() {
+                std::fs::rename(aside(directory, name), directory.join(name))?;
+            }
+        }
+    }
+    remove_if_present(&directory.join(RESTORE_STARTED))?;
+    rtk_crypto::private_fs::sync_directory(directory)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod restore_steps {
+    use super::*;
+
+    fn write(directory: &Path, name: &str, contents: &str) {
+        std::fs::write(directory.join(name), contents).unwrap();
+    }
+    fn read(directory: &Path, name: &str) -> Option<String> {
+        std::fs::read_to_string(directory.join(name)).ok()
+    }
+
+    /// A crash part-way through moving the original aside: the WAL still in place is the
+    /// original's, and is moved aside, never deleted.
+    #[test]
+    fn an_interrupted_move_keeps_the_original_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        write(d, "custodian.db.before-restore", "original db");
+        write(d, "custodian.db-wal", "original wal");
+        set_aside(d).unwrap();
+        assert_eq!(
+            read(d, "custodian.db-wal.before-restore").as_deref(),
+            Some("original wal")
+        );
+        assert_eq!(
+            read(d, "custodian.db.before-restore").as_deref(),
+            Some("original db")
+        );
+        assert!(read(d, "custodian.db-wal").is_none());
+        // The restore then fails: the original is back, whole.
+        write(d, "custodian.db", "partial restore");
+        put_back(d).unwrap();
+        assert_eq!(read(d, "custodian.db").as_deref(), Some("original db"));
+        assert_eq!(read(d, "custodian.db-wal").as_deref(), Some("original wal"));
+        assert!(!d.join(RESTORE_STARTED).exists());
+    }
+
+    /// A crash after the original was wholly aside: what is in place is the restore's partial
+    /// store, and goes; the original stays aside for the retry.
+    #[test]
+    fn a_partial_restored_store_never_replaces_the_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        write(d, "custodian.db", "original db");
+        set_aside(d).unwrap();
+        write(d, "custodian.db", "partial restore");
+        set_aside(d).unwrap();
+        assert!(read(d, "custodian.db").is_none());
+        assert_eq!(
+            read(d, "custodian.db.before-restore").as_deref(),
+            Some("original db")
+        );
+    }
+
+    /// A crash on a failed restore's path after its restore record was dropped, or before the
+    /// original was put back: the next start puts the original back rather than deleting it,
+    /// and never opens the partial store as live.
+    #[test]
+    fn a_start_without_a_restore_puts_the_original_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        write(d, "custodian.db", "original db");
+        set_aside(d).unwrap();
+        write(d, "custodian.db", "partial restore");
+        put_back(d).unwrap();
+        assert_eq!(read(d, "custodian.db").as_deref(), Some("original db"));
+        assert!(read(d, "custodian.db.before-restore").is_none());
+    }
+}
 
 /// Operator-selected destinations and private CA for a custodian deployment. Values and
 /// passwords are forbidden here. The endpoint may use these public pins when signing policy.
@@ -73,6 +423,18 @@ enum Command {
         device_key: rtk_crypto::VerifyingKey,
         grants: Vec<rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>>,
     },
+    Generate {
+        creator: rtk_custodian::protocol::CreatorContext,
+        request: rtk_proto::IngestRequest,
+        spec: rtk_custodian::protocol::GenerateSpec,
+    },
+    Exchange {
+        creator: rtk_custodian::protocol::CreatorContext,
+        request: rtk_proto::IngestRequest,
+        target: ExchangeTarget,
+        attempt: rtk_types::AttemptId,
+        ext_key: rtk_proto::ExtKey,
+    },
     #[cfg(target_os = "linux")]
     IsolatedCell {
         principal: PrincipalId,
@@ -87,15 +449,39 @@ enum Command {
     },
     #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
     Proxy(crate::secret_proxy::ProxyRequest),
+    /// An opt-in custody backup sealed to this recovery key (§7.9, §7.11 "Backups").
+    Backup {
+        recovery: rtk_crypto::X25519Public,
+        declaration: String,
+    },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CustodianInfo {
     pub identity: CustodianIdentity,
     pub conformance: rtk_proto::Signed<rtk_custodian::ConformanceStatement>,
+    /// Whether veiled uses can run in this custodian's T-CELL (§7.11).
+    pub t_cell: rtk_custodian::TCellStatus,
+    /// The cores its L cells run on, which no E cell may run on (§7.11 T-CELL).
+    pub cell_cores: Vec<usize>,
+}
+impl CustodianInfo {
+    /// Why veiled use is unavailable here, when it is.
+    pub fn veiled_unavailable(&self) -> Option<&str> {
+        match &self.t_cell {
+            rtk_custodian::TCellStatus::Unavailable { reason } => Some(reason),
+            _ => None,
+        }
+    }
 }
 #[derive(Serialize, Deserialize)]
 enum Answer {
     Description(Box<CustodianInfo>),
+    Backup(
+        Box<(
+            rtk_proto::CustodyBackup,
+            Vec<(SecretHandleId, rtk_types::SpaceId)>,
+        )>,
+    ),
     Gate(Box<GateAnswer>),
     Creator(PathBuf),
     Ingest(Box<rtk_custodian::protocol::IngestAnswer>),
@@ -119,11 +505,36 @@ fn decode<T: for<'a> Deserialize<'a> + Serialize>(bytes: &[u8]) -> Result<T> {
     .map_err(domain)
 }
 
-/// Non-value-bearing gate handle. Liveness is checked by the supervisor on every call and a
-/// lost response is never retried. Creator credentials have no Debug/Serialize implementation.
+/// Non-value-bearing gate handle: the `rtkd custodian` child, or a remote custodian's use API.
+/// Liveness of the child is checked by the supervisor on every call and a lost response is never
+/// retried. Creator credentials have no Debug/Serialize implementation.
 #[derive(Clone)]
-pub struct CustodianPeer(pub RoleHandle);
+pub enum CustodianPeer {
+    /// The custodian child this daemon supervises.
+    Local(RoleHandle),
+    /// A remote custodian (§17.5 "Any platform, remote custodian": SC-1), reached only through
+    /// its mutually authenticated use API.
+    #[cfg(feature = "remote-custodian")]
+    Remote(Arc<RemoteCustodian>),
+}
 impl CustodianPeer {
+    /// Whether this custodian ingests from a local creator: only one on this host does
+    /// (§17.5: a remote custodian's ingest stays on its own host).
+    pub fn ingests_locally(&self) -> Result<()> {
+        self.local().map(|_| ())
+    }
+    /// The supervised child, for what only a custodian on this host can do: ingest from a local
+    /// creator, confined cells and the egress proxy. A remote custodian takes gate calls only.
+    fn local(&self) -> Result<&RoleHandle> {
+        match self {
+            Self::Local(handle) => Ok(handle),
+            #[cfg(feature = "remote-custodian")]
+            Self::Remote(_) => Err(Error::refused(
+                Outcome::CapabilityAbsent,
+                "a remote custodian takes gate calls only; its ingest and cells stay on its own host",
+            )),
+        }
+    }
     pub async fn activate(
         &self,
         creator: rtk_custodian::protocol::CreatorContext,
@@ -134,7 +545,7 @@ impl CustodianPeer {
     ) -> Result<rtk_custodian::protocol::IngestAnswer> {
         match decode(
             &self
-                .0
+                .local()?
                 .call(encode(&Command::Activate {
                     creator,
                     handle,
@@ -149,6 +560,57 @@ impl CustodianPeer {
             _ => Err(Error::malformed("custodian activation reply")),
         }
     }
+    /// `exchange` (§7.11, §10.6 E3): under the journaled attempt and its external key, the
+    /// custodian redeems the authorization code the creator uploaded to it and seals the
+    /// credential the issuer returns. Neither the code nor the credential crosses here.
+    pub async fn exchange(
+        &self,
+        creator: rtk_custodian::protocol::CreatorContext,
+        request: rtk_proto::IngestRequest,
+        target: ExchangeTarget,
+        attempt: rtk_types::AttemptId,
+        ext_key: rtk_proto::ExtKey,
+    ) -> Result<rtk_custodian::protocol::IngestAnswer> {
+        match decode(
+            &self
+                .local()?
+                .call(encode(&Command::Exchange {
+                    creator,
+                    request,
+                    target,
+                    attempt,
+                    ext_key,
+                })?)
+                .await?,
+        )? {
+            Answer::Ingest(answer) => Ok(*answer),
+            Answer::Refused(outcome) => Err(Error::refused(outcome, "custodian exchange")),
+            _ => Err(Error::malformed("custodian exchange reply")),
+        }
+    }
+    /// `generate` (§7.11): the custodian creates the value under the creator's signed policy
+    /// and answers with the sealed payload and the value's public part, never the value.
+    pub async fn generate(
+        &self,
+        creator: rtk_custodian::protocol::CreatorContext,
+        request: rtk_proto::IngestRequest,
+        spec: rtk_custodian::protocol::GenerateSpec,
+    ) -> Result<rtk_custodian::protocol::IngestAnswer> {
+        match decode(
+            &self
+                .local()?
+                .call(encode(&Command::Generate {
+                    creator,
+                    request,
+                    spec,
+                })?)
+                .await?,
+        )? {
+            Answer::Ingest(answer) => Ok(*answer),
+            Answer::Refused(outcome) => Err(Error::refused(outcome, "custodian generation")),
+            _ => Err(Error::malformed("custodian generation reply")),
+        }
+    }
     #[cfg(target_os = "linux")]
     pub async fn isolated_cell(
         &self,
@@ -160,7 +622,7 @@ impl CustodianPeer {
         child.evidence()?;
         match decode(
             &self
-                .0
+                .local()?
                 .call(encode(&Command::IsolatedCell {
                     principal,
                     key,
@@ -187,7 +649,7 @@ impl CustodianPeer {
     ) -> Result<rtk_types::SecretHandle> {
         match decode(
             &self
-                .0
+                .local()?
                 .call(encode(&Command::AcceptInCell {
                     payload,
                     facts,
@@ -220,7 +682,7 @@ impl CustodianPeer {
         // The frame ends with the raw seed, so it is zeroized wherever it is dropped.
         let mut bytes = Zeroizing::new(encode(&Command::Proxy(request))?);
         bytes.extend_from_slice(&*seed);
-        match decode(&self.0.call(std::mem::take(&mut *bytes)).await?)? {
+        match decode(&self.local()?.call(std::mem::take(&mut *bytes)).await?)? {
             Answer::Creator(socket) => {
                 crate::secret_proxy::ProxyConnection::connect(&socket, token, listener, output)
                     .await
@@ -229,17 +691,49 @@ impl CustodianPeer {
             _ => Err(Error::malformed("custodian proxy reply")),
         }
     }
+    /// The custodian's opt-in backup of its keys and held secrets, sealed to `recovery`, with
+    /// the secrets in it and their spaces (§7.9, §7.11 "Backups").
+    pub async fn backup(
+        &self,
+        recovery: rtk_crypto::X25519Public,
+        declaration: String,
+    ) -> Result<(
+        rtk_proto::CustodyBackup,
+        Vec<(SecretHandleId, rtk_types::SpaceId)>,
+    )> {
+        match decode(
+            &self
+                .local()?
+                .call(encode(&Command::Backup {
+                    recovery,
+                    declaration,
+                })?)
+                .await?,
+        )? {
+            Answer::Backup(backup) => Ok(*backup),
+            Answer::Refused(outcome) => Err(Error::refused(outcome, "custody backup")),
+            _ => Err(Error::malformed("custody backup reply")),
+        }
+    }
     pub async fn describe(&self) -> Result<CustodianInfo> {
-        match decode(&self.0.call(encode(&Command::Describe)?).await?)? {
+        #[cfg(feature = "remote-custodian")]
+        if let Self::Remote(remote) = self {
+            return remote.describe().await;
+        }
+        match decode(&self.local()?.call(encode(&Command::Describe)?).await?)? {
             Answer::Description(info) => Ok(*info),
             Answer::Refused(outcome) => Err(Error::refused(outcome, "custodian description")),
             _ => Err(Error::malformed("custodian description reply")),
         }
     }
     pub async fn gate(&self, request: GateCall) -> Result<GateAnswer> {
+        #[cfg(feature = "remote-custodian")]
+        if let Self::Remote(remote) = self {
+            return remote.client.call(&request).await.map_err(domain);
+        }
         match decode(
             &self
-                .0
+                .local()?
                 .call(encode(&Command::Gate(Box::new(request)))?)
                 .await?,
         )? {
@@ -276,13 +770,100 @@ impl CustodianPeer {
             Command::Creator(principal)
         })?);
         bytes.extend_from_slice(&*seed);
-        match decode(&self.0.call(std::mem::take(&mut *bytes)).await?)? {
+        match decode(&self.local()?.call(std::mem::take(&mut *bytes)).await?)? {
             Answer::Creator(socket) => Ok(CreatorConnection { socket, token }),
             Answer::Refused(outcome) => Err(Error::refused(outcome, "creator lease")),
             _ => Err(Error::malformed("creator lease reply")),
         }
     }
 }
+/// A remote custodian selected by configuration (§17.5 "Any platform, remote custodian"): the
+/// existing use API over mutually authenticated TLS 1.3 with pinned SPKIs. Every call is preceded
+/// by the custodian's signed conformance statement, verified against the configured identity and
+/// required to have earned SC-1; ingest and cells stay on the custodian's own host.
+#[cfg(feature = "remote-custodian")]
+pub struct RemoteCustodian {
+    client: rtk_custodian::remote::RemoteClient,
+    identity: CustodianIdentity,
+}
+#[cfg(feature = "remote-custodian")]
+impl RemoteCustodian {
+    /// Connect as `config` names and verify the custodian's SC-1 statement before any use.
+    pub async fn connect(config: &crate::config::RemoteCustodian) -> Result<Self> {
+        let read = |path: &Path| std::fs::read(path).map_err(Error::from);
+        let target = rtk_net::Destination::parse(&config.endpoint).map_err(domain)?;
+        let origin = rtk_net::Origin::parse(&config.endpoint).map_err(domain)?;
+        let mut policy = rtk_net::NetworkPolicy::default();
+        policy
+            .allowed_ports
+            .insert((target.protocol(), target.port()));
+        policy.allowed_origins.insert(origin.clone());
+        policy
+            .internal_destinations
+            .push(rtk_net::InternalDestination {
+                origin,
+                addresses: config.addresses.iter().copied().collect(),
+            });
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let network = rtk_custodian::NetworkConfig {
+            policy,
+            dns: Arc::new(rtk_net::SystemDns::new().map_err(domain)?),
+            roots: rtk_net::tls::TrustRoots::Private(vec![read(&config.ca)?.into()]),
+            clock,
+        };
+        let identity = rtk_net::tls::TlsIdentity::from_pkcs8(
+            vec![read(&config.client_certificate)?.into()],
+            Zeroizing::new(read(&config.client_key)?),
+        )
+        .map_err(domain)?;
+        let pin = |hex: &str| -> Result<rtk_net::tls::SpkiPin> {
+            let bytes: [u8; 32] = data_encoding::HEXLOWER_PERMISSIVE
+                .decode(hex.as_bytes())
+                .ok()
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or_else(|| Error::malformed("remote custodian SPKI pin"))?;
+            Ok(rtk_net::tls::SpkiPin(bytes))
+        };
+        let (active, backups) = config
+            .spki
+            .split_first()
+            .ok_or_else(|| Error::malformed("remote custodian SPKI pins"))?;
+        let pins = rtk_net::tls::SpkiPins::new(
+            pin(active)?,
+            backups.iter().map(|hex| pin(hex)).collect::<Result<_>>()?,
+        )
+        .map_err(domain)?;
+        let expected = config.identity()?;
+        let client = rtk_custodian::remote::RemoteClient::new(
+            network,
+            &config.endpoint,
+            &identity,
+            pins,
+            expected.clone(),
+        )
+        .map_err(domain)?;
+        let remote = Self {
+            client,
+            identity: expected,
+        };
+        remote.describe().await?;
+        Ok(remote)
+    }
+    /// The custodian's identity and its verified SC-1 statement. Veiled cells run beside a
+    /// custodian on the agent's host; this daemon has none.
+    async fn describe(&self) -> Result<CustodianInfo> {
+        let conformance = self.client.conformance().await.map_err(domain)?;
+        Ok(CustodianInfo {
+            identity: self.identity.clone(),
+            conformance,
+            t_cell: rtk_custodian::TCellStatus::Unavailable {
+                reason: "T-CELL unavailable: veiled cells run beside a custodian on this host, and this daemon's custodian is remote".to_owned(),
+            },
+            cell_cores: Vec::new(),
+        })
+    }
+}
+
 /// The caller streams directly to this socket with `rtk_custodian::serve::put_secret`.
 /// Neither method routes value bytes through the endpoint or the supervisor.
 pub struct CreatorConnection {
@@ -326,37 +907,63 @@ pub(crate) fn key_store(path: &Path) -> Result<Arc<FileKeyStore>> {
     Ok(Arc::new(store))
 }
 
-/// What a user install establishes about its custodian: a signed build statement and nothing
-/// that earns more than SC-3, same-host custody (ARCHITECTURE §17.5). The key-transparency
-/// digest binding and the reproducible harness pass are release evidence an installation has to
-/// bring; without them the class evaluates to SC-3 whatever is claimed.
-pub fn user_install() -> Conformance {
-    Conformance {
-        claimed: CustodianClass::Sc3,
-        signed_build_statement: true,
-        kt_digest_bound: false,
-        every_construction_listed: true,
-        reproducible_harness_pass: false,
-        pinned_vendor_attestation: false,
-        key_build_binding: false,
-        attested_until: None,
+/// T-CELL where this host constructs it (§7.11): the cell init ships beside `rtkd` under its
+/// own release-signed distribution artifact, which is checked against the configured release
+/// signers before the init is used, and the operator provisions veiled programs under
+/// `custodian/veiled`, one directory per SHA-256.
+fn cells(directory: &Path) -> CellBackend {
+    #[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
+    if let Ok(executable) = std::env::current_exe() {
+        return match signed_cell_init(directory) {
+            Ok(digest) => CellBackend::hypervisor_signed(
+                &executable.with_file_name(crate::ops::daemon::CELL_INIT),
+                &directory.join("veiled"),
+                digest,
+            ),
+            Err(error) => {
+                tracing::warn!(outcome = %error.outcome(), "T-CELL unavailable: the cell init has no valid signed distribution artifact");
+                CellBackend::Unconstructed(format!(
+                    "the cell init has no valid signed distribution artifact ({}: {})",
+                    crate::ops::daemon::CELL_INIT_DISTRIBUTION,
+                    error.outcome()
+                ))
+            }
+        };
     }
+    let _ = directory;
+    CellBackend::Unavailable
+}
+
+/// The digest the cell init's signed distribution artifact names, verified against the release
+/// signers this daemon's configuration trusts.
+#[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
+fn signed_cell_init(custodian: &Path) -> Result<[u8; 32]> {
+    use rtk_env::Clock;
+    let state = custodian
+        .parent()
+        .ok_or_else(|| Error::malformed("custodian state directory"))?;
+    let artifact: rtk_proto::Signed<rtk_sdk::installation::DistributionArtifact> =
+        rtk_codec::from_slice(&std::fs::read(
+            state.join(crate::ops::daemon::CELL_INIT_DISTRIBUTION),
+        )?)
+        .map_err(|_| Error::refused(Outcome::SignatureInvalid, "cell init distribution"))?;
+    let config = crate::config::DaemonConfig::from_toml(&std::fs::read_to_string(
+        state.join("daemon.toml"),
+    )?)?;
+    let digest = artifact.statement.sha256;
+    rtk_sdk::installation::DistributionArtifact::check(
+        &artifact,
+        crate::ops::daemon::CELL_INIT,
+        digest,
+        rtk_env::SystemClock.now(),
+        config.release_signers(),
+    )
+    .map_err(domain)?;
+    Ok(digest)
 }
 
 /// The managed custodian body, invoked only after synchronous role bootstrap in `main`.
-pub async fn run(context: RoleContext) -> Result<()> {
-    run_declared(context, user_install()).await
-}
-
-/// The managed custodian body, declaring the `facts` of the installation that started it. A
-/// custodian holds a secret for an S2 use (a bridge's or notify sender's platform credential)
-/// only at SC-2 or better (PRD §7.11: S2 is never used at SC-3), which an installation under
-/// separate service identities earns (PRD §17.5 minimum-construction table; spec 14 §2.4 and
-/// T-D5, `rtk install --system`). A class is earned from a signed conformance statement whose
-/// constructions match a §17.5 row and pass the §21.2 harness, shown as `declared` without an
-/// attestation (PRD §7.11 decision on custodian classes), so the class is evaluated from the
-/// facts, never from the claim alone. `rtk up` declares [`user_install`] and earns SC-3.
-pub async fn run_declared(mut context: RoleContext, facts: Conformance) -> Result<()> {
+pub async fn run(mut context: RoleContext) -> Result<()> {
     let state = context
         .state_directory
         .as_ref()
@@ -436,34 +1043,55 @@ pub async fn run_declared(mut context: RoleContext, facts: Conformance) -> Resul
     };
     let conformance = ConformanceInput {
         issued_at: clock.now(),
-        facts,
+        facts: Conformance {
+            claimed: CustodianClass::Sc3,
+            signed_build_statement: true,
+            kt_digest_bound: false,
+            every_construction_listed: true,
+            reproducible_harness_pass: false,
+            pinned_vendor_attestation: false,
+            key_build_binding: false,
+            attested_until: None,
+        },
         build_digest,
         constructions: vec!["none".into()],
     };
-    let custodian = Custodian::open(CustodianConfig {
-        deployment_keys: None,
-        verifier: None,
-        store,
-        key_store: keys,
-        clock: clock.clone(),
-        network: Some(rtk_custodian::NetworkConfig {
-            policy: network_policy,
-            dns: Arc::new(rtk_net::SystemDns::new().map_err(domain)?),
-            roots,
-            clock,
-        }),
-        compute,
-        conformance,
-        cells: CellBackend::Unavailable,
-        rng: Box::new(rand_core::OsRng),
-        gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
-        reviewed_adapters: Default::default(),
-    })
-    .await
-    .map_err(domain)?;
+    let sqlite = matches!(store, StoreConfig::Sqlite(_));
+    let custodian = open_custodian(
+        CustodianConfig {
+            deployment_keys: None,
+            verifier: None,
+            store,
+            key_store: keys.clone(),
+            clock: clock.clone(),
+            network: Some(rtk_custodian::NetworkConfig {
+                policy: network_policy,
+                dns: Arc::new(rtk_net::SystemDns::new().map_err(domain)?),
+                roots,
+                clock,
+            }),
+            compute,
+            conformance,
+            cells: cells(&directory),
+            rng: Box::new(rand_core::OsRng),
+            gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
+            reviewed_adapters: Default::default(),
+        },
+        &directory,
+    )
+    .await?;
+    let restores = Restores {
+        staged: Default::default(),
+        directory: directory.clone(),
+        keys,
+        sqlite,
+        restart: context.cancellation.clone(),
+    };
     let info = CustodianInfo {
         identity: custodian.identity(),
         conformance: custodian.statement().map_err(domain)?,
+        t_cell: custodian.t_cell(),
+        cell_cores: custodian.cell_cores(),
     };
     let gate = context.runtime_directory.join("gate.sock");
     let unused_ingest = context.runtime_directory.join("reserved-ingest.sock");
@@ -498,6 +1126,7 @@ pub async fn run_declared(mut context: RoleContext, facts: Conformance) -> Resul
     tokio::select! { result = &mut serve => return result.map_err(domain), result = ready => result? }
     context.ready()?;
     let mut creators = JoinSet::new();
+    let codes = StagedCodes::default();
     let result = {
         let work = async {
             loop {
@@ -525,6 +1154,59 @@ pub async fn run_declared(mut context: RoleContext, facts: Conformance) -> Resul
                             .activate(&creator, handle, &confirmation, &device_key, &grants)
                             .await,
                     )),
+                    Ok(Command::Generate {
+                        creator,
+                        request,
+                        spec,
+                    }) => {
+                        Answer::Ingest(Box::new(custodian.generate(&creator, request, spec).await))
+                    }
+                    Ok(Command::Exchange {
+                        creator,
+                        request,
+                        target,
+                        attempt,
+                        ext_key,
+                    }) => {
+                        let staged = match rtk_custodian::PolicyBundle::decode(&request.policy) {
+                            Ok(bundle) => codes.take(bundle.policy.handle).await,
+                            Err(_) => None,
+                        };
+                        let (code, code_verifier) = staged.map_or_else(
+                            || (String::new().into(), None),
+                            |staged| {
+                                (
+                                    staged.code.as_str().into(),
+                                    staged.verifier.map(|verifier| verifier.as_str().into()),
+                                )
+                            },
+                        );
+                        Answer::Ingest(Box::new(
+                            custodian
+                                .exchange(
+                                    &creator,
+                                    request,
+                                    rtk_custodian::protocol::ExchangeSpec {
+                                        token_url: target.token_url,
+                                        client_id: target.client_id,
+                                        code,
+                                        redirect_uri: target.redirect_uri,
+                                        code_verifier,
+                                        twin: None,
+                                        attempt_id: attempt,
+                                        ext_key,
+                                    },
+                                )
+                                .await,
+                        ))
+                    }
+                    Ok(Command::Backup {
+                        recovery,
+                        declaration,
+                    }) => match custodian.backup_custody(recovery, &declaration).await {
+                        Ok(backup) => Answer::Backup(Box::new(backup)),
+                        Err(error) => Answer::Refused(error.outcome),
+                    },
                     #[cfg(target_os = "linux")]
                     Ok(Command::IsolatedCell {
                         principal,
@@ -604,6 +1286,8 @@ pub async fn run_declared(mut context: RoleContext, facts: Conformance) -> Resul
                                         tokens,
                                         principal,
                                         custodian.clone(),
+                                        codes.clone(),
+                                        restores.clone(),
                                         cancel.clone(),
                                     )
                                     .await?;
@@ -661,7 +1345,14 @@ pub async fn run_declared(mut context: RoleContext, facts: Conformance) -> Resul
             Ok::<_, Error>(())
         };
         tokio::pin!(work);
-        tokio::select! { result = &mut work => result, result = &mut serve => result.map_err(domain) }
+        // AF5 (§7.11): the custodian lists enumerable issuer authority for as long as it runs.
+        let monitor = custodian.run_authority_monitor(context.cancellation.cancelled());
+        tokio::pin!(monitor);
+        tokio::select! {
+            result = &mut work => result,
+            result = &mut serve => result.map_err(domain),
+            () = &mut monitor => Ok(()),
+        }
     };
     context.cancellation.cancel();
     while creators.join_next().await.is_some() {}

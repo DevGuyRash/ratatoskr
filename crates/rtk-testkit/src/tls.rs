@@ -59,6 +59,25 @@ impl TestCa {
         }
     }
 
+    /// Issues a client certificate for mutually authenticated TLS (`ClientAuth`).
+    pub fn issue_client(&self, name: &str) -> ServerCert {
+        let mut params =
+            CertificateParams::new(vec![name.to_owned()]).expect("client certificate parameters");
+        params.distinguished_name.push(DnType::CommonName, name);
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        params.use_authority_key_identifier_extension = true;
+        let key = KeyPair::generate().expect("client key");
+        let cert = params
+            .signed_by(&key, &self.issuer)
+            .expect("client certificate");
+        ServerCert {
+            cert: cert.der().clone(),
+            cert_pem: cert.pem(),
+            key: PrivatePkcs8KeyDer::from(key.serialize_der()),
+            key_pem: key.serialize_pem(),
+        }
+    }
+
     /// A TLS 1.3-only client configuration that trusts this CA and nothing else.
     pub fn client_config(&self) -> rustls::ClientConfig {
         let mut roots = rustls::RootCertStore::empty();

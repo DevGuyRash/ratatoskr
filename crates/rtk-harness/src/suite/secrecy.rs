@@ -111,6 +111,9 @@ pub(super) fn projections(
             recipients: vec![p(2)],
             value_len: 32,
         },
+        generate: None,
+        exchange: None,
+        rotates: None,
     };
     let mut wire = serde_json::to_value(&meta).map_err(|_| Error::Malformed)?;
     let encode = |v: &serde_json::Value| serde_json::to_vec(v).map_err(|_| Error::Malformed);

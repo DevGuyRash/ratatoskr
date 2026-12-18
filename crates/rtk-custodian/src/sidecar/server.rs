@@ -77,8 +77,9 @@ enum Route {
     /// within the pinned S3 model, and returns the adapter's projection.
     #[cfg(feature = "adapter-aws")]
     Resign,
-    /// Any other reveal-equivalent bound use: the tool sends typed uses to the session's own
-    /// address ([`TYPED_USE_PATH`]), and none of its own requests carries the credential.
+    /// Any other reveal-equivalent bound use, or a veiled use: the tool sends typed uses to the
+    /// session's own address ([`TYPED_USE_PATH`]), and none of its own requests carries the
+    /// credential.
     Typed,
 }
 
@@ -105,6 +106,9 @@ struct Session {
     /// The uses a typed session's tool may name: every reveal-equivalent operation of the
     /// mounted adapter the policy allows (§7.11 bound uses). Other sessions name their own.
     uses: std::collections::BTreeSet<String>,
+    /// The session's uses are veiled: each answers one charged symbol, and none takes a
+    /// document (§7.11 veiled uses).
+    veiled: bool,
     /// `secret-echo-detected` records of what the tool sent, each committed when its check
     /// matched; the tool's output reports them.
     echoes: Mutex<Vec<rtk_proto::Signed<crate::UseLedgerEntry>>>,
@@ -178,6 +182,14 @@ impl OutputCollector {
                 Outcome::SecretUseDenied { reason: None },
                 "tool output without an admitted use",
             ));
+        }
+        // A veiled session's tool never held the value, only charged symbols: comparing what it
+        // prints with the value would be an uncharged oracle (§7.11 veiled uses).
+        if session.veiled {
+            return Ok(ToolOutput {
+                output: captured.to_vec(),
+                echoes: reported(),
+            });
         }
         let placeholder = session.placeholder.as_bytes();
         let checked = session
@@ -387,6 +399,13 @@ impl EgressProxy {
                     {
                         Route::Typed
                     }
+                    // A veiled use's tool never holds the value: it names the use, the value
+                    // goes into a fresh T-CELL cell, and one charged symbol comes back.
+                    UseForm::Veiled { .. } | UseForm::VeiledAt { .. }
+                        if clause.class == rtk_types::UseClass::Veiled =>
+                    {
+                        Route::Typed
+                    }
                     _ => return Err(crate::adapter::schema::outside()),
                 };
                 // A typed session routes none of the tool's own requests to the credential.
@@ -417,11 +436,24 @@ impl EgressProxy {
                         })
                         .map(|other| other.name.clone())
                         .collect(),
+                    // Every veiled use of the policy.
+                    (_, Route::Typed) => record
+                        .bundle
+                        .policy
+                        .uses
+                        .iter()
+                        .filter(|other| {
+                            other.form.is_veiled()
+                                && other.class == rtk_types::UseClass::Veiled
+                        })
+                        .map(|other| other.name.clone())
+                        .collect(),
                     _ => std::collections::BTreeSet::from([clause.name.clone()]),
                 };
                 Ok((origin, record.clone(), route, tier_l, uses))
             })
             .await?;
+        let veiled = record.bundle.policy.clause(&use_name)?.form.is_veiled();
         let mut intercept: std::collections::BTreeSet<_> = origin.iter().cloned().collect();
         let origin = origin
             .map(|origin| origin.as_str().to_owned())
@@ -524,6 +556,7 @@ impl EgressProxy {
                 output_scrubber,
                 tier_l,
                 uses,
+                veiled,
                 echoes: Mutex::new(Vec::new()),
                 admitted: std::sync::atomic::AtomicU64::new(0),
                 expires,
@@ -815,11 +848,13 @@ async fn request_use(
                     },
                     ledger: None,
                     reserve: None,
+                    before_call: false,
                 },
                 Err(error) => UseAnswer {
                     result: UseResult::Refused(error.outcome),
                     ledger: None,
                     reserve: None,
+                    before_call: false,
                 },
             }
         }
@@ -927,7 +962,7 @@ struct TypedUse {
 /// secret"). Like an intercepted request it reaches the gate only as its decoded parameters and
 /// the digest of its document, which stays in custody, and is refused here if what would cross
 /// carries the value; the gate journals and authorizes it, and the reply is the adapter's typed
-/// projection.
+/// projection, or a veiled run's one charged symbol.
 async fn typed_use(
     request: hyper::Request<Incoming>,
     session: Arc<Session>,
@@ -959,8 +994,9 @@ async fn typed_use(
             ),
             _ => return Err(Error::malformed("typed secret use parameter")),
         };
-        // The gate binds the document by its digest; the tool names none.
-        if name == "content_sha256" {
+        // The gate binds the document by its digest and a provider call by its reservation's
+        // (§14.3); the tool names neither.
+        if name == "content_sha256" || name == "reservation_sha256" {
             return Err(crate::adapter::schema::outside());
         }
         parameters.insert(name, value);
@@ -970,6 +1006,10 @@ async fn typed_use(
         .map(|content| data_encoding::BASE64.decode(content.as_bytes()))
         .transpose()
         .map_err(|_| Error::malformed("typed secret use content"))?;
+    // A veiled use takes nothing from the tool: its program and arguments are the policy's.
+    if session.veiled && (content.is_some() || !parameters.is_empty()) {
+        return Err(crate::adapter::schema::outside());
+    }
     // What crosses to the gate are the decoded parameter names and values, as the gate signs
     // and journals them, so those are what is checked: JSON escapes are already undone here.
     // The document stays in custody and goes only to the adapter; like a Tier L credential
@@ -989,7 +1029,11 @@ async fn typed_use(
     {
         fields.push(content);
     }
-    refuse_carried(&session, &typed.use_name, &fields).await?;
+    // Nothing crosses from a veiled session's tool, which never held the value; a comparison
+    // would only be an uncharged oracle.
+    if !session.veiled {
+        refuse_carried(&session, &typed.use_name, &fields).await?;
+    }
     let content_digest = content.as_deref().map(rtk_crypto::sha256);
     let mut signed = parameters.clone();
     if let Some(digest) = &content_digest {
@@ -1021,8 +1065,14 @@ async fn typed_use(
     else {
         return Err(Outcome::PolicyDenied.into());
     };
-    // The gate signed exactly the tool's parameters and the document's digest; the document
-    // joins the call in custody.
+    // The gate signed exactly the tool's parameters, the document's digest and, for a provider
+    // call, the digest of the reservation it carries; the document joins the call in custody.
+    if let Some(reservation) = &call.facts.model_reservation {
+        signed.insert(
+            "reservation_sha256".into(),
+            Parameter::Text(reservation.digest()?),
+        );
+    }
     let statement = &call.passport.statement;
     if statement.cell_key != session.cell_key
         || statement.handle != session.handle
@@ -1038,12 +1088,32 @@ async fn typed_use(
     admitted(&session, &answer);
     let _ = completion.send(answer.clone());
     match answer.result {
-        UseResult::Done { output, .. } => hyper::Response::builder()
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from(output)))
-            .map_err(|_| Error::malformed("typed secret use output")),
+        UseResult::Done { output, .. } => {
+            let output = if session.veiled {
+                veiled_reply(&output)?
+            } else {
+                output
+            };
+            hyper::Response::builder()
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(output)))
+                .map_err(|_| Error::malformed("typed secret use output"))
+        }
         UseResult::Refused(outcome) => Err(outcome.into()),
     }
+}
+
+/// A veiled run's fixed-length observable as the tool reads it: the released symbol of the
+/// declared alphabet (0 `sealed`, 1 the error symbol). Its one timing bucket carries nothing.
+fn veiled_reply(observable: &[u8]) -> Result<Vec<u8>> {
+    let symbol = observable
+        .get(..8)
+        .and_then(|symbol| symbol.try_into().ok())
+        .map(u64::from_be_bytes)
+        .filter(|_| observable.len() == 16)
+        .ok_or_else(|| Error::malformed("veiled observable"))?;
+    serde_json::to_vec(&serde_json::json!({ "symbol": symbol }))
+        .map_err(|_| Error::malformed("veiled observable"))
 }
 
 /// The value and its common encodings, and a structured credential's components on their own:

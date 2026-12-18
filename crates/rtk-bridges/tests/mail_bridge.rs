@@ -80,6 +80,7 @@ impl Gate for Mailbox {
             },
             ledger: None,
             reserve: None,
+            before_call: false,
         }))
     }
 }

@@ -779,12 +779,19 @@ async fn run(
     };
     rtk_ipc::ensure_secure_socket_dir(&state_dir)?;
     let state_dir = state_dir.canonicalize()?;
+    // A configured remote custodian (§17.5, SC-1) replaces the custodian child: no local
+    // custodian runs, and every gate call goes to its use API.
+    let remote = config.remote_custodian().cloned();
     // The authority is supervised where the operator provisioned its root-signed configuration.
     // It serves enrollment and status monitoring and nothing the endpoint needs, so neither a
     // configuration that authorizes nothing nor a role that cannot start stops the daemon:
     // authority calls are refused, with the typed reason where it is known, and the supervisor
     // restarts a failed role with backoff.
     let mut plan = SupervisorPlan::user(std::env::current_exe()?);
+    if remote.is_some() {
+        plan.children
+            .retain(|child| child.role != ProcessRole::Custodian);
+    }
     let authority = match rtkd_core::roles::authority_provisioning(&state_dir) {
         Ok(Some(_)) => {
             plan.children.push(rtkd_core::supervisor::ChildSpec {
@@ -815,21 +822,54 @@ async fn run(
     } else if enrollment {
         tracing::warn!(outcome = %Outcome::CapabilityAbsent, "enrollment broker requires broker support and a provisioned authority");
     }
-    let supervisor = Supervisor::start_in(
-        plan,
-        RestartPolicy {
-            start_timeout: std::time::Duration::from_secs(30),
-            ..Default::default()
-        },
-        Arc::new(rtk_env::SystemClock),
-        state_dir.clone(),
-    )?;
+    // With a remote custodian and no authority, nothing is supervised.
+    let supervisor = if plan.children.is_empty() {
+        None
+    } else {
+        Some(Supervisor::start_in(
+            plan,
+            RestartPolicy {
+                start_timeout: std::time::Duration::from_secs(30),
+                ..Default::default()
+            },
+            Arc::new(rtk_env::SystemClock),
+            state_dir.clone(),
+        )?)
+    };
+    let supervised = |role: ProcessRole| match &supervisor {
+        Some(supervisor) => supervisor.role(role),
+        None => Err(Error::refused(Outcome::Malformed, "unsupervised role")),
+    };
     let result = async {
-        let mut custodian = supervisor.role(ProcessRole::Custodian)?;
-        custodian.wait_running().await?;
-        rtkd_core::custody::CustodianPeer(custodian.clone())
-            .describe()
-            .await?;
+        let mut veiled_unavailable = false;
+        let (custodian_peer, mut peers) = match &remote {
+            None => {
+                let mut custodian = supervised(ProcessRole::Custodian)?;
+                custodian.wait_running().await?;
+                let peer = rtkd_core::custody::CustodianPeer::Local(custodian.clone());
+                // Veiled use is reported unavailable, with the custodian's reason, where this
+                // host constructs no T-CELL (§7.11).
+                if let Some(reason) = peer.describe().await?.veiled_unavailable() {
+                    tracing::warn!(%reason, "veiled use is unavailable");
+                    veiled_unavailable = true;
+                }
+                (peer, vec![(ProcessRole::Custodian, custodian)])
+            }
+            #[cfg(feature = "remote-custodian")]
+            Some(remote) => (
+                rtkd_core::custody::CustodianPeer::Remote(Arc::new(
+                    rtkd_core::custody::RemoteCustodian::connect(remote).await?,
+                )),
+                Vec::new(),
+            ),
+            #[cfg(not(feature = "remote-custodian"))]
+            Some(_) => {
+                return Err(Error::refused(
+                    Outcome::CapabilityAbsent,
+                    "remote custodian selection is not built",
+                ));
+            }
+        };
         let report = rtkd_core::platform::classify(
             &HostProbe::unsupported(Platform::current()),
             ClassContext {
@@ -840,17 +880,27 @@ async fn run(
         let classes = rtk_api::dto::ClassReport {
             construction_id: Some(report.construction_id.to_owned()),
             enforcement: report.x.class,
-            custodian: report.sc.class,
+            // A remote custodian's class is the SC-1 its verified statement earned (§17.5).
+            custodian: if remote.is_some() {
+                rtk_types::CustodianClass::Sc1
+            } else {
+                report.sc.class
+            },
             controller: report.cc.class,
             delegate: report.delegate.class,
             basis: rtk_api::dto::ClassBasis::Declared,
             s2_guidance: report.s2_guidance.map(str::to_owned),
-            unavailable: if report.require_s2().is_err() {
-                ["secret.s2.bound", "secret.s2.contained"].into_iter()
-                    .map(|id| id.parse().map_err(|_| Error::refused(Outcome::Malformed, "S2 capability")))
+            unavailable: {
+                let s2: &[&str] = if report.require_s2().is_err() {
+                    &["secret.s2.bound", "secret.s2.contained"]
+                } else {
+                    &[]
+                };
+                let veiled: &[&str] = if veiled_unavailable { &["secret.veiled"] } else { &[] };
+                s2.iter()
+                    .chain(veiled)
+                    .map(|id| id.parse().map_err(|_| Error::refused(Outcome::Malformed, "unavailable capability")))
                     .collect::<Result<_>>()?
-            } else {
-                Vec::new()
             },
         };
         let (changes, _) = tokio::sync::watch::channel(0);
@@ -886,21 +936,23 @@ async fn run(
         if let Some(relying_party) = config.webauthn()? {
             rtkd_core::identity::install_webauthn(endpoint.endpoint(), relying_party)?;
         }
-        let custodian_peer = rtkd_core::custody::CustodianPeer(custodian.clone());
-        let mut peers = vec![(ProcessRole::Custodian, custodian)];
-        let running = vec![
-            rtk_api::dto::DaemonRole::Endpoint,
-            rtk_api::dto::DaemonRole::Custodian,
-        ];
+        let running = if remote.is_some() {
+            vec![rtk_api::dto::DaemonRole::Endpoint]
+        } else {
+            vec![
+                rtk_api::dto::DaemonRole::Endpoint,
+                rtk_api::dto::DaemonRole::Custodian,
+            ]
+        };
         if authority == Ok(true) {
             // Its readiness is not awaited: the endpoint binds its API whether or not it starts.
             peers.push((
                 ProcessRole::Authority,
-                supervisor.role(ProcessRole::Authority)?,
+                supervised(ProcessRole::Authority)?,
             ));
         }
         if enrollment_enabled {
-            peers.push((ProcessRole::Broker, supervisor.role(ProcessRole::Broker)?));
+            peers.push((ProcessRole::Broker, supervised(ProcessRole::Broker)?));
         }
         // Only up can bootstrap a local installation. Missing stores must not be recreated
         // when a caller is just opening an existing endpoint for a single command.
@@ -1054,6 +1106,9 @@ async fn run(
         signal_result.map_err(Error::from)
     }
     .await;
-    let cleanup = supervisor.shutdown().await;
+    let cleanup = match supervisor {
+        Some(supervisor) => supervisor.shutdown().await,
+        None => Ok(()),
+    };
     result.and(cleanup)
 }
