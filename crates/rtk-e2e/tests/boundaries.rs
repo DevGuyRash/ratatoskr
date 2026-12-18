@@ -1884,6 +1884,10 @@ struct Provider {
 #[cfg(target_os = "linux")]
 impl Provider {
     async fn start(backend: common::Backend) -> Self {
+        Self::with_rate(backend, 10).await
+    }
+    /// The provider fixture whose bound use allows `uses` calls a minute.
+    async fn with_rate(backend: common::Backend, uses: u64) -> Self {
         // The custodian's conversation type, by its RCE field and variant names.
         #[derive(serde::Serialize)]
         struct Conversation {
@@ -1920,7 +1924,7 @@ impl Provider {
                     "charged": false,
                     "twin": null,
                     "destination": {"kind": "origin", "origin": origin, "method": null, "path_prefix": null},
-                    "rate": {"uses": 10, "per": 60_000}
+                    "rate": {"uses": uses, "per": 60_000}
                 }]);
             })
             .await;
@@ -2176,6 +2180,34 @@ async fn a_provider_call_settles_on_reported_usage_when_its_ledger_cannot_be_pub
     );
     assert_eq!(provider.fixture.api.completions(), vec![64]);
     drop(run);
+    provider.fixture.stop().await;
+}
+
+/// SEC-14.3-CREDENTIAL-PROXY (§14.3, spec 12 §4.3): a provider call the custodian refuses at
+/// its own gate never reached the provider, so its reservation is released, not held at its
+/// maximum as an ambiguous outcome. The bound use allows one call a minute: the second run is
+/// refused by the custodian's rate limit, and the ledger keeps only the first call's usage.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_provider_call_the_custodian_refuses_releases_its_reservation_sqlite() {
+    use rtk_testkit::credential_api::{COMPLETION_TOKENS, PROMPT_TOKENS};
+    let mut provider = Provider::with_rate(common::Backend::Sqlite, 1).await;
+    let first = provider.run(true).await;
+    let _: RunResult = serde_json::from_value(first["reply"]["result"].clone())
+        .unwrap_or_else(|_| panic!("first provider call: {first}"));
+    let usage = PROMPT_TOKENS + 10 * COMPLETION_TOKENS;
+    assert_eq!(provider.amounts().await, Some((0, usage, 0)));
+    let second = provider.run(true).await;
+    assert_eq!(
+        provider.fixture.api.completions(),
+        vec![64],
+        "the refused call never reached the provider: {second}"
+    );
+    assert_eq!(
+        provider.settles_to((0, usage, 0)).await,
+        Some((0, usage, 0)),
+        "a refused call releases its reservation: {second}"
+    );
     provider.fixture.stop().await;
 }
 
