@@ -464,6 +464,15 @@ pub struct CustodianInfo {
     /// The cores its L cells run on, which no E cell may run on (§7.11 T-CELL).
     pub cell_cores: Vec<usize>,
 }
+impl CustodianInfo {
+    /// Why veiled use is unavailable here, when it is.
+    pub fn veiled_unavailable(&self) -> Option<&str> {
+        match &self.t_cell {
+            rtk_custodian::TCellStatus::Unavailable { reason } => Some(reason),
+            _ => None,
+        }
+    }
+}
 #[derive(Serialize, Deserialize)]
 enum Answer {
     Description(Box<CustodianInfo>),
@@ -912,8 +921,12 @@ fn cells(directory: &Path) -> CellBackend {
                 digest,
             ),
             Err(error) => {
-                tracing::info!(outcome = %error.outcome(), "T-CELL unavailable: the cell init has no valid signed distribution artifact");
-                CellBackend::Unavailable
+                tracing::warn!(outcome = %error.outcome(), "T-CELL unavailable: the cell init has no valid signed distribution artifact");
+                CellBackend::Unconstructed(format!(
+                    "the cell init has no valid signed distribution artifact ({}: {})",
+                    crate::ops::daemon::CELL_INIT_DISTRIBUTION,
+                    error.outcome()
+                ))
             }
         };
     }

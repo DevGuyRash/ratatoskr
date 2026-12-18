@@ -356,6 +356,24 @@ async fn installation_carries_the_cell_init_only_under_its_signed_artifact() {
     assert!(daemon.state.path().join("bin/rtkd").is_file());
 }
 
+/// §7.11 T-CELL: a cell init without a valid signed distribution artifact constructs no T-CELL,
+/// and the daemon says so in its typed status, not only in a log.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unverified_cell_init_reports_veiled_use_unavailable() {
+    let daemon = Daemon::start().await;
+    let status = completed(daemon.call::<ops::DaemonStatus>(&Empty {}).await);
+    assert!(
+        status
+            .classes
+            .unavailable
+            .iter()
+            .any(|id| id.as_str() == "secret.veiled"),
+        "{:?}",
+        status.classes.unavailable
+    );
+}
+
 async fn signed_distribution(daemon: &Daemon, correct_digest: bool) -> rtk_crypto::SigningKey {
     let key = rtk_crypto::SigningKey::generate(
         &mut rtk_crypto::SeededRng::from_u64(8231),

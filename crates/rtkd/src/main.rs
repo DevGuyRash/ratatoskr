@@ -791,12 +791,18 @@ async fn run(
         None => Err(Error::refused(Outcome::Malformed, "unsupervised role")),
     };
     let result = async {
+        let mut veiled_unavailable = false;
         let (custodian_peer, mut peers) = match &remote {
             None => {
                 let mut custodian = supervised(ProcessRole::Custodian)?;
                 custodian.wait_running().await?;
                 let peer = rtkd_core::custody::CustodianPeer::Local(custodian.clone());
-                peer.describe().await?;
+                // Veiled use is reported unavailable, with the custodian's reason, where this
+                // host constructs no T-CELL (§7.11).
+                if let Some(reason) = peer.describe().await?.veiled_unavailable() {
+                    tracing::warn!(%reason, "veiled use is unavailable");
+                    veiled_unavailable = true;
+                }
                 (peer, vec![(ProcessRole::Custodian, custodian)])
             }
             #[cfg(feature = "remote-custodian")]
@@ -834,12 +840,17 @@ async fn run(
             delegate: report.delegate.class,
             basis: rtk_api::dto::ClassBasis::Declared,
             s2_guidance: report.s2_guidance.map(str::to_owned),
-            unavailable: if report.require_s2().is_err() {
-                ["secret.s2.bound", "secret.s2.contained"].into_iter()
-                    .map(|id| id.parse().map_err(|_| Error::refused(Outcome::Malformed, "S2 capability")))
+            unavailable: {
+                let s2: &[&str] = if report.require_s2().is_err() {
+                    &["secret.s2.bound", "secret.s2.contained"]
+                } else {
+                    &[]
+                };
+                let veiled: &[&str] = if veiled_unavailable { &["secret.veiled"] } else { &[] };
+                s2.iter()
+                    .chain(veiled)
+                    .map(|id| id.parse().map_err(|_| Error::refused(Outcome::Malformed, "unavailable capability")))
                     .collect::<Result<_>>()?
-            } else {
-                Vec::new()
             },
         };
         let (changes, _) = tokio::sync::watch::channel(0);

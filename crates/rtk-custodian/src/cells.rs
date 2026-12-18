@@ -82,6 +82,9 @@ pub enum CellBackend {
     /// No hypervisor backend this host can construct.
     #[default]
     Unavailable,
+    /// T-CELL was not constructed here, for the reason given: a host without what it needs,
+    /// or a cell init without a valid signed distribution artifact.
+    Unconstructed(String),
     /// T-CELL: a fresh KVM virtual machine per run.
     #[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
     Hypervisor(Arc<crate::hypervisor::Hypervisor>),
@@ -113,6 +116,9 @@ impl CellBackend {
         match self {
             Self::Unavailable => TCellStatus::Unavailable {
                 reason: "T-CELL unavailable: no supported hypervisor backend on this host; veiled use is refused".to_owned(),
+            },
+            Self::Unconstructed(reason) => TCellStatus::Unavailable {
+                reason: format!("T-CELL unavailable: {reason}; veiled use is refused"),
             },
             #[cfg(feature = "cell-test-backend")]
             Self::Test(_) => TCellStatus::TestBackend,
@@ -151,7 +157,7 @@ impl CellBackend {
             Ok(hypervisor) => Self::Hypervisor(Arc::new(hypervisor)),
             Err(reason) => {
                 tracing::info!(reason, "T-CELL unavailable; veiled uses are refused");
-                Self::Unavailable
+                Self::Unconstructed(reason.to_owned())
             }
         }
     }
@@ -167,7 +173,7 @@ impl CellBackend {
     }
 
     pub(crate) fn veiled_available(&self) -> bool {
-        !matches!(self, Self::Unavailable)
+        !matches!(self, Self::Unavailable | Self::Unconstructed(_))
     }
 
     /// How long after admission a veiled run's symbol is emitted: the cell's run budget.
@@ -194,7 +200,7 @@ impl CellBackend {
         symbols: u64,
     ) -> u64 {
         match self {
-            Self::Unavailable => 1,
+            Self::Unavailable | Self::Unconstructed(_) => 1,
             #[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
             Self::Hypervisor(hypervisor) => match placement {
                 Some(placement) => {
