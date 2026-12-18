@@ -218,19 +218,32 @@ impl Restores {
 /// one, and put back if the restore fails. Either way the restore is attempted once.
 async fn open_custodian(config: CustodianConfig, directory: &Path) -> Result<Custodian> {
     let pending = directory.join(RESTORE_FILE);
+    let aside = |name: &str| directory.join(format!("{name}.before-restore"));
     let bytes = match std::fs::read(&pending) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // A restore that was adopted before a crash may have left the old store aside.
+            for name in STORE_FILES {
+                if aside(name).exists() {
+                    std::fs::remove_file(aside(name))?;
+                }
+            }
             return Custodian::open(config).await.map_err(domain);
         }
         Err(error) => return Err(error.into()),
     };
     let restored: rtk_custodian::backup::RestoredCustody =
         rtk_codec::from_slice(&bytes).map_err(|_| Error::malformed("restored custody backup"))?;
-    let aside = |name: &str| directory.join(format!("{name}.before-restore"));
+    // An earlier attempt that stopped part-way already set the original store aside: what is
+    // in its place now is that attempt's partial store, which never replaces the original.
+    let interrupted = STORE_FILES.iter().any(|name| aside(name).exists());
     for name in STORE_FILES {
         if directory.join(name).exists() {
-            std::fs::rename(directory.join(name), aside(name))?;
+            if interrupted {
+                std::fs::remove_file(directory.join(name))?;
+            } else {
+                std::fs::rename(directory.join(name), aside(name))?;
+            }
         }
     }
     let opened = Custodian::open_restored(config, &restored).await;
