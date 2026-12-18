@@ -5,7 +5,7 @@
 //! The endpoint process never loads extension code. It authorizes, declares and records; the
 //! child meters and executes.
 use super::catalog::{Catalog, PinnedPackage, grant_name};
-use super::effect::{Admitted, perform};
+use super::effect::{Admitted, AdmittedGrant, perform};
 use crate::{
     Error, Result,
     process::ProcessRole,
@@ -134,17 +134,19 @@ struct Instance {
 struct Running {
     quiescing: bool,
     requests: std::collections::BTreeSet<RequestId>,
+    /// Cancels the host calls of this generation's requests that outlive a swap's drain.
+    cancel: tokio_util::sync::CancellationToken,
 }
-struct Active<'a>(&'a Instance, RequestId);
+/// A running request, and the cancellation of the generation it was admitted under.
+struct Active<'a>(&'a Instance, RequestId, tokio_util::sync::CancellationToken);
 /// Lets new requests start again when a swap ends, however it ends.
 struct Resume<'a>(&'a Instance);
 impl Drop for Resume<'_> {
     fn drop(&mut self) {
-        self.0
-            .running
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .quiescing = false;
+        let mut running = self.0.running.lock().unwrap_or_else(|e| e.into_inner());
+        running.quiescing = false;
+        // Requests admitted from now on are not the ones this swap may have cancelled.
+        running.cancel = tokio_util::sync::CancellationToken::new();
     }
 }
 impl Instance {
@@ -159,7 +161,7 @@ impl Instance {
             ));
         }
         running.requests.insert(request);
-        Ok(Active(self, request))
+        Ok(Active(self, request, running.cancel.clone()))
     }
 }
 impl Drop for Active<'_> {
@@ -799,6 +801,10 @@ impl Extensions {
             )
             .await
             .map_err(|error| Error::refused(error.outcome(), "extension request authority"))?;
+        // The child learns each grant as spent on this one request and for a short window, so
+        // nothing a request presented can authorize another, and a grant revoked afterwards is
+        // never found alive. Other requests keep running: nothing is revoked here.
+        let until = endpoint.now().saturating_add(GRANT_WINDOW);
         let admitted = Admitted {
             instance: instance.id,
             generation: live.declaration.generation,
@@ -814,14 +820,14 @@ impl Extensions {
             duplicate_tolerant: descriptor.duplicate_tolerant,
             grants: grants
                 .iter()
-                .map(|granted| (granted.source, granted.grant.capability.clone()))
+                .map(|granted| AdmittedGrant {
+                    source: granted.source,
+                    capability: granted.grant.capability.clone(),
+                    expires_at: granted.grant.expires_at.min(until),
+                })
                 .collect(),
         };
-        let _active = instance.admit(request)?;
-        // The child learns each grant as spent on this one request and for a short window, so
-        // nothing a request presented can authorize another, and a grant revoked afterwards is
-        // never found alive. Other requests keep running: nothing is revoked here.
-        let until = endpoint.now().saturating_add(GRANT_WINDOW);
+        let active = instance.admit(request)?;
         for mut granted in grants {
             granted.grant.invocation = Some(request);
             granted.grant.expires_at = granted.grant.expires_at.min(until);
@@ -895,6 +901,9 @@ impl Extensions {
                                         axis: rtk_types::MeterAxis::WallClock,
                                     })
                                 }
+                                // A swap whose drain this request outlived cancels its
+                                // outstanding host call (§16.5 step 2).
+                                _ = active.2.cancelled() => EffectAnswer::Refused(Outcome::TimedOut),
                                 answer = perform(
                                     endpoint,
                                     client,
@@ -936,8 +945,19 @@ impl Extensions {
             Ok(result) => result?,
             Err(_) => return Err(Error::refused(Outcome::TimedOut, "extension invocation")),
         };
-        // Exported logs are a declared destination; nothing else reaches tracing.
-        if let Ok(logs) = result.logs_for_export("tracing") {
+        // Exported logs are a declared destination; nothing else reaches tracing (§16.2d). What
+        // the process says about its logs decides nothing: the module this endpoint verified must
+        // declare the destination and the invocation must hold an unexpired log grant.
+        let logs = if admitted.holds(&Capability::Log, endpoint.now()) {
+            result.logs_for_export(
+                &live.package.package.manifest,
+                "tracing",
+                self.catalog.provision().budgets.invocation.output,
+            )
+        } else {
+            Err(rtk_wasm::Error::Refused(Outcome::PolicyDenied))
+        };
+        if let Ok(logs) = logs {
             for log in logs {
                 tracing::info!(target: "rtk_extension", extension = %instance.id, message = %log);
             }
@@ -1103,6 +1123,14 @@ impl Extensions {
         {
             tokio::time::sleep(POLL).await;
         }
+        // Then cancel the asynchronous host calls of what is still running (§16.5 step 2). An
+        // effect already journaled stays in the journal as it stood and is reported below.
+        instance
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancel
+            .cancel();
         let mut report = match instance
             .exchange(Command::Swap {
                 package: candidate.package.clone(),
@@ -1251,6 +1279,16 @@ impl Extensions {
         generation: Generation,
         request: RequestId,
     ) -> Result<()> {
+        // A full record may hold effects a reconciler has settled since: the journal decides
+        // what still counts, so reconciling frees room without a swap (§10.3, §16.5).
+        if Self::state(endpoint, instance.space, instance.id)
+            .await?
+            .outstanding
+            .len()
+            >= MAX_OUTSTANDING
+        {
+            self.outstanding_effects(endpoint, instance).await?;
+        }
         self.update(endpoint, instance.space, instance.id, |state| {
             if state.outstanding.iter().any(|seen| seen.request == request) {
                 return Ok(());

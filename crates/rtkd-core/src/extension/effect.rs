@@ -14,6 +14,7 @@ use rtk_sdk::{
 };
 use rtk_types::{
     E3Stance, EffectClass, Generation, HasOutcome, MessageRef, Outcome, RegistrationId, RequestId,
+    Timestamp,
 };
 use rtk_wasm::{
     Capability, GatewayExecution, InvocationScope,
@@ -30,8 +31,25 @@ pub(crate) struct Admitted {
     pub class: EffectClass,
     pub stance: E3Stance,
     pub duplicate_tolerant: bool,
-    /// The grant requests this invocation was admitted under, and the origin each confers.
-    pub grants: Vec<(RequestId, Capability)>,
+    /// The grants this invocation was admitted under.
+    pub grants: Vec<AdmittedGrant>,
+}
+
+/// One grant an invocation was admitted under: the request that made it, what it confers, and
+/// when it stops conferring it (§16.4: capabilities expire, and with the invocation).
+pub(crate) struct AdmittedGrant {
+    pub source: RequestId,
+    pub capability: Capability,
+    pub expires_at: Timestamp,
+}
+
+impl Admitted {
+    /// Whether a grant of exactly `capability` still confers it at `now`.
+    pub fn holds(&self, capability: &Capability, now: Timestamp) -> bool {
+        self.grants
+            .iter()
+            .any(|grant| grant.capability == *capability && now < grant.expires_at)
+    }
 }
 
 fn declaration(duplicate_tolerant: bool) -> ExternalDeclaration {
@@ -122,18 +140,28 @@ async fn run(
         .verified_request(admitted.scope.space, admitted.scope.request)
         .await
         .map_err(|error| error.outcome())?;
-    let mut granted = false;
-    for (source, capability) in &admitted.grants {
-        if matches!(capability, Capability::Network { origin: pinned } if *pinned == origin) {
-            endpoint
-                .verified_request(admitted.scope.space, *source)
-                .await
-                .map_err(|error| error.outcome())?;
-            granted = true;
-        }
+    // A grant that has expired since admission confers nothing either, however long the
+    // request itself stays valid: a process that waits for its grant to lapse gains nothing.
+    let wanted = Capability::Network {
+        origin: origin.clone(),
+    };
+    let mut named = false;
+    for grant in admitted
+        .grants
+        .iter()
+        .filter(|grant| grant.capability == wanted)
+    {
+        named = true;
+        endpoint
+            .verified_request(admitted.scope.space, grant.source)
+            .await
+            .map_err(|error| error.outcome())?;
     }
-    if !granted {
+    if !named {
         return Err(Outcome::CapabilityAbsent);
+    }
+    if !admitted.holds(&wanted, endpoint.now()) {
+        return Err(Outcome::PolicyDenied);
     }
     endpoint
         .authorize_egress_destination(

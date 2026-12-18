@@ -162,11 +162,24 @@ fn handles_close_on_trap_and_logs_are_sanitized() {
         authorize(&instance, [Capability::Log]);
         let out = instance.invoke(scope(), InvocationInput::Empty).unwrap();
         assert_eq!(out.logs()[0].len(), 1024);
+        let mut declared = manifest([Capability::Log]);
         assert_eq!(
-            out.logs_for_export("undeclared.example")
+            out.logs_for_export(&declared, "logs.example", u64::MAX)
                 .unwrap_err()
                 .outcome(),
             Outcome::PolicyDenied
+        );
+        // Exported only where the exporter's own manifest declares it, and within its limit.
+        declared.log_destinations.insert("logs.example".into());
+        assert_eq!(
+            out.logs_for_export(&declared, "logs.example", 1024)
+                .unwrap(),
+            out.logs()
+        );
+        assert!(
+            out.logs_for_export(&declared, "logs.example", 1023)
+                .unwrap()
+                .is_empty()
         );
         assert!(!out.logs()[0].chars().any(char::is_control));
         assert!(out.logs()[0].starts_with("hello??"));

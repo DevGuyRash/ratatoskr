@@ -347,6 +347,7 @@ async fn authenticated_sandboxed_child_hosts_plaintext_network_extensions() {
         ];
         let mut m = manifest(caps.clone());
         m.log_destinations.insert("logs.example".into());
+        let declared = m.clone();
         let wasm = wat::parse_str(module(
         &["plaintext_len", "log"],
         "i64.const 0 i64.const 5 i64.const 0 call $log drop i64.const 0 i64.const 0 i64.const 0 call $plaintext_len i32.wrap_i64",
@@ -425,10 +426,15 @@ async fn authenticated_sandboxed_child_hosts_plaintext_network_extensions() {
         match collect(&mut stream, scope().request).await {
             Response::Completed(reply) => {
                 assert_eq!(reply.value, 15);
-                assert_eq!(reply.logs_for_export("logs.example").unwrap(), &["hello"]);
                 assert_eq!(
                     reply
-                        .logs_for_export("other.example")
+                        .logs_for_export(&declared, "logs.example", u64::MAX)
+                        .unwrap(),
+                    ["hello"]
+                );
+                assert_eq!(
+                    reply
+                        .logs_for_export(&declared, "other.example", u64::MAX)
                         .unwrap_err()
                         .outcome(),
                     Outcome::PolicyDenied

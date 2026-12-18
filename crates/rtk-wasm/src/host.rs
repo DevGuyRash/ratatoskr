@@ -272,19 +272,12 @@ impl HostContext {
             HostFunction::Log => {
                 // Check the requested range but copy at most one bounded log line.
                 let r = range(a, b, memory.len())?;
-                let len = r.len().min(1024);
+                let len = r.len().min(LOG_LINE_MAX);
                 self.meter.charge(MeterAxis::Output, len.max(1) as u64)?;
                 self.meter
                     .charge(MeterAxis::HostAllocation, len as u64 + 64)?;
-                let mut clean = String::with_capacity(len);
-                for &byte in &memory[r.start..r.start + len] {
-                    clean.push(if byte.is_ascii_graphic() || byte == b' ' {
-                        char::from(byte)
-                    } else {
-                        '?'
-                    });
-                }
-                self.logs.push(clean);
+                self.logs
+                    .push(sanitize_log(&memory[r.start..r.start + len]));
                 len as i64
             }
             HostFunction::BufferNew => {
@@ -651,6 +644,25 @@ impl HostContext {
         )
     }
 }
+/// The longest log line a guest can leave (§16.2d).
+pub(crate) const LOG_LINE_MAX: usize = 1024;
+
+/// A log line as it may leave the sandbox (§16.2d): at most [`LOG_LINE_MAX`] bytes, each one
+/// printable ASCII or a space, anything else replaced by `?`.
+pub(crate) fn sanitize_log(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .take(LOG_LINE_MAX)
+        .map(|&byte| {
+            if byte.is_ascii_graphic() || byte == b' ' {
+                char::from(byte)
+            } else {
+                '?'
+            }
+        })
+        .collect()
+}
+
 fn range(ptr: i64, len: i64, total: usize) -> Result<std::ops::Range<usize>> {
     let start = usize::try_from(ptr).map_err(|_| Error::Invalid(Invalid::Abi))?;
     let len = usize::try_from(len).map_err(|_| Error::Invalid(Invalid::Abi))?;

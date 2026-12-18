@@ -193,7 +193,6 @@ pub struct InvocationResult {
     pub value: i32,
     pub output: Vec<ExtensionOutput>,
     logs: Vec<String>,
-    log_destinations: std::collections::BTreeSet<String>,
     pub usage: Usage,
 }
 impl InvocationResult {
@@ -201,12 +200,30 @@ impl InvocationResult {
     pub fn logs(&self) -> &[String] {
         &self.logs
     }
-    /// The allowlist was captured from the acknowledged declaration at invocation.
-    pub fn logs_for_export(&self, destination: &str) -> Result<&[String]> {
-        if !self.log_destinations.contains(destination) {
+    /// The logs that may leave for `destination` (§16.2d). The decision is the exporter's own:
+    /// `declared` is the manifest it verified, never anything this result carries, because a
+    /// result decoded from an extension process says only what that process chose. For the same
+    /// reason each line is sanitized again here, and no more than `limit` bytes leave in all.
+    pub fn logs_for_export(
+        &self,
+        declared: &crate::Manifest,
+        destination: &str,
+        limit: u64,
+    ) -> Result<Vec<String>> {
+        if !declared.log_destinations.contains(destination) {
             return Err(Error::Refused(Outcome::PolicyDenied));
         }
-        Ok(&self.logs)
+        let mut left = usize::try_from(limit).unwrap_or(usize::MAX);
+        let mut lines = Vec::new();
+        for log in &self.logs {
+            let line = crate::host::sanitize_log(log.as_bytes());
+            if line.len() > left {
+                break;
+            }
+            left -= line.len();
+            lines.push(line);
+        }
+        Ok(lines)
     }
 }
 impl Drop for InvocationResult {
@@ -446,7 +463,6 @@ impl ExtensionInstance {
             value,
             output: std::mem::take(&mut host.output),
             logs: std::mem::take(&mut host.logs),
-            log_destinations: host.manifest.log_destinations.clone(),
             usage: host.meter.usage.clone(),
         })
     }
