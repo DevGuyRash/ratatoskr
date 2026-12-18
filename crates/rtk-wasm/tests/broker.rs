@@ -97,8 +97,10 @@ fn a_spent_instance_budget_is_renewed_by_the_next_window() {
 fn a_message_refused_at_admission_leaves_no_grant_behind() {
     let s = scope();
     for host in runtimes() {
-        let mut budgets = Budgets::default();
-        budgets.grants = 4;
+        let mut budgets = Budgets {
+            grants: 4,
+            ..Budgets::default()
+        };
         // Too small for the runtime's reservation: every invocation is refused at admission.
         budgets.invocation.host_allocation = 1024;
         let policy = policy_host(&*host, "i32.const 0", budgets);
