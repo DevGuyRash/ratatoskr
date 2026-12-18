@@ -794,16 +794,19 @@ fn child(role: ProcessRole) {
         .expect("custodian role");
 }
 
+/// One test of this harness-free binary: its name and the journey it runs.
+type Test = (
+    &'static str,
+    fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+);
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Ok(role) = ProcessRole::parse(&args) {
         return child(role);
     }
     let filters: Vec<&String> = args.iter().filter(|arg| !arg.starts_with('-')).collect();
-    let tests: [(
-        &str,
-        fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
-    ); 2] = [
+    let tests: [Test; 2] = [
         (
             "a_notice_reaches_the_platform_only_through_the_custodian_and_carries_no_content",
             || {
