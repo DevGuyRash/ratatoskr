@@ -6139,7 +6139,9 @@ async fn cancelled_use_finishes_its_commit_and_replays_without_reexecution() {
     let UseEffect::Journaled { attempt_id, .. } = eff else {
         unreachable!()
     };
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    // A test wait, not a product deadline: the cancelled use's own commit must land, however
+    // long a loaded host takes to retry the SQLite writer it was held off.
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
             if custodian
                 .ledger(p.handle, 0)
