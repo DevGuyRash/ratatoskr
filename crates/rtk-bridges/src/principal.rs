@@ -512,8 +512,14 @@ pub async fn accept_pair_welcomes(
         {
             continue;
         }
-        endpoint.accept_welcome(welcome).await.map_err(mapped)?;
-        joined.push(pair);
+        match endpoint.accept_welcome(welcome).await.map_err(mapped) {
+            Ok(_) => joined.push(pair),
+            // A stale welcome never blocks the pair joins after it.
+            Err(error) if !crate::bridge::transient(&error.0) => {
+                tracing::debug!(outcome = %error.0, "pair welcome refused");
+            }
+            Err(error) => return Err(error),
+        }
     }
     Ok(joined)
 }

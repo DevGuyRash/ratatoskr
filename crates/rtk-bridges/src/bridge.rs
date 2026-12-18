@@ -504,10 +504,18 @@ impl<T> Bridge<T> {
             if self.endpoint.space_info(space).await.is_ok() {
                 continue;
             }
-            let welcome: rtk_sdk::Welcome =
-                rtk_codec::from_slice(&bytes).map_err(crate::error::malformed)?;
-            self.accept_welcome(welcome).await?;
-            report.joined = true;
+            let joined = match rtk_codec::from_slice::<rtk_sdk::Welcome>(&bytes) {
+                Ok(welcome) => self.accept_welcome(welcome).await,
+                Err(_) => Err(crate::Error(Outcome::Malformed)),
+            };
+            match joined {
+                Ok(_) => report.joined = true,
+                // A stale or undecodable welcome never blocks the ones after it.
+                Err(error) if !transient(&error.0) => {
+                    tracing::debug!(outcome = %error.0, "bridge welcome refused");
+                }
+                Err(error) => return Err(error),
+            }
         }
         Ok(report)
     }

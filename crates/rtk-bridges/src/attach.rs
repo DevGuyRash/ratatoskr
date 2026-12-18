@@ -393,13 +393,17 @@ pub async fn admit_offers(
         if held.config().space != space || held.admitted().await? {
             continue;
         }
-        held.admit(endpoint.now()).await?;
-        let offer: rtk_sdk::JoinOffer = rtk_codec::from_slice(&bytes).map_err(malformed)?;
-        let bridge = held.bridge().await?.ok_or(Error(Outcome::NotFound))?;
-        if offer.invitation.statement.invitee != bridge {
-            continue;
-        }
-        let welcome = admit(endpoint, client, offer).await?;
+        // One refused or undecodable offer never blocks the offers after it; only a fault
+        // that may clear (the journal or broker unavailable) stops the pass.
+        let welcome = match admit_offer(endpoint, client, &held, &bytes).await {
+            Ok(Some(welcome)) => welcome,
+            Ok(None) => continue,
+            Err(error) if !crate::bridge::transient(&error.0) => {
+                tracing::debug!(outcome = %error.0, "bridge offer refused");
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         let _: rtk_broker::wire::Accepted = client
             .request(
                 &rtk_broker::wire::BridgeHandoffSubmit {
@@ -418,6 +422,23 @@ pub async fn admit_offers(
         admitted.push(registration);
     }
     Ok(admitted)
+}
+
+/// Admit the bridge whose join offer `bytes` answers `held`: its Welcome, or `None` when the
+/// offer is from someone else.
+async fn admit_offer(
+    endpoint: &rtk_sdk::Endpoint,
+    client: &rtk_sdk::BrokerClient,
+    held: &Registration,
+    bytes: &[u8],
+) -> Result<Option<rtk_sdk::Welcome>> {
+    held.admit(endpoint.now()).await?;
+    let offer: rtk_sdk::JoinOffer = rtk_codec::from_slice(bytes).map_err(malformed)?;
+    let bridge = held.bridge().await?.ok_or(Error(Outcome::NotFound))?;
+    if offer.invitation.statement.invitee != bridge {
+        return Ok(None);
+    }
+    admit(endpoint, client, offer).await.map(Some)
 }
 
 /// Seal the attachment's announcement into the space, once the bridge is a member that can
