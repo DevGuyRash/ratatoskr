@@ -359,7 +359,8 @@ async fn moderation_and_explicit_speaking_policy_are_authorized_and_labelled() {
 #[tokio::test]
 async fn the_newcomers_label_follows_the_policy_it_is_handed() {
     use rtk_types::Generation;
-    let t = Team::new().await;
+    // The clock stands still, so no freshness deadline can move the label on its own.
+    let t = Team::on(common::Pki::new(driven_clock())).await;
     t.command(
         &t.a,
         &t.ac,
@@ -391,6 +392,28 @@ async fn the_newcomers_label_follows_the_policy_it_is_handed() {
     t.synchronized(&c).await;
     assert!(visible(&c.member.endpoint).await);
     assert!(visible(&t.a.endpoint).await);
+    // The label history it keeps goes on from the policy too (§3.5): it records the label the
+    // others record from the item that handed it the policy on.
+    all_caught_up(&t, &[&c]).await;
+    let current = |endpoint: &rtk_sdk::Endpoint| {
+        let endpoint = endpoint.clone();
+        let space = t.space;
+        async move {
+            endpoint
+                .space_inventories(space)
+                .await
+                .unwrap()
+                .history
+                .current()
+                .unwrap()
+                .decision
+                .clone()
+        }
+    };
+    assert_eq!(
+        current(&c.member.endpoint).await,
+        current(&t.a.endpoint).await
+    );
     c.close().await;
     t.close().await;
 }

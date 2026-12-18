@@ -518,6 +518,9 @@ fn install(ctx: &mut Ctx<'_>, space: SpaceId, state: Snapshot, record: &mut Reco
         )?,
     }
     ctx.tx.put(MODE, space.as_bytes(), &state.policy)?;
+    // The policy feeds the label, whose history goes on from the facts installed here.
+    ctx.tx
+        .delete(crate::store::LABEL_INPUT_CACHE, space.as_bytes())?;
     record.unsynced = state.unsynced;
     record.unsynced.remove(&ctx.inner.device);
     record.asked = None;
