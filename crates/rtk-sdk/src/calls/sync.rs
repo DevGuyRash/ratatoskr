@@ -11,10 +11,16 @@
 //!   positions or 30 s of sequenced time; inside it every call control is void, so the state at
 //!   the end of the barrier is the state at the request. A membership commit ends it, and after
 //!   a barrier that ran out nobody may open another for 30 s;
-//! * the barrier completes when `min(2, eligible)` distinct eligible principals (those of the
-//!   roster at the requester's Add, other than itself, still in the roster) have each sequenced
+//! * the barrier completes when `min(2, eligible)` distinct eligible principals (those in the
+//!   roster now that entered it before the requester's Add) have each sequenced
 //!   the same state, and it describes this group. Completion makes the requester synchronized;
 //!   at the requester it also installs that state. It changes nothing else at any member.
+//!
+//! Eligibility is kept in a size linear in the roster, so that the state always fits what a
+//! receiver accepts: each waiting device carries the position of the commit that added it, and
+//! each principal that entered the roster after the record began carries the position at which
+//! it did. A principal is eligible for a device when it is in the roster now and entered it
+//! before that device's commit.
 //!
 //! The committer of the Add has no part in it, and a state one member sends is never enough
 //! when a second member could vouch for it. Where the requester has exactly one eligible
@@ -46,6 +52,12 @@ const RETRY: DurationMs = DurationMs::from_millis(10_000);
 const ANSWERS: usize = 3;
 /// Distinct principals that must agree, where there are that many.
 const QUORUM: usize = 2;
+/// What a receiver accepts of a synchronization message.
+const LIMITS: rtk_codec::Limits = rtk_codec::Limits {
+    max_size: 128 * 1024,
+    max_depth: 16,
+    max_seq_len: 4096,
+};
 
 /// What a synchronization carries.
 #[derive(Clone, Serialize, Deserialize)]
@@ -62,8 +74,10 @@ enum Message {
 struct Snapshot {
     call: Option<Standing>,
     policy: SpeakingPolicy,
-    /// Devices admitted and not yet synchronized, with the principals eligible to vouch for each.
-    unsynced: BTreeMap<DeviceId, BTreeSet<PrincipalId>>,
+    /// Devices admitted and not yet synchronized, with the position of the commit that added each.
+    unsynced: BTreeMap<DeviceId, Seq>,
+    /// Principals in the roster, with the position at which each entered it, where known.
+    since: BTreeMap<PrincipalId, Seq>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Standing {
@@ -77,7 +91,8 @@ struct Standing {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Record {
-    unsynced: BTreeMap<DeviceId, BTreeSet<PrincipalId>>,
+    unsynced: BTreeMap<DeviceId, Seq>,
+    since: BTreeMap<PrincipalId, Seq>,
     open: Option<Open>,
     /// This device's own latest request: when it was queued and its outbox entry.
     asked: Option<(Timestamp, OutboxId)>,
@@ -147,14 +162,6 @@ fn principals(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Vec<(DeviceId, Princi
         .map(|m| (m.device, m.principal))
         .collect())
 }
-fn eligible_for(roster: &[(DeviceId, PrincipalId)], device: DeviceId) -> BTreeSet<PrincipalId> {
-    roster
-        .iter()
-        .filter(|(d, _)| *d != device)
-        .map(|(_, p)| *p)
-        .collect()
-}
-
 /// A membership commit was applied at `commit`: removed devices are no longer waited for, added
 /// ones are waiting, and a barrier open at the commit ends (its epoch is gone).
 pub(super) fn commit(
@@ -166,48 +173,76 @@ pub(super) fn commit(
     removes: &[DeviceId],
 ) -> Result<()> {
     let mut record = record(ctx.tx, space)?;
-    let waiting = if adds.is_empty() {
-        Vec::new()
-    } else {
-        let roster = principals(ctx, space)?;
-        adds.iter()
-            .map(|d| (*d, eligible_for(&roster, *d)))
-            .collect()
-    };
-    record.membership_changed(commit, at, removes, waiting);
+    let roster = principals(ctx, space)?;
+    record.membership_changed(commit, at, &roster, adds, removes);
     store(ctx.tx, space, &record)
 }
+
 impl Record {
+    /// `roster` is the roster after the commit.
     fn membership_changed(
         &mut self,
         commit: Seq,
         at: Timestamp,
+        roster: &[(DeviceId, PrincipalId)],
+        adds: &[DeviceId],
         removes: &[DeviceId],
-        adds: impl IntoIterator<Item = (DeviceId, BTreeSet<PrincipalId>)>,
     ) {
         for device in removes {
             self.unsynced.remove(device);
         }
-        if self
-            .open
-            .as_ref()
-            .is_some_and(|open| open.covers(commit, at))
-        {
+        self.end_barrier(commit, at);
+        let present: BTreeSet<PrincipalId> = roster.iter().map(|(_, p)| *p).collect();
+        self.since.retain(|p, _| present.contains(p));
+        // A principal enters at this commit when every device it has in the roster is new.
+        for principal in &present {
+            if roster
+                .iter()
+                .filter(|(_, p)| p == principal)
+                .all(|(d, _)| adds.contains(d))
+            {
+                self.since.insert(*principal, commit);
+            }
+        }
+        self.unsynced.extend(adds.iter().map(|d| (*d, commit)));
+    }
+    /// End the barrier in force at `seq` and `at`, if one is; whether one was.
+    fn end_barrier(&mut self, seq: Seq, at: Timestamp) -> bool {
+        let live = self.open.as_ref().is_some_and(|open| open.covers(seq, at));
+        if live {
             self.open = None;
         }
-        self.unsynced.extend(adds);
+        live
+    }
+    /// The principals of `roster` that may vouch for `device`: those that entered the roster
+    /// before the commit that added it.
+    fn eligible(
+        &self,
+        roster: &[(DeviceId, PrincipalId)],
+        device: DeviceId,
+    ) -> BTreeSet<PrincipalId> {
+        let Some(added) = self.unsynced.get(&device) else {
+            return BTreeSet::new();
+        };
+        roster
+            .iter()
+            .map(|(_, p)| *p)
+            .filter(|p| self.since.get(p).is_none_or(|since| since < added))
+            .collect()
     }
 }
 
-/// This device was admitted by a Welcome: it holds no call state, and waits for it until it asks.
-pub(super) fn admitted(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+/// This device was admitted by the Welcome for the commit at `commit`: it holds no call state,
+/// and waits for it until it asks.
+pub(super) fn admitted(ctx: &mut Ctx<'_>, space: SpaceId, commit: Seq) -> Result<()> {
     let roster = principals(ctx, space)?;
     let me = ctx.inner.device;
     // Whatever this device kept from an earlier stay in the space is not the space's state now.
     ctx.tx.delete(STATE, space.as_bytes())?;
     ctx.tx.delete(MODE, space.as_bytes())?;
+    // It knows only that it entered at the commit; the others' entries come with the state.
     let mut record = Record::default();
-    record.unsynced.insert(me, eligible_for(&roster, me));
+    record.membership_changed(commit, ctx.now, &roster, &[me], &[]);
     store(ctx.tx, space, &record)
 }
 
@@ -299,14 +334,7 @@ fn apply(
     let space = annotation.statement.space;
     let (seq, at) = (annotation.statement.seq, annotation.statement.delivered_at);
     let device = header.statement.sender_device;
-    let message: Message = rtk_codec::from_slice_with_limits(
-        bytes,
-        rtk_codec::Limits {
-            max_size: 128 * 1024,
-            max_depth: 16,
-            max_seq_len: 4096,
-        },
-    )?;
+    let message: Message = rtk_codec::from_slice_with_limits(bytes, LIMITS)?;
     // Like every call control, a synchronization that did not go to the whole roster would leave
     // members with different views, so every receiver refuses it.
     let roster = principals(ctx, space)?;
@@ -353,12 +381,7 @@ fn request(
     } else if blocked {
         return Err(Outcome::PolicyInputStale.into());
     }
-    let present: BTreeSet<PrincipalId> = roster.iter().map(|(_, p)| *p).collect();
-    let eligible: BTreeSet<PrincipalId> = record
-        .unsynced
-        .get(&device)
-        .map(|older| older.intersection(&present).copied().collect())
-        .unwrap_or_default();
+    let eligible = record.eligible(roster, device);
     record.open = Some(Open {
         device,
         request: seq,
@@ -425,6 +448,7 @@ fn snapshot(ctx: &Ctx<'_>, space: SpaceId, record: &Record) -> Result<Snapshot> 
         call,
         policy: speaking_policy(ctx.tx, space)?,
         unsynced: record.unsynced.clone(),
+        since: record.since.clone(),
     })
 }
 
@@ -523,6 +547,7 @@ fn install(ctx: &mut Ctx<'_>, space: SpaceId, state: Snapshot, record: &mut Reco
         .delete(crate::store::LABEL_INPUT_CACHE, space.as_bytes())?;
     record.unsynced = state.unsynced;
     record.unsynced.remove(&ctx.inner.device);
+    record.since = state.since;
     record.asked = None;
     Ok(())
 }
@@ -542,8 +567,8 @@ mod tests {
     fn a_commit_forgets_removed_devices_waits_for_added_ones_and_ends_the_barrier_in_force() {
         let (c, d, e) = (device(3), device(4), device(5));
         let mut record = Record::default();
-        record.unsynced.insert(c, [principal(1)].into());
-        record.unsynced.insert(d, [principal(1)].into());
+        record.unsynced.insert(c, Seq(5));
+        record.unsynced.insert(d, Seq(6));
         record.open = Some(Open {
             device: c,
             request: Seq(10),
@@ -552,27 +577,108 @@ mod tests {
             votes: BTreeMap::new(),
             states: BTreeMap::new(),
         });
+        let roster = [(device(1), principal(1)), (d, principal(4))];
         // A commit after the barrier's last position leaves it alone...
         record.membership_changed(
             Seq(10 + POSITIONS + 1),
             Timestamp::from_millis(1_000),
+            &roster,
             &[],
-            [],
+            &[],
         );
         assert!(record.open.is_some());
-        // ...one inside it ends it; c is removed, d stays and e is waited for.
-        record.membership_changed(
-            Seq(11),
-            Timestamp::from_millis(1_000),
-            &[c],
-            [(e, [principal(2)].into())],
-        );
+        // ...one inside it ends it; c is removed, d stays and e is waited for from the commit.
+        let roster = [roster[0], roster[1], (e, principal(5))];
+        record.membership_changed(Seq(11), Timestamp::from_millis(1_000), &roster, &[e], &[c]);
         assert!(record.open.is_none());
         assert_eq!(
             record.unsynced.keys().copied().collect::<Vec<_>>(),
             vec![d, e]
         );
-        assert_eq!(record.unsynced[&e], [principal(2)].into());
+        assert_eq!(record.unsynced[&e], Seq(11));
+        // e's principal entered with it, so it vouches for neither; principal 1 vouches for both.
+        assert_eq!(
+            record.eligible(&roster, e),
+            [principal(1), principal(4)].into()
+        );
+        assert_eq!(record.since[&principal(5)], Seq(11));
+    }
+
+    #[test]
+    fn a_principal_vouches_only_for_devices_added_after_it_entered_and_while_it_stays() {
+        let (a, b, b2, c) = (device(1), device(2), device(12), device(3));
+        let mut record = Record::default();
+        let at = Timestamp::from_millis(1_000);
+        let mut roster = vec![(a, principal(1)), (b, principal(2))];
+        record.membership_changed(Seq(5), at, &roster, &[b], &[]);
+        // A second device of a principal already present does not move its entry.
+        roster.push((b2, principal(2)));
+        record.membership_changed(Seq(6), at, &roster, &[b2], &[]);
+        assert_eq!(record.since[&principal(2)], Seq(5));
+        assert_eq!(
+            record.eligible(&roster, b2),
+            [principal(1), principal(2)].into()
+        );
+        assert_eq!(record.eligible(&roster, b), [principal(1)].into());
+        // A principal that leaves and comes back entered again, after c's commit.
+        roster.push((c, principal(3)));
+        record.membership_changed(Seq(7), at, &roster, &[c], &[]);
+        roster.retain(|(_, p)| *p != principal(2));
+        record.membership_changed(Seq(8), at, &roster, &[], &[b, b2]);
+        assert!(!record.since.contains_key(&principal(2)));
+        let b3 = device(22);
+        roster.push((b3, principal(2)));
+        record.membership_changed(Seq(9), at, &roster, &[b3], &[]);
+        assert_eq!(record.eligible(&roster, c), [principal(1)].into());
+        // Two devices of new principals added by one commit do not vouch for each other.
+        let (d, e) = (device(4), device(5));
+        roster.extend([(d, principal(4)), (e, principal(5))]);
+        record.membership_changed(Seq(10), at, &roster, &[d, e], &[]);
+        assert_eq!(
+            record.eligible(&roster, d),
+            [principal(1), principal(2), principal(3)].into()
+        );
+        // A device that is not waiting has nobody to vouch for it.
+        assert!(record.eligible(&roster, a).is_empty());
+    }
+
+    #[test]
+    fn the_state_of_a_full_space_whose_members_never_asked_fits_what_a_receiver_accepts() {
+        // PRD §15.3 W2: 300 members. Two use calls; the other 298 were admitted one commit at
+        // a time and never asked, so every one of them is waiting.
+        let at = Timestamp::from_millis(1_000);
+        let mut record = Record::default();
+        let mut roster = vec![(device(1), principal(1)), (device(2), principal(2))];
+        for n in 3..=300u16 {
+            let mut id = [0; 16];
+            id[..2].copy_from_slice(&n.to_be_bytes());
+            let added = DeviceId::from_bytes(id);
+            roster.push((added, PrincipalId::from_bytes(id)));
+            record.membership_changed(Seq(u64::from(n)), at, &roster, &[added], &[]);
+        }
+        assert_eq!(record.unsynced.len(), 298);
+        let message = Message::State {
+            request: Seq(1_000),
+            state: Box::new(Snapshot {
+                call: None,
+                policy: SpeakingPolicy {
+                    mode: rtk_calls::machine::SpeakingMode::Hidden,
+                    generation: rtk_types::Generation(0),
+                },
+                unsynced: record.unsynced.clone(),
+                since: record.since.clone(),
+            }),
+        };
+        let bytes = rtk_codec::to_vec(&message).unwrap();
+        let Message::State { state, .. } =
+            rtk_codec::from_slice_with_limits::<Message>(&bytes, LIMITS).unwrap()
+        else {
+            panic!("a state");
+        };
+        assert_eq!(state.unsynced, record.unsynced);
+        // The last device admitted may be vouched for by everyone admitted before it.
+        let last = roster.last().unwrap().0;
+        assert_eq!(record.eligible(&roster, last).len(), 299);
     }
 
     #[test]
@@ -594,7 +700,7 @@ mod tests {
         .to_vec();
         let eligible: BTreeSet<_> = (1..=5).map(principal).collect();
         let mut record = Record::default();
-        record.unsynced.insert(device(7), BTreeSet::new());
+        record.unsynced.insert(device(7), Seq(1));
         let answering = |request: u64| -> Vec<DeviceId> {
             (1..=9)
                 .map(device)

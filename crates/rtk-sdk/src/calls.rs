@@ -212,9 +212,10 @@ pub(crate) fn membership_changed(
     sync::commit(ctx, space, commit, at, adds, removes)
 }
 
-/// This device was admitted into `space` by a Welcome: it holds no call state yet.
-pub(crate) fn admitted(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
-    sync::admitted(ctx, space)
+/// This device was admitted into `space` by the Welcome for the commit at `commit`: it holds no
+/// call state yet.
+pub(crate) fn admitted(ctx: &mut Ctx<'_>, space: SpaceId, commit: Seq) -> Result<()> {
+    sync::admitted(ctx, space, commit)
 }
 
 /// A sealed synchronization message, sequenced.

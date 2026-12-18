@@ -1156,10 +1156,8 @@ enum Forged {
 struct ForgedState {
     call: Option<ForgedCall>,
     policy: rtk_sdk::calls::SpeakingPolicy,
-    unsynced: std::collections::BTreeMap<
-        rtk_types::DeviceId,
-        std::collections::BTreeSet<rtk_types::PrincipalId>,
-    >,
+    unsynced: std::collections::BTreeMap<rtk_types::DeviceId, rtk_types::Seq>,
+    since: std::collections::BTreeMap<rtk_types::PrincipalId, rtk_types::Seq>,
 }
 #[derive(serde::Serialize)]
 struct ForgedCall {
@@ -1178,7 +1176,6 @@ fn request_body() -> Vec<u8> {
 /// A state `member` could vouch for the request `request` of `newcomer`: no call, and the
 /// speaking policy `generation` set to visible.
 fn false_vote(
-    t: &Team,
     newcomer: rtk_types::DeviceId,
     request: rtk_types::Seq,
     call: Option<ForgedCall>,
@@ -1192,7 +1189,8 @@ fn false_vote(
                 mode: SpeakingMode::Visible,
                 generation: rtk_types::Generation(generation),
             },
-            unsynced: [(newcomer, [t.a.principal, t.b.principal].into())].into(),
+            unsynced: [(newcomer, rtk_types::Seq(1))].into(),
+            since: Default::default(),
         }),
     })
     .unwrap()
@@ -1405,7 +1403,7 @@ async fn a_false_state_sequenced_before_the_genuine_one_is_not_adopted() {
     let request = requested(&t, c.member.device).await;
     // A vouches for no call and a policy that was never set, before anyone's genuine word.
     let everyone = [t.a.principal, t.b.principal, c.member.principal].into();
-    let vote = false_vote(&t, c.member.device, request, None, 9);
+    let vote = false_vote(c.member.device, request, None, 9);
     t.send_control_to(&t.a, SYNC, vote, everyone).await;
     sequenced_after(&t, t.a.device, request, 1).await;
     // Now both hear the request: B answers genuinely, and A does too, after its false word.
@@ -1469,7 +1467,6 @@ async fn two_vouch_first_for(
         [t.a.principal, t.b.principal, c.member.principal].into();
     for member in [&t.a, &t.b] {
         let vote = false_vote(
-            &t,
             c.member.device,
             request,
             Some(make(&t, &c, epoch, message)),
@@ -2064,7 +2061,7 @@ async fn a_vote_when_no_barrier_is_open_is_void() {
     let t = Team::new().await;
     let c = t.admit_without_asking(15003, &[]).await;
     // Nobody has asked, so nobody can have been asked for a state.
-    let vote = false_vote(&t, c.member.device, rtk_types::Seq(1), None, 1);
+    let vote = false_vote(c.member.device, rtk_types::Seq(1), None, 1);
     t.raw_control(&t.a, &t.ac, SYNC, vote, Outcome::PolicyDenied)
         .await;
     c.close().await;
@@ -2123,7 +2120,7 @@ async fn only_principals_who_were_in_the_space_at_the_admission_can_vouch_for_a_
         d.member.principal,
     ]
     .into();
-    let vote = false_vote(&t, c.member.device, request, None, 9);
+    let vote = false_vote(c.member.device, request, None, 9);
     t.send_control_to(&t.a, SYNC, vote.clone(), everyone.clone())
         .await;
     t.send_control_to(&d.member, SYNC, vote, everyone).await;

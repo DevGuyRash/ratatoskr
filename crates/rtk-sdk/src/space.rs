@@ -3390,7 +3390,7 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<Spac
     ctx.tx
         .put(crate::native_broker::PUBLISHED_SPACE, space.as_bytes(), &())?;
     #[cfg(feature = "calls")]
-    crate::calls::admitted(ctx, space)?;
+    crate::calls::admitted(ctx, space, commit_seq)?;
     Ok(space)
 }
 
