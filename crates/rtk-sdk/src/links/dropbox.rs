@@ -223,8 +223,10 @@ impl BrokerClient {
     /// One pass over the deposits waiting on this endpoint's plain drop boxes, and over the
     /// landings in flight. A fault in one deposit never stops the pass.
     pub async fn drive_deposits(&self) -> Result<()> {
-        self.release_deposits().await?;
-        self.screen_deposits().await
+        // A fault in releasing the screened deposits never keeps the next ones from screening.
+        let released = self.release_deposits().await;
+        let screened = self.screen_deposits().await;
+        released.and(screened)
     }
 
     /// Screen the plain deposits waiting in this endpoint's spaces: open each, check the
