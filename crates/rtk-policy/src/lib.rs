@@ -40,7 +40,8 @@ pub use consent::{
     combine_executor_results, compare_and_set_loosen, default_consent, evaluate_consent,
     evaluate_derivative_export, evaluate_derivative_export_kind, evaluate_private_consent,
     evaluate_published_consent, evaluate_within_space_derivative, merge_narrowings,
-    reference_agent_manifest, renew_allow_rule, validate_agent_bridge_opt_in, validate_narrowing,
+    reference_agent_manifest, renew_allow_rule, revert_consent_to_floor,
+    validate_agent_bridge_opt_in, validate_narrowing,
 };
 pub use enforcement::{
     Assurance, EnforcementMapRow, EnforcementReport, EnforcementStatus, SENDER_PRIVACY_STATEMENT,
@@ -64,6 +65,6 @@ pub use templates::{
 };
 pub use token::{
     Attenuation, BearerClass, CapabilityClaims, CapabilityIssuer, CapabilityRoot, CapabilityToken,
-    MAX_FACTS, MAX_ITERATIONS, MAX_TIME, MAX_TOKEN_BYTES, TokenVerification,
+    MAX_FACTS, MAX_ITERATIONS, MAX_STEPS, MAX_TIME, MAX_TOKEN_BYTES, TokenVerification,
     capability_constraints, verify_capability,
 };

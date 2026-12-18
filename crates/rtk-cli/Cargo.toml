@@ -13,11 +13,13 @@ name = "rtk"
 path = "src/main.rs"
 
 [dependencies]
+tempfile.workspace = true
 rtk-api.workspace = true
 rtk-codec.workspace = true
 rtk-crypto.workspace = true
 rtk-custodian.workspace = true
 rtk-env.workspace = true
+rtk-identity.workspace = true
 rtk-ipc.workspace = true
 rtk-kt.workspace = true
 rtk-links.workspace = true
@@ -56,5 +58,4 @@ workspace = true
 [dev-dependencies]
 age.workspace = true
 rtk-testkit.workspace = true
-tempfile.workspace = true
 tokio-rustls.workspace = true

@@ -7,6 +7,22 @@ use rtk_net::{Destination, Origin};
 use rtk_types::LinkId;
 use zeroize::Zeroizing;
 
+pub(crate) fn require_https(origin: &Origin) -> Result<()> {
+    // Origin is already canonical and contains only the scheme and authority.
+    if !origin.as_str().starts_with("https://") {
+        return Err(Error::denied());
+    }
+    Ok(())
+}
+
+fn public_destination(text: &str) -> Result<Destination> {
+    let destination = Destination::parse(text)?;
+    if destination.protocol() != rtk_net::Protocol::Https || destination.url().contains('?') {
+        return Err(Error::denied());
+    }
+    Ok(destination)
+}
+
 /// Public broker/gateway URL. Only an origin and a random identifier can be supplied.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublicLinkUrl {
@@ -21,16 +37,13 @@ impl PublicLinkUrl {
             origin.as_str(),
             BASE32_NOPAD.encode(id.as_bytes())
         );
-        Destination::parse(&text)?;
+        public_destination(&text)?;
         Ok(Self { origin, id, text })
     }
     /// Strict canonical URL; queries, credentials, fragments and extra path segments fail.
     pub fn parse(text: &str) -> Result<Self> {
-        let destination = Destination::parse(text)?;
+        let destination = public_destination(text)?;
         let parsed = url::Url::parse(text).map_err(|_| Error::malformed())?;
-        if parsed.query().is_some() || parsed.fragment().is_some() {
-            return Err(Error::denied());
-        }
         let id = parsed
             .path()
             .strip_prefix("/l/")
@@ -99,6 +112,7 @@ impl Fragment {
             .decode(parts.next().ok_or_else(Error::malformed)?.as_bytes())
             .map_err(|_| Error::malformed())?;
         let origin = Origin::parse(std::str::from_utf8(&origin).map_err(|_| Error::malformed())?)?;
+        require_https(&origin)?;
         let identity = parts
             .next()
             .ok_or_else(Error::malformed)?
@@ -111,11 +125,8 @@ impl Fragment {
     }
     /// Appends only after shortening. The public URL can never obtain the identity.
     pub fn share(&self, public: &str) -> Result<Zeroizing<String>> {
-        let destination = Destination::parse(public)?;
-        let parsed = url::Url::parse(destination.url()).map_err(|_| Error::malformed())?;
-        if parsed.query().is_some() || parsed.fragment().is_some() {
-            return Err(Error::denied());
-        }
+        require_https(&self.origin)?;
+        public_destination(public)?;
         let result = Zeroizing::new(format!("{public}#{}", self.expose_fragment().as_str()));
         if result.len() > 2048 {
             return Err(Error::malformed());
@@ -135,11 +146,7 @@ impl OpenUrl {
             return Err(Error::malformed());
         }
         let (public, fragment) = input.split_once('#').ok_or_else(Error::malformed)?;
-        let destination = Destination::parse(public)?;
-        let parsed = url::Url::parse(public).map_err(|_| Error::malformed())?;
-        if parsed.query().is_some() {
-            return Err(Error::denied());
-        }
+        let destination = public_destination(public)?;
         Ok(Self {
             destination,
             fragment: Fragment::parse(fragment)?,

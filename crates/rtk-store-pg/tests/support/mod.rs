@@ -1,4 +1,5 @@
 #![allow(dead_code)]
+pub mod promotion;
 use deadpool_postgres::{Manager, Pool, Runtime};
 use rtk_testkit::{PgCluster, TestCa};
 use std::future::Future;
@@ -128,10 +129,22 @@ pub struct TlsPools {
 }
 impl TlsPools {
     pub async fn configure(cluster: &mut PgCluster) -> Self {
+        Self::configure_primary(cluster, false).await
+    }
+    pub async fn configure_primary(cluster: &mut PgCluster, asynchronous: bool) -> Self {
         let ca = TestCa::new();
         let cert = ca.issue_localhost();
         let dir = cluster.primary().data_dir().to_owned();
-        cluster.stop("primary").await;
+        let name = cluster.primary().name().to_owned();
+        cluster.stop(&name).await;
+        if asynchronous {
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(dir.join("postgresql.conf"))
+                .unwrap()
+                .write_all(b"\nsynchronous_standby_names = ''\n")
+                .unwrap();
+        }
         std::fs::write(dir.join("server.crt"), cert.cert_pem()).unwrap();
         let key = dir.join("server.key");
         let mut options = std::fs::OpenOptions::new();
@@ -152,7 +165,7 @@ impl TlsPools {
             .unwrap()
             .write_all(b"\nssl=on\nssl_min_protocol_version='TLSv1.3'\n")
             .unwrap();
-        cluster.restart("primary").await;
+        cluster.restart(&name).await;
         Self { ca }
     }
     pub fn pool_with_commit_loss(

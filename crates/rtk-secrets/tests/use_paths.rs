@@ -2403,6 +2403,16 @@ fn high_value_write_residual_is_shown_at_grant_before_any_use() {
         .verify(issuer.root().unwrap(), &verification(&key))
         .unwrap();
     let mut state = UseState::new(&p, now()).unwrap();
+    let other = grant(&p, ControllerGrantKind::PassThrough);
+    assert_eq!(
+        state
+            .record_high_value_write_grant(&v, &other, now())
+            .unwrap_err()
+            .outcome(),
+        Outcome::CeremonyRequired
+    );
+    assert!(!state.write_residual());
+    assert_eq!(state.counts().total_remaining(), Some(100));
     state.record_high_value_write_grant(&v, &g, now()).unwrap();
     assert!(state.write_residual());
     assert_eq!(state.counts().total_remaining(), Some(100));

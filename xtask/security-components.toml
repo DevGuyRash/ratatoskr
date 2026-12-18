@@ -22,9 +22,8 @@ id = "SRC-03"
 name = "WebAuthn"
 decision = "adopt"
 review = "unreviewed"
-providers = []
-sources = ["crates/rtk-identity/src/external.rs"]
-gap = "depends-on-rtk-crypto: adopted WebAuthn verifier must implement the existing WebAuthnVerifier seam"
+providers = ["rtk-crypto:passkey-auth"]
+sources = ["crates/rtk-crypto/src/webauthn.rs", "crates/rtk-identity/src/external.rs", "crates/rtkd-core/src/identity.rs"]
 
 [[component]]
 id = "SRC-04"
@@ -39,9 +38,8 @@ id = "SRC-05"
 name = "Email header protection"
 decision = "adopt"
 review = "unreviewed"
-providers = []
-sources = ["crates/rtk-bridges/src/lib.rs"]
-gap = "depends-on-rtk-bridges: relay-sealed email header protection is not implemented in the current stub"
+providers = ["rtk-bridges:pgp", "rtk-bridges:mailparse"]
+sources = ["crates/rtk-bridges/src/email.rs"]
 
 [[component]]
 id = "SRC-06"
@@ -193,9 +191,8 @@ id = "SRC-24"
 name = "Bridge platform authentication"
 decision = "adopt"
 review = "not-a-first-party-protocol-review"
-providers = []
-sources = ["crates/rtk-bridges/src/lib.rs"]
-gap = "depends-on-rtk-bridges: platform implementations must adopt published authentication schemes"
+providers = ["rtk-bridges:rsa", "rtk-bridges:ed25519-dalek", "rtk-crypto:hmac", "rtk-custodian:hmac", "rtk-custodian:sha1", "rtk-webhooks:ed25519-dalek"]
+sources = ["crates/rtk-bridges/src/ingest.rs", "crates/rtk-webhooks/src/signing.rs", "crates/rtk-webhooks/src/ingest.rs", "crates/rtk-custodian/src/adapter/crypto.rs", "crates/rtk-custodian/src/adapter/platform.rs", "crates/rtk-bridges/src/transport.rs"]
 
 [[component]]
 id = "SRC-25"

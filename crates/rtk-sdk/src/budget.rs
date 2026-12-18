@@ -47,10 +47,12 @@ impl Endpoint {
                 return Err(Outcome::PolicyInputStale.into());
             }
             let key = crate::request::key(r.space, r.request);
-            if let Some(old) = ctx.tx.get::<Signed<BudgetReservation>>(RESERVED, &key)?
-                && old != reservation
-            {
-                return Err(Outcome::CasConflict.into());
+            if let Some(old) = ctx.tx.get::<Signed<BudgetReservation>>(RESERVED, &key)? {
+                old.verify(&ctx.inner.trust.broker)
+                    .map_err(|_| crate::store::corrupt("budget reservation"))?;
+                if old != reservation {
+                    return Err(Outcome::CasConflict.into());
+                }
             }
             ctx.tx.put(RESERVED, &key, &reservation)?;
             crate::receive::retry_waiting(ctx)
@@ -73,6 +75,19 @@ pub(crate) fn check(
             Ok(())
         };
     };
+    // Spending is a high-risk right: withheld while the sender's principal is inside a recovery
+    // window, and from a recovered device whose recovery was vetoed (§4.6).
+    let sender = crate::facts::principal_of(ctx.tx, header.sender_device)?
+        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    if crate::identity_journal::withheld_from(
+        ctx.tx,
+        &ctx.inner.trust,
+        ctx.now,
+        sender,
+        header.sender_device,
+    )? {
+        return Err(Outcome::PolicyDenied.into());
+    }
     let proof: Signed<BudgetReservation> = ctx
         .tx
         .get(
@@ -80,7 +95,9 @@ pub(crate) fn check(
             &crate::request::key(record.space, header.request_id),
         )?
         .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
-    let r = proof.verify(&ctx.inner.trust.broker)?;
+    let r = proof
+        .verify(&ctx.inner.trust.broker)
+        .map_err(|_| crate::store::corrupt("budget reservation"))?;
     if r.commitment != header.content_commitment
         || r.space != record.space
         || r.request != header.request_id

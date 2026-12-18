@@ -2,6 +2,20 @@ use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 
+/// Winsock loads providers under SystemRoot. Role scratch directories
+/// need a writable temporary root after clearing the rest of the environment.
+pub fn child_environment() -> impl Iterator<Item = (&'static str, OsString)> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("SystemRoot")
+            .map(|root| ("SystemRoot", root))
+            .into_iter()
+            .chain([("TMP", std::env::temp_dir().into_os_string())])
+    }
+    #[cfg(not(windows))]
+    std::iter::empty()
+}
+
 /// Closed platform names prevent unit-name, command and role-identity injection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

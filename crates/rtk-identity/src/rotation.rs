@@ -85,6 +85,15 @@ impl DeviceKeyRotation {
     }
 }
 
+/// What members see of a device-key rotation (§4.5): a low-key event, never a silent one. The
+/// old key's signature proves the same holder, not that the rotation is legitimate.
+pub fn rotation_text(principal_name: &str, rotation: &DeviceKeyRotation) -> String {
+    format!(
+        "{principal_name} rotated the key of device {}; its previous key signed the new one.",
+        rotation.device
+    )
+}
+
 /// Custodian-key rotation authorization. Slice counters move with the envelope. Both certificates
 /// are verified under the device certificate before counters are released to the custodian.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,7 +119,7 @@ impl CustodianKeyRotation {
         let device_certificate =
             device_set.verify_current_device(&self.device_certificate, &current_key)?;
         let old_key = device_set
-            .device_key_at(device_id, self.old.statement.issued_at)
+            .device_key_at(device_id, self.old.statement.issued_at.into())
             .ok_or(IdentityError::NotAdmitted)?;
         let old = crate::core::verify_custodian_key_certificate_with_key(
             &self.old,

@@ -6,13 +6,15 @@
 mod common;
 
 use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::{Member, WAIT, direct_space, eventually, introduce, loopback_network};
 use rtk_net::{Destination, Limits};
 use rtk_proto::{DispatchPayload, Payload, PrincipalKind, TextPayload};
 use rtk_sdk::{
-    BrokerClient, ClientStatus, Compose, EffectRunner, OutboxStatus, SdkError, WssConnector,
+    BrokerClient, ClientStatus, Compose, Connector, EffectRunner, OutboxStatus, SdkError,
+    WssConnector,
 };
 use rtk_testkit::TestCa;
 use rtk_types::{DurationMs, Outcome, RequestId, WakeLevel};
@@ -261,4 +263,62 @@ async fn a_brokers_uncertain_send_reply_retries_without_resealing_or_duplicating
     .await;
     a.close().await;
     b.close().await;
+}
+
+/// A connector that never reaches a broker, and notes when each attempt is made.
+struct Unreachable(Arc<Mutex<Vec<Instant>>>);
+
+impl Connector for Unreachable {
+    type Transport = rtk_proto::MemoryTransport;
+
+    async fn connect(&mut self) -> rtk_sdk::Result<(rtk_proto::MemoryTransport, Option<[u8; 32]>)> {
+        self.0.lock().unwrap().push(Instant::now());
+        Err(SdkError::Outcome(Outcome::TargetUnavailable))
+    }
+}
+
+/// Clients that lose their broker together do not come back together (§10.1: retries are bounded
+/// and use exponential backoff with jitter). Each client waits between half of its exponential
+/// delay (25 ms, doubling) and all of it before its next attempt; a fixed schedule would have
+/// every client reconnect at the same moment, and these seventh attempts, a second and more into
+/// the schedule, land over several hundred milliseconds instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clients_that_lose_their_broker_together_do_not_reconnect_in_step() {
+    const CLIENTS: usize = 20;
+    const ATTEMPTS: usize = 7;
+    let pki = common::system_pki();
+    let member = Member::enroll(&pki, 7581, PrincipalKind::Human).await;
+    let logs: Vec<Arc<Mutex<Vec<Instant>>>> = (0..CLIENTS).map(|_| Arc::default()).collect();
+    let clients: Vec<BrokerClient> = logs
+        .iter()
+        .map(|log| BrokerClient::start(member.endpoint.clone(), Unreachable(log.clone())))
+        .collect();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while logs.iter().any(|log| log.lock().unwrap().len() < ATTEMPTS) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("every client keeps trying");
+    let attempts: Vec<Vec<Instant>> = logs
+        .iter()
+        .map(|log| log.lock().unwrap()[..ATTEMPTS].to_vec())
+        .collect();
+
+    // Never earlier than half the exponential delay, which a client waits at least.
+    for client in &attempts {
+        for (step, pair) in client.windows(2).enumerate() {
+            let delay = Duration::from_millis(25 << step);
+            assert!(pair[1] - pair[0] >= delay / 2, "attempt {step} came early");
+        }
+    }
+    let last: Vec<Instant> = attempts.iter().map(|client| client[ATTEMPTS - 1]).collect();
+    let spread = *last.iter().max().unwrap() - *last.iter().min().unwrap();
+    assert!(
+        spread >= Duration::from_millis(100),
+        "{CLIENTS} clients made their seventh attempt within {spread:?} of each other"
+    );
+    for client in clients {
+        client.close().await;
+    }
 }

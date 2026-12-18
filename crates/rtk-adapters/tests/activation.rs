@@ -412,3 +412,52 @@ fn try_finish_polls_without_blocking_and_releases_completed_slot() {
         .unwrap();
     assert!(adapter.finish(next).unwrap().success());
 }
+
+/// PRD §15.3 W4. Independently exercise the process boundary at the full
+/// population. The network timing and grant checks run in rtk-e2e.
+#[test]
+#[ignore = "W4 launches real processes and times admission in release mode"]
+fn w4_activation_pressure() {
+    let mut adapter = ActivationAdapter::new(8);
+    let sleep = commands::require_program("sleep", "W4 activation").expect("sleep required");
+    let jobs = (1..=500u64)
+        .map(|i| {
+            let agent = PrincipalId::from_bytes(u128::from(i).to_be_bytes());
+            let wake = common::dispatch_for(
+                rtk_proto::Payload::Text(rtk_proto::TextPayload {
+                    text: format!("wake {i}"),
+                    supersedes: None,
+                }),
+                WakeLevel::Normal,
+                i,
+                [agent].into(),
+            );
+            let mut action = request(&sleep, vec!["3".into()]);
+            action.agent = agent;
+            (action, wake)
+        })
+        .collect::<Vec<_>>();
+    let start = std::time::Instant::now();
+    let mut active = vec![];
+    let mut overloaded = 0;
+    for (job, wake) in jobs {
+        match adapter.activate(job, &wake) {
+            Ok(Some(token)) => active.push(token),
+            Ok(None) => panic!("distinct recipients must not coalesce"),
+            Err(error) => {
+                assert_eq!(error.outcome(), Outcome::Overloaded);
+                overloaded += 1;
+            }
+        }
+    }
+    let elapsed = start.elapsed();
+    eprintln!(
+        "W4 activation elapsed={elapsed:?} active={} overloaded={overloaded}",
+        active.len()
+    );
+    assert_eq!((active.len(), overloaded), (8, 492));
+    assert!(elapsed < std::time::Duration::from_secs(1));
+    for token in active {
+        assert!(adapter.finish(token).unwrap().success());
+    }
+}

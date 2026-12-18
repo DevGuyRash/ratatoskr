@@ -1,14 +1,11 @@
 //! Call operations over the sequenced endpoint and separate media components (PRD §6.14, §25 B4).
 use super::*;
 
-pub async fn dispatch(
+pub(super) async fn dispatch(
     operation: OperationId,
     request: Request,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
-    if request.operation() != operation {
-        return Err(Error::malformed("call operation mismatch"));
-    }
     #[cfg(feature = "calls")]
     {
         let result = async {

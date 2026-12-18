@@ -2,9 +2,6 @@
 //! embedded broker; tests of offline paths create spaces directly without calling `up`.
 #![allow(dead_code)]
 
-#[path = "../../../rtk-testkit/src/bin.rs"]
-mod binaries;
-
 use rtk_api::{
     Operation,
     dto::{Reply, Response},
@@ -27,7 +24,7 @@ pub struct Daemon {
 
 impl Daemon {
     pub async fn start() -> Self {
-        Self::start_in(tempfile::tempdir().unwrap()).await
+        Self::start_in(rtk_testkit::private_tempdir().unwrap()).await
     }
 
     pub async fn start_in(state: tempfile::TempDir) -> Self {
@@ -35,11 +32,11 @@ impl Daemon {
     }
 
     pub async fn start_with_failpoints(failpoints: &str) -> Self {
-        Self::start_configured(tempfile::tempdir().unwrap(), Some(failpoints)).await
+        Self::start_configured(rtk_testkit::private_tempdir().unwrap(), Some(failpoints)).await
     }
 
     async fn start_configured(state: tempfile::TempDir, failpoints: Option<&str>) -> Self {
-        let binary = tokio::task::spawn_blocking(|| binaries::bin_path("rtkd", "rtkd"))
+        let binary = tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtkd", "rtkd"))
             .await
             .unwrap();
         let (child, client, authorization, authorization_seed) =
@@ -75,6 +72,7 @@ impl Daemon {
             .arg(state)
             .arg("--token-stdin")
             .env_clear()
+            .envs(rtkd_core::process::child_environment())
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -84,7 +82,7 @@ impl Daemon {
         let mut child = command.spawn().unwrap();
         child.stdin.take().unwrap().write_all(&*seed).unwrap();
         let mut client =
-            rtk_api::LocalClient::new(state.join("api/rtkd.sock"), nix::unistd::geteuid().as_raw());
+            rtk_api::LocalClient::new(state.join("api/rtkd.sock"), rtk_ipc::current_user_id());
         client.set_token(token.authorization_header());
         (child, client, token.authorization_header(), seed)
     }
@@ -153,6 +151,7 @@ impl Daemon {
         self.ready().await;
     }
 
+    #[cfg(unix)]
     pub async fn expect_crash(&mut self, boundary: &str) {
         use std::os::unix::process::ExitStatusExt;
         let status = tokio::time::timeout(Duration::from_secs(30), async {
@@ -181,8 +180,17 @@ impl Daemon {
         );
     }
 
+    pub fn kill(&mut self) {
+        let mut child = self.child.take().expect("running daemon");
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
     pub fn stop(&mut self) {
         if let Some(mut child) = self.child.take() {
+            #[cfg(windows)]
+            let _ = child.kill();
+            #[cfg(unix)]
             let _ = nix::sys::signal::kill(
                 nix::unistd::Pid::from_raw(child.id() as i32),
                 nix::sys::signal::Signal::SIGTERM,

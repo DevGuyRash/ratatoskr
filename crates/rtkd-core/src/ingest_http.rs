@@ -16,7 +16,7 @@ use hyper_util::{
 };
 pub use rtk_custodian::protocol::IngestAnswer;
 use rtk_custodian::{Custodian, protocol::CreatorContext};
-use rtk_ipc::{TokenRegistry, UnixPeerListener};
+use rtk_ipc::{PeerListener, TokenRegistry};
 use rtk_types::{HasOutcome, Outcome, PrincipalId, RequestId};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path as FsPath, sync::Arc, time::Duration};
@@ -47,7 +47,7 @@ struct Shared {
     stop: CancellationToken,
 }
 pub(crate) struct HttpIngest {
-    listener: UnixPeerListener,
+    listener: PeerListener,
     shared: Arc<Shared>,
 }
 impl HttpIngest {
@@ -60,7 +60,7 @@ impl HttpIngest {
         stop: CancellationToken,
     ) -> Result<Self> {
         Ok(Self {
-            listener: UnixPeerListener::bind(socket, uid).await?,
+            listener: PeerListener::bind(socket, uid).await?,
             shared: Arc::new(Shared {
                 custodian,
                 tokens,

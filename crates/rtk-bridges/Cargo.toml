@@ -30,6 +30,7 @@ rtk-crypto.workspace = true
 rtk-proto.workspace = true
 rtk-policy.workspace = true
 rtk-delivery.workspace = true
+rtk-links.workspace = true
 rtk-labels.workspace = true
 rtk-net.workspace = true
 rtk-store.workspace = true

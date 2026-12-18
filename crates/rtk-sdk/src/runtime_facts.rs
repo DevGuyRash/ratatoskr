@@ -22,8 +22,7 @@ pub(crate) fn facts(
 ) -> Result<ConfigFacts> {
     let decision = rtk_labels::labels::evaluate(input, ctx.now);
     let identity = ctx.identity()?;
-    let set: Option<rtk_proto::ControllerSet> =
-        ctx.tx.get(crate::store::kind::CONTROLLER, b"current")?;
+    let set = crate::identity_journal::settle(ctx)?.controller_set;
     let set = set
         .as_ref()
         .or(identity.credential.statement.controller_set.as_ref());
@@ -53,7 +52,8 @@ pub(crate) fn facts(
     };
     for member in &input.roster {
         facts.s2_recipient_unsupported |= member.custodian_class == rtk_types::CustodianClass::Sc3;
-        if let Some(posture) = crate::posture::current(ctx.tx, member.certificate.device, ctx.now)?
+        if let Some(posture) =
+            crate::posture::current(ctx.tx, &ctx.inner.trust, member.certificate.device, ctx.now)?
         {
             facts.s2_recipient_unsupported |=
                 posture.declaration.controller_separation == rtk_types::ControllerSeparation::Cc3;

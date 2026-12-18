@@ -68,3 +68,57 @@ pub(crate) fn finish(
         _ => Err(fixed_error()),
     }
 }
+
+/// PRD §15.3 W8 component costs without the network, approval, or process startup.
+#[cfg(all(test, feature = "adapter-reference"))]
+#[test]
+fn w8_response_costs() {
+    use crate::{adapter::schema::acme_http, scrub::Scrubber};
+    use std::{hint::black_box, time::Instant};
+
+    fn measure(bytes: usize, name: &str, mut work: impl FnMut()) {
+        let count = if cfg!(debug_assertions) { 3 } else { 1000 };
+        let mut samples = Vec::with_capacity(count);
+        work();
+        for _ in 0..count {
+            let start = Instant::now();
+            work();
+            samples.push(start.elapsed().as_nanos());
+        }
+        samples.sort_unstable();
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "workload":"W8", "operation":name, "bytes":bytes, "n":count,
+                "debug":cfg!(debug_assertions),
+                "p50_ns":samples[count.div_ceil(2)-1],
+                "p99_ns":samples[(count*99).div_ceil(100)-1]
+            })
+        );
+    }
+
+    for bytes in [256, 4096, 16_384] {
+        let mut body = br#"{"authorized":true}"#.to_vec();
+        body.resize(bytes, b' ');
+        let scrubber = Scrubber::new(&[0x37; 32]);
+        let check = scrubber.scrub(&body, b"handle");
+        assert_eq!(check, (body.clone(), false));
+        measure(bytes, "contained-body-scrub", || {
+            black_box(scrubber.scrub(black_box(&body), b"handle"));
+        });
+
+        let mut response = format!(
+            r#"{{"id":"w8-{bytes}","status":"paid","total_cents":4200,"request_id":"r1"}}"#
+        )
+        .into_bytes();
+        response.resize(bytes, b' ');
+        let project = || {
+            let value = serde_json::from_slice(black_box(&response)).unwrap();
+            acme_http::project("get_order", &value).unwrap()
+        };
+        assert_eq!(project().operation(), "get_order");
+        measure(bytes, "bound-json-decode-and-project", || {
+            black_box(project());
+        });
+    }
+}

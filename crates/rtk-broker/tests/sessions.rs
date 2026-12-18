@@ -408,10 +408,17 @@ async fn channel_bindings(env: Env) {
     let broker = env.start(Start::default()).await;
     let native = env.org.identity();
     for binding in [Binding::Wrong, Binding::None] {
-        let refused = Client::establish(broker.addr, &env.ca, &native, binding)
-            .await
-            .err();
-        assert_eq!(refused, Some(Outcome::SignatureInvalid), "{binding:?}");
+        let (outcome, detail) =
+            Client::establish_with(broker.addr, &env.ca, &native, binding, None)
+                .await
+                .err()
+                .expect("invalid binding accepted");
+        assert_eq!(outcome, Outcome::SignatureInvalid, "{binding:?}");
+        assert!(detail.starts_with("session.ready after "), "{detail}");
+        assert!(
+            detail.contains("broker refused signature-invalid"),
+            "{detail}"
+        );
     }
     let refused = Client::establish(
         broker.addr,
@@ -616,6 +623,71 @@ async fn device_authentication(env: Env) {
             &[&laptop.certificate, &phone.certificate, &spare.certificate],
         ),
     );
+    // The person signs the first agent certificate. Only the authority may
+    // confirm that this key belonged to the active approving device.
+    let mut agent = env.org.identity();
+    agent.certificate = certificate(
+        agent.principal,
+        agent.device,
+        &agent.key,
+        rtk_proto::Admitter::Device(laptop.device),
+        &laptop_key,
+    );
+    let mut entry = kt_entry_of(agent.principal, &agent.credential, &[&agent.certificate]);
+    let identifier = rtk_kt::LookupIdentifier::Principal(agent.principal);
+    broker.running.kt_append(identifier.clone(), entry.clone());
+    assert_eq!(
+        Client::establish(broker.addr, &env.ca, &agent, Binding::Exporter)
+            .await
+            .err(),
+        Some(Outcome::NotAdmitted)
+    );
+    let confirmation = rtk_proto::SponsoredAdmission::new(
+        env.org.id,
+        agent.credential.statement.kind,
+        laptop_key.verifying_key(),
+        agent.credential.statement.issued_at,
+        &agent.certificate,
+    )
+    .unwrap();
+    entry
+        .attributes
+        .push(rtk_kt::KtAttribute::SponsoredAdmission(Box::new(
+            other_org.sign_as_authority(confirmation.clone()),
+        )));
+    broker.running.kt_append(identifier.clone(), entry.clone());
+    assert_eq!(
+        Client::establish(broker.addr, &env.ca, &agent, Binding::Exporter)
+            .await
+            .err(),
+        Some(Outcome::NotAdmitted)
+    );
+    let mut changed = confirmation.clone();
+    changed.certificate_digest[0] ^= 1;
+    let approved =
+        rtk_kt::KtAttribute::SponsoredAdmission(Box::new(env.org.sign_as_authority(confirmation)));
+    for invalid in [
+        vec![rtk_kt::KtAttribute::SponsoredAdmission(Box::new(
+            env.org.sign_as_authority(changed),
+        ))],
+        vec![approved.clone(), approved.clone()],
+    ] {
+        entry.attributes = invalid;
+        broker.running.kt_append(identifier.clone(), entry.clone());
+        assert_eq!(
+            Client::establish(broker.addr, &env.ca, &agent, Binding::Exporter)
+                .await
+                .err(),
+            Some(Outcome::NotAdmitted)
+        );
+    }
+    entry.attributes = vec![approved];
+    broker.running.kt_append(identifier, entry);
+    Client::connect(broker.addr, &env.ca, &agent)
+        .await
+        .close()
+        .await;
+
     let mut laptop_session = Client::connect(broker.addr, &env.ca, &laptop).await;
     let human_space = create_space(&mut laptop_session).await;
     let phone_session = Client::connect(broker.addr, &env.ca, &phone).await;
@@ -769,11 +841,13 @@ async fn clones(env: Env) {
 async fn edge(env: Env) {
     let limits = Limits {
         max_frame_bytes: 64 * 1024,
-        handshake_timeout_ms: 1_000,
         write_timeout_ms: 1_500,
         compute_threads: 2,
         ..Limits::default()
     };
+    // Use the deployment handshake deadline for real logins, including durable
+    // session setup. Allow one second for the client to observe the close.
+    let close_by = Duration::from_millis(limits.handshake_timeout_ms) + Duration::from_secs(1);
     let broker = env
         .start(Start {
             limits,
@@ -795,27 +869,37 @@ async fn edge(env: Env) {
         "oversized frame drops"
     );
 
-    let mut silent_tcp = tokio::net::TcpStream::connect(broker.addr).await.unwrap();
-    let mut buffer = [0u8; 64];
-    let closed = tokio::time::timeout(Duration::from_secs(10), silent_tcp.read(&mut buffer))
+    let silent_tcp = async {
+        let mut stream = tokio::net::TcpStream::connect(broker.addr).await.unwrap();
+        let closed = tokio::time::timeout(close_by, stream.read(&mut [0; 64]))
+            .await
+            .expect("the handshake deadline closes a silent connection");
+        assert!(matches!(closed, Ok(0) | Err(_)));
+    };
+    let silent_tls = async {
+        let mut stream = tls_connect(broker.addr, &env.ca).await;
+        let closed = tokio::time::timeout(close_by, stream.read(&mut [0; 64]))
+            .await
+            .expect("the header deadline closes a connection that sends no request");
+        assert!(matches!(closed, Ok(0) | Err(_)));
+    };
+    let silent_ws = async {
+        let tls = tls_connect(broker.addr, &env.ca).await;
+        let (mut ws, _) = tokio_tungstenite::client_async("wss://localhost/v1/ws", tls)
+            .await
+            .unwrap();
+        let (outcome, detail) = tokio::time::timeout(
+            close_by,
+            session_reply::<rtk_proto::Signed<rtk_proto::BrokerChallenge>>(&mut ws),
+        )
         .await
-        .expect("the handshake deadline closes a silent connection");
-    assert!(matches!(closed, Ok(0) | Err(_)));
-
-    let mut silent_tls = tls_connect(broker.addr, &env.ca).await;
-    let closed = tokio::time::timeout(Duration::from_secs(10), silent_tls.read(&mut buffer))
-        .await
-        .expect("the header deadline closes a connection that sends no request");
-    assert!(matches!(closed, Ok(0) | Err(_)));
-
-    let tls = tls_connect(broker.addr, &env.ca).await;
-    let (mut ws, _) = tokio_tungstenite::client_async("wss://localhost/v1/ws", tls)
-        .await
-        .unwrap();
-    let ended = tokio::time::timeout(Duration::from_secs(10), recv_frame(&mut ws))
-        .await
-        .expect("the session establishment deadline closes an idle WebSocket");
-    assert!(ended.is_none());
+        .expect("the session establishment deadline closes an idle WebSocket")
+        .expect_err("idle socket received a challenge");
+        assert_eq!(outcome, Outcome::TargetUnavailable);
+        assert!(detail.starts_with("session.challenge after "), "{detail}");
+        assert!(detail.contains(": transport "), "{detail}");
+    };
+    tokio::join!(silent_tcp, silent_tls, silent_ws);
 
     // A TLS 1.2 ClientHello (no supported_versions extension) is refused with an alert.
     let mut legacy = tokio::net::TcpStream::connect(broker.addr).await.unwrap();

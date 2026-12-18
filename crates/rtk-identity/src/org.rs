@@ -27,7 +27,10 @@ pub const ORG_ROOT_COMPROMISE: StatementClass =
 
 /// A pinned organization root.  Root compromise is represented explicitly; it makes foreign
 /// admissions stale until an out-of-band re-pin.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// It serializes so a client can persist its live pinned state (rotations and compromise
+/// applied since installation, §18.6); only the client's own store may supply that state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrgRoot {
     org: OrgId,
     key: VerifyingKey,
@@ -135,6 +138,12 @@ impl OrgRoot {
         self.identity_authorities
             .insert(certificate.key.to_bytes(), certificate);
         Ok(())
+    }
+
+    /// The identity-authority certificate this root pinned for `key`, if any: after a rotation,
+    /// the org re-certifies its online keys under the new root and clients pin them here.
+    pub fn authority(&self, key: &VerifyingKey) -> Option<&IdentityAuthorityKeyCertificate> {
+        self.identity_authorities.get(&key.to_bytes())
     }
 
     /// Sets the org's rotation signer threshold, enforcing the registry's non-zero count.

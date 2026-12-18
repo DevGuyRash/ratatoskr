@@ -1,7 +1,7 @@
 //! `rtk-broker`: the standalone broker and sequencer server.
 //!
 //! ```text
-//! rtk-broker [--restore] <config.toml>
+//! rtk-broker [--restore] [--parent-stdin] <config.toml>
 //! ```
 //!
 //! `--restore` marks a start after loading the primary store from a backup (§19): the broker
@@ -15,16 +15,19 @@ use std::process::ExitCode;
 use rtk_types::HasOutcome;
 
 fn usage() -> ExitCode {
-    eprintln!("usage: rtk-broker [--restore] <config.toml>");
+    eprintln!("usage: rtk-broker [--restore] [--parent-stdin] <config.toml>");
     ExitCode::from(2)
 }
 
 fn main() -> ExitCode {
     let mut restore = false;
+    let mut parent_stdin = false;
     let mut path: Option<PathBuf> = None;
     for arg in std::env::args_os().skip(1) {
         if arg == "--restore" {
             restore = true;
+        } else if arg == "--parent-stdin" {
+            parent_stdin = true;
         } else if path.is_none() {
             path = Some(PathBuf::from(arg));
         } else {
@@ -77,8 +80,15 @@ fn main() -> ExitCode {
                 gap.request_id, gap.outcome
             );
         }
-        let _ = tokio::signal::ctrl_c().await;
+        let stopped = tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            result = rtk_broker::parent_closed(), if parent_stdin => result,
+        };
         broker.shutdown().await;
-        ExitCode::SUCCESS
+        if stopped.is_err() {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        }
     })
 }

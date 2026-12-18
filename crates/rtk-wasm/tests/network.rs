@@ -155,7 +155,7 @@ struct Tls {
 }
 impl Tls {
     fn new() -> Self {
-        let mut params = rcgen::CertificateParams::new(vec!["test root".into()]).unwrap();
+        let mut params = rcgen::CertificateParams::default();
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         let ca = rcgen::CertifiedIssuer::self_signed(params, rcgen::KeyPair::generate().unwrap())
             .unwrap();

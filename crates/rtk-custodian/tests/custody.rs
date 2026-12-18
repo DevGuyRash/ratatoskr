@@ -15,7 +15,7 @@ use rtk_ipc::TokenRegistry;
 use rtk_proto::{IngestOrigin, UseEffect};
 use rtk_secrets::policy::{ContainedForm, UseClause, UseForm};
 use rtk_types::{CustodianClass, DurationMs, EffectClass, MraClass, Outcome, SecretKind, UseClass};
-use std::os::unix::fs::MetadataExt;
+
 use zeroize::Zeroizing;
 
 fn token_clause(destination: rtk_secrets::policy::Destination) -> UseClause {
@@ -113,7 +113,7 @@ struct Sockets {
 }
 
 async fn serve(env: &Env, custodian: Custodian, creator: &Creator) -> Sockets {
-    let uid = std::fs::metadata(env.dir.path()).unwrap().uid();
+    let uid = rtk_ipc::current_user_id();
     let ingest_tokens = TokenRegistry::new();
     let gate_tokens = TokenRegistry::new();
     let ingest_token = ingest_tokens.mint(&mut OsRng).unwrap();
@@ -135,12 +135,16 @@ async fn serve(env: &Env, custodian: Custodian, creator: &Creator) -> Sockets {
     let task = tokio::spawn(rtk_custodian::serve::serve(custodian, config, async move {
         let _ = stop.await;
     }));
-    for _ in 0..200 {
-        if ingest.exists() && gate.exists() {
-            break;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        for (path, token) in [(&ingest, &ingest_token), (&gate, &gate_token)] {
+            while rtk_ipc::connect_local(path, token).await.is_err() {
+                assert!(!task.is_finished(), "custodian exited before readiness");
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
         }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    })
+    .await
+    .expect("both custodian listeners authenticate");
     Sockets {
         ingest,
         gate,
@@ -283,6 +287,53 @@ async fn put_streams_the_value_to_the_ingest_socket_and_the_message_carries_only
     sockets.task.await.unwrap().unwrap();
 }
 
+#[tokio::test]
+async fn slow_upload_and_idle_gate_release_connections_and_do_not_reuse_a_revoked_grant() {
+    let env = Env::new();
+    let custodian = env.open().await;
+    let key = custodian.identity().custodian_key;
+    let creator = Creator::new(1);
+    let sockets = serve(&env, custodian, &creator).await;
+    let policy = policy_for_token(&creator, key, env.now());
+    let call = IngestCall::Put {
+        creator: creator.context(),
+        request: creator.request(&policy, IngestOrigin::Import, key, 4, env.now()),
+    };
+    let bytes = rtk_codec::to_vec(&call).unwrap();
+    let mut idle = rtk_ipc::connect_local(&sockets.gate, &sockets.gate_token)
+        .await
+        .unwrap();
+    let mut slow = rtk_ipc::connect_local(&sockets.ingest, &sockets.ingest_token)
+        .await
+        .unwrap();
+    slow.send(&bytes).await.unwrap();
+    slow.send(b"aa").await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(31)).await;
+    tokio::time::resume();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        assert!(idle.recv().await.is_err());
+        let answer: IngestAnswer = rtk_codec::from_slice(&slow.recv().await.unwrap()).unwrap();
+        assert_eq!(answer, IngestAnswer::Refused(Outcome::TimedOut));
+        assert!(slow.recv().await.is_err());
+    })
+    .await
+    .unwrap();
+    let mut upload = rtk_ipc::connect_local(&sockets.ingest, &sockets.ingest_token)
+        .await
+        .unwrap();
+    upload.send(&bytes).await.unwrap();
+    upload.send(b"aa").await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    sockets.ingest_tokens.revoke(sockets.ingest_token.id());
+    upload.send(b"bb").await.unwrap();
+    let answer: IngestAnswer = rtk_codec::from_slice(&upload.recv().await.unwrap()).unwrap();
+    assert_eq!(answer, IngestAnswer::Refused(Outcome::PolicyDenied));
+    let _ = sockets.shutdown.send(());
+    sockets.task.await.unwrap().unwrap();
+}
+
 /// SEC-7.11-INGEST-IMPORT: an empty or oversized value is refused before any value frame is
 /// read, and the connection closes.
 #[tokio::test]
@@ -296,7 +347,7 @@ async fn the_ingest_socket_refuses_values_outside_its_bounds() {
     for len in [0, rtk_custodian::serve::MAX_VALUE_BYTES + 1] {
         let mut request = creator.request(&policy, IngestOrigin::Import, key, 0, env.now());
         request.value_len = len;
-        let mut stream = rtk_ipc::connect_unix(&sockets.ingest, &sockets.ingest_token)
+        let mut stream = rtk_ipc::connect_local(&sockets.ingest, &sockets.ingest_token)
             .await
             .unwrap();
         let call = IngestCall::Put {
@@ -1071,7 +1122,7 @@ async fn accepting_an_envelope_enforces_the_custodian_floor_before_use() {
 async fn secret_frames_remain_bounded_on_partial_reads_and_disconnects() {
     use tokio::io::AsyncWriteExt;
     for len in [1usize, 8193, 65536] {
-        let (mut sender, mut receiver) = tokio::net::UnixStream::pair().unwrap();
+        let (mut sender, mut receiver) = tokio::io::duplex(1024);
         let payload = vec![0x99; len];
         let send = async {
             sender.write_all(&(len as u32).to_be_bytes()).await.unwrap();
@@ -1081,7 +1132,7 @@ async fn secret_frames_remain_bounded_on_partial_reads_and_disconnects() {
         let (_, value) = tokio::join!(send, receive);
         assert_eq!(value.unwrap().as_slice(), payload);
     }
-    let (mut sender, mut receiver) = tokio::net::UnixStream::pair().unwrap();
+    let (mut sender, mut receiver) = tokio::io::duplex(1024);
     sender.write_all(&100u32.to_be_bytes()).await.unwrap();
     sender.write_all(b"partial secret").await.unwrap();
     sender.shutdown().await.unwrap();
@@ -1089,7 +1140,7 @@ async fn secret_frames_remain_bounded_on_partial_reads_and_disconnects() {
         rtk_ipc::read_secret_frame(&mut receiver, 100).await,
         Err(rtk_ipc::IpcError::UnexpectedEof)
     ));
-    let (mut sender, mut receiver) = tokio::net::UnixStream::pair().unwrap();
+    let (mut sender, mut receiver) = tokio::io::duplex(1024);
     sender.write_all(&101u32.to_be_bytes()).await.unwrap();
     assert!(matches!(
         rtk_ipc::read_secret_frame(&mut receiver, 100).await,

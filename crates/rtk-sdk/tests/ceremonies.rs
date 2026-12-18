@@ -1,5 +1,7 @@
 //! Human approval shows immutable typed inputs and burning a request erases pending copies.
 mod common;
+#[path = "common/damage.rs"]
+mod damage;
 use common::{Member, Pki, WAIT, eventually, introduce, join};
 use rtk_policy::{Right, SpaceTemplate};
 use rtk_proto::{ApprovalDecision, Audience, PrincipalKind};
@@ -99,6 +101,18 @@ where
         panic!("a human must decide")
     };
     let rendered = bob.endpoint.proposal(proposal).await.unwrap();
+    // PRD P8: the same parser's malformed-input verdict is a storage fault when reading the
+    // proposal this endpoint encoded and kept, without changing the verdict for caller input.
+    for missing in [false, true] {
+        let damage =
+            damage::DamagedBody::of(&bob, "proposal", proposal.as_bytes().to_vec(), |_| {
+                if missing { None } else { Some(vec![0xff]) }
+            });
+        let error = bob.endpoint.proposal(proposal).await.unwrap_err();
+        assert!(matches!(error, SdkError::Store(_)), "{error:?}");
+        damage.lift();
+    }
+    assert_eq!(bob.endpoint.proposal(proposal).await.unwrap(), rendered);
     assert!(
         !rendered.text.contains("pending-approval-content-canary"),
         "requester prose is not ceremony wording"

@@ -339,12 +339,7 @@ impl Hub {
             .flat_map(|device| *device.as_bytes())
             .collect();
         let temporary = record.with_extension("partial");
-        let written = async {
-            tokio::fs::write(&temporary, &snapshot).await?;
-            tokio::fs::File::open(&temporary).await?.sync_all().await?;
-            tokio::fs::rename(&temporary, record).await
-        }
-        .await;
+        let written = crate::publish_bytes(&temporary, record, &snapshot).await;
         if let Err(error) = written {
             tracing::warn!(%error, "the device-duplicate record was not written");
         }

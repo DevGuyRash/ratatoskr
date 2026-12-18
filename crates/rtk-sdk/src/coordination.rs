@@ -25,11 +25,16 @@ fn key(space: SpaceId, id: RequestId) -> Vec<u8> {
     crate::request::key(space, id)
 }
 fn round(ctx: &Ctx<'_>, space: SpaceId, id: RequestId) -> Result<CommitRevealRound> {
-    let bytes = ctx
-        .tx
-        .get_secret(ROUND, &key(space, id))?
-        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-    Ok(rtk_codec::from_slice(&bytes)?)
+    let storage_key = key(space, id);
+    if !ctx.tx.exists(ROUND, &storage_key)? {
+        return Err(Outcome::NotFound.into());
+    }
+    let bytes = crate::store::kept(
+        ctx.tx.get_secret(ROUND, &storage_key)?,
+        "commit-reveal round",
+        || Ok(false),
+    )?;
+    crate::store::stored(ROUND, &bytes)
 }
 fn save_round(
     ctx: &Ctx<'_>,
@@ -80,7 +85,7 @@ fn claimed(
             request_id: id,
             holder: claim.device,
             claim_generation: claim.generation,
-            lease_expires_at: claim.at.saturating_add(crate::CLAIM_LEASE),
+            lease_expires_at: claim.expires(),
         }),
         BTreeSet::new(),
         BTreeSet::new(),
@@ -218,8 +223,8 @@ pub(crate) fn apply(
             let authority = if resume {
                 crate::dispatch::revalidate_execution(ctx, &record, held.message())
             } else {
-                crate::dispatch::revalidate(ctx, &record, held.message())
-            }
+                crate::dispatch::revalidated(ctx, &record, held.message())
+            }?
             .map(|_| ());
             crate::dispatch::retention_gate(ctx, held.message())?.map_err(SdkError::Outcome)?;
             let claim = claimed(ctx, space, request, device, generation, at)?;

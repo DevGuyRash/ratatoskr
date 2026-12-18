@@ -97,7 +97,7 @@ async fn cluster(env: Env) {
     let mut sites = Vec::new();
     for i in 0..3 {
         let state = env.path(&format!("raft-{i}"));
-        std::fs::create_dir_all(&state).unwrap();
+        broker_directory(&state);
         let name = format!("raft-{i}.peers.test");
         let key = rtk_broker::BrokerKeys::load_or_create(&state, "rtk.broker.kt")
             .unwrap()
@@ -239,7 +239,7 @@ async fn cluster(env: Env) {
     first_gate.heal();
     second_gate.heal();
     first.abort();
-    brokers[0].signal("KILL");
+    brokers[0].kill();
     brokers[0].exit().await;
     brokers[0] = Process::spawn(&configs[0], None, false).await;
     let mut restarted = Client::connect(brokers[0].addr, &env.ca, &owner).await;

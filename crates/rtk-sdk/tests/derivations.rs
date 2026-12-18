@@ -1,7 +1,10 @@
 //! Complete cross-post/projection path: consent, ceremony, durable effect, separately keyed
 //! delivery and source burn. The blob binding uses real TLS on both broker store backends.
 mod common;
+#[path = "common/damage.rs"]
+mod damage;
 use common::{Member, Pki, WAIT, eventually, introduce, join};
+use damage::{Damage, DamagedBody, DamagedCall};
 use rtk_policy::{Right, SpaceTemplate};
 use rtk_proto::{
     ApprovalDecision, Audience, CeremonyChannel, CeremonyDecision, DerivativeValue, Payload,
@@ -11,8 +14,54 @@ use rtk_sdk::{
     AuthorityRules, BrokerClient, Compose, EffectOutcome, EffectRunner, ExportSelection,
     RequestSpec, SdkError, SpaceKind,
 };
-use rtk_types::{DurationMs, Generation, HasOutcome, Outcome, WakeLevel};
+use rtk_types::{DurationMs, Generation, HasOutcome, Outcome, RequestId, SpaceId, WakeLevel};
 use std::collections::BTreeSet;
+
+/// The executor's approval of the export request, through the ceremony. Each approval is for its
+/// own expiry: the attempt that was not sent has spent the request's approvals, and another
+/// attempt needs a new one.
+async fn approve(
+    pki: &Pki,
+    alice: &Member,
+    a: &BrokerClient,
+    space: SpaceId,
+    request: RequestId,
+    minutes: u64,
+) {
+    let ask = alice
+        .endpoint
+        .approval_request(space, request)
+        .await
+        .unwrap();
+    let SdkError::CeremonyRequired(proposal) = alice
+        .endpoint
+        .approve(
+            ask,
+            ApprovalDecision::Approve,
+            pki.now().saturating_add(DurationMs::from_mins(minutes)),
+        )
+        .await
+        .unwrap_err()
+    else {
+        panic!("ceremony required")
+    };
+    let rendered = alice.endpoint.proposal(proposal).await.unwrap();
+    let confirmed = alice
+        .endpoint
+        .confirm_proposal(
+            rendered.proposal,
+            CeremonyDecision::Confirm,
+            CeremonyChannel::SeparateDevice,
+        )
+        .await
+        .unwrap();
+    let id = alice
+        .endpoint
+        .approve_with_ceremony(proposal, confirmed)
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+}
 
 async fn derivatives<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>)
 where
@@ -318,23 +367,7 @@ where
             .outcome(),
         Outcome::PolicyDenied
     );
-    let ask = alice
-        .endpoint
-        .approval_request(source, request)
-        .await
-        .unwrap();
-    let SdkError::CeremonyRequired(proposal) = alice
-        .endpoint
-        .approve(
-            ask,
-            ApprovalDecision::Approve,
-            pki.now().saturating_add(DurationMs::from_mins(10)),
-        )
-        .await
-        .unwrap_err()
-    else {
-        panic!("ceremony required")
-    };
+    // The ceremony is the one that conforms to a verified client release.
     alice
         .endpoint
         .verify_client_release(
@@ -344,22 +377,38 @@ where
         )
         .await
         .unwrap();
-    let rendered = alice.endpoint.proposal(proposal).await.unwrap();
-    let confirmed = alice
-        .endpoint
-        .confirm_proposal(
-            rendered.proposal,
-            CeremonyDecision::Confirm,
-            CeremonyChannel::SeparateDevice,
-        )
-        .await
-        .unwrap();
-    let id = alice
-        .endpoint
-        .approve_with_ceremony(proposal, confirmed)
-        .await
-        .unwrap();
-    a.wait_accepted(id, WAIT).await.unwrap();
+    approve(pki, &alice, &a, source, request, 10).await;
+    // What Alice's own storage fails to return while the export is made is a fault of her
+    // storage, not a refusal of the export: the source's body or its record, and the record of the
+    // destination. The call is not sent, the request is not failed for good, and the export is
+    // made once the storage reads.
+    let damages: Vec<(&str, Damage<'_>)> = vec![
+        (
+            "a source that is gone",
+            Box::new(|| DamagedBody::missing(&alice, message)),
+        ),
+        (
+            "a source whose record is gone",
+            Box::new(|| DamagedBody::record_missing(&alice, message)),
+        ),
+        (
+            "a destination whose record is gone",
+            Box::new(|| DamagedBody::space_record_missing(&alice, destination)),
+        ),
+    ];
+    for (round, (what, damage)) in damages.into_iter().enumerate() {
+        let during = DamagedCall {
+            inner: &system,
+            damage,
+        };
+        let error = runner.run(&a, source, request, &during).await.unwrap_err();
+        assert_eq!(
+            error.outcome(),
+            Outcome::TargetUnavailable,
+            "{what}: {error:?}"
+        );
+        approve(pki, &alice, &a, source, request, 11 + round as u64).await;
+    }
     let EffectOutcome::Done { response, .. } =
         runner.run(&a, source, request, &system).await.unwrap()
     else {
@@ -374,6 +423,19 @@ where
     .await;
     let content = carol.endpoint.derived_content(copy).await.unwrap();
     assert_eq!(content.manifest.statement.selection, plan);
+    let damage = DamagedBody::record_changed(
+        &carol,
+        "projection-manifest",
+        DamagedBody::message_key(copy),
+        damage::alter_signature::<rtk_sdk::ProjectionManifest>,
+    );
+    let error = carol.endpoint.projection_manifest(copy).await.unwrap_err();
+    assert!(matches!(error, rtk_sdk::SdkError::Store(_)), "{error:?}");
+    damage.lift();
+    assert_eq!(
+        carol.endpoint.projection_manifest(copy).await.unwrap(),
+        content.manifest
+    );
     assert_eq!(content.manifest.statement.attachments.len(), 64);
     assert_eq!(content.payloads.len(), 2);
     content

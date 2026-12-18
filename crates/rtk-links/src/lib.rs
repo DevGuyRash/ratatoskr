@@ -8,17 +8,21 @@
 
 pub mod admission;
 pub mod client;
+pub mod deposits;
 pub mod discovery;
 pub mod dropbox;
+pub mod endpoint;
 mod error;
 pub mod gateway;
 pub mod linkbox;
 pub mod locator;
 pub mod machine;
+pub mod notify;
 pub mod pages;
 pub mod paste;
 pub mod serving;
 pub mod shortener;
+pub mod snapshot;
 pub mod ticket;
 pub mod urls;
 pub mod wire;

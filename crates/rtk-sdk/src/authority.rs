@@ -200,12 +200,13 @@ fn validate_rules(
             .device_set_with_trust(ctx.now, &ctx.inner.trust)?
             .active_devices()
         {
-            if crate::posture::current(ctx.tx, device, ctx.now)?.is_none() {
+            if crate::posture::current(ctx.tx, &ctx.inner.trust, device, ctx.now)?.is_none() {
                 return Err(Outcome::PolicyInputStale.into());
             }
             crate::posture::floor(
                 ctx.tx,
                 ctx.now,
+                &ctx.inner.trust,
                 &record.policy.policy,
                 principal,
                 device,
@@ -308,7 +309,7 @@ impl Endpoint {
                     at: ctx.now,
                     rules,
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?;
             crate::outbox::queue(
                 ctx,

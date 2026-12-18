@@ -98,7 +98,7 @@ impl crate::Endpoint {
             else {
                 return Ok(None);
             };
-            Ok(Some(Signed::sign(manifest, ctx.inner.keys.signing())?))
+            Ok(Some(Signed::sign(manifest, ctx.inner.keys().signing())?))
         })
         .await
     }

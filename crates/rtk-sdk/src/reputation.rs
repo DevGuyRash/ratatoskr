@@ -109,7 +109,7 @@ impl Endpoint {
                 .map(|(_, signal)| signal)
                 .find(|signal| signal.evidence == evidence)
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            let observer = crate::facts::principal_of(ctx.tx, signal.observer)
+            let observer = crate::facts::principal_of(ctx.tx, signal.observer)?
                 .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
             let held = crate::receive::message(ctx.tx, evidence.space, evidence.seq)?
                 .filter(|held| held.reference() == evidence && held.sender == me)
@@ -122,7 +122,7 @@ impl Endpoint {
                     text,
                     at: ctx.now,
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?;
             let mut compose = crate::Compose::new(
                 evidence.space,
@@ -168,7 +168,7 @@ impl Endpoint {
                 )?
                 .into_iter()
                 .filter(|(_, signal)| signal.observer == ctx.inner.device)
-                .map(|(_, signal)| Ok(Signed::sign(signal, ctx.inner.keys.signing())?))
+                .map(|(_, signal)| Ok(Signed::sign(signal, ctx.inner.keys().signing())?))
                 .collect()
         })
         .await
@@ -181,7 +181,7 @@ impl Endpoint {
     ) -> Result<ReputationView> {
         self.run_changed(move |ctx| {
             let signal = &signed.statement;
-            let observer = crate::facts::principal_of(ctx.tx, signal.observer)
+            let observer = crate::facts::principal_of(ctx.tx, signal.observer)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
             signed.verify(&crate::facts::device_key(
                 ctx.tx,
@@ -325,7 +325,7 @@ impl Endpoint {
                     text,
                     at: ctx.now,
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?)
         })
         .await

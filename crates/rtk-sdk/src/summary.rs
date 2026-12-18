@@ -3,7 +3,7 @@
 use crate::endpoint::Endpoint;
 use crate::{Compose, OutboxId, Result, SdkError};
 use rtk_delivery::{SummaryMembership, SummaryProducer, TaintLineage};
-use rtk_proto::{ControlPayload, HeaderBurnClass, Payload, SealedBody};
+use rtk_proto::{ControlPayload, HeaderBurnClass, Payload};
 use rtk_types::{MessageRef, Outcome, SpaceId, ThreadId};
 use serde::{Deserialize, Serialize};
 
@@ -45,9 +45,7 @@ impl Endpoint {
                 let held = crate::receive::message(ctx.tx, space, source.seq)?
                     .filter(|h| h.reference() == source)
                     .ok_or(SdkError::Outcome(Outcome::TargetMismatch))?;
-                let bytes = crate::receive::message_body(ctx.tx, space, source.seq)?
-                    .ok_or(SdkError::Outcome(Outcome::TargetBurned))?;
-                let body = SealedBody::from_plaintext(&bytes)?;
+                let body = crate::receive::held_body(ctx.tx, &held)?;
                 if matches!(body.payload, Payload::Secret(_)) {
                     return Err(Outcome::PolicyDenied.into());
                 }

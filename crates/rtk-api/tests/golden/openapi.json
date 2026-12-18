@@ -1370,6 +1370,13 @@
           "enforcement": {
             "$ref": "#/components/schemas/EnforcementClass"
           },
+          "s2_guidance": {
+            "description": "Platform guidance for a user installation that cannot provide S2 custody.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "unavailable": {
             "items": {
               "$ref": "#/components/schemas/CapabilityId"
@@ -2155,6 +2162,17 @@
           "classes": {
             "$ref": "#/components/schemas/ClassReport"
           },
+          "held": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Held"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the endpoint's broker client stopped at because it could not handle it. Absent while\nnothing is held."
+          },
           "retirement_overdue": {
             "description": "A detail-key retirement pass failed and awaits retry (PRD §7.10/C1).",
             "type": "boolean"
@@ -2529,30 +2547,37 @@
         "type": "object"
       },
       "DmRequest": {
-        "additionalProperties": false,
-        "description": "Open or create a direct space, optionally replacing a bridged conversation without copying history.",
-        "properties": {
-          "from_bridged": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/SpaceId"
+        "anyOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "new": {
+                "default": false,
+                "type": "boolean"
               },
-              {
-                "type": "null"
+              "target": {
+                "$ref": "#/components/schemas/PrincipalTarget"
               }
-            ]
+            },
+            "required": [
+              "target"
+            ],
+            "type": "object"
           },
-          "new": {
-            "default": false,
-            "type": "boolean"
-          },
-          "target": {
-            "$ref": "#/components/schemas/PrincipalTarget"
+          {
+            "additionalProperties": false,
+            "properties": {
+              "from_bridged": {
+                "$ref": "#/components/schemas/SpaceId"
+              }
+            },
+            "required": [
+              "from_bridged"
+            ],
+            "type": "object"
           }
-        },
-        "required": [
-          "target"
         ],
+        "description": "A direct target, or a source whose authenticated pair lock determines the peer (§6.11).",
         "type": "object"
       },
       "DurationMs": {
@@ -2640,12 +2665,394 @@
         ],
         "type": "string"
       },
+      "EnrollLink": {
+        "description": "Headless enrollment (§4.2) or a native handoff. Device-link artifacts (§4.3)\nare carried out of band, never through the broker.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "Prove a fresh device key and show a short code for a human approver.",
+            "properties": {
+              "step": {
+                "const": "device-code",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Retrieve a separate device's approval with the original device signing key.",
+            "properties": {
+              "step": {
+                "const": "poll-device-code",
+                "type": "string"
+              },
+              "ticket": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "ticket"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "On a device of the principal: the invitation to show the new device.",
+            "properties": {
+              "step": {
+                "const": "invite",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "On the new device: answer the invitation with this device's key. Compare the returned\ncode with the one the inviting device shows.",
+            "properties": {
+              "invitation": {
+                "$ref": "#/components/schemas/Rce",
+                "description": "Canonical RCE artifact: LinkInvitation. Its expiry and the approving key are checked by the executor."
+              },
+              "step": {
+                "const": "offer",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "invitation"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "On the inviting device: propose admitting the device that made the offer in a\ndevice-linking ceremony; once it is confirmed, the approval to carry back.",
+            "properties": {
+              "invitation": {
+                "$ref": "#/components/schemas/Rce",
+                "description": "Canonical RCE artifact: LinkInvitation. It must be one this device issued."
+              },
+              "offer": {
+                "$ref": "#/components/schemas/Rce",
+                "description": "Canonical RCE artifact: Signed<LinkOffer>. Signed by the new device's own key, which the executor verifies."
+              },
+              "step": {
+                "const": "approve",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "invitation",
+              "offer"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "On the new device: take on the identity the approval admits this device to, from a\nlinking device or from a redeemed enrollment ticket.",
+            "properties": {
+              "approval": {
+                "$ref": "#/components/schemas/Rce",
+                "description": "Canonical RCE artifact: LinkApproval. Its certificate, credential and device set are verified by the executor."
+              },
+              "step": {
+                "const": "install",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "approval"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "On a device of the issuing principal (§4.2): a short-lived, single-use enrollment ticket\nfor a new principal of this org. Its bearer token is returned sealed to `recipient`, the\nrequesting native client's X25519 key; the API never carries it in the clear.",
+            "properties": {
+              "lifetime": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "How long the ticket can be redeemed: 24 hours unless given, at most seven days."
+              },
+              "principal": {
+                "$ref": "#/components/schemas/TicketPrincipal",
+                "description": "Whose first device the ticket enrolls."
+              },
+              "recipient": {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              "step": {
+                "const": "issue-ticket",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "recipient",
+              "principal"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "On the enrolling device: present the ticket with this device's locally generated key,\nas the first device of the principal it names. The native client seals the ticket's\nbearer token to the ticket's claim key, bound to the returned presentation, and carries\nboth to the issuing device.",
+            "properties": {
+              "authentication": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Rce"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Canonical RCE artifact: EnrollmentAuthentication. The human's authenticator assertion over the enrollment."
+              },
+              "confirmation": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Rce"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Canonical RCE artifact: Signed<CeremonyConfirmation> of the first-device enrollment proposal, signed on a separated channel."
+              },
+              "recipient": {
+                "default": null,
+                "description": "For a human's first device: the X25519 key of the native client its recovery code\nis released to, which the enrollment ceremony names.",
+                "pattern": "^[0-9a-f]{64}$",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "step": {
+                "const": "present-ticket",
+                "type": "string"
+              },
+              "ticket": {
+                "$ref": "#/components/schemas/Rce",
+                "description": "Canonical RCE artifact: EnrollmentTicket. Its expiry and mode are checked by the executor."
+              }
+            },
+            "required": [
+              "step",
+              "ticket"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "On the issuing device: redeem the ticket once; returns the approval to carry back.",
+            "properties": {
+              "claim": {
+                "$ref": "#/components/schemas/Rce",
+                "description": "Canonical RCE artifact: TicketClaim. The sealed bearer token, the ticket's expiry and single use and the proof of possession are checked by the executor."
+              },
+              "step": {
+                "const": "redeem-ticket",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "claim"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "On a new device, when every device of its principal was lost (§4.6): take part in the\nrecovery a native client authorized with the principal's recovery signer. Returns the\nadmission to carry to the principal's identity authority.",
+            "properties": {
+              "certificate": {
+                "$ref": "#/components/schemas/Rce",
+                "description": "Canonical RCE artifact: Signed<DeviceCertificate> for this device, admitted and signed by the recovery signer."
+              },
+              "rotation": {
+                "$ref": "#/components/schemas/Rce",
+                "description": "Canonical RCE artifact: Signed<RecoveryKeyRotation> to the key of a fresh code, signed by the recovery signer."
+              },
+              "step": {
+                "const": "recover-with-key",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "certificate",
+              "rotation"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "At the principal's identity authority: record a recovery admission in the principal's\ndevice set and in KT; returns the approval to carry back to the new device.",
+            "properties": {
+              "admission": {
+                "$ref": "#/components/schemas/Rce",
+                "description": "Canonical RCE artifact: RecoveryAdmission. Its signatures are checked against the recovery signer the principal's device set holds."
+              },
+              "step": {
+                "const": "admit-recovery",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "admission"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Propose releasing this principal's recovery code to the native client whose X25519 key\nis `recipient`: the key is part of what the human confirms (§20.1).",
+            "properties": {
+              "recipient": {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              "step": {
+                "const": "recovery-setup",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "recipient"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Release the recovery code (§4.2, §4.6), once, to the native client a confirmed\nrecovery-setup or first-device enrollment proposal names, sealed to its key. A repeated\nrequest receives the same envelope.",
+            "properties": {
+              "confirmation": {
+                "$ref": "#/components/schemas/Rce",
+                "description": "Canonical RCE artifact: Signed<CeremonyConfirmation> of the proposal, signed on a separated channel."
+              },
+              "step": {
+                "const": "recovery-code",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "confirmation"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "At a principal's org identity authority, after its re-identification procedure for the\ncontroller set (§4.6, §12.9): re-establish the contested controller set of `principal`.\nThe authority journals the re-establishment for the principal; it takes effect after its\nobjection window.",
+            "properties": {
+              "controller_set": {
+                "$ref": "#/components/schemas/Rce",
+                "description": "Canonical RCE artifact: ControllerSet. Its version must exceed the contested set's."
+              },
+              "principal": {
+                "$ref": "#/components/schemas/PrincipalId"
+              },
+              "step": {
+                "const": "reestablish",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "principal",
+              "controller_set"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "At a principal's org identity authority (§12.9): veto the pending change of a one-key\ncontroller set shown under `proposal`; nobody else can veto it.",
+            "properties": {
+              "principal": {
+                "$ref": "#/components/schemas/PrincipalId"
+              },
+              "proposal": {
+                "$ref": "#/components/schemas/ProposalId"
+              },
+              "step": {
+                "const": "authority-veto",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "principal",
+              "proposal"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "At a principal's org identity authority, after its re-identification procedure (§4.6):\nre-issue `principal`, whose devices were all lost, as a new principal without continuity.\nThe authority journals the re-issuance for `principal`, where a surviving device or its\nrecovery signer can veto it, and returns the ticket the new principal enrolls with once\nthat window closed unvetoed, its bearer token sealed to `recipient`.",
+            "properties": {
+              "kind": {
+                "$ref": "#/components/schemas/TicketPrincipal",
+                "description": "The kind of principal the new one is."
+              },
+              "principal": {
+                "$ref": "#/components/schemas/PrincipalId"
+              },
+              "recipient": {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              "step": {
+                "const": "reissue",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "principal",
+              "recipient",
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "EnrollRequest": {
         "additionalProperties": false,
         "description": "Prepare enrollment. Sensitive recovery/enrollment material travels on a separate authenticated channel.",
         "properties": {
           "display_name": {
             "type": "string"
+          },
+          "link": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EnrollLink"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "An enrollment step, including native device-code requests to the org broker."
           },
           "new_device": {
             "type": "boolean"
@@ -2680,6 +3087,35 @@
       "EnrollmentResult": {
         "description": "Public enrollment proposal, device and credential; secrets stay on the ceremony channel.",
         "properties": {
+          "admission": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Rce"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Canonical RCE artifact: RecoveryAdmission, to carry to the principal's identity authority."
+          },
+          "approval": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Rce"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Canonical RCE artifact: LinkApproval, to carry back to the new device."
+          },
+          "code": {
+            "description": "The short authenticated string both devices show for the user to compare.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "credential": {
             "anyOf": [
               {
@@ -2694,12 +3130,83 @@
           "device": {
             "$ref": "#/components/schemas/DeviceId"
           },
+          "invitation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Rce"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Canonical RCE artifact: LinkInvitation, to show the new device."
+          },
+          "offer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Rce"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Canonical RCE artifact: Signed<LinkOffer>, to carry to the inviting device."
+          },
+          "pending_device_code": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PendingDeviceCode"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "presentation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Rce"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Canonical RCE artifact: TicketPresentation, which the sealed bearer token is bound to."
+          },
           "proposal": {
-            "$ref": "#/components/schemas/ProposalId"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProposalId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "recovery_code": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Rce"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Canonical RCE artifact: HpkeEnvelope. The recovery code, sealed to the confirming native client and bound to the proposal."
+          },
+          "ticket": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Rce"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Canonical RCE artifact: TicketGrant. Its bearer token is sealed to the requesting native client."
           }
         },
         "required": [
-          "proposal",
           "device"
         ],
         "type": "object"
@@ -3947,6 +4454,101 @@
         "pattern": "^header:[a-z2-7]{51}[aq]$",
         "type": "string"
       },
+      "Held": {
+        "description": "What the endpoint's broker client stopped at. Handling it failed in the endpoint's own\nstorage or runtime in every one of the client's bounded attempts (§10.1), or its MLS state or\na record it stored is corrupt, so the client stopped reconnecting. A failure to handle an\nitem is never silent (P8, §21.3: no message is lost silently). Nothing is denied, failed or\nskipped, and a broker client started again resumes and tries again.",
+        "oneOf": [
+          {
+            "description": "A sequenced item the endpoint could not apply. The cursor stays before it: neither it nor\nanything after it in the space is applied, and a mandatory control such as an andon is\nnever skipped.",
+            "properties": {
+              "kind": {
+                "const": "delivery",
+                "type": "string"
+              },
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome",
+                "description": "The typed outcome of the last failed attempt."
+              },
+              "seq": {
+                "$ref": "#/components/schemas/Seq",
+                "description": "The item's position in the space's sequence."
+              },
+              "space": {
+                "$ref": "#/components/schemas/SpaceId"
+              }
+            },
+            "required": [
+              "kind",
+              "space",
+              "seq",
+              "outcome"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A queued message the endpoint could not prepare for sending, or could not record the\nbroker's refusal of. It stays queued and durable, with everything queued behind it in its\nspace (a space's sends go in order), and is sent when the client is started again and the\nendpoint can prepare it, and its refusal recorded if the broker refuses it again.",
+            "properties": {
+              "entry": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/OutboxId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The message, when the failure was tied to one; a failure of its space as a whole, or\nof the outbox as a whole, names none."
+              },
+              "kind": {
+                "const": "send",
+                "type": "string"
+              },
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome",
+                "description": "The typed outcome of the last failed attempt."
+              },
+              "space": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SpaceId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The message's space, when the failure was tied to one."
+              }
+            },
+            "required": [
+              "kind",
+              "outcome"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A step of the broker session the endpoint could not take. Nothing is lost: the receipts\nand denials queued for the broker, the queued messages and the cursors are as they were,\nand everything goes on when the client is started again and the endpoint can take the step.",
+            "properties": {
+              "kind": {
+                "const": "session",
+                "type": "string"
+              },
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome",
+                "description": "The typed outcome of the last failed attempt."
+              },
+              "step": {
+                "$ref": "#/components/schemas/SessionStep",
+                "description": "The step that failed."
+              }
+            },
+            "required": [
+              "kind",
+              "step",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "HistoryPolicy": {
         "enum": [
           "none",
@@ -3954,6 +4556,30 @@
           "re-share"
         ],
         "type": "string"
+      },
+      "IdentityVetoRequest": {
+        "additionalProperties": false,
+        "description": "Veto a pending controller change or open recovery event of this principal (§4.6, §12.9).",
+        "properties": {
+          "proposal": {
+            "$ref": "#/components/schemas/ProposalId"
+          },
+          "recovery": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Rce"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Canonical RCE artifact: Signed<RecoveryControllerVeto>. Verified against the principal's recovery signer by the executor."
+          }
+        },
+        "required": [
+          "proposal"
+        ],
+        "type": "object"
       },
       "InboxPage": {
         "description": "Validated inbox items; a cursor does not grant authority.",
@@ -4190,20 +4816,44 @@
         ],
         "type": "object"
       },
+      "KeyBindRequest": {
+        "additionalProperties": false,
+        "description": "Bind an external key to a role (§4.11): the controller-signed `RoleBinding` statement and\nboth directions of the identity attestation.",
+        "properties": {
+          "evidence": {
+            "$ref": "#/components/schemas/Rce",
+            "description": "Canonical RCE artifact: BindingEvidence: the controller's and the external key's attestation signatures. Verified by the executor."
+          },
+          "statement": {
+            "$ref": "#/components/schemas/Rce",
+            "description": "Canonical RCE artifact: SignedControllerStatement with a RoleBinding body. Signatures and threshold are verified by the executor."
+          }
+        },
+        "required": [
+          "statement",
+          "evidence"
+        ],
+        "type": "object"
+      },
       "KeyRequest": {
         "additionalProperties": false,
-        "description": "Reference an existing controller/public key; no raw signing or decryption operation exists.",
+        "description": "Revoke an external key's role binding with its authorization; no raw signing or decryption\noperation exists.",
         "properties": {
           "key": {
             "$ref": "#/components/schemas/ControllerKeyId"
           },
           "principal": {
             "$ref": "#/components/schemas/PrincipalId"
+          },
+          "proof": {
+            "$ref": "#/components/schemas/Rce",
+            "description": "Canonical RCE artifact: BindingRevocationProof: controller signatures at the change threshold, a device and recovery-signer pair, or a self-authenticating OpenPGP revocation. Verified by the executor."
           }
         },
         "required": [
           "principal",
-          "key"
+          "key",
+          "proof"
         ],
         "type": "object"
       },
@@ -4395,6 +5045,17 @@
           "mode": {
             "$ref": "#/components/schemas/RetrievalMode"
           },
+          "passphrase_transfer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TransferId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Caller-private passphrase handoff for L2: the inner factor of the box, never a URL query\nor a JSON value. It never leaves the caller's staging namespace and this endpoint."
+          },
           "rights": {
             "items": {
               "$ref": "#/components/schemas/Right"
@@ -4413,6 +5074,16 @@
           },
           "space": {
             "$ref": "#/components/schemas/SpaceId"
+          },
+          "uses": {
+            "description": "How many deposits a drop box (`verb = post`) takes: its quota (§13.5).",
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "verb": {
             "$ref": "#/components/schemas/LinkVerb"
@@ -4457,8 +5128,30 @@
             ],
             "description": "Canonical RCE artifact: CapabilityRef. Signatures and authority are verified by the executor."
           },
+          "credential_transfer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TransferId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Caller-private handoff of the link's holder factor (its URL with the key in the\nfragment), for a link this endpoint did not create."
+          },
           "link": {
             "$ref": "#/components/schemas/LinkId"
+          },
+          "passphrase_transfer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TransferId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Caller-private passphrase handoff for an L2 box."
           }
         },
         "required": [
@@ -4476,11 +5169,33 @@
             "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
             "type": "string"
           },
+          "credential_transfer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TransferId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Caller-private handoff of the drop box's URL with its key fragment, for a box this\nendpoint has not opened yet."
+          },
           "idempotency_key": {
             "$ref": "#/components/schemas/RequestId"
           },
           "link": {
             "$ref": "#/components/schemas/LinkId"
+          },
+          "passphrase_transfer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TransferId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Caller-private passphrase handoff for an L2 drop box."
           }
         },
         "required": [
@@ -4523,6 +5238,27 @@
                 "type": "null"
               }
             ]
+          },
+          "credential_size": {
+            "description": "The exact size in bytes of that handoff, which a transfer read must be given.",
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "credential_transfer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TransferId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The creator's private handoff of the shareable URL with its key fragment, available\nonly in the caller's own staging namespace and only in the reply to the creation."
           },
           "expiry": {
             "$ref": "#/components/schemas/Timestamp"
@@ -4638,6 +5374,69 @@
           "header_digest"
         ],
         "type": "object"
+      },
+      "LocatorView": {
+        "description": "Where a locator opens at the holder's endpoint (§6.12): a message in place (an edited one at\nits latest version, with `edited` naming the located original), a thread, or a space. Private,\nunknown and burned targets are typed refusals, never a result.",
+        "oneOf": [
+          {
+            "properties": {
+              "edited": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/MessageRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "kind": {
+                "const": "message",
+                "type": "string"
+              },
+              "message": {
+                "$ref": "#/components/schemas/MessageView"
+              }
+            },
+            "required": [
+              "kind",
+              "message"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "thread",
+                "type": "string"
+              },
+              "thread": {
+                "$ref": "#/components/schemas/ThreadView"
+              }
+            },
+            "required": [
+              "kind",
+              "thread"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "space",
+                "type": "string"
+              },
+              "space": {
+                "$ref": "#/components/schemas/SpaceView"
+              }
+            },
+            "required": [
+              "kind",
+              "space"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "MemberRequest": {
         "additionalProperties": false,
@@ -5156,6 +5955,11 @@
         "pattern": "^org:[a-z2-7]{25}[aeimquy4]$",
         "type": "string"
       },
+      "OutboxId": {
+        "description": "Lowercase hexadecimal text for the 16-byte ID of an entry in the endpoint's outbox, which is\nalso the idempotency key its send carries on the wire.",
+        "pattern": "^[0-9a-f]{32}$",
+        "type": "string"
+      },
       "OutboxRedriveRequest": {
         "additionalProperties": false,
         "description": "Redrive the original send identified by its caller-chosen idempotency key (§10.1).",
@@ -5534,6 +6338,26 @@
         ],
         "type": "object"
       },
+      "Page_ReminderView": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ReminderView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
       "Page_ReputationInput": {
         "properties": {
           "items": {
@@ -5810,12 +6634,39 @@
                 "type": "null"
               }
             ]
+          },
+          "passphrase_transfer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TransferId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Caller-private passphrase handoff: with it the paste is an L2 link."
           }
         },
         "required": [
           "content",
           "once",
           "expiry"
+        ],
+        "type": "object"
+      },
+      "PendingDeviceCode": {
+        "description": "Public reference to a pending headless enrollment. Polling requires the device key.",
+        "properties": {
+          "principal": {
+            "$ref": "#/components/schemas/PrincipalId"
+          },
+          "ticket": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "principal",
+          "ticket"
         ],
         "type": "object"
       },
@@ -6858,6 +7709,62 @@
             "type": "object"
           }
         ]
+      },
+      "ReminderId": {
+        "description": "An endpoint-local reminder (§6.10), named only on the device that holds it.",
+        "pattern": "^[0-9a-f]{32}$",
+        "type": "string"
+      },
+      "ReminderSetRequest": {
+        "additionalProperties": false,
+        "description": "Set a reminder on this device (§6.10). It fires here only, with no failover.",
+        "properties": {
+          "at": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "note": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "at",
+          "note"
+        ],
+        "type": "object"
+      },
+      "ReminderView": {
+        "description": "A reminder this device holds: when it is due, and once it fired, when and whether late\n(it came due while the device was not running, or fired over a minute after it was due).",
+        "properties": {
+          "at": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "fired_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "late": {
+            "type": "boolean"
+          },
+          "note": {
+            "type": "string"
+          },
+          "reminder": {
+            "$ref": "#/components/schemas/ReminderId"
+          }
+        },
+        "required": [
+          "reminder",
+          "at",
+          "note",
+          "late"
+        ],
+        "type": "object"
       },
       "Reply_ApprovalRevocationResult": {
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
@@ -9128,6 +10035,79 @@
           }
         ]
       },
+      "Reply_LocatorView": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/LocatorView"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/LocatorView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "Reply_MessageView": {
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
@@ -9829,6 +10809,79 @@
                 "anyOf": [
                   {
                     "$ref": "#/components/schemas/Page_NotifyView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Reply_Page_ReminderView": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/Page_ReminderView"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Page_ReminderView"
                   },
                   {
                     "type": "null"
@@ -10705,6 +11758,79 @@
                 "anyOf": [
                   {
                     "$ref": "#/components/schemas/RehearseResult"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Reply_ReminderView": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/ReminderView"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ReminderView"
                   },
                   {
                     "type": "null"
@@ -12788,6 +13914,26 @@
         ],
         "type": "object"
       },
+      "Response_LocatorView": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_LocatorView"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
       "Response_MessageView": {
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
@@ -12976,6 +14122,26 @@
           },
           "reply": {
             "$ref": "#/components/schemas/Reply_Page_NotifyView"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
+      "Response_Page_ReminderView": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_Page_ReminderView"
           },
           "schema": {
             "$ref": "#/components/schemas/CapabilityId"
@@ -13216,6 +14382,26 @@
           },
           "reply": {
             "$ref": "#/components/schemas/Reply_RehearseResult"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
+      "Response_ReminderView": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_ReminderView"
           },
           "schema": {
             "$ref": "#/components/schemas/CapabilityId"
@@ -14294,6 +15480,15 @@
         ],
         "type": "object"
       },
+      "SecretInputSource": {
+        "description": "Where the creator read an imported value. No file name or content travels on this API.",
+        "enum": [
+          "stdin",
+          "terminal",
+          "file"
+        ],
+        "type": "string"
+      },
       "SecretKind": {
         "enum": [
           "token",
@@ -14647,6 +15842,9 @@
         "properties": {
           "metadata": {
             "$ref": "#/components/schemas/SecretMetadataInput"
+          },
+          "source": {
+            "$ref": "#/components/schemas/SecretInputSource"
           }
         },
         "required": [
@@ -14987,6 +16185,26 @@
           "declaration"
         ],
         "type": "object"
+      },
+      "SessionStep": {
+        "description": "A step of a broker session that only the endpoint's own storage or runtime can fail.",
+        "oneOf": [
+          {
+            "const": "start",
+            "description": "Opening the session: reading the identity and the spaces.",
+            "type": "string"
+          },
+          {
+            "const": "resume",
+            "description": "Resuming the spaces: reading their cursors.",
+            "type": "string"
+          },
+          {
+            "const": "reports",
+            "description": "Reporting the receipts and typed denials queued for the broker.",
+            "type": "string"
+          }
+        ]
       },
       "ShortenerInput": {
         "additionalProperties": false,
@@ -15822,6 +17040,21 @@
         ],
         "type": "object"
       },
+      "TicketPrincipal": {
+        "description": "The kind of principal an enrollment ticket creates (§4.2).",
+        "oneOf": [
+          {
+            "const": "agent",
+            "description": "An agent: its device generates its key and two controller keys.",
+            "type": "string"
+          },
+          {
+            "const": "human",
+            "description": "A human's first device, which also sets up the recovery signer.",
+            "type": "string"
+          }
+        ]
+      },
       "Timestamp": {
         "format": "uint64",
         "maximum": 18446744073709551615,
@@ -16109,6 +17342,22 @@
         ],
         "type": "object"
       },
+      "WebhookChallenge": {
+        "description": "Serve the signed token verbatim at the HTTPS well-known URL (§17.3).",
+        "properties": {
+          "token": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "url",
+          "token"
+        ],
+        "type": "object"
+      },
       "WebhookKind": {
         "enum": [
           "member-delivery",
@@ -16346,8 +17595,26 @@
       "WebhookView": {
         "description": "Public registration state, without signing secrets.",
         "properties": {
+          "challenge": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WebhookChallenge"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only the device that registered the transport receives the origin proof."
+          },
           "generation": {
             "$ref": "#/components/schemas/Generation"
+          },
+          "internal_exception": {
+            "description": "Operator-approved private origin, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "kind": {
             "$ref": "#/components/schemas/WebhookKind"
@@ -22228,7 +23495,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.confirm/3"
+                          "const": "cli.json.confirm/4"
                         }
                       }
                     }
@@ -22251,9 +23518,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Verify a signed ceremony confirmation on an authenticated ceremony path.",
+        "summary": "Verify a signed ceremony confirmation on an authenticated ceremony path and carry out the confirmed decision.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.confirm/3",
+        "x-rtk-json-capability": "cli.json.confirm/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -22263,6 +23530,7 @@
           "ceremony-required",
           "declined-by-recipient-policy",
           "device-duplicate",
+          "durably-queued",
           "failed",
           "fenced",
           "handle-retired",
@@ -24696,7 +25964,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.daemon.start/3"
+                          "const": "cli.json.daemon.start/4"
                         }
                       }
                     }
@@ -24721,7 +25989,7 @@
         },
         "summary": "Start a daemon role through the supervisor.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.daemon.start/3",
+        "x-rtk-json-capability": "cli.json.daemon.start/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -24848,7 +26116,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.daemon.status/3"
+                          "const": "cli.json.daemon.status/4"
                         }
                       }
                     }
@@ -24871,9 +26139,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Read daemon roles and earned platform classes.",
+        "summary": "Read daemon roles, earned platform classes and any delivery the broker client holds.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.daemon.status/3",
+        "x-rtk-json-capability": "cli.json.daemon.status/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -24992,7 +26260,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.daemon.stop/3"
+                          "const": "cli.json.daemon.stop/4"
                         }
                       }
                     }
@@ -25017,7 +26285,7 @@
         },
         "summary": "Stop a daemon role with owned-task cleanup.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.daemon.stop/3",
+        "x-rtk-json-capability": "cli.json.daemon.stop/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -25884,7 +27152,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.device.rotate/2"
+                          "const": "cli.json.device.rotate/4"
                         }
                       }
                     }
@@ -25909,7 +27177,7 @@
         },
         "summary": "Prepare a device-key rotation without exposing private keys.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.device.rotate/2",
+        "x-rtk-json-capability": "cli.json.device.rotate/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -26326,7 +27594,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.dm/3"
+                          "const": "cli.json.dm/4"
                         }
                       }
                     }
@@ -26349,9 +27617,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Open a direct space with contact consent.",
+        "summary": "Open a direct space with contact consent using a target or a linked bridged pair.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.dm/3",
+        "x-rtk-json-capability": "cli.json.dm/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -27074,7 +28342,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.enroll/2"
+                          "const": "cli.json.enroll/4"
                         }
                       }
                     }
@@ -27097,9 +28365,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Prepare enrollment with separated secret-material handling.",
+        "summary": "Prepare enrollment, begin or poll a headless device code, or link a new device out of band.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.enroll/2",
+        "x-rtk-json-capability": "cli.json.enroll/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -29464,6 +30732,159 @@
         "x-rtk-peer-credentials-required": true
       }
     },
+    "/v1/operations/identity.veto": {
+      "post": {
+        "operationId": "identity.veto",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IdentityVetoRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_Committed"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "identity.veto"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.identity.veto/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Veto a pending controller change or recovery event as a device of the principal, or with its recovery signer's veto signed on a native client.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.identity.veto/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "broker-record-regressed",
+          "capability-absent",
+          "capability-withdrawn",
+          "cas-conflict",
+          "ceremony-required",
+          "declined-by-recipient-policy",
+          "device-duplicate",
+          "durably-queued",
+          "failed",
+          "fenced",
+          "handle-retired",
+          "handle-unavailable",
+          "journal-unavailable",
+          "leave-pending",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "prohibited-combination",
+          "separation-required",
+          "signature-invalid",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "unsupported-for-reach-class",
+          "unsupported-requirement"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
     "/v1/operations/inbox": {
       "post": {
         "operationId": "inbox",
@@ -30712,7 +32133,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/ControllerStatementRequest"
+                "$ref": "#/components/schemas/KeyBindRequest"
               }
             }
           },
@@ -30797,7 +32218,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.key.bind/2"
+                          "const": "cli.json.key.bind/3"
                         }
                       }
                     }
@@ -30820,9 +32241,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Bind an external key to a role through the required ceremony.",
+        "summary": "Bind an external key to a role with its two-way attestation through the required ceremony.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.key.bind/2",
+        "x-rtk-json-capability": "cli.json.key.bind/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -31093,7 +32514,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.key.revoke/2"
+                          "const": "cli.json.key.revoke/3"
                         }
                       }
                     }
@@ -31116,9 +32537,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Revoke a key in its exact authority scope.",
+        "summary": "Revoke an external key's role binding in its exact authority scope.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.key.revoke/2",
+        "x-rtk-json-capability": "cli.json.key.revoke/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -31245,7 +32666,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.link.create/2"
+                          "const": "cli.json.link.create/3"
                         }
                       }
                     }
@@ -31270,7 +32691,7 @@
         },
         "summary": "Create a declared link with an explicit level, verb and expiry.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.link.create/2",
+        "x-rtk-json-capability": "cli.json.link.create/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burn-conflicts-retention-floor",
@@ -31396,7 +32817,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.link.get/2"
+                          "const": "cli.json.link.get/3"
                         }
                       }
                     }
@@ -31421,7 +32842,7 @@
         },
         "summary": "Read public link metadata.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.link.get/2",
+        "x-rtk-json-capability": "cli.json.link.get/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -31540,7 +32961,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.link.list/2"
+                          "const": "cli.json.link.list/3"
                         }
                       }
                     }
@@ -31565,7 +32986,7 @@
         },
         "summary": "List links visible to the caller.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.link.list/2",
+        "x-rtk-json-capability": "cli.json.link.list/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -31684,7 +33105,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.link.open/2"
+                          "const": "cli.json.link.open/3"
                         }
                       }
                     }
@@ -31709,7 +33130,7 @@
         },
         "summary": "Open a link using an existing scoped credential reference.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.link.open/2",
+        "x-rtk-json-capability": "cli.json.link.open/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burn-conflicts-retention-floor",
@@ -31838,7 +33259,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.link.post/2"
+                          "const": "cli.json.link.post/3"
                         }
                       }
                     }
@@ -31863,7 +33284,7 @@
         },
         "summary": "Post ciphertext to a drop box under send idempotency.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.link.post/2",
+        "x-rtk-json-capability": "cli.json.link.post/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burn-conflicts-retention-floor",
@@ -31989,7 +33410,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.link.redeem/2"
+                          "const": "cli.json.link.redeem/3"
                         }
                       }
                     }
@@ -32014,7 +33435,7 @@
         },
         "summary": "Explicitly redeem a once-mode link; GET never consumes it.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.link.redeem/2",
+        "x-rtk-json-capability": "cli.json.link.redeem/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burn-conflicts-retention-floor",
@@ -32366,7 +33787,7 @@
                 "schema": {
                   "allOf": [
                     {
-                      "$ref": "#/components/schemas/Response_MessageView"
+                      "$ref": "#/components/schemas/Response_LocatorView"
                     },
                     {
                       "properties": {
@@ -32438,7 +33859,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.locator.resolve/2"
+                          "const": "cli.json.locator.resolve/3"
                         }
                       }
                     }
@@ -32461,9 +33882,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Resolve a locator with uniform not-visible for private or unknown targets.",
+        "summary": "Open the message, thread or space a locator names, with uniform not-visible for private or unknown targets.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.locator.resolve/2",
+        "x-rtk-json-capability": "cli.json.locator.resolve/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -33580,6 +35001,7 @@
           "cas-conflict",
           "ceremony-required",
           "declined-by-recipient-policy",
+          "decrypt-failed",
           "dependency-burned",
           "dependency-missing",
           "durably-queued",
@@ -33595,6 +35017,7 @@
           "not-admitted",
           "not-found",
           "not-notified",
+          "not-visible",
           "outcome-unknown",
           "overloaded",
           "policy-denied",
@@ -33607,6 +35030,7 @@
           "quote-weakens-class",
           "separation-required",
           "signature-invalid",
+          "target-burned",
           "target-unavailable",
           "timed-out (state unknown)",
           "unregistered-target",
@@ -34737,7 +36161,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.paste/3"
+                          "const": "cli.json.paste/4"
                         }
                       }
                     }
@@ -34762,7 +36186,7 @@
         },
         "summary": "Create an authenticated transient-space paste; anonymous pastes do not exist.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.paste/3",
+        "x-rtk-json-capability": "cli.json.paste/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burn-conflicts-retention-floor",
@@ -35897,6 +37321,298 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unknown",
+          "unsupported-for-reach-class",
+          "unsupported-requirement"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
+    "/v1/operations/reminder.list": {
+      "post": {
+        "operationId": "reminder.list",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PageRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_Page_ReminderView"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "reminder.list"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.reminder.list/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "List this device's reminders with when each fired and whether it fired late.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.reminder.list/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "capability-absent",
+          "capability-withdrawn",
+          "failed",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "not-visible",
+          "offline-stale",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "quote-hidden",
+          "target-mismatch",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "unknown",
+          "unsupported-for-reach-class",
+          "unsupported-requirement"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
+    "/v1/operations/reminder.set": {
+      "post": {
+        "operationId": "reminder.set",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReminderSetRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_ReminderView"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "reminder.set"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.reminder.set/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Set an endpoint-local reminder that fires on this device only; one missed while the device was down fires at restart marked late.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.reminder.set/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "capability-absent",
+          "capability-withdrawn",
+          "cas-conflict",
+          "ceremony-required",
+          "declined-by-recipient-policy",
+          "failed",
+          "fenced",
+          "journal-unavailable",
+          "leave-pending",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "prohibited-combination",
+          "separation-required",
+          "signature-invalid",
+          "target-unavailable",
+          "timed-out (state unknown)",
           "unsupported-for-reach-class",
           "unsupported-requirement"
         ],
@@ -45129,7 +46845,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.webhook.get/2"
+                          "const": "cli.json.webhook.get/3"
                         }
                       }
                     }
@@ -45154,7 +46870,7 @@
         },
         "summary": "Read a webhook declaration and verification state.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.webhook.get/2",
+        "x-rtk-json-capability": "cli.json.webhook.get/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -45273,7 +46989,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.webhook.list/2"
+                          "const": "cli.json.webhook.list/3"
                         }
                       }
                     }
@@ -45298,7 +47014,7 @@
         },
         "summary": "List visible webhook registrations.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.webhook.list/2",
+        "x-rtk-json-capability": "cli.json.webhook.list/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -45566,7 +47282,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.webhook.register/2"
+                          "const": "cli.json.webhook.register/3"
                         }
                       }
                     }
@@ -45591,12 +47307,13 @@
         },
         "summary": "Register a webhook with its origin, effect stance and approval.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.webhook.register/2",
+        "x-rtk-json-capability": "cli.json.webhook.register/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",
           "capability-absent",
           "capability-withdrawn",
+          "cas-conflict",
           "ceremony-required",
           "declined-by-recipient-policy",
           "failed",
@@ -45864,7 +47581,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.webhook.rotate/3"
+                          "const": "cli.json.webhook.rotate/4"
                         }
                       }
                     }
@@ -45889,7 +47606,7 @@
         },
         "summary": "Rotate signing material with queued-event overlap and origin revalidation.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.webhook.rotate/3",
+        "x-rtk-json-capability": "cli.json.webhook.rotate/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",
@@ -46013,7 +47730,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.webhook.verify/2"
+                          "const": "cli.json.webhook.verify/3"
                         }
                       }
                     }
@@ -46038,12 +47755,13 @@
         },
         "summary": "Reverify sink control at its origin under network policy.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.webhook.verify/2",
+        "x-rtk-json-capability": "cli.json.webhook.verify/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",
           "capability-absent",
           "capability-withdrawn",
+          "cas-conflict",
           "ceremony-required",
           "declined-by-recipient-policy",
           "failed",

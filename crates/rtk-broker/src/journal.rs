@@ -48,6 +48,7 @@ use crate::wire::{decode, encode, state_key};
 /// need no supplement retain their original wire encoding; earlier entries remain readable.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AuthorityData {
+    pub(crate) sequenced_at: Option<Timestamp>,
     pub(crate) legacy_encoding: bool,
     pub(crate) retention: Option<rtk_types::RetentionClass>,
     pub(crate) card: Option<crate::authority::StoredCard>,
@@ -68,9 +69,15 @@ impl Serialize for AuthorityData {
         use serde::ser::SerializeStruct;
         let legacy = self.legacy_encoding && self.burn_proof.is_none() && self.retention.is_none();
         let mut fields = match legacy {
-            true => serializer.serialize_struct("AuthorityDataV1", 3)?,
-            false => serializer
-                .serialize_struct("AuthorityDataV2", 4 + usize::from(self.retention.is_some()))?,
+            true => serializer.serialize_struct(
+                "AuthorityDataV1",
+                3 + usize::from(self.sequenced_at.is_some()),
+            )?,
+            false => serializer.serialize_struct(
+                "AuthorityDataV2",
+                4 + usize::from(self.retention.is_some())
+                    + usize::from(self.sequenced_at.is_some()),
+            )?,
         };
         fields.serialize_field("card", &self.card)?;
         fields.serialize_field("credential", &self.credential)?;
@@ -80,6 +87,9 @@ impl Serialize for AuthorityData {
         }
         if self.retention.is_some() {
             fields.serialize_field("retention", &self.retention)?;
+        }
+        if self.sequenced_at.is_some() {
+            fields.serialize_field("sequenced_at", &self.sequenced_at)?;
         }
         fields.end()
     }
@@ -104,8 +114,10 @@ impl<'de> Deserialize<'de> for AuthorityData {
                 let mut delivery = None;
                 let mut burn_proof = None;
                 let mut retention = None;
+                let mut sequenced_at = None;
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
+                        "sequenced_at" => sequenced_at = map.next_value()?,
                         "card" => card = Some(map.next_value()?),
                         "credential" => credential = Some(map.next_value()?),
                         "delivery" => delivery = Some(map.next_value()?),
@@ -120,12 +132,20 @@ impl<'de> Deserialize<'de> for AuthorityData {
                         _ => {
                             return Err(serde::de::Error::unknown_field(
                                 &key,
-                                &["card", "credential", "delivery", "burn_proof", "retention"],
+                                &[
+                                    "card",
+                                    "credential",
+                                    "delivery",
+                                    "burn_proof",
+                                    "retention",
+                                    "sequenced_at",
+                                ],
                             ));
                         }
                     }
                 }
                 Ok(AuthorityData {
+                    sequenced_at,
                     legacy_encoding: burn_proof.is_none(),
                     retention,
                     card: card.ok_or_else(|| serde::de::Error::missing_field("card"))?,
@@ -295,6 +315,27 @@ pub struct RestoreReport {
     pub evidence_gaps: Vec<(SpaceId, EvidenceGap)>,
 }
 
+/// An outstanding read can straddle both marking and clearing a scope.
+/// Track completed principal writes as well as still-blocked scopes.
+#[derive(Default)]
+struct Repairs {
+    blocked: BTreeSet<Scope>,
+    applied: std::collections::BTreeMap<PrincipalId, u64>,
+}
+
+impl Repairs {
+    fn complete(&mut self, scope: Scope) {
+        if let Scope::Principal(id) = scope {
+            let version = self.applied.entry(id).or_default();
+            *version = version.wrapping_add(1);
+        }
+        self.blocked.remove(&scope);
+    }
+    fn version(&self, id: PrincipalId) -> u64 {
+        self.applied.get(&id).copied().unwrap_or_default()
+    }
+}
+
 /// The primary store, the two journals and the serving mode.
 pub(crate) struct Journals<P, J> {
     pub(crate) primary: P,
@@ -307,7 +348,7 @@ pub(crate) struct Journals<P, J> {
     /// Authority scopes whose primary view may be behind their journal (a commit failed after
     /// its append might have landed, and replay could not settle it): nothing reads their
     /// derived state until a replay succeeds.
-    unrepaired: std::sync::Mutex<BTreeSet<Scope>>,
+    unrepaired: std::sync::Mutex<Repairs>,
     /// Set before an E1 append can be attempted, cleared only after apply/repair. Cancellation
     /// retains the mark. Each space actor owns these transitions; startup replays all scopes.
     pending_e1: std::sync::Mutex<BTreeSet<SpaceId>>,
@@ -345,7 +386,7 @@ where
             registered: std::sync::Mutex::new(BTreeSet::new()),
             mode: RwLock::new(ServingMode::FailClosed),
             refusal: RwLock::new(Some(Outcome::JournalUnavailable)),
-            unrepaired: std::sync::Mutex::new(BTreeSet::new()),
+            unrepaired: Default::default(),
             pending_e1: std::sync::Mutex::new(BTreeSet::new()),
         }
     }
@@ -523,6 +564,7 @@ where
         self.unrepaired
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .blocked
             .insert(scope);
         let outcome = match rtk_store::commit_journal_first(
             &self.primary,
@@ -539,7 +581,7 @@ where
                 self.unrepaired
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .remove(&scope);
+                    .complete(scope);
                 outcome
             }
             Err(error) => {
@@ -561,6 +603,7 @@ where
         self.unrepaired
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .blocked
             .contains(&scope)
     }
 
@@ -610,6 +653,7 @@ where
         self.unrepaired
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .blocked
             .insert(scope);
         let replayed = replay_journal(
             &self.primary,
@@ -621,10 +665,10 @@ where
         .await;
         let mut unrepaired = self.unrepaired.lock().unwrap_or_else(|e| e.into_inner());
         if replayed.is_ok() {
-            unrepaired.remove(&scope);
+            unrepaired.complete(scope);
             Ok(())
         } else {
-            unrepaired.insert(scope);
+            unrepaired.blocked.insert(scope);
             tracing::warn!(
                 ?scope,
                 "the authority journal could not be applied; scope blocked"
@@ -853,14 +897,26 @@ where
         device: DeviceId,
     ) -> BrokerResult<bool> {
         let scope = Scope::Principal(principal);
-        Ok(self
-            .authority_state(scope, revoked_device_key(device))
-            .await?
-            .is_some()
-            || self
-                .authority_state(scope, revoked_principal_key())
+        let repairs = || self.unrepaired.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            self.settle(scope).await?;
+            let version = repairs().version(principal);
+            if self
+                .primary
+                .contains_either(
+                    JournalKind::Authority,
+                    scope,
+                    [revoked_device_key(device), revoked_principal_key()],
+                )
                 .await?
-                .is_some())
+            {
+                return Ok(true);
+            }
+            let state = repairs();
+            if !state.blocked.contains(&scope) && state.version(principal) == version {
+                return Ok(false);
+            }
+        }
     }
 
     /// Startup: repair every scope, inspect both journals against their last witnessed heads
@@ -1352,7 +1408,11 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                 tx.put(visibility_key(), store_encode(visibility)?).await
             }
             AuthorityEvent::LinkEnded { link, end, .. } => {
-                tx.put(link_ended_key(*link), store_encode(end)?).await
+                tx.put(link_ended_key(*link), store_encode(end)?).await?;
+                // The row's ending state and the ciphertext's deletion are the link domain's.
+                #[cfg(feature = "gateway-links")]
+                rtk_links::serving::apply_link_end(tx, *link, *end).await?;
+                Ok(())
             }
             AuthorityEvent::RegistrationDeclared {
                 registration,
@@ -1443,4 +1503,101 @@ fn apply_evidence<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) -> Ap
             }
         }
     })
+}
+
+#[cfg(test)]
+mod compat {
+    //! Authority-journal data written before identity events existed replays byte for byte
+    //! (architecture §4.2, §19); the earlier shape is spelled out independently of the current
+    //! type.
+
+    use super::{AuthorityData, AuthorityRecord, authority_record};
+    use rtk_proto::{AuthorityEvent, ControllerStatement, ControllerStatementBody};
+    use rtk_types::{PrincipalId, Timestamp};
+    use serde::Serialize;
+
+    #[derive(Serialize)]
+    struct LegacyData {
+        card: Option<crate::authority::StoredCard>,
+        credential: Option<rtk_proto::Signed<rtk_proto::PrincipalCredential>>,
+        delivery: Option<crate::delivery_outcome::DeliveryHistory>,
+    }
+
+    #[derive(Serialize)]
+    struct LegacyRecord {
+        event: AuthorityEvent,
+        data: LegacyData,
+    }
+
+    fn event() -> AuthorityEvent {
+        AuthorityEvent::ControllerVeto(rtk_proto::SignedControllerStatement {
+            statement: ControllerStatement {
+                principal: PrincipalId::from_bytes([1; 16]),
+                body: ControllerStatementBody::Veto { change: [9; 32] },
+                signed_at: Timestamp::from_millis(1_790_000_000_000),
+            },
+            signatures: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn journal_data_written_before_identity_events_replays_byte_for_byte() {
+        // The earlier data with nothing set, as the code before identity events wrote it.
+        assert_eq!(
+            rtk_codec::to_vec(&LegacyData {
+                card: None,
+                credential: None,
+                delivery: None,
+            })
+            .unwrap(),
+            data_encoding::HEXLOWER
+                .decode(b"030463617264000864656c6976657279000a63726564656e7469616c00")
+                .unwrap()
+        );
+        let legacy = rtk_codec::to_vec(&LegacyRecord {
+            event: event(),
+            data: LegacyData {
+                card: None,
+                credential: None,
+                delivery: None,
+            },
+        })
+        .unwrap();
+        let (decoded, data) = authority_record(&legacy).unwrap();
+        assert_eq!(decoded, event());
+        assert_eq!(data.sequenced_at, None);
+        let record = AuthorityRecord {
+            event: decoded,
+            data,
+        };
+        assert_eq!(rtk_codec::to_vec(&record).unwrap(), legacy);
+        // An identity event's data carries the sequencer's time in the newer shape.
+        let at = Timestamp::from_millis(1_790_000_000_001);
+        let bytes = rtk_codec::to_vec(&AuthorityRecord {
+            event: event(),
+            data: AuthorityData {
+                sequenced_at: Some(at),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        assert_ne!(bytes, legacy);
+        assert_eq!(authority_record(&bytes).unwrap().1.sequenced_at, Some(at));
+        // The newer shape written with no time is not canonical.
+        #[derive(Serialize)]
+        struct Defaulted {
+            card: Option<crate::authority::StoredCard>,
+            credential: Option<rtk_proto::Signed<rtk_proto::PrincipalCredential>>,
+            delivery: Option<crate::delivery_outcome::DeliveryHistory>,
+            sequenced_at: Option<Timestamp>,
+        }
+        let bytes = rtk_codec::to_vec(&Defaulted {
+            card: None,
+            credential: None,
+            delivery: None,
+            sequenced_at: None,
+        })
+        .unwrap();
+        assert!(rtk_codec::from_slice::<AuthorityData>(&bytes).is_err());
+    }
 }

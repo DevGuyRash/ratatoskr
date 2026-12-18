@@ -76,6 +76,7 @@ impl RawDevice {
             recovery_changes: Vec::new(),
             kt: vec![pki.kt(certificate.statement.clone())],
             removals: Vec::new(),
+            rotations: Vec::new(),
         };
         let mut supported: BTreeSet<CapabilityId> = rtk_proto::mandatory()
             .map(|def| def.capability_id())
@@ -158,8 +159,22 @@ impl RawDevice {
             })
             .unwrap();
         self.kp = Some((bytes.clone(), consent.clone()));
+        let permission = invitation.statement.sequencer.map(|sequencer| {
+            self.signer
+                .sign_statement(rtk_broker::identity_admission::JournalPermission {
+                    principal: self.certificate.statement.principal,
+                    org: self.facts.credential.statement.org,
+                    device: self.certificate.statement.device,
+                    space: consent.statement.space,
+                    sequencer,
+                    expires: consent.statement.expiry,
+                    consent: Some(consent.clone()),
+                })
+                .unwrap()
+        });
         JoinOffer {
             egress: None,
+            permission,
             invitation,
             key_package: bytes,
             consent,

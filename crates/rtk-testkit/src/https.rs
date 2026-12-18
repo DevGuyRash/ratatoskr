@@ -77,6 +77,9 @@ async fn accept_loop(listener: TcpListener, acceptor: TlsAcceptor, router: Route
                 continue;
             }
         };
+        // A TLS ticket and the first response can be separate short writes.
+        // Avoid measuring the peer's delayed ACK timer in loopback workloads.
+        tcp.set_nodelay(true).expect("disable Nagle on loopback");
         let acceptor = acceptor.clone();
         let close = Arc::new(Notify::new());
         let service = TowerToHyperService::new(

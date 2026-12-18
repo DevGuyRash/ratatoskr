@@ -265,7 +265,6 @@
     "query": ""
   },
   "dm": {
-    "from_bridged": null,
     "new": false,
     "target": {
       "kind": "id",
@@ -325,6 +324,9 @@
   "handle.resolve": {
     "handle": ""
   },
+  "identity.veto": {
+    "proposal": "proposal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
   "inbox": {
     "mentioned": false,
     "page": {
@@ -373,7 +375,8 @@
     "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
   "key.bind": {
-    "statement": "AglzdGF0ZW1lbnQDBGJvZHkMcm9sZS1iaW5kaW5nBQNrZXkDc3NoFXNzaC1lZDI1NTE5IEFBQUEgdGVzdARyb2xlCmNvbnRyb2xsZXIGZXhwaXJ5gJDby4w0DnN0YXR1c19zb3VyY2VzAQN3a2QOdmFsaWRpdHlfc3RhcnSA2MGijDQJcHJpbmNpcGFsJHByaW5jaXBhbDphdWNxa2JpZmF1Y3FrYmlmYXVjcWtiaWZhdQlzaWduZWRfYXTwhsKijDQKc2lnbmF0dXJlcwEMu+OIf4BvODBl6O/mzaZc76b0yidAoIDktV2MfrAXYwdlZDI1NTE5QILFueMY2l9O+dEwtvR2gPrIyPbDpH1xv8relay1WNnJ0Wc3F9TVdrMsjKpcxTIyumMndv5PnNfxk4dp26Mxjgw="
+    "statement": "AglzdGF0ZW1lbnQDBGJvZHkMcm9sZS1iaW5kaW5nBQNrZXkDc3NoFXNzaC1lZDI1NTE5IEFBQUEgdGVzdARyb2xlCmNvbnRyb2xsZXIGZXhwaXJ5gJDby4w0DnN0YXR1c19zb3VyY2VzAQN3a2QOdmFsaWRpdHlfc3RhcnSA2MGijDQJcHJpbmNpcGFsJHByaW5jaXBhbDphdWNxa2JpZmF1Y3FrYmlmYXVjcWtiaWZhdQlzaWduZWRfYXTwhsKijDQKc2lnbmF0dXJlcwEMu+OIf4BvODBl6O/mzaZc76b0yidAoIDktV2MfrAXYwdlZDI1NTE5QILFueMY2l9O+dEwtvR2gPrIyPbDpH1xv8relay1WNnJ0Wc3F9TVdrMsjKpcxTIyumMndv5PnNfxk4dp26Mxjgw=",
+    "evidence": "BBJleHRlcm5hbF9zaWduYXR1cmUGc3Noc2lnCGV4dGVybmFsE2V4dGVybmFsX2tleV9leHBpcnkAE29wZW5wZ3BfY2VydGlmaWNhdGUAFGNvbnRyb2xsZXJfc2lnbmF0dXJlBnNzaHNpZwpjb250cm9sbGVy"
   },
   "key.list": {
     "cursor": null,
@@ -382,7 +385,8 @@
   },
   "key.revoke": {
     "key": "0101010101010101010101010101010101010101010101010101010101010101",
-    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "proof": "CG9wZW4tcGdwAgpyZXZvY2F0aW9uCnJldm9jYXRpb24LY2VydGlmaWNhdGULY2VydGlmaWNhdGU="
   },
   "link.create": {
     "approval": null,
@@ -1018,5 +1022,14 @@
     "if_generation": 1,
     "policy": "BAlhZG1pc3Npb24PSG9zdEluZGVwZW5kZW50DGhvc3RfcGFydGllcwAQZWdyZXNzX2V4cGFuc2lvbgZOb3RpZnkVYXBwcm92ZWRfZGVzdGluYXRpb25zAA==",
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "reminder.set": {
+    "at": 1000,
+    "note": "stand-up"
+  },
+  "reminder.list": {
+    "cursor": null,
+    "limit": 1,
+    "space": null
   }
 }

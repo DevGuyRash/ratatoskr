@@ -50,6 +50,39 @@ fn signed_audit_stream_restarts_without_repeating_or_rewriting_a_source_event() 
 }
 
 #[test]
+fn audit_append_rejects_another_spaces_valid_signed_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit.db");
+    let audit = AuditStore::open(&path).unwrap();
+    let key = SigningKey::generate(&mut SeededRng::from_seed([14; 32]), KeyClass::Broker);
+    let first = Scope::Space(SpaceId::from_bytes([1; 16]));
+    let second = Scope::Space(SpaceId::from_bytes([2; 16]));
+    let event = AuditEvent {
+        kind: AuditKind::RoleChanged,
+        subject: AuditSubject::Policy(Generation(2)),
+        actor: None,
+        at: Timestamp::from_millis(100),
+    };
+    for (scope, source) in [(first, [1; 32]), (second, [2; 32])] {
+        audit
+            .append(scope, source, event.clone(), Generation(1), &key)
+            .unwrap();
+    }
+    let before = audit.read(first, 1, 10).unwrap();
+    let db = rusqlite::Connection::open(path).unwrap();
+    assert_eq!(db.execute(
+        "UPDATE audit_heads SET value=(SELECT value FROM audit_heads WHERE scope=?2) WHERE scope=?1",
+        [rtk_codec::to_vec(&first).unwrap(), rtk_codec::to_vec(&second).unwrap()],
+    ).unwrap(), 1);
+    assert!(
+        audit
+            .append(first, [3; 32], event, Generation(2), &key)
+            .is_err()
+    );
+    assert_eq!(audit.read(first, 1, 10).unwrap(), before);
+}
+
+#[test]
 fn audit_verification_requires_records_and_the_exact_witnessed_prefix() {
     let dir = tempfile::tempdir().unwrap();
     let key = SigningKey::generate(&mut SeededRng::from_seed([91; 32]), KeyClass::Broker);

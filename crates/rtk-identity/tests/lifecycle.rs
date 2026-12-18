@@ -16,6 +16,9 @@ struct Fixture {
     binding: ExternalRoleBinding,
     controllers: ControllerSet,
     controller: SigningKey,
+    /// The set's second key: with `controller`, the two keys that put a binding in force at
+    /// once (F1); one key alone puts it in force only after the objection window.
+    cosigner: SigningKey,
     principal: Principal,
     device: SigningKey,
     recovery: SigningKey,
@@ -32,6 +35,7 @@ fn fixture() -> Fixture {
     let recovery = SigningKey::generate(&mut rng, KeyClass::RecoverySigner);
     let root_key = SigningKey::generate(&mut rng, KeyClass::OrgRoot);
     let issuer = SigningKey::generate(&mut rng, KeyClass::IdentityAuthority);
+    let cosigner = SigningKey::generate(&mut rng, KeyClass::Controller);
     let org = OrgId::from_bytes([2; 16]);
     let root = OrgRoot::new(org, root_key.verifying_key());
     let authority = IdentityAuthorityKeyCertificate::sign(
@@ -63,7 +67,10 @@ fn fixture() -> Fixture {
     .unwrap();
     let controllers = ControllerSet::new(
         1,
-        vec![KeyMaterial::Ed25519(controller.verifying_key())],
+        vec![
+            KeyMaterial::Ed25519(controller.verifying_key()),
+            KeyMaterial::Ed25519(cosigner.verifying_key()),
+        ],
         1,
         1,
     )
@@ -111,7 +118,7 @@ fn fixture() -> Fixture {
                 status_sources: vec!["https://keys.example/status".into()],
             }),
         },
-        &[&controller],
+        &[&controller, &cosigner],
     )
     .unwrap();
     let binding = ExternalRoleBinding::new_verified_ed25519(
@@ -123,6 +130,7 @@ fn fixture() -> Fixture {
         &authorization,
         &external.verifying_key(),
         at(2),
+        None,
         at(2),
         DurationMs::from_hours(1),
         None,
@@ -133,6 +141,7 @@ fn fixture() -> Fixture {
         binding,
         controllers,
         controller,
+        cosigner,
         principal,
         device,
         recovery,
@@ -180,7 +189,7 @@ fn renewal(
                 status_sources: f.binding.status_sources().to_vec(),
             }),
         },
-        &[&f.controller],
+        &[&f.controller, &f.cosigner],
     )
     .unwrap();
     (attestation, authorization)
@@ -202,6 +211,7 @@ fn p3_future_renewal_cannot_suspend_the_grant_or_prevent_revocation() {
             &authorization,
             None,
             at(300),
+            None,
             at(300),
             DurationMs::from_hours(1),
             None,
@@ -280,6 +290,7 @@ fn p4_earlier_sequenced_revocation_survives_an_already_applied_renewal() {
             &authorization,
             None,
             at(450),
+            None,
             at(450),
             DurationMs::from_hours(1),
             None,
@@ -331,6 +342,7 @@ fn p5_earlier_sequenced_signature_survives_an_on_time_renewal() {
             &authorization,
             None,
             at(450),
+            None,
             at(450),
             DurationMs::from_hours(1),
             None,
@@ -390,8 +402,8 @@ fn p6_earlier_sequenced_veto_survives_an_on_time_renewal() {
             DurationMs::from_hours(24),
             vetoes,
             None,
-            None,
-            None,
+            &[],
+            &[],
             f.principal.devices(),
             &[],
             std::slice::from_ref(binding),
@@ -405,7 +417,7 @@ fn p6_earlier_sequenced_veto_survives_an_on_time_renewal() {
         Ok(ControllerEvaluation::Pending(_))
     ));
     let end = 100 + 24 * 3_600_000;
-    let vetoes = [(veto, at(300))];
+    let vetoes = [(veto, at(300).into())];
     assert_eq!(
         evaluate(&f.binding, end, &vetoes),
         Ok(ControllerEvaluation::Vetoed)
@@ -421,6 +433,7 @@ fn p6_earlier_sequenced_veto_survives_an_on_time_renewal() {
             &authorization,
             None,
             at(450),
+            None,
             at(450),
             DurationMs::from_hours(1),
             None,
@@ -473,6 +486,7 @@ fn status_observed_before_renewal_remains_valid_for_the_same_grant() {
                 &authorization,
                 None,
                 at(450),
+                None,
                 at(450),
                 DurationMs::from_hours(1),
                 None,
@@ -584,7 +598,7 @@ fn passkey_adapter_evidence_is_bound_to_the_exact_statement_and_assertion() {
                 status_sources: vec![],
             }),
         },
-        &[&f.controller],
+        &[&f.controller, &f.cosigner],
     )
     .unwrap();
     assert!(
@@ -595,6 +609,7 @@ fn passkey_adapter_evidence_is_bound_to_the_exact_statement_and_assertion() {
             &authorization,
             &ExpectedChallenge(vec![[0; 32]]),
             at(2),
+            None,
             at(2),
             DurationMs::from_hours(1)
         )
@@ -607,6 +622,7 @@ fn passkey_adapter_evidence_is_bound_to_the_exact_statement_and_assertion() {
         &authorization,
         &verifier,
         at(2),
+        None,
         at(2),
         DurationMs::from_hours(1),
     )
@@ -711,7 +727,7 @@ fn passkey_adapter_evidence_is_bound_to_the_exact_statement_and_assertion() {
                 status_sources: vec![],
             }),
         },
-        &[&f.controller],
+        &[&f.controller, &f.cosigner],
     )
     .unwrap();
     let mut renewed = binding.clone();
@@ -724,7 +740,31 @@ fn passkey_adapter_evidence_is_bound_to_the_exact_statement_and_assertion() {
                 &authorization,
                 &verifier,
                 at(300),
+                None,
                 at(300),
+                DurationMs::from_hours(1),
+            )
+            .unwrap_err()
+            .outcome()
+            .to_string(),
+        "policy-denied"
+    );
+    assert_eq!(renewed, binding);
+    // So it is where the journal holds it at 300, however late it is verified.
+    assert_eq!(
+        renewed
+            .renew_passkey(
+                attestation.clone(),
+                &f.controllers,
+                &[],
+                &authorization,
+                &verifier,
+                at(950),
+                Some(JournalPoint {
+                    at: at(300),
+                    position: 2,
+                }),
+                at(950),
                 DurationMs::from_hours(1),
             )
             .unwrap_err()
@@ -735,18 +775,39 @@ fn passkey_adapter_evidence_is_bound_to_the_exact_statement_and_assertion() {
     assert_eq!(renewed, binding);
     renewed
         .renew_passkey(
-            attestation,
+            attestation.clone(),
             &f.controllers,
             &[],
             &authorization,
             &verifier,
             at(900),
+            None,
             at(900),
             DurationMs::from_hours(1),
         )
         .unwrap();
     assert_eq!(renewed.binding_id(), binding.binding_id());
     assert_eq!(renewed.expiry(), at(1100));
+    // The journal holds the renewal at 900: verified at 1050, after the old expiry at 1000, it
+    // renews the binding as it did when verified at once (§4.11).
+    let mut caught_up = binding.clone();
+    caught_up
+        .renew_passkey(
+            attestation,
+            &f.controllers,
+            &[],
+            &authorization,
+            &verifier,
+            at(1050),
+            Some(JournalPoint {
+                at: at(900),
+                position: 3,
+            }),
+            at(1050),
+            DurationMs::from_hours(1),
+        )
+        .unwrap();
+    assert_eq!(caught_up.expiry(), at(1100));
 }
 
 #[test]
@@ -779,7 +840,7 @@ fn every_external_issuance_path_requires_an_external_ed25519_declaration() {
                     status_sources: vec![],
                 }),
             },
-            &[&f.controller],
+            &[&f.controller, &f.cosigner],
         )
         .unwrap();
         let by_controllers = ExternalRoleBinding::new_verified_external(
@@ -791,6 +852,7 @@ fn every_external_issuance_path_requires_an_external_ed25519_declaration() {
             &authorization,
             None,
             at(2),
+            None,
             at(2),
             DurationMs::from_hours(1),
             None,
@@ -845,11 +907,13 @@ fn external_controllers_authorize_bindings_only_while_their_own_role_is_live() {
         1,
     )
     .unwrap();
+    // One key of the set authorizes the binding, so it comes into force only after the
+    // objection window, which it outlives (F1).
     let attestation = IdentityAttestation::sign_ed25519(
         principal_id(),
         material.clone(),
         at(10),
-        at(1000),
+        at(300_000_000),
         &f.external,
         &new_external,
         None,
@@ -863,7 +927,7 @@ fn external_controllers_authorize_bindings_only_while_their_own_role_is_live() {
                 key: material,
                 role: BindingRole::Controller,
                 validity_start: at(10),
-                expiry: at(1000),
+                expiry: at(300_000_000),
                 status_sources: vec![],
             }),
         },
@@ -881,6 +945,7 @@ fn external_controllers_authorize_bindings_only_while_their_own_role_is_live() {
             &authorization,
             &new_external.verifying_key(),
             at(now),
+            None,
             at(now - 1),
             DurationMs::from_hours(1),
             None,
@@ -989,7 +1054,7 @@ fn revocation_needs_threshold_or_both_device_and_recovery_and_never_narrows_comp
             f.principal.devices(),
             &device_sig,
             &Signature::from_bytes(&[0; 64]),
-            at(20),
+            at(20).into(),
             at(20)
         ),
         Err(IdentityError::SignatureInvalid)
@@ -1002,7 +1067,7 @@ fn revocation_needs_threshold_or_both_device_and_recovery_and_never_narrows_comp
                 f.principal.devices(),
                 &Signature::from_bytes(&[0; 64]),
                 &recovery_sig,
-                at(20),
+                at(20).into(),
                 at(20)
             )
             .unwrap_err()
@@ -1017,7 +1082,7 @@ fn revocation_needs_threshold_or_both_device_and_recovery_and_never_narrows_comp
             f.principal.devices(),
             &device_sig,
             &recovery_sig,
-            at(20),
+            at(20).into(),
             at(20),
         )
         .unwrap();
@@ -1238,7 +1303,7 @@ fn openpgp_controller_signs_until_self_authenticating_compromise_revocation() {
                 status_sources: vec![],
             }),
         },
-        &[&f.controller],
+        &[&f.controller, &f.cosigner],
     )
     .unwrap();
     let mut binding = ExternalRoleBinding::new_verified_external(
@@ -1250,6 +1315,7 @@ fn openpgp_controller_signs_until_self_authenticating_compromise_revocation() {
         &authorization,
         Some((&cert, &fingerprint)),
         start,
+        None,
         start,
         DurationMs::from_hours(1),
         None,
@@ -1332,20 +1398,29 @@ fn openpgp_controller_signs_until_self_authenticating_compromise_revocation() {
     assert_eq!(binding.compromised_since(), Some(at(1_700_000_100_000)));
     assert!(binding.statement_is_suspect(at(1_700_000_150_000)));
     assert_eq!(count(&binding, &statement, 1_700_000_200_000), Ok(0));
-    // Replaying the old signature at a current head also cannot resurrect its authority.
-    assert_eq!(
-        valid_controller_signature_count(
-            &set,
-            &statement,
-            &[binding],
-            at(1_700_000_200_000),
-            at(1_700_000_030_000),
-            at(1_700_000_200_000),
-            DurationMs::from_hours(1),
-            None,
-        ),
-        Ok(0)
-    );
+    // At a current head, the signature counts at the position it was sequenced (§4.11): before
+    // the compromise range it stands, inside the range it is suspect, after the revocation it
+    // is rejected.
+    for (sequenced, counted) in [
+        (1_700_000_030_000, 1),
+        (1_700_000_150_000, 0),
+        (1_700_000_200_001, 0),
+    ] {
+        assert_eq!(
+            valid_controller_signature_count(
+                &set,
+                &statement,
+                std::slice::from_ref(&binding),
+                at(1_700_000_200_001),
+                at(sequenced),
+                at(1_700_000_200_001),
+                DurationMs::from_hours(1),
+                None,
+            ),
+            Ok(counted),
+            "sequenced at {sequenced}"
+        );
+    }
     let unrelated = KeyMaterial::OpenPgp {
         fingerprint: vec![0; 20],
         primary: vec![0; 20],
@@ -1592,7 +1667,7 @@ fn openpgp_certificate_metadata_cannot_roll_back() {
                 status_sources: vec![],
             }),
         },
-        &[&f.controller],
+        &[&f.controller, &f.cosigner],
     )
     .unwrap();
     let mut binding = ExternalRoleBinding::new_verified_external(
@@ -1604,6 +1679,7 @@ fn openpgp_certificate_metadata_cannot_roll_back() {
         &authorization,
         Some((&cert, &cert.fingerprint())),
         at(1_700_000_300_000),
+        None,
         at(1_700_000_300_000),
         DurationMs::from_hours(1),
         None,
@@ -1695,7 +1771,7 @@ fn openpgp_subkey_renewal_preserves_revocations_and_rejects_metadata_rollback() 
                     status_sources: vec![],
                 }),
             },
-            &[&f.controller],
+            &[&f.controller, &f.cosigner],
         )
         .unwrap();
         (attestation, authorization)
@@ -1714,6 +1790,7 @@ fn openpgp_subkey_renewal_preserves_revocations_and_rejects_metadata_rollback() 
         &authorization,
         Some((&old_cert, &signer)),
         at(1_700_000_200_000),
+        None,
         at(1_700_000_200_000),
         DurationMs::from_hours(1),
         None,
@@ -1750,6 +1827,7 @@ fn openpgp_subkey_renewal_preserves_revocations_and_rejects_metadata_rollback() 
             &authorization,
             Some((&cert, &signer)),
             at(1_700_000_450_000),
+            None,
             at(1_700_000_450_000),
             DurationMs::from_hours(1),
             None,

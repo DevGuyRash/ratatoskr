@@ -172,8 +172,17 @@ fn directory_scans_fail_closed_on_unreadable_entries_and_symlinks() {
     for path in [&file, dir.path()] {
         let permissions = std::fs::metadata(path).unwrap().permissions();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = if path == dir.path() {
+            std::fs::read_dir(path).is_ok() && std::fs::File::open(&file).is_ok()
+        } else {
+            std::fs::File::open(path).is_ok()
+        };
         let result = scanner.scan_dir(dir.path());
         std::fs::set_permissions(path, permissions).unwrap();
+        if readable {
+            assert_eq!(result.unwrap().len(), 1);
+            continue;
+        }
         assert_eq!(
             result.unwrap_err().outcome().to_string(),
             "target-unavailable"
@@ -263,4 +272,42 @@ proptest! {
         prop_assert!(leaks.iter().any(|leak| leak.offset == 0));
         prop_assert_eq!(scanner.scan_reader(Pieces {bytes: encoded.as_bytes(), size}).unwrap(), leaks);
     }
+}
+
+#[test]
+fn padded_and_interior_patterns_report_each_match_once_per_canary() {
+    let scanner = CanaryScanner::new([
+        Canary::new(b"abcdefg".to_vec()).unwrap(),
+        Canary::new(b"abcdefg".to_vec()).unwrap(),
+    ])
+    .unwrap();
+    let bytes = b"YWJjZGVmZw== YWJjZGVmZw==";
+    let found = scanner.scan(bytes);
+    assert_eq!(
+        found
+            .iter()
+            .map(|leak| (leak.offset, leak.canary.0, leak.encoding))
+            .collect::<Vec<_>>(),
+        [
+            (0, 0, Encoding::Base64),
+            (0, 1, Encoding::Base64),
+            (13, 0, Encoding::Base64),
+            (13, 1, Encoding::Base64)
+        ]
+    );
+    assert_eq!(
+        scanner.scan_reader(Pieces { bytes, size: 1 }).unwrap(),
+        found
+    );
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("capture"), bytes).unwrap();
+    assert_eq!(
+        scanner
+            .scan_dir(dir.path())
+            .unwrap()
+            .into_iter()
+            .map(|(_, leak)| leak)
+            .collect::<Vec<_>>(),
+        found
+    );
 }

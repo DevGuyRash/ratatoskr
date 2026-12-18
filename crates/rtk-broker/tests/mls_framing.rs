@@ -6,7 +6,9 @@
 use std::collections::BTreeSet;
 
 use proptest::prelude::*;
-use rtk_broker::mls::{ContentType, FramingError, check_welcome, read_envelope};
+use rtk_broker::mls::{
+    ContentType, FramingError, check_welcome, read_envelope, welcome_references,
+};
 use rtk_crypto::{ContentCommitment, KeyClass, SeededRng, SigningKey};
 use rtk_mls::{
     ApprovedProfiles, DeviceSigner, Group, GroupPolicy, MemoryKv, ProfileRegistry, Provider,
@@ -259,6 +261,19 @@ fn the_broker_reads_real_openmls_framing() {
     );
     check_welcome(&messages.welcome).expect("a real Welcome");
     assert_eq!(
+        welcome_references(&messages.welcome).unwrap(),
+        vec![package.reference()]
+    );
+    for cut in 0..messages.welcome.len() {
+        assert!(
+            welcome_references(&messages.welcome[..cut]).is_err(),
+            "truncated Welcome at {cut}"
+        );
+    }
+    let mut trailing = messages.welcome.clone();
+    trailing.push(0);
+    assert!(welcome_references(&trailing).is_err());
+    assert_eq!(
         read_envelope(&messages.welcome).unwrap_err(),
         FramingError::WrongWireFormat
     );
@@ -324,6 +339,7 @@ proptest! {
     fn arbitrary_bytes_never_panic(bytes in proptest::collection::vec(any::<u8>(), 0..2048)) {
         let _ = read_envelope(&bytes);
         let _ = check_welcome(&bytes);
+        let _ = welcome_references(&bytes);
     }
 
     /// A well-formed message reads back exactly; any truncation or trailing byte is refused,

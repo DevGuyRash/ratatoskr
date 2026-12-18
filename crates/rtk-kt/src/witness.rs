@@ -226,6 +226,44 @@ impl WitnessPolicy {
         now: Timestamp,
         max_staleness: DurationMs,
     ) -> usize {
+        self.count_matching(|record| {
+            observations.iter().any(|(note, name)| {
+                name.is_none_or(|name| name == record.name)
+                    && note
+                        .signatures
+                        .iter()
+                        .filter(|signature| {
+                            signature.name == record.name
+                                && signature.key_id == record.public_key.key_id_with_type(4)
+                        })
+                        .filter_map(|signature| Cosignature::from_note_signature(signature).ok())
+                        .any(|cosig| {
+                            cosig.verify(note.text(), &record.public_key)
+                                && cosig.is_timely(now, max_staleness)
+                        })
+            })
+        })
+    }
+
+    /// §7.6 installation check. A list that cannot form an independent quorum must
+    /// never become a local pin. Actual checkpoints still need fresh cosignatures.
+    pub fn validate_pins(&self) -> Result<(), KtError> {
+        self.validate()?;
+        let mut names = BTreeSet::new();
+        let mut keys = BTreeSet::new();
+        for record in &self.witnesses {
+            record.verify_declaration()?;
+            if !names.insert(&record.name) || !keys.insert(record.public_key.to_bytes()) {
+                return Err(KtError::WitnessListInvalid);
+            }
+        }
+        if self.count_matching(|_| true) < usize::from(self.k) {
+            return Err(KtError::WitnessListInvalid);
+        }
+        Ok(())
+    }
+
+    fn count_matching(&self, matches: impl Fn(&WitnessRecord) -> bool) -> usize {
         let mut parties = Vec::new();
         let mut counted_keys = BTreeSet::new();
         for record in &self.witnesses {
@@ -241,22 +279,7 @@ impl WitnessPolicy {
             }
             facts.insert(format!("entity:{}", record.declared_operator));
             facts.insert(format!("infrastructure:{}", record.declared_infrastructure));
-            let valid = observations.iter().any(|(note, name)| {
-                name.is_none_or(|name| name == record.name)
-                    && note
-                        .signatures
-                        .iter()
-                        .filter(|signature| {
-                            signature.name == record.name
-                                && signature.key_id == record.public_key.key_id_with_type(4)
-                        })
-                        .filter_map(|signature| Cosignature::from_note_signature(signature).ok())
-                        .any(|cosig| {
-                            cosig.verify(note.text(), &record.public_key)
-                                && cosig.is_timely(now, max_staleness)
-                        })
-            });
-            if valid && counted_keys.insert(record.public_key.to_bytes()) {
+            if matches(record) && counted_keys.insert(record.public_key.to_bytes()) {
                 parties.push(facts);
             }
         }

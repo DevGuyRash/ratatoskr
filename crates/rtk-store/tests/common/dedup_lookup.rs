@@ -3,7 +3,7 @@ use rtk_store::*;
 use rtk_types::Generation;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const ENTRIES: u64 = 4_000;
+pub const LENGTHS: [u64; 2] = [4, 4_000];
 const SCOPE: Scope = Scope::Deployment;
 fn lease() -> SequencerLease {
     SequencerLease::new(Generation(1), BrokerId::from_bytes([64; 32]))
@@ -17,7 +17,7 @@ fn apply<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) -> ApplyFuture
     Box::pin(async move { tx.put(entry.dedup_key(), entry.body().to_vec()).await })
 }
 
-pub async fn seed<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) {
+pub async fn seed<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J, entries: u64) {
     journal
         .advance_generation(SCOPE, lease().generation, lease().holder)
         .await
@@ -27,7 +27,7 @@ pub async fn seed<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
         .await
         .unwrap();
     let mut prev = EntryHash::GENESIS;
-    for position in 1..=ENTRIES {
+    for position in 1..=entries {
         let body = position.to_le_bytes().to_vec();
         let entry = JournalEntry::new(
             SCOPE,
@@ -54,6 +54,7 @@ pub async fn seed<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
 
 struct Counted<'a, J> {
     journal: &'a J,
+    entries: u64,
     pages: AtomicUsize,
     lookups: AtomicUsize,
 }
@@ -73,7 +74,7 @@ impl<J: JournalStore> JournalStore for Counted<'_, J> {
         self.pages.fetch_add(1, Ordering::SeqCst);
         assert_eq!(
             position,
-            ENTRIES + 1,
+            self.entries + 1,
             "a fresh append must read only its new entry"
         );
         self.journal.read_from(scope, position, max).await
@@ -110,8 +111,13 @@ impl<J: JournalStore> JournalStore for Counted<'_, J> {
     }
 }
 
-pub async fn fresh_append<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) {
+pub async fn fresh_append<P: JournalApplier, J: JournalStore>(
+    primary: &P,
+    journal: &J,
+    entries: u64,
+) {
     let counted = Counted {
+        entries,
         journal,
         pages: AtomicUsize::new(0),
         lookups: AtomicUsize::new(0),
@@ -121,13 +127,13 @@ pub async fn fresh_append<P: JournalApplier, J: JournalStore>(primary: &P, journ
         &counted,
         JournalKind::Authority,
         lease(),
-        (SCOPE, key(ENTRIES + 1), b"fresh".to_vec()),
+        (SCOPE, key(entries + 1), b"fresh".to_vec()),
         |_| Box::pin(async { Ok(()) }),
         &apply,
     )
     .await
     .unwrap();
-    assert!(matches!(outcome, AppendOutcome::Committed(head) if head.position == ENTRIES + 1));
+    assert!(matches!(outcome, AppendOutcome::Committed(head) if head.position == entries + 1));
     assert_eq!(counted.lookups.load(Ordering::SeqCst), 1);
     assert_eq!(
         counted.pages.load(Ordering::SeqCst),
@@ -136,25 +142,25 @@ pub async fn fresh_append<P: JournalApplier, J: JournalStore>(primary: &P, journ
     );
     assert_eq!(
         primary
-            .state(JournalKind::Authority, SCOPE, key(ENTRIES + 1))
+            .state(JournalKind::Authority, SCOPE, key(entries + 1))
             .await
             .unwrap(),
         Some(b"fresh".to_vec())
     );
     assert_eq!(
         journal
-            .find_dedup(SCOPE, key(ENTRIES))
+            .find_dedup(SCOPE, key(entries))
             .await
             .unwrap()
             .unwrap()
             .body(),
-        ENTRIES.to_le_bytes()
+        entries.to_le_bytes()
     );
     assert!(
         journal
             .find_dedup(
                 Scope::Space(rtk_types::SpaceId::from_bytes([64; 16])),
-                key(ENTRIES)
+                key(entries)
             )
             .await
             .unwrap()

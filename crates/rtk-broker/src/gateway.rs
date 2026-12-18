@@ -12,7 +12,6 @@ use rtk_proto::{Frame, Refused, Scope, Signed, Statement};
 use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore, StateTable};
 use rtk_types::{HasOutcome, Outcome, SpaceId};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock, Weak};
 
 pub const CAPABILITY: &str = "link.l3";
@@ -191,24 +190,9 @@ where
                 {
                     return Err(BrokerError::not_found());
                 }
-                // Only an actually journaled attempt supplies a creation ledger. Client-provided
-                // attempt bytes alone never satisfy write-before-effect.
-                let mut ledger = rtk_labels::DisclosureLedger::new(space);
-                let mut history = rtk_labels::LabelHistory::new();
-                let event =
-                    rtk_proto::EvidenceEvent::Attempt(Box::new(signed.statement.attempt.clone()));
-                let committed = shared
-                    .journals
-                    .evidence
-                    .find_dedup(Scope::Space(space), event.dedup_key()?)
-                    .await?
-                    .ok_or(BrokerError::refused(Outcome::JournalUnavailable))?;
-                if committed.body() != event.to_body()? {
-                    return Err(BrokerError::refused(Outcome::JournalUnavailable));
-                }
-                ledger
-                    .replay(event, rtk_types::Seq(committed.position()), &mut history)
-                    .map_err(|e| BrokerError::from_outcome(&e))?;
+                let ledger =
+                    crate::links::creation_ledger(&shared.journals.evidence, &signed.statement)
+                        .await?;
                 store
                     .create_request(
                         signed,
@@ -288,7 +272,10 @@ where
         })
     }
 }
-async fn roster<P, J>(shared: &Shared<P, J>, space: SpaceId) -> BrokerResult<crate::wire::Roster>
+pub(crate) async fn roster<P, J>(
+    shared: &Shared<P, J>,
+    space: SpaceId,
+) -> BrokerResult<crate::wire::Roster>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -312,43 +299,10 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    shared.journals.settle(Scope::Space(d.space)).await?;
-    let ended = shared
-        .journals
-        .authority_state(
-            Scope::Space(d.space),
-            crate::journal::link_ended_key(d.link),
-        )
-        .await?
-        .is_some();
-    let creator = roster(shared, d.space)
-        .await?
-        .members
-        .get(&d.device)
-        .is_some_and(|m| m.principal == d.creator);
-    let revoked = shared.is_revoked(d.creator, d.device).await?;
-    let mut burned = false;
-    if let rtk_proto::ApprovalScope::Resolved(sources) = &d.scope {
-        for (seq, _) in sources {
-            burned |= shared
-                .journals
-                .authority_state(Scope::Space(d.space), crate::journal::burn_key(*seq))
-                .await?
-                .is_some();
-        }
-    }
-    Ok(ActionFacts {
-        creator_authorized: creator && !revoked && !ended,
-        revoked_capabilities: BTreeSet::new(),
-        visible: true,
-        rate_allowed: true,
-        burned,
-        // Author consent, token revocation and delegate scope are private endpoint checks,
-        // attested by the named gateway's signed request. Never inferred from a bearer here.
-        author_allows: true,
-        delegate_authorized: true,
-        burn_synchronized: true,
-    })
+    let mut facts = crate::links::facts(shared, d).await?;
+    // The named gateway attests its private checks with the signed claim.
+    facts.delegate_authorized = true;
+    Ok(facts)
 }
 impl<P, J> FrameService for Handler<P, J>
 where

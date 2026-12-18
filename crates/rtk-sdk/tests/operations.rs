@@ -956,7 +956,31 @@ async fn locators_carry_no_content_resolve_only_for_members_and_survive_rotation
         LocatorResolution::Resolved(target)
     );
     // The web form carries the whole locator in the fragment, and resolves the same.
+    let artifact = rtk_links::locator::parse(&locator).unwrap();
+    assert_eq!(key_id.len(), 22);
+    assert_eq!(rtk_links::locator::native(&artifact), locator);
+    let old = format!(
+        "ratatoskr:loc/{}.{sealed}",
+        data_encoding::BASE32_NOPAD.encode(&artifact.key_id.0)
+    );
+    assert_eq!(
+        p.bob.endpoint.resolve_locator(old).await.unwrap(),
+        LocatorResolution::Resolved(target)
+    );
+    for origin in [
+        "wss://broker.example",
+        "https://member@broker.example",
+        "https://broker.example?query",
+    ] {
+        assert_eq!(
+            rtk_sdk::web_locator(&locator, origin)
+                .unwrap_err()
+                .outcome(),
+            Outcome::Malformed
+        );
+    }
     let web = rtk_sdk::web_locator(&locator, "https://broker.example:8443").unwrap();
+    assert_eq!(rtk_links::locator::parse(&web).unwrap(), artifact);
     assert_eq!(
         web,
         format!("https://broker.example:8443/r#{key_id}.{sealed}")

@@ -44,6 +44,7 @@ pub struct Caller {
 
 /// Broker-wide state.
 pub(crate) struct Shared<P, J> {
+    pub(crate) enrollment: Option<Arc<dyn crate::DeviceCodeService>>,
     pub(crate) journals: Journals<P, J>,
     pub(crate) keys: Arc<BrokerKeys>,
     pub(crate) limits: Limits,
@@ -54,6 +55,7 @@ pub(crate) struct Shared<P, J> {
     pub(crate) registry: OperationRegistry,
     pub(crate) directory: Directory,
     pub(crate) push: Arc<dyn PushDispatcher>,
+    pub(crate) member_hooks: crate::member_hook::Service,
     pub(crate) push_queue: crate::push::PushQueue,
     pub(crate) push_registrations: crate::push::Registrations,
     pub(crate) limiter: RateLimiter,
@@ -84,6 +86,16 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    pub(crate) fn check_running(&self) -> crate::BrokerResult<()> {
+        if self.cancel.is_cancelled() {
+            Err(crate::BrokerError::refused(
+                rtk_types::Outcome::TargetUnavailable,
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
     pub(crate) fn now(&self) -> Timestamp {
         self.clock.now()
     }
@@ -120,6 +132,11 @@ where
             {
                 return Ok(true);
             }
+        }
+        if let Some(service) = &self.enrollment
+            && !service.active(principal, device).await?
+        {
+            return Ok(true);
         }
         let revoked = self.journals.is_revoked(principal, device).await?;
         if revoked {

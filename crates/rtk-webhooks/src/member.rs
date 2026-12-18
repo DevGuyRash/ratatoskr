@@ -66,11 +66,14 @@ impl MemberDelivery {
         {
             return Err(Error::policy("member delivery session binding"));
         }
-        if !batch
-            .frames
-            .iter()
-            .all(|frame| frame.is::<rtk_proto::Deliver>())
-        {
+        if !batch.frames.iter().all(|frame| {
+            frame.is::<rtk_proto::Deliver>()
+                || (frame.cap.as_str() == rtk_proto::caps::SIGNATURE_BINDING
+                    && matches!(
+                        frame.op.as_str(),
+                        rtk_proto::ops::NOTICE | rtk_proto::ops::WELCOME
+                    ))
+        }) {
             return Err(Error::policy("member delivery requires deliver frames"));
         }
         let bytes = Zeroizing::new(

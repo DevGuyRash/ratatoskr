@@ -46,12 +46,12 @@ pub(crate) fn declarations(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Sequence
         let key = device.certificate.statement.device_key;
         // Assurance is recomputed from authenticated org posture, never from a stored label.
         let org = member.credential.statement.org;
-        let posture = crate::posture::current(ctx.tx, d.device, ctx.now)?;
+        let posture = crate::posture::current(ctx.tx, &ctx.inner.trust, d.device, ctx.now)?;
         let attestation: Option<Signed<OrgEgressAttestation>> = ctx.tx.get(
             "egress-org-attestation",
             &[space.as_bytes().as_slice(), d.device.as_bytes()].concat(),
         )?;
-        let org_key = ctx.inner.trust.root(org)?.key();
+        let org_key = crate::trust::root(ctx, org)?.key();
         let local = attestation
             .as_ref()
             .zip(posture.as_ref())
@@ -269,7 +269,7 @@ impl Endpoint {
             }
             let space = declaration.space;
             let record = crate::space::load(ctx.tx, space)?;
-            let declaration = Signed::sign(declaration, ctx.inner.keys.signing())?;
+            let declaration = Signed::sign(declaration, ctx.inner.keys().signing())?;
             check_publication(ctx, space, &declaration)?;
             let inventory = Signed::sign(
                 crate::GatewayInventory {
@@ -283,7 +283,7 @@ impl Endpoint {
                         .unwrap_or_default(),
                     org_attestation: org,
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?;
             crate::outbox::queue(
                 ctx,
@@ -383,7 +383,7 @@ impl Endpoint {
                     epoch: rtk_labels::Epoch(snapshot.epoch),
                     out_of_band_verified: true,
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?;
             crate::outbox::queue(
                 ctx,
@@ -459,10 +459,10 @@ impl Endpoint {
             {
                 return Err(Outcome::PolicyDenied.into());
             }
-            let signed = Signed::sign(declaration, ctx.inner.keys.signing())?;
+            let signed = Signed::sign(declaration, ctx.inner.keys().signing())?;
             SequencedDeclaration::verify(
                 signed.clone(),
-                &ctx.inner.keys.verifying_key(),
+                &ctx.inner.keys().verifying_key(),
                 Seq(0),
                 None,
             )

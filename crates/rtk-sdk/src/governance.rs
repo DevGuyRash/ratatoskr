@@ -9,13 +9,12 @@ use crate::space::{self, SpaceRecord};
 use crate::store::kind;
 use crate::{Endpoint, Result, SdkError};
 use rtk_crypto::{KeyClass, StatementClass, VerifyingKey};
-use rtk_identity::{ControllerEvaluation, PendingChange};
 use rtk_policy::{GrantTarget, Right, ScopedGrant};
 use rtk_proto::{
     CapabilityRef, ConsentManifest, ControllerSet, ControllerStatementBody,
     SignedControllerStatement,
 };
-use rtk_types::{DeviceId, DurationMs, Generation, Outcome, PrincipalId, SpaceId, Timestamp};
+use rtk_types::{DeviceId, Generation, Outcome, PrincipalId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -90,32 +89,12 @@ pub struct GrantRecord {
     pub revoked: bool,
 }
 
-/// The result of a controller statement.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ControllerWrite {
-    /// The statement was applied immediately.
-    Applied,
-    /// One valid controller signature opened the objection window.
-    Pending(PendingChange),
-    /// The statement was vetoed or did not pass the current policy.
-    Vetoed,
-}
+pub use crate::identity_journal::ControllerWrite;
 
-const CONTROLLER_WINDOW: DurationMs = DurationMs::from_hours(72);
-
+/// The controller set in force: the credential's set as the principal's identity journal
+/// changed it (§12.9).
 pub(crate) fn current_controller_set(ctx: &Ctx<'_>) -> Result<ControllerSet> {
-    if let Some(set) = ctx.tx.get(kind::CONTROLLER, b"current")? {
-        return Ok(set);
-    }
-    ctx.identity()?
-        .credential
-        .statement
-        .controller_set
-        .ok_or(SdkError::Outcome(Outcome::NotFound))
-}
-
-fn store_controller_set(ctx: &Ctx<'_>, set: &ControllerSet) -> Result<()> {
-    ctx.tx.put(kind::CONTROLLER, b"current", set)
+    crate::identity_journal::current_controller_set(ctx)
 }
 
 fn require_right(record: &SpaceRecord, principal: PrincipalId, right: &str) -> Result<()> {
@@ -206,7 +185,7 @@ impl Endpoint {
                 expires,
                 mutation,
             };
-            let signed = rtk_proto::Signed::sign(update, ctx.inner.keys.signing())?;
+            let signed = rtk_proto::Signed::sign(update, ctx.inner.keys().signing())?;
             crate::outbox::queue(
                 ctx,
                 crate::Compose::new(
@@ -222,7 +201,8 @@ impl Endpoint {
         .await
     }
 
-    /// Mint a holder-bound Biscuit grant after checking the issuer's grant right and scope.
+    /// Local issuance for a space without a native broker. Published spaces use
+    /// [crate::BrokerClient::issue_grant] so the current sequencer can fence the operation.
     #[allow(clippy::too_many_arguments)]
     pub async fn issue_grant(
         &self,
@@ -234,10 +214,42 @@ impl Endpoint {
         thread: Option<rtk_types::ThreadId>,
         request: Option<rtk_types::RequestId>,
     ) -> Result<CapabilityRef> {
+        self.mint_grant(
+            space, principal, holder, rights, expiry, thread, request, None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn mint_grant(
+        &self,
+        space: SpaceId,
+        principal: PrincipalId,
+        holder: VerifyingKey,
+        rights: BTreeSet<Right>,
+        expiry: Timestamp,
+        thread: Option<rtk_types::ThreadId>,
+        request: Option<rtk_types::RequestId>,
+        fence: Option<(rtk_types::Seq, Generation, u64)>,
+    ) -> Result<CapabilityRef> {
         self.run(move |ctx| {
             let record = space::load(ctx.tx, space)?;
             let issuer = ctx.principal()?;
             require_right(&record, issuer, "grant:issue")?;
+            space::require_sendable(&record)?;
+            match fence {
+                Some((applied, policy, membership))
+                    if record.cursor < applied
+                        || record.policy.generation != policy
+                        || record.membership_generation != membership =>
+                {
+                    return Err(Outcome::PolicyInputStale.into());
+                }
+                None if space::broker_generation(ctx.tx, space)?.is_some() => {
+                    return Err(Outcome::Fenced.into());
+                }
+                _ => {}
+            }
             if expiry <= ctx.now
                 || expiry.saturating_since(ctx.now) > rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME
             {
@@ -266,11 +278,8 @@ impl Endpoint {
                 crate::space::ISSUER_INFO,
                 space.as_bytes(),
             )?;
-            let seed = zeroize::Zeroizing::<[u8; 32]>::new(
-                seed.as_slice()
-                    .try_into()
-                    .map_err(|_| SdkError::Invalid("issuer seed"))?,
-            );
+            let seed =
+                zeroize::Zeroizing::<[u8; 32]>::new(crate::store::exact(&seed, "issuer seed")?);
             let issuer_key = rtk_policy::CapabilityIssuer::from_bytes(&seed);
             let mut claims = rtk_policy::CapabilityClaims::new(
                 format!("space:{}", space.to_bare_string()),
@@ -329,7 +338,7 @@ impl Endpoint {
                     issuer: ctx.inner.device,
                     ids,
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?;
             crate::outbox::queue(
                 ctx,
@@ -415,59 +424,58 @@ impl Endpoint {
         .await
     }
 
-    /// Apply a controller-signed statement.  Signature counting, CAS, threshold and the
-    /// objection-window decision all come from `rtk-identity`; manifest semantics come from
-    /// `rtk-policy`.
+    /// Apply a routine controller statement at this endpoint: a controller-signed narrowing or
+    /// an `ask` answer, under the set's use threshold (§12.9, F1). Set changes, vetoes and
+    /// high-risk statements are authority events: they go through
+    /// [`submit_controller_statement`](Self::submit_controller_statement) and the principal's
+    /// sequencer, and are refused here with `journal-unavailable`.
     pub async fn apply_controller_statement(
         &self,
         statement: SignedControllerStatement,
     ) -> Result<ControllerWrite> {
-        self.run_changed(move |ctx| apply_controller_statement(ctx, statement))
+        self.run_changed(move |ctx| apply_routine(ctx, statement))
             .await
     }
 
-    /// Read the current controller set, including a locally applied newer version.
+    /// Read the controller set in force, as the principal's identity journal changed it.
     pub async fn controller_set(&self) -> Result<ControllerSet> {
         self.run(|ctx| current_controller_set(ctx)).await
     }
 
-    /// Return the stable public IDs for controller statements waiting out an objection window.
+    /// The stable public IDs of the statements and recovery events waiting out an objection
+    /// window; a device vetoes one by its ID.
     pub async fn pending_controller_changes(&self) -> Result<Vec<rtk_types::ProposalId>> {
         self.run(|ctx| {
-            let mut pending = Vec::new();
-            for (key, _change) in ctx
-                .tx
-                .scan::<PendingChange>(kind::CONTROLLER_PENDING, &[])?
-            {
-                let digest: [u8; 32] = key
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| SdkError::Invalid("controller digest"))?;
-                pending.push(rtk_types::ProposalId::from_bytes(
-                    digest[..16]
-                        .try_into()
-                        .map_err(|_| SdkError::Invalid("controller proposal"))?,
-                ));
-            }
+            let state = crate::identity_journal::settle(ctx)?;
+            let mut pending: Vec<_> = state
+                .pending()
+                .map(|record| crate::identity_journal::proposal_id(&record.digest))
+                .chain(state.recoveries.iter().filter_map(|record| {
+                    matches!(record.state, rtk_identity::RecoveryState::WindowOpen { .. })
+                        .then(|| record.event.as_ref()?.digest().ok())
+                        .flatten()
+                        .map(|digest| crate::identity_journal::proposal_id(&digest))
+                }))
+                .collect();
             pending.sort_unstable();
             Ok(pending)
         })
         .await
     }
 
-    /// Whether this endpoint has exposed a controller set through an applied statement or an
-    /// objection-window proposal.  A freshly bootstrapped daemon keeps the set private until a
-    /// governance operation actually uses it.
+    /// Whether this principal's identity journal holds anything: a controller set is exposed
+    /// only once a governance operation used it.
     pub async fn controller_activity(&self) -> Result<bool> {
         self.run(|ctx| {
             Ok(!ctx
                 .tx
-                .scan::<PendingChange>(kind::CONTROLLER_PENDING, &[])?
-                .is_empty()
-                || !ctx
-                    .tx
-                    .scan::<SignedControllerStatement>(kind::CONTROLLER_STATEMENT, &[])?
-                    .is_empty())
+                .scan_after::<crate::identity_journal::IdentityNotice>(
+                    kind::IDENTITY_JOURNAL,
+                    ctx.principal()?.as_bytes(),
+                    None,
+                    1,
+                )?
+                .is_empty())
         })
         .await
     }
@@ -541,7 +549,7 @@ pub(crate) fn redistribute_grant_revocations(ctx: &mut Ctx<'_>, space: SpaceId) 
                 issuer: ctx.inner.device,
                 ids: ids.to_vec(),
             },
-            ctx.inner.keys.signing(),
+            ctx.inner.keys().signing(),
         )?;
         crate::outbox::queue(
             ctx,
@@ -655,7 +663,9 @@ pub(crate) fn apply_role_update(
     )
 }
 
-fn apply_controller_statement(
+/// A routine controller statement at this endpoint: a narrowing or an `ask` answer, signed by
+/// the set's use threshold. Everything else is an authority event of the principal's journal.
+fn apply_routine(
     ctx: &mut Ctx<'_>,
     statement: SignedControllerStatement,
 ) -> Result<ControllerWrite> {
@@ -663,99 +673,78 @@ fn apply_controller_statement(
     if statement.statement.principal != principal {
         return Err(SdkError::Outcome(Outcome::NotAdmitted));
     }
+    if !matches!(
+        statement.statement.body,
+        ControllerStatementBody::ConsentNarrow(_) | ControllerStatementBody::AskAnswer { .. }
+    ) {
+        return Err(Outcome::JournalUnavailable.into());
+    }
     let set = current_controller_set(ctx)?;
     let count = rtk_identity::valid_controller_signature_count(
         &set,
         &statement,
-        &[],
+        &crate::identity_bindings::live(ctx, principal)?,
         ctx.now,
         ctx.now,
-        ctx.now,
+        crate::facts::marks(ctx.tx)?
+            .kt_at
+            .unwrap_or(Timestamp::from_millis(0)),
         rtk_types::defaults::KT_MAX_STALENESS,
-        None,
+        ctx.inner.webauthn(),
     )?;
-    if count == 0 {
-        return Err(SdkError::Outcome(Outcome::PolicyDenied));
-    }
-    if !matches!(
-        statement.statement.body,
-        ControllerStatementBody::ControllerChange { .. } | ControllerStatementBody::Veto { .. }
-    ) && count < usize::from(set.use_threshold())
-    {
+    if count == 0 || count < usize::from(set.use_threshold()) {
         return Err(Outcome::PolicyDenied.into());
     }
-    let digest = statement.digest()?;
     match &statement.statement.body {
-        ControllerStatementBody::ControllerChange { .. } => {
-            let device_set = crate::facts::load(ctx.tx, principal)?
-                .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
-                .device_set_with_trust(ctx.now, &ctx.inner.trust)?;
-            let pending: Vec<PendingChange> = ctx
-                .tx
-                .scan(kind::CONTROLLER_PENDING, &[])?
-                .into_iter()
-                .map(|(_, value)| value)
-                .collect();
-            let evaluation = rtk_identity::evaluate_controller_change(
-                &set,
-                &statement,
-                principal,
-                ctx.now,
-                ctx.now,
-                CONTROLLER_WINDOW,
-                &[],
-                None,
-                None,
-                None,
-                &device_set,
-                &pending,
-                &[],
-                ctx.now,
-                rtk_types::defaults::KT_MAX_STALENESS,
-                None,
-            )?;
-            return match evaluation {
-                ControllerEvaluation::Applied(next) => {
-                    store_controller_set(ctx, &next)?;
-                    ctx.tx
-                        .put(kind::CONTROLLER_STATEMENT, &digest, &statement)?;
-                    Ok(ControllerWrite::Applied)
-                }
-                ControllerEvaluation::Pending(change) => {
-                    ctx.tx.put(kind::CONTROLLER_PENDING, &digest, &change)?;
-                    Ok(ControllerWrite::Pending(change))
-                }
-                ControllerEvaluation::Vetoed | ControllerEvaluation::Deadlocked => {
-                    Ok(ControllerWrite::Vetoed)
-                }
-            };
-        }
-        ControllerStatementBody::Veto { change } => {
-            let pending: PendingChange = ctx
-                .tx
-                .get(kind::CONTROLLER_PENDING, change)?
+        ControllerStatementBody::AskAnswer { proposal, answer } => {
+            let held = crate::ceremony::pending(ctx.tx, *proposal)?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            let mut veto = statement.clone();
-            veto.signatures
-                .retain(|(key, _)| !pending.signers.contains(key));
-            if rtk_identity::valid_controller_signature_count(
-                &set,
-                &veto,
-                &[],
-                ctx.now,
-                ctx.now,
-                ctx.now,
-                rtk_types::defaults::KT_MAX_STALENESS,
-                None,
-            )? == 0
-            {
+            if held.principal != principal {
                 return Err(Outcome::PolicyDenied.into());
             }
-            ctx.tx.delete(kind::CONTROLLER_PENDING, change)?;
-            ctx.tx
-                .put(kind::CONTROLLER_STATEMENT, &digest, &statement)?;
-            return Ok(ControllerWrite::Applied);
+            let space = match crate::ceremony::decision(&held)? {
+                crate::ceremony::TypedDecision::AirlockAsk(value) => value.space,
+                crate::ceremony::TypedDecision::IntroductionAccept(value) => value.space,
+                _ => return Err(Outcome::Malformed.into()),
+            };
+            crate::space::answer_airlock(ctx, space, *proposal, *answer)?;
         }
+        _ => apply_effect(ctx, &statement)?,
+    }
+    Ok(ControllerWrite::Applied)
+}
+
+/// Refuse a statement whose local effect could not apply now: a loosening or replacement that
+/// names a manifest version other than the one in force fails its compare-and-set before it is
+/// journaled (§12.9).
+pub(crate) fn check_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement) -> Result<()> {
+    let current = || -> Result<ConsentManifest> {
+        ctx.tx
+            .get::<ConsentManifest>(kind::SINGLETON, b"consent-manifest")?
+            .ok_or(SdkError::Outcome(Outcome::NotFound))
+    };
+    match &statement.statement.body {
+        ControllerStatementBody::ConsentLoosen(manifest) => {
+            rtk_policy::compare_and_set_loosen(&current()?, manifest.clone())?;
+        }
+        ControllerStatementBody::ConsentReplace(manifest) => {
+            let old = current()?;
+            if manifest.principal != old.principal || manifest.base_version != Some(old.version) {
+                return Err(SdkError::Outcome(Outcome::CasConflict));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The local effect of a controller statement that took effect (§12.9): a consent narrowing,
+/// loosening or replacement, a bridge opt-in, a derivative relaxation. A set change takes
+/// effect through the replayed controller set, a role binding through the binding store, and a
+/// reveal through the secret path that verifies its window; none has another local effect.
+pub(crate) fn apply_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement) -> Result<()> {
+    let principal = statement.statement.principal;
+    match &statement.statement.body {
         ControllerStatementBody::ConsentNarrow(manifest) => {
             let old = ctx
                 .tx
@@ -769,17 +758,12 @@ fn apply_controller_statement(
                 .tx
                 .get::<ConsentManifest>(kind::SINGLETON, b"consent-manifest")?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            if count < usize::from(set.use_threshold()) {
-                return Err(SdkError::Outcome(Outcome::CeremonyRequired));
-            }
             let replacement = rtk_policy::compare_and_set_loosen(&old, manifest.clone())?;
+            crate::identity_bindings::retain_manifest(ctx, &old)?;
             ctx.tx
                 .put(kind::SINGLETON, b"consent-manifest", &replacement)?;
         }
         ControllerStatementBody::ConsentReplace(manifest) => {
-            if count < usize::from(set.use_threshold()) {
-                return Err(SdkError::Outcome(Outcome::CeremonyRequired));
-            }
             let old = ctx
                 .tx
                 .get::<ConsentManifest>(kind::SINGLETON, b"consent-manifest")?
@@ -787,6 +771,7 @@ fn apply_controller_statement(
             if manifest.principal != old.principal || manifest.base_version != Some(old.version) {
                 return Err(SdkError::Outcome(Outcome::CasConflict));
             }
+            crate::identity_bindings::retain_manifest(ctx, &old)?;
             ctx.tx.put(kind::SINGLETON, b"consent-manifest", manifest)?;
         }
         ControllerStatementBody::BridgeOptIn {
@@ -818,6 +803,7 @@ fn apply_controller_statement(
                 Some(target.clone()),
                 None,
             )?;
+            crate::identity_bindings::retain_manifest(ctx, &manifest)?;
             let mut next = manifest;
             next.base_version = Some(next.version);
             next.version = next.version.saturating_add(1);
@@ -832,35 +818,15 @@ fn apply_controller_statement(
                 policy,
             )?;
         }
-        ControllerStatementBody::AskAnswer { proposal, answer } => {
-            let held = crate::ceremony::pending(ctx.tx, *proposal)?
-                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            if held.principal != principal {
-                return Err(Outcome::PolicyDenied.into());
-            }
-            let decision = crate::ceremony::decision(&held)?;
-            let space = match decision {
-                crate::ceremony::TypedDecision::AirlockAsk(value) => value.space,
-                crate::ceremony::TypedDecision::IntroductionAccept(value) => value.space,
-                _ => return Err(Outcome::Malformed.into()),
-            };
-            crate::space::answer_airlock(ctx, space, *proposal, *answer)?;
+        ControllerStatementBody::RoleBinding(_) => {
+            crate::identity_bindings::install_authorized(ctx, statement)?;
         }
-        ControllerStatementBody::RoleBinding(_) | ControllerStatementBody::Reveal { .. } => {}
+        ControllerStatementBody::ControllerChange { .. }
+        | ControllerStatementBody::Veto { .. }
+        | ControllerStatementBody::AskAnswer { .. }
+        | ControllerStatementBody::Reveal { .. } => {}
     }
-    if count < usize::from(set.use_threshold()) {
-        return Ok(ControllerWrite::Pending(PendingChange {
-            principal,
-            digest,
-            base_version: set.version(),
-            proposed_at: ctx.now,
-            window_ends: rtk_identity::objection_window_end(ctx.now, CONTROLLER_WINDOW)?,
-            signers: Vec::new(),
-        }));
-    }
-    ctx.tx
-        .put(kind::CONTROLLER_STATEMENT, &digest, &statement)?;
-    Ok(ControllerWrite::Applied)
+    Ok(())
 }
 
 pub(crate) const NARROWING_CONTROL: &str = "rtk-sdk.derivative-narrowing";
@@ -896,7 +862,7 @@ fn publish_narrowing(
                 rules,
                 ..manifest.clone()
             },
-            ctx.inner.keys.signing(),
+            ctx.inner.keys().signing(),
         )?;
         ctx.tx.put(
             NARROWING_PROJECTION,
@@ -941,6 +907,15 @@ pub(crate) fn apply_narrowing(
         .tx
         .get::<rtk_proto::Signed<ConsentManifest>>(NARROWING_PROJECTION, &key)?
     {
+        let facts = crate::facts::load(ctx.tx, sender)?
+            .ok_or_else(|| crate::store::corrupt("derivative narrowing signer"))?;
+        if !facts.chain.iter().any(|entry| {
+            prior
+                .verify(&entry.certificate.statement.device_key)
+                .is_ok()
+        }) {
+            return Err(crate::store::corrupt("derivative narrowing"));
+        }
         if prior == projection {
             return Ok(());
         }
@@ -959,10 +934,22 @@ impl Endpoint {
     ) -> Result<Option<rtk_proto::Signed<ConsentManifest>>> {
         self.run(move |ctx| {
             crate::space::load(ctx.tx, space)?;
-            ctx.tx.get(
+            let projection: Option<rtk_proto::Signed<ConsentManifest>> = ctx.tx.get(
                 NARROWING_PROJECTION,
                 &rtk_codec::to_vec(&(space, principal))?,
-            )
+            )?;
+            if let Some(projection) = &projection {
+                let facts = crate::facts::load(ctx.tx, principal)?
+                    .ok_or_else(|| crate::store::corrupt("derivative narrowing signer"))?;
+                if !facts.chain.iter().any(|entry| {
+                    projection
+                        .verify(&entry.certificate.statement.device_key)
+                        .is_ok()
+                }) {
+                    return Err(crate::store::corrupt("derivative narrowing"));
+                }
+            }
+            Ok(projection)
         })
         .await
     }
@@ -977,6 +964,15 @@ pub(crate) fn derivative_narrowing_gate(
         NARROWING_PROJECTION,
         &rtk_codec::to_vec(&(record.space, author))?,
     )? {
+        let facts = crate::facts::load(ctx.tx, author)?
+            .ok_or_else(|| crate::store::corrupt("derivative narrowing signer"))?;
+        if !facts.chain.iter().any(|entry| {
+            projection
+                .verify(&entry.certificate.statement.device_key)
+                .is_ok()
+        }) {
+            return Err(crate::store::corrupt("derivative narrowing"));
+        }
         let world = crate::consent::world(ctx, record, ctx.principal()?, Some(thread))?;
         // With no matching restriction this projection adds nothing to the derivative decision.
         let decision = rtk_policy::evaluate_private_consent(
@@ -992,4 +988,55 @@ pub(crate) fn derivative_narrowing_gate(
         }
     }
     Ok(())
+}
+
+impl crate::BrokerClient {
+    /// Fence issuance against the current sequencer, then recheck the issuer's
+    /// rights and authority generations in the transaction that records the grant (§12.1, §18.4).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn issue_grant(
+        &self,
+        space: SpaceId,
+        principal: PrincipalId,
+        holder: VerifyingKey,
+        rights: BTreeSet<Right>,
+        expiry: Timestamp,
+        thread: Option<rtk_types::ThreadId>,
+        request: Option<rtk_types::RequestId>,
+    ) -> Result<CapabilityRef> {
+        let (applied, policy, membership) = self
+            .endpoint
+            .run(move |ctx| {
+                let record = space::load(ctx.tx, space)?;
+                require_right(&record, ctx.principal()?, "grant:issue")?;
+                space::require_sendable(&record)?;
+                Ok((
+                    record.cursor,
+                    record.policy.generation,
+                    record.membership_generation,
+                ))
+            })
+            .await?;
+        let ack: rtk_broker::wire::Accepted = self
+            .request(
+                &rtk_broker::wire::GrantFence { space, applied },
+                std::time::Duration::from_secs(10),
+            )
+            .await?;
+        if ack.seq != Some(applied) {
+            return Err(Outcome::Fenced.into());
+        }
+        self.endpoint
+            .mint_grant(
+                space,
+                principal,
+                holder,
+                rights,
+                expiry,
+                thread,
+                request,
+                Some((applied, policy, membership)),
+            )
+            .await
+    }
 }

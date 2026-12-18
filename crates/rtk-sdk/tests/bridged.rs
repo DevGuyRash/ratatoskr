@@ -52,6 +52,30 @@ where
         )
         .await
         .unwrap();
+    // The inviter's own signature cannot substitute a direct or unlocked
+    // conversation for the bridged pair named in the creator's policy.
+    use rtk_crypto::KeyStore;
+    let signed = bridge
+        .endpoint
+        .invite(unlinked, bob.principal)
+        .await
+        .unwrap();
+    let key = bridge
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    for lock in [
+        rtk_mls::MembershipLock::Pair(bridge.principal, bob.principal),
+        rtk_mls::MembershipLock::Unlocked,
+    ] {
+        let mut changed = signed.statement.clone();
+        changed.group.membership = lock;
+        let invitation = rtk_proto::Signed::sign(changed, &key).unwrap();
+        assert!(
+            matches!(bob.endpoint.consider_invitation(invitation).await,Err(e) if e.outcome()==Outcome::HeaderMismatch)
+        );
+    }
     join(pki, &bridge, &c, &bob, unlinked).await;
     let unlinked_info = bob.endpoint.space_info(unlinked).await.unwrap();
     assert!(!unlinked_info.label_text.contains("direct"));
