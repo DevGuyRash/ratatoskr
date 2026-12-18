@@ -2884,6 +2884,71 @@ async fn an_effect_is_unreconciled_until_its_outcome_is_known_or_a_reconciler_se
             .is_none()
     })
     .await;
+
+    // A resolution settles the attempt it names. `confirmed-not-done` allows one deliberate
+    // re-run, and if that attempt is unknown in turn, the earlier resolution does not hide it.
+    let rerun = begin(8).await;
+    runner
+        .claim(&t.b, space, rerun, Generation(1))
+        .await
+        .unwrap();
+    let before = fake.counts().requests;
+    fake.queue(Disposition::FailAfter(503));
+    assert_eq!(
+        runner.run(&t.b, space, rerun, &system).await.unwrap(),
+        EffectOutcome::OutcomeUnknown { reason: None }
+    );
+    let first = runner
+        .unreconciled_attempt(space, rerun)
+        .await
+        .unwrap()
+        .expect("the first attempt is unknown")
+        .statement
+        .attempt_id;
+    let alice = EffectRunner::new(t.alice.endpoint.clone());
+    alice
+        .reconcile(&t.a, space, rerun, Resolution::ConfirmedNotDone)
+        .await
+        .unwrap();
+    eventually(&t.bob.endpoint, || async {
+        runner
+            .unreconciled_attempt(space, rerun)
+            .await
+            .unwrap()
+            .is_none()
+    })
+    .await;
+    fake.queue(Disposition::FailAfter(503));
+    assert_eq!(
+        runner.run(&t.b, space, rerun, &system).await.unwrap(),
+        EffectOutcome::OutcomeUnknown { reason: None }
+    );
+    let second = runner
+        .unreconciled_attempt(space, rerun)
+        .await
+        .unwrap()
+        .expect("the deliberate second attempt is unknown and unreconciled")
+        .statement
+        .attempt_id;
+    assert_ne!(first, second);
+    assert_eq!(fake.counts().requests - before, 2);
+    // Resolving the second attempt settles it, once the reconciler has learned of it.
+    eventually(&t.alice.endpoint, || async {
+        alice.known_attempts(space, rerun).await.unwrap().len() == 2
+    })
+    .await;
+    alice
+        .reconcile(&t.a, space, rerun, Resolution::Abandoned)
+        .await
+        .unwrap();
+    eventually(&t.bob.endpoint, || async {
+        runner
+            .unreconciled_attempt(space, rerun)
+            .await
+            .unwrap()
+            .is_none()
+    })
+    .await;
     t.a.close().await;
     t.b.close().await;
     t.c.close().await;

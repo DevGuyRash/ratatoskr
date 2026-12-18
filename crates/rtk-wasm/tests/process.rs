@@ -97,6 +97,26 @@ fn no_socket_can_be_made() {
     );
 }
 
+/// `socket(2)` itself is refused, for every family a connection could be made with, before any
+/// `connect`, `bind` or `listen` could be what refuses the high-level attempts above.
+fn raw_sockets_are_refused() {
+    use nix::sys::socket::{AddressFamily, SockFlag, SockType, socket};
+    for family in [
+        AddressFamily::Inet,
+        AddressFamily::Inet6,
+        AddressFamily::Unix,
+    ] {
+        for kind in [SockType::Stream, SockType::Datagram] {
+            let made = socket(family, kind, SockFlag::empty(), None);
+            assert_eq!(
+                made.err(),
+                Some(nix::errno::Errno::EPERM),
+                "{family:?} {kind:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn isolated_child() {
     if std::env::var_os("RTK_WASM_TEST_CHILD").is_none() {
@@ -144,15 +164,28 @@ fn isolated_child() {
         );
         drop(inherited_key);
         let isolated = IsolatedProcess::from_authenticated_supervisor(&stream).unwrap();
-        tokio::spawn(async {
-            assert!(
-                std::fs::read("/ipc/device-key").is_err(),
-                "existing runtime threads must also be confined"
-            );
-            no_socket_can_be_made();
-        })
-        .await
-        .unwrap();
+        // Every thread that already exists is confined, and so is one started afterwards. The
+        // barrier holds both runtime workers at once, so each of them runs the checks.
+        let workers = Arc::new(std::sync::Barrier::new(2));
+        let tasks: Vec<_> = (0..2)
+            .map(|_| {
+                let workers = workers.clone();
+                tokio::spawn(async move {
+                    workers.wait();
+                    assert!(
+                        std::fs::read("/ipc/device-key").is_err(),
+                        "existing runtime threads must also be confined"
+                    );
+                    raw_sockets_are_refused();
+                    no_socket_can_be_made();
+                })
+            })
+            .collect();
+        for task in tasks {
+            task.await.unwrap();
+        }
+        std::thread::spawn(raw_sockets_are_refused).join().unwrap();
+        raw_sockets_are_refused();
         no_socket_can_be_made();
         // A socket the process already holds is a connection it was handed. Writing to it is
         // how it talks to its supervisor; naming another address to send to is not.
