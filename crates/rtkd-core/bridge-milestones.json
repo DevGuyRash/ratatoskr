@@ -38,13 +38,13 @@
   {
     "platform": "email",
     "stage": "IngestMirror",
-    "test_record": "MIRROR MODE ONLY: relay-sealed is capability-absent (no section 4.11 bound-key source). rtk-bridges tests/mail_bridge.rs, mirror.rs, approval.rs, start.rs; rtkd-core ops_d_bridge.rs. Worker with custodian: Slack only.",
+    "test_record": "MIRROR MODE ONLY: relay-sealed is capability-absent (no section 4.11 bound-key source). rtk-bridges tests/mail_bridge.rs, mirror.rs, approval.rs, start.rs; rtkd-core ops_d_bridge.rs. Worker with custodian: Slack notify only.",
     "at": 1791716760000
   },
   {
     "platform": "slack",
     "stage": "IngestMirror",
-    "test_record": "rtk-bridges tests/{mirror,inbound,identity,pair,start,approval,service}.rs; rtkd-core tests/bridge_workers.rs (BridgeServiceWorker mirror and burn via real custodian); Socket Mode read: rtk-custodian tests/platform.rs.",
+    "test_record": "rtk-bridges tests/{mirror,inbound,identity,pair,start,approval,service}.rs; worker mirror journey (rtkd-core tests/bridge_workers.rs) does not pass yet; Socket Mode read: rtk-custodian tests/platform.rs.",
     "at": 1791716820000
   }
 ]
