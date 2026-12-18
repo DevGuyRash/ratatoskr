@@ -39,6 +39,15 @@ impl Daemon {
         let binary = tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtkd", "rtkd"))
             .await
             .unwrap();
+        Self::start_binary(state, binary, failpoints).await
+    }
+
+    /// Start `binary`, an `rtkd` executable, such as a copy laid out as a distribution.
+    pub async fn start_binary(
+        state: tempfile::TempDir,
+        binary: std::path::PathBuf,
+        failpoints: Option<&str>,
+    ) -> Self {
         let (child, client, authorization, authorization_seed) =
             Self::launch(&binary, state.path(), failpoints);
         let mut fixture = Self {
