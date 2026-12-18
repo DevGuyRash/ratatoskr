@@ -3317,6 +3317,12 @@ async fn an_opted_in_custody_backup_restores_a_lost_custodian_without_partitione
         "{}",
         inventory.declared_destinations
     );
+    // §7.10: the space's disclosure ledger records the backup the user opted into.
+    assert!(
+        inventory.exported_objects.contains("1 backup"),
+        "the backup is in the disclosure ledger: {}",
+        inventory.exported_objects
+    );
     // The custodian is lost: its store, and with it its identity, is gone. The endpoint stays.
     drop(fixture.daemon.process.take());
     let custodian = fixture.daemon.state.path().join("custodian");

@@ -251,10 +251,15 @@ async fn backup(
             input.declaration,
         )
         .await?;
-    // The backup reaches the caller only after it is declared (§7.9): this device's plaintext
-    // declaration, in every space of a backed-up secret, now says its backups include
-    // custodian keys, and keeps every other destination and path it declared.
+    // The backup reaches the caller only after it is recorded and declared: every space of a
+    // backed-up secret journals the backup in its disclosure ledger before the exposure
+    // (§7.10), and this device's plaintext declaration there says its backups include
+    // custodian keys, keeping every other destination and path it declared (§7.9).
     let spaces: std::collections::BTreeSet<_> = included.iter().map(|(_, space)| *space).collect();
+    let digest = rtk_crypto::sha256(&rtk_codec::to_vec(&backup).map_err(domain)?);
+    for space in &spaces {
+        disclose_backup(&endpoint, *space, digest).await?;
+    }
     for space in spaces {
         let sdk = endpoint.endpoint();
         let current = sdk
@@ -304,6 +309,114 @@ async fn backup(
             secrets: included.into_iter().map(|(handle, _)| handle).collect(),
         },
     )
+}
+
+/// Journal a custody backup in `space`'s disclosure ledger (§7.10 "a backup the user opted
+/// into"), as the endpoint's own backup is: an effect whose permit writes the disclosure before
+/// it runs. Its call hands nothing anywhere; the caller receives the backup only after every
+/// space has recorded it.
+async fn disclose_backup(
+    endpoint: &crate::endpoint::EndpointRuntime,
+    space: rtk_types::SpaceId,
+    backup: [u8; 32],
+) -> Result<()> {
+    use rtk_sdk::{
+        CallResult, EffectOutcome, EffectPermit, EffectRunner, ExternalDeclaration,
+        ExternalResponse, ExternalSystem, LookupAnswer, RequestSpec,
+    };
+    struct Disclosed {
+        args: Vec<u8>,
+    }
+    impl ExternalSystem for Disclosed {
+        fn declaration(&self) -> ExternalDeclaration {
+            ExternalDeclaration {
+                durable_external_keys: true,
+                external_lookup: true,
+                external_retention: rtk_types::DurationMs::from_days(3650),
+                duplicate_tolerant: true,
+            }
+        }
+        fn target(&self) -> &str {
+            rtk_custodian::keys::BACKUP_DECLARATION
+        }
+        fn disclosure(&self) -> Option<rtk_sdk::Disclosure> {
+            Some(rtk_sdk::Disclosure {
+                object: rtk_proto::DisclosedObject::Space,
+                path: rtk_proto::DisclosurePath::Backup,
+                recipient_class: rtk_proto::RecipientClass::NamedSink,
+                host_operated: false,
+                expiry: None,
+            })
+        }
+        async fn call(&self, _: &EffectPermit, op: &str, args: &[u8]) -> CallResult {
+            if op == rtk_sdk::BACKUP_OPERATION && args == self.args {
+                CallResult::Done(ExternalResponse {
+                    status: None,
+                    body: Vec::new(),
+                })
+            } else {
+                CallResult::NotSent
+            }
+        }
+        async fn lookup(&self, _: &EffectPermit) -> LookupAnswer {
+            LookupAnswer::NotFound
+        }
+    }
+    let sdk = endpoint.endpoint();
+    let client = endpoint.sequencer().await?;
+    let thread = sdk.space_info(space).await.map_err(domain)?.main_thread;
+    let deadline = sdk
+        .now()
+        .saturating_add(rtk_types::DurationMs::from_mins(1));
+    let capability = sdk
+        .request_capability(
+            space,
+            rtk_sdk::BACKUP_OPERATION.into(),
+            deadline.saturating_since(sdk.now()),
+        )
+        .await
+        .map_err(|error| Error::refused(error.outcome(), "custody backup capability"))?;
+    // The journal binds the backup by its digest, never its contents.
+    let args =
+        rtk_codec::to_vec(&(rtk_custodian::keys::BACKUP_DECLARATION, backup)).map_err(domain)?;
+    let id = rtk_types::RequestId::from_bytes(random());
+    let (outbox, _) = sdk
+        .request_with_id(
+            RequestSpec {
+                space,
+                thread,
+                op: rtk_sdk::BACKUP_OPERATION.into(),
+                args: args.clone(),
+                capability,
+                deadline,
+                parent: None,
+                audience: rtk_proto::Audience::Principals([endpoint.principal()].into()),
+                wake: rtk_types::WakeLevel::None,
+                wake_targets: Default::default(),
+            },
+            id,
+        )
+        .await
+        .map_err(|error| Error::refused(error.outcome(), "custody backup request"))?;
+    client
+        .wait_accepted(outbox, std::time::Duration::from_secs(30))
+        .await
+        .map_err(|error| Error::refused(error.outcome(), "custody backup acceptance"))?;
+    let runner = EffectRunner::new(sdk.clone());
+    runner
+        .claim(&client, space, id, Generation(1))
+        .await
+        .map_err(|error| Error::refused(error.outcome(), "custody backup claim"))?;
+    match Box::pin(runner.run(&client, space, id, &Disclosed { args }))
+        .await
+        .map_err(|error| Error::refused(error.outcome(), "custody backup disclosure"))?
+    {
+        EffectOutcome::Done { .. } => Ok(()),
+        _ => Err(Error::refused(
+            Outcome::Failed,
+            "the custody backup's disclosure was not recorded",
+        )),
+    }
 }
 
 /// `secret.restore` (§7.9, §7.11 "Backups"): the sealed backup goes to the custodian, and the
