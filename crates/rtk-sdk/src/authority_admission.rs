@@ -366,19 +366,23 @@ pub(crate) fn after_item(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
         return Ok(());
     }
     let me = ctx.principal()?;
-    // One device of a principal vouches for it: the lowest in the roster.
+    let followed = admissions(ctx, space)?;
+    // One device of a principal vouches for it: the lowest in the roster among its devices
+    // whose own state is established, so a newly admitted device of the same principal does
+    // not silence the principal's established one.
     let roster = space::roster(ctx, space)?;
     if roster
         .iter()
         .filter(|member| member.principal == me)
         .map(|member| member.device)
+        .filter(|device| !followed.iter().any(|admission| admission.device == *device))
         .min()
         != Some(ctx.inner.device)
     {
         return Ok(());
     }
     let governance = last_governance(ctx, space)?;
-    for mut admission in admissions(ctx, space)? {
+    for mut admission in followed {
         if admission.own
             || !admission.present.contains(&me)
             || admission.vouches.contains_key(&me)
@@ -452,13 +456,6 @@ pub(crate) fn apply_vouch(
     }
     vouch.state.check(record.space)?;
     let digest = vouch.state.digest()?;
-    eprintln!(
-        "DBG vouch at {:?} from {:?} digest {:02x?} own {}",
-        ctx.inner.device,
-        sender,
-        &digest[..4],
-        admission.own
-    );
     admission.vouches.insert(sender, digest);
     if admission.own {
         ctx.tx.put(

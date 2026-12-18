@@ -839,8 +839,28 @@ pub async fn direct_space(pki: &Pki, a: &Member, a_client: &BrokerClient, b: &Me
     space
 }
 
-/// Admit `b` into `space` (created by `a`).
-pub async fn join(_pki: &Pki, a: &Member, a_client: &BrokerClient, b: &Member, space: SpaceId) {
+/// Admit `b` into `space` (created by `a`) and wait until the members present at its
+/// admission have agreed on the space's authority state for it.
+pub async fn join(pki: &Pki, a: &Member, a_client: &BrokerClient, b: &Member, space: SpaceId) {
+    join_unestablished(pki, a, a_client, b, space).await;
+    eventually(&b.endpoint, || async {
+        b.endpoint
+            .authority_established(space)
+            .await
+            .unwrap_or(false)
+    })
+    .await;
+}
+
+/// Admit `b` into `space` without waiting for its authority state: for a test in which a
+/// member present at the admission is offline or holds its sends, so no agreement can form yet.
+pub async fn join_unestablished(
+    _pki: &Pki,
+    a: &Member,
+    a_client: &BrokerClient,
+    b: &Member,
+    space: SpaceId,
+) {
     let invitation = a.endpoint.invite(space, b.principal).await.unwrap();
     let offer = match b.endpoint.consider_invitation(invitation).await.unwrap() {
         JoinDecision::Offer(offer) => *offer,
@@ -853,14 +873,11 @@ pub async fn join(_pki: &Pki, a: &Member, a_client: &BrokerClient, b: &Member, s
     let welcome = a.endpoint.welcome(pending).await.unwrap();
     b.endpoint.accept_welcome(welcome).await.unwrap();
     // The admission is complete when the newcomer holds the space's locator key, which the
-    // committer sends it right after the commit, and the members present at its admission have
-    // agreed on the space's authority state for it.
+    // committer sends it right after the commit. Its authority state is established separately,
+    // once the members present at its admission agree on it; a test that needs the newcomer's
+    // authority waits for that itself.
     eventually(&b.endpoint, || async {
         b.endpoint.create_space_locator(space).await.is_ok()
-            && b.endpoint
-                .authority_established(space)
-                .await
-                .unwrap_or(false)
     })
     .await;
 }

@@ -251,7 +251,7 @@ async fn a_commit_rolled_back_mid_merge_advances_the_epoch_exactly_once_on_retry
     let before = bob.endpoint.space_info(space).await.unwrap().epoch;
     let c = BrokerClient::start(carol.endpoint.clone(), broker.connector());
     c.connected(WAIT).await.unwrap();
-    join(&pki, &alice, &a, &carol, space).await;
+    common::join_unestablished(&pki, &alice, &a, &carol, space).await;
     let after = alice.endpoint.space_info(space).await.unwrap().epoch;
     assert_eq!(after, before + 1);
 
@@ -483,7 +483,7 @@ async fn a_failed_mls_write_merging_a_commit_does_not_contradict_the_space() {
     let before = bob.endpoint.space_info(space).await.unwrap().epoch;
     let c = BrokerClient::start(carol.endpoint.clone(), broker.connector());
     c.connected(WAIT).await.unwrap();
-    join(&pki, &alice, &a, &carol, space).await;
+    common::join_unestablished(&pki, &alice, &a, &carol, space).await;
 
     let items = items_after(&broker, space, cursor).await;
     let at = items
