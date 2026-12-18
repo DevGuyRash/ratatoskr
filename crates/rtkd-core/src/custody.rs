@@ -350,9 +350,12 @@ pub async fn run(context: RoleContext) -> Result<()> {
 
 /// The managed custodian body, declaring the `facts` of the installation that started it. A
 /// custodian holds a secret for an S2 use (a bridge's or notify sender's platform credential)
-/// only at SC-2 or better, which an installation under separate service identities earns when it
-/// brings the release evidence (PRD §17.5); the class is evaluated from the facts, never from
-/// the claim alone.
+/// only at SC-2 or better (PRD §7.11: S2 is never used at SC-3), which an installation under
+/// separate service identities earns (PRD §17.5 minimum-construction table; spec 14 §2.4 and
+/// T-D5, `rtk install --system`). A class is earned from a signed conformance statement whose
+/// constructions match a §17.5 row and pass the §21.2 harness, shown as `declared` without an
+/// attestation (PRD §7.11 decision on custodian classes), so the class is evaluated from the
+/// facts, never from the claim alone. `rtk up` declares [`user_install`] and earns SC-3.
 pub async fn run_declared(mut context: RoleContext, facts: Conformance) -> Result<()> {
     let state = context
         .state_directory
