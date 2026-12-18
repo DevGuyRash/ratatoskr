@@ -216,6 +216,45 @@ fn partitioned_transfer_exact_decrements_and_restore() {
     assert!(!b.backup_allowed());
 }
 #[test]
+fn invalid_recipient_and_nonadvancing_sequence_preserve_the_spend_register() {
+    let mut p = common::policy();
+    p.budget = BudgetPolicy {
+        carry: None,
+        mode: BudgetMode::Sequenced,
+        count: Some(3),
+        slices: vec![],
+    };
+    let mut register = SpendRegister::new(&p).unwrap();
+    let recipient = CustodianId([1; 32]);
+    register
+        .reserve(recipient, [1; 32], None, Seq(10), 1, true)
+        .unwrap();
+    let before = rtk_codec::to_vec(&register).unwrap();
+    for (who, seq, expected) in [
+        (
+            CustodianId([77; 32]),
+            11,
+            Outcome::SecretUseDenied { reason: None },
+        ),
+        (recipient, 10, Outcome::CasConflict),
+        (recipient, 9, Outcome::CasConflict),
+    ] {
+        assert_eq!(
+            register
+                .reserve(who, [2; 32], Some(Seq(10)), Seq(seq), 1, true)
+                .unwrap_err()
+                .outcome(),
+            expected
+        );
+        assert_eq!(rtk_codec::to_vec(&register).unwrap(), before);
+    }
+    register
+        .reserve(recipient, [2; 32], Some(Seq(10)), Seq(11), 2, true)
+        .unwrap();
+    assert_eq!(register.remaining(), 0);
+}
+
+#[test]
 fn sequenced_cas_last_slot_offline_and_duplicate_evidence() {
     let mut p = common::policy();
     p.budget = BudgetPolicy {

@@ -1,4 +1,4 @@
-//! HTTP/1.1 on a Unix socket. Each exchange owns and drives its hyper connection;
+//! HTTP/1.1 on a Unix socket or Windows named pipe. Each exchange owns and drives its hyper connection;
 //! there are no background tasks, automatic retries, redirects or TCP fallbacks.
 use crate::{
     ApiError, ErrorKind, Operation, OperationSpec, SseDecoder, SseEvent, StreamOperation,
@@ -20,12 +20,11 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use tokio::net::UnixStream;
 
-type Driver = Connection<TokioIo<UnixStream>, Full<Bytes>>;
+type Driver = Connection<TokioIo<rtk_ipc::LocalStream>, Full<Bytes>>;
 
 /// Reusable endpoint address and optional per-client credential. No `Debug`, `Display`
-/// or serialization is implemented. Each call gets a separate owned Unix connection.
+/// or serialization is implemented. Each call gets a separate owned local connection.
 pub struct LocalClient {
     socket: PathBuf,
     expected_server_uid: u32,
@@ -145,7 +144,7 @@ impl LocalClient {
         bytes: Vec<u8>,
         stream: bool,
     ) -> Result<(hyper::Response<Incoming>, Option<Driver>), ApiError> {
-        let socket = UnixStream::connect(&self.socket)
+        let socket = rtk_ipc::connect_stream(&self.socket)
             .await
             .map_err(|_| ApiError::new(ErrorKind::Connect))?;
         let peer = rtk_ipc::peer_credentials(&socket)

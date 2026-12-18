@@ -28,7 +28,7 @@ fn creation_accepts_bounded_clock_skew_but_never_extends_expiry() {
     let event = plan
         .disclosure_event(attempt(230), &effect_key(), &signer())
         .unwrap();
-    let ledger = ledger_from_event(event.clone());
+    let ledger = ledger_from_event(event.clone(), Some(plan.declaration().link));
     let expiry = plan.declaration().expiry;
     let frame = NewLink::new(
         plan.activate(&ledger, &effect_key(), NOW).unwrap(),
@@ -198,7 +198,7 @@ fn cross_process_requests_and_attestations_have_fixed_wire_vectors() {
     let event = plan
         .disclosure_event(attempt(81), &effect_key(), &signer())
         .unwrap();
-    let ledger = ledger_from_event(event.clone());
+    let ledger = ledger_from_event(event.clone(), Some(plan.declaration().link));
     let create = NewLink::new(
         plan.activate(&ledger, &effect_key(), NOW).unwrap(),
         None,

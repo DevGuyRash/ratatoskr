@@ -120,6 +120,9 @@ pub async fn refresh(
         if package.rotations.len() > 32 {
             return Err(Error::malformed("release rotations"));
         }
+        #[cfg(windows)]
+        rtk_ipc::ensure_secure_socket_dir(&state)?;
+        #[cfg(not(windows))]
         std::fs::create_dir_all(&state)?;
         let mut channel =
             rtk_kt::ReleaseChannel::open(state.join("release.db"), config.trust).map_err(domain)?;
@@ -161,14 +164,16 @@ pub async fn refresh(
             .unwrap_or_else(|| Path::new("."));
         let mut pending = tempfile::NamedTempFile::new_in(parent)?;
         use std::io::Write;
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
         pending.write_all(&package.artifact)?;
+        #[cfg(unix)]
         pending
             .as_file()
             .set_permissions(std::fs::Permissions::from_mode(0o755))?;
         pending.as_file().sync_all()?;
         pending.persist(&destination).map_err(|e| e.error)?;
-        std::fs::File::open(parent)?.sync_all()?;
+        rtk_crypto::private_fs::sync_directory(parent)?;
         Ok(package.update.artifact)
     })
     .map_err(domain)?

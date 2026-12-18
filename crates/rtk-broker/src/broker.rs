@@ -11,7 +11,7 @@ use rtk_env::Clock;
 use rtk_kt::{LogAppend, LookupIdentifier, OperatorStatement, SignedOperatorStatement};
 use rtk_proto::{BrokerId, Scope};
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
-use rtk_types::{CapabilityId, Discoverability, DurationMs, Timestamp};
+use rtk_types::{CapabilityId, DurationMs, Timestamp};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -28,7 +28,7 @@ use crate::push::{PushDispatcher, Registrations};
 use crate::router::{FrameService, Router};
 use crate::server::{Server, serve};
 use crate::session::Sessions;
-use crate::space::{Command, handle};
+use crate::space::Command;
 use crate::wire::{TrustAnchor, decode};
 
 /// Everything a broker is built from.
@@ -51,6 +51,7 @@ pub struct BrokerBuilder<P, J> {
     listen: SocketAddr,
     allowed_origins: Vec<String>,
     push: Arc<dyn PushDispatcher>,
+    member_network: Option<rtk_net::Network>,
     router: Router,
     state_dir: PathBuf,
     kt_origin: String,
@@ -58,6 +59,7 @@ pub struct BrokerBuilder<P, J> {
     postgres: bool,
     behind_proxy: bool,
     federation: Option<crate::federation::FederationSettings>,
+    enrollment: Option<Arc<dyn crate::DeviceCodeService>>,
     links: Option<Arc<dyn crate::router::LinkService>>,
     witnessed: Option<crate::journal::WitnessedHeads>,
     inclusion: Option<OperatorInclusion>,
@@ -122,6 +124,7 @@ where
             listen,
             allowed_origins: Vec::new(),
             push,
+            member_network: None,
             router: Router::default(),
             secret_revocations: None,
             state_dir,
@@ -130,11 +133,23 @@ where
             postgres: false,
             behind_proxy: false,
             federation: None,
+            enrollment: None,
             links: None,
             witnessed: None,
             inclusion: None,
             witnessing: None,
         }
+    }
+
+    /// Supply operator-pinned roots and network policy for §17.3 member transport.
+    pub fn member_network(mut self, network: rtk_net::Network) -> Self {
+        self.member_network = Some(network);
+        self
+    }
+
+    pub(crate) fn enrollment(mut self, service: Option<Arc<dyn crate::DeviceCodeService>>) -> Self {
+        self.enrollment = service;
+        self
     }
 
     /// Serve anonymous fetches through the same handlers as direct reads (§5, A4).
@@ -365,10 +380,11 @@ where
         let sessions = Arc::new(Sessions::new(self.limits.max_connections));
         let routes = self.router;
         #[cfg(feature = "gateway-links")]
-        let (routes, gateway) = {
+        let (routes, gateway, link_service) = {
             let mut routes = routes;
             let gateway = crate::gateway::register::<P, J>(&mut routes)?;
-            (routes, gateway)
+            let link_service = crate::links::register::<P, J>(&mut routes)?;
+            (routes, gateway, link_service)
         };
         let router = Arc::new(routes);
         let federation = match self.federation {
@@ -397,6 +413,7 @@ where
             None => None,
         };
         let shared = Arc::new(Shared {
+            enrollment: self.enrollment,
             secret_revocations: self.secret_revocations,
             journals,
             keys: Arc::new(self.keys),
@@ -408,6 +425,11 @@ where
             registry: crate::policy::registry(),
             directory: Directory::default(),
             push: self.push,
+            member_hooks: crate::member_hook::Service::new(
+                self.member_network,
+                self.limits,
+                &sessions,
+            )?,
             push_queue,
             push_registrations: Registrations::default(),
             limiter: RateLimiter::new(100_000),
@@ -436,7 +458,10 @@ where
             offer: crate::session::broker_offer(self.postgres, router.capabilities()),
         });
         #[cfg(feature = "gateway-links")]
-        gateway.attach(&shared)?;
+        {
+            gateway.attach(&shared)?;
+            link_service.attach(&shared)?;
+        }
         crate::witnessing::start(&shared);
         #[cfg(feature = "raft")]
         if let Err(error) = shared
@@ -460,7 +485,7 @@ where
             sessions.clone(),
         ));
         let push_rx = Arc::new(tokio::sync::Mutex::new(push_rx));
-        for _ in 0..PUSH_WORKERS {
+        for _ in 0..PUSH_WORKERS.get() {
             shared
                 .tracker
                 .spawn(push_worker(shared.clone(), push_rx.clone()));
@@ -476,9 +501,18 @@ where
                     }
                     for scope in renewer.leases.renew().await {
                         if let Scope::Space(space) = scope {
-                            handle(&renewer, space)
-                                .submit_wait(Command::LeaseLost)
-                                .await;
+                            let active = renewer
+                                .spaces
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get(&space)
+                                .cloned();
+                            if let Some(handle) = active {
+                                tokio::select! {
+                                    _ = handle.submit_wait(Command::LeaseLost) => {}
+                                    () = renewer.cancel.cancelled() => return,
+                                }
+                            }
                         }
                     }
                 }
@@ -505,10 +539,23 @@ where
             oblivious_gateways: self.oblivious_gateways,
             allowed_origins: self.allowed_origins,
             behind_proxy: self.behind_proxy,
+            // A broker with the ordinary link service built in serves `/l/<id>` itself unless
+            // the assembler supplied another service.
+            #[cfg(feature = "gateway-links")]
+            links: self.links.or_else(|| {
+                let service: Arc<dyn crate::router::LinkService> = link_service.clone();
+                Some(service)
+            }),
+            #[cfg(not(feature = "gateway-links"))]
             links: self.links,
             statement,
             inclusion,
         });
+        if shared.enrollment.is_some() {
+            shared
+                .tracker
+                .spawn(sessions.clone().watch_authority(shared.clone()));
+        }
         shared.tracker.spawn(serve(server, listener));
         let federation_addr = match peer_listener {
             Some((peer_listener, addr)) => {
@@ -529,7 +576,7 @@ where
 }
 
 /// Push workers: provider calls never run on a space actor or a connection task (§15.1).
-const PUSH_WORKERS: usize = 4;
+pub(crate) const PUSH_WORKERS: std::num::NonZeroUsize = std::num::NonZeroUsize::new(4).unwrap();
 /// Pings waiting for a worker.
 const PUSH_QUEUE: usize = 1_024;
 
@@ -568,11 +615,12 @@ where
     };
     for scope in scopes {
         if let Scope::Principal(principal) = scope {
-            if let Ok((Discoverability::Listed, Some(stored))) =
+            if let Ok((visibility, Some(stored))) =
                 crate::authority::principal_listing(shared, principal).await
             {
-                shared.directory.set(
+                shared.directory.project(
                     rtk_proto::CardSubject::Principal(principal),
+                    visibility,
                     Some(stored.card),
                 );
             }
@@ -582,12 +630,12 @@ where
         let Ok(Some(bytes)) = shared.journals.authority_state(scope, policy_key()).await else {
             continue;
         };
-        if let Ok(policy) = decode::<crate::policy::SpacePolicy>(&bytes)
-            && policy.visibility == Discoverability::Listed
-        {
-            shared
-                .directory
-                .set(rtk_proto::CardSubject::Space(space), policy.card);
+        if let Ok(policy) = decode::<crate::policy::SpacePolicy>(&bytes) {
+            shared.directory.project(
+                rtk_proto::CardSubject::Space(space),
+                policy.visibility,
+                policy.card,
+            );
         }
     }
 }
@@ -616,6 +664,8 @@ where
     pub fn authority(&self) -> crate::router::Authority {
         crate::context::authority(&self.shared)
     }
+    /// Catch up the signed audit log before reading. A collector interrupted by
+    /// shutdown returns target-unavailable and resumes on the next start.
     pub async fn audit_records(
         &self,
         scope: Scope,

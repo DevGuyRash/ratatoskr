@@ -93,6 +93,63 @@ impl CreateRequest {
     }
 }
 
+/// Create an L0 handle (§13.5): signed by the creating device, with no attempt to journal
+/// because a handle discloses nothing and its operation is the broker's own E1 transaction.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateHandle {
+    pub record: LinkRecord,
+    pub sealed_declaration: Vec<u8>,
+}
+impl Statement for CreateHandle {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.link.create-handle/1", KeyClass::Device)
+    }
+}
+impl NewLink {
+    pub fn into_handle_request(
+        self,
+        sealed_declaration: Vec<u8>,
+        signer: &SigningKey,
+    ) -> Result<Signed<CreateHandle>> {
+        Ok(Signed::sign(
+            CreateHandle {
+                record: self.0,
+                sealed_declaration,
+            },
+            signer,
+        )?)
+    }
+}
+impl CreateHandle {
+    /// The certificate is the broker's authenticated, current projection of the signing device.
+    pub fn verify(
+        signed: Signed<Self>,
+        certificate: &DeviceCertificate,
+        now: Timestamp,
+    ) -> Result<(NewLink, Vec<u8>)> {
+        let request = signed.verify(&certificate.device_key)?;
+        let d = &request.record.declaration;
+        if certificate.principal != d.creator
+            || certificate.device != d.device
+            || d.created_at > now.saturating_add(MAX_CLOCK_SKEW)
+            || d.expiry <= now
+            || request.sealed_declaration.is_empty()
+            || request.sealed_declaration.len() > 1024 * 1024
+            || d.level != LinkLevel::L0
+            || d.verb != crate::LinkVerb::View
+            || d.admission_key.is_none()
+            || d.ledger != handle_ledger(d.link)
+        {
+            return Err(Error::denied());
+        }
+        let expected = NewLink::construct(LedgeredLink(d.clone()), None, None)?;
+        if expected.0 != request.record {
+            return Err(Error::denied());
+        }
+        Ok((expected, signed.statement.sealed_declaration))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConsumeTicket {
     pub device: DeviceId,

@@ -265,9 +265,9 @@ fn member_host_parties(
     {
         let device: [u8; 16] = key
             .get(16..)
-            .ok_or(SdkError::from(Outcome::Malformed))?
+            .ok_or_else(|| crate::store::corrupt("label record key"))?
             .try_into()
-            .map_err(|_| SdkError::from(Outcome::Malformed))?;
+            .map_err(|_| crate::store::corrupt("label record key"))?;
         parties.insert(DeviceId::from_bytes(device), value);
     }
     parties.retain(|device, _| {
@@ -315,7 +315,7 @@ pub(crate) fn inputs(
     let mut roster = Vec::new();
     let planned = !ctx.tx.exists(crate::store::kind::SPACE, space.as_bytes())?;
     for certificate in certificates {
-        let class = crate::posture::current(ctx.tx, certificate.device, ctx.now)?
+        let class = crate::posture::current(ctx.tx, &ctx.inner.trust, certificate.device, ctx.now)?
             .map(|p| p.declaration.custodian);
         let admission = match ctx
             .tx
@@ -392,10 +392,7 @@ pub(crate) fn inputs(
             independent_witnesses: marks.kt_witnesses,
         },
         release_trust_independent: crate::conformance::release_verified(ctx.tx)?,
-        member_embedded_sequencer: ctx
-            .tx
-            .get("label-member-embedded", b"current")?
-            .unwrap_or(false),
+        member_embedded_sequencer: crate::operator_labels::embedded(ctx.tx)?,
         operator,
         violated_bounds: BTreeSet::new(),
     })
@@ -440,7 +437,7 @@ pub(crate) fn history(tx: &Tx<'_>, space: SpaceId) -> Result<LabelHistory> {
         )
         .optional()?;
     bytes
-        .map(|b| crate::store::decode(&b))
+        .map(|b| crate::store::stored("label history", &b))
         .transpose()
         .map(|h| h.unwrap_or_default())
 }
@@ -453,9 +450,9 @@ pub(crate) fn snapshot(ctx: &Ctx<'_>, space: SpaceId) -> Result<LabelStateSnapsh
         .map(|(key, value)| {
             let id: [u8; 16] = key
                 .get(16..)
-                .ok_or(SdkError::from(Outcome::Malformed))?
+                .ok_or_else(|| crate::store::corrupt("label record key"))?
                 .try_into()
-                .map_err(|_| SdkError::from(Outcome::Malformed))?;
+                .map_err(|_| crate::store::corrupt("label record key"))?;
             Ok((DeviceId::from_bytes(id), value))
         })
         .collect::<Result<_>>()?;
@@ -512,10 +509,16 @@ pub(crate) fn accept_snapshot(
         return Err(Outcome::Fenced.into());
     }
     for (seq, d) in &snapshot.declarations {
-        if crate::facts::principal_of(ctx.tx, d.statement.device) != Some(d.statement.member) {
+        let facts = crate::facts::load(ctx.tx, d.statement.member)?
+            .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
+        if facts
+            .entry(d.statement.device)
+            .map(|entry| entry.certificate.statement.principal)
+            != Some(d.statement.member)
+        {
             return Err(Outcome::PolicyDenied.into());
         }
-        let key = crate::evidence::historical_key(ctx, d.statement.device)?;
+        let key = crate::evidence::historical_signer_in(&facts, d.statement.device, d)?;
         d.verify(&key)?;
         if d.statement.space != space || *seq > record.cursor || d.statement.issued_at > ctx.now {
             return Err(Outcome::PolicyDenied.into());
@@ -573,7 +576,11 @@ pub(crate) fn accept_snapshot(
     for (device, provenance) in &snapshot.admissions {
         for signed in provenance.reattestations() {
             let attestation = &signed.statement;
-            signed.verify(&crate::evidence::historical_key(ctx, attestation.inviter)?)?;
+            signed.verify(&crate::evidence::historical_signer(
+                ctx,
+                attestation.inviter,
+                signed,
+            )?)?;
             if attestation.space != space
                 || attestation.device != *device
                 || !attestation.out_of_band_verified
@@ -685,7 +692,10 @@ fn events(tx: &Tx<'_>, space: SpaceId) -> Result<Vec<EvidenceEvent>> {
     let values = statement
         .query_map(params![space.as_bytes()], |r| r.get::<_, Vec<u8>>(0))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    values.iter().map(|b| crate::store::decode(b)).collect()
+    values
+        .iter()
+        .map(|b| crate::store::stored("exposure event", b))
+        .collect()
 }
 pub(crate) fn ledger(
     tx: &Tx<'_>,
@@ -693,10 +703,49 @@ pub(crate) fn ledger(
 ) -> Result<(rtk_labels::DisclosureLedger, LabelHistory)> {
     let mut history = history(tx, space)?;
     let mut ledger = rtk_labels::DisclosureLedger::new(space);
-    for (index, event) in events(tx, space)?.into_iter().enumerate() {
-        ledger
-            .replay(event, Seq(index as u64 + 1), &mut history)
-            .map_err(refused)?;
+    let events = events(tx, space)?;
+    // The links this endpoint made name the ledger entry of their disclosure and the time their
+    // serving ended; only a space with a link disclosure pays for reading them.
+    let linked = events.iter().any(|event| {
+        matches!(event, EvidenceEvent::Attempt(attempt)
+        if attempt.disclosure().is_some_and(|intent| {
+            matches!(intent.statement.path, rtk_proto::DisclosurePath::Link(_))
+        }))
+    });
+    let links = if linked {
+        crate::links::ledger_links(tx, space)?
+    } else {
+        Default::default()
+    };
+    for (index, event) in events.into_iter().enumerate() {
+        let position = Seq(index as u64 + 1);
+        let link = match &event {
+            EvidenceEvent::Attempt(attempt) => attempt
+                .disclosure()
+                .filter(|intent| {
+                    matches!(intent.statement.path, rtk_proto::DisclosurePath::Link(_))
+                })
+                .and_then(|intent| links.bindings.get(&intent.statement.ledger_id)),
+            _ => None,
+        };
+        match (event, link) {
+            (EvidenceEvent::Attempt(attempt), Some(link)) => ledger.replay_for_exported_object(
+                *attempt,
+                rtk_labels::ledger::ExportedObjectId::Link(*link),
+                position,
+                &mut history,
+            ),
+            (event, _) => ledger.replay(event, position, &mut history),
+        }
+        .map_err(refused)?;
+    }
+    for (link, at) in links.ended {
+        // A link whose disclosure this endpoint's ledger does not hold has nothing to revoke.
+        if let Err(error) =
+            ledger.revoke_exported_object(rtk_labels::ledger::ExportedObjectId::Link(link), at)
+        {
+            tracing::debug!(%link, outcome = %error.outcome(), "link revocation not applied to the ledger");
+        }
     }
     Ok((ledger, history))
 }
@@ -707,10 +756,12 @@ pub(crate) fn record_event(ctx: &Ctx<'_>, space: SpaceId, event: &EvidenceEvent)
             if a.disclosure()
                 .is_some_and(|d| book.entry(d.statement.ledger_id).is_some()) =>
         {
-            let intent = a.disclosure().ok_or(SdkError::from(Outcome::Malformed))?;
+            let intent = a
+                .disclosure()
+                .ok_or_else(|| crate::store::corrupt("label record key"))?;
             let old = book
                 .entry(intent.statement.ledger_id)
-                .ok_or(SdkError::from(Outcome::Malformed))?;
+                .ok_or_else(|| crate::store::corrupt("label record key"))?;
             return if old.intent() == &intent.statement && old.attempt() == &a.record().statement {
                 Ok(())
             } else {

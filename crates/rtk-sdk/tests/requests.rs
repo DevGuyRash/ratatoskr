@@ -40,7 +40,7 @@ async fn an_own_request_capability_cannot_add_rights_the_requester_does_not_hold
     assert_eq!(
         member
             .endpoint
-            .request_capability(space, "declassify".into(), DurationMs::from_mins(5))
+            .request_capability(space, "role:edit".into(), DurationMs::from_mins(5))
             .await
             .unwrap_err()
             .outcome(),
@@ -108,6 +108,7 @@ fn forged_result(
     };
     let body = SealedBody::new(
         Payload::Result(ResultPayload {
+            possible_duplicates: 0,
             request,
             status: ResultStatus::Completed,
             output: Vec::new(),

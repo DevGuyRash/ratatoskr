@@ -4,6 +4,9 @@
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
 #[cfg(target_os = "linux")]
+#[path = "support/custody_scale.rs"]
+mod custody_scale;
+#[cfg(target_os = "linux")]
 #[path = "support/secret.rs"]
 mod secret;
 mod support;
@@ -1883,10 +1886,8 @@ async fn bootstrap_boundary(boundary: &str) {
     use std::io::Write;
     let state = tempfile::tempdir().unwrap();
     let binary = support::binary("rtkd", "rtkd").await;
-    let mut command = Command::new("/bin/sh");
+    let mut command = rtk_testkit::crash_command(binary);
     command
-        .args(["-c", "ulimit -c 0; exec \"$0\" \"$@\""])
-        .arg(binary)
         .args(["run", "--state-dir"])
         .arg(state.path())
         .arg("--token-stdin")

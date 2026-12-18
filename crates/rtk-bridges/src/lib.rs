@@ -17,7 +17,7 @@ pub mod identity;
 pub mod inbound;
 pub mod ingest;
 pub mod mirror;
-pub mod notice;
+pub use rtk_links::notify as notice;
 pub mod outbound;
 pub mod platform;
 pub mod principal;
@@ -26,7 +26,7 @@ pub mod sender;
 pub mod service;
 pub mod start;
 pub mod store;
-#[cfg(all(unix, feature = "custodian-http"))]
+#[cfg(all(any(unix, windows), feature = "custodian-http"))]
 pub mod transport;
 #[cfg(feature = "voice")]
 pub mod voice;

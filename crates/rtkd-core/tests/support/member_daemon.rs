@@ -111,6 +111,7 @@ impl Daemon {
                 delegate: rtk_types::DelegateClass::D2,
                 basis: ClassBasis::Declared,
                 unavailable: vec![],
+                s2_guidance: None,
             },
             running,
             peers: vec![],

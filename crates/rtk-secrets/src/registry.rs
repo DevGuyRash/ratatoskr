@@ -567,6 +567,12 @@ impl LineageRegistry {
                 guarantee_available = false;
             }
         }
+        // Appendix G displays the active lineage last, regardless of opaque version IDs.
+        if let Some(current) = self.current.get(&slot).and_then(|id| self.versions.get(id))
+            && let Some(&index) = seen.get(&current.lineage)
+        {
+            terms[index..].rotate_left(1);
+        }
         Recovery {
             unevidenced_live_values: terms.len(),
             probability: terms.iter().map(|(_, p, _)| *p).sum::<f64>().min(1.0),

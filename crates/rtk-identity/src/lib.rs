@@ -36,6 +36,7 @@ mod external;
 mod fido_recovery;
 mod handles;
 mod join;
+mod journal;
 mod markings;
 mod openpgp;
 mod org;
@@ -53,23 +54,28 @@ pub use admission::{
     custodian_certificate_digest, pre_send_check, validate_add_commit,
 };
 pub use controller::{
-    ControllerEvaluation, ControllerKeyInfo, ControllerSetHistory, DeviceControllerVeto,
-    IdentityAuthorityVeto, PendingChange, RecoveryControllerVeto, StatementEvaluation,
-    StatementRisk, apply_controller_change, check_template_floor, controller_set_class,
-    default_org_managed_set, evaluate_controller_change, evaluate_high_risk_statement,
+    ControllerEvaluation, ControllerKeyInfo, ControllerSetHistory, DEVICE_CONTROLLER_VETO,
+    DeviceControllerVeto, IDENTITY_AUTHORITY_CONTROLLER_VETO, IdentityAuthorityVeto, PendingChange,
+    RECOVERY_CONTROLLER_VETO, RecoveryControllerVeto, StatementEvaluation, StatementRisk,
+    apply_controller_change, check_template_floor, controller_set_class, default_org_managed_set,
+    effective_without_window, evaluate_controller_change, evaluate_high_risk_statement,
     objection_window_end, require_human_separation, revert_suspect_range, statement_risk,
-    valid_controller_signature_count,
+    valid_controller_signature_count, valid_controller_signers,
 };
 pub use core::{
     DEVICE_SET_RECOVERY_KEY_ROTATION, DEVICE_SET_RECOVERY_REMOVAL, DEVICE_SET_REMOVAL, Device,
     DeviceSet, DeviceSetEntry, DeviceSetEntryKind, DeviceSetRecoveryRemoval, DeviceSetRemoval,
-    Principal, RECOVERY_SIGNER_KEY_ROTATION, RecoveryKeyRotation, verify_custodian_key_certificate,
-    verify_principal_credential,
+    JournalPoint, Principal, RECOVERY_SIGNER_KEY_ROTATION, RecoveryKeyRotation,
+    verify_custodian_key_certificate, verify_principal_credential,
 };
 pub use enrollment::{
-    DeviceLinkRequest, ENROLLMENT_PROOF, EnrollmentClaim, EnrollmentMode, EnrollmentProof,
-    EnrollmentTicket, EnrollmentTicketId, EnrollmentToken, HumanEnrollmentPlan, TicketIssuer,
-    prepare_human_enrollment, validate_device_link,
+    DEVICE_LINK_OFFER, DeviceLinkRequest, ENROLLMENT_PROOF, EnrollmentAuthentication,
+    EnrollmentClaim, EnrollmentMode, EnrollmentProof, EnrollmentTicket, EnrollmentTicketId,
+    EnrollmentToken, FIRST_DEVICE_AUTHENTICATION, FirstDeviceAuthentication, FirstDeviceCeremony,
+    HumanEnrollmentPlan, LinkApproval, LinkInvitation, LinkOffer, RecoveryAdmission,
+    RecoverySignerBinding, TICKET_CLAIM_CONTEXT, TICKET_GRANT_CONTEXT, TicketClaim, TicketGrant,
+    TicketIssuer, TicketPresentation, link_comparison, link_transcript, prepare_human_enrollment,
+    validate_device_link, verify_link_offer,
 };
 pub use error::{AdmissionCheck, IdentityError};
 pub use external::*;
@@ -80,6 +86,12 @@ pub use handles::{
     RECOVERY_ROLE_BINDING_AUTHORIZATION, RenameEvent, RenameInitiator, normalize_handle,
 };
 pub use join::{JoinState, VerifiedJoinConsent, WelcomeAuthorization, sign_join_consent};
+pub use journal::{
+    AnnouncementSigner, BindingRevocationRecord, DeviceSetChange, IdentityContext, IdentityEvent,
+    IdentityRecord, IdentityState, JournaledIdentity, RECOVERY_ANNOUNCEMENT_AUTHORITY,
+    RECOVERY_ANNOUNCEMENT_DEVICE, RecoveryAnnouncement, RecoveryRecord, RecoveryState,
+    RevocationState, StatementRecord, StatementState, replay_identity, replay_recoveries,
+};
 pub use markings::*;
 pub use openpgp::OpenPgpCert;
 pub use org::{
@@ -97,7 +109,7 @@ pub use recovery::{
 pub use rotation::{
     CustodianKeyRotation, DEVICE_KEY_ROTATION, DeviceKeyRotation, KeyRole, MaterialKind,
     RevocationEffects, RevocationRecord, RevocationTarget, StatementStatus, classify_statement,
-    require_role, revocation_effects, role_allowed, verify_openpgp_binding_evidence,
+    require_role, revocation_effects, role_allowed, rotation_text, verify_openpgp_binding_evidence,
 };
 pub use successor::*;
 pub use workspace::{WorkspaceIdentity, WorkspaceLoad, resolve_identity_path};
@@ -128,12 +140,15 @@ mod invariants {
             crate::core::DEVICE_SET_RECOVERY_KEY_ROTATION,
             crate::core::RECOVERY_SIGNER_KEY_ROTATION,
             crate::enrollment::ENROLLMENT_PROOF,
+            crate::enrollment::DEVICE_LINK_OFFER,
             crate::external::BINDING_REVOCATION,
             crate::external::DEVICE_BINDING_REVOCATION,
             crate::external::RECOVERY_BINDING_REVOCATION,
             crate::external::REIDENTIFIED_BINDING_REVOCATION,
             crate::external::BINDING_STATUS,
             crate::handles::IDENTITY_ATTESTATION,
+            crate::journal::RECOVERY_ANNOUNCEMENT_DEVICE,
+            crate::journal::RECOVERY_ANNOUNCEMENT_AUTHORITY,
             crate::handles::DEVICE_ROLE_BINDING_AUTHORIZATION,
             crate::handles::RECOVERY_ROLE_BINDING_AUTHORIZATION,
             crate::org::ORG_ROOT_ROTATION,

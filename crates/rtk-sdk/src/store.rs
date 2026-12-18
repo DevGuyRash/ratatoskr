@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use zeroize::Zeroizing;
 
-use crate::error::Result;
+use crate::error::{Result, SdkError};
 
 pub(crate) const RECORD_VERSION_KEY: &[u8] = b"sdk-record-version";
 pub(crate) const LABEL_INPUT_CACHE: &str = "label-input-cache";
@@ -49,6 +49,7 @@ const STORED: Limits = Limits {
 pub(crate) mod kind {
     pub const SINGLETON: &str = "singleton";
     pub const PEER: &str = "peer";
+    pub const DEVICE_PRINCIPAL: &str = "device-principal-cache";
     pub const ADMISSION: &str = "admission";
     pub const ADMISSION_DATA: &str = "admission-data";
     pub const SPACE: &str = "space";
@@ -90,13 +91,57 @@ pub(crate) mod kind {
     pub const REMINDER: &str = "reminder";
     pub const EQUIVOCATION: &str = "equivocation";
     pub const PROPOSAL: &str = "proposal";
-    /// Current controller set for the local principal, when it differs from the
-    /// credential's bootstrap set.
-    pub const CONTROLLER: &str = "controller";
-    /// Pending controller changes, keyed by their signed statement digest.
-    pub const CONTROLLER_PENDING: &str = "controller-pending";
-    /// Controller statements already applied at this endpoint.
-    pub const CONTROLLER_STATEMENT: &str = "controller-statement";
+    /// This principal's identity journal entries with their sequencer receipts, by
+    /// `principal ‖ position`.
+    pub const IDENTITY_JOURNAL: &str = "identity-journal";
+    /// Other principals' identity events received as broadcast notices or read from their
+    /// journals, by `principal ‖ position`.
+    pub const IDENTITY_NOTICE: &str = "identity-notice";
+    /// Statements whose local effect was applied, by digest, with the refusal if it failed.
+    pub const IDENTITY_EFFECT: &str = "identity-effect";
+    /// The spaces each of this principal's identity events reached from this device, by
+    /// `principal ‖ position ‖ space`.
+    pub const IDENTITY_DELIVERED: &str = "identity-delivered";
+    /// Changes this device made to its principal's device set, waiting to be journaled, in
+    /// order.
+    pub const DEVICE_SET_PENDING: &str = "device-set-pending";
+    /// How far this endpoint has read other principals' identity journals, as their org's
+    /// identity authority or as a member of their spaces, by principal.
+    pub const AUTHORITY_CURSOR: &str = "authority-cursor";
+    /// Live pinned org roots, by org.
+    pub const ORG_ROOT: &str = "org-root";
+    /// Installed external-key role bindings, by binding ID.
+    pub const BINDING: &str = "binding";
+    /// The installed external-key role bindings of other principals this endpoint is the org
+    /// identity authority of, by `principal ‖ binding ID`.
+    pub const PEER_BINDING: &str = "peer-binding";
+    /// Attestation evidence awaiting its `RoleBinding` statement, by statement digest.
+    pub const BINDING_EVIDENCE: &str = "binding-evidence";
+    /// Consent manifests replaced by controller statements, by replacement time.
+    pub const CONSENT_HISTORY: &str = "consent-history";
+    /// Suspect statements whose consent effect was reverted, by digest.
+    pub const SUSPECT_REVERTED: &str = "suspect-reverted";
+    /// Link invitations this device issued and has not completed, by invitation digest.
+    pub const LINK_INVITATION: &str = "link-invitation";
+    /// Link invitations this device answered with an offer, by invitation digest.
+    pub const LINK_ANSWERED: &str = "link-answered";
+    /// Completed link approvals, by the digest of the offer they answer.
+    pub const LINK_APPROVAL: &str = "link-approval";
+    /// Enrollment tickets this device issued, by ticket ID.
+    pub const ENROLLMENT_TICKET: &str = "enrollment-ticket";
+    /// Redeemed tickets: the digest of the claim that redeemed each and its approval.
+    pub const TICKET_REDEEMED: &str = "ticket-redeemed";
+    /// Enrollment tickets that re-issue a principal, by ticket ID: the principal and the
+    /// re-issuance its identity authority announced for it.
+    pub const REISSUE_TICKET: &str = "reissue-ticket";
+    /// Ticket presentations this device made and has not installed, by presentation digest.
+    pub const TICKET_PRESENTED: &str = "ticket-presented";
+    /// Certificates a recovery signer issued for this device, by principal, not yet installed.
+    pub const RECOVERY_REQUESTED: &str = "recovery-requested";
+    /// Recovery codes released to a native client, sealed to its key, by proposal.
+    pub const RECOVERY_HANDOFF: &str = "recovery-handoff";
+    /// Confirmed identity decisions whose sequencer steps have not completed, by proposal.
+    pub const IDENTITY_AUTHORIZED: &str = "identity-authorized";
     /// Revoked capability-token identifiers.
     pub const GRANT_REVOKED: &str = "grant-revoked";
     /// Metadata for capabilities issued through the governance surface.
@@ -162,6 +207,74 @@ pub(crate) fn decode<T: Serialize + DeserializeOwned>(bytes: &[u8]) -> Result<T>
     Ok(rtk_codec::from_slice_with_limits(bytes, STORED)?)
 }
 
+/// A record this endpoint stored that does not decode. The endpoint wrote the bytes itself, so
+/// this is a fault of its own storage (corrupt, or written by an incompatible version) and never
+/// a verdict about a message; a retry reads the same bytes. It is a [`StoreError`], which the
+/// receive path treats as the endpoint's own fault, where a [`SdkError::Codec`] from decoding
+/// wire input is an item refusal.
+pub(crate) fn undecodable(what: &str) -> SdkError {
+    SdkError::Store(StoreError::Invalid(format!(
+        "stored {what} does not decode"
+    )))
+}
+
+/// A record this endpoint kept that its storage no longer returns, with nothing recorded to say
+/// it was removed on purpose. Like [`undecodable`], a fault of its own storage and no verdict
+/// about a message.
+pub(crate) fn missing(what: &str) -> SdkError {
+    SdkError::Store(StoreError::Invalid(format!("stored {what} is missing")))
+}
+
+/// A record this endpoint kept that no longer passes the check it passed when the endpoint stored
+/// it (a commitment, a length, a key that must match another). Like [`undecodable`], a fault of
+/// its own storage and no verdict about a message or an authority: nothing received from another
+/// party is wrong, and a retry reads the same bytes.
+pub(crate) fn corrupt(what: &str) -> SdkError {
+    SdkError::Store(StoreError::Invalid(format!(
+        "stored {what} fails its integrity check"
+    )))
+}
+
+/// A record of this endpoint's own that the step in hand relies on, read back: `found`, or why it
+/// is not there. Storage that does not return what this endpoint kept has failed ([`missing`]),
+/// and says nothing about the message or the authority the step is deciding on. Only a record
+/// the endpoint made of removing it on purpose, which `erased` looks for, makes the absence the
+/// burn that [`Outcome::TargetBurned`] reports.
+///
+/// Every read of this endpoint's own persisted state that a step needs goes through this (or
+/// through [`Tx::require`], where nothing can have been erased), and not through `ok_or` with an
+/// outcome: an outcome built here would be recorded as the verdict it names, and be kept by the
+/// request or message it was reached for after the storage reads again.
+pub(crate) fn kept<T>(
+    found: Option<T>,
+    what: &str,
+    erased: impl FnOnce() -> Result<bool>,
+) -> Result<T> {
+    match found {
+        Some(value) => Ok(value),
+        None if erased()? => Err(SdkError::Outcome(Outcome::TargetBurned)),
+        None => Err(missing(what)),
+    }
+}
+
+/// The `N` bytes of a stored key or seed: a length it was not stored with is a fault of this
+/// endpoint's own storage ([`undecodable`]).
+pub(crate) fn exact<const N: usize>(bytes: &[u8], what: &str) -> Result<[u8; N]> {
+    bytes.try_into().map_err(|_| undecodable(what))
+}
+
+/// Decode the stored record of `kind`.
+pub(crate) fn stored<T: Serialize + DeserializeOwned>(kind: &str, bytes: &[u8]) -> Result<T> {
+    decode(bytes).map_err(|_| undecodable(&format!("{kind} record")))
+}
+
+/// The body of a message this endpoint keeps, in its history or its outbox. It decoded when the
+/// endpoint composed it or opened it, so bytes that no longer decode are a fault of the
+/// endpoint's own storage ([`undecodable`]), never a verdict about the message.
+pub(crate) fn stored_body(plaintext: &[u8]) -> Result<rtk_proto::SealedBody> {
+    rtk_proto::SealedBody::from_plaintext(plaintext).map_err(|_| undecodable("message body"))
+}
+
 /// The endpoint database.
 #[derive(Clone)]
 pub(crate) struct Db {
@@ -179,6 +292,7 @@ impl Db {
             tx.raw().execute_batch(SCHEMA)?;
             // Derived label inputs are disposable across builds; never migrate a cache layout.
             tx.delete_prefix(LABEL_INPUT_CACHE, &[])?;
+            tx.delete_prefix(kind::DEVICE_PRINCIPAL, &[])?;
             // PRD §4.2/§22.8: old signed/persisted layouts require an explicit migration.
             // Refuse before loading MLS or partially opening a legacy space collection.
             let version: Option<u32> = tx.get(kind::SINGLETON, RECORD_VERSION_KEY)?;
@@ -205,11 +319,17 @@ impl Db {
         // not that post-commit checkpoint against another independently opened handle.
         let _gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
         let mut failure = None;
-        let result = self.store.with_txn(|tx| match apply(&Tx { tx }) {
-            Ok(value) => Ok(value),
-            Err(error) => {
-                failure = Some(error);
-                Err(StoreError::Invalid("transaction rolled back".into()))
+        let result = self.store.with_txn(|tx| {
+            let lookup = record_lookup(tx);
+            match apply(&Tx {
+                tx,
+                lookup: &lookup,
+            }) {
+                Ok(value) => Ok(value),
+                Err(error) => {
+                    failure = Some(error);
+                    Err(StoreError::Invalid("transaction rolled back".into()))
+                }
             }
         });
         match (result, failure) {
@@ -223,6 +343,29 @@ impl Db {
 /// One live endpoint transaction.
 pub(crate) struct Tx<'a> {
     tx: &'a Transaction<'a>,
+    lookup: &'a RecordLookup<'a>,
+}
+
+type RecordLookup<'a> = dyn Fn(&str, &[u8]) -> rusqlite::Result<Option<Vec<u8>>> + 'a;
+
+// Keep the prepared statement inside its transaction. Prepare lazily because
+// setup creates the table inside the first transaction. Never cache row data.
+fn record_lookup(
+    tx: &Transaction<'_>,
+) -> impl Fn(&str, &[u8]) -> rusqlite::Result<Option<Vec<u8>>> {
+    let cached = std::cell::Cell::new(None);
+    move |kind, key| {
+        let mut statement = match cached.take() {
+            Some(statement) => statement,
+            None => tx.prepare("SELECT value FROM sdk_records WHERE kind=?1 AND key=?2")?,
+        };
+        let value = statement
+            .query_row(params![kind, key], |row| row.get(0))
+            .optional()?;
+        statement.clear_bindings();
+        cached.set(Some(statement));
+        Ok(value)
+    }
 }
 
 impl Tx<'_> {
@@ -236,15 +379,19 @@ impl Tx<'_> {
         kind: &str,
         key: &[u8],
     ) -> Result<Option<T>> {
-        let value: Option<Vec<u8>> = self
-            .tx
-            .query_row(
-                "SELECT value FROM sdk_records WHERE kind=?1 AND key=?2",
-                params![kind, key],
-                |row| row.get(0),
-            )
-            .optional()?;
-        value.map(|bytes| decode(&bytes)).transpose()
+        let value = (self.lookup)(kind, key)?;
+        value.map(|bytes| stored(kind, &bytes)).transpose()
+    }
+
+    /// The record of `kind` under `key` that a step of this endpoint relies on, where nothing it
+    /// recorded can have removed it: see [`kept`].
+    pub(crate) fn require<T: Serialize + DeserializeOwned>(
+        &self,
+        kind: &str,
+        key: &[u8],
+        what: &str,
+    ) -> Result<T> {
+        self.get(kind, key)?.ok_or_else(|| missing(what))
     }
 
     /// The secret column of the record of `kind` under `key`.
@@ -268,7 +415,7 @@ impl Tx<'_> {
         value: &T,
     ) -> Result<()> {
         let bytes = encode(value)?;
-        self.invalidate_label_inputs(kind, key, Some(&bytes))?;
+        self.invalidate_derived_inputs(kind, key, Some(&bytes))?;
         self.tx.execute(
             "INSERT INTO sdk_records(kind,key,value,secret) VALUES (?1,?2,?3,NULL)
              ON CONFLICT(kind,key) DO UPDATE SET value=excluded.value",
@@ -286,7 +433,7 @@ impl Tx<'_> {
         secret: Option<&[u8]>,
     ) -> Result<()> {
         let bytes = encode(value)?;
-        self.invalidate_label_inputs(kind, key, Some(&bytes))?;
+        self.invalidate_derived_inputs(kind, key, Some(&bytes))?;
         self.tx.execute(
             "INSERT INTO sdk_records(kind,key,value,secret) VALUES (?1,?2,?3,?4)
              ON CONFLICT(kind,key) DO UPDATE SET value=excluded.value, secret=excluded.secret",
@@ -318,7 +465,7 @@ impl Tx<'_> {
     }
 
     pub(crate) fn delete(&self, kind: &str, key: &[u8]) -> Result<()> {
-        self.invalidate_label_inputs(kind, key, None)?;
+        self.invalidate_derived_inputs(kind, key, None)?;
         self.tx.execute(
             "DELETE FROM sdk_records WHERE kind=?1 AND key=?2",
             params![kind, key],
@@ -328,7 +475,7 @@ impl Tx<'_> {
 
     /// Delete every record of `kind` whose key starts with `prefix`.
     pub(crate) fn delete_prefix(&self, kind: &str, prefix: &[u8]) -> Result<()> {
-        self.invalidate_label_inputs(kind, prefix, None)?;
+        self.invalidate_derived_inputs(kind, prefix, None)?;
         match upper_bound(prefix) {
             Some(upper) => self.tx.execute(
                 "DELETE FROM sdk_records WHERE kind=?1 AND key>=?2 AND key<?3",
@@ -345,11 +492,24 @@ impl Tx<'_> {
     /// PRD §3.5/§7.5: invalidate derived inputs in the same transaction as their evidence.
     /// Policy generation and roster epoch are checked by the cache reader. Evidence changes
     /// are rare, so invalidating all spaces avoids a second index of cross-space dependencies.
-    fn invalidate_label_inputs(&self, kind: &str, key: &[u8], value: Option<&[u8]>) -> Result<()> {
+    fn invalidate_derived_inputs(
+        &self,
+        kind: &str,
+        key: &[u8],
+        value: Option<&[u8]>,
+    ) -> Result<()> {
+        if kind == kind::PEER {
+            self.tx.execute(
+                "DELETE FROM sdk_records WHERE kind=?1 AND NOT EXISTS(
+                    SELECT 1 FROM sdk_records WHERE kind=?2 AND key=?3 AND value=?4)",
+                params![kind::DEVICE_PRINCIPAL, kind, key, value],
+            )?;
+        }
         let relevant = matches!(
             kind,
             kind::PEER
-                | kind::CONTROLLER
+                | kind::IDENTITY_JOURNAL
+                | kind::IDENTITY_EFFECT
                 | "member-posture"
                 | "egress-sequenced"
                 | "egress-org-attestation"
@@ -425,7 +585,7 @@ impl Tx<'_> {
         let mut out = Vec::new();
         for row in rows {
             let (key, value) = row?;
-            out.push((key, decode(&value)?));
+            out.push((key, stored(kind, &value)?));
         }
         Ok(out)
     }
@@ -451,7 +611,7 @@ impl Tx<'_> {
             ),
         }
         .optional()?;
-        row.map(|(key, value)| Ok((key, decode(&value)?)))
+        row.map(|(key, value)| Ok((key, stored(kind, &value)?)))
             .transpose()
     }
 
@@ -502,4 +662,69 @@ fn device_gate(key: [u8; 32]) -> Arc<Mutex<()>> {
     let gate = Arc::new(Mutex::new(()));
     gates.insert(key, Arc::downgrade(&gate));
     gate
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::receive::{item_error, permanent_fault};
+    use rtk_types::{HasOutcome, Outcome};
+
+    #[test]
+    fn repeated_reads_follow_writes_and_savepoint_rollback() {
+        let db = Db::new(EndpointStore::in_memory().unwrap(), [19; 32]).unwrap();
+        db.txn(|tx| {
+            let read = |kind, key| tx.get::<u64>(kind, key);
+            assert_eq!(read("first", b"a")?, None);
+            tx.put("first", b"a", &7_u64)?;
+            tx.put("first", b"b", &11_u64)?;
+            tx.put("second", b"a", &13_u64)?;
+            assert_eq!(read("first", b"a")?, Some(7));
+            assert_eq!(read("first", b"b")?, Some(11));
+            assert_eq!(read("second", b"a")?, Some(13));
+            tx.raw().execute_batch("SAVEPOINT edit")?;
+            tx.put("first", b"a", &17_u64)?;
+            assert_eq!(read("first", b"a")?, Some(17));
+            tx.raw().execute_batch("ROLLBACK TO edit; RELEASE edit")?;
+            assert_eq!(read("first", b"a")?, Some(7));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// A record this endpoint stored that does not decode is the endpoint's own fault, whichever
+    /// way it is read, and recurs on every read; the same bytes as wire input are the item's.
+    #[test]
+    fn a_stored_record_that_does_not_decode_is_this_endpoints_fault_and_wire_input_is_not() {
+        let db = Db::new(EndpointStore::in_memory().unwrap(), [7; 32]).unwrap();
+        db.txn(|tx| {
+            tx.raw().execute(
+                "INSERT INTO sdk_records(kind,key,value) VALUES (?1, x'01', x'ffff')",
+                [kind::ANDON],
+            )?;
+            let faults = [
+                tx.get::<(u64, bool)>(kind::ANDON, &[1]).map(drop),
+                tx.scan::<(u64, bool)>(kind::ANDON, &[]).map(drop),
+                tx.last::<(u64, bool)>(kind::ANDON, &[]).map(drop),
+            ];
+            for fault in faults {
+                let error = fault.unwrap_err();
+                assert!(!item_error(&error), "{error}");
+                assert!(permanent_fault(&error));
+                assert_eq!(error.outcome(), Outcome::Failed);
+            }
+            let wire = rtk_codec::from_slice::<(u64, bool)>(&[0xff, 0xff]);
+            let error = SdkError::from(wire.unwrap_err());
+            assert!(item_error(&error) && !permanent_fault(&error), "{error}");
+            // The same holds for the body of a message it keeps; delivered as wire input, that
+            // body is the item's.
+            let error = stored_body(&[0xff, 0xff]).unwrap_err();
+            assert!(!item_error(&error) && permanent_fault(&error), "{error}");
+            let error =
+                SdkError::from(rtk_proto::SealedBody::from_plaintext(&[0xff, 0xff]).unwrap_err());
+            assert!(item_error(&error), "{error}");
+            Ok(())
+        })
+        .unwrap();
+    }
 }

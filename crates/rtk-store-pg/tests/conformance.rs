@@ -88,10 +88,13 @@ async fn shared_primary_conformance() {
     };
     let db = cluster.create_database().await;
     let tls = support::TlsPools::configure(&mut cluster).await;
-    let store = PostgresPrimaryStore::from_pool(tls.pool(cluster.config(&db), 4))
+    // Each fenced transaction must make progress without a second checkout.
+    let store = PostgresPrimaryStore::from_pool(tls.pool(cluster.config(&db), 1))
         .await
         .unwrap();
-    common::primary(store).await;
+    tokio::time::timeout(std::time::Duration::from_secs(45), common::primary(store))
+        .await
+        .expect("the single primary connection can serve all transaction reads");
 }
 
 #[path = "../../rtk-store/tests/common/cas.rs"]

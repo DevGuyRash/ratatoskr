@@ -451,7 +451,7 @@ impl Dispatcher {
         executor: &Executor,
         host: &impl Host,
         mac: &impl MacAdapter,
-        rng: &mut dyn Rng,
+        rng: &mut (impl Rng + ?Sized),
     ) -> Result<Dispatch> {
         let now = self.clock.now();
         self.bind(job, registration)?;
@@ -742,7 +742,7 @@ impl Dispatcher {
         registration: &Registration,
         executor: &Executor,
         host: &impl Host,
-        rng: &mut dyn Rng,
+        mut rng: &mut (impl Rng + ?Sized),
     ) -> Result<Dispatch> {
         // Preserve the observed fact before any fallible sealing, signing or append. A retry
         // enters here, never the HTTP path, even if policy became unavailable after the send.
@@ -808,7 +808,7 @@ impl Dispatcher {
         job.pending_outcome = None;
         if job.machine.state() == OutboundState::Queued {
             job.machine
-                .schedule_retry(registration.retry_policy(), self.clock.now(), rng)?;
+                .schedule_retry(registration.retry_policy(), self.clock.now(), &mut rng)?;
         }
         job.expire(self.clock.now());
         self.save_job(job, host).await?;
@@ -1006,7 +1006,7 @@ impl Dispatcher {
         job: &mut DeliveryJob,
         registration: &Registration,
         host: &impl Host,
-        rng: &mut dyn Rng,
+        mut rng: &mut (impl Rng + ?Sized),
     ) -> Result<OutboundState> {
         self.bind(job, registration)?;
         let event = job
@@ -1031,7 +1031,7 @@ impl Dispatcher {
         }
         if job.machine.state() == OutboundState::Queued {
             job.machine
-                .schedule_retry(registration.retry_policy(), self.clock.now(), rng)?;
+                .schedule_retry(registration.retry_policy(), self.clock.now(), &mut rng)?;
         }
         self.save_job(job, host).await?;
         Ok(job.machine.state())

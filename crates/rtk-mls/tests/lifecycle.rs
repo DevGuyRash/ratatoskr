@@ -387,3 +387,86 @@ fn retiring_a_group_also_deletes_an_unsequenced_update() {
     let key: serde_json::Value = serde_json::from_slice(&keys[0]).unwrap();
     assert_eq!(key[2].as_str(), Some("local-state"));
 }
+
+/// §4.5: a device rotates the key of its own leaf. The commit is signed with its current key and
+/// installs its certificate naming the new key, admitted by the device itself; a certificate that
+/// changes anything else is refused. Members see the new key in the leaf, and from then on the
+/// device encrypts with the new key, not the old one.
+#[test]
+fn a_device_rotates_its_leaf_key_with_a_commit_its_current_key_signs() {
+    let mut w = World::new();
+    let mut alice = w.device(1);
+    let mut bob = w.device(2);
+    let next = DeviceSigner::generate(&mut rtk_crypto::SeededRng::from_u64(77)).unwrap();
+    let rotated = rtk_proto::DeviceCertificate {
+        device_key: next.verifying_key().unwrap(),
+        admitted_by: rtk_proto::Admitter::Device(alice.certificate.device),
+        ..alice.certificate.clone()
+    };
+    // The application authenticates the rotated certificate (the SDK: against the device set
+    // the rotation was applied to); every other certificate as before.
+    let saved = w.certificates.clone();
+    let recovery = w.recovery.verifying_key();
+    let accepted = rotated.clone();
+    w.verify = Box::new(move |cert| {
+        if *cert == accepted {
+            return Ok(());
+        }
+        let store = saved.borrow();
+        let signed = store.get(&cert.device).ok_or(Error::Credential)?;
+        if signed.statement != *cert {
+            return Err(Error::Credential);
+        }
+        signed.verify(&recovery).map_err(|_| Error::Credential)?;
+        Ok(())
+    });
+    let group = alice.create(&w, space(), GroupPolicy::default());
+    invite(&w, group, &mut alice, &mut bob);
+
+    let header = alice.header(space());
+    let tx = alice.store.transaction();
+    let p = Provider::new(&w.crypto, &mut alice.rng, &tx);
+    let widened = rtk_proto::DeviceCertificate {
+        client_class: rtk_types::ClientClass::HostTrusting,
+        ..rotated.clone()
+    };
+    assert_eq!(
+        group
+            .rotate_signer(&p, &alice.signer, &next, &widened, &header, &w.validation())
+            .err()
+            .unwrap()
+            .outcome(),
+        Error::Credential.outcome()
+    );
+    let commit = group
+        .rotate_signer(&p, &alice.signer, &next, &rotated, &header, &w.validation())
+        .unwrap();
+    group
+        .merge_pending(&p, &alice.signer, &[], &w.validation(), |_| Ok(()))
+        .unwrap();
+    tx.commit();
+    let summary = bob.process_commit(&w, group, &commit, &header, &[]);
+    assert_eq!(summary.updates, vec![rotated.clone()]);
+    let at_bob = bob.info(&w, group);
+    assert!(at_bob.members.contains(&rotated));
+    assert!(!at_bob.members.contains(&alice.certificate));
+
+    // The old key no longer acts in the group; the new one does.
+    let header = alice.header(space());
+    let tx = alice.store.transaction();
+    let p = Provider::new(&w.crypto, &mut alice.rng, &tx);
+    assert!(
+        group
+            .encrypt(&p, &alice.signer, &header, b"old key", &w.validation())
+            .is_err()
+    );
+    drop(tx);
+    alice.signer = next;
+    let (header, message) = alice.encrypt(&w, group, b"with the new key");
+    assert_eq!(
+        bob.decrypt(&w, group, &header, &message)
+            .plaintext
+            .as_slice(),
+        b"with the new key"
+    );
+}

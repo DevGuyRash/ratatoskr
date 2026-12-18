@@ -7,7 +7,7 @@ mod common;
 use common::{Member, WAIT};
 use rtk_policy::SpaceTemplate;
 use rtk_proto::PrincipalKind;
-use rtk_sdk::{Andon, AndonScope, BrokerClient, SpaceKind};
+use rtk_sdk::{AndonScope, BrokerClient, SpaceKind};
 use rtk_types::{HasOutcome, Outcome};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -23,6 +23,7 @@ async fn gate_facts_are_reported_as_found() {
         .await
         .unwrap();
     alice.endpoint.apply_feeds(pki.feeds(1)).await.unwrap();
+    let before = alice.endpoint.space_info(space).await.unwrap();
 
     // The creator of a group space holds no secret right there.
     let state = alice
@@ -36,6 +37,11 @@ async fn gate_facts_are_reported_as_found() {
         state.require().unwrap_err().outcome(),
         Outcome::PolicyDenied
     );
+
+    assert!(matches!(
+        alice.endpoint.secret_use_state(space, rtk_types::SecretHandleId::from_bytes([71; 16])).await,
+        Err(error) if error.outcome() == Outcome::PolicyDenied
+    ));
 
     // `spend` authorizes an operation whose registry entry needs a named approval.
     let state = alice
@@ -62,18 +68,19 @@ async fn gate_facts_are_reported_as_found() {
         .andon(
             space,
             AndonScope::Space,
-            Andon {
-                pause_dispatch: true,
-                stop_execution: false,
-            },
+            rtk_proto::AndonControl::PauseDispatch,
+            true,
         )
         .await
         .unwrap();
-    client.wait_accepted(control, WAIT).await.unwrap();
+    let accepted = client.wait_accepted(control, WAIT).await.unwrap();
     common::eventually(&alice.endpoint, || async {
         !alice.endpoint.andons(space).await.unwrap().is_empty()
     })
     .await;
+    let position = alice.endpoint.space_position(space).await.unwrap();
+    assert_eq!(position.main_thread, before.main_thread);
+    assert!(position.cursor > before.cursor && position.cursor >= accepted);
     alice.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
     let state = alice
         .endpoint

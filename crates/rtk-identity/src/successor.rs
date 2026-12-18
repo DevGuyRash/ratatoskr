@@ -135,7 +135,7 @@ impl SignedSuccessorAttestation {
                 signatures,
                 bindings,
                 now,
-                now,
+                now.into(),
                 head,
                 max_staleness,
                 verifier,

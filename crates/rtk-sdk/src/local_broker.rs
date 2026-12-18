@@ -19,6 +19,9 @@ fn io(error: std::io::Error) -> SdkError {
 
 /// Load the broker's durable identity before opening the endpoint's trust configuration.
 pub fn key(directory: &Path) -> Result<VerifyingKey> {
+    #[cfg(windows)]
+    rtk_crypto::private_fs::directory(directory).map_err(io)?;
+    #[cfg(not(windows))]
     std::fs::create_dir_all(directory).map_err(io)?;
     Ok(
         rtk_broker::BrokerKeys::load_or_create(directory, "rtk.broker.kt")
@@ -78,6 +81,31 @@ pub fn prepare(directory: &Path, anchor: TrustAnchor, port: u16) -> Result<()> {
 /// Record the local enrollment in the broker's real KT store before its serving process
 /// starts. This uses the broker's authority API, including its ordinary startup/restore checks.
 pub async fn provision_identity(directory: &Path, identity: &crate::Identity) -> Result<()> {
+    provision(directory, identity, Vec::new()).await
+}
+
+/// Preserve the authority's confirmation for agents approved by an external device (§4.2).
+pub async fn provision_endpoint(directory: &Path, endpoint: &crate::Endpoint) -> Result<()> {
+    let identity = endpoint.identity().await?;
+    let certificate = &identity.certificate.statement;
+    let mut attributes = Vec::new();
+    if matches!(certificate.admitted_by, rtk_proto::Admitter::Device(id) if id != certificate.device)
+    {
+        let facts = endpoint.identity_facts(certificate.principal).await?;
+        if let Some(proof) = facts.sponsored_admission() {
+            attributes.push(rtk_kt::KtAttribute::SponsoredAdmission(Box::new(
+                proof.clone(),
+            )));
+        }
+    }
+    provision(directory, &identity, attributes).await
+}
+
+async fn provision(
+    directory: &Path,
+    identity: &crate::Identity,
+    attributes: Vec<rtk_kt::KtAttribute>,
+) -> Result<()> {
     // Bootstrap is not an identity-authority update. In particular, restarting an endpoint
     // must not replace a device set that may have acquired other devices or revocations.
     let enrollment = directory.join("enrollment.rce");
@@ -110,7 +138,7 @@ pub async fn provision_identity(directory: &Path, identity: &crate::Identity) ->
                 custodian_keys: vec![],
                 credentials: vec![identity.credential.statement.clone()],
                 controller_set: identity.credential.statement.controller_set.clone(),
-                attributes: vec![],
+                attributes,
             },
             clock.now(),
         )
@@ -162,14 +190,7 @@ pub async fn listen(
 
 fn private_write(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path).map_err(io)?;
+    let mut file = rtk_crypto::private_fs::create(path).map_err(io)?;
     file.write_all(bytes).map_err(io)?;
     file.sync_all().map_err(io)
 }
@@ -250,6 +271,11 @@ pub(crate) fn initial_policy(
     record: &crate::space::SpaceRecord,
 ) -> Result<rtk_broker::SpacePolicy> {
     let mut policy = rtk_broker::SpacePolicy::new_private(record.policy.creator);
+    if record.policy.policy.community_reporting {
+        for role in policy.roles.values_mut() {
+            role.extend(crate::space::rights(&["report"]));
+        }
+    }
     if record.policy.kind == crate::SpaceKind::Solo {
         // §6.11 permits the principal's own sealed secrets in note-to-self. Native request
         // revalidation intersects broker rights as well as the stricter MLS policy.
@@ -259,32 +285,14 @@ pub(crate) fn initial_policy(
             .ok_or(Outcome::PolicyDenied)?
             .extend(crate::space::rights(&["secret:create", "secret:use"]));
     }
-    policy.lock = match record.group.membership.clone() {
-        rtk_mls::MembershipLock::Unlocked => rtk_identity::MembershipLock::None,
-        rtk_mls::MembershipLock::Solo(principal) => rtk_identity::MembershipLock::Solo(principal),
-        rtk_mls::MembershipLock::Pair(first, second) => {
-            rtk_identity::MembershipLock::Pair { first, second }
-        }
-        rtk_mls::MembershipLock::BridgedPair {
-            bridge,
-            linked_principal: Some(linked),
-            counterpart,
-            ..
-        } => rtk_identity::MembershipLock::BridgedPair {
-            parties: [bridge, linked, counterpart].into(),
-        },
-        // A platform-only user has no principal and no leaf: the bridge and the counterpart
-        // are the only admissible principals (PRD §6.11).
-        rtk_mls::MembershipLock::BridgedPair {
-            bridge,
-            linked_principal: None,
-            counterpart,
-            ..
-        } => rtk_identity::MembershipLock::UnlinkedBridgedPair {
-            bridge,
-            counterpart,
-        },
-    };
+    // The creator may disclose links of its space (§13.5, §13.10): native request revalidation
+    // intersects these broker rights with the stricter MLS policy.
+    policy
+        .roles
+        .get_mut("owner")
+        .ok_or(Outcome::PolicyDenied)?
+        .extend(crate::space::rights(&crate::space::LINK_RIGHTS));
+    policy.lock = crate::space::admission_lock(&record.group);
     // The floor right `bridge:attach` (PRD §17.6) is delegated on its own. The broker's authority
     // journal enforces the named right, so each holder carries it as a role of its own and
     // needs no administration to attach.
@@ -308,7 +316,12 @@ pub(crate) fn initial_policy(
                 .insert("bridge-attacher".into());
         }
     }
-    policy.visibility = record.policy.policy.discoverability;
+    // The initial notice precedes the first sealed admission-key distribution.
+    // Publish a Listed card only after the current holders share its key (§13.9).
+    if record.policy.policy.discoverability != rtk_types::Discoverability::Private {
+        policy.visibility = rtk_types::Discoverability::Unlisted;
+        policy.join_mode = record.policy.policy.join_mode;
+    }
     policy.confidentiality = record.policy.policy.confidentiality;
     policy.generation = record.policy.generation;
     Ok(policy)

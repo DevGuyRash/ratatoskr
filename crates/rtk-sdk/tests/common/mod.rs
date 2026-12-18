@@ -475,7 +475,7 @@ impl Member {
         )
         .await
     }
-    async fn enroll_mode(
+    pub(crate) async fn enroll_mode(
         pki: &Pki,
         seed: u64,
         kind: PrincipalKind,
@@ -562,6 +562,7 @@ impl Member {
             recovery_changes: Vec::new(),
             kt: vec![pki.kt(endpoint.identity().await.unwrap().certificate.statement)],
             removals: Vec::new(),
+            rotations: Vec::new(),
         };
         endpoint.record_principal(facts.clone()).await.unwrap();
         pki.install_posture(&endpoint).await;
@@ -994,6 +995,25 @@ pub fn port_of(url: &str) -> u16 {
     authority.rsplit(':').next().unwrap().parse().unwrap()
 }
 
+// API response completion can precede the final task dropping its executor. Wait for the
+// observable ownership condition, then join the test-owned transport driver.
+pub async fn close_broker_client(mut client: Arc<BrokerClient>) {
+    tokio::time::timeout(WAIT, async move {
+        loop {
+            match Arc::try_unwrap(client) {
+                Ok(client) => {
+                    client.close().await;
+                    return;
+                }
+                Err(held) => client = held,
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("API tasks must release the broker client before teardown completes");
+}
+
 /// Wait until `predicate` holds for `endpoint`, re-checking on every change.
 pub async fn eventually<F, Fut>(endpoint: &Endpoint, mut predicate: F)
 where
@@ -1011,4 +1031,29 @@ where
     })
     .await
     .expect("condition reached");
+}
+
+/// Verify and collect pending outbound submissions from a history-free bundle (§5.1).
+pub async fn exported_messages(
+    sender: &Member,
+    space: rtk_types::SpaceId,
+) -> Vec<rtk_proto::SendMessage> {
+    let files = sender
+        .endpoint
+        .export_bundle(space, rtk_types::Seq(u64::MAX), 4 * 1024 * 1024, 128)
+        .await
+        .unwrap();
+    let mut exported = Vec::new();
+    for file in files {
+        let bundle = rtk_proto::UnverifiedBundle::decode(&file)
+            .unwrap()
+            .verify(&sender.endpoint.device_key())
+            .unwrap();
+        for item in bundle.items() {
+            if let rtk_proto::BundleItem::SignedOutbound(send) = item {
+                exported.push(send.statement.clone());
+            }
+        }
+    }
+    exported
 }

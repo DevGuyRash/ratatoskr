@@ -1,6 +1,9 @@
 //! Recipient-owned registration assembly (§17.6, §25 E3).
 use super::*;
 
+#[cfg(all(feature = "opaque", feature = "notify"))]
+pub(crate) use enabled::saved_preferences;
+
 /// Whether `platform`'s ingest and mirror stage has its recorded evidence (PRD §25 E3).
 #[cfg(feature = "notify")]
 pub(super) fn bridge_milestone_present(platform: rtk_bridges::Platform) -> bool {
@@ -30,12 +33,9 @@ pub(super) async fn dispatch(
     request: Request,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
-    if operation != request.operation() {
-        return Err(Error::malformed("notify operation mismatch"));
-    }
     #[cfg(not(feature = "notify"))]
     {
-        let _ = context;
+        let _ = (context, request);
         crate::api::reported(
             operation,
             Outcome::CapabilityAbsent,
@@ -98,9 +98,7 @@ pub(crate) fn milestones() -> Result<rtk_bridges::platform::Milestones> {
 pub(crate) mod enabled {
     use super::*;
     use rtk_api::dto::{NotifyAddRequest, NotifyView, PageRequest, Platform};
-    use rtk_bridges::registration::{
-        Config, Mode, NotifyJournal, Registration, RegistrationChecks,
-    };
+    use rtk_bridges::registration::{Config, Mode, Registration, RegistrationChecks};
     use rtk_bridges::store::BridgeStore;
     use rtk_env::Clock;
     use rtk_types::{Generation, PrincipalId, RegistrationId};
@@ -125,8 +123,8 @@ pub(crate) mod enabled {
             Platform::Telegram => rtk_bridges::Platform::Telegram,
         }
     }
-    pub(crate) async fn records(context: &DispatchContext) -> Result<Vec<Record>> {
-        match tokio::fs::read(context.state_dir.join("notify/index.rce")).await {
+    pub(crate) async fn records(state: &std::path::Path) -> Result<Vec<Record>> {
+        match tokio::fs::read(state.join("notify/index.rce")).await {
             Ok(bytes) => {
                 rtk_codec::from_slice(&bytes).map_err(|_| Error::malformed("notify index"))
             }
@@ -134,6 +132,44 @@ pub(crate) mod enabled {
             Err(error) => Err(error.into()),
         }
     }
+    /// Local opt-ins only. Live removal and delivery status still require the sequencer.
+    #[cfg(feature = "opaque")]
+    pub(crate) async fn saved_preferences(
+        state: &std::path::Path,
+        bridge: crate::process::BridgePlatform,
+        owner: PrincipalId,
+        registration: RegistrationId,
+    ) -> Result<crate::roles::AuthorityResponse> {
+        use crate::process::BridgePlatform as B;
+        let requested = match bridge {
+            B::Email => Platform::Email,
+            B::Slack => Platform::Slack,
+            B::Github => Platform::Github,
+            B::Discord => Platform::Discord,
+            B::Sms => Platform::Sms,
+            B::Teams => Platform::Teams,
+            B::Voice => Platform::Voice,
+        };
+        let view = records(state)
+            .await?
+            .into_iter()
+            .find(|record| {
+                record.owner == owner
+                    && !record.removed
+                    && record.view.registration == registration
+                    && record.view.platform == requested
+            })
+            .ok_or_else(|| Error::refused(Outcome::NotFound, "notify registration"))?
+            .view;
+        Ok(crate::roles::AuthorityResponse::NotificationPreferences {
+            registration,
+            mentions: view.mentions,
+            replies: view.replies,
+            sender_alias: view.sender_alias,
+            cadence: view.cadence,
+        })
+    }
+
     pub(super) async fn delivery(
         context: &DispatchContext,
         view: &NotifyView,
@@ -165,41 +201,91 @@ pub(crate) mod enabled {
         id: RegistrationId,
     ) -> Result<(NotifyView, bool)> {
         let runtime = context.endpoint()?;
-        let record = records(context)
+        let record = records(&context.state_dir)
             .await?
             .into_iter()
             .find(|record| record.owner == runtime.principal() && record.view.registration == id)
             .ok_or_else(|| Error::refused(Outcome::NotFound, "notify registration"))?;
-        let mut removed = record.removed;
         let client = runtime.sequencer().await?;
-        for destination in &record.view.destinations {
-            let status: rtk_broker::wire::NotifyStatus = client
-                .request(
-                    &rtk_broker::wire::NotifyGet {
-                        space: destination.space,
-                        registration: id,
-                    },
-                    std::time::Duration::from_secs(30),
-                )
-                .await
-                .map_err(domain)?;
-            removed |= status.removed;
-        }
+        let removed = is_removed(&client, &record).await?;
         Ok((record.view, removed))
     }
+
+    async fn removed_in_space(
+        client: &rtk_sdk::BrokerClient,
+        space: rtk_types::SpaceId,
+        registration: RegistrationId,
+    ) -> Result<bool> {
+        let status: rtk_broker::wire::NotifyStatus = client
+            .request(
+                &rtk_broker::wire::NotifyGet {
+                    space,
+                    registration,
+                },
+                std::time::Duration::from_secs(30),
+            )
+            .await
+            .map_err(domain)?;
+        Ok(status.removed)
+    }
+
+    async fn is_removed(client: &rtk_sdk::BrokerClient, record: &Record) -> Result<bool> {
+        if record.removed {
+            return Ok(true);
+        }
+        for destination in &record.view.destinations {
+            if removed_in_space(client, destination.space, record.view.registration).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    // Inventory IDs describe the disclosure, not a particular delivery schedule.
+    async fn still_declared(
+        records: &[Record],
+        registration: &Registration,
+        store: &BridgeStore,
+        client: &rtk_sdk::BrokerClient,
+        now: rtk_types::Timestamp,
+    ) -> Result<bool> {
+        let config = registration.config();
+        let id = registration.destination().map_err(domain)?.id;
+        for other in records.iter().filter(|entry| {
+            !entry.removed
+                && entry.owner == config.registrant
+                && entry.view.registration != config.id
+                && entry
+                    .view
+                    .destinations
+                    .iter()
+                    .any(|d| d.space == config.space)
+        }) {
+            let candidate = Registration::open(store.clone(), other.view.registration)
+                .await
+                .map_err(domain)?;
+            if candidate.config().device == config.device
+                && candidate.config().expires > now
+                && candidate.destination().map_err(domain)?.id == id
+                && !removed_in_space(client, config.space, other.view.registration).await?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     async fn save(context: &DispatchContext, records: &[Record]) -> Result<()> {
         let directory = context.state_dir.join("notify");
         rtk_ipc::ensure_secure_socket_dir(&directory)?;
         let bytes = rtk_codec::to_vec(records).map_err(|_| Error::malformed("notify index"))?;
         use tokio::io::AsyncWriteExt;
         let temporary = directory.join("index.partial");
-        let mut file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(&temporary)
-            .await?;
+        let mut options = tokio::fs::OpenOptions::new();
+        options.create(true).truncate(true).write(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(&temporary).await?;
         file.write_all(&bytes).await?;
         file.sync_all().await?;
         tokio::fs::rename(temporary, directory.join("index.rce")).await?;
@@ -227,6 +313,94 @@ pub(crate) mod enabled {
         ))
     }
 
+    struct Journal<'a> {
+        endpoint: &'a rtk_sdk::Endpoint,
+        client: &'a rtk_sdk::BrokerClient,
+        space: rtk_types::SpaceId,
+        registration: RegistrationId,
+        removal: std::sync::OnceLock<rtk_broker::wire::NotifyRemoved>,
+    }
+    impl rtk_webhooks::registration::RegistrationJournal for Journal<'_> {
+        async fn declare(
+            &self,
+            declaration: &rtk_proto::ControlPayload,
+        ) -> rtk_webhooks::Result<()> {
+            let convert = |error: rtk_sdk::SdkError| {
+                rtk_webhooks::Error::new(error.outcome(), "notify publication")
+            };
+            let _: rtk_broker::wire::AuthorityAck = self
+                .client
+                .request(
+                    &rtk_broker::wire::NotifyDeclare {
+                        space: self.space,
+                        registration: self.registration,
+                    },
+                    std::time::Duration::from_secs(30),
+                )
+                .await
+                .map_err(convert)?;
+            let publisher = rtk_bridges::registration::EndpointPublisher {
+                endpoint: self.endpoint,
+                client: self.client,
+            };
+            use rtk_broker::registration::DeclarationPublisher;
+            publisher
+                .publish(self.space, declaration)
+                .await
+                .map_err(|error| rtk_webhooks::Error::new(error.outcome(), "notify declaration"))?;
+            let rtk_proto::ControlPayload::Domain { body, .. } = declaration else {
+                return Err(rtk_webhooks::Error::new(
+                    Outcome::Malformed,
+                    "notify declaration",
+                ));
+            };
+            let declaration: rtk_bridges::registration::Declaration = rtk_codec::from_slice(body)
+                .map_err(|_| {
+                rtk_webhooks::Error::new(Outcome::Malformed, "notify declaration")
+            })?;
+            let id = self
+                .endpoint
+                .publish_notify_destination(self.space, declaration.destination, false)
+                .await
+                .map_err(convert)?;
+            self.client
+                .wait_accepted(id, std::time::Duration::from_secs(30))
+                .await
+                .map_err(convert)?;
+            Ok(())
+        }
+        async fn remove(&self, event: &rtk_proto::AuthorityEvent) -> rtk_webhooks::Result<()> {
+            if event
+                != &(rtk_proto::AuthorityEvent::RegistrationRemoved {
+                    space: self.space,
+                    registration: self.registration,
+                    kind: rtk_proto::RegistrationKind::Notify,
+                })
+            {
+                return Err(rtk_webhooks::Error::new(
+                    Outcome::PolicyDenied,
+                    "notify removal binding",
+                ));
+            }
+            let committed = self
+                .client
+                .request(
+                    &rtk_broker::wire::NotifyRemove {
+                        space: self.space,
+                        registration: self.registration,
+                    },
+                    std::time::Duration::from_secs(30),
+                )
+                .await
+                .map_err(|error| {
+                    rtk_webhooks::Error::new(error.outcome(), "notify removal journal")
+                })?;
+            self.removal.set(committed).map_err(|_| {
+                rtk_webhooks::Error::new(Outcome::CasConflict, "duplicate notify acknowledgement")
+            })
+        }
+    }
+
     pub(super) async fn dispatch(
         operation: OperationId,
         request: Request,
@@ -249,28 +423,45 @@ pub(crate) mod enabled {
             }
             Request::NotifyList(page) => list(operation, page, &context, owner, &runtime).await,
             Request::NotifyRemove(input) => {
-                let mut records = records(&context).await?;
-                let record = records
-                    .iter_mut()
-                    .find(|record| {
+                let mut records = records(&context.state_dir).await?;
+                let index = records
+                    .iter()
+                    .position(|record| {
                         record.view.registration == input.registration && record.owner == owner
                     })
                     .ok_or_else(|| Error::refused(Outcome::NotFound, "notify registration"))?;
+                let record = &records[index];
                 let client = runtime.sequencer().await?;
+                let mut committed = None;
                 for destination in &record.view.destinations {
-                    let registration =
-                        Registration::open(store(&context, destination.space)?, input.registration)
-                            .await
-                            .map_err(domain)?;
-                    registration
-                        .remove(&NotifyJournal {
-                            endpoint,
-                            client: &client,
-                            space: destination.space,
-                            registration: input.registration,
-                        })
+                    let space_store = store(&context, destination.space)?;
+                    let registration = Registration::open(space_store.clone(), input.registration)
                         .await
                         .map_err(domain)?;
+                    let journal = Journal {
+                        endpoint,
+                        client: &client,
+                        space: destination.space,
+                        registration: input.registration,
+                        removal: Default::default(),
+                    };
+                    registration.remove(&journal).await.map_err(domain)?;
+                    // The journal already received the committed head under the registration lock.
+                    committed = journal.removal.into_inner();
+                    if record.removed {
+                        continue;
+                    }
+                    if still_declared(
+                        &records,
+                        &registration,
+                        &space_store,
+                        &client,
+                        endpoint.now(),
+                    )
+                    .await?
+                    {
+                        continue;
+                    }
                     let id = endpoint
                         .publish_notify_destination(
                             destination.space,
@@ -284,22 +475,8 @@ pub(crate) mod enabled {
                         .await
                         .map_err(domain)?;
                 }
-                record.removed = true;
-                let last = record
-                    .view
-                    .destinations
-                    .last()
-                    .ok_or_else(|| Error::malformed("notify destinations"))?;
-                let committed: rtk_broker::wire::NotifyRemoved = client
-                    .request(
-                        &rtk_broker::wire::NotifyRemove {
-                            space: last.space,
-                            registration: input.registration,
-                        },
-                        std::time::Duration::from_secs(30),
-                    )
-                    .await
-                    .map_err(domain)?;
+                let committed = committed.ok_or_else(|| Error::malformed("notify destinations"))?;
+                records[index].removed = true;
                 save(&context, &records).await?;
                 context
                     .changes
@@ -354,7 +531,7 @@ pub(crate) mod enabled {
                 .await
                 .map_err(domain)?;
         }
-        let mut records = records(context).await?;
+        let mut records = records(&context.state_dir).await?;
         if records
             .iter()
             .filter(|record| !record.removed && record.owner == owner)
@@ -435,11 +612,12 @@ pub(crate) mod enabled {
                 },
                 &milestones()?,
                 store(context, destination.space)?,
-                &NotifyJournal {
+                &Journal {
                     endpoint,
                     client: &client,
                     space: destination.space,
                     registration: id,
+                    removal: Default::default(),
                 },
                 rtk_env::SystemClock.now(),
             )
@@ -475,7 +653,7 @@ pub(crate) mod enabled {
     ) -> Result<Value> {
         super::super::thread::offset(&page)?;
         let mut items = Vec::new();
-        for record in records(context)
+        for record in records(&context.state_dir)
             .await?
             .into_iter()
             .filter(|record| record.owner == owner && !record.removed)
@@ -490,21 +668,7 @@ pub(crate) mod enabled {
                 continue;
             }
             let client = runtime.sequencer().await?;
-            let mut removed = false;
-            for destination in &record.view.destinations {
-                let status: rtk_broker::wire::NotifyStatus = client
-                    .request(
-                        &rtk_broker::wire::NotifyGet {
-                            space: destination.space,
-                            registration: record.view.registration,
-                        },
-                        std::time::Duration::from_secs(30),
-                    )
-                    .await
-                    .map_err(domain)?;
-                removed |= status.removed;
-            }
-            if !removed {
+            if !is_removed(&client, &record).await? {
                 items.push(record.view);
             }
         }

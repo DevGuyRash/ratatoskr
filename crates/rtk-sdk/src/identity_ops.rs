@@ -1,38 +1,44 @@
 //! Public identity reads and value-free, operation-bound ceremony preparation (§4, §20.1).
 use crate::{Endpoint, Result, SdkError, TypedDecision};
 use rtk_proto::{CeremonyClass, DeviceCertificate, Signed};
-use rtk_types::{DeviceId, DurationMs, OrgId, Outcome, PrincipalId, ProposalId};
+use rtk_types::{DeviceId, DurationMs, Outcome, PrincipalId, ProposalId};
 use serde::{Deserialize, Serialize};
 
 /// An identity decision contains exactly the requested target, never a recovery code or key.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::large_enum_variant)]
 pub enum IdentityDecision {
-    Enroll {
-        principal: Option<PrincipalId>,
-        org: Option<OrgId>,
-        new_device: bool,
+    /// Admit the device that answered this device's link invitation (§4.3). The short
+    /// authenticated string both devices show is part of the rendering.
+    LinkDevice {
+        invitation: rtk_identity::LinkInvitation,
+        offer: Signed<rtk_identity::LinkOffer>,
     },
-    RotateDevice {
-        device: DeviceId,
-    },
+    /// Rotate the key of this device (§4.5): only the device holding the key signs over its
+    /// replacement.
+    RotateDevice { device: DeviceId },
+    /// Replace lost devices of this principal with a device this device admitted (§4.6, first
+    /// loss case): the lost devices are removed and the replacement is announced in an
+    /// objection window.
     Recover {
         principal: PrincipalId,
         lost_devices: Vec<DeviceId>,
     },
     BindKey {
         statement: Box<rtk_proto::SignedControllerStatement>,
+        evidence: rtk_identity::BindingEvidence,
     },
     RevokeKey {
         principal: PrincipalId,
         key: rtk_proto::ControllerKeyId,
+        proof: rtk_identity::BindingRevocationProof,
     },
 }
 
 impl IdentityDecision {
     pub(crate) fn class(&self) -> CeremonyClass {
         match self {
-            Self::Enroll { .. } | Self::RotateDevice { .. } => CeremonyClass::DeviceLinking,
+            Self::LinkDevice { .. } | Self::RotateDevice { .. } => CeremonyClass::DeviceLinking,
             Self::Recover { .. } => CeremonyClass::AcknowledgeRecovery,
             Self::BindKey { .. } | Self::RevokeKey { .. } => CeremonyClass::ExternalKeyBinding,
         }
@@ -40,15 +46,14 @@ impl IdentityDecision {
 
     pub(crate) fn render(&self, owner: PrincipalId) -> Result<String> {
         Ok(match self {
-            Self::Enroll {
-                principal,
-                org,
-                new_device,
-            } => format!(
-                "Authorize device enrollment for principal {principal:?}, organization {org:?}, new device: {new_device}. Compare the authenticated device-linking code on the separated devices before admitting this device. Confirming principal: {owner}.\n"
+            Self::LinkDevice { invitation, offer } => format!(
+                "Admit device {} to principal {owner}, approved by device {}. The new device shows the code {}; confirm only if it is exactly the code shown here. The device is announced in every space the principal belongs to, with the device that approved it, and recorded in key transparency.\n",
+                offer.statement.device,
+                invitation.approving_device,
+                rtk_identity::link_comparison(invitation, &offer.statement),
             ),
             Self::RotateDevice { device } => format!(
-                "Replace the key of device {device} for principal {owner}. The replacement must be admitted to the authenticated device set and each space before receiving new content.\n"
+                "Rotate the key of device {device} of principal {owner}. Its current key signs the new one, which replaces it in every space the device belongs to and in key transparency. Members see the rotation: the old key's signature proves the same holder, not that the rotation is legitimate.\n"
             ),
             Self::Recover {
                 principal,
@@ -61,7 +66,7 @@ impl IdentityDecision {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
-            Self::BindKey { statement } => {
+            Self::BindKey { statement, .. } => {
                 let rtk_proto::ControllerStatementBody::RoleBinding(binding) =
                     &statement.statement.body
                 else {
@@ -75,7 +80,7 @@ impl IdentityDecision {
                     binding.expiry.as_millis()
                 )
             }
-            Self::RevokeKey { principal, key } => format!(
+            Self::RevokeKey { principal, key, .. } => format!(
                 "Revoke key {key:?} for principal {principal} in its exact authority scope. Future controller statements using this binding are refused; already performed effects cannot be undone.\n"
             ),
         })
@@ -133,7 +138,7 @@ impl Endpoint {
                 }
             };
             if bytes.len() != 64 {
-                return Err(Outcome::Malformed.into());
+                return Err(crate::store::corrupt("local authority seeds"));
             }
             let mut vrf = zeroize::Zeroizing::new([0; 32]);
             let mut log = zeroize::Zeroizing::new([0; 32]);
@@ -162,7 +167,7 @@ impl Endpoint {
                 return Ok(removal);
             }
             if device == ctx.inner.device
-                || crate::facts::principal_of(ctx.tx, device) != Some(principal)
+                || crate::facts::principal_of(ctx.tx, device)? != Some(principal)
             {
                 return Err(Outcome::PolicyDenied.into());
             }
@@ -180,7 +185,7 @@ impl Endpoint {
                     device,
                     removed_at: ctx.now,
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?;
             ctx.tx
                 .put("pending-device-removal", device.as_bytes(), &removal)?;
@@ -205,7 +210,7 @@ impl Endpoint {
                 return Err(Outcome::PolicyDenied.into());
             }
             rtk_identity::revocation_effects(&record)?;
-            removal.verify(&ctx.inner.keys.verifying_key())?;
+            removal.verify(&ctx.inner.keys().verifying_key())?;
             let mut facts = crate::facts::load(ctx.tx, principal)?.ok_or(Outcome::NotFound)?;
             if !facts
                 .removals
@@ -214,12 +219,19 @@ impl Endpoint {
             {
                 facts.removals.push(crate::facts::DeviceRemoval {
                     after_certificates: facts.chain.len(),
-                    removal,
-                    signer: ctx.inner.keys.verifying_key(),
+                    removal: removal.clone(),
+                    signer: ctx.inner.keys().verifying_key(),
                 });
                 facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
                 ctx.tx
                     .put(crate::store::kind::PEER, principal.as_bytes(), &facts)?;
+                crate::identity_journal::journal_device_set(
+                    ctx,
+                    rtk_identity::DeviceSetChange::Removed {
+                        removal,
+                        signer: ctx.inner.keys().verifying_key(),
+                    },
+                )?;
             }
             ctx.tx
                 .put("device-revocation", device.as_bytes(), &record)?;
@@ -280,8 +292,8 @@ impl Endpoint {
                 key,
                 ctx.principal()?.as_bytes(),
             )?;
-            let text =
-                std::str::from_utf8(&value).map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
+            let text = std::str::from_utf8(&value)
+                .map_err(|_| crate::store::undecodable("local API credential"))?;
             Ok(Some(zeroize::Zeroizing::new(text.to_owned())))
         })
         .await
@@ -340,7 +352,7 @@ impl Endpoint {
         let handle = rtk_identity::normalize_handle(&raw)?;
         self.run(move |ctx| {
             for (_, facts) in ctx.tx.scan::<crate::PrincipalFacts>(crate::store::kind::PEER, &[])? {
-                let root = ctx.inner.trust.root(facts.credential.statement.org)?;
+                let root = crate::trust::root(ctx, facts.credential.statement.org)?;
                 if root.namespace() != Some(handle.org.as_str()) { continue; }
                 let proof = facts.kt.iter().filter(|proof| matches!(&proof.lookup.identifier, rtk_kt::LookupIdentifier::Handle(name) if name == &handle.as_str())).max_by_key(|proof| proof.lookup.head.size);
                 let Some(proof) = proof else { continue; };
@@ -363,7 +375,7 @@ impl Endpoint {
         device: DeviceId,
     ) -> Result<Signed<DeviceCertificate>> {
         self.run(move |ctx| {
-            let principal = crate::facts::principal_of(ctx.tx, device)
+            let principal = crate::facts::principal_of(ctx.tx, device)?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
             let facts = crate::facts::load(ctx.tx, principal)?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
@@ -413,7 +425,8 @@ impl Endpoint {
         self.run(move |ctx| {
             let principal = ctx.principal()?;
             let authorized = match &decision {
-                IdentityDecision::Enroll { .. } => true,
+                // A link is proposed from the offer that answered this device's invitation.
+                IdentityDecision::LinkDevice { .. } => false,
                 IdentityDecision::Recover {
                     principal: target,
                     lost_devices,
@@ -421,15 +434,17 @@ impl Endpoint {
                     if lost_devices.len() > 64 {
                         return Err(Outcome::Malformed.into());
                     }
-                    *target == principal
-                        && lost_devices.iter().all(|device| {
-                            crate::facts::principal_of(ctx.tx, *device) == Some(principal)
-                        })
+                    let mut all = *target == principal;
+                    for device in lost_devices {
+                        all &= crate::facts::principal_of(ctx.tx, *device)? == Some(principal);
+                    }
+                    all
                 }
                 IdentityDecision::RotateDevice { device } => {
-                    crate::facts::principal_of(ctx.tx, *device) == Some(principal)
+                    *device == ctx.inner.device
+                        && crate::facts::principal_of(ctx.tx, *device)? == Some(principal)
                 }
-                IdentityDecision::BindKey { statement } => {
+                IdentityDecision::BindKey { statement, .. } => {
                     statement.statement.principal == principal
                         && matches!(
                             statement.statement.body,
@@ -439,13 +454,8 @@ impl Endpoint {
                 IdentityDecision::RevokeKey {
                     principal: target,
                     key,
-                } => {
-                    *target == principal
-                        && crate::governance::current_controller_set(ctx)?
-                            .keys()
-                            .iter()
-                            .any(|material| material.id().is_ok_and(|id| id == *key))
-                }
+                    ..
+                } => *target == principal && crate::identity_bindings::is_bound(ctx, *key)?,
             };
             if !authorized {
                 return Err(Outcome::PolicyDenied.into());

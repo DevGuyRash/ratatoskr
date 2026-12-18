@@ -64,7 +64,10 @@ impl CustodianProcess {
         );
         let (_, token) = rtk_sdk::services::bootstrap_ipc_token(&gate_seed)
             .map_err(|e| Error::from(e.outcome()))?;
-        let mut child = tokio::process::Command::new(executable)
+        let mut command = tokio::process::Command::new(executable);
+        #[cfg(windows)]
+        command.creation_flags(0x200); // CREATE_NEW_PROCESS_GROUP
+        let mut child = command
             .arg("custodian")
             .arg(state)
             .arg(principal.to_string())
@@ -132,6 +135,12 @@ impl CustodianProcess {
         let _ = self.child.wait().await;
     }
 }
+#[cfg(windows)]
+pub(crate) fn secure_dir(path: &Path) -> Result<()> {
+    crypto::private_fs::directory(path).map_err(|_| Error::from(Outcome::PolicyDenied))
+}
+
+#[cfg(unix)]
 pub(crate) fn secure_dir(path: &Path) -> Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
@@ -292,13 +301,14 @@ pub async fn run_custodian(state: PathBuf, principal: PrincipalId) -> Result<()>
     })
     .await
     .map_err(|e| Error::from(e.outcome()))?;
+    #[cfg(unix)]
     for name in ["ingest.sock", "use.sock"] {
         let path = state.join(name);
         if path.exists() {
             std::fs::remove_file(path).map_err(|_| Error::from(Outcome::Failed))?;
         }
     }
-    let uid = nix::unistd::Uid::effective().as_raw();
+    let uid = ipc::current_user_id();
     custodian::serve::serve(
         service,
         custodian::serve::ServeConfig {
@@ -318,35 +328,16 @@ pub async fn run_custodian(state: PathBuf, principal: PrincipalId) -> Result<()>
     .map_err(|e| Error::from(e.outcome()))
 }
 
-// Safe AsyncFd over the inherited pipe: EOF stops the custodian even when the gateway
+// The owned inherited pipe reports EOF even when the gateway
 // is killed and cannot run Drop. No background stdin reader can outlive shutdown.
 async fn parent_closed() {
-    let Ok(file) = std::fs::File::open("/dev/stdin") else {
+    #[cfg(windows)]
+    let mut pipe = tokio::io::stdin();
+    #[cfg(unix)]
+    let Ok(mut pipe) = tokio::net::unix::pipe::OpenOptions::new().open_receiver("/dev/stdin")
+    else {
         return;
     };
-    use nix::fcntl::{FcntlArg, OFlag, fcntl};
-    let Ok(flags) = fcntl(&file, FcntlArg::F_GETFL) else {
-        return;
-    };
-    if fcntl(
-        &file,
-        FcntlArg::F_SETFL(OFlag::from_bits_truncate(flags) | OFlag::O_NONBLOCK),
-    )
-    .is_err()
-    {
-        return;
-    }
-    let Ok(pipe) = tokio::io::unix::AsyncFd::new(file) else {
-        return;
-    };
-    loop {
-        let Ok(mut ready) = pipe.readable().await else {
-            return;
-        };
-        let mut byte = [0u8; 1];
-        match ready.try_io(|fd| std::io::Read::read(&mut fd.get_ref(), &mut byte)) {
-            Ok(_) => return,
-            Err(_) => continue,
-        }
-    }
+    let mut byte = [0u8; 1];
+    let _ = pipe.read(&mut byte).await;
 }

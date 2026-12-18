@@ -14,7 +14,7 @@ fn read(d: &Declaration, n: u8) -> Result<GatewayRead> {
         GatewayRead::disclosure_event(d, &body, ledger, attempt(n), &effect_key(), &signer())?;
     GatewayRead::authorized(
         d,
-        &ledger_from_event(event),
+        &ledger_from_event(event, None),
         ledger,
         body,
         &effect_key(),

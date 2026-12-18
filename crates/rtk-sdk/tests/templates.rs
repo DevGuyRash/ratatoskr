@@ -4,7 +4,7 @@ mod common;
 use common::{Member, Pki, WAIT, introduce, join};
 use rtk_crypto::KeyStore;
 use rtk_policy::SpaceTemplate;
-use rtk_proto::{Payload, PrincipalKind, Signed, TextPayload};
+use rtk_proto::{AndonControl, Payload, PrincipalKind, Signed, TextPayload};
 use rtk_sdk::{Andon, AndonScope, BrokerClient, Compose, Connector, SpaceKind};
 use rtk_types::{HasOutcome, Outcome};
 
@@ -139,15 +139,17 @@ async fn specialized_templates<C: Connector>(pki: &Pki, connect: impl Fn() -> C)
         .record_posture(Signed::sign(posture, &pki.root).unwrap())
         .await
         .unwrap();
-    assert_eq!(
-        restricted
-            .endpoint
-            .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
-            .await
-            .unwrap_err()
-            .outcome(),
-        Outcome::SeparationRequired
-    );
+    for template in [SpaceTemplate::Team, SpaceTemplate::Community] {
+        assert_eq!(
+            restricted
+                .endpoint
+                .create_space(pki.template(template), SpaceKind::Group)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::SeparationRequired
+        );
+    }
     let incident = alice
         .endpoint
         .create_audited_space(pki.template(SpaceTemplate::Incident), bob.principal)
@@ -174,21 +176,27 @@ async fn specialized_templates<C: Connector>(pki: &Pki, connect: impl Fn() -> C)
         bob.endpoint.send(short).await.is_err(),
         "incident evidence must respect its retention floor"
     );
-    let control = bob
-        .endpoint
-        .andon(
-            incident,
-            AndonScope::Space,
-            Andon {
-                pause_dispatch: true,
-                stop_execution: true,
-            },
-        )
-        .await
-        .unwrap();
-    b.wait_accepted(control, WAIT).await.unwrap();
+    // Each control is its own message; the second is issued before the first is applied, and
+    // both are in force at the other member once they are.
+    for control in [AndonControl::PauseDispatch, AndonControl::StopExecution] {
+        let sent = bob
+            .endpoint
+            .andon(incident, AndonScope::Space, control, true)
+            .await
+            .unwrap();
+        if control == AndonControl::StopExecution {
+            b.wait_accepted(sent, WAIT).await.unwrap();
+        }
+    }
     common::eventually(&alice.endpoint, || async {
-        !alice.endpoint.andons(incident).await.unwrap().is_empty()
+        alice.endpoint.andons(incident).await.unwrap()
+            == [(
+                AndonScope::Space,
+                Andon {
+                    pause_dispatch: true,
+                    stop_execution: true,
+                },
+            )]
     })
     .await;
 
@@ -290,4 +298,88 @@ async fn specialized_templates_on_postgresql() {
         return;
     };
     specialized_templates(&pki, || broker.connector()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_community_newcomer_slot_opens_on_sequenced_role_assignment() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 3011, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 3012, PrincipalKind::Human).await;
+    let carol = Member::enroll(&pki, 3013, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    introduce(&alice, &carol).await;
+    introduce(&bob, &carol).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    let c = BrokerClient::start(carol.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    c.connected(WAIT).await.unwrap();
+    let template = pki.template(SpaceTemplate::Community);
+    let mut policy = template.policy.clone();
+    assert_eq!(policy.probationary_member_limit, Some(100));
+    policy.probationary_member_limit = Some(1);
+    let space = alice
+        .endpoint
+        .create_named_space(
+            template,
+            SpaceKind::Group,
+            rtk_sdk::space_management::CreationOptions {
+                name: "Evening book club".into(),
+                policy: Some(policy),
+                discoverability: rtk_types::Discoverability::Listed,
+                confidentiality: rtk_types::Confidentiality::Sealed,
+                retention: None,
+                group: Default::default(),
+                witness_k: None,
+                kt_max_staleness: None,
+            },
+        )
+        .await
+        .unwrap();
+    join(&pki, &alice, &a, &bob, space).await;
+    let invitation = alice.endpoint.invite(space, carol.principal).await.unwrap();
+    let rtk_sdk::JoinDecision::Offer(offer) = carol
+        .endpoint
+        .consider_invitation(invitation)
+        .await
+        .unwrap()
+    else {
+        panic!("the invitee allows admission");
+    };
+    let before = alice.endpoint.space_info(space).await.unwrap();
+    assert_eq!(
+        alice.endpoint.admit(*offer).await.unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+    let after = alice.endpoint.space_info(space).await.unwrap();
+    assert_eq!(after.epoch, before.epoch);
+    assert_eq!(after.members, before.members);
+    let id = alice
+        .endpoint
+        .publish_authority(
+            space,
+            bob.principal,
+            rtk_sdk::AuthorityRules {
+                rights: Some([rtk_policy::Right::new("read").unwrap()].into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    join(&pki, &alice, &a, &carol, space).await;
+    common::eventually(&bob.endpoint, || async {
+        bob.endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .members
+            .contains(&carol.principal)
+    })
+    .await;
+    a.close().await;
+    b.close().await;
+    c.close().await;
 }

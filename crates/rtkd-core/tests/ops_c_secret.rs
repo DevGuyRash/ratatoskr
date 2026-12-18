@@ -751,7 +751,13 @@ async fn unusable_secret_forms_and_operations_are_absent_capabilities() {
     ] {
         let response = daemon
             .client
-            .call::<ops::SecretPut>(&SecretPutRequest { metadata }, DEADLINE)
+            .call::<ops::SecretPut>(
+                &SecretPutRequest {
+                    source: Default::default(),
+                    metadata,
+                },
+                DEADLINE,
+            )
             .await
             .unwrap();
         assert!(
@@ -880,7 +886,13 @@ async fn upload(daemon: &Daemon, metadata: SecretMetadataInput) -> SecretHandleI
     use hyper_util::rt::TokioIo;
     let Reply::Completed { result: plan } = daemon
         .client
-        .call::<ops::SecretPut>(&SecretPutRequest { metadata }, DEADLINE)
+        .call::<ops::SecretPut>(
+            &SecretPutRequest {
+                source: Default::default(),
+                metadata,
+            },
+            DEADLINE,
+        )
         .await
         .unwrap()
         .reply
@@ -1003,7 +1015,13 @@ async fn import_plan_uploads_directly_and_does_not_skip_activation() {
     let metadata = import_metadata(&up);
     let Reply::Completed { result: plan } = daemon
         .client
-        .call::<ops::SecretPut>(&SecretPutRequest { metadata }, DEADLINE)
+        .call::<ops::SecretPut>(
+            &SecretPutRequest {
+                source: Default::default(),
+                metadata,
+            },
+            DEADLINE,
+        )
         .await
         .unwrap()
         .reply
@@ -1065,6 +1083,7 @@ async fn a_stray_file_beside_the_policy_records_leaves_proposals_readable() {
         .client
         .call::<ops::SecretPut>(
             &SecretPutRequest {
+                source: Default::default(),
                 metadata: import_metadata(&up),
             },
             DEADLINE,
@@ -1124,7 +1143,13 @@ async fn import_preparation_rejects_excessive_ceiling_and_wrong_recipient() {
     input.policy.q_l = Some(defaults::Q_L_CAP_BITS + 1);
     let error = daemon
         .client
-        .call::<ops::SecretPut>(&SecretPutRequest { metadata: input }, DEADLINE)
+        .call::<ops::SecretPut>(
+            &SecretPutRequest {
+                source: Default::default(),
+                metadata: input,
+            },
+            DEADLINE,
+        )
         .await
         .unwrap_err();
     assert_eq!(
@@ -1137,16 +1162,16 @@ async fn import_preparation_rejects_excessive_ceiling_and_wrong_recipient() {
     input.recipients.clear();
     let response = daemon
         .client
-        .call::<ops::SecretPut>(&SecretPutRequest { metadata: input }, DEADLINE)
+        .call::<ops::SecretPut>(
+            &SecretPutRequest {
+                source: Default::default(),
+                metadata: input,
+            },
+            DEADLINE,
+        )
         .await
         .unwrap();
-    assert!(matches!(
-        response.reply,
-        Reply::Reported {
-            outcome: Outcome::NotAdmitted,
-            ..
-        }
-    ));
+    assert_eq!(response.reply.outcome(), Some(&Outcome::NotAdmitted));
     daemon.stop().await;
 }
 

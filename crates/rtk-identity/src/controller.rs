@@ -12,7 +12,7 @@ use rtk_proto::{
 use rtk_types::{ControllerSeparation, DurationMs, Param, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize};
 
-use crate::core::DeviceSet;
+use crate::core::{DeviceSet, JournalPoint};
 use crate::error::IdentityError;
 use crate::handles::ExternalRoleBinding;
 use crate::org::{IdentityAuthorityKeyCertificate, OrgRoot};
@@ -131,6 +131,10 @@ pub struct ControllerSetHistory {
     pub sequenced_at: Timestamp,
     /// Authenticated set at that position.
     pub set: WireControllerSet,
+    /// Where the journal put it in force: after the change that made it, or from the end of
+    /// that change's objection window. What the journal holds after this point is decided
+    /// under it, ties of time included (§4.11).
+    pub point: JournalPoint,
 }
 
 /// Reverts a controller set to the most recent version sequenced before `compromised_since`.
@@ -188,34 +192,46 @@ fn external_binding_is_live(
     key: &KeyMaterial,
     bindings: &[ExternalRoleBinding],
     now: Timestamp,
-    sequenced_at: Timestamp,
+    sequenced: JournalPoint,
     kt_head_at: Timestamp,
     kt_max_staleness: DurationMs,
 ) -> Result<bool, IdentityError> {
-    let Some(binding) = bindings.iter().find(|binding| {
-        binding.principal() == principal
-            && binding.role() == rtk_proto::BindingRole::Controller
-            && binding.key() == key
-    }) else {
+    let mut matching = bindings
+        .iter()
+        .filter(|binding| {
+            binding.principal() == principal
+                && binding.role() == rtk_proto::BindingRole::Controller
+                && binding.key() == key
+        })
+        .peekable();
+    if matching.peek().is_none() {
         return Ok(false);
-    };
-    if kt_head_at > now || sequenced_at > now || now.saturating_since(kt_head_at) > kt_max_staleness
+    }
+    if kt_head_at > now || sequenced.at > now || now.saturating_since(kt_head_at) > kt_max_staleness
     {
         return Err(IdentityError::PolicyInputStale);
     }
-    if kt_head_at >= binding.expiry() || binding.revoked_at().is_some_and(|at| at <= kt_head_at) {
-        return Ok(false);
+    // The key holds its role while any of its bindings is live: a key bound again after an
+    // earlier binding of it expired signs through the new one. Liveness is that of the
+    // statement's sequencing position (§4.11): a statement sequenced while its binding was live,
+    // also just before its revocation in the same instant, keeps its effect after the binding
+    // expires or is revoked; only a declared compromise range reverts it, and the replay applies
+    // that separately.
+    for binding in matching {
+        if matches!(
+            binding.state(
+                now,
+                rtk_types::defaults::EXTERNAL_KEY_STATUS_POLLING,
+                sequenced,
+                kt_head_at,
+                kt_max_staleness,
+            )?,
+            crate::handles::BindingState::Live | crate::handles::BindingState::ExternalStatusStale
+        ) {
+            return Ok(true);
+        }
     }
-    Ok(matches!(
-        binding.state(
-            now,
-            rtk_types::defaults::EXTERNAL_KEY_STATUS_POLLING,
-            sequenced_at,
-            kt_head_at,
-            kt_max_staleness,
-        )?,
-        crate::handles::BindingState::Live | crate::handles::BindingState::ExternalStatusStale
-    ))
+    Ok(false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -225,7 +241,7 @@ fn verify_controller_signature(
     statement: &SignedControllerStatement,
     bindings: &[ExternalRoleBinding],
     now: Timestamp,
-    sequenced_at: Timestamp,
+    sequenced: JournalPoint,
     kt_head_at: Timestamp,
     kt_max_staleness: DurationMs,
     verifier: Option<&dyn crate::WebAuthnVerifier>,
@@ -238,7 +254,7 @@ fn verify_controller_signature(
         &statement.statement,
         bindings,
         now,
-        sequenced_at,
+        sequenced,
         kt_head_at,
         kt_max_staleness,
         verifier,
@@ -254,7 +270,7 @@ pub(crate) fn verify_controller_material<T: serde::Serialize>(
     value: &T,
     bindings: &[ExternalRoleBinding],
     now: Timestamp,
-    sequenced_at: Timestamp,
+    sequenced: JournalPoint,
     kt_head_at: Timestamp,
     kt_max_staleness: DurationMs,
     verifier: Option<&dyn crate::WebAuthnVerifier>,
@@ -270,7 +286,7 @@ pub(crate) fn verify_controller_material<T: serde::Serialize>(
             key,
             bindings,
             now,
-            sequenced_at,
+            sequenced,
             kt_head_at,
             kt_max_staleness,
         )?
@@ -341,7 +357,7 @@ pub(crate) fn count_controller_proof<T: serde::Serialize>(
     signatures: &[(ControllerKeyId, ControllerSignature)],
     bindings: &[ExternalRoleBinding],
     now: Timestamp,
-    sequenced_at: Timestamp,
+    sequenced: JournalPoint,
     head: Timestamp,
     max_staleness: DurationMs,
     verifier: Option<&dyn crate::WebAuthnVerifier>,
@@ -361,7 +377,7 @@ pub(crate) fn count_controller_proof<T: serde::Serialize>(
                     value,
                     bindings,
                     now,
-                    sequenced_at,
+                    sequenced,
                     head,
                     max_staleness,
                     verifier,
@@ -376,7 +392,8 @@ pub(crate) fn count_controller_proof<T: serde::Serialize>(
 }
 
 /// Verifies controller signatures and counts distinct keys. External keys count only through a
-/// live role binding at a fresh KT head; native Ed25519 keys remain directly verifiable.
+/// role binding live where the statement was sequenced (`sequenced_at`, a journal point or a
+/// time alone) at a fresh KT head; native Ed25519 keys remain directly verifiable.
 /// Supply the adopted WebAuthn verifier for passkey assertions. Missing verification input
 /// yields `policy-input-stale`; each assertion is checked independently without a binding cache.
 #[allow(clippy::too_many_arguments)]
@@ -385,7 +402,7 @@ pub fn valid_controller_signature_count(
     statement: &SignedControllerStatement,
     bindings: &[ExternalRoleBinding],
     now: Timestamp,
-    sequenced_at: Timestamp,
+    sequenced_at: impl Into<JournalPoint>,
     kt_head_at: Timestamp,
     kt_max_staleness: DurationMs,
     verifier: Option<&dyn crate::WebAuthnVerifier>,
@@ -403,17 +420,38 @@ pub fn valid_controller_signature_count(
     .len())
 }
 
+/// Whether `count` valid signatures from `set` make a statement effective at its sequencing
+/// position, without an objection window: the change threshold for a set change (never for a
+/// one-key set, whose only path is the window), and two keys (or the use threshold, if higher)
+/// for a high-risk statement (§12.9 path 1, F1).
+pub fn effective_without_window(
+    set: &WireControllerSet,
+    body: &ControllerStatementBody,
+    count: usize,
+) -> bool {
+    match body {
+        ControllerStatementBody::ControllerChange { .. } => {
+            !set.is_single_key() && count >= usize::from(set.change_threshold())
+        }
+        _ => count >= usize::from(set.use_threshold().max(2)),
+    }
+}
+
+/// The distinct keys of `set` whose signatures on `statement` verify, in key-ID order. External
+/// keys count only through a role binding live where the statement was sequenced
+/// (`sequenced_at`, a journal point or a time alone) at a fresh KT head (§4.11).
 #[allow(clippy::too_many_arguments)]
-fn valid_controller_signers(
+pub fn valid_controller_signers(
     set: &WireControllerSet,
     statement: &SignedControllerStatement,
     bindings: &[ExternalRoleBinding],
     now: Timestamp,
-    sequenced_at: Timestamp,
+    sequenced_at: impl Into<JournalPoint>,
     kt_head_at: Timestamp,
     kt_max_staleness: DurationMs,
     verifier: Option<&dyn crate::WebAuthnVerifier>,
 ) -> Result<Vec<ControllerKeyId>, IdentityError> {
+    let sequenced = sequenced_at.into();
     let mut counted = BTreeSet::new();
     for key in set.keys() {
         let Ok(id) = key.id() else { continue };
@@ -426,7 +464,7 @@ fn valid_controller_signers(
                     statement,
                     bindings,
                     now,
-                    sequenced_at,
+                    sequenced,
                     kt_head_at,
                     kt_max_staleness,
                     verifier,
@@ -532,7 +570,7 @@ fn has_controller_veto(
     change_digest: [u8; 32],
     excluded_signers: &[ControllerKeyId],
     allowed_signers: Option<&[ControllerKeyId]>,
-    vetoes: &[(SignedControllerStatement, Timestamp)],
+    vetoes: &[(SignedControllerStatement, JournalPoint)],
     bindings: &[ExternalRoleBinding],
     now: Timestamp,
     window: &Range<Timestamp>,
@@ -541,7 +579,7 @@ fn has_controller_veto(
     verifier: Option<&dyn crate::WebAuthnVerifier>,
 ) -> Result<bool, IdentityError> {
     for (veto, veto_at) in vetoes {
-        if !window.contains(veto_at) || *veto_at > now {
+        if !window.contains(&veto_at.at) || veto_at.at > now {
             continue;
         }
         let ControllerStatementBody::Veto { change } = veto.statement.body else {
@@ -613,44 +651,48 @@ fn has_authority_veto(
     signed.verify(&certificate.key).is_ok()
 }
 
+/// Whether any of `vetoes` is a device veto of `change_digest`, sequenced inside `window` and
+/// signed by a device that was a member of the authenticated set where the veto was sequenced.
+/// Every candidate is checked, so a forged or late veto never masks a valid one, and a later
+/// removal of the vetoing device never takes the veto back.
 pub(crate) fn has_device_veto(
     principal: PrincipalId,
     change_digest: [u8; 32],
-    veto: Option<(&Signed<DeviceControllerVeto>, Timestamp)>,
+    vetoes: &[(Signed<DeviceControllerVeto>, JournalPoint)],
     device_set: &DeviceSet,
     now: Timestamp,
     window: &Range<Timestamp>,
 ) -> bool {
-    let Some((signed, veto_at)) = veto else {
-        return false;
-    };
-    window.contains(&veto_at)
-        && veto_at <= now
-        && signed.statement.principal == principal
-        && signed.statement.change == change_digest
-        && device_set
-            .active_device_keys()
-            .any(|key| signed.verify(&key).is_ok())
+    vetoes.iter().any(|(signed, veto_at)| {
+        window.contains(&veto_at.at)
+            && veto_at.at <= now
+            && signed.statement.principal == principal
+            && signed.statement.change == change_digest
+            && device_set
+                .active_device_keys_at(*veto_at)
+                .any(|key| signed.verify(&key).is_ok())
+    })
 }
 
+/// Whether any of `vetoes` is a veto of `change_digest` by the recovery signer in force where the
+/// veto was sequenced, inside `window`; a later rotation of the signer never takes it back.
 pub(crate) fn has_recovery_veto(
     principal: PrincipalId,
     change_digest: [u8; 32],
-    veto: Option<(&Signed<RecoveryControllerVeto>, Timestamp)>,
+    vetoes: &[(Signed<RecoveryControllerVeto>, JournalPoint)],
     device_set: &DeviceSet,
     now: Timestamp,
     window: &Range<Timestamp>,
 ) -> bool {
-    let Some((signed, veto_at)) = veto else {
-        return false;
-    };
-    window.contains(&veto_at)
-        && veto_at <= now
-        && signed.statement.principal == principal
-        && signed.statement.change == change_digest
-        && device_set
-            .recovery_key()
-            .is_some_and(|key| signed.verify(&key).is_ok())
+    vetoes.iter().any(|(signed, veto_at)| {
+        window.contains(&veto_at.at)
+            && veto_at.at <= now
+            && signed.statement.principal == principal
+            && signed.statement.change == change_digest
+            && device_set
+                .recovery_key_at(*veto_at)
+                .is_some_and(|key| signed.verify(&key).is_ok())
+    })
 }
 
 /// Evaluates a signed controller-set change under path 1 (threshold) or path 2 (one key plus
@@ -662,17 +704,17 @@ pub fn evaluate_controller_change(
     statement: &SignedControllerStatement,
     owner: PrincipalId,
     now: Timestamp,
-    sequenced_at: Timestamp,
+    sequenced_at: impl Into<JournalPoint>,
     objection_window: DurationMs,
-    vetoes: &[(SignedControllerStatement, Timestamp)],
+    vetoes: &[(SignedControllerStatement, JournalPoint)],
     authority_veto: Option<(
         &Signed<IdentityAuthorityVeto>,
         &IdentityAuthorityKeyCertificate,
         &OrgRoot,
         Timestamp,
     )>,
-    device_veto: Option<(&Signed<DeviceControllerVeto>, Timestamp)>,
-    recovery_veto: Option<(&Signed<RecoveryControllerVeto>, Timestamp)>,
+    device_vetoes: &[(Signed<DeviceControllerVeto>, JournalPoint)],
+    recovery_vetoes: &[(Signed<RecoveryControllerVeto>, JournalPoint)],
     device_set: &DeviceSet,
     pending: &[PendingChange],
     bindings: &[ExternalRoleBinding],
@@ -688,6 +730,8 @@ pub fn evaluate_controller_change(
     else {
         return Err(IdentityError::Invalid("not a controller change"));
     };
+    let sequenced = sequenced_at.into();
+    let sequenced_at = sequenced.at;
     if statement.statement.principal != owner
         || *base_version != set.version()
         || *proposed_at > sequenced_at
@@ -703,7 +747,7 @@ pub fn evaluate_controller_change(
         statement,
         bindings,
         now,
-        sequenced_at,
+        sequenced,
         kt_head_at,
         kt_max_staleness,
         verifier,
@@ -725,7 +769,7 @@ pub fn evaluate_controller_change(
     }
     // A one-key set is deliberately never eligible for path 1. Its sole key can only open the
     // objection window, even though the wire threshold remains one.
-    if !set.is_single_key() && count >= usize::from(set.change_threshold()) {
+    if effective_without_window(set, &statement.statement.body, count) {
         return Ok(ControllerEvaluation::Applied(apply_controller_change(
             set,
             change,
@@ -753,15 +797,21 @@ pub fn evaluate_controller_change(
             kt_head_at,
             kt_max_staleness,
             verifier,
-        )? || has_device_veto(owner, change_digest, device_veto, device_set, now, &window)
-            || has_recovery_veto(
-                owner,
-                change_digest,
-                recovery_veto,
-                device_set,
-                now,
-                &window,
-            )
+        )? || has_device_veto(
+            owner,
+            change_digest,
+            device_vetoes,
+            device_set,
+            now,
+            &window,
+        ) || has_recovery_veto(
+            owner,
+            change_digest,
+            recovery_vetoes,
+            device_set,
+            now,
+            &window,
+        )
     };
     let mut competing_veto = false;
     for open in pending {
@@ -833,17 +883,17 @@ pub fn evaluate_high_risk_statement(
     statement: &SignedControllerStatement,
     owner: PrincipalId,
     now: Timestamp,
-    sequenced_at: Timestamp,
+    sequenced_at: impl Into<JournalPoint>,
     objection_window: DurationMs,
-    vetoes: &[(SignedControllerStatement, Timestamp)],
+    vetoes: &[(SignedControllerStatement, JournalPoint)],
     authority_veto: Option<(
         &Signed<IdentityAuthorityVeto>,
         &IdentityAuthorityKeyCertificate,
         &OrgRoot,
         Timestamp,
     )>,
-    device_veto: Option<(&Signed<DeviceControllerVeto>, Timestamp)>,
-    recovery_veto: Option<(&Signed<RecoveryControllerVeto>, Timestamp)>,
+    device_vetoes: &[(Signed<DeviceControllerVeto>, JournalPoint)],
+    recovery_vetoes: &[(Signed<RecoveryControllerVeto>, JournalPoint)],
     device_set: &DeviceSet,
     pending: &[PendingChange],
     bindings: &[ExternalRoleBinding],
@@ -857,6 +907,8 @@ pub fn evaluate_high_risk_statement(
     if statement_risk(&statement.statement) != StatementRisk::HighRisk {
         return Err(IdentityError::Invalid("statement is not high-risk"));
     }
+    let sequenced = sequenced_at.into();
+    let sequenced_at = sequenced.at;
     if statement.statement.principal != owner || statement.statement.signed_at > sequenced_at {
         return Err(IdentityError::PolicyDenied);
     }
@@ -865,7 +917,7 @@ pub fn evaluate_high_risk_statement(
         statement,
         bindings,
         now,
-        sequenced_at,
+        sequenced,
         kt_head_at,
         kt_max_staleness,
         verifier,
@@ -885,7 +937,7 @@ pub fn evaluate_high_risk_statement(
     }) {
         return Err(IdentityError::PolicyDenied);
     }
-    if count >= usize::from(set.use_threshold().max(2)) {
+    if effective_without_window(set, &statement.statement.body, count) {
         return Ok(StatementEvaluation::Applied);
     }
     if count != 1 {
@@ -909,8 +961,8 @@ pub fn evaluate_high_risk_statement(
             kt_head_at,
             kt_max_staleness,
             verifier,
-        )? || has_device_veto(owner, digest, device_veto, device_set, now, &window)
-            || has_recovery_veto(owner, digest, recovery_veto, device_set, now, &window)
+        )? || has_device_veto(owner, digest, device_vetoes, device_set, now, &window)
+            || has_recovery_veto(owner, digest, recovery_vetoes, device_set, now, &window)
     };
     if vetoed {
         return Ok(StatementEvaluation::Vetoed);

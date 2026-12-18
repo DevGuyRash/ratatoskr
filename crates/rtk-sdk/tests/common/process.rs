@@ -10,7 +10,7 @@ use rtk_types::Timestamp;
 use super::{Member, Pki, WAIT};
 
 pub fn snapshot(member: &Member, now: Timestamp) -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = rtk_testkit::private_tempdir().unwrap();
     let unlock = rtk_crypto::MachineKey::load_or_create(&dir.path().join("machine-key")).unwrap();
     let keys = rtk_crypto::FileKeyStore::create(
         &dir.path().join("keys"),
@@ -47,7 +47,10 @@ pub fn snapshot(member: &Member, now: Timestamp) -> tempfile::TempDir {
 
 pub async fn open(dir: &Path) -> (rtk_sdk::Endpoint, Pki) {
     let now = rtk_codec::from_slice(&std::fs::read(dir.join("now")).unwrap()).unwrap();
-    let pki = Pki::new(Arc::new(rtk_env::ManualClock::new(now)));
+    open_with_pki(dir, Pki::new(Arc::new(rtk_env::ManualClock::new(now)))).await
+}
+
+pub async fn open_with_pki(dir: &Path, pki: Pki) -> (rtk_sdk::Endpoint, Pki) {
     let unlock = rtk_crypto::MachineKey::load_or_create(&dir.join("machine-key")).unwrap();
     let keys = rtk_crypto::FileKeyStore::open(
         &dir.join("keys"),
@@ -93,11 +96,9 @@ pub async fn open(dir: &Path) -> (rtk_sdk::Endpoint, Pki) {
 }
 
 pub async fn child(test: &str, dir: &Path, failpoint: &str) -> std::process::Output {
-    // No core dump may retain test secrets or burned content after an intentional SIGABRT.
-    let mut command = tokio::process::Command::new("sh");
+    let exe = std::env::current_exe().unwrap();
+    let mut command = tokio::process::Command::from(rtk_testkit::crash_command(exe));
     command
-        .args(["-c", "ulimit -c 0; exec \"$@\"", "rtk-sdk-child"])
-        .arg(std::env::current_exe().unwrap())
         .args(["--exact", test, "--nocapture"])
         .env("RTK_SDK_PROCESS_FIXTURE", dir)
         .env("RTK_SDK_PROCESS_FAILPOINT", failpoint)

@@ -107,7 +107,7 @@ async fn open_local(
             file.as_file().sync_all()?;
             file.persist_noclobber(&config_path)
                 .map_err(|error| error.error)?;
-            std::fs::File::open(&directory)?.sync_all()?;
+            rtk_crypto::private_fs::sync_directory(&directory)?;
             config
         }
         Err(error) => return Err(error.into()),
@@ -366,6 +366,12 @@ pub(crate) async fn revoke(
     let spaces = runtime
         .endpoint()
         .apply_device_removal(removal, record)
+        .await
+        .map_err(domain)?;
+    // The removal goes to the principal's journal, where its other devices read it.
+    runtime
+        .endpoint()
+        .submit_device_set_changes(&client)
         .await
         .map_err(domain)?;
     let mut seq = rtk_types::Seq(position);

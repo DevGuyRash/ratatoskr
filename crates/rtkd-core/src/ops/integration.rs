@@ -5,43 +5,43 @@ use super::*;
 ///
 /// The endpoint does not own the authority journal, broker directory, bridge store, or gateway
 /// process. A request cannot be reported as completed until the corresponding service is present.
-pub async fn dispatch(
+pub(super) async fn dispatch(
     operation: OperationId,
     request: Request,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
-    if request.operation() != operation {
-        return Err(Error::malformed("integration operation mismatch"));
-    }
-
     match request {
-        request @ (Request::NotifyAdd(_) | Request::NotifyRemove(_) | Request::NotifyList(_)) => {
-            super::notify::dispatch(operation, request, context).await
-        }
         Request::DirectorySearch(request) => {
-            if operation != OperationId::DirectorySearch {
-                return Err(Error::malformed("integration operation mismatch"));
-            }
             super::thread::offset(&request.page)?;
             directory(operation, request, &context).await
+        }
+        Request::WebhookGet(input) => {
+            let entry = super::webhook::get(&context, input.registration).await?;
+            crate::api::completed(operation, entry.view)
+        }
+        Request::WebhookList(input) => {
+            let runtime = context.endpoint()?;
+            crate::api::completed(operation, super::webhook::list(&runtime, &input).await?)
+        }
+        Request::WebhookRemove(input) => crate::api::completed(
+            operation,
+            super::webhook::remove(&context, input.registration).await?,
+        ),
+        Request::WebhookRegister(input) => {
+            crate::api::completed(operation, super::webhook::register(&context, input).await?)
+        }
+        Request::WebhookVerify(input) => crate::api::completed(
+            operation,
+            super::webhook::verify(&context, input.registration).await?,
+        ),
+        Request::WebhookRotate(_) | Request::WebhookRedrive(_) => {
+            unavailable(operation, "webhook registration service assembly")
         }
         request @ (Request::BridgeAttach(_)
         | Request::BridgeDetach(_)
         | Request::BridgeList(_)
         | Request::BridgeLink(_)
         | Request::BridgeConfirm(_)) => super::bridge::dispatch(operation, request, context).await,
-        Request::WebhookRegister(_)
-        | Request::WebhookGet(_)
-        | Request::WebhookList(_)
-        | Request::WebhookRemove(_)
-        | Request::WebhookVerify(_)
-        | Request::WebhookRotate(_)
-        | Request::WebhookRedrive(_) => crate::api::reported(
-            operation,
-            Outcome::TargetUnavailable,
-            None,
-            Some("webhook registration service assembly"),
-        ),
         _ => Err(Error::malformed("integration operation mismatch")),
     }
 }

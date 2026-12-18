@@ -14,7 +14,7 @@ use rtk_sdk::services::{
     types::{DurationMs, HasOutcome, KeyCustody, Outcome, RequestId, Seq, WakeLevel},
 };
 use rtk_sdk::{BrokerClient, Endpoint, PreparedGatewayRead};
-use std::{convert::Infallible, io::ErrorKind, sync::Arc, time::Duration};
+use std::{convert::Infallible, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
@@ -139,7 +139,7 @@ impl Gateway {
                 accepted=listener.accept(),if tasks.len()<MAX_CONNECTIONS=>{
                     let (socket,_)=match accepted {
                         Ok(value)=>value,
-                        Err(error) if retryable_accept(&error) => {
+                        Err(error) if net::retryable_accept(&error) => {
                             tokio::time::sleep(Duration::from_millis(10)).await;
                             continue;
                         }
@@ -403,12 +403,6 @@ impl Gateway {
                 ))
             }
             api::Request::Claim(args) => {
-                if args.lease != rtk_sdk::CLAIM_LEASE {
-                    return Err(Error::new(
-                        Outcome::PolicyDenied,
-                        "requested lease differs from the configured lease",
-                    ));
-                }
                 if args.space != registration.space {
                     return Err(Outcome::NotFound.into());
                 }
@@ -421,21 +415,25 @@ impl Gateway {
                     return Err(Outcome::NotFound.into());
                 }
                 let id = endpoint
-                    .claim(args.space, registration.thread, args.request, generation)
+                    .claim_for(
+                        args.space,
+                        registration.thread,
+                        args.request,
+                        generation,
+                        args.lease,
+                    )
                     .await?;
                 self.broker.wait_accepted(id, RESPONSE_WAIT).await?;
                 self.broker.register_gateway_state().await?;
+                let current = endpoint.request_info(args.space, args.request).await?;
+                if current.claim.is_none_or(|claim| claim.0 != generation) {
+                    return Err(Outcome::Fenced.into());
+                }
                 value(dto::ClaimResult {
                     request: args.request,
                     executor: registration.principal,
                     generation,
-                    expires: endpoint
-                        .request_info(args.space, args.request)
-                        .await?
-                        .claim
-                        .ok_or(Outcome::Fenced)?
-                        .1
-                        .saturating_add(rtk_sdk::CLAIM_LEASE),
+                    expires: current.claim_expires_at.ok_or(Outcome::Fenced)?,
                 })
             }
             api::Request::RequestSubmit(args) => {
@@ -750,17 +748,6 @@ impl Gateway {
         ))
     }
 }
-fn retryable_accept(error: &std::io::Error) -> bool {
-    use nix::errno::Errno;
-    !matches!(
-        error.kind(),
-        ErrorKind::InvalidInput | ErrorKind::NotConnected | ErrorKind::Unsupported
-    ) && !error.raw_os_error().is_some_and(|code| {
-        [Errno::EBADF, Errno::EINVAL, Errno::ENOTSOCK]
-            .iter()
-            .any(|errno| code == *errno as i32)
-    })
-}
 fn value<T: serde::Serialize>(v: T) -> Result<serde_json::Value> {
     serde_json::to_value(v).map_err(|_| Outcome::Malformed.into())
 }
@@ -875,7 +862,7 @@ pub fn parse_rpc(bytes: &[u8]) -> Result<serde_json::Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::retryable_accept;
+    use super::net::retryable_accept;
     use std::io::ErrorKind;
 
     #[test]
@@ -892,6 +879,7 @@ mod tests {
         assert!(!retryable_accept(&std::io::Error::from(
             ErrorKind::InvalidInput
         )));
+        #[cfg(unix)]
         for errno in [
             nix::errno::Errno::EPROTO,
             nix::errno::Errno::EMFILE,
@@ -903,6 +891,7 @@ mod tests {
                 errno as i32
             )));
         }
+        #[cfg(unix)]
         for errno in [
             nix::errno::Errno::EBADF,
             nix::errno::Errno::EINVAL,

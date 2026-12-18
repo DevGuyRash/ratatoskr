@@ -49,7 +49,7 @@ async fn bootstrap_kt(env: Env) {
         &[&identity.certificate],
     );
     let state = env.path("operator-bootstrap");
-    std::fs::create_dir_all(&state).unwrap();
+    broker_directory(&state);
     let document = state.join("kt-bootstrap-0.rce");
     std::fs::write(&document, rtk_codec::to_vec(&entry).unwrap()).unwrap();
     let path = write_config(&env, &state, "");
@@ -304,11 +304,11 @@ async fn directory(env: Env) {
         .await;
     assert_eq!(refused(&reply), Outcome::PolicyDenied);
 
-    // Stepping back removes the card for the future.
+    // Stepping back leaves admission reachable by exact ID and removes all directory exposure.
     let mut back = listed.clone();
     back.generation = Generation(4);
     back.visibility = Discoverability::Unlisted;
-    back.card = None;
+    let expected = back.card.clone().unwrap();
     let reply = owner
         .call(&PolicyChange {
             space,
@@ -320,6 +320,11 @@ async fn directory(env: Env) {
         names(&search(&https, "").await),
         BTreeSet::from(["Tea Room".into()])
     );
+
+    let reply = member.call(&rtk_broker::wire::JoinCardRead { space }).await;
+    let response = open_or_refusal::<Accepted>(&reply).unwrap();
+    let direct: Signed<Card> = rtk_codec::from_slice(&response.data.unwrap()).unwrap();
+    assert_eq!(direct, expected);
 
     for client in [owner, steward, member, newcomer] {
         client.close().await;

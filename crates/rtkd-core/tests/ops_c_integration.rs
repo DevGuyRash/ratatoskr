@@ -143,7 +143,7 @@ impl Drop for Daemon {
 }
 
 #[tokio::test]
-async fn unassembled_integrations_are_typed_and_gateway_is_evidence_gated() {
+async fn registration_inventory_is_readable_and_gateway_is_evidence_gated() {
     let state = tempfile::tempdir().unwrap();
     let daemon = Daemon::start(state.path()).await;
 
@@ -206,13 +206,7 @@ async fn unassembled_integrations_are_typed_and_gateway_is_evidence_gated() {
         .unwrap();
     assert!(matches!(
         response.reply,
-        Reply::Reported {
-            outcome: Outcome::TargetUnavailable,
-            result: None,
-            proposal_id: None,
-            reason: Some(reason),
-            ..
-        } if reason == "webhook registration service assembly"
+        Reply::Completed { result } if result.items.is_empty() && result.next_cursor.is_none()
     ));
 
     let response = daemon

@@ -39,6 +39,7 @@ fn classes() -> ClassReport {
         controller: "CC-3".parse().expect("class"),
         delegate: "D2".parse().expect("class"),
         basis: ClassBasis::Declared,
+        s2_guidance: None,
         unavailable: Vec::new(),
     }
 }

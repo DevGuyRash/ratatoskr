@@ -1,5 +1,7 @@
 //! Public domain requests travel over the real broker's TLS/PoP session.
 mod common;
+#[path = "common/damage.rs"]
+mod damage;
 use common::{Member, WAIT, loopback_network};
 use rtk_broker::config::OperatorConfig;
 use rtk_broker::{BrokerBuilder, BrokerKeys, Leases, ProviderPush, TrustAnchor};
@@ -218,6 +220,18 @@ async fn signed_domain_request_round_trips_and_preserves_broker_refusals() {
         .await
         .unwrap();
     assert_eq!(card.version, 1);
+    let damage = damage::DamagedBody::record_changed(
+        &alice,
+        "singleton",
+        b"principal-card".to_vec(),
+        damage::alter_signature::<rtk_proto::Card>,
+    );
+    let error = client
+        .publish_display_name("SDK fixture".into())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, rtk_sdk::SdkError::Store(_)), "{error:?}");
+    damage.lift();
     let repeated = client
         .publish_display_name("SDK fixture".into())
         .await
@@ -298,6 +312,31 @@ async fn signed_domain_request_round_trips_and_preserves_broker_refusals() {
             alice.endpoint.body(target).await.unwrap_err().outcome(),
             Outcome::TargetBurned
         );
+        for signature in [true, false] {
+            let damage = damage::DamagedBody::record_changed(
+                &alice,
+                "native-burn-notice",
+                damage::DamagedBody::message_key(target),
+                |bytes| {
+                    let mut notice: rtk_broker::wire::NoticeDeliver =
+                        rtk_codec::from_slice(bytes).unwrap();
+                    if signature {
+                        let mut annotation = rtk_codec::to_vec(&notice.annotation).unwrap();
+                        damage::alter_signature::<rtk_proto::DeliveryAnnotation>(&mut annotation);
+                        notice.annotation = rtk_codec::from_slice(&annotation).unwrap();
+                    } else {
+                        let rtk_broker::wire::Notice::Burn(burn) = &mut notice.notice else {
+                            panic!("burn fixture")
+                        };
+                        burn.authorization_ref[0] ^= 1;
+                    }
+                    *bytes = rtk_codec::to_vec(&notice).unwrap();
+                },
+            );
+            let error = client.burn(request.clone()).await.unwrap_err();
+            assert!(matches!(error, rtk_sdk::SdkError::Store(_)), "{error:?}");
+            damage.lift();
+        }
         let repeated = client.burn(request).await.unwrap();
         assert_eq!(
             repeated, annotation,

@@ -6,6 +6,21 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, PoisonError};
 
+/// Launch a process that may deliberately abort at a failpoint (§15.4).
+/// Disable Unix core dumps before exec so they cannot retain fixture secrets.
+pub fn crash_command(executable: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[cfg(unix)]
+    {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", r#"ulimit -c 0 && exec "$0" "$@""#])
+            .arg(executable);
+        command
+    }
+    #[cfg(not(unix))]
+    Command::new(executable)
+}
+
 /// Builds binary `bin` of workspace package `package` and returns its path.
 ///
 /// The build uses `Cargo.lock` as it is (`--locked`) and the same Cargo profile, target
@@ -25,7 +40,8 @@ pub fn bin_path(package: &str, bin: &str) -> PathBuf {
 
 /// Build a real binary with the explicitly requested optional backend features. The feature
 /// set is part of the cache key and the saved executable name, so concurrent fixtures cannot
-/// silently reuse a binary built for a different deployment.
+/// silently reuse a binary built for a different deployment. The saved executable is replaced
+/// atomically, so another test process may be running it while this one saves it again.
 pub fn bin_path_with_features(package: &str, bin: &str, features: &[&str]) -> PathBuf {
     static BUILT: Mutex<BTreeMap<(String, String, String), PathBuf>> = Mutex::new(BTreeMap::new());
     let mut features = features.to_vec();
@@ -33,10 +49,18 @@ pub fn bin_path_with_features(package: &str, bin: &str, features: &[&str]) -> Pa
     features.dedup();
     let features = features.join(",");
 
-    let mut built = BUILT.lock().unwrap_or_else(PoisonError::into_inner);
     let key = (package.to_owned(), bin.to_owned(), features.clone());
-    if let Some(path) = built.get(&key) {
-        return path.clone();
+    // Running fixtures must be able to launch cached clients during a long build of
+    // a different feature set. Only cache misses wait on the target lock.
+    let cached = || {
+        BUILT
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .cloned()
+    };
+    if let Some(path) = cached() {
+        return path;
     }
 
     let layout = Layout::of_current_exe();
@@ -46,6 +70,9 @@ pub fn bin_path_with_features(package: &str, bin: &str, features: &[&str]) -> Pa
     lock.lock()
         .unwrap_or_else(|e| panic!("cannot lock {}: {e}", lock_path.display()));
 
+    if let Some(path) = cached() {
+        return path;
+    }
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut cmd = Command::new(cargo);
     cmd.current_dir(env!("CARGO_MANIFEST_DIR"))
@@ -94,20 +121,57 @@ pub fn bin_path_with_features(package: &str, bin: &str, features: &[&str]) -> Pa
             features.replace(',', "-"),
             std::env::consts::EXE_SUFFIX
         ));
-        // Publish atomically: a process still running an earlier copy keeps its file, and the
-        // new copy replaces only the name ("Text file busy" otherwise).
-        let staged = layout.profile_dir.join(format!(
-            ".{bin}-{}-{}.staged",
-            features.replace(',', "-"),
-            std::process::id()
-        ));
-        std::fs::copy(&path, &staged).expect("stage feature-specific executable");
-        std::fs::rename(&staged, &saved).expect("save feature-specific executable");
+        save_executable(&path, &saved);
         saved
     };
-    drop(lock);
-    built.insert(key, path.clone());
+    BUILT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(key, path.clone());
     path
+}
+
+/// Publish `built` under the name `saved` without ever opening for writing a file that a process
+/// may execute.
+///
+/// Every test process saves the same feature build under the same name, and processes that
+/// saved it earlier may be running it, or about to exec it, while another saves it again. The
+/// build lock serializes the saves, not the executions. Copying over `saved` in place fails with
+/// ETXTBSY ("Text file busy") while any process runs it, and makes a concurrent exec fail or see
+/// a half-written file. So the new name is made under a temporary name in the same directory,
+/// named for this process, and renamed over `saved`: the rename is atomic, and a running process
+/// keeps the inode it started from.
+///
+/// The new name is a hard link to the built file, not a copy of it. A copy is a write, and a
+/// file that is open for writing cannot be executed: a thread of this process that starts a
+/// program while the copy is open forks a child that holds the open file until it execs, and
+/// until then an exec of the saved file fails with ETXTBSY. A link writes nothing. Cargo and the
+/// linker replace a build output by a new file and never write one in place, so a build of
+/// another feature set leaves the saved file as it was. Where the file system cannot link, the
+/// copy is the fallback.
+///
+/// When `saved` is already a link to the same file (another process saved the same unchanged
+/// build), the rename does nothing and leaves the temporary name behind, so the temporary name is
+/// removed afterwards if it is still there.
+fn save_executable(built: &Path, saved: &Path) {
+    let name = saved
+        .file_name()
+        .expect("saved executable has a file name")
+        .to_string_lossy();
+    let staged = saved.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    // What an earlier process with this ID left behind when it died.
+    let _ = std::fs::remove_file(&staged);
+    let made = std::fs::hard_link(built, &staged)
+        .or_else(|_| std::fs::copy(built, &staged).map(drop))
+        .and_then(|()| std::fs::rename(&staged, saved))
+        .and_then(|()| match std::fs::remove_file(&staged) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        });
+    if let Err(e) = made {
+        let _ = std::fs::remove_file(&staged);
+        panic!("save feature-specific executable {}: {e}", saved.display());
+    }
 }
 
 /// Where the running test executable lives inside a Cargo target directory.
@@ -175,5 +239,155 @@ impl Layout {
             profile,
             profile_dir: profile_dir.to_path_buf(),
         })
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::save_executable;
+    use std::os::unix::process::CommandExt;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    /// Make `to` a copy of `from`, in a child process. A file that this process writes is open
+    /// here for a while, and a thread that forks in that while hands the open file to a child
+    /// that keeps it until it execs: the file cannot be run meanwhile. A child process writes
+    /// the files these tests run, so that no handle to them is open here.
+    fn copied_by_a_child(from: &str, to: &Path) {
+        let copied = Command::new("cp").arg(from).arg(to).status().expect("cp");
+        assert!(copied.success(), "copy {from}");
+    }
+
+    /// Another test process is running the saved copy when this one saves the same feature
+    /// build again: the save succeeds, the new file is complete, and the running process keeps
+    /// its own copy.
+    #[test]
+    fn saving_over_a_running_executable_replaces_it_and_leaves_the_running_process_alone() {
+        // Next to the test executable, where this suite already runs programs from.
+        let exe = std::env::current_exe().expect("test executable");
+        let dir = tempfile::tempdir_in(exe.parent().expect("executable directory"))
+            .expect("temporary directory");
+        let (built, newer, saved) = (
+            dir.path().join("built"),
+            dir.path().join("newer"),
+            dir.path().join("saved"),
+        );
+        copied_by_a_child("/bin/sh", &built);
+        copied_by_a_child("/bin/sh", &newer);
+        // Bytes after the last segment tell the builds apart; the loader ignores them.
+        let marked = Command::new("sh")
+            .arg("-c")
+            .arg(r#"printf '\nsaved by the second process' >> "$0""#)
+            .arg(&newer)
+            .status()
+            .expect("sh");
+        assert!(marked.success(), "mark the second build");
+
+        save_executable(&built, &saved);
+        // Named `sh` for programs that choose what to run by their name (busybox).
+        let mut running = Command::new(&saved)
+            .arg0("sh")
+            .args(["-c", "read line; exit 0"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("run the saved copy");
+        // What breaks an in-place save: no process may write a file that another is running.
+        let in_place = std::fs::copy(&newer, &saved).expect_err("a running executable is busy");
+        assert_eq!(in_place.kind(), std::io::ErrorKind::ExecutableFileBusy);
+
+        save_executable(&newer, &saved);
+
+        assert_eq!(
+            std::fs::read(&saved).expect("saved copy"),
+            std::fs::read(&newer).expect("second build")
+        );
+        let status = Command::new(&saved)
+            .arg0("sh")
+            .args(["-c", "exit 7"])
+            .status()
+            .expect("run the replacement");
+        assert_eq!(status.code(), Some(7));
+        assert!(
+            running.try_wait().expect("poll").is_none(),
+            "the process that was running the old copy is undisturbed"
+        );
+        drop(running.stdin.take());
+        assert!(running.wait().expect("wait").success());
+        let mut left: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("list")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["built", "newer", "saved"], "no staging file is left");
+    }
+
+    /// Another test process saved the same unchanged build before this one, so the saved name is
+    /// already a link to the built file: saving it again changes nothing and leaves nothing
+    /// behind. A temporary name left by each such process would keep the executable of an older
+    /// build alive across rebuilds.
+    #[test]
+    fn saving_an_unchanged_build_again_leaves_no_staging_file() {
+        use std::os::unix::fs::MetadataExt;
+
+        let exe = std::env::current_exe().expect("test executable");
+        let dir = tempfile::tempdir_in(exe.parent().expect("executable directory"))
+            .expect("temporary directory");
+        let (built, saved) = (dir.path().join("built"), dir.path().join("saved"));
+        copied_by_a_child("/bin/sh", &built);
+
+        save_executable(&built, &saved);
+        save_executable(&built, &saved);
+
+        let mut left: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("list")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["built", "saved"], "no staging file is left");
+        assert_eq!(
+            std::fs::metadata(&built).expect("built").ino(),
+            std::fs::metadata(&saved).expect("saved").ino(),
+            "the saved file is still the built one"
+        );
+    }
+
+    /// Threads of this process start programs while a build is saved and run, as the tests that
+    /// share a process do: the saved file is never busy. A child forked while the saved file was
+    /// open for writing would hold it open until its exec, and the run would fail with ETXTBSY.
+    #[test]
+    fn saving_while_other_threads_start_programs_never_leaves_the_saved_file_busy() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let exe = std::env::current_exe().expect("test executable");
+        let dir = tempfile::tempdir_in(exe.parent().expect("executable directory"))
+            .expect("temporary directory");
+        let (built, saved) = (dir.path().join("built"), dir.path().join("saved"));
+        copied_by_a_child("/bin/sh", &built);
+
+        let stop = AtomicBool::new(false);
+        let mut busy = 0;
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    while !stop.load(Ordering::Relaxed) {
+                        let _ = Command::new("/bin/true").status();
+                    }
+                });
+            }
+            for _ in 0..1000 {
+                save_executable(&built, &saved);
+                let run = Command::new(&saved)
+                    .arg0("sh")
+                    .args(["-c", "exit 0"])
+                    .status();
+                match run {
+                    Ok(status) => assert!(status.success()),
+                    Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => busy += 1,
+                    Err(e) => panic!("run the saved copy: {e}"),
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        assert_eq!(busy, 0, "runs of the saved file that found it busy");
     }
 }

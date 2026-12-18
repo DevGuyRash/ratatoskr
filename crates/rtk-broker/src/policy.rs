@@ -85,7 +85,8 @@ pub struct SpacePolicy {
     pub confidentiality: Confidentiality,
     /// How a Listed space admits (§13.2); request-to-join is the default for a Listed space.
     pub join_mode: JoinMode,
-    /// The directory card, present exactly when the space is Listed.
+    /// Listed spaces require a directory card. Unlisted spaces may publish an
+    /// admission key to callers who already know the space identifier (§13.9).
     pub card: Option<Signed<Card>>,
     /// The largest request hop count (§6.4); bounded by the broker's own limit too.
     pub max_hops: u32,
@@ -166,7 +167,13 @@ impl SpacePolicy {
         let listed = self.visibility == Discoverability::Listed;
         let card_ok = match &self.card {
             None => !listed,
-            Some(card) => listed && card.statement.subject == CardSubject::Space(space),
+            Some(card) => {
+                card.statement.subject == CardSubject::Space(space)
+                    && (listed
+                        || (self.visibility == Discoverability::Unlisted
+                            && card.statement.admission_key.is_some()
+                            && card.statement.join_mode == Some(self.join_mode)))
+            }
         };
         let locked = !matches!(self.lock, MembershipLock::None);
         if !card_ok

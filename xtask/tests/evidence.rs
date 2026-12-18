@@ -368,3 +368,66 @@ fn real_cargo_results_are_published_for_the_executed_binary_only() {
         "primary test failure"
     );
 }
+
+#[test]
+fn a_named_group_is_bound_to_the_completed_test_and_backend_skips_block_publication_credit() {
+    let dir = tempfile::tempdir().unwrap();
+    evidence::run_tests(
+        &[
+            "test",
+            "--locked",
+            "-p",
+            "rtk-sdk",
+            "--test",
+            "archives",
+            "archives_on_sqlite",
+        ],
+        dir.path(),
+        "sqlite",
+    )
+    .unwrap();
+    let scopes = std::fs::read_dir(dir.path().join("capability-runs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    assert_eq!(scopes.len(), 1);
+    let file = std::fs::read_dir(&scopes[0])
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let record = rtk_labels::evidence::ResultRecord::from_artifact(
+        file.file_name().to_string_lossy(),
+        &std::fs::read(file.path()).unwrap(),
+    )
+    .unwrap();
+    let run = record.run();
+    assert_eq!(run.case, "archives_on_sqlite");
+    assert_eq!(run.target, ResultTarget::Group("NG-02".into()));
+    assert_eq!(run.outcome, RunOutcome::Passed);
+    let published = || {
+        evidence::publish_builds(&[], "test", dir.path(), Ok(())).unwrap();
+        let file = dir.path().join(format!(
+            "{}-evidence.json",
+            scopes[0].file_name().unwrap().to_string_lossy()
+        ));
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        let manifest: rtk_labels::EvidenceManifest =
+            serde_json::from_value(json["manifest"].clone()).unwrap();
+        assert_eq!(manifest.build_hash, run.build_hash);
+        manifest
+            .groups
+            .into_iter()
+            .filter(|g| g.covered)
+            .map(|g| g.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(published(), ["NG-02"]);
+    std::fs::write(
+        dir.path().join(xtask::results::POSTGRES_SKIPPED),
+        "promotion\tbackend unavailable\n",
+    )
+    .unwrap();
+    assert!(published().is_empty());
+}

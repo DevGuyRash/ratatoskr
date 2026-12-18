@@ -21,6 +21,29 @@ impl Account {
         check_id(&self.workspace)?;
         check_id(&self.user)
     }
+    /// §17.6. Use the enrolled bridge identity, never the platform user's
+    /// account identifier, for the MLS leaf and keep the conversation labeled.
+    pub fn pair_kind(
+        &self,
+        certificate: &rtk_proto::DeviceCertificate,
+        linked_principal: Option<PrincipalId>,
+        counterpart: PrincipalId,
+    ) -> Result<rtk_sdk::SpaceKind> {
+        self.validate()?;
+        if !matches!(
+            certificate.key_custody,
+            rtk_types::KeyCustody::OperatedBy(_)
+        ) {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        Ok(rtk_sdk::SpaceKind::BridgedPair {
+            bridge: certificate.principal,
+            platform: self.platform.name().into(),
+            platform_user: format!("{}/{}", self.workspace, self.user),
+            linked_principal,
+            counterpart,
+        })
+    }
     pub fn asserted_name(&self) -> String {
         format!(
             "bridge-asserted: {}:{}/{}",
@@ -388,28 +411,16 @@ pub async fn start_bridged(
     counterpart: PrincipalId,
     template: rtk_policy::TemplateDocument,
 ) -> Result<(rtk_types::SpaceId, Signed<rtk_sdk::Invitation>)> {
-    account.validate()?;
     let identity = endpoint.identity().await.map_err(mapped)?;
-    if !matches!(
-        identity.certificate.statement.key_custody,
-        rtk_types::KeyCustody::OperatedBy(_)
-    ) {
-        return Err(Outcome::PolicyDenied.into());
-    }
-    let bridge = identity.certificate.statement.principal;
+    let kind = account.pair_kind(&identity.certificate.statement, linked, counterpart)?;
     let space = endpoint
-        .create_space(
-            template,
-            rtk_sdk::SpaceKind::BridgedPair {
-                bridge,
-                platform: account.platform.name().into(),
-                platform_user: format!("{}/{}", account.workspace, account.user),
-                linked_principal: linked,
-                counterpart,
-            },
-        )
+        .create_space(template, kind)
         .await
         .map_err(mapped)?;
     let invitation = endpoint.invite(space, counterpart).await.map_err(mapped)?;
     Ok((space, invitation))
+}
+/// Approval buttons are navigation only; a platform account cannot answer a decision.
+pub fn approve_on_platform() -> Result<()> {
+    Err(Outcome::CeremonyRequired.into())
 }

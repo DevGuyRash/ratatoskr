@@ -106,7 +106,7 @@ async fn pass<G: Gate + 'static>(
     let client = runtime.sequencer().await?;
     let (carrier, _) = runtime.ensure_solo().await?;
     let owner = runtime.principal();
-    let records = crate::ops::notify::enabled::records(context).await?;
+    let records = crate::ops::notify::enabled::records(&context.state_dir).await?;
     for record in records
         .into_iter()
         .filter(|record| record.owner == owner && !record.removed)
@@ -394,7 +394,7 @@ impl<G: Gate> SecretUse<G> {
         )
         .map_err(|error| Error::refused(error.outcome(), "credential passport"))?;
         let token = secret_state::credential(
-            &self.context.state_dir,
+            self.context.endpoint()?.policy_keys(false).await?.as_ref(),
             &record,
             key.verifying_key().to_bytes(),
             now,

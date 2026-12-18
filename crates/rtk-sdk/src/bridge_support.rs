@@ -449,7 +449,7 @@ impl Endpoint {
                         .map(|inventory| inventory.declaration.statement.unknown_paths.clone())
                         .unwrap_or_default(),
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?;
             crate::egress::check_publication(ctx, space, &declaration)?;
             let inventory = rtk_proto::Signed::sign(
@@ -460,7 +460,7 @@ impl Endpoint {
                         .map(|inventory| inventory.host_parties.clone())
                         .unwrap_or_default(),
                 },
-                ctx.inner.keys.signing(),
+                ctx.inner.keys().signing(),
             )?;
             crate::outbox::queue(
                 ctx,

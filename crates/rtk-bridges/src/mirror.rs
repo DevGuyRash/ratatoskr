@@ -323,7 +323,7 @@ impl<T: PlatformTransport> Bridge<T> {
         let config = registration.config();
         let secret = row.kind == Kind::Secret;
         let locator = match self.endpoint.create_locator(row.message).await {
-            Ok(text) => Locator::parse(text)?,
+            Ok(text) => Locator::parse(text).map_err(crate::error::mapped)?,
             // Burned or hidden before it could be reported: nothing crosses.
             Err(_) => return Ok(None),
         };

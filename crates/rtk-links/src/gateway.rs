@@ -180,7 +180,7 @@ impl GatewayStore {
             if request.method == Method::Get
                 && self.row.declaration().mode == crate::RetrievalMode::Once
             {
-                return Ok(instructions(&self.row));
+                return Ok(instructions(&self.row, &facts));
             }
             self.row
                 .authorize_header(request.authorization, Some(self.principal))?;

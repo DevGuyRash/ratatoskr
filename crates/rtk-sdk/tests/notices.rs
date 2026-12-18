@@ -1,6 +1,8 @@
 //! Ordered broker notices, authorized burns and admission payloads (PRD §5, §8.5–§8.6, §13.9).
 
 mod common;
+#[path = "common/damage.rs"]
+mod damage;
 
 use common::{Member, WAIT, eventually};
 use rtk_broker::wire::{AuthorityAck, BurnSubmit, Notice, NoticeDeliver};
@@ -106,6 +108,20 @@ fn notice(pki: &common::Pki, space: SpaceId, seq: u64, notice: Notice) -> Frame 
     Frame::wrap(0, &NoticeDeliver::new(annotation, notice, None)).unwrap()
 }
 
+/// The creator of a space may disclose links of it (§13.5), so the policy an endpoint publishes
+/// for its own space names those rights for the owner.
+fn grant_link_rights(policy: &mut rtk_broker::SpacePolicy) {
+    policy.roles.get_mut("owner").unwrap().extend(
+        [
+            "declassify",
+            "link:create:L0",
+            "link:create:L1",
+            "link:create:L2",
+        ]
+        .map(|right| rtk_policy::Right::new(right).unwrap()),
+    );
+}
+
 #[tokio::test]
 async fn notices_authenticate_initial_policy_epoch_and_sequencer_generation() {
     let pki = common::system_pki();
@@ -120,6 +136,7 @@ async fn notices_authenticate_initial_policy_epoch_and_sequencer_generation() {
         .unwrap();
     let info = member.endpoint.space_info(space).await.unwrap();
     let mut policy = rtk_broker::SpacePolicy::new_private(member.principal);
+    grant_link_rights(&mut policy);
     policy.confidentiality = info.confidentiality;
     policy.visibility = info.discoverability;
     let mut initial: NoticeDeliver = notice(&pki, space, 1, Notice::Policy(Box::new(policy)))
@@ -205,6 +222,65 @@ async fn notices_authenticate_initial_policy_epoch_and_sequencer_generation() {
         member.endpoint.space_info(space).await.unwrap().cursor,
         Seq(2)
     );
+    let request = RequestId::from_bytes([169; 16]);
+    let key = [space.as_bytes().as_slice(), request.as_bytes().as_slice()].concat();
+    let expected = member
+        .endpoint
+        .request_budget_settlement(space, request)
+        .await
+        .unwrap();
+    assert_eq!(
+        expected,
+        Some((
+            "generation-fence".into(),
+            rtk_broker::budget::Settlement::Usage { actual: 0 }
+        ))
+    );
+    // P8: failed signatures, broken signed bindings and a record under the wrong request key
+    // are faults of this endpoint's own storage.
+    for mutation in 0..3 {
+        let damage = damage::DamagedBody::record_changed(
+            &member,
+            "budget-settlement",
+            key.clone(),
+            |bytes| {
+                let mut notice: NoticeDeliver = rtk_codec::from_slice(bytes).unwrap();
+                if mutation == 1 {
+                    notice.annotation.statement.epoch += 1;
+                } else if let Notice::BudgetSettled {
+                    request, ledger, ..
+                } = &mut notice.notice
+                {
+                    if mutation == 0 {
+                        ledger.push('!');
+                    } else {
+                        *request = RequestId::from_bytes([168; 16]);
+                        notice.annotation.statement.header_digest = notice.notice.digest().unwrap();
+                        notice.annotation =
+                            Signed::sign(notice.annotation.statement, &pki.broker).unwrap();
+                    }
+                } else {
+                    panic!("stored budget notice");
+                }
+                *bytes = rtk_codec::to_vec(&notice).unwrap();
+            },
+        );
+        let error = member
+            .endpoint
+            .request_budget_settlement(space, request)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, rtk_sdk::SdkError::Store(_)), "{error:?}");
+        damage.lift();
+    }
+    assert_eq!(
+        member
+            .endpoint
+            .request_budget_settlement(space, request)
+            .await
+            .unwrap(),
+        expected
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -240,6 +316,7 @@ async fn ordinary_sessions_apply_notices_in_order_and_skip_bad_join_payloads() {
         .unwrap();
     assert_eq!(client.wait_accepted(id, WAIT).await.unwrap(), Seq(1));
     let mut policy = rtk_broker::SpacePolicy::new_private(member.principal);
+    grant_link_rights(&mut policy);
     policy.generation = Generation(2);
     let later = notice(&pki, space, 4, Notice::Policy(Box::new(policy)));
     // A notice past a gap cannot acknowledge missing deliveries.
@@ -1332,6 +1409,7 @@ async fn ordinary_sessions_refuse_initial_policy_epoch_and_lower_generations() {
         );
         client.connected(WAIT).await.unwrap();
         let mut policy = rtk_broker::SpacePolicy::new_private(member.principal);
+        grant_link_rights(&mut policy);
         policy.visibility = info.discoverability;
         policy.confidentiality = info.confidentiality;
         if outcome == Outcome::PolicyDenied {

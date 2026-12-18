@@ -75,6 +75,34 @@ pub trait ApplyTxn: Send {
         request: rtk_types::RequestId,
     ) -> impl Future<Output = StoreResult<Option<crate::SeqClaim>>> + Send;
     fn get(&mut self, key: DedupKey) -> impl Future<Output = StoreResult<Option<Vec<u8>>>> + Send;
+    /// Read in input order under this transaction's scope lock. Missing and repeated
+    /// keys retain their positions.
+    fn get_many(
+        &mut self,
+        keys: &[DedupKey],
+    ) -> impl Future<Output = StoreResult<Vec<Option<Vec<u8>>>>> + Send {
+        async move {
+            let mut values = Vec::with_capacity(keys.len());
+            for &key in keys {
+                values.push(self.get(key).await?);
+            }
+            Ok(values)
+        }
+    }
+
+    /// Write distinct keys together without committing the caller's transaction.
+    fn put_many(
+        &mut self,
+        entries: std::collections::BTreeMap<DedupKey, Vec<u8>>,
+    ) -> impl Future<Output = StoreResult<()>> + Send {
+        async move {
+            for (key, value) in entries {
+                self.put(key, value).await?;
+            }
+            Ok(())
+        }
+    }
+
     fn put(
         &mut self,
         key: DedupKey,
@@ -109,6 +137,38 @@ pub trait JournalApplier: PrimaryStore {
         scope: Scope,
         key: DedupKey,
     ) -> impl Future<Output = StoreResult<Option<Vec<u8>>>> + Send;
+
+    /// Advisory reads in input order, including missing and repeated keys. Recheck
+    /// under the scope lock before updating any state.
+    fn states(
+        &self,
+        kind: JournalKind,
+        scope: Scope,
+        keys: &[DedupKey],
+    ) -> impl Future<Output = StoreResult<Vec<Option<Vec<u8>>>>> + Send {
+        async move {
+            let mut values = Vec::with_capacity(keys.len());
+            for &key in keys {
+                values.push(self.state(kind, scope, key).await?);
+            }
+            Ok(values)
+        }
+    }
+
+    /// Look up the two monotonic revocation markers for one authenticated
+    /// session. Native stores use one snapshot. The fallback reads each
+    /// marker separately, which is sufficient because neither can disappear.
+    fn contains_either(
+        &self,
+        kind: JournalKind,
+        scope: Scope,
+        keys: [DedupKey; 2],
+    ) -> impl Future<Output = StoreResult<bool>> + Send {
+        async move {
+            Ok(self.state(kind, scope, keys[0]).await?.is_some()
+                || self.state(kind, scope, keys[1]).await?.is_some())
+        }
+    }
 }
 
 /// Replays a bounded page at a time, checking the primary's recorded predecessor hash and the

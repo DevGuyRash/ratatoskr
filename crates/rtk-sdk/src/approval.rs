@@ -114,7 +114,7 @@ impl crate::Endpoint {
                 }
                 ApprovalBook::default().revoke(
                     &approval.approval,
-                    &crate::evidence::historical_key(ctx, approval.device)?,
+                    &crate::evidence::historical_signer(ctx, approval.device, &approval.approval)?,
                     ctx.now,
                     rtk_types::DurationMs::ZERO,
                 )?;
@@ -125,7 +125,7 @@ impl crate::Endpoint {
                         device: ctx.inner.device,
                         at: ctx.now,
                     },
-                    ctx.inner.keys.signing(),
+                    ctx.inner.keys().signing(),
                 )?;
                 let body = rtk_codec::to_vec(&revocation)?;
                 let id = crate::outbox::queue(
@@ -184,9 +184,11 @@ pub(crate) fn record_revocation(
         .map(|(_, approval)| approval)
         .find(|approval| approval.message == value.message && approval.approval == value.approval)
         .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
-    value
-        .approval
-        .verify(&crate::evidence::historical_key(ctx, approval.device)?)?;
+    value.approval.verify(&crate::evidence::historical_signer(
+        ctx,
+        approval.device,
+        &value.approval,
+    )?)?;
     let digest = value.approval.digest()?;
     if !consumed(ctx.tx, &digest)? {
         ctx.tx.put(kind::APPROVAL_REVOKED, &digest.0, &revocation)?;
@@ -331,9 +333,11 @@ pub(crate) fn committed(
     selected: &BTreeSet<ApprovalDigest>,
 ) -> Result<()> {
     for digest in selected {
-        if tx.get::<(SpaceId, RequestId)>(kind::APPROVAL_CONSUMED, &digest.0)?
-            != Some((space, request))
-        {
+        // The binding is this endpoint's own record, made at the commit point: one that is gone
+        // is a fault of its storage, and only one that names another request refuses.
+        let bound: (SpaceId, RequestId) =
+            tx.require(kind::APPROVAL_CONSUMED, &digest.0, "approval consumption")?;
+        if bound != (space, request) {
             return Err(Outcome::PolicyDenied.into());
         }
     }
@@ -348,7 +352,7 @@ fn evaluate(
     args: &[u8],
     selected: Option<&BTreeSet<ApprovalDigest>>,
 ) -> Result<BTreeSet<ApprovalDigest>> {
-    let descriptor = ctx.inner.registry.resolve(op);
+    let descriptor = crate::links::request_descriptor(ctx, record, op, args);
     if !required(record, &descriptor) {
         return Ok(BTreeSet::new());
     }
@@ -473,11 +477,11 @@ pub(crate) fn judge(
         let (ceremony_confirmed, separation) = match evidence {
             Some(evidence)
                 if (!decision.posture
-                    || ceremony::separated_device(
+                    || crate::receive::verdict(ceremony::separated_device(
                         ctx,
                         approval.principal,
                         evidence.confirmation.statement.device,
-                    )
+                    ))?
                     .is_ok())
                     && ceremony_matches(
                         &evidence,
@@ -486,7 +490,7 @@ pub(crate) fn judge(
                         decision.schema,
                         decision.args,
                         decision.at,
-                    ) =>
+                    )? =>
             {
                 (
                     true,
@@ -537,14 +541,18 @@ fn ceremony_matches(
     schema: &str,
     args: &[u8],
     now: Timestamp,
-) -> bool {
-    let Ok(proposal) = ceremony::restore_approval(&evidence.proposal, args) else {
-        return false;
+) -> Result<bool> {
+    // The proposal is this endpoint's own record, and decodes: what no longer does is a fault of
+    // its storage, and is not a decision that differs from this approval.
+    let Ok(proposal) =
+        crate::receive::verdict(ceremony::restore_approval(&evidence.proposal, args))?
+    else {
+        return Ok(false);
     };
     let Ok(ceremony::TypedDecision::HumanApproval(decided)) = ceremony::decision(&proposal) else {
-        return false;
+        return Ok(false);
     };
-    decided.approval == approval.statement
+    Ok(decided.approval == approval.statement
         && decided.schema == schema
         && evidence.proposal.principal == approval.statement.approver_principal
         && ceremony::complete(
@@ -556,7 +564,7 @@ fn ceremony_matches(
             // it later is not a new confirmation.
             evidence.confirmation.statement.confirmed_at.min(now),
         )
-        .is_ok()
+        .is_ok())
 }
 
 /// Mark approvals consumed: at the attempt's acknowledged journal append, or at an E1 commit.

@@ -224,7 +224,10 @@ async fn credential(
     );
     let metadata: SecretMetadataInput = serde_json::from_value(metadata).unwrap();
     let Reply::Completed { result: plan } = daemon
-        .call::<ops::SecretPut>(&SecretPutRequest { metadata })
+        .call::<ops::SecretPut>(&SecretPutRequest {
+            source: Default::default(),
+            metadata,
+        })
         .await
         .reply
     else {

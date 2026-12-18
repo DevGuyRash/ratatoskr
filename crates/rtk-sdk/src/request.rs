@@ -31,6 +31,15 @@ pub(crate) struct ClaimRecord {
     pub principal: PrincipalId,
     pub generation: Generation,
     pub at: Timestamp,
+    #[serde(skip)]
+    expires_at: Option<Timestamp>,
+}
+
+impl ClaimRecord {
+    pub fn expires(self) -> Timestamp {
+        // A pre-upgrade claim has no proven broker deadline. Fence it until a sequenced renewal.
+        self.expires_at.unwrap_or(self.at)
+    }
 }
 
 /// A request this endpoint holds, sent or received. Its arguments are content and live in the
@@ -73,20 +82,72 @@ pub(crate) fn load(
     space: SpaceId,
     request: RequestId,
 ) -> Result<Option<RequestRecord>> {
-    tx.get(kind::REQUEST, &key(space, request))
+    let key = key(space, request);
+    let mut record: Option<RequestRecord> = tx.get(kind::REQUEST, &key)?;
+    if let Some(claim) = record.as_mut().and_then(|record| record.claim.as_mut()) {
+        claim.expires_at = tx.get("claim-deadline", &key)?;
+    }
+    Ok(record)
 }
 
 pub(crate) fn require(tx: &Tx<'_>, space: SpaceId, request: RequestId) -> Result<RequestRecord> {
     load(tx, space, request)?.ok_or(SdkError::Outcome(Outcome::NotFound))
 }
 
-/// The request's arguments, unless its message burned.
-pub(crate) fn args(
+/// Whether this endpoint recorded that the content of the request's message is gone: a burn
+/// removes the request's secret columns together with its message.
+fn content_gone(tx: &Tx<'_>, space: SpaceId, request: RequestId) -> Result<bool> {
+    match load(tx, space, request)? {
+        Some(held) => crate::dispatch::content_gone(tx, held.message()),
+        None => Ok(false),
+    }
+}
+
+/// The sealed body of the message that carries the request, as this endpoint validated it. The
+/// arguments and the effect key are copied out of it when the request is recorded, and the
+/// copies are checked against it when they are read: a copy that differs was damaged in storage.
+fn carried(tx: &Tx<'_>, space: SpaceId, request: RequestId) -> Result<rtk_proto::SealedBody> {
+    let held = require(tx, space, request)?;
+    let message = crate::receive::held(tx, held.message())?;
+    crate::receive::held_body(tx, &message)
+}
+
+/// The request's arguments: `target-burned` where its message burned, and a fault of this
+/// endpoint's own storage where they are missing without a burn recorded
+/// ([`crate::store::kept`]) or differ from the ones its message carries.
+pub(crate) fn args(tx: &Tx<'_>, space: SpaceId, request: RequestId) -> Result<Zeroizing<Vec<u8>>> {
+    let args = crate::store::kept(
+        tx.get_secret(kind::REQUEST, &key(space, request))?,
+        "request arguments",
+        || content_gone(tx, space, request),
+    )?;
+    match carried(tx, space, request)?.payload {
+        rtk_proto::Payload::Request(payload) if payload.args == *args => Ok(args),
+        _ => Err(crate::store::corrupt("request arguments")),
+    }
+}
+
+/// The key of the request's external effect, stored with the request and deleted by the burn of
+/// its message: `target-burned` where that burn is recorded, and a fault of this endpoint's own
+/// storage where the key is missing, has not the length it was stored with, or differs from the
+/// one its message carries.
+pub(crate) fn effect_key(
     tx: &Tx<'_>,
     space: SpaceId,
     request: RequestId,
-) -> Result<Option<Zeroizing<Vec<u8>>>> {
-    tx.get_secret(kind::REQUEST, &key(space, request))
+) -> Result<rtk_crypto::EffectKey> {
+    let bytes = crate::store::kept(
+        tx.get_secret(kind::EFFECT_KEY, &key(space, request))?,
+        "effect key",
+        || content_gone(tx, space, request),
+    )?;
+    let stored: [u8; 32] = crate::store::exact(&bytes, "effect key")?;
+    match carried(tx, space, request)?.effect_key {
+        Some(carried) if *carried.expose_secret() == stored => {
+            Ok(rtk_crypto::EffectKey::from_bytes(stored))
+        }
+        _ => Err(crate::store::corrupt("effect key")),
+    }
 }
 
 pub(crate) fn store(tx: &Tx<'_>, record: &RequestRecord) -> Result<()> {
@@ -160,8 +221,13 @@ pub(crate) fn apply_claim(
     let Some(mut held) = load(tx, header.space, header.request_id)? else {
         return Ok(());
     };
+    let expires = || {
+        at.checked_add(change.lease().ok_or(Outcome::Malformed)?)
+            .filter(|expiry| *expiry > at)
+            .ok_or(Outcome::Malformed)
+    };
     match change {
-        StateChange::Claim => {
+        StateChange::Claim | StateChange::ClaimFor(_) => {
             if held
                 .claim
                 .is_none_or(|claim| header.claim_generation > claim.generation)
@@ -171,14 +237,16 @@ pub(crate) fn apply_claim(
                     principal,
                     generation: header.claim_generation,
                     at,
+                    expires_at: Some(expires()?),
                 });
             }
         }
-        StateChange::Renew => {
+        StateChange::Renew | StateChange::RenewFor(_) => {
             if let Some(claim) = held.claim.as_mut()
                 && claim.device == header.sender_device
                 && claim.generation == header.claim_generation
             {
+                claim.expires_at = Some(claim.expires().max(expires()?));
                 claim.at = at;
             }
         }
@@ -191,6 +259,13 @@ pub(crate) fn apply_claim(
         }
         _ => return Ok(()),
     }
+    // Keep the existing request encoding. The deadline is written atomically with the claim.
+    let key = key(header.space, header.request_id);
+    if let Some(deadline) = held.claim.and_then(|claim| claim.expires_at) {
+        tx.put("claim-deadline", &key, &deadline)?;
+    } else {
+        tx.delete("claim-deadline", &key)?;
+    }
     store(tx, &held)
 }
 
@@ -198,31 +273,30 @@ pub(crate) fn apply_claim(
 /// with the `complete` transition at the current claim generation, and comes from the claim's
 /// device; the request must still be open (or closed by this very result, when it is checked
 /// again from the held copy). Anything else is refused: a result never closes a request in
-/// another space, without a claim, from a stale holder, or twice.
+/// another space, without a claim, from a stale holder, or twice. A failure to read the held
+/// request is an error of this endpoint's own storage, returned as such: it is no verdict about
+/// the result.
 pub(crate) fn check_result(
     tx: &Tx<'_>,
     header: &PublicHeader,
     payload: &ResultPayload,
     message: MessageRef,
-) -> std::result::Result<(), Outcome> {
+) -> Result<()> {
     if header.parent_request != Some(payload.request)
         || header.claimed_state_change != Some(StateChange::Complete)
     {
-        return Err(Outcome::PolicyDenied);
+        return Err(Outcome::PolicyDenied.into());
     }
-    let held = load(tx, header.space, payload.request)
-        .map_err(|e| rtk_types::HasOutcome::outcome(&e))?
-        .ok_or(Outcome::PolicyDenied)?;
-    crate::safety::boundary_for_result(tx, header.space, payload.request)
-        .map_err(|e| rtk_types::HasOutcome::outcome(&e))?;
+    let held = load(tx, header.space, payload.request)?.ok_or(Outcome::PolicyDenied)?;
+    crate::safety::boundary_for_result(tx, header.space, payload.request)?;
     let claim = held.claim.ok_or(Outcome::Fenced)?;
     if claim.device != header.sender_device || claim.generation != header.claim_generation {
-        return Err(Outcome::Fenced);
+        return Err(Outcome::Fenced.into());
     }
     match &held.result {
         None => Ok(()),
         Some((_, by)) if *by == message => Ok(()),
-        Some(_) => Err(Outcome::PolicyDenied),
+        Some(_) => Err(Outcome::PolicyDenied.into()),
     }
 }
 
@@ -235,7 +309,7 @@ pub(crate) fn close(
     message: MessageRef,
     at: Timestamp,
 ) -> Result<()> {
-    check_result(tx, header, payload, message).map_err(SdkError::Outcome)?;
+    check_result(tx, header, payload, message)?;
     let mut held = require(tx, header.space, payload.request)?;
     if held.result.is_some() {
         return Ok(());

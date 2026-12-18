@@ -370,9 +370,7 @@ fn holder(
         return requester(ctx, space, request, sender);
     }
     if held.claim.is_none_or(|claim| {
-        claim.device != device
-            || claim.generation != generation
-            || claim.at.saturating_add(crate::CLAIM_LEASE) <= at
+        claim.device != device || claim.generation != generation || claim.expires() <= at
     }) {
         return Err(Outcome::Fenced.into());
     }
@@ -604,7 +602,7 @@ pub(crate) fn notify(
     if !targets.contains(&me) {
         return Ok(());
     }
-    let tier = crate::posture::current(ctx.tx, ctx.inner.device, ctx.now)?
+    let tier = crate::posture::current(ctx.tx, &ctx.inner.trust, ctx.inner.device, ctx.now)?
         .map_or(rtk_types::WakeTier::A, |p| p.declaration.wake_tier);
     let consent =
         crate::consent::decide(ctx, rtk_proto::ConsentAction::Wake, &record, sender, None)?

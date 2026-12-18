@@ -6,12 +6,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub struct Lifecycle {
     endpoint_running: Arc<AtomicBool>,
     pub shutdown: tokio_util::sync::CancellationToken,
+    pub(super) reminders: Arc<tokio::sync::Notify>,
 }
 impl Default for Lifecycle {
     fn default() -> Self {
         Self {
             endpoint_running: Arc::new(AtomicBool::new(true)),
             shutdown: Default::default(),
+            reminders: Default::default(),
         }
     }
 }
@@ -27,14 +29,11 @@ impl Lifecycle {
     }
 }
 
-pub async fn dispatch(
+pub(super) async fn dispatch(
     operation: OperationId,
     request: Request,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
-    if request.operation() != operation {
-        return Err(Error::malformed("daemon operation mismatch"));
-    }
     match (operation, request) {
         (OperationId::DaemonStatus, Request::DaemonStatus(_)) => status(operation, &context).await,
         (OperationId::DaemonStart, Request::DaemonStart(input)) => {
@@ -50,7 +49,15 @@ pub async fn dispatch(
                     peer.start().await?;
                 }
                 rtk_api::dto::DaemonRole::Broker => {
-                    context.endpoint()?.start_embedded_broker().await?
+                    if let Some((_, peer)) = context
+                        .peers
+                        .iter()
+                        .find(|(role, _)| *role == ProcessRole::Broker)
+                    {
+                        peer.clone().start().await?;
+                    } else {
+                        context.endpoint()?.start_embedded_broker().await?;
+                    }
                 }
                 _ => return Err(Error::refused(Outcome::NotFound, "configured daemon role")),
             }
@@ -75,13 +82,26 @@ pub async fn dispatch(
                     peer.stop().await?;
                 }
                 rtk_api::dto::DaemonRole::Broker => {
-                    context.endpoint()?.stop_embedded_broker().await?;
+                    if let Some((_, peer)) = context
+                        .peers
+                        .iter()
+                        .find(|(role, _)| *role == ProcessRole::Broker)
+                    {
+                        peer.clone().stop().await?;
+                    } else {
+                        context.endpoint()?.stop_embedded_broker().await?;
+                    }
                 }
                 _ => return Err(Error::refused(Outcome::NotFound, "configured daemon role")),
             }
             status(operation, &context).await
         }
         (OperationId::Install, Request::Install(input)) => {
+            if input.system && !cfg!(target_os = "linux") {
+                return Err(Error::absent(
+                    "system service installation on this platform",
+                ));
+            }
             let executable = std::env::current_exe()?;
             let bytes = match tokio::fs::read(context.state_dir.join("distribution.rce")).await {
                 Ok(bytes) => bytes,
@@ -131,7 +151,7 @@ pub async fn dispatch(
                 let directory = context.state_dir.join("bin");
                 tokio::task::spawn_blocking(move || -> Result<()> {
                     rtk_ipc::ensure_secure_socket_dir(&directory)?;
-                    let target = directory.join("rtkd");
+                    let target = directory.join(format!("rtkd{}", std::env::consts::EXE_SUFFIX));
                     let source = source_bytes;
                     if target.try_exists()? {
                         if std::fs::symlink_metadata(&target)?.file_type().is_symlink()
@@ -144,9 +164,11 @@ pub async fn dispatch(
                         return Ok(());
                     }
                     use std::io::Write;
+                    #[cfg(unix)]
                     use std::os::unix::fs::PermissionsExt;
                     let mut staged = tempfile::NamedTempFile::new_in(&directory)?;
                     staged.write_all(&source)?;
+                    #[cfg(unix)]
                     staged
                         .as_file()
                         .set_permissions(std::fs::Permissions::from_mode(0o700))?;
@@ -154,7 +176,7 @@ pub async fn dispatch(
                     staged
                         .persist_noclobber(&target)
                         .map_err(|error| Error::from(error.error))?;
-                    std::fs::File::open(directory)?.sync_all()?;
+                    rtk_crypto::private_fs::sync_directory(directory)?;
                     Ok(())
                 })
                 .await
@@ -179,6 +201,7 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
     for (role, peer) in &context.peers {
         let daemon_role = match role {
             ProcessRole::Custodian => Some(rtk_api::dto::DaemonRole::Custodian),
+            ProcessRole::Authority => Some(rtk_api::dto::DaemonRole::Authority),
             ProcessRole::Broker => Some(rtk_api::dto::DaemonRole::Broker),
             _ => None,
         };
@@ -189,11 +212,55 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
             }
         }
     }
-    running.retain(|role| *role != rtk_api::dto::DaemonRole::Broker);
-    if let Some(endpoint) = &context.endpoint
-        && endpoint.sequencer().await.is_ok()
+    if !context
+        .peers
+        .iter()
+        .any(|(role, _)| *role == ProcessRole::Broker)
     {
-        running.push(rtk_api::dto::DaemonRole::Broker);
+        running.retain(|role| *role != rtk_api::dto::DaemonRole::Broker);
+    }
+    let mut held = None;
+    if let Some(endpoint) = &context.endpoint {
+        if !running.contains(&rtk_api::dto::DaemonRole::Broker)
+            && endpoint.sequencer().await.is_ok()
+        {
+            running.push(rtk_api::dto::DaemonRole::Broker);
+        }
+        // A broker client that stopped at something it could not handle, a delivery it could not
+        // apply, a queued message it could not prepare or a step of its session it could not take,
+        // is the operator's to see (PRD P8, §21.3): the retry is bounded, and the bound ends in
+        // this report, not in silence.
+        held = match endpoint.broker_status().await {
+            Some(rtk_sdk::ClientStatus::DeliveryHeld {
+                space,
+                seq,
+                outcome,
+            }) => Some(rtk_api::dto::Held::Delivery {
+                space,
+                seq,
+                outcome,
+            }),
+            Some(rtk_sdk::ClientStatus::SendHeld {
+                space,
+                entry,
+                outcome,
+            }) => Some(rtk_api::dto::Held::Send {
+                space,
+                entry: entry.map(|entry| rtk_api::dto::OutboxId(entry.0)),
+                outcome,
+            }),
+            Some(rtk_sdk::ClientStatus::SessionHeld { step, outcome }) => {
+                Some(rtk_api::dto::Held::Session {
+                    step: match step {
+                        rtk_sdk::SessionStep::Start => rtk_api::dto::SessionStep::Start,
+                        rtk_sdk::SessionStep::Resume => rtk_api::dto::SessionStep::Resume,
+                        rtk_sdk::SessionStep::Reports => rtk_api::dto::SessionStep::Reports,
+                    },
+                    outcome,
+                })
+            }
+            _ => None,
+        };
     }
     crate::api::completed(
         operation,
@@ -205,6 +272,7 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
                 || context.agents.disclosure_retirement_overdue().await,
             running,
             classes: context.classes.clone(),
+            held,
         },
     )
 }

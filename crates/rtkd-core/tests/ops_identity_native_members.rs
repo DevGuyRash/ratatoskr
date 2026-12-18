@@ -1,5 +1,5 @@
 //! Real broker membership and fork publication (PRD §4.3, §4.7, §6.6, §12.4).
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 #[path = "ops_identity_tokens.rs"]
 #[allow(dead_code, unused_imports)]
 mod fixture;
@@ -7,20 +7,28 @@ use rtk_api::{dto::*, ops};
 use std::{path::Path, sync::Arc};
 fn main() {
     let args: Vec<_> = std::env::args().collect();
-    if args.get(1).is_some_and(|arg| arg == "broker") {
-        #[cfg(target_os = "linux")]
-        if let Some(index) = args.iter().position(|arg| arg == "--parent-pid") {
-            rtkd_core::process::prepare_managed_child(args[index + 1].parse().unwrap()).unwrap();
-        }
-        tokio::runtime::Runtime::new()
-            .unwrap()
-            .block_on(broker(&args));
-    } else {
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
-            members().await;
-            sibling_revocation().await;
-        });
+    let child = args.get(1).is_some_and(|arg| arg == "broker");
+    #[cfg(target_os = "linux")]
+    if child && let Some(index) = args.iter().position(|arg| arg == "--parent-pid") {
+        rtkd_core::process::prepare_managed_child(args[index + 1].parse().unwrap()).unwrap();
     }
+    // This harness-free executable also hosts the broker. The MSVC debug
+    // futures exceed the executable's default main-thread stack.
+    std::thread::Builder::new()
+        .name("native-members".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            if child {
+                runtime.block_on(broker(&args));
+            } else {
+                runtime.block_on(members());
+                runtime.block_on(sibling_revocation());
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 }
 
 async fn sibling_revocation() {
@@ -33,6 +41,21 @@ async fn sibling_revocation() {
     let mut create = fixture::support_create();
     create.history_policy = HistoryPolicy::None;
     let space = completed(alice.call::<ops::SpaceCreate>(&create).await).space;
+    alice.runtime.start_embedded_broker().await.unwrap();
+    let client = alice.runtime.sequencer().await.unwrap();
+    // The fixture certified the sibling locally. Publish that device-set change through
+    // the principal's journal and identity authority before its space admission: the home
+    // broker validates the joining device against its current KT entry.
+    a.submit_identity_record(
+        &client,
+        rtk_identity::IdentityRecord::DeviceSet(rtk_identity::DeviceSetChange::Admitted {
+            certificate: b.identity().await.unwrap().certificate,
+            signer: a.device_key(),
+        }),
+    )
+    .await
+    .unwrap();
+    rtkd_core::identity::maintain(&alice.runtime).await.unwrap();
     let rtk_sdk::JoinDecision::Offer(offer) = b
         .consider_invitation(a.invite(space, sibling.runtime.principal()).await.unwrap())
         .await
@@ -42,8 +65,6 @@ async fn sibling_revocation() {
     };
     let pending = a.admit(*offer).await.unwrap();
     a.bind_native_admission(pending).await.unwrap();
-    alice.runtime.start_embedded_broker().await.unwrap();
-    let client = alice.runtime.sequencer().await.unwrap();
     // A requested remote attachment preserves a running embedded session. Only changing
     // an already remote session's provisioned URL replaces its client.
     let directory = alice.directory.path().join("broker");
@@ -117,6 +138,13 @@ async fn broker(args: &[String]) {
     )
     .await
     .unwrap();
+    // BrokerSession normally kills and reaps this child. EOF covers an abrupt parent exit.
+    #[cfg(not(target_os = "linux"))]
+    {
+        assert!(args.iter().any(|arg| arg == "--parent-stdin"));
+        rtk_broker::parent_closed().await.unwrap();
+    }
+    #[cfg(target_os = "linux")]
     tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .unwrap()
         .recv()

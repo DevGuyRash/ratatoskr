@@ -71,7 +71,10 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
             .await
             .is_err()
     );
-    let projection = ledger_from_event(creation_request.statement.attempt.clone());
+    let projection = ledger_from_event(
+        creation_request.statement.attempt.clone(),
+        Some(creation_request.statement.record.declaration().link),
+    );
     let mut forged = creation_request.clone();
     forged.statement.sealed_declaration.push(9);
     assert!(
@@ -102,14 +105,14 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
     let mut second = serde_json::to_value(&creation_request.statement).unwrap();
     second["record"]["declaration"]["link"] = serde_json::to_value(id(83)).unwrap();
     let second: wire::CreateRequest = serde_json::from_value(second).unwrap();
+    // Rebuild the projection from the second request, as the broker does. It
+    // must reach the persistent one-link-per-ledger guard even with a matching ID.
+    let projection = ledger_from_event(second.attempt.clone(), Some(id(83)));
+    let second = rtk_proto::Signed::sign(second, &signer()).unwrap();
+    wire::CreateRequest::verify(second.clone(), &certificate(), &projection, NOW).unwrap();
     assert!(
         store
-            .create_request(
-                rtk_proto::Signed::sign(second, &signer()).unwrap(),
-                certificate(),
-                projection,
-                &pool()
-            )
+            .create_request(second, certificate(), projection, &pool())
             .await
             .is_err()
     );
@@ -1475,7 +1478,7 @@ fn creator_exports_signed_frame() {
     let event = plan
         .disclosure_event(attempt(82), &effect_key(), &signer())
         .unwrap();
-    let ledger = ledger_from_event(event.clone());
+    let ledger = ledger_from_event(event.clone(), Some(plan.declaration().link));
     let row = NewLink::new(
         plan.activate(&ledger, &effect_key(), NOW).unwrap(),
         Some(cipher()),

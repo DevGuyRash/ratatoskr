@@ -13,8 +13,8 @@ use rtk_proto::BrokerId;
 use rtk_store::{
     JournalApplier, JournalStore, PrimaryStore, SqliteJournalStore, SqlitePrimaryStore,
 };
+use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use zeroize::Zeroizing;
 
 use crate::broker::BrokerBuilder;
@@ -98,17 +98,11 @@ fn tls_identity(
     {
         None
     } else {
-        let cert_pem = read(&cert_path)?;
-        let mut chain = Vec::new();
-        for cert in CertificateDer::pem_slice_iter(&cert_pem) {
-            chain.push(cert.map_err(|_| BrokerError::Config("malformed TLS certificate".into()))?);
-        }
-        let key_pem = Zeroizing::new(read(&config.state_path(&config.server.tls_key))?);
-        let key = PrivatePkcs8KeyDer::from_pem_slice(&key_pem)
-            .map_err(|_| BrokerError::Config("the TLS key must be a PKCS#8 PEM key".into()))?;
         let identity =
-            TlsIdentity::from_pkcs8(chain, Zeroizing::new(key.secret_pkcs8_der().to_vec()))
-                .map_err(|_| BrokerError::Config("unusable TLS certificate or key".into()))?;
+            TlsIdentity::from_files(&cert_path, &config.state_path(&config.server.tls_key))
+                .map_err(|e| {
+                    BrokerError::Config(format!("unusable TLS certificate or key: {e}"))
+                })?;
         Some(identity)
     };
     let proxy = match &config.server.proxy_ca {
@@ -142,15 +136,11 @@ fn federation(
     let Some(federation) = &config.federation else {
         return Ok(None);
     };
-    let chain = certificates(
-        &read(&config.state_path(&federation.tls_cert))?,
-        "federation certificate",
-    )?;
-    let key_pem = Zeroizing::new(read(&config.state_path(&federation.tls_key))?);
-    let key = PrivatePkcs8KeyDer::from_pem_slice(&key_pem)
-        .map_err(|_| BrokerError::Config("the federation key must be a PKCS#8 PEM key".into()))?;
-    let identity = TlsIdentity::from_pkcs8(chain, Zeroizing::new(key.secret_pkcs8_der().to_vec()))
-        .map_err(|_| BrokerError::Config("unusable federation certificate or key".into()))?;
+    let identity = TlsIdentity::from_files(
+        &config.state_path(&federation.tls_cert),
+        &config.state_path(&federation.tls_key),
+    )
+    .map_err(|e| BrokerError::Config(format!("unusable federation certificate or key: {e}")))?;
     let mut peers = Vec::new();
     for peer in &federation.peers {
         let key = data_encoding::HEXLOWER_PERMISSIVE
@@ -201,6 +191,20 @@ fn trust(config: &BrokerConfig) -> BrokerResult<Vec<TrustAnchor>> {
 /// Start a broker from `config`. `restored` marks a start after loading the primary from a
 /// backup (§19).
 pub async fn launch(config: &BrokerConfig, restored: bool) -> BrokerResult<Launched> {
+    launch_with_enrollment(config, restored, None).await
+}
+
+/// Start the ordinary broker with an optional supervised device-code service (§4.2).
+pub async fn launch_with_enrollment(
+    config: &BrokerConfig,
+    restored: bool,
+    enrollment: Option<Arc<dyn crate::DeviceCodeService>>,
+) -> BrokerResult<Launched> {
+    if enrollment.is_some() && config.server.proxy_ca.is_some() {
+        return Err(BrokerError::Config(
+            "device codes require direct TLS".into(),
+        ));
+    }
     #[cfg(not(feature = "acme"))]
     if config.acme.is_some() {
         return Err(BrokerError::refused(rtk_types::Outcome::CapabilityAbsent));
@@ -210,8 +214,11 @@ pub async fn launch(config: &BrokerConfig, restored: bool) -> BrokerResult<Launc
         return Err(BrokerError::refused(rtk_types::Outcome::CapabilityAbsent));
     }
 
-    std::fs::create_dir_all(&config.state.dir)
-        .map_err(|e| BrokerError::Config(format!("cannot create the state directory: {e}")))?;
+    #[cfg(windows)]
+    let created = rtk_crypto::private_fs::directory(&config.state.dir);
+    #[cfg(not(windows))]
+    let created = std::fs::create_dir_all(&config.state.dir);
+    created.map_err(|e| BrokerError::Config(format!("cannot create the state directory: {e}")))?;
     match (
         &config.store,
         &config.journal.authority,
@@ -230,7 +237,10 @@ pub async fn launch(config: &BrokerConfig, restored: bool) -> BrokerResult<Launc
                 open_sqlite(config.state_path(a), |path| SqliteJournalStore::open(path)).await?;
             let evidence =
                 open_sqlite(config.state_path(e), |path| SqliteJournalStore::open(path)).await?;
-            start(config, primary, authority, evidence, false, restored).await
+            start(
+                config, primary, authority, evidence, false, restored, enrollment,
+            )
+            .await
         }
         #[cfg(feature = "postgres")]
         (StoreConfig::Postgres { conninfo, ca }, journals_a, journals_e) => {
@@ -239,7 +249,10 @@ pub async fn launch(config: &BrokerConfig, restored: bool) -> BrokerResult<Launc
             match (journals_a, journals_e) {
                 (JournalTarget::Postgres { .. }, JournalTarget::Postgres { .. }) => {
                     let (authority, evidence) = pg_journals(config, &primary).await?;
-                    start(config, primary, authority, evidence, true, restored).await
+                    start(
+                        config, primary, authority, evidence, true, restored, enrollment,
+                    )
+                    .await
                 }
                 (JournalTarget::Sqlite { path: a }, JournalTarget::Sqlite { path: e }) => {
                     let authority =
@@ -248,7 +261,10 @@ pub async fn launch(config: &BrokerConfig, restored: bool) -> BrokerResult<Launc
                     let evidence =
                         open_sqlite(config.state_path(e), |path| SqliteJournalStore::open(path))
                             .await?;
-                    start(config, primary, authority, evidence, true, restored).await
+                    start(
+                        config, primary, authority, evidence, true, restored, enrollment,
+                    )
+                    .await
                 }
                 _ => Err(BrokerError::Config(
                     "both journals must use the same backend".into(),
@@ -278,8 +294,17 @@ async fn open_sqlite<T>(
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
+    // LockFileEx excludes SQLite's own second handle on Windows.
+    #[cfg(windows)]
+    let lock_path = {
+        let mut name = path.as_os_str().to_owned();
+        name.push(".init-lock");
+        std::path::PathBuf::from(name)
+    };
+    #[cfg(not(windows))]
+    let lock_path = &path;
     let lock = options
-        .open(&path)
+        .open(lock_path)
         .map_err(|_| BrokerError::Failed("open SQLite database"))?;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
@@ -326,6 +351,7 @@ async fn start<P, J>(
     evidence: J,
     postgres: bool,
     restored: bool,
+    enrollment: Option<Arc<dyn crate::DeviceCodeService>>,
 ) -> BrokerResult<Launched>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -389,7 +415,18 @@ where
     };
     let fcm = match &config.push.fcm_credentials {
         Some(path) => {
-            let account = Zeroizing::new(read(&config.state_path(path))?);
+            use std::io::Read;
+            let mut account = Zeroizing::new(Vec::new());
+            let invalid =
+                || BrokerError::Config("FCM: expected a private service account file".into());
+            rtk_crypto::private_fs::open(config.state_path(path))
+                .map_err(|_| invalid())?
+                .take(128 * 1024 + 1)
+                .read_to_end(&mut account)
+                .map_err(|_| invalid())?;
+            if account.len() > 128 * 1024 {
+                return Err(invalid());
+            }
             Some(Fcm::new(
                 &account,
                 Fcm::network(clock.clone())?,
@@ -473,7 +510,8 @@ where
     .behind_proxy(config.server.proxy_ca.is_some())
     .kt_origin(KT_ORIGIN)
     .restored(restored)
-    .postgres(postgres);
+    .postgres(postgres)
+    .enrollment(enrollment);
     #[cfg(feature = "acme")]
     let broker = match renewal {
         Some(owner) => broker.certificate_renewal(owner),
@@ -490,20 +528,9 @@ where
             let mut gateways = Vec::new();
             for day in &gateway.seeds {
                 let seed_path = config.state_path(&day.seed_file);
-                let metadata = std::fs::symlink_metadata(&seed_path)
-                    .map_err(|_| BrokerError::Failed("gateway seed"))?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    if metadata.permissions().mode() & 0o077 != 0 {
-                        return Err(BrokerError::Config("gateway seed must be private".into()));
-                    }
-                }
-                if !metadata.is_file() || metadata.len() != 32 {
-                    return Err(BrokerError::Config("gateway seed length or type".into()));
-                }
-                let mut seed = Zeroizing::new([0u8; 32]);
-                seed.copy_from_slice(&Zeroizing::new(read(&seed_path)?));
+                let seed = crate::keys::read_seed(&seed_path).map_err(|_| {
+                    BrokerError::Config("expected a private 32-byte gateway seed".into())
+                })?;
                 let now = rtk_types::Timestamp::from_millis(
                     day.utc_day
                         .checked_mul(86_400_000)

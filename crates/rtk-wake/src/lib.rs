@@ -17,8 +17,8 @@
 #![forbid(unsafe_code)]
 
 use rtk_types::{
-    DurationMs, Generation, HasOutcome, HeaderDigest, Outcome, PrincipalId, Seq, SpaceId,
-    Timestamp, WakeLevel, WakeReason,
+    DurationMs, Generation, HasOutcome, HeaderDigest, MessageRef, Outcome, PrincipalId, Seq,
+    SpaceId, Timestamp, WakeLevel, WakeReason,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry};
@@ -1214,6 +1214,46 @@ fn find_path(
     None
 }
 
+/// Depth for display and automatic reply decisions (§6.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReplyDepth {
+    pub depth: u32,
+    pub verified: bool,
+}
+
+/// A held ancestor supplies its authenticated reference and its own reply target.
+/// A missing ancestor leaves only the sender's claim. A bounded walk of a long
+/// intact chain retains its lower bound without claiming an exact depth.
+pub fn reply_depth<E>(
+    claimed: u32,
+    mut parent: Option<MessageRef>,
+    mut lookup: impl FnMut(MessageRef) -> Result<Option<(MessageRef, Option<MessageRef>)>, E>,
+) -> Result<ReplyDepth, E> {
+    let mut depth = 0;
+    while let Some(target) = parent {
+        depth += 1;
+        if depth > 64 {
+            return Ok(ReplyDepth {
+                depth: claimed.max(depth),
+                verified: false,
+            });
+        }
+        match lookup(target)? {
+            Some((held, next)) if held == target => parent = next,
+            _ => {
+                return Ok(ReplyDepth {
+                    depth: claimed,
+                    verified: false,
+                });
+            }
+        }
+    }
+    Ok(ReplyDepth {
+        depth: claimed.max(depth),
+        verified: true,
+    })
+}
+
 /// The SDK derives reply depth from held ancestors (§6.7), then calls this guard before sending
 /// an automatic reply. Reaching the cap asks a controller; it does not discard the incoming text.
 pub fn check_auto_reply_depth(
@@ -1299,6 +1339,42 @@ impl MentionStatus {
             Self::Notified => None,
             Self::ValidNotDelivered => Some(Outcome::ValidNotDelivered),
             Self::NotNotified => Some(Outcome::NotNotifiedRecipientPolicy),
+        }
+    }
+}
+
+/// What a mention resolves to for the mentioner (§6.8, Appendix C). Every failure cause
+/// (not in the roster, out of scope, the target's consent, a flood limit) is the one uniform
+/// `mention-unresolved`; a roster member who does not follow the thread is `valid, not
+/// delivered`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MentionResult {
+    /// Valid: the target is in the roster at this epoch and its endpoint reported nothing else.
+    Valid,
+    /// `valid, not delivered`: a roster member not subscribed to the thread; the mentioner may
+    /// offer it a subscription request.
+    ValidNotDelivered,
+    /// `mention-unresolved`: plain text that never notifies and never admits.
+    Unresolved,
+}
+
+impl MentionResult {
+    /// The typed outcome the mentioner is shown, if any.
+    pub fn outcome(self) -> Option<Outcome> {
+        match self {
+            MentionResult::Valid => None,
+            MentionResult::ValidNotDelivered => Some(Outcome::ValidNotDelivered),
+            MentionResult::Unresolved => Some(Outcome::MentionUnresolved),
+        }
+    }
+}
+
+impl From<MentionStatus> for MentionResult {
+    fn from(status: MentionStatus) -> Self {
+        match status {
+            MentionStatus::Notified => Self::Valid,
+            MentionStatus::ValidNotDelivered => Self::ValidNotDelivered,
+            MentionStatus::NotNotified => Self::Unresolved,
         }
     }
 }
