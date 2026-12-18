@@ -104,6 +104,7 @@ impl Socket {
                 delegate: rtk_types::DelegateClass::D2,
                 basis: ClassBasis::Declared,
                 unavailable: vec![],
+                s2_guidance: None,
             },
             running: vec![DaemonRole::Endpoint],
             peers: vec![],
