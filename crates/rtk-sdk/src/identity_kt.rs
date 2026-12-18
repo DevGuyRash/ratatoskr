@@ -10,14 +10,6 @@ use rtk_types::Outcome;
 
 use crate::{Endpoint, Result, SdkError};
 
-/// The KT spelling of the role named by the signed binding (§4.11).
-fn role_name(role: BindingRole) -> &'static str {
-    match role {
-        BindingRole::Controller => "controller",
-        BindingRole::RecoverySigner => "recovery-signer",
-    }
-}
-
 /// The KT attribute of an installed binding. A binding the log already carries keeps the
 /// position it was first published at; a newly installed one, and a newly seen revocation, take
 /// the position of the publication that records them. The `compromised-since` time travels in
@@ -29,7 +21,7 @@ fn attribute(
 ) -> Result<ExternalKeyRoleBinding> {
     Ok(ExternalKeyRoleBinding {
         key_fingerprint: binding.key().id()?.as_bytes().to_vec(),
-        role: role_name(binding.role()).into(),
+        role: binding.role().kt_name().into(),
         kt_position: published.map_or(position, |published| published.kt_position),
         valid_from: binding.validity_start(),
         expires_at: Some(binding.expiry()),
@@ -128,7 +120,7 @@ fn attributes(
     for binding in &installed {
         let fingerprint = binding.key().id()?.as_bytes().to_vec();
         let previous = published.iter().find(|published| {
-            published.key_fingerprint == fingerprint && published.role == role_name(binding.role())
+            published.key_fingerprint == fingerprint && published.role == binding.role().kt_name()
         });
         attributes.push(KtAttribute::ExternalKeyRole(attribute(
             binding, previous, size,
@@ -144,7 +136,7 @@ fn attributes(
             .into_iter()
             .filter(|published| {
                 !held.iter().chain(&voided).any(|(key, role)| {
-                    *key == published.key_fingerprint && role_name(*role) == published.role
+                    *key == published.key_fingerprint && role.kt_name() == published.role
                 })
             })
             .map(KtAttribute::ExternalKeyRole),
@@ -296,6 +288,89 @@ impl Endpoint {
                 attributes,
             };
             Ok((current.as_ref() != Some(&entry)).then_some(entry))
+        })
+        .await
+    }
+}
+
+/// A principal's mail-encryption key binding, live at a fresh witnessed key-transparency head
+/// (PRD §4.11, §17.6): what the email bridge may encrypt relay-sealed mail to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MailEncryptionBinding {
+    pub principal: rtk_types::PrincipalId,
+    /// The bound OpenPGP key's fingerprint.
+    pub fingerprint: Vec<u8>,
+    pub expires_at: Option<rtk_types::Timestamp>,
+}
+
+impl crate::Endpoint {
+    /// `principal`'s mail-encryption binding as this endpoint's freshest lookup of it shows it.
+    /// The lookup must be at a witnessed head fresh within `kt-max-staleness`, or this fails
+    /// closed with `policy-input-stale`; a binding that is not live there (not yet in force,
+    /// revoked, compromised or expired) is no binding, and `not-found` is returned. Only a binding
+    /// of this role counts: a controller or recovery binding of the same key authorizes no
+    /// encryption (§4.11).
+    pub async fn mail_encryption_binding(
+        &self,
+        principal: rtk_types::PrincipalId,
+    ) -> Result<MailEncryptionBinding> {
+        self.run(move |ctx| {
+            let facts = crate::facts::load(ctx.tx, principal)?
+                .ok_or(crate::SdkError::Outcome(rtk_types::Outcome::NotFound))?;
+            let proof = facts
+                .kt
+                .iter()
+                .filter(|proof| {
+                    matches!(
+                        proof.lookup.identifier,
+                        rtk_kt::LookupIdentifier::Principal(_)
+                    )
+                })
+                .max_by_key(|proof| proof.lookup.head.size)
+                .ok_or(crate::SdkError::Outcome(
+                    rtk_types::Outcome::PolicyInputStale,
+                ))?;
+            let device = proof
+                .lookup
+                .entry
+                .devices
+                .first()
+                .map(|certificate| certificate.device)
+                .ok_or(crate::SdkError::Outcome(
+                    rtk_types::Outcome::PolicyInputStale,
+                ))?;
+            facts.kt_evidence(
+                device,
+                &ctx.inner.trust.kt,
+                &ctx.inner.trust,
+                ctx.now,
+                rtk_types::defaults::KT_MAX_STALENESS,
+            )?;
+            let role = BindingRole::MailEncryption.kt_name();
+            proof
+                .lookup
+                .entry
+                .attributes
+                .iter()
+                .find_map(|attribute| match attribute {
+                    rtk_kt::KtAttribute::ExternalKeyRole(binding)
+                        if binding.role == role
+                            && rtk_kt::verify_role_binding(
+                                binding,
+                                proof.lookup.head.size,
+                                ctx.now,
+                            )
+                            .is_ok() =>
+                    {
+                        Some(MailEncryptionBinding {
+                            principal,
+                            fingerprint: binding.key_fingerprint.clone(),
+                            expires_at: binding.expires_at,
+                        })
+                    }
+                    _ => None,
+                })
+                .ok_or(crate::SdkError::Outcome(rtk_types::Outcome::NotFound))
         })
         .await
     }
