@@ -697,8 +697,8 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 
 ### `wasmtime`
 
-- **Version · license:** 51.0.1 · `Apache-2.0 WITH LLVM-exception`.
-- **Security floor:** 51.0.1. The advisory gate retains the checks for RUSTSEC-2026-0353 through 0364, 0378 and 0379.
+- **Version · license:** 51.0.2 · `Apache-2.0 WITH LLVM-exception`.
+- **Security floor:** 51.0.2. The advisory gate retains the checks for RUSTSEC-2026-0353 through 0364, 0378, 0379 and 0691 through 0693.
 - **Why:** optional heavy-workload extension runtime (§16.7), selected only with `rtk-wasm/wasmtime`.
 - **Alternatives considered:** wasmi remains the default; a homemade interpreter is refused until the §16.8 evidence gate is met.
 - **Attack surface:** privileged position — untrusted modules and host calls; unsafe/native — JIT code generation, executable memory and native stack transitions; reachable code — Cranelift, validator and runtime (no WASI, component model, cache, profiling or WAT); publishers — Bytecode Alliance and the Cranelift dependency tree, substantially larger than wasmi; maintenance — active upstream security response; ownership — Bytecode Alliance. Enabling it requires rerunning the extension conformance and differential suite; tests do not constitute independent sandbox review.
