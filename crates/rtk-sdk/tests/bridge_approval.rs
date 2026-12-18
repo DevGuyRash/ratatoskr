@@ -8,10 +8,11 @@ use rtk_proto::{ApprovalScope, BridgeMode, PrincipalKind};
 use rtk_sdk::{BridgeAttachment, BrokerClient, SpaceKind, space_management::PolicyChange};
 use rtk_types::{DurationMs, HasOutcome, Outcome, PrincipalId, RegistrationId};
 
-fn attachment(bridge: PrincipalId, pki: &Pki) -> BridgeAttachment {
+fn attachment(bridge: PrincipalId, attacher: PrincipalId, pki: &Pki) -> BridgeAttachment {
     BridgeAttachment {
         registration: RegistrationId::from_bytes([5; 16]),
         bridge,
+        attacher,
         platform: "Slack".into(),
         mode: BridgeMode::Mirror,
         operator: "Acme Bridges".into(),
@@ -78,7 +79,7 @@ where
     .await;
 
     // What is asked of the space is found from the typed arguments by every member.
-    let asked = attachment(bridge.principal, pki);
+    let asked = attachment(bridge.principal, alice.principal, pki);
     let request = alice
         .endpoint
         .bridge_attach_request(space, &asked)

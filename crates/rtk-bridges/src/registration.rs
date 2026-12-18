@@ -153,6 +153,7 @@ pub fn attachment_of(
     Ok(rtk_sdk::BridgeAttachment {
         registration: declaration.registration,
         bridge,
+        attacher: declaration.registrant,
         platform: known.display_name().into(),
         mode: *mode,
         operator,

@@ -42,6 +42,9 @@ pub const OP: &str = "bridge:attach";
 pub struct BridgeAttachment {
     pub registration: RegistrationId,
     pub bridge: PrincipalId,
+    /// Who attaches it. Approval is a requirement on top of the right to attach (PRD §17.6,
+    /// §6.9), so the attacher's own approval never counts toward it.
+    pub attacher: PrincipalId,
     /// The platform the bridge keeps carrying the space to.
     pub platform: String,
     pub mode: BridgeMode,
@@ -157,16 +160,14 @@ impl StandingApproval {
 }
 
 /// The approvers an attachment's approvals are counted against: the space's members who hold
-/// `approval:sign`. The attaching principal is one of them when it is a human who holds the right: the
-/// ceremony on its separated device is what keeps an agent from approving its own attachment, and
-/// only a human's approval counts for a registry entry that needs one. The bridge being attached
-/// never approves its own attachment.
-fn named_approvers(record: &SpaceRecord, bridge: PrincipalId) -> BTreeSet<PrincipalId> {
+/// `approval:sign`, never the attacher, who is the requester (as for every other request, PRD
+/// §6.9), and never the bridge being attached.
+fn named_approvers(record: &SpaceRecord, attachment: &BridgeAttachment) -> BTreeSet<PrincipalId> {
     record
         .policy
         .rights
         .keys()
-        .filter(|principal| **principal != bridge)
+        .filter(|principal| **principal != attachment.bridge && **principal != attachment.attacher)
         .filter(|principal| record.policy.holds(**principal, "approval:sign"))
         .copied()
         .collect()
@@ -189,7 +190,7 @@ fn decision<'a>(
         schema,
         scope: attachment.scope(record.space),
         request: attachment.request_id(),
-        named: named_approvers(record, attachment.bridge),
+        named: named_approvers(record, attachment),
         threshold: record.policy.approval_threshold.max(1),
         human_required: true,
         at: ctx.now,

@@ -177,8 +177,8 @@ async fn scenario() {
             .items
             .is_empty()
     );
-    // Relay-sealed mail needs a verified bound key, which this build cannot read: its exact
-    // refusal comes before any ceremony (PRD §17.6, §22.8).
+    // Relay-sealed mail goes only to the attacher's bound key, so a request that names no
+    // certificate is malformed, before any ceremony (PRD §17.6, §4.11).
     outcome(
         daemon
             .call::<ops::BridgeAttach>(&BridgeAttachRequest {
@@ -188,7 +188,7 @@ async fn scenario() {
                 ..attach.clone()
             })
             .await,
-        Outcome::CapabilityAbsent,
+        Outcome::Malformed,
     );
     // Attaching is a ceremony on an enrolled device. The approval names the platform and states
     // what it keeps (PRD §17.6).
@@ -266,6 +266,24 @@ async fn scenario() {
             ))
             .await,
     );
+    // Alice's own approval never counts: approval is the space's, on top of her right to attach
+    // (PRD §17.6, §6.9). Bob, who may approve, decides on his separated device.
+    outcome(
+        daemon.call::<ops::BridgeAttach>(&with(second)).await,
+        Outcome::PolicyDenied,
+    );
+    let asks = sdk_until(&base, || async {
+        base.bob
+            .endpoint
+            .bridge_attach_asks(space)
+            .await
+            .ok()
+            .filter(|asks| asks.len() >= 2)
+    })
+    .await;
+    for ask in &asks {
+        base.decide(&base.bob, &ask.attachment).await;
+    }
     // The approval is sequenced and returns to this endpoint before it can attach anything.
     let view: BridgeView = sdk_until(&base, || async {
         match daemon.call::<ops::BridgeAttach>(&with(second)).await.reply {

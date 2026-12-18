@@ -85,7 +85,7 @@ async fn the_ceremony_names_the_standing_scope_and_a_shell_cannot_confirm_it() {
     // Nobody has decided, so nothing is attached.
     assert_eq!(refused(&b, &plan).await, Outcome::CeremonyRequired);
     let attachment = b.ask(&plan).await;
-    let (proposal, rendered) = b.propose(&b.alice, &attachment).await;
+    let (proposal, rendered) = b.propose(&b.bob, &attachment).await;
     // The approver sees the platform, who operates it, what it keeps, and the standing scope:
     // the selector, the bound on its reach and when it ends (PRD §6.9, §17.6).
     let text = &rendered.text;
@@ -104,19 +104,14 @@ async fn the_ceremony_names_the_standing_scope_and_a_shell_cannot_confirm_it() {
     }
     // A shell is not a separated channel, so it decides nothing.
     let shell = b
-        .confirm(&b.alice, proposal, &rendered, CeremonyChannel::SharedShell)
+        .confirm(&b.bob, proposal, &rendered, CeremonyChannel::SharedShell)
         .await
         .unwrap_err();
     assert_eq!(shell.outcome(), Outcome::SeparationRequired);
     assert_eq!(refused(&b, &plan).await, Outcome::CeremonyRequired);
-    b.confirm(
-        &b.alice,
-        proposal,
-        &rendered,
-        CeremonyChannel::SeparateDevice,
-    )
-    .await
-    .unwrap();
+    b.confirm(&b.bob, proposal, &rendered, CeremonyChannel::SeparateDevice)
+        .await
+        .unwrap();
     b.approved(&plan).await;
     // The approval is for exactly the words it showed.
     let other = AttachPlan {
@@ -143,17 +138,20 @@ async fn an_attachment_waits_for_as_many_distinct_approvers_as_the_policy_names(
     b.set_threshold(2).await;
     let plan = b.plan(id(62), 4);
     let attachment = b.ask(&plan).await;
+    // The attacher's own approval never counts: approval is required on top of the right to
+    // attach (PRD §17.6, §6.9).
     b.decide(&b.alice, &attachment).await;
+    b.decide(&b.bob, &attachment).await;
     refused_for(&b, &plan, Outcome::PolicyDenied).await;
     assert_eq!(
         refused(&b, &plan).await,
         Outcome::PolicyDenied,
-        "the attacher's own approval is one of the two the policy names"
+        "Alice, who attaches, and Bob are one approver of the two the policy names"
     );
     // The same person deciding again is one principal, not two.
-    b.decide(&b.alice, &attachment).await;
-    assert_eq!(refused(&b, &plan).await, Outcome::PolicyDenied);
     b.decide(&b.bob, &attachment).await;
+    assert_eq!(refused(&b, &plan).await, Outcome::PolicyDenied);
+    b.decide(&b.carol, &attachment).await;
     b.approved(&plan).await;
     begin(&b, &plan).await.unwrap();
 }
@@ -237,7 +235,7 @@ async fn an_initiator_who_may_not_approve_attaches_on_the_approval_of_those_who_
         Outcome::CeremonyRequired
     );
     // Alice may, and her approval is what attaches it, from Carol's endpoint.
-    b.decide(&b.alice, &attachment).await;
+    b.decide(&b.bob, &attachment).await;
     sdk::eventually(&b.carol.endpoint, || async {
         carol_holds(&plan).await.is_ok()
     })
@@ -274,14 +272,6 @@ async fn an_approval_withdrawn_before_the_commit_point_attaches_nothing_and_one_
     assert!(revoke(&b.bob, &b.b, given).await, "withdrawn in time");
     refused_for(&b, &plan, Outcome::CeremonyRequired).await;
     assert_eq!(refused(&b, &plan).await, Outcome::CeremonyRequired);
-    // An attachment declared on Alice's own approval: it is too late for her to withdraw it, and
-    // she is told so (PRD §6.9).
-    let plan = b.plan(id(66), 4);
-    let attachment = b.ask(&plan).await;
-    let (_, given) = b.decide(&b.alice, &attachment).await;
-    b.approved(&plan).await;
-    begin(&b, &plan).await.unwrap();
-    assert!(!revoke(&b.alice, &b.a, given).await);
     // And one declared on Bob's: his late revocation reaches Alice's endpoint and stops nothing.
     let plan = b.plan(id(67), 4);
     let attachment = b.ask(&plan).await;
@@ -322,14 +312,14 @@ async fn an_approval_given_under_an_earlier_policy_generation_attaches_nothing()
     let b = Base::build(Arc::new(rtk_env::SystemClock)).await;
     let plan = b.plan(id(67), 4);
     let attachment = b.ask(&plan).await;
-    b.decide(&b.alice, &attachment).await;
+    b.decide(&b.bob, &attachment).await;
     b.approved(&plan).await;
     // The policy moves on before the commit point: what was approved was approved under another.
     b.set_threshold(1).await;
     refused_for(&b, &plan, Outcome::PolicyDenied).await;
     assert_eq!(refused(&b, &plan).await, Outcome::PolicyDenied);
     // Decided again under the generation in force, it attaches.
-    b.decide(&b.alice, &attachment).await;
+    b.decide(&b.bob, &attachment).await;
     b.approved(&plan).await;
     begin(&b, &plan).await.unwrap();
 }
@@ -342,7 +332,7 @@ async fn an_approval_that_lapsed_or_cannot_be_checked_against_the_revocation_fee
     let b = Base::build(Arc::new(clock.clone())).await;
     let plan = b.plan(id(68), 4);
     let attachment = b.ask(&plan).await;
-    b.decide(&b.alice, &attachment).await;
+    b.decide(&b.bob, &attachment).await;
     b.approved(&plan).await;
     // Six minutes on, with no word from the revocation feed: an approver's standing cannot be
     // checked within its freshness bound, so the check fails closed (PRD §6.9).
@@ -510,18 +500,18 @@ async fn an_approval_signed_without_a_ceremony_attaches_nothing() {
     let plan = b.plan(id(69), 4);
     let attachment = b.ask(&plan).await;
     let request = b
-        .alice
+        .bob
         .endpoint
         .bridge_attach_request(plan.space, &attachment)
         .await
         .unwrap();
     // The right signature over the right words, by a member who may approve: but no human decided
     // it on a separated device, so it is a machine's word and counts for nothing.
-    let now = b.alice.endpoint.now();
+    let now = b.bob.endpoint.now();
     let statement = rtk_proto::Approval {
         space_id: plan.space,
         policy_generation: b
-            .alice
+            .bob
             .endpoint
             .space_info(plan.space)
             .await
@@ -533,24 +523,26 @@ async fn an_approval_signed_without_a_ceremony_attaches_nothing() {
         scope_digest: request.scope.digest().unwrap(),
         request_id: request.request,
         request_generation: request.request_generation,
-        approver_principal: b.alice.principal,
+        approver_principal: b.bob.principal,
         decision: rtk_proto::ApprovalDecision::Approve,
         not_before: now,
         expiry: now.saturating_add(DurationMs::from_mins(10)),
     };
-    let key = rtk_crypto::KeyStore::signing_key(&*b.alice.keystore, rtk_sdk::DEVICE_KEY)
+    let key = rtk_crypto::KeyStore::signing_key(&*b.bob.keystore, rtk_sdk::DEVICE_KEY)
         .unwrap()
         .unwrap();
     let signed = rtk_proto::Signed::sign(statement, &key).unwrap();
     let thread = b
-        .alice
+        .bob
         .endpoint
         .space_info(plan.space)
         .await
         .unwrap()
         .main_thread;
+    // Bob confirms the space as it is, as his endpoint asks before he sends.
+    world::acknowledge_pending(&b.bob, b.space).await;
     let sent = b
-        .alice
+        .bob
         .endpoint
         .send(rtk_sdk::Compose::new(
             plan.space,
@@ -559,7 +551,7 @@ async fn an_approval_signed_without_a_ceremony_attaches_nothing() {
         ))
         .await
         .unwrap();
-    b.a.wait_accepted(sent, sdk::WAIT).await.unwrap();
+    b.b.wait_accepted(sent, sdk::WAIT).await.unwrap();
     refused_for(&b, &plan, Outcome::SeparationRequired).await;
     assert_eq!(refused(&b, &plan).await, Outcome::SeparationRequired);
 }
@@ -570,7 +562,7 @@ async fn a_retried_attachment_finishes_and_an_approval_is_spent_only_by_its_own(
     let b = Base::build(Arc::new(rtk_env::SystemClock)).await;
     let plan = b.plan(id(70), 4);
     let attachment = b.ask(&plan).await;
-    b.decide(&b.alice, &attachment).await;
+    b.decide(&b.bob, &attachment).await;
     b.approved(&plan).await;
     let dir = tempfile::tempdir().unwrap();
     let store = BridgeStore::new(

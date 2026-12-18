@@ -717,8 +717,9 @@ impl Scenario {
             ..base.plan(id, terms.hours)
         };
         // The space approves the attachment before anything is declared: as many of its humans as
-        // its policy names each decide, in a ceremony on a separated device.
-        let approvers = [&base.alice, &base.bob, &base.carol];
+        // its policy names each decide, in a ceremony on a separated device. Alice is attaching,
+        // so her own approval would not count (PRD §6.9, §17.6).
+        let approvers = [&base.bob, &base.carol];
         base.approve_attachment(&plan, &approvers[..terms.threshold])
             .await;
         let attacher = attach::begin(
