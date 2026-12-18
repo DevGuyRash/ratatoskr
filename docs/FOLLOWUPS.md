@@ -58,6 +58,10 @@ Source reviews: `.git/verify-final-w3-rtk-sdk.md` and `.git/verify-final-w3-rtk-
 - **W1 fleet certification** (`rtk-e2e`, `docs/feature-map-b.md`): the SDK's WSS session test proves wake delivery, message content and all three receipts under a hang watchdog. PRD §15.3 W1 requires fleet p99 with 300 active and 5,000 dormant agents, 200 spaces and 20 messages/s on published reference hardware with the build and configuration named. The feature map now assigns that measurement to the fleet benchmark; no per-message debug timing result certifies W1.
 - **W2 recipient capacity**. The SDK indexes recorded device owners on a cold lookup and invalidates the index on peer changes. A hit still reads and checks the selected principal. Release measurements at 300 members and 50 messages/s are outstanding.
 
+## rtk-secrets
+
+- **Operator-created bridge credential**. PRD §17.3 and §17.5 give a bridge its platform credential as a handle used through its custodian's bound adapters, created by the operator. This assembly cannot do that: `secret.put` seals only to the importer's own custodian (other recipients are refused `not-admitted`), `secret.relay` is `capability-absent` because recipient custodian keys are neither published to nor read from KT, and every use path needs the creator's local policy record. Until recipient custodian keys are in KT and a recipient-side use path exists, the operator administers the provisioning space and grants the bridge only `secret:create` and `secret:use` by an ordinary role grant (§12.1), and the bridge imports the value and holds the handle (rtkd-core `tests/bridge_workers.rs`).
+
 ## rtk-custodian
 
 Source reviews: `.git/review-rtk-custodian-fixes-claude.md` n3, `.git/verify-final-w3-rtk-custodian.md` “n3 decline (issuer scope evidence): justified”, and `.git/verify-final-w3-rtk-custodian-r3.md` (merge verdict).
