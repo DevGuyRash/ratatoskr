@@ -110,13 +110,13 @@ impl Team {
     /// admitted before it) and admit it through the ordinary invite / commit / welcome flow,
     /// which commits a new MLS epoch. Nothing waits for the other members to react.
     pub async fn admit_unconfirmed(&self, seed: u64, earlier: &[&Guest]) -> Guest {
-        let guest = self.admit_without_asking(seed, earlier).await;
-        ask(&guest.member).await;
+        let guest = self.enroll(seed, earlier).await;
+        join(&self.pki, &self.a, &self.ac, &guest.member, self.space).await;
         guest
     }
-    /// The same, but the newcomer has not asked the members for the call state: whatever drives
-    /// the device (the call driver of a daemon) has to.
-    pub async fn admit_without_asking(&self, seed: u64, earlier: &[&Guest]) -> Guest {
+    /// Enroll a human member as `seed`, introduced to every member, with its broker connection,
+    /// not yet admitted.
+    pub async fn enroll(&self, seed: u64, earlier: &[&Guest]) -> Guest {
         let member = Member::enroll(&self.pki, seed, PrincipalKind::Human).await;
         introduce(&self.a, &member).await;
         introduce(&self.b, &member).await;
@@ -124,12 +124,44 @@ impl Team {
             introduce(&guest.member, &member).await;
         }
         let (client, gate) = self.client_of(&member).await;
-        join(&self.pki, &self.a, &self.ac, &member, self.space).await;
         Guest {
             member,
             client,
             gate,
         }
+    }
+    /// `inviter` admits `guest` up to the Welcome it releases, which the guest has not taken.
+    pub async fn welcome_for(
+        &self,
+        inviter: &Member,
+        client: &BrokerClient,
+        guest: &Member,
+    ) -> rtk_sdk::Welcome {
+        let invitation = inviter
+            .endpoint
+            .invite(self.space, guest.principal)
+            .await
+            .unwrap();
+        let offer = match guest
+            .endpoint
+            .consider_invitation(invitation)
+            .await
+            .unwrap()
+        {
+            rtk_sdk::JoinDecision::Offer(offer) => *offer,
+            rtk_sdk::JoinDecision::Held { .. } => {
+                common::accept_from_airlock(guest, self.space).await
+            }
+            rtk_sdk::JoinDecision::Declined => panic!("the invitee's manifest allows the join"),
+        };
+        let pending = inviter.endpoint.admit(offer).await.unwrap();
+        client.wait_accepted(pending.commit, WAIT).await.unwrap();
+        common::released_welcome(inviter, &pending).await
+    }
+    /// Whether `member` holds the space as `contradicted`.
+    pub async fn contradicted(&self, member: &Member) -> bool {
+        member.endpoint.space_info(self.space).await.unwrap().state
+            == rtk_sdk::SpaceState::Contradicted
     }
     async fn client_of(&self, member: &Member) -> (std::sync::Arc<BrokerClient>, Gate) {
         let gate = Gate::new();
@@ -268,13 +300,18 @@ impl Team {
         ));
         ac.connected(WAIT).await.unwrap();
         bc.connected(WAIT).await.unwrap();
+        // Calls exist only where every member holds call state (PRD §23.4): the space requires
+        // `call.sframe` from its creation.
         let space = a
             .endpoint
-            .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+            .create_named_space(
+                pki.template(SpaceTemplate::Team),
+                SpaceKind::Group,
+                calls_space("team"),
+            )
             .await
             .unwrap();
         join(&pki, &a, &ac, &b, space).await;
-        ask(&b).await;
         let thread = a.endpoint.space_info(space).await.unwrap().main_thread;
         let team = Self {
             pki,
@@ -314,7 +351,7 @@ impl Team {
             team.b.endpoint.space_info(team.space).await.unwrap().cursor >= seq
         })
         .await;
-        // B was admitted too: it holds the space's call state once A has vouched for it.
+        // B was admitted too: it holds the space's call state once an anchor confirmed it.
         eventually(&team.b.endpoint, || async {
             team.b.endpoint.call_synchronized(team.space).await.unwrap()
         })
@@ -332,7 +369,70 @@ impl Team {
     pub async fn grant(&self, who: rtk_types::PrincipalId, right: &str) {
         self.set_rights(who, &[(right, true)]).await;
     }
+    /// Confer or remove `call:start` / `call:join`, waiting only until `members` applied it.
+    pub async fn rights_heard_by(
+        &self,
+        who: rtk_types::PrincipalId,
+        start: bool,
+        join: bool,
+        members: &[&Member],
+    ) {
+        let seq = self
+            .publish_rights(who, &[("call:start", start), ("call:join", join)])
+            .await;
+        for member in members {
+            eventually(&member.endpoint, || async {
+                member.endpoint.space_info(self.space).await.unwrap().cursor >= seq
+            })
+            .await;
+        }
+    }
+    /// Enroll a human member as `seed` that records A's and B's identity facts but only B's
+    /// device posture, with its broker connection, not yet admitted.
+    pub async fn enroll_without_postures(&self, seed: u64) -> Guest {
+        let member = Member::enroll(&self.pki, seed, PrincipalKind::Human).await;
+        introduce(&self.b, &member).await;
+        self.a
+            .endpoint
+            .record_principal(member.facts.clone())
+            .await
+            .unwrap();
+        member
+            .endpoint
+            .record_principal(self.a.facts.clone())
+            .await
+            .unwrap();
+        self.a
+            .endpoint
+            .record_posture(
+                member
+                    .endpoint
+                    .posture(member.device)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (client, gate) = self.client_of(&member).await;
+        Guest {
+            member,
+            client,
+            gate,
+        }
+    }
     async fn set_rights(&self, who: rtk_types::PrincipalId, changes: &[(&str, bool)]) {
+        let seq = self.publish_rights(who, changes).await;
+        eventually(&self.b.endpoint, || async {
+            self.b.endpoint.space_info(self.space).await.unwrap().cursor >= seq
+        })
+        .await;
+    }
+    async fn publish_rights(
+        &self,
+        who: rtk_types::PrincipalId,
+        changes: &[(&str, bool)],
+    ) -> rtk_types::Seq {
         let mut rights = self
             .a
             .endpoint
@@ -361,11 +461,7 @@ impl Team {
             )
             .await
             .unwrap();
-        let seq = self.ac.wait_accepted(id, WAIT).await.unwrap();
-        eventually(&self.b.endpoint, || async {
-            self.b.endpoint.space_info(self.space).await.unwrap().cursor >= seq
-        })
-        .await;
+        self.ac.wait_accepted(id, WAIT).await.unwrap()
     }
     pub async fn start(&self) -> MessageRef {
         let id = self
@@ -525,10 +621,22 @@ impl Team {
     }
 }
 
-/// What the call driver of a daemon does: a device admitted into a space asks the members for
-/// the space's call state.
-pub async fn ask(member: &Member) -> Vec<rtk_sdk::OutboxId> {
-    member.endpoint.request_call_states().await.unwrap()
+/// The creation options of a team space that requires `call.sframe`.
+pub fn calls_space(name: &str) -> rtk_sdk::space_management::CreationOptions {
+    rtk_sdk::space_management::CreationOptions {
+        name: name.into(),
+        policy: None,
+        confidentiality: rtk_types::Confidentiality::Sealed,
+        discoverability: rtk_types::Discoverability::Private,
+        retention: None,
+        group: rtk_mls::GroupPolicy {
+            required: ["call.sframe".parse().unwrap()].into(),
+            history: rtk_mls::HistoryPolicy::None,
+            ..Default::default()
+        },
+        witness_k: None,
+        kt_max_staleness: None,
+    }
 }
 
 async fn stop(mut client: std::sync::Arc<BrokerClient>) {

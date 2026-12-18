@@ -416,12 +416,20 @@ pub(crate) fn apply_sequenced(
                 }
             }
             #[cfg(feature = "calls")]
-            crate::calls::SYNC if !history_only => {
+            crate::calls::ANCHOR if !history_only => {
                 if let Err(error) =
-                    crate::calls::receive_sync(ctx, annotation, header, sender, bytes)
+                    crate::calls::anchor::receive(ctx, annotation, header, sender, bytes)
                 {
                     return Ok(Some(void(error)?));
                 }
+            }
+            // Call input this device takes as history only leaves its call state behind the
+            // members': it stops checking anchors and running calls there (§5.1).
+            #[cfg(feature = "calls")]
+            crate::calls::CONTROL | crate::calls::ANCHOR | crate::authority::CONTROL
+                if history_only =>
+            {
+                crate::calls::anchor::lost(ctx, record.space)?;
             }
             crate::acceptance::CONTROL if !history_only => {
                 if let Err(error) = crate::acceptance::receive(
@@ -526,13 +534,6 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(void(error)?));
                 }
                 crate::authority::apply(ctx, &mut record.clone(), bytes)?;
-                #[cfg(feature = "calls")]
-                crate::calls::authority_changed(
-                    ctx,
-                    record.space,
-                    annotation.statement.seq,
-                    annotation.statement.delivered_at,
-                )?;
             }
             space::THREAD_CONTROL | space::RETAINED_THREAD_CONTROL => {
                 if let Err(error) = crate::space_management::apply_thread(

@@ -1102,6 +1102,11 @@ pub struct Welcome {
     /// The committer's signed checkpoint at the commit: every sender chain head the newcomer
     /// continues from, with the epoch authenticator of the epoch it joins (§9.1).
     pub checkpoint: Signed<rtk_proto::Checkpoint>,
+    /// In a space with calls, the committer's signed call and speaking-policy state right after
+    /// the commit, sealed under a key of the epoch the newcomer joins (§6.14): only the group
+    /// can read it, and the newcomer refuses a Welcome without it.
+    #[serde(with = "serde_bytes")]
+    pub calls: Option<Vec<u8>>,
     /// The MLS Welcome.
     #[serde(with = "serde_bytes")]
     pub welcome: Vec<u8>,
@@ -1555,12 +1560,25 @@ impl Endpoint {
         self.run_changed(move |ctx| admit(ctx, offer)).await
     }
 
-    /// The Welcome of an admitted device, once its commit was sequenced and merged.
+    /// The Welcome of an admitted device, once its commit was sequenced and merged, and, in a
+    /// space with calls, once an anchor of the epoch it joins was sequenced (until then
+    /// `policy-input-stale`: ask again).
     pub async fn welcome(&self, pending: PendingAdmission) -> Result<Welcome> {
-        self.run(move |ctx| {
-            ctx.tx
+        self.run_changed(move |ctx| {
+            let welcome = ctx
+                .tx
                 .get::<Welcome>(kind::WELCOME, &pending.commit.0)?
-                .ok_or(SdkError::Outcome(Outcome::DurablyQueued))
+                .ok_or(SdkError::Outcome(Outcome::DurablyQueued))?;
+            #[cfg(feature = "calls")]
+            if welcome.calls.is_some() {
+                let statement = &welcome.commit.statement;
+                crate::calls::anchor::released(
+                    ctx,
+                    statement.space,
+                    statement.epoch.saturating_add(1),
+                )?;
+            }
+            Ok(welcome)
         })
         .await
     }
@@ -3384,13 +3402,22 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<Spac
         "invite",
         commit.delivered_at,
     )?;
+    // The call and the speaking policy come with the admission, and the label follows the policy
+    // from its first range.
+    #[cfg(feature = "calls")]
+    crate::calls::anchor::admitted(
+        ctx,
+        space,
+        commit_seq,
+        epoch,
+        welcome.calls.as_deref(),
+        &inviter_key,
+    )?;
     crate::label_state::advance(ctx, space)?;
     // The broker sequenced the commit this Welcome follows, so the space is published there
     // whichever device of this principal created it.
     ctx.tx
         .put(crate::native_broker::PUBLISHED_SPACE, space.as_bytes(), &())?;
-    #[cfg(feature = "calls")]
-    crate::calls::admitted(ctx, space, commit_seq)?;
     Ok(space)
 }
 
@@ -3496,6 +3523,7 @@ pub(crate) fn commit_accepted(
                     commit: annotation.clone(),
                     commit_header: header.clone(),
                     checkpoint,
+                    calls: None,
                     welcome: welcome.clone(),
                 },
             )?;
@@ -3529,14 +3557,21 @@ pub(crate) fn commit_accepted(
         let adds: Vec<DeviceId> = current.difference(&before).copied().collect();
         let removes: Vec<DeviceId> = before.difference(&current).copied().collect();
         crate::calls::commit_applied(ctx.tx, space, snapshot.epoch, &adds, &removes)?;
-        crate::calls::membership_changed(
-            ctx,
-            space,
-            seq,
-            annotation.statement.delivered_at,
-            &adds,
-            &removes,
-        )?;
+        crate::calls::anchor::epoch_started(ctx, space)?;
+        // In a space with calls the Welcome goes out with the state as it stands after the
+        // commit, and once an anchor of this epoch is sequenced.
+        if let (CommitPurpose::Add { .. }, [newcomer], Ok(())) = (
+            &**purpose,
+            adds.as_slice(),
+            crate::calls::enabled(ctx, space),
+        ) {
+            let mut welcome: Welcome = ctx
+                .tx
+                .get(kind::WELCOME, &entry.id.0)?
+                .ok_or(SdkError::from(Outcome::NotFound))?;
+            welcome.calls = Some(crate::calls::anchor::handoff(ctx, space, seq, *newcomer)?);
+            ctx.tx.put(kind::WELCOME, &entry.id.0, &welcome)?;
+        }
     }
     if matches!(&**purpose, CommitPurpose::Add { .. }) {
         // The newcomer gets the space's current locator key, so locators made from now on
@@ -3715,20 +3750,12 @@ pub(crate) fn record_commit(
             .collect::<Vec<_>>(),
         &summary.removes.iter().map(|r| r.device).collect::<Vec<_>>(),
     )?;
+    store(ctx.tx, &record)?;
     #[cfg(feature = "calls")]
-    crate::calls::membership_changed(
-        ctx,
-        space,
-        seq,
-        admitted_at,
-        &summary
-            .adds
-            .iter()
-            .map(|a| a.certificate.device)
-            .collect::<Vec<_>>(),
-        &summary.removes.iter().map(|r| r.device).collect::<Vec<_>>(),
-    )?;
-    store(ctx.tx, &record)
+    if record.state != SpaceState::Removed {
+        crate::calls::anchor::epoch_started(ctx, space)?;
+    }
+    Ok(())
 }
 
 /// Move a space to `contradicted` naming the kind of conflicting evidence (§7.7).

@@ -17,7 +17,7 @@ use rtk_calls::{
 };
 use rtk_proto::{ControlPayload, Payload};
 use rtk_types::{
-    DeviceId, Generation, HasOutcome, MessageRef, Outcome, PrincipalId, Seq, SpaceId, ThreadId,
+    DeviceId, Generation, HasOutcome, MessageRef, Outcome, PrincipalId, SpaceId, ThreadId,
     Timestamp,
 };
 use serde::{Deserialize, Serialize};
@@ -30,8 +30,8 @@ pub(crate) const CONTROL: &str = "rtk-sdk.call/1";
 const STATE: &str = "call-session-v1";
 const RESERVED: &str = "call-stream-reservation-v1";
 const MODE: &str = "call-speaking-mode-v1";
-mod sync;
-pub(crate) use sync::NAME as SYNC;
+pub(crate) mod anchor;
+pub(crate) use anchor::NAME as ANCHOR;
 
 /// One sealed call control. Every variant is re-authorized at each receiver against the
 /// authenticated MLS roster and the current sequenced rights, never trusted from the sender.
@@ -159,7 +159,6 @@ fn authority(
     device: DeviceId,
 ) -> Result<Authority> {
     let record = space::load(ctx.tx, space)?;
-    space::require_sendable(&record)?;
     if !space::roster(ctx, space)?
         .iter()
         .any(|m| m.device == device && m.principal == principal)
@@ -199,45 +198,18 @@ pub(crate) fn commit_applied(
     tx.delete(crate::store::LABEL_INPUT_CACHE, space.as_bytes())
 }
 
-/// A sequenced membership commit: the synchronization bookkeeping follows it at the same point
-/// of the order everywhere (see [`sync`]).
-pub(crate) fn membership_changed(
-    ctx: &mut Ctx<'_>,
-    space: SpaceId,
-    commit: Seq,
-    at: Timestamp,
-    adds: &[DeviceId],
-    removes: &[DeviceId],
-) -> Result<()> {
-    sync::commit(ctx, space, commit, at, adds, removes)
-}
-
-/// This device was admitted into `space` by the Welcome for the commit at `commit`: it holds no
-/// call state yet.
-pub(crate) fn admitted(ctx: &mut Ctx<'_>, space: SpaceId, commit: Seq) -> Result<()> {
-    sync::admitted(ctx, space, commit)
-}
-
-/// A sequenced authority change at `seq`: it ends a synchronization in force at every member
-/// (see [`sync`]), whatever it does to the call.
-pub(crate) fn authority_changed(
-    ctx: &mut Ctx<'_>,
-    space: SpaceId,
-    seq: Seq,
-    at: Timestamp,
-) -> Result<()> {
-    sync::authority_changed(ctx, space, seq, at)
-}
-
-/// A sealed synchronization message, sequenced.
-pub(crate) fn receive_sync(
-    ctx: &mut Ctx<'_>,
-    annotation: &rtk_proto::SignedAnnotation,
-    header: &rtk_proto::SignedHeader,
-    sender: PrincipalId,
-    bytes: &[u8],
-) -> Result<()> {
-    sync::receive(ctx, annotation, header, sender, bytes)
+/// Calls exist only in a space whose members all hold call state, which the space guarantees by
+/// requiring `call.sframe` of every leaf (PRD §23.4): elsewhere every call operation, sent or
+/// received, is `unsupported-requirement:call.sframe`.
+pub(crate) fn enabled(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
+    let id: rtk_types::CapabilityId = "call.sframe"
+        .parse()
+        .map_err(|_| SdkError::Invalid("capability id"))?;
+    if space::load(ctx.tx, space)?.group.required.contains(&id) {
+        Ok(())
+    } else {
+        Err(Outcome::UnsupportedRequirement { id }.into())
+    }
 }
 
 /// Revoking `call:join` takes effect at once (§12.2): the principal's devices leave the call
@@ -302,9 +274,7 @@ pub(crate) fn receive(
         if header.statement.audience != rtk_proto::Audience::Principals(roster) {
             return Err(Outcome::PolicyDenied.into());
         }
-        // A device that holds no call yet, or a synchronization in progress, makes every
-        // member refuse the control alike.
-        sync::refuse(ctx, message.space, message.seq, at)?;
+        enabled(ctx, message.space)?;
         apply(ctx, message, thread, sender, device, command, at)
     })();
     ctx.now = local_now;
@@ -520,6 +490,9 @@ pub struct CallRecordingProof {
     pub confirmation: rtk_proto::Signed<rtk_proto::CeremonyConfirmation>,
     pub inventory: rtk_proto::Signed<crate::GatewayInventory>,
     pub event: rtk_proto::AttemptEvent,
+    /// The org-signed posture of the confirming device, so that every member checks the
+    /// separation against the same facts (§12.1).
+    pub posture: rtk_proto::Signed<crate::MemberPosture>,
 }
 fn recording_destination(recorder: PrincipalId) -> Result<rtk_labels::inventory::Destination> {
     use rtk_labels::inventory::*;
@@ -563,13 +536,13 @@ fn record(
         crate::ceremony::Separation::Required,
         at,
     )?;
-    let posture = crate::posture::current(
+    let posture = crate::posture::presented(
         ctx.tx,
         &ctx.inner.trust,
+        &proof.posture,
         proof.confirmation.statement.device,
         at,
-    )?
-    .ok_or(Outcome::SeparationRequired)?;
+    )?;
     if posture.principal != sender
         || posture.declaration.controller_separation == rtk_types::ControllerSeparation::Cc3
     {
@@ -652,6 +625,8 @@ pub(crate) fn confirm_recording(
         ctx.now,
     )?;
     crate::ceremony::separated_device(ctx, principal, confirmation.statement.device)?;
+    let posture = crate::posture::signed(ctx.tx, confirmation.statement.device)?
+        .ok_or(Outcome::SeparationRequired)?;
     let existing = crate::gateway_inventory::records(ctx, state.call.space())?
         .into_iter()
         .find(|d| d.statement.declaration.statement.device == ctx.inner.device)
@@ -713,6 +688,7 @@ pub(crate) fn confirm_recording(
         confirmation,
         inventory,
         event,
+        posture,
     }));
     let outbox = queue_control(ctx, state.call.space(), state.thread, &command)?;
     ctx.tx
@@ -778,11 +754,10 @@ impl Endpoint {
         command: CallCommand,
     ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
-            // This device holding no call yet, or a synchronization in progress, would void
-            // the control at every member once it is sequenced: say so now instead.
+            // Until this device holds the members' call state it cannot know what its control
+            // would do: say so now instead.
             ready(ctx, space)?;
-            let cursor = space::load(ctx.tx, space)?.cursor;
-            sync::preview(ctx, space, cursor)?;
+            space::require_sendable(&space::load(ctx.tx, space)?)?;
             ctx.tx.raw().execute_batch("SAVEPOINT call_preview")?;
             let preview = apply(
                 ctx,
@@ -815,29 +790,29 @@ impl Endpoint {
         .await
     }
 
-    /// Ask the members for the call state of every space this device waits in, where its last
-    /// request has had its time (a device admitted into a space starts without the space's call
-    /// and speaking policy, and learns them from the members, never from one alone). The
-    /// members that hold the state answer; this device holds it once two of those who were in
-    /// the space at its admission agree (one, where only one was), and until then every call
-    /// operation answers `policy-input-stale`. Returns the requests queued, if any were due.
-    pub async fn request_call_states(&self) -> Result<Vec<OutboxId>> {
-        let queued = self.run(sync::ask_all).await?;
-        if !queued.is_empty() {
-            self.notify();
-        }
-        Ok(queued)
-    }
-
-    /// Whether this device holds the space's call state. A device admitted into a space starts
-    /// without it and gets it from the members' synchronization; until then every call
-    /// operation answers `policy-input-stale`.
+    /// Whether this device holds the space's call state as the members do. A device admitted
+    /// into a space holds the state its committer handed it only provisionally, until an anchor
+    /// confirms it (see [`anchor`]); until then every call operation answers
+    /// `policy-input-stale`.
     pub async fn call_synchronized(&self, space: SpaceId) -> Result<bool> {
         self.run(move |ctx| {
             readable(ctx, space)?;
-            Ok(sync::synchronized(ctx, space).is_ok())
+            enabled(ctx, space)?;
+            Ok(anchor::synchronized(ctx, space).is_ok())
         })
         .await
+    }
+
+    /// Test support: hand every later newcomer of `space` this speaking policy instead of the
+    /// one this device holds, as a lying committer would.
+    #[cfg(feature = "test-support")]
+    pub async fn falsify_call_handoffs(
+        &self,
+        space: SpaceId,
+        policy: SpeakingPolicy,
+    ) -> Result<()> {
+        self.run(move |ctx| anchor::falsify(ctx, space, policy))
+            .await
     }
 
     /// Render the ceremony proposal that records `announcement` at this endpoint. The
@@ -921,6 +896,7 @@ impl Endpoint {
     pub async fn prepare_call_media(&self, announcement: MessageRef) -> Result<EpochKeys> {
         self.run(move |ctx| {
             ready(ctx, announcement.space)?;
+            space::require_sendable(&space::load(ctx.tx, announcement.space)?)?;
             let mut state = load(ctx.tx, announcement.space)?;
             reference(&state, announcement)?;
             let actor = authority(ctx, announcement.space, ctx.principal()?, ctx.inner.device)?;
@@ -964,11 +940,12 @@ fn derive(ctx: &mut Ctx<'_>, call: &Call, space: SpaceId) -> Result<EpochKeys> {
         EpochKeys::derive(call, &rtk_mls::Group::from_space(space), p, v, device).map_err(error)
     })
 }
-/// Call state is only meaningful once this device holds it: until its synchronization
-/// completes it answers `policy-input-stale`.
+/// Call state is only meaningful in a space with calls, once this device holds it as the members
+/// do: until then it answers `policy-input-stale`.
 fn ready(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
     readable(ctx, space)?;
-    sync::synchronized(ctx, space)
+    enabled(ctx, space)?;
+    anchor::synchronized(ctx, space)
 }
 fn readable(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
     if space::load(ctx.tx, space)?

@@ -6582,6 +6582,7 @@ dependencies = [
  "rtk-policy",
  "rtk-proto",
  "rtk-retention",
+ "rtk-sdk",
  "rtk-secrets",
  "rtk-store",
  "rtk-store-pg",
