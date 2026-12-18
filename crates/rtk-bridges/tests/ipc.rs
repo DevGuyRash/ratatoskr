@@ -159,6 +159,7 @@ async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gat
                     },
                     ledger: None,
                     reserve: None,
+                    before_call: false,
                 });
                 stream
                     .send(&rtk_codec::to_vec(&answer).unwrap())
@@ -430,6 +431,7 @@ async fn signed_mail_replayed_under_a_new_uid_has_one_sdk_receipt() {
                         },
                         ledger: None,
                         reserve: None,
+                        before_call: false,
                     }))
                     .unwrap(),
                 )
@@ -858,6 +860,7 @@ async fn bound_fixture(
                         },
                         ledger: None,
                         reserve: None,
+                        before_call: false,
                     }))
                     .unwrap(),
                 )

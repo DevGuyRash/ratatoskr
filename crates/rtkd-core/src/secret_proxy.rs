@@ -305,6 +305,7 @@ impl ProxyServer {
                             result: rtk_proto::UseResult::Refused(outcome),
                             ledger: None,
                             reserve: None,
+                            before_call: false,
                         };
                         let answer = if pending
                             .authorize

@@ -125,6 +125,7 @@ fn refused(outcome: Outcome, ledger: Option<Signed<UseLedgerEntry>>) -> UseAnswe
         result: UseResult::Refused(outcome),
         ledger,
         reserve: None,
+        before_call: false,
     }
 }
 
@@ -377,6 +378,7 @@ impl Custodian {
                 result: UseResult::Refused(Outcome::SecretBudgetUnreachable),
                 ledger: None,
                 reserve: Some(reserve),
+                before_call: true,
             })),
             Admitted::Resume(bound, binding) => self
                 .resume_attempt(&record, &request, prepared, cell_id, bound, binding, now)
@@ -893,6 +895,7 @@ impl Custodian {
                         },
                         ledger: None,
                         reserve: None,
+                        before_call: false,
                     }),
                     AttemptStage::FailedDefinite { outcome } => {
                         Some(refused(outcome.clone(), None))
@@ -1062,7 +1065,15 @@ impl Custodian {
                         attempt: bound(request).map(|b| b.attempt),
                     };
                     let signed = txn.record(keys, entry)?;
-                    Ok(Admitted::Answer(refused(e.outcome, Some(signed)), false))
+                    // A fresh admission refusal: no attempt was bound to this key, and
+                    // nothing was sent for it.
+                    Ok(Admitted::Answer(
+                        UseAnswer {
+                            before_call: true,
+                            ..refused(e.outcome, Some(signed))
+                        },
+                        false,
+                    ))
                 }
             }
         })
@@ -1656,6 +1667,7 @@ impl Custodian {
                 },
                 ledger: Some(signed),
                 reserve: None,
+                before_call: false,
             },
             Err(error) => refused(error.outcome, Some(signed)),
         })
@@ -1834,6 +1846,7 @@ impl Custodian {
                 },
                 ledger: Some(signed),
                 reserve: None,
+                before_call: false,
             },
             Err(error) => refused(error.outcome, Some(signed)),
         })

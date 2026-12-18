@@ -3852,3 +3852,73 @@ async fn destroying_a_cell_after_commit_does_not_block_reopen() {
     );
     assert_eq!(probes(&fake), 2);
 }
+
+/// Spec 12 §4.3 and §6 items 15–16: the custodian states which refusals sent nothing. A use it
+/// refuses at admission says so (`before_call`); a use whose call reached the destination and
+/// then failed does not, though its answer is a refusal like any other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_an_admission_refusal_says_nothing_was_sent() {
+    // Failpoints are process-global; isolate the post-call failure from other tests.
+    const CHILD: &str = "RTK_BEFORE_CALL_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "only_an_admission_refusal_says_nothing_was_sent",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let world = World::start(true).await;
+    let (p, _) = world
+        .secret(vec![create_order(world.fake.destination())], Some(1))
+        .await;
+    let cell = Cell::register(&world.custodian, world.env.now()).await;
+    let place = || {
+        cell.call(
+            &world.creator,
+            &p,
+            "bound:acme-http:create_order",
+            &order(1),
+            journaled(),
+            None,
+            world.env.now(),
+        )
+    };
+    // The call reaches the destination; the custodian fails after it.
+    rtk_env::failpoints::set(
+        "custodian.use.after_call",
+        rtk_env::failpoints::Action::Error,
+    );
+    let failed = world.custodian.use_secret(place()).await;
+    rtk_env::failpoints::remove("custodian.use.after_call");
+    assert_eq!(
+        world.fake.seen().len(),
+        1,
+        "the order reached the destination"
+    );
+    assert!(matches!(failed.result, UseResult::Refused(_)), "{failed:?}");
+    assert!(
+        !failed.before_call,
+        "a failure after the call never says nothing was sent"
+    );
+    // The single use is spent: the next is refused at admission, and nothing is sent.
+    let refused = world.custodian.use_secret(place()).await;
+    assert_eq!(world.fake.seen().len(), 1);
+    assert!(
+        matches!(refused.result, UseResult::Refused(_)),
+        "{refused:?}"
+    );
+    assert!(refused.before_call, "an admission refusal sent nothing");
+}

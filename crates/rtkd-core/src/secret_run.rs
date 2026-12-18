@@ -673,8 +673,8 @@ mod implementation {
         /// Settle a provider call's reservation (§14.3, spec 12 §4.3). A call never marked
         /// started cannot have reached the provider: it is cancelled, which releases the
         /// reservation. A started call settles on the provider's usage as the custodian received
-        /// it over its authenticated channel, or on none when the custodian's signed use-ledger
-        /// record shows it refused the use at admission, before it spent or sent anything.
+        /// it over its authenticated channel, or on none when the custodian states it refused the
+        /// use at admission, with nothing sent for it.
         /// Anything else, a lost answer or a failure after admission, is held at the reserved
         /// maximum, disputed until usage reports reconcile it. Settlement does not wait on the
         /// use ledger's publication.
@@ -702,11 +702,14 @@ mod implementation {
                             usage["output_tokens"].as_u64()?,
                         ))
                     }),
+                // The custodian states that it refused at admission and sent nothing (spec 12
+                // §4.3): no provider work was accepted. Every other refusal, a failure after
+                // the call included, is ambiguous and held at the maximum (spec 12 §6, 15–16).
                 Some(UseAnswer {
                     result: UseResult::Refused(_),
-                    ledger: Some(record),
+                    before_call: true,
                     ..
-                }) if record.statement.stamp.is_none() => Some((0, 0)),
+                }) => Some((0, 0)),
                 _ => None,
             };
             let settled = match usage {

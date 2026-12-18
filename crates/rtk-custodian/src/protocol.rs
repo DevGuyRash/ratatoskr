@@ -376,6 +376,12 @@ pub struct UseAnswer {
     /// The use waits for its spend-register winner: reserve (`PrepareReserve`, publish,
     /// `ReplayReserve`), then repeat the call with the same passport.
     pub reserve: Option<ReserveRequest>,
+    /// The custodian refused this use at admission, or deferred it for a reservation, with no
+    /// earlier attempt bound to its key: nothing was sent to the destination for it. Only then
+    /// may a provider reservation be released (spec 12 §4.3); any other refusal, including a
+    /// failure after a call, says nothing about the destination.
+    #[serde(default)]
+    pub before_call: bool,
 }
 
 /// `secret.relay`.
