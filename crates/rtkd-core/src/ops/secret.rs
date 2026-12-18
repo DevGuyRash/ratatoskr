@@ -561,6 +561,18 @@ async fn prepare_put(
                     "only an active secret its creator holds rotates",
                 ));
             }
+            // One rotation at a time: a pending one is activated, or lapses with its proposal,
+            // before another is prepared; it is never silently replaced.
+            if let Some(pending) = crate::secret_state::load_rotation(&context.state_dir, handle)?
+                && pending.proposal.expiry > endpoint.endpoint().now()
+            {
+                return crate::api::reported(
+                    OperationId::SecretPut,
+                    Outcome::CeremonyRequired,
+                    Some(pending.proposal.id),
+                    Some("a rotation of this secret awaits its activation"),
+                );
+            }
             (
                 Slot {
                     handle,

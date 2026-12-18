@@ -1769,6 +1769,36 @@ async fn rotated_key(backend: common::Backend) {
     let (rotated_policy, _) =
         rtkd_core::ops::secret::activation_decision(&rotation.decision).unwrap();
     assert_eq!(rotated_policy.generation, rtk_types::Generation(2));
+    // While that rotation waits for its activation, another is refused and names it, rather
+    // than silently replacing it.
+    let second = fixture.metadata(0, |metadata| {
+        metadata["origin"] = "generate".into();
+        metadata["declared_entropy_bits"] = serde_json::Value::Null;
+        jwt_signing(metadata);
+        metadata["display_name"] = "a second rotation".into();
+    });
+    let second_rotation = fixture
+        .daemon
+        .call::<ops::SecretPut>(&SecretPutRequest {
+            source: Default::default(),
+            metadata: serde_json::from_value(second).unwrap(),
+            generate: Some(SecretGenerateInput::Ed25519SigningKey {}),
+            exchange: None,
+            rotates: Some(handle),
+        })
+        .await;
+    assert!(
+        matches!(
+            &second_rotation.reply,
+            Reply::Reported {
+                outcome: rtk_types::Outcome::CeremonyRequired,
+                proposal_id: Some(pending),
+                ..
+            } if *pending == rotation.id
+        ),
+        "a second rotation while one is pending: {:?}",
+        second_rotation.reply
+    );
     // The active generation stays in use until the rotation is activated.
     let (signed, signature) = sign_jwt(&fixture, handle).await;
     first
