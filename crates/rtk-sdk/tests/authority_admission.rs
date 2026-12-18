@@ -582,3 +582,60 @@ async fn a_lying_member_cannot_give_a_newcomer_an_older_state() {
     c.close().await;
     t.a.close().await;
 }
+
+/// An authority change sequenced between a newcomer's invitation and its Add reaches the
+/// newcomer, although the invitation was signed before it (diagnosis of calls sync, §1.6): the
+/// newcomer holds the snapshot every member applied, and the next snapshot applies there in
+/// order instead of waiting for a generation it never saw.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_authority_change_between_invitation_and_add_reaches_the_newcomer() {
+    let t = team(9851).await;
+    let (carol, c) = carol_of(&t, 9853).await;
+    let invitation = t
+        .alice
+        .endpoint
+        .invite(t.space, carol.principal)
+        .await
+        .unwrap();
+    let snapshot = |names: &[&str]| rtk_sdk::AuthorityRules {
+        rights: Some(rights(names)),
+        ..Default::default()
+    };
+    let publish = async |names: &[&str], expected: Option<Outcome>, at: &[&Member]| {
+        let id = t
+            .alice
+            .endpoint
+            .publish_authority(t.space, t.bob.principal, snapshot(names))
+            .await
+            .unwrap();
+        t.a.wait_accepted(id, WAIT).await.unwrap();
+        for member in at {
+            eventually(&member.endpoint, || async {
+                t.decision(member, "call:start").await.ok() == Some(expected.clone())
+            })
+            .await;
+        }
+    };
+    assert_eq!(
+        t.decision(&t.alice, "call:start").await.unwrap(),
+        Some(Outcome::PolicyDenied)
+    );
+    publish(&["send", "call:start"], None, &[&t.alice, &t.bob]).await;
+    t.admit(&carol, invitation).await;
+    eventually(&carol.endpoint, || async {
+        carol
+            .endpoint
+            .authority_established(t.space)
+            .await
+            .unwrap_or(false)
+    })
+    .await;
+    assert_eq!(t.decision(&carol, "call:start").await.unwrap(), None);
+    publish(
+        &["send"],
+        Some(Outcome::PolicyDenied),
+        &[&t.alice, &t.bob, &carol],
+    )
+    .await;
+    c.close().await;
+}
