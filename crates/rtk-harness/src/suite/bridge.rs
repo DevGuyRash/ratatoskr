@@ -71,8 +71,13 @@ pub(super) async fn run(
     let store = BridgeStore::new(rtk_store::EndpointStore::in_memory()?, pool.clone());
     let id = RegistrationId::from_bytes([11; 16]);
     let mut milestones = Milestones::default();
-    for stage in [Stage::NotifyEgress, Stage::IngestMirror] {
-        for platform in [Platform::Email, Platform::Slack] {
+    // Ingest/mirror milestones wait for the first wave's whole notify stream (PRD §25 E3).
+    let streams: [(Stage, &[Platform]); 2] = [
+        (Stage::NotifyEgress, &Platform::FIRST_WAVE),
+        (Stage::IngestMirror, &[Platform::Email, Platform::Slack]),
+    ];
+    for (stage, platforms) in streams {
+        for &platform in platforms {
             milestones.record(Milestone {
                 platform,
                 stage,
