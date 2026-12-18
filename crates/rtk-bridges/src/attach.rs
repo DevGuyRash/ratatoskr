@@ -43,6 +43,10 @@ pub struct AttachPlan {
     /// The upper bound on how many messages the attachment carries.
     pub reach_bound: u64,
     pub expires: Timestamp,
+    /// For relay-sealed mail, the attacher's armored OpenPGP certificate. It reaches the bridge
+    /// only in the sealed announcement, never the public declaration, and the bridge trusts it
+    /// only as far as the attacher's live mail-encryption binding names it (PRD §4.11, §17.6).
+    pub relay_certificate: Option<String>,
 }
 impl AttachPlan {
     /// The attachment's platform configuration as the attacher declares it. The credential,
@@ -189,6 +193,24 @@ async fn guards(
     {
         return Err(Outcome::CapabilityAbsent.into());
     }
+    // Relay-sealed mail goes to the attacher's own bound key: the certificate must be the one
+    // the attacher's live mail-encryption binding names, now (PRD §4.11, §17.6).
+    #[cfg(feature = "openpgp")]
+    if plan.mode == BridgeMode::RelaySealed {
+        let certificate = plan
+            .relay_certificate
+            .as_deref()
+            .ok_or(Error(Outcome::Malformed))?;
+        let me = endpoint
+            .identity()
+            .await
+            .map_err(mapped)?
+            .certificate
+            .statement
+            .principal;
+        let binding = endpoint.mail_encryption_binding(me).await.map_err(mapped)?;
+        crate::email::BoundEncryptionKey::from_binding(certificate, &binding)?;
+    }
     let identity = endpoint.identity().await.map_err(mapped)?;
     let me = identity.certificate.statement.principal;
     let info = endpoint.space_info(plan.space).await.map_err(mapped)?;
@@ -287,6 +309,7 @@ pub async fn begin(
             Approved {
                 reach_bound: plan.reach_bound,
                 approval: standing.clone(),
+                relay_certificate: plan.relay_certificate.clone(),
             },
         )
         .await?;

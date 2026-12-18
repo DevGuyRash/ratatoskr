@@ -7,6 +7,9 @@
 mod deployment;
 #[path = "support/enrollment.rs"]
 mod enrollment;
+#[cfg(feature = "openpgp")]
+#[path = "support/mail.rs"]
+mod mail;
 #[path = "support/platform.rs"]
 mod platform;
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
@@ -129,6 +132,23 @@ impl BoundUseAuthorizer for Authorizer {
 
 impl world::Scenario {
     /// Every mail the fake server accepted: sender, recipient and the text the client shows.
+    /// The MIME of every mail the bridge sent, as the mail provider received it.
+    #[cfg(feature = "openpgp")]
+    fn raw_mails(&self) -> Vec<Vec<u8>> {
+        self.fake
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|seen| seen.path == "/smtp/send")
+            .map(|seen| {
+                let json: serde_json::Value = serde_json::from_slice(&seen.body).unwrap();
+                data_encoding::BASE64
+                    .decode(json["mime"].as_str().unwrap().as_bytes())
+                    .unwrap()
+            })
+            .collect()
+    }
     fn mails(&self) -> Vec<(String, String, String)> {
         self.fake
             .seen
@@ -288,4 +308,99 @@ async fn scenario() {
     // The first pass read from the start; the second resumed after the last committed UID.
     assert_eq!(*mailbox.reads.lock().unwrap(), [0, 1, 2, 2]);
     assert_eq!(s.bridged_messages().await.len(), 1);
+}
+
+/// Relay-sealed mail (PRD §17.6, §4.11): the attacher's certificate reaches the bridge in the
+/// sealed announcement, the bridge encrypts each mirrored message to the key Alice's live
+/// mail-encryption binding names in it, which she alone can read, and once that binding is
+/// revoked nothing more is mailed and the pass reports why.
+#[cfg(feature = "openpgp")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_sealed_mail_is_readable_only_with_the_bound_key_and_stops_at_revocation() {
+    Box::pin(relay_sealed()).await;
+}
+
+#[cfg(feature = "openpgp")]
+async fn relay_sealed() {
+    use pgp::{
+        composed::Message,
+        types::{KeyDetails, Password},
+    };
+    let _serial = SERIAL.lock().await;
+    let mut rng = SeededRng::from_u64(23);
+    let secret = mail::recipient(&mut rng);
+    let public = secret.to_public_key();
+    let primary = public.primary_key.fingerprint().as_bytes().to_vec();
+    let bound = rtk_proto::KeyMaterial::OpenPgp {
+        fingerprint: primary.clone(),
+        primary,
+    }
+    .id()
+    .unwrap()
+    .0
+    .to_vec();
+    let s = Scenario::with_terms(
+        Arc::new(rtk_env::SystemClock),
+        Platform::Email,
+        world::Terms {
+            relay: Some((
+                public.to_armored_string(Default::default()).unwrap(),
+                bound.clone(),
+            )),
+            ..Default::default()
+        },
+    )
+    .await;
+    let registration = s.adopted().await;
+    s.bob_opts_in().await;
+    s.says(&s.bob, &s.b, "sealed for the human").await;
+    let report = s.bridge.mirror_pass(&registration).await.unwrap();
+    assert_eq!(report.posted, 1, "{report:?}");
+    let raw = s.raw_mails();
+    assert_eq!(raw.len(), 1);
+    let wire = String::from_utf8(raw[0].clone()).unwrap();
+    assert!(
+        !wire.contains("sealed for the human"),
+        "the provider sees ciphertext"
+    );
+    assert!(wire.contains("Subject: Encrypted message\r\n"));
+    let start = wire.find("-----BEGIN PGP MESSAGE-----").unwrap();
+    let end = wire.find("-----END PGP MESSAGE-----").unwrap() + "-----END PGP MESSAGE-----".len();
+    let (message, _) =
+        Message::from_armor(std::io::BufReader::new(&wire.as_bytes()[start..end])).unwrap();
+    let mut decrypted = message.decrypt(&Password::empty(), &secret).unwrap();
+    let clear = String::from_utf8(decrypted.as_data_vec().unwrap()).unwrap();
+    let inner = rtk_bridges::email::ReceivedMail::parse(clear.as_bytes()).unwrap();
+    assert!(
+        inner.text.contains("sealed for the human"),
+        "{}",
+        inner.text
+    );
+
+    // Alice's binding is revoked in KT: the next pass mails nothing and says why.
+    let mut facts = s.alice.facts.clone();
+    let mut revoked = match facts.kt.last().unwrap().lookup.entry.attributes.first() {
+        Some(rtk_kt::KtAttribute::ExternalKeyRole(binding)) => binding.clone(),
+        _ => panic!("the binding Alice's authority published"),
+    };
+    let next = facts.kt.last().unwrap().lookup.head.size + 1;
+    revoked.revoked_at = Some(next);
+    let certificate = s
+        .alice
+        .endpoint
+        .identity()
+        .await
+        .unwrap()
+        .certificate
+        .statement;
+    facts.kt.push(s.world.pki.kt_with_attributes(
+        certificate,
+        vec![rtk_kt::KtAttribute::ExternalKeyRole(revoked)],
+    ));
+    s.member.endpoint.record_principal(facts).await.unwrap();
+    s.says(&s.bob, &s.b, "after the revocation").await;
+    let report = s.bridge.mirror_pass(&registration).await.unwrap();
+    assert_eq!(report.posted, 0);
+    assert_eq!(report.deferred, Some(Outcome::NotFound));
+    assert_eq!(s.raw_mails().len(), 1, "nothing more is mailed");
 }

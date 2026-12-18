@@ -148,6 +148,7 @@ async fn scenario() {
         infrastructure: "Acme Cloud".into(),
         stance: Platform::Slack.outbound_kind().default_stance(),
         approval: None,
+        relay_certificate: None,
     };
     assert!(
         completed(daemon.call::<ops::BridgeList>(&page()).await)
@@ -206,6 +207,7 @@ async fn scenario() {
     );
     let with = |approval| BridgeAttachRequest {
         approval: Some(approval),
+        relay_certificate: None,
         ..attach.clone()
     };
     outcome(

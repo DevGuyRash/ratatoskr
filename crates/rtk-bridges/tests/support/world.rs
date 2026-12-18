@@ -160,11 +160,14 @@ pub struct Base {
 }
 /// What the space approves for an attachment: how many of its humans must approve, how many
 /// messages the attachment may carry and for how many hours.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Terms {
     pub threshold: usize,
     pub reach_bound: u64,
     pub hours: u64,
+    /// Relay-sealed: Alice's armored certificate and the KT identifier of the key her live
+    /// mail-encryption binding names.
+    pub relay: Option<(String, Vec<u8>)>,
 }
 impl Default for Terms {
     fn default() -> Self {
@@ -172,6 +175,7 @@ impl Default for Terms {
             threshold: 1,
             reach_bound: attach::DEFAULT_REACH,
             hours: 4,
+            relay: None,
         }
     }
 }
@@ -308,6 +312,7 @@ impl Base {
                 .pki
                 .now()
                 .saturating_add(DurationMs::from_hours(hours)),
+            relay_certificate: None,
         }
     }
     /// Alice asks the space to approve `plan`, as the daemon does: the request reaches every member.
@@ -652,7 +657,42 @@ impl Scenario {
         Box::pin(Self::build(clock, Platform::Slack, Terms::default())).await
     }
     async fn build(clock: Arc<dyn rtk_env::Clock>, platform: Platform, terms: Terms) -> Box<Self> {
-        let base = Box::pin(Base::build_for(clock, platform)).await;
+        let mut base = Box::pin(Base::build_for(clock, platform)).await;
+        if let Some((_, key)) = &terms.relay {
+            // Alice's identity authority publishes her mail-encryption binding; her endpoint and
+            // the bridge's read it from KT.
+            let pki = &base.world.pki;
+            let certificate = base
+                .alice
+                .endpoint
+                .identity()
+                .await
+                .unwrap()
+                .certificate
+                .statement;
+            let next = base.alice.facts.kt.last().unwrap().lookup.head.size + 1;
+            let proof = pki.kt_with_attributes(
+                certificate,
+                vec![rtk_kt::KtAttribute::ExternalKeyRole(
+                    rtk_kt::ExternalKeyRoleBinding {
+                        key_fingerprint: key.clone(),
+                        role: rtk_proto::BindingRole::MailEncryption.kt_name().into(),
+                        kt_position: next,
+                        valid_from: pki.now(),
+                        expires_at: Some(pki.now().saturating_add(DurationMs::from_days(1))),
+                        revoked_at: None,
+                        compromised_since: None,
+                    },
+                )],
+            );
+            base.alice.facts.kt.push(proof);
+            for endpoint in [&base.alice.endpoint, &base.member.endpoint] {
+                endpoint
+                    .record_principal(base.alice.facts.clone())
+                    .await
+                    .unwrap();
+            }
+        }
         if terms.threshold > 1 {
             base.set_threshold(terms.threshold).await;
         }
@@ -665,6 +705,15 @@ impl Scenario {
         let id = RegistrationId::from_bytes([31; 16]);
         let plan = AttachPlan {
             reach_bound: terms.reach_bound,
+            mode: if terms.relay.is_some() {
+                BridgeMode::RelaySealed
+            } else {
+                BridgeMode::Mirror
+            },
+            relay_certificate: terms
+                .relay
+                .as_ref()
+                .map(|(certificate, _)| certificate.clone()),
             ..base.plan(id, terms.hours)
         };
         // The space approves the attachment before anything is declared: as many of its humans as

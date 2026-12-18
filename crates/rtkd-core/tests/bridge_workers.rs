@@ -555,6 +555,7 @@ async fn attach(
         infrastructure: "Acme Cloud".into(),
         stance: Platform::Slack.outbound_kind().default_stance(),
         approval: None,
+        relay_certificate: None,
     };
     let Reply::Reported {
         outcome: Outcome::CeremonyRequired,
@@ -612,6 +613,7 @@ async fn attach(
         match daemon
             .call::<ops::BridgeAttach>(&rtk_api::dto::BridgeAttachRequest {
                 approval: Some(proposal),
+                relay_certificate: None,
                 ..request.clone()
             })
             .await

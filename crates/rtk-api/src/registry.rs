@@ -736,7 +736,7 @@ catalogue! {
     WebhookVerify: "webhook.verify", 3, RegistrationRequest => WebhookView, Registration, false, "Reverify sink control at its origin under network policy.";
     WebhookRotate: "webhook.rotate", 4, WebhookRotateRequest => WebhookView, Registration, false, "Rotate signing material with queued-event overlap and origin revalidation.";
     WebhookRedrive: "webhook.redrive", 2, WebhookRedriveRequest => Committed, Registration, false, "Deliberately redrive a dead-lettered event after all gates are rechecked.";
-    BridgeAttach: "bridge.attach", 2, BridgeAttachRequest => BridgeView, Registration, false, "Attach a declared bridge; this never grants author opt-in.";
+    BridgeAttach: "bridge.attach", 3, BridgeAttachRequest => BridgeView, Registration, false, "Attach a declared bridge; this never grants author opt-in.";
     BridgeDetach: "bridge.detach", 2, RegistrationRequest => Committed, Registration, false, "Detach a bridge journal-first.";
     BridgeList: "bridge.list", 2, PageRequest => Page<BridgeView>, Read, false, "List visible bridge attachments and plaintext recipients.";
     BridgeLink: "bridge.link", 3, BridgeLinkRequest => ProposalView, Identity, false, "Prepare a two-sided platform-account-linking ceremony.";

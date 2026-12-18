@@ -399,6 +399,7 @@ async fn bridge_operations_follow_the_e3_gate_and_notify_uses_real_registration_
         infrastructure: "infrastructure".into(),
         stance: rtk_types::E3Stance::AtMostOnce,
         approval: None,
+        relay_certificate: None,
     };
     // A platform whose ingest/mirror evidence is not recorded stays unavailable (PRD §25 E3).
     outcome(

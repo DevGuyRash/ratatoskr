@@ -335,6 +335,7 @@ pub(crate) mod enabled {
                 .now()
                 .saturating_add(rtk_types::DurationMs::from_days(30))
                 .min(identity.credential.statement.expiry),
+            relay_certificate: input.relay_certificate.clone(),
         }
     }
 

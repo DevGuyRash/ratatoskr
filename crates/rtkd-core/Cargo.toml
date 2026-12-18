@@ -19,6 +19,7 @@ postgres = ["rtk-broker/postgres", "rtk-custodian/postgres", "dep:deadpool-postg
 notify = [
     "dep:rtk-bridges",
     "rtk-bridges/email",
+    "rtk-bridges/openpgp",
     "rtk-bridges/slack",
     "rtk-bridges/github",
     "rtk-bridges/discord",

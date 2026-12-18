@@ -265,6 +265,16 @@ impl<T> Bridge<T> {
                 return refuse(Outcome::Overloaded);
             }
         }
+        // Relay-sealed mail needs the attacher's certificate; it is checked against the
+        // attacher's live binding on every pass, not here.
+        if declaration_mode_relay(&declaration) {
+            let Some(certificate) = approved.relay_certificate.as_ref() else {
+                return refuse(Outcome::PolicyDenied);
+            };
+            self.store
+                .put(key("relay-certificate", &id)?, certificate.clone())
+                .await?;
+        }
         // The grant is kept before the registration exists, so a registration is never without it.
         self.store
             .put(key("standing-grant", &id)?, approved.reach_bound)
@@ -522,6 +532,15 @@ impl<T> Bridge<T> {
     pub async fn accept_welcome(&self, welcome: rtk_sdk::Welcome) -> Result<SpaceId> {
         self.endpoint.accept_welcome(welcome).await.map_err(mapped)
     }
+}
+
+/// Whether the declaration attaches relay-sealed mail.
+fn declaration_mode_relay(declaration: &Declaration) -> bool {
+    matches!(
+        &declaration.destination.kind,
+        rtk_labels::inventory::DestinationKind::Bridge { mode, .. }
+            if *mode == rtk_proto::BridgeMode::RelaySealed
+    )
 }
 
 fn platform_of(declaration: &Declaration) -> &str {

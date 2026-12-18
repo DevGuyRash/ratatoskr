@@ -315,6 +315,7 @@ async fn minimal_build_reports_notify_capability_absent_through_the_daemon_api()
             infrastructure: "infrastructure".into(),
             stance: rtk_types::E3Stance::AtMostOnce,
             approval: None,
+            relay_certificate: None,
         })
         .await
         .reply,

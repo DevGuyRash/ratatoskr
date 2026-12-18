@@ -368,6 +368,11 @@ pub struct BridgeAttachRequest {
     pub stance: E3Stance,
     #[schemars(with = "Option<Via<ProposalId>>")]
     pub approval: Option<ProposalId>,
+    /// For relay-sealed mail, the caller's armored OpenPGP certificate. The bridge encrypts only
+    /// to the key the caller's live mail-encryption binding names in it (PRD §4.11, §17.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = 1048576))]
+    pub relay_certificate: Option<String>,
 }
 
 /// A declared bridge attachment and its operator exposure.

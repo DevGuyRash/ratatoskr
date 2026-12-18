@@ -172,7 +172,73 @@ fn uncarried() -> File {
     }
 }
 
+/// The key relay-sealed mail is encrypted to on one pass.
+#[cfg(feature = "openpgp")]
+type RelayKey = crate::email::BoundEncryptionKey;
+#[cfg(not(feature = "openpgp"))]
+type RelayKey = std::convert::Infallible;
+
 impl<T: PlatformTransport> Bridge<T> {
+    /// The key relay-sealed mail goes to on this pass, or `None` in any other mode: the one the
+    /// attacher's mail-encryption binding names, read live at a fresh head now (PRD §4.11), in the
+    /// certificate the attachment's sealed announcement carried.
+    async fn relay_key(&self, registration: &Registration) -> Result<Option<RelayKey>> {
+        let config = registration.config();
+        if !matches!(config.mode, Mode::RelaySealed) {
+            return Ok(None);
+        }
+        #[cfg(not(feature = "openpgp"))]
+        {
+            Err(Outcome::CapabilityAbsent.into())
+        }
+        #[cfg(feature = "openpgp")]
+        {
+            let certificate: String = self
+                .store
+                .get(key("relay-certificate", &config.id)?)
+                .await?
+                .ok_or(Error(Outcome::PolicyDenied))?;
+            let binding = self
+                .endpoint
+                .mail_encryption_binding(config.registrant)
+                .await
+                .map_err(mapped)?;
+            crate::email::BoundEncryptionKey::from_binding(&certificate, &binding).map(Some)
+        }
+    }
+
+    /// A relay-sealed delivery's mail, encrypted to `relay`; any other delivery unchanged.
+    fn sealed(
+        &self,
+        registration: &Registration,
+        delivery: Delivery,
+        relay: Option<&RelayKey>,
+        now: Timestamp,
+    ) -> Result<Delivery> {
+        let Some(key) = relay else {
+            return Ok(delivery);
+        };
+        #[cfg(not(feature = "openpgp"))]
+        {
+            let _ = (registration, now);
+            match *key {}
+        }
+        #[cfg(feature = "openpgp")]
+        {
+            let (delivery, _) = delivery.protect_email(
+                registration,
+                &self.provision.local.namespace,
+                &crate::email::date(now),
+                crate::email::MIRROR_SUBJECT,
+                key,
+                now,
+                &mut rtk_crypto::OsRng,
+                None,
+            )?;
+            Ok(delivery)
+        }
+    }
+
     /// One outbound pass for one attachment. Errors are for this attachment only.
     pub async fn mirror_pass(&self, registration: &Registration) -> Result<MirrorReport> {
         let now = self.clock.now();
@@ -183,16 +249,16 @@ impl<T: PlatformTransport> Bridge<T> {
         if !self.ready(id).await? {
             return Ok(report);
         }
-        // Relay-sealed mail is encrypted to the recipient's own bound OpenPGP or S/MIME key
-        // (PRD §17.6). This build has no verified source for that key, so nothing is posted and
-        // nothing is skipped: the attachment reports the exact typed refusal.
-        if matches!(
-            registration.config().mode,
-            crate::registration::Mode::RelaySealed
-        ) {
-            report.deferred = Some(Outcome::CapabilityAbsent);
-            return Ok(report);
-        }
+        // Relay-sealed mail is encrypted to the key the attacher's live mail-encryption binding
+        // names (PRD §17.6, §4.11), read again on every pass: a revoked, expired or stale binding
+        // stops it with its typed outcome, and nothing is posted or skipped meanwhile.
+        let relay = match self.relay_key(registration).await {
+            Ok(relay) => relay,
+            Err(error) => {
+                report.deferred = Some(error.0);
+                return Ok(report);
+            }
+        };
         if let Some(flight) = self.flight(id).await? {
             match self.resume(registration, flight, &mut report).await {
                 Ok(true) => {}
@@ -231,7 +297,8 @@ impl<T: PlatformTransport> Bridge<T> {
             .map_err(mapped)?;
         for row in rows {
             let outcome = if self.bridged(&row, me, info.main_thread) {
-                self.deliver(registration, &row, now, &mut report).await
+                self.deliver(registration, &row, now, relay.as_ref(), &mut report)
+                    .await
             } else {
                 Ok(())
             };
@@ -269,12 +336,14 @@ impl<T: PlatformTransport> Bridge<T> {
         registration: &Registration,
         row: &MessageFacts,
         now: Timestamp,
+        relay: Option<&RelayKey>,
         report: &mut MirrorReport,
     ) -> Result<()> {
         let config = registration.config();
         let Some((delivery, placeholder)) = self.plan(registration, row, now).await? else {
             return Ok(());
         };
+        let delivery = self.sealed(registration, delivery, relay, now)?;
         // One message of the approval's reach, however often this one is retried.
         registration.spend(row.message).await?;
         let request = fresh_request();

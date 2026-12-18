@@ -328,6 +328,7 @@ async fn an_attachment_by_a_member_without_the_attach_right_is_refused() {
         stance: Platform::Slack.outbound_kind().default_stance(),
         reach_bound: attach::DEFAULT_REACH,
         expires: s.world.pki.now().saturating_add(DurationMs::from_hours(4)),
+        relay_certificate: None,
     };
     let dir = tempfile::tempdir().unwrap();
     let store = BridgeStore::new(
@@ -449,6 +450,7 @@ async fn an_administrator_without_the_attach_right_is_refused() {
         stance: Platform::Slack.outbound_kind().default_stance(),
         reach_bound: attach::DEFAULT_REACH,
         expires: s.world.pki.now().saturating_add(DurationMs::from_hours(4)),
+        relay_certificate: None,
     };
     let refused = attach::check(&s.alice.endpoint, &plan).await;
     assert!(
@@ -542,6 +544,7 @@ async fn a_delegate_holding_only_the_attach_right_declares_without_administering
         stance: Platform::Slack.outbound_kind().default_stance(),
         reach_bound: attach::DEFAULT_REACH,
         expires: s.world.pki.now().saturating_add(DurationMs::from_hours(4)),
+        relay_certificate: None,
     };
     sdk::eventually(&s.carol.endpoint, || async {
         attach::check(&s.carol.endpoint, &plan).await.is_ok()
@@ -550,9 +553,16 @@ async fn a_delegate_holding_only_the_attach_right_declares_without_administering
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn relay_sealed_mode_is_refused_as_absent_where_no_bound_key_can_be_verified() {
+async fn relay_sealed_mode_needs_the_attachers_certificate_and_is_absent_without_openpgp() {
     let _serial = SERIAL.lock().await;
     let s = Scenario::new().await;
+    // Without the OpenPGP build relay-sealed mail does not exist; with it, a plan that names no
+    // certificate for the attacher's bound key is malformed.
+    let expected = if cfg!(feature = "openpgp") {
+        rtk_types::Outcome::Malformed
+    } else {
+        rtk_types::Outcome::CapabilityAbsent
+    };
     // Alice holds `bridge:attach`; the mode is the only thing wrong with this plan.
     let plan = |mode| AttachPlan {
         registration: RegistrationId::from_bytes([33; 16]),
@@ -565,6 +575,7 @@ async fn relay_sealed_mode_is_refused_as_absent_where_no_bound_key_can_be_verifi
         stance: Platform::Email.outbound_kind().default_stance(),
         reach_bound: attach::DEFAULT_REACH,
         expires: s.world.pki.now().saturating_add(DurationMs::from_hours(4)),
+        relay_certificate: None,
     };
     assert!(
         attach::check(&s.alice.endpoint, &plan(BridgeMode::Mirror))
@@ -573,10 +584,7 @@ async fn relay_sealed_mode_is_refused_as_absent_where_no_bound_key_can_be_verifi
     );
     let refused = attach::check(&s.alice.endpoint, &plan(BridgeMode::RelaySealed)).await;
     assert!(
-        matches!(
-            refused,
-            Err(rtk_bridges::Error(rtk_types::Outcome::CapabilityAbsent))
-        ),
+        matches!(&refused, Err(rtk_bridges::Error(outcome)) if *outcome == expected),
         "relay-sealed mail needs a verified bound key: {refused:?}"
     );
     let dir = tempfile::tempdir().unwrap();
@@ -593,10 +601,7 @@ async fn relay_sealed_mode_is_refused_as_absent_where_no_bound_key_can_be_verifi
         s.world.pki.now(),
     )
     .await;
-    assert!(matches!(
-        refused,
-        Err(rtk_bridges::Error(rtk_types::Outcome::CapabilityAbsent))
-    ));
+    assert!(matches!(&refused, Err(rtk_bridges::Error(outcome)) if *outcome == expected));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

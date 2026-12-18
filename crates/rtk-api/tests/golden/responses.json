@@ -119,7 +119,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.bridge.attach/2"
+    "schema": "cli.json.bridge.attach/3"
   },
   "bridge.confirm": {
     "operation": "bridge.confirm",

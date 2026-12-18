@@ -5,6 +5,8 @@ use rtk_types::Outcome;
 
 pub use crate::registration::{RELAY_LABEL, UNPROTECTED_FIELDS};
 pub const OUTER_SUBJECT: &str = "Encrypted message";
+/// The subject of a mirrored message's mail.
+pub const MIRROR_SUBJECT: &str = "Ratatoskr message";
 pub const UNAUTHENTICATED_SENDER: &str = "unauthenticated";
 pub const EVIDENCE: rtk_types::EvidenceStatus = rtk_types::EvidenceStatus::Unreviewed;
 
@@ -405,7 +407,7 @@ pub fn mirror_mail(
     address(to)?;
     let boundary = "ratatoskr-mirror-part";
     let mut message = format!(
-        "From: {from}\r\nTo: {to}\r\nSubject: Ratatoskr message\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n"
+        "From: {from}\r\nTo: {to}\r\nSubject: {MIRROR_SUBJECT}\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n"
     );
     mime_parts(
         &mut message,
@@ -557,4 +559,48 @@ fn collect_mail(
         result.text.push_str(&text);
     }
     Ok(())
+}
+
+/// `now` as an RFC 5322 date in UTC, as a mail's `Date` header carries it.
+#[cfg(feature = "openpgp")]
+pub(crate) fn date(now: rtk_types::Timestamp) -> String {
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let seconds = now.as_millis() / 1000;
+    let days = seconds / 86_400;
+    let (hour, minute, second) = (seconds / 3600 % 24, seconds / 60 % 60, seconds % 60);
+    // Civil date from days since 1970-01-01 (H. Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    format!(
+        "{}, {day} {} {year} {hour:02}:{minute:02}:{second:02} +0000",
+        DAYS[usize::try_from(days % 7).unwrap_or(0)],
+        MONTHS[usize::try_from(month - 1).unwrap_or(0)],
+    )
+}
+
+#[cfg(all(test, feature = "openpgp"))]
+mod date_tests {
+    #[test]
+    fn dates_are_rfc_5322_in_utc() {
+        let at = rtk_types::Timestamp::from_millis;
+        assert_eq!(super::date(at(1_000)), "Thu, 1 Jan 1970 00:00:01 +0000");
+        assert_eq!(
+            super::date(at(1_709_164_800_000)),
+            "Thu, 29 Feb 2024 00:00:00 +0000"
+        );
+        assert_eq!(
+            super::date(at(1_798_761_599_000)),
+            "Thu, 31 Dec 2026 23:59:59 +0000"
+        );
+    }
 }

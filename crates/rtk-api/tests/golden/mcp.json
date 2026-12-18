@@ -10107,6 +10107,14 @@
             "principal": {
               "$ref": "#/$defs/PrincipalId"
             },
+            "relay_certificate": {
+              "description": "For relay-sealed mail, the caller's armored OpenPGP certificate. The bridge encrypts only\nto the key the caller's live mail-encryption binding names in it (PRD §4.11, §17.6).",
+              "maxLength": 1048576,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "space": {
               "$ref": "#/$defs/SpaceId"
             },
@@ -19049,6 +19057,14 @@
             "principal": {
               "$ref": "#/$defs/PrincipalId"
             },
+            "relay_certificate": {
+              "description": "For relay-sealed mail, the caller's armored OpenPGP certificate. The bridge encrypts only\nto the key the caller's live mail-encryption binding names in it (PRD §4.11, §17.6).",
+              "maxLength": 1048576,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "space": {
               "$ref": "#/$defs/SpaceId"
             },
@@ -19108,7 +19124,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.bridge.attach/2:request",
+      "$id": "urn:ratatoskr:cli.json.bridge.attach/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Attach a declared bridge; authors still need their own opt-in.",
@@ -19137,6 +19153,14 @@
         },
         "principal": {
           "$ref": "#/$defs/PrincipalId"
+        },
+        "relay_certificate": {
+          "description": "For relay-sealed mail, the caller's armored OpenPGP certificate. The bridge encrypts only\nto the key the caller's live mail-encryption binding names in it (PRD §4.11, §17.6).",
+          "maxLength": 1048576,
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "space": {
           "$ref": "#/$defs/SpaceId"

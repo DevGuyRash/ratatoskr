@@ -116,6 +116,8 @@ pub struct Attachment {
 pub struct Approved {
     pub reach_bound: u64,
     pub approval: rtk_sdk::StandingApproval,
+    /// The attacher's armored certificate for relay-sealed mail (see `AttachPlan`).
+    pub relay_certificate: Option<String>,
 }
 /// The typed arguments the space's approvers sign for `declaration` (PRD §17.6, §6.9): the
 /// platform, who operates the bridge, and what the platform keeps. The attacher and the bridge
@@ -176,14 +178,13 @@ impl Config {
         }
     }
 }
-/// Whether relay-sealed mode can run for `platform` in this build. It is OpenPGP or S/MIME mail
-/// encrypted to a key bound to the recipient's principal (PRD §17.6, §4.11), and this build has no
-/// verified source for such a key: nothing here can read the principal's external-key role
-/// binding together with its certificate. Its exact refusal is `capability-absent` (§22.8), at
+/// Whether relay-sealed mode can run for `platform` in this build: OpenPGP mail to the key the
+/// recipient's live mail-encryption binding names (PRD §17.6, §4.11), which needs the email
+/// bridge and the OpenPGP feature. Elsewhere its exact refusal is `capability-absent` (§22.8), at
 /// the ceremony and again at the attachment, so no destination grows for a bridge that cannot
-/// send.
-pub fn relay_sealed_built(_: Platform) -> bool {
-    false
+/// send. S/MIME is not built.
+pub fn relay_sealed_built(platform: Platform) -> bool {
+    cfg!(feature = "openpgp") && platform == Platform::Email
 }
 pub const RELAY_LABEL: &str =
     "encrypted from the bridge to your key; the bridge operator can read it,";

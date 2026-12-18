@@ -38,7 +38,7 @@
   {
     "platform": "email",
     "stage": "IngestMirror",
-    "test_record": "MIRROR MODE ONLY: relay-sealed is capability-absent (no section 4.11 bound-key source). rtk-bridges tests/mail_bridge.rs, mirror.rs, approval.rs, start.rs; rtkd-core ops_d_bridge.rs. Worker with custodian: Slack notify only.",
+    "test_record": "Mirror and relay-sealed: rtk-bridges tests/mail_bridge.rs (relay-sealed decrypts only with the key Alice's live KT binding names; stops at revocation), mirror.rs, approval.rs, start.rs; rtkd-core ops_d_bridge.rs. Process+custodian: Slack only.",
     "at": 1791716760000
   },
   {

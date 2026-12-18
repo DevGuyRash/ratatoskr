@@ -544,6 +544,14 @@
           "principal": {
             "$ref": "#/components/schemas/PrincipalId"
           },
+          "relay_certificate": {
+            "description": "For relay-sealed mail, the caller's armored OpenPGP certificate. The bridge encrypts only\nto the key the caller's live mail-encryption binding names in it (PRD §4.11, §17.6).",
+            "maxLength": 1048576,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "space": {
             "$ref": "#/components/schemas/SpaceId"
           },
@@ -19021,7 +19029,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.bridge.attach/2"
+                          "const": "cli.json.bridge.attach/3"
                         }
                       }
                     }
@@ -19046,7 +19054,7 @@
         },
         "summary": "Attach a declared bridge; this never grants author opt-in.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.bridge.attach/2",
+        "x-rtk-json-capability": "cli.json.bridge.attach/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",
