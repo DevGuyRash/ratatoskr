@@ -818,6 +818,7 @@ impl Extensions {
             class: descriptor.effective_class(),
             stance: descriptor.effective_stance(),
             duplicate_tolerant: descriptor.duplicate_tolerant,
+            completion: descriptor.completion.clone(),
             grants: grants
                 .iter()
                 .map(|granted| AdmittedGrant {

@@ -31,6 +31,8 @@ pub(crate) struct Admitted {
     pub class: EffectClass,
     pub stance: E3Stance,
     pub duplicate_tolerant: bool,
+    /// The response statuses the operation's verified manifest accepts as its effect done.
+    pub completion: std::collections::BTreeSet<u16>,
     /// The grants this invocation was admitted under.
     pub grants: Vec<AdmittedGrant>,
 }
@@ -68,6 +70,7 @@ struct NetworkSystem {
     body: Zeroizing<Vec<u8>>,
     message: MessageRef,
     duplicate_tolerant: bool,
+    completion: std::collections::BTreeSet<u16>,
 }
 impl ExternalSystem for NetworkSystem {
     fn declaration(&self) -> ExternalDeclaration {
@@ -88,7 +91,19 @@ impl ExternalSystem for NetworkSystem {
     }
     async fn call(&self, permit: &EffectPermit, operation: &str, _: &[u8]) -> CallResult {
         // The body is the guest's; the attempt commits to the request's own arguments and target.
-        self.http.call(permit, operation, &self.body).await
+        match self.http.call(permit, operation, &self.body).await {
+            // A 2xx says the sink accepted the request, and nothing follows about what it did
+            // with it (§17.3). Only the operation's own contract makes a response completion;
+            // without that, the outcome is unknown and never recorded as success (§10.2, P8).
+            CallResult::Done(response)
+                if !response
+                    .status
+                    .is_some_and(|status| self.completion.contains(&status)) =>
+            {
+                CallResult::Ambiguous(response)
+            }
+            result => result,
+        }
     }
     async fn lookup(&self, _: &EffectPermit) -> LookupAnswer {
         LookupAnswer::Unknown
@@ -202,6 +217,7 @@ async fn run(
         body,
         message: admitted.message,
         duplicate_tolerant: admitted.duplicate_tolerant,
+        completion: admitted.completion.clone(),
     };
     let runner = EffectRunner::new(endpoint.clone());
     let space = admitted.scope.space;

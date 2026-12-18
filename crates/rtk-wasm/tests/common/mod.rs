@@ -21,6 +21,7 @@ pub fn manifest(caps: impl IntoIterator<Item = Capability>) -> Manifest {
             external_retention: None,
             approval_required: false,
             human_ceremony: false,
+            completion: BTreeSet::new(),
         }],
         state: None,
         reentrant: false,

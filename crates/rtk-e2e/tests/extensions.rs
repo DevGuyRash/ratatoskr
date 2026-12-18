@@ -30,6 +30,7 @@ fn operation(name: &str, rights: &[&str]) -> OperationDescriptor {
         external_retention: None,
         approval_required: false,
         human_ceremony: false,
+        completion: BTreeSet::new(),
     }
 }
 fn manifest(
@@ -1322,7 +1323,14 @@ fn origin_of(url: &str) -> String {
 }
 /// A module whose operations each make one fixed HTTPS POST and emit what came back. Its
 /// operations declare no effect class, so each is an E3 at-most-once effect (AT-EXT-20).
-fn network_module(calls: &[(&str, &str, u32)], origins: &[String], tag: u8) -> ExtensionPackage {
+/// A module whose operations each make one call. `completion` is every operation's contract: the
+/// response statuses that mean its effect was done.
+fn network_module(
+    calls: &[(&str, &str, u32)],
+    origins: &[String],
+    tag: u8,
+    completion: &[u16],
+) -> ExtensionPackage {
     let mut exports = String::new();
     let mut operations = Vec::new();
     let mut offset = 0;
@@ -1349,6 +1357,7 @@ fn network_module(calls: &[(&str, &str, u32)], origins: &[String], tag: u8) -> E
         let mut op = operation(&format!("test.net.{name}"), &["test:run"]);
         op.export = (*name).into();
         op.effect_class = None;
+        op.completion = completion.iter().copied().collect();
         operations.push(op);
         offset += 1024;
     }
@@ -1407,6 +1416,8 @@ async fn an_extension_reaches_only_its_pinned_origins_through_the_journal_and_th
             redirect_origin.clone(),
         ],
         b'1',
+        // The sinks answer 200, which these operations' contract accepts as done.
+        &[200],
     );
     let state = tempfile::tempdir().unwrap();
     let mut budgets = Budgets::default();
@@ -1655,7 +1666,11 @@ struct Networked {
     first: ExtensionPackage,
     second: ExtensionPackage,
 }
+/// The sink answers 200 unless a case says otherwise, which the module's contract accepts as done.
 async fn networked(budgets: Budgets) -> Networked {
+    networked_with(budgets, &[200]).await
+}
+async fn networked_with(budgets: Budgets, completion: &[u16]) -> Networked {
     use rtk_testkit::{TestCa, WebhookSink};
     let ca = TestCa::new();
     let sink = WebhookSink::start(&ca).await;
@@ -1663,8 +1678,8 @@ async fn networked(budgets: Budgets) -> Networked {
     let calls = [("pinned", sink.url(), 4096)];
     let calls: Vec<(&str, &str, u32)> =
         calls.iter().map(|(n, u, l)| (*n, u.as_str(), *l)).collect();
-    let first = network_module(&calls, std::slice::from_ref(&origin), b'1');
-    let second = network_module(&calls, std::slice::from_ref(&origin), b'2');
+    let first = network_module(&calls, std::slice::from_ref(&origin), b'1', completion);
+    let second = network_module(&calls, std::slice::from_ref(&origin), b'2', completion);
     let state = tempfile::tempdir().unwrap();
     provision_with_network(
         state.path(),
@@ -1825,6 +1840,47 @@ async fn a_swap_waits_for_a_call_in_flight_and_reports_the_effects_it_leaves_unk
     assert_eq!(again.outstanding_effects.len(), 1);
     let attempt = again.outstanding_effects[0].decode().unwrap();
     assert_eq!(attempt.request_id, ambiguous);
+}
+
+/// PRD §16.4: partial external effects follow their effect class (§10). A 2xx says the sink
+/// accepted the request, and nothing follows about what it did with it (§17.3), so it is
+/// completion only where the operation's declared contract says so. Without that contract the
+/// effect is `outcome-unknown`, never success (§10.2, P8): it stays in the attempt journal for
+/// its reconciler and the next swap names it. With a contract that accepts the same response, the
+/// effect is done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_response_the_operation_contract_does_not_accept_leaves_the_effect_unknown() {
+    use rtk_testkit::Reply as SinkReply;
+    let n = networked_with(Budgets::default(), &[]).await;
+    n.sink.set_reply(SinkReply::Fail(202));
+    let (request, grants) = n.call(10).await;
+    let unknown = outcome_of(n.e.invoke(request, grants).await);
+    assert!(
+        matches!(unknown, Outcome::OutcomeUnknown { .. }),
+        "a 202 with no contract is not completion: {unknown}"
+    );
+    assert_eq!(n.sink.deliveries().len(), 1, "the call was made once");
+    let swapped = completed(n.swap_to(&n.second).await);
+    assert_eq!(
+        swapped
+            .outstanding_effects
+            .iter()
+            .map(|effect| effect.decode().unwrap().request_id)
+            .collect::<Vec<_>>(),
+        [request],
+        "the unknown effect stays for its reconciler"
+    );
+
+    // The same response, under an operation whose contract accepts it, is completion.
+    let n = networked_with(Budgets::default(), &[202]).await;
+    n.sink.set_reply(SinkReply::Fail(202));
+    let (request, grants) = n.call(10).await;
+    let invoked = n.e.invoke(request, grants).await;
+    let Reply::Completed { result } = invoked else {
+        panic!("the contract accepts a 202 as done: {invoked:?}")
+    };
+    assert!(result.completion.is_some());
+    assert_eq!(n.sink.deliveries().len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

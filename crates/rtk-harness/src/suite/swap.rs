@@ -43,6 +43,7 @@ fn swap(
                 external_retention: Some(DurationMs::from_days(30)),
                 approval_required: false,
                 human_ceremony: false,
+                completion: Default::default(),
             }],
             state: Some(StateSchema {
                 name: "test.example.state-v1"

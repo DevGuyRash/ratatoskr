@@ -40,6 +40,14 @@ fn manifest_descriptors_are_namespaced_and_default_to_e3() {
             .outcome(),
         Outcome::CapabilityAbsent
     );
+    // A completion contract names only statuses that say the sink accepted the request.
+    m.operations[0].completion = [200, 204].into();
+    m.validate().unwrap();
+    for status in [199, 300, 404, 503] {
+        m.operations[0].completion = [status].into();
+        assert!(m.validate().is_err(), "{status}");
+    }
+    m.operations[0].completion.clear();
     m.operations[0].name = "another.run".parse().unwrap();
     assert!(m.validate().is_err());
 }

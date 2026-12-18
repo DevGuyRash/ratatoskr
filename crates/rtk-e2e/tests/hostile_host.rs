@@ -393,6 +393,8 @@ fn package(origins: &[String], tag: u8, logs: bool) -> ExtensionPackage {
         external_retention: None,
         approval_required: false,
         human_ceremony: false,
+        // The sinks answer 200, which this operation's contract accepts as done.
+        completion: [200].into(),
     };
     let definition = Manifest {
         namespace: NAMESPACE.into(),
