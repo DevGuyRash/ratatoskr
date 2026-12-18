@@ -1946,6 +1946,38 @@ async fn a_killed_extension_process_stops_nothing_else_and_returns_under_a_fresh
     drop(e.daemon.process.take());
 }
 
+/// An extension's effect reaches an origin the guest names, which offers no durable key or
+/// outcome lookup (PRD §10.2), so this build performs extension effects only as E3. A provisioned
+/// E2 operation is refused with its typed outcome when the catalog loads, not at the first
+/// invocation that reaches its effect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_e2_extension_operation_is_refused_when_the_catalog_loads() {
+    use rtk_types::HasOutcome;
+    let state = tempfile::tempdir().unwrap();
+    let mut op = operation("test.ext.run", &["test:run"]);
+    op.effect_class = Some(EffectClass::E2);
+    op.external_retention = Some(DurationMs::from_days(30));
+    let definition = manifest(
+        Side::Endpoint,
+        [Capability::Network {
+            origin: "https://example.com".into(),
+        }],
+        vec![op],
+    );
+    provision_runtime(
+        state.path(),
+        Runtime::Wasmi,
+        vec![package(definition, ECHO)],
+        Budgets::default(),
+        Default::default(),
+    );
+    let refused = rtkd_core::endpoint::EndpointRuntime::open(state.path())
+        .await
+        .err()
+        .expect("the catalog is refused");
+    assert_eq!(refused.outcome(), Outcome::CapabilityAbsent, "{refused}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_runtime_this_build_lacks_is_capability_absent_not_a_weaker_one() {
     let state = tempfile::tempdir().unwrap();

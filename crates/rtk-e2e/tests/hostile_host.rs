@@ -107,6 +107,16 @@ fn main() {
         &mut |rt| rt.block_on(a_swap_cancels_a_host_call_that_outlives_its_drain()),
     );
     run(
+        "a_reconciled_effect_is_released_by_the_process_and_no_longer_reported",
+        &mut |rt| {
+            rt.block_on(a_reconciled_effect_is_released_by_the_process_and_no_longer_reported())
+        },
+    );
+    run(
+        "an_accepted_response_is_never_sent_again_even_at_least_once",
+        &mut |rt| rt.block_on(an_accepted_response_is_never_sent_again_even_at_least_once()),
+    );
+    run(
         "an_instance_with_the_most_unfinished_effects_begins_no_more",
         &mut |rt| rt.block_on(an_instance_with_the_most_unfinished_effects_begins_no_more()),
     );
@@ -152,6 +162,9 @@ struct Script {
     effect_after_ms: u64,
     /// When set, every request completes at once, leaving these logs, and asks for no effect.
     logs: Option<Vec<String>>,
+    /// The module's operation is at-least-once (and duplicate-tolerant), with a contract that
+    /// accepts 200 as done.
+    at_least_once: bool,
 }
 
 /// The shape of a completed invocation on the wire, which a forged process fills as it likes.
@@ -197,6 +210,9 @@ async fn forged_body(mut context: RoleContext) -> rtkd_core::Result<()> {
     let mut scopes = std::collections::BTreeMap::<RequestId, InvocationScope>::new();
     let mut asked = BTreeSet::new();
     let mut began = std::collections::BTreeMap::<RequestId, std::time::Instant>::new();
+    // Like a conforming process, it keeps a report of every effect whose outcome is unknown
+    // until the endpoint releases it.
+    let mut retained: Vec<rtk_wasm::EffectReport> = Vec::new();
     loop {
         let frame = tokio::select! {
             _ = context.cancellation.cancelled() => return Ok(()),
@@ -293,9 +309,25 @@ async fn forged_body(mut context: RoleContext) -> rtkd_core::Result<()> {
                     &directory,
                     &match answer {
                         EffectAnswer::Refused(outcome) => format!("answered refused:{outcome}"),
-                        EffectAnswer::Executed(_) => "answered executed".to_owned(),
+                        EffectAnswer::Executed(execution) => {
+                            if execution.status == rtk_proto::OutcomeStatus::Unknown {
+                                let (_, generation, _) = installed.as_ref().expect("installed");
+                                retained.push(rtk_wasm::EffectReport {
+                                    generation: *generation,
+                                    attempt: execution.attempt.clone(),
+                                    status: execution.status,
+                                    outcome: execution.outcome.clone(),
+                                });
+                            }
+                            "answered executed".to_owned()
+                        }
                     },
                 );
+                Response::Ok
+            }
+            Command::AcknowledgeEffect(attempt) => {
+                retained.retain(|report| report.attempt.attempt_id != attempt);
+                note(&directory, "acknowledged");
                 Response::Ok
             }
             Command::Checkpoint => {
@@ -305,13 +337,12 @@ async fn forged_body(mut context: RoleContext) -> rtkd_core::Result<()> {
                     generation: *generation,
                     module_hash: rtk_crypto::sha256(&package.wasm),
                     state: zeroize::Zeroizing::new(Vec::new()),
-                    effects: Vec::new(),
+                    effects: retained.clone(),
                 })
             }
-            Command::Declare(_)
-            | Command::Revoke(_)
-            | Command::RestoreCheckpoint(_)
-            | Command::AcknowledgeEffect(_) => Response::Ok,
+            Command::Declare(_) | Command::Revoke(_) | Command::RestoreCheckpoint(_) => {
+                Response::Ok
+            }
             Command::Swap { package, .. } => {
                 let (instance, generation, _) = installed.take().expect("installed");
                 let next = generation.next().expect("generation");
@@ -320,7 +351,7 @@ async fn forged_body(mut context: RoleContext) -> rtkd_core::Result<()> {
                     old_generation: generation,
                     generation: next,
                     status: SwapStatus::Activated,
-                    effects: Vec::new(),
+                    effects: retained.clone(),
                 })
             }
             Command::Shutdown => Response::Stopped,
@@ -379,8 +410,8 @@ fn origin_of(url: &str) -> String {
 
 /// A module that is declared for these origins and never runs: the forged process answers for it.
 /// With `logs`, it also declares log export to `tracing` under a log grant.
-fn package(origins: &[String], tag: u8, logs: bool) -> ExtensionPackage {
-    let operation = OperationDescriptor {
+fn package(origins: &[String], tag: u8, logs: bool, at_least_once: bool) -> ExtensionPackage {
+    let mut operation = OperationDescriptor {
         name: OPERATION.parse().unwrap(),
         export: "run".into(),
         arguments_schema: "{}".into(),
@@ -396,6 +427,11 @@ fn package(origins: &[String], tag: u8, logs: bool) -> ExtensionPackage {
         // The sinks answer 200, which this operation's contract accepts as done.
         completion: [200].into(),
     };
+    if at_least_once {
+        operation.effect_class = Some(rtk_types::EffectClass::E3);
+        operation.e3_stance = E3Stance::AtLeastOnce;
+        operation.duplicate_tolerant = true;
+    }
     let definition = Manifest {
         namespace: NAMESPACE.into(),
         side: Side::Endpoint,
@@ -438,6 +474,8 @@ struct Fixture {
     installation: rtkd_core::extension::Installation,
     /// The pinned hash of the provisioned module a swap can move to.
     next_hash: [u8; 32],
+    /// The pinned hash of the module installed first, which a second swap returns to.
+    first_hash: [u8; 32],
 }
 
 impl Fixture {
@@ -458,8 +496,9 @@ impl Fixture {
         let state = tempfile::tempdir().unwrap();
         let origins: Vec<String> = sinks.iter().map(|sink| origin_of(&sink.url())).collect();
         let logs = script.logs.is_some();
-        let first = package(&origins, b'1', logs);
-        let next = package(&origins, b'2', logs);
+        let first = package(&origins, b'1', logs, script.at_least_once);
+        let next = package(&origins, b'2', logs, script.at_least_once);
+        let first_hash = rtk_crypto::sha256(&first.wasm);
         let next_hash = rtk_crypto::sha256(&next.wasm);
         let provision = rtkd_core::extension::EndpointProvision {
             signer: signer().verifying_key(),
@@ -565,6 +604,7 @@ impl Fixture {
             principal,
             installation,
             next_hash,
+            first_hash,
         }
     }
 
@@ -685,6 +725,13 @@ impl Fixture {
     }
 
     async fn swap(&self) -> Result<rtkd_core::extension::Swapped, rtkd_core::Error> {
+        self.swap_to(self.next_hash).await
+    }
+
+    async fn swap_to(
+        &self,
+        module_hash: [u8; 32],
+    ) -> Result<rtkd_core::extension::Swapped, rtkd_core::Error> {
         self.runtime
             .extensions()
             .unwrap()
@@ -695,7 +742,7 @@ impl Fixture {
                 rtkd_core::extension::SwapPlan {
                     space: self.space,
                     namespace: NAMESPACE.into(),
-                    module_hash: self.next_hash,
+                    module_hash,
                     grants: Vec::new(),
                 },
             )
@@ -1102,6 +1149,98 @@ async fn a_swap_returns_only_after_the_requests_of_the_old_generation_have_ended
     assert!(
         swapped >= ended,
         "the swap ended at {swapped:?}, before the old generation's request at {ended:?}"
+    );
+    fixture.finish().await;
+}
+
+/// PRD §16.5: effects the old generation started are reconciled under their effect class, and
+/// the swap report lists them (the ones not yet reconciled). The process keeps a report of each
+/// unknown effect; once a reconciler settles it, the endpoint has the process release it, so no
+/// later swap lists it and it no longer counts against the reports the process may keep.
+async fn a_reconciled_effect_is_released_by_the_process_and_no_longer_reported() {
+    let ca = TestCa::new();
+    let sink = WebhookSink::start(&ca).await;
+    sink.set_reply(rtk_testkit::Reply::Fail(503));
+    let fixture = Fixture::start(&[&sink], &ca, &sink.url()).await;
+    let request = fixture.operation(10).await;
+    let granted = fixture
+        .grant(11, &origin_of(&sink.url()), request, Fixture::deadline())
+        .await;
+    let _ = fixture.invoke(request, vec![granted]).await;
+    let reported = |swapped: &rtkd_core::extension::Swapped| {
+        swapped
+            .effects
+            .iter()
+            .any(|attempt| attempt.request_id == request)
+    };
+    let swapped = fixture.swap().await.expect("the swap completes");
+    assert!(reported(&swapped), "an unknown effect is reported");
+
+    rtk_sdk::EffectRunner::new(fixture.runtime.endpoint().clone())
+        .reconcile(
+            &fixture.client,
+            fixture.space,
+            request,
+            rtk_proto::Resolution::Abandoned,
+        )
+        .await
+        .unwrap();
+    let swapped = fixture
+        .swap_to(fixture.first_hash)
+        .await
+        .expect("the swap back completes");
+    assert!(
+        !reported(&swapped),
+        "a reconciled effect is not reported again"
+    );
+    assert!(
+        fixture.log().iter().any(|line| line == "acknowledged"),
+        "the process was told to release its report: {:?}",
+        fixture.log()
+    );
+    fixture.finish().await;
+}
+
+/// PRD §10.2: an at-least-once operation retries an ambiguous outcome automatically, and
+/// duplicates are counted. A 2xx says the sink accepted the request (§17.3): one the operation's
+/// contract does not name is recorded unknown, and it is never sent again.
+async fn an_accepted_response_is_never_sent_again_even_at_least_once() {
+    let ca = TestCa::new();
+    let sink = WebhookSink::start(&ca).await;
+    let fixture = Fixture::start_with(
+        &[&sink],
+        &ca,
+        Script {
+            destination: sink.url(),
+            at_least_once: true,
+            ..Script::default()
+        },
+    )
+    .await;
+    let origin = origin_of(&sink.url());
+
+    // Control: a 503 is ambiguous, and the at-least-once operation sends it again.
+    sink.set_reply(rtk_testkit::Reply::Fail(503));
+    let request = fixture.operation(10).await;
+    let granted = fixture
+        .grant(11, &origin, request, Fixture::deadline())
+        .await;
+    let _ = fixture.invoke(request, vec![granted]).await;
+    let retried = sink.deliveries().len();
+    assert!(retried > 1, "an ambiguous failure is retried: {retried}");
+
+    // A 201 the contract (200) does not name: accepted, unknown, and sent once.
+    sink.set_reply(rtk_testkit::Reply::Fail(201));
+    let request = fixture.operation(20).await;
+    let granted = fixture
+        .grant(21, &origin, request, Fixture::deadline())
+        .await;
+    let _ = fixture.invoke(request, vec![granted]).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        sink.deliveries().len(),
+        retried + 1,
+        "an accepted request is never sent again"
     );
     fixture.finish().await;
 }

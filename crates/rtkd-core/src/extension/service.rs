@@ -64,37 +64,6 @@ struct Outstanding {
     generation: Generation,
     request: RequestId,
 }
-/// The stored form. An earlier layout is read and migrated, and never written.
-#[derive(Serialize, Deserialize)]
-enum Record {
-    V1 {
-        generation: Generation,
-        module_hash: Option<[u8; 32]>,
-        checkpoint: Option<InstanceCheckpoint>,
-        declared: Vec<Destination>,
-    },
-    V2(State),
-}
-impl Record {
-    fn into_state(self) -> State {
-        match self {
-            Self::V1 {
-                generation,
-                module_hash,
-                checkpoint,
-                declared,
-            } => State {
-                generation,
-                module_hash,
-                checkpoint,
-                declared,
-                outstanding: Vec::new(),
-            },
-            Self::V2(state) => state,
-        }
-    }
-}
-
 /// An instance starts no effect while this many of its earlier ones are unfinished, as it holds
 /// no more grants than `MAX_GRANTS` for one invocation: an operator has that many to reconcile.
 const MAX_OUTSTANDING: usize = 64;
@@ -260,8 +229,7 @@ impl Extensions {
     async fn state(endpoint: &Endpoint, space: SpaceId, id: RegistrationId) -> Result<State> {
         match endpoint.extension_record(space, id).await.map_err(domain)? {
             None => Ok(State::default()),
-            Some(bytes) => rtk_codec::from_slice::<Record>(&bytes)
-                .map(Record::into_state)
+            Some(bytes) => rtk_codec::from_slice::<State>(&bytes)
                 .map_err(|_| Error::malformed("extension instance record")),
         }
     }
@@ -272,8 +240,7 @@ impl Extensions {
         state: &State,
     ) -> Result<()> {
         let bytes = Zeroizing::new(
-            rtk_codec::to_vec(&Record::V2(state.clone()))
-                .map_err(|_| Error::malformed("extension instance record"))?,
+            rtk_codec::to_vec(state).map_err(|_| Error::malformed("extension instance record"))?,
         );
         endpoint
             .store_extension_record(space, id, bytes)
@@ -1173,7 +1140,11 @@ impl Extensions {
             // The effects an earlier generation began stay in the attempt journal: the swap does
             // not revoke them, and the report names each one whose outcome is still unknown
             // (§16.5). They are read from the instance's record and the journal, so the loss of
-            // the extension process does not lose them.
+            // the extension process does not lose them. What the process still keeps for an
+            // effect the journal shows settled is released, not reported.
+            report.effects =
+                Self::release_settled(endpoint, &instance, std::mem::take(&mut report.effects))
+                    .await?;
             for (generation, attempt) in self.outstanding_effects(endpoint, &instance).await? {
                 if !report
                     .effects
@@ -1209,7 +1180,7 @@ impl Extensions {
                     .unit(Command::Declare(declaration_now.clone()))
                     .await?;
             }
-            let checkpoint = Self::take_checkpoint(&instance).await?;
+            let checkpoint = Self::settled_checkpoint(endpoint, &instance).await?;
             self.update(endpoint, space, instance.id, |state| {
                 state.module_hash = Some(module_hash_now);
                 state.checkpoint = Some(checkpoint);
@@ -1261,9 +1232,51 @@ impl Extensions {
         }
     }
 
+    /// The process's checkpoint without the reports of effects the journal shows settled, which
+    /// the process is told to release: a restart does not bring them back.
+    async fn settled_checkpoint(
+        endpoint: &Endpoint,
+        instance: &Instance,
+    ) -> Result<InstanceCheckpoint> {
+        let mut checkpoint = Self::take_checkpoint(instance).await?;
+        let InstanceCheckpoint::V1 { effects, .. } = &mut checkpoint;
+        *effects = Self::release_settled(endpoint, instance, std::mem::take(effects)).await?;
+        Ok(checkpoint)
+    }
+
+    /// Keep the reports of effects whose attempt the journal still shows unreconciled, and tell
+    /// the process to release the others (§16.5): a reconciled effect is neither reported by a
+    /// later swap nor counted against the reports the process may keep. The journal, not the
+    /// process, decides.
+    async fn release_settled(
+        endpoint: &Endpoint,
+        instance: &Instance,
+        reports: Vec<rtk_wasm::EffectReport>,
+    ) -> Result<Vec<rtk_wasm::EffectReport>> {
+        let runner = EffectRunner::new(endpoint.clone());
+        let mut standing = Vec::new();
+        for report in reports {
+            let open = runner
+                .unreconciled_attempt(instance.space, report.attempt.request_id)
+                .await
+                .map_err(domain)?
+                .is_some_and(|open| open.statement.attempt_id == report.attempt.attempt_id);
+            if open {
+                standing.push(report);
+            } else {
+                // A release that does not arrive leaves the report with the process, and the
+                // next checkpoint releases it again.
+                let _ = instance
+                    .unit(Command::AcknowledgeEffect(report.attempt.attempt_id))
+                    .await;
+            }
+        }
+        Ok(standing)
+    }
+
     /// Record what the guest committed so a restarted process resumes from it.
     async fn checkpoint(&self, endpoint: &Endpoint, instance: &Instance) -> Result<()> {
-        let checkpoint = Self::take_checkpoint(instance).await?;
+        let checkpoint = Self::settled_checkpoint(endpoint, instance).await?;
         self.update(endpoint, instance.space, instance.id, |state| {
             state.checkpoint = Some(checkpoint)
         })

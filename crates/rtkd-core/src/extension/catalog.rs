@@ -73,6 +73,18 @@ impl Catalog {
             {
                 return Err(Error::malformed("extension catalog package"));
             }
+            // An extension's effect reaches an origin the guest names, which offers no durable
+            // key or lookup (§10.2), so this build performs extension effects only as E3.
+            if manifest
+                .operations
+                .iter()
+                .any(|op| op.effective_class() == rtk_types::EffectClass::E2)
+            {
+                return Err(Error::refused(
+                    rtk_types::Outcome::CapabilityAbsent,
+                    "extension E2 operation",
+                ));
+            }
             // A swap keeps the endpoint's operation registry, which is fixed at start.
             let first = provision.first(&manifest.namespace);
             if first.is_none_or(|first| first.package.manifest.operations != manifest.operations) {
