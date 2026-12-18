@@ -733,3 +733,63 @@ async fn charge_or_denial(t: &Team, capability: CapabilityRef) -> Result<Message
         None => Err(Outcome::PolicyDenied),
     }
 }
+
+/// A mandatory restriction on an issuer reaches what it issued (§12.1, §12.2): once Alice's
+/// sequenced authority denies her `call:join` and `role:create`, the grant of `call:join` she
+/// issued stops counting at every member, she cannot issue it again, and she cannot create a
+/// role.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mandatory_restriction_on_an_issuer_reaches_its_grants_and_its_edits() {
+    let t = team(9761).await;
+    t.role(
+        RoleMutation::Create,
+        write("host", 0, &["call:join"], &[t.alice.principal]),
+    )
+    .await;
+    t.grant(&["call:join"], None).await.unwrap();
+    t.bob_reaches("call:join", None, None).await;
+    let id = t
+        .alice
+        .endpoint
+        .publish_authority(
+            t.space,
+            t.alice.principal,
+            rtk_sdk::AuthorityRules {
+                restrictions: rtk_policy::MandatoryRestrictions {
+                    denied_rights: rights(&["call:join", "role:create"]),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    t.a.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&t.alice.endpoint, || async {
+        t.decision(&t.alice, t.alice.principal, "call:join", None)
+            .await
+            == Some(Outcome::PolicyDenied)
+    })
+    .await;
+    t.bob_reaches("call:join", None, Some(Outcome::PolicyDenied))
+        .await;
+    assert_eq!(
+        t.grant(&["call:join"], None).await.unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(
+        t.alice
+            .endpoint
+            .write_role(
+                t.space,
+                write("caller", 0, &["call:start"], &[t.bob.principal]),
+                RoleMutation::Create,
+            )
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    t.a.close().await;
+    t.b.close().await;
+}

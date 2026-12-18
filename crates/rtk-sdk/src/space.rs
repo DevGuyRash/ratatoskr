@@ -444,6 +444,16 @@ impl SpacePolicy {
         if self.rights.contains_key(&principal) {
             rights.extend(self.role_rights(principal, now));
         }
+        // A mandatory restriction removes a right however it is held, so it also bounds what
+        // the principal may confer, edit or keep granted (§12.1, §12.2).
+        if let Some(snapshot) = self.authority.get(&principal) {
+            let denied = &snapshot.statement.rules.restrictions.denied_rights;
+            rights.retain(|right| {
+                !denied
+                    .iter()
+                    .any(|denied| denied.covers(right) || right.covers(denied))
+            });
+        }
         rights
     }
 
