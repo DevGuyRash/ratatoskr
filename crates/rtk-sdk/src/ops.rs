@@ -597,9 +597,32 @@ pub(crate) fn apply_sequenced(
                 }
             }
             crate::governance::GRANT_CONTROL if !history_only => {
+                if let Err(error) = crate::governance::apply_grant_issuance(
+                    ctx,
+                    record,
+                    sender,
+                    annotation.statement.delivered_at,
+                    bytes,
+                ) {
+                    return Ok(Some(void(error)?));
+                }
+            }
+            // Vouches and requests are counted by the same rule at every receiver, whichever
+            // way they arrived, so every member agrees when an admission is established.
+            crate::authority_admission::VOUCH_CONTROL => {
                 if let Err(error) =
-                    crate::governance::apply_grant_issuance(ctx, record, sender, bytes)
+                    crate::authority_admission::apply_vouch(ctx, record, sender, bytes)
                 {
+                    return Ok(Some(void(error)?));
+                }
+            }
+            crate::authority_admission::REQUEST_CONTROL => {
+                if let Err(error) = crate::authority_admission::apply_request(
+                    ctx,
+                    record,
+                    header.statement.sender_device,
+                    bytes,
+                ) {
                     return Ok(Some(void(error)?));
                 }
             }
@@ -609,9 +632,13 @@ pub(crate) fn apply_sequenced(
                 }
             }
             crate::governance::GRANT_REVOKE_CONTROL if !history_only => {
-                if let Err(error) =
-                    crate::governance::apply_grant_revocation(ctx, record, sender, bytes)
-                {
+                if let Err(error) = crate::governance::apply_grant_revocation(
+                    ctx,
+                    record,
+                    sender,
+                    annotation.statement.delivered_at,
+                    bytes,
+                ) {
                     return Ok(Some(void(error)?));
                 }
             }

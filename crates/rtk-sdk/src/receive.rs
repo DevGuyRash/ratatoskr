@@ -1230,6 +1230,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
     record.cursor = record.cursor.max(statement.seq);
     space::store(ctx.tx, &record)?;
     crate::label_state::advance(ctx, statement.space)?;
+    crate::authority_admission::after_item(ctx, statement.space)?;
     Ok(Step::Applied)
 }
 
@@ -1539,6 +1540,16 @@ pub(crate) fn accept_entry(
             outbox::forget_body(ctx.tx, header.statement.idempotency_key)?;
             if let Some(body) = body {
                 let body = crate::store::stored_body(&body)?;
+                if let Payload::Control(rtk_proto::ControlPayload::Domain { name, .. }) =
+                    &body.payload
+                    && crate::authority_admission::is_governance(name)
+                {
+                    crate::authority_admission::governance_sequenced(
+                        ctx,
+                        entry.space,
+                        statement.seq,
+                    )?;
+                }
                 let record = space::load(ctx.tx, entry.space)?;
                 let outcome = crate::ops::apply_sequenced(
                     ctx,
@@ -1757,6 +1768,13 @@ fn foreign_delivery(
         ReceiptKind::DeliveredToEndpoint,
         message,
     )?];
+    // A governance control is a step of the space's authority state whether or not it takes
+    // effect, and every receiver notes it before validating it (§12.2).
+    if let Payload::Control(rtk_proto::ControlPayload::Domain { name, .. }) = &opened.body().payload
+        && crate::authority_admission::is_governance(name)
+    {
+        crate::authority_admission::governance_sequenced(ctx, space_id, seq)?;
+    }
     let waiting_control = matches!(&opened.body().payload,
         Payload::Control(rtk_proto::ControlPayload::Domain { name, .. }) if name == space::ADMISSION_CONTROL || name == crate::authority::CONTROL || name == crate::governance::ROLE_CONTROL || name == crate::governance::ROLE_EDIT_CONTROL || name == crate::governance::GRANT_CONTROL || name == crate::governance::GRANT_REVOKE_CONTROL);
     let validated = match validate_steps(ctx, record, opened, &sender, Boundary::Dispatch) {

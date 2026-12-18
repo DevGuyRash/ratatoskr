@@ -483,10 +483,9 @@ async fn a_later_member_derives_the_same_authority_from_its_invitation() {
     t.b.close().await;
 }
 
-/// An invitation carries the space's roles to a newcomer, who counts a role version only when
-/// its editor held the right to write it: a version the inviter adds that no one with
-/// `role:create` wrote confers nothing, while the newcomer still orders the role's next version
-/// as every other member does.
+/// A role version the inviter adds to an invitation, signed by a member who never had the right
+/// to write it, confers nothing at the newcomer: the newcomer holds the roles the members agreed
+/// on, and the carried one is not among them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_newcomer_counts_no_carried_role_its_editor_could_not_write() {
     use rtk_crypto::KeyStore;
@@ -553,6 +552,14 @@ async fn a_newcomer_counts_no_carried_role_its_editor_could_not_write() {
         .accept_welcome(t.alice.endpoint.welcome(pending).await.unwrap())
         .await
         .unwrap();
+    eventually(&carol.endpoint, || async {
+        carol
+            .endpoint
+            .authority_established(t.space)
+            .await
+            .unwrap_or(false)
+    })
+    .await;
     assert_eq!(
         t.decision(&carol, t.bob.principal, "call:start", None)
             .await,
@@ -564,12 +571,15 @@ async fn a_newcomer_counts_no_carried_role_its_editor_could_not_write() {
         Some(Outcome::PolicyDenied),
         "the forged one does not"
     );
-    let forged = carol
-        .endpoint
-        .role_record(t.space, "self-made".into())
-        .await
-        .unwrap();
-    assert!(forged.holders.is_empty() && forged.edit.is_none());
+    assert_eq!(
+        carol
+            .endpoint
+            .role_record(t.space, "self-made".into())
+            .await
+            .err()
+            .map(|error| error.outcome()),
+        Some(Outcome::NotFound)
+    );
 }
 
 async fn charge(t: &Team, capability: CapabilityRef) -> (MessageRef, RequestId) {

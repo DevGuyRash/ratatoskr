@@ -84,6 +84,7 @@ mod approval;
 mod archive;
 mod attachment;
 mod authority;
+mod authority_admission;
 mod backup;
 mod budget;
 mod bundle;
