@@ -320,8 +320,22 @@ async fn restore(
         .map_err(|_| Error::malformed("custody backup"))?;
     let connection = peer(&context)?.http_creator(endpoint.principal()).await?;
     let plan = stage_restore(connection.socket(), connection.token(), &backup).await?;
-    let token_path = connection.socket().with_extension("token");
-    let mut token_file = rtk_crypto::private_fs::create(&token_path)?;
+    crate::api::completed(
+        OperationId::SecretRestore,
+        handoff(&connection, plan.request, None)?,
+    )
+}
+
+/// The handoff the CLI streams a value or recovery key through, straight to the custodian:
+/// its socket and request, with the creator channel's token beside the socket, readable only
+/// by this user.
+fn handoff(
+    connection: &crate::custody::CreatorConnection,
+    request: rtk_types::RequestId,
+    proposal: Option<rtk_types::ProposalId>,
+) -> Result<rtk_api::dto::SecretIngestPlan> {
+    let mut token_file =
+        rtk_crypto::private_fs::create(connection.socket().with_extension("token"))?;
     token_file.write_all(
         connection
             .token()
@@ -330,14 +344,11 @@ async fn restore(
             .as_bytes(),
     )?;
     token_file.sync_all()?;
-    crate::api::completed(
-        OperationId::SecretRestore,
-        rtk_api::dto::SecretIngestPlan {
-            custodian_socket: connection.socket().to_string_lossy().into_owned(),
-            request: plan.request,
-            proposal: None,
-        },
-    )
+    Ok(rtk_api::dto::SecretIngestPlan {
+        custodian_socket: connection.socket().to_string_lossy().into_owned(),
+        request,
+        proposal,
+    })
 }
 
 async fn stage_restore(
@@ -667,21 +678,7 @@ async fn prepare_put(
     let connection = custodian.http_creator(principal).await?;
     let import = crate::ingest_http::HttpImport { creator, request };
     let plan = prepare_import(connection.socket(), connection.token(), &import).await?;
-    let token_path = connection.socket().with_extension("token");
-    let mut token_file = rtk_crypto::private_fs::create(&token_path)?;
-    token_file.write_all(
-        connection
-            .token()
-            .authorization_header()
-            .as_str()
-            .as_bytes(),
-    )?;
-    token_file.sync_all()?;
-    let plan = rtk_api::dto::SecretIngestPlan {
-        custodian_socket: connection.socket().to_string_lossy().into_owned(),
-        request: plan.request,
-        proposal: Some(proposal.id),
-    };
+    let plan = handoff(&connection, plan.request, Some(proposal.id))?;
     crate::api::completed(
         OperationId::SecretPut,
         rtk_api::dto::SecretPutResult::Handoff(plan),
