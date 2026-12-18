@@ -51,16 +51,19 @@ impl Endpoint {
                 if manifest.principal != ctx.principal()? {
                     return Err(Outcome::PolicyDenied.into());
                 }
-                let opt_in = rules
+                // Only the selected rules leave the endpoint: a rule left out stays private even
+                // when it shares its reference with a selected one.
+                let selected = rules
                     .iter()
                     .map(|index| {
                         manifest
                             .rules
                             .get(*index)
-                            .map(RuleRef::from_rule)
+                            .cloned()
                             .ok_or(SdkError::Outcome(Outcome::Malformed))
                     })
-                    .collect::<Result<BTreeSet<_>>>()?;
+                    .collect::<Result<Vec<_>>>()?;
+                let opt_in: BTreeSet<RuleRef> = selected.iter().map(RuleRef::from_rule).collect();
                 let version = ctx
                     .tx
                     .get::<BrokerConsentDisclosure>(kind::SINGLETON, DISCLOSED)?
@@ -69,6 +72,7 @@ impl Endpoint {
                 // The broker versions the projection it holds: each publication is the next one.
                 let projected = ConsentManifest {
                     version,
+                    rules: selected,
                     ..manifest.clone()
                 };
                 // The filter's root key only binds this one filter; the broker verifies the

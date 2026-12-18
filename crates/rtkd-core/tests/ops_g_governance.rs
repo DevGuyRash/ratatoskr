@@ -1789,3 +1789,123 @@ async fn an_opted_in_consent_rule_is_enforced_at_the_broker_and_disclosed_to_hos
     b.close().await;
     f.close().await;
 }
+
+/// PRD §12.9: opting one rule into the broker filter discloses that rule alone. Two of Alice's
+/// rules share a reference (subject, action, scope, bridge): an `ask` rule she opts in and a
+/// `deny` rule she keeps at her endpoint. The broker never learns the deny rule, so it does
+/// not refuse Bob's request at the broker boundary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn opting_in_one_rule_never_discloses_another_with_the_same_reference() {
+    use rtk_proto::{ConsentAction, ConsentDecision, ConsentRule, ConsentScope, ConsentSubject};
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
+    let alice = f.members[0].principal();
+    let bob = f.members[1].principal();
+    let old = f.members[0]
+        .endpoint()
+        .consent_manifest(alice)
+        .await
+        .unwrap()
+        .unwrap()
+        .statement;
+    let rule = |decision| {
+        ConsentRule::new(
+            ConsentSubject::Principal(bob),
+            ConsentAction::Dispatch,
+            decision,
+            None,
+            ConsentScope::Global,
+            None,
+            false,
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    let version = old.version + 1;
+    let replace = controller(
+        &f,
+        rtk_proto::ControllerStatementBody::ConsentReplace(rtk_proto::ConsentManifest {
+            version,
+            base_version: Some(old.version),
+            rules: vec![rule(ConsentDecision::Ask), rule(ConsentDecision::Deny)],
+            ..old
+        }),
+        true,
+    );
+    reported(
+        a.call::<ops::ConsentReplace>(&statement(&replace)).await,
+        Outcome::DurablyQueued,
+    );
+    until(|| async {
+        f.members[0]
+            .endpoint()
+            .consent_manifest(alice)
+            .await
+            .unwrap()
+            .is_some_and(|signed| signed.statement.version == version)
+    })
+    .await;
+    let published = api::completed(
+        a.call::<ops::ConsentBrokerFilter>(&BrokerConsentRequest {
+            rules: vec![0],
+            rate_limit: None,
+        })
+        .await,
+    );
+    assert_eq!(published.disclosed_to_host.len(), 1);
+    let thread = f.members[1]
+        .endpoint()
+        .space_info(f.space)
+        .await
+        .unwrap()
+        .main_thread;
+    // Only the space's creator mints its own request tokens; Bob requests under a grant.
+    let granted = api::completed(
+        a.call::<ops::GrantIssue>(&GrantRequest {
+            space: f.space,
+            principal: bob,
+            rights: vec![rtk_policy::Right::new("send").unwrap()],
+            expiry: f.members[0]
+                .endpoint()
+                .now()
+                .saturating_add(DurationMs::from_mins(10)),
+            delegable: false,
+            thread: None,
+            request: None,
+        })
+        .await,
+    );
+    until(async || {
+        !api::completed(b.call::<ops::GrantList>(&page(f.space)).await)
+            .items
+            .is_empty()
+    })
+    .await;
+    // The broker holds only the opted-in ask rule, so it sequences the request; the deny rule
+    // stays private and is applied at Alice's endpoint.
+    api::completed(
+        b.call::<ops::RequestSubmit>(&RequestSubmitRequest {
+            independently_reproducible_evidence: false,
+            space: f.space,
+            thread,
+            request: rtk_types::RequestId::from_bytes([201; 16]),
+            operation: "send".into(),
+            args: serde_json::json!({"text": "for alice"}),
+            capability_ref: Some(granted.capability_ref.clone()),
+            parent_request: None,
+            deadline: f.members[1]
+                .endpoint()
+                .now()
+                .saturating_add(DurationMs::from_mins(5)),
+            wake: rtk_types::WakeLevel::None,
+            targets: vec![alice],
+            idempotency_key: rtk_types::RequestId::from_bytes([201; 16]),
+        })
+        .await,
+    );
+    a.close().await;
+    b.close().await;
+    f.close().await;
+}
