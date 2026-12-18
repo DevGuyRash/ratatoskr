@@ -118,6 +118,8 @@ impl StagedCodes {
 
 /// Where a custody backup opened with its recovery key waits for the custodian's next start.
 const RESTORE_FILE: &str = "restore.rce";
+/// Written once the original store is wholly set aside for a restore.
+const RESTORE_STARTED: &str = "restore.started";
 /// The custodian's SQLite store files.
 const STORE_FILES: [&str; 3] = ["custodian.db", "custodian.db-wal", "custodian.db-shm"];
 
@@ -214,61 +216,165 @@ impl Restores {
 }
 
 /// Open the custodian, adopting a restored custody backup when one waits (§7.9, §7.11
-/// "Backups"): the empty store the custodian had is set aside while it is restored into a new
-/// one, and put back if the restore fails. Either way the restore is attempted once.
+/// "Backups"): the store the custodian had is set aside while it is restored into a new one,
+/// and put back if the restore fails. See [`set_aside`] and [`put_back`] for why no crash
+/// loses the original store or opens a partial restored one as live.
 async fn open_custodian(config: CustodianConfig, directory: &Path) -> Result<Custodian> {
     let pending = directory.join(RESTORE_FILE);
-    let aside = |name: &str| directory.join(format!("{name}.before-restore"));
     let bytes = match std::fs::read(&pending) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            // A restore that was adopted before a crash may have left the old store aside.
-            for name in STORE_FILES {
-                if aside(name).exists() {
-                    std::fs::remove_file(aside(name))?;
-                }
-            }
+            put_back(directory)?;
             return Custodian::open(config).await.map_err(domain);
         }
         Err(error) => return Err(error.into()),
     };
     let restored: rtk_custodian::backup::RestoredCustody =
         rtk_codec::from_slice(&bytes).map_err(|_| Error::malformed("restored custody backup"))?;
-    // An earlier attempt that stopped part-way already set the original store aside: what is
-    // in its place now is that attempt's partial store, which never replaces the original.
-    let interrupted = STORE_FILES.iter().any(|name| aside(name).exists());
-    for name in STORE_FILES {
-        if directory.join(name).exists() {
-            if interrupted {
-                std::fs::remove_file(directory.join(name))?;
-            } else {
-                std::fs::rename(directory.join(name), aside(name))?;
-            }
-        }
-    }
-    let opened = Custodian::open_restored(config, &restored).await;
-    std::fs::remove_file(&pending)?;
-    match opened {
+    set_aside(directory)?;
+    match Custodian::open_restored(config, &restored).await {
         Ok(custodian) => {
+            // The aside copy, then the marker, then the restore: a crash before the restore
+            // is removed restores again from the original being aside, or from nothing.
             for name in STORE_FILES {
-                if aside(name).exists() {
-                    std::fs::remove_file(aside(name))?;
-                }
+                remove_if_present(&aside(directory, name))?;
             }
+            remove_if_present(&directory.join(RESTORE_STARTED))?;
+            remove_if_present(&pending)?;
+            rtk_crypto::private_fs::sync_directory(directory)?;
             Ok(custodian)
         }
         Err(error) => {
             tracing::warn!(outcome = %error.outcome, "custody backup not restored; the custodian keeps its store");
-            for name in STORE_FILES {
-                if directory.join(name).exists() {
-                    std::fs::remove_file(directory.join(name))?;
-                }
-                if aside(name).exists() {
-                    std::fs::rename(aside(name), directory.join(name))?;
-                }
-            }
+            // The original first, and only then the restore.
+            put_back(directory)?;
+            remove_if_present(&pending)?;
+            rtk_crypto::private_fs::sync_directory(directory)?;
             Err(domain(error))
         }
+    }
+}
+
+fn aside(directory: &Path, name: &str) -> PathBuf {
+    directory.join(format!("{name}.before-restore"))
+}
+
+fn remove_if_present(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Make room for a restore. Until the marker is written nothing of the restore exists, so a
+/// file still in place is the original's (a crash part-way through moving them leaves some in
+/// place) and is moved aside too; the marker then records that the original is wholly aside,
+/// so anything in place after it is a restore's own, partial until it succeeds, and goes.
+fn set_aside(directory: &Path) -> Result<()> {
+    let marker = directory.join(RESTORE_STARTED);
+    if marker.exists() {
+        for name in STORE_FILES {
+            remove_if_present(&directory.join(name))?;
+        }
+    } else {
+        for name in STORE_FILES {
+            if directory.join(name).exists() {
+                std::fs::rename(directory.join(name), aside(directory, name))?;
+            }
+        }
+        rtk_crypto::private_fs::sync_directory(directory)?;
+        std::fs::File::create(&marker)?.sync_all()?;
+    }
+    rtk_crypto::private_fs::sync_directory(directory)?;
+    Ok(())
+}
+
+/// Put an original store that is aside back in place, over whatever partial restored store is
+/// there, and clear the marker.
+fn put_back(directory: &Path) -> Result<()> {
+    if STORE_FILES
+        .iter()
+        .any(|name| aside(directory, name).exists())
+    {
+        for name in STORE_FILES {
+            remove_if_present(&directory.join(name))?;
+            if aside(directory, name).exists() {
+                std::fs::rename(aside(directory, name), directory.join(name))?;
+            }
+        }
+    }
+    remove_if_present(&directory.join(RESTORE_STARTED))?;
+    rtk_crypto::private_fs::sync_directory(directory)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod restore_steps {
+    use super::*;
+
+    fn write(directory: &Path, name: &str, contents: &str) {
+        std::fs::write(directory.join(name), contents).unwrap();
+    }
+    fn read(directory: &Path, name: &str) -> Option<String> {
+        std::fs::read_to_string(directory.join(name)).ok()
+    }
+
+    /// A crash part-way through moving the original aside: the WAL still in place is the
+    /// original's, and is moved aside, never deleted.
+    #[test]
+    fn an_interrupted_move_keeps_the_original_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        write(d, "custodian.db.before-restore", "original db");
+        write(d, "custodian.db-wal", "original wal");
+        set_aside(d).unwrap();
+        assert_eq!(
+            read(d, "custodian.db-wal.before-restore").as_deref(),
+            Some("original wal")
+        );
+        assert_eq!(
+            read(d, "custodian.db.before-restore").as_deref(),
+            Some("original db")
+        );
+        assert!(read(d, "custodian.db-wal").is_none());
+        // The restore then fails: the original is back, whole.
+        write(d, "custodian.db", "partial restore");
+        put_back(d).unwrap();
+        assert_eq!(read(d, "custodian.db").as_deref(), Some("original db"));
+        assert_eq!(read(d, "custodian.db-wal").as_deref(), Some("original wal"));
+        assert!(!d.join(RESTORE_STARTED).exists());
+    }
+
+    /// A crash after the original was wholly aside: what is in place is the restore's partial
+    /// store, and goes; the original stays aside for the retry.
+    #[test]
+    fn a_partial_restored_store_never_replaces_the_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        write(d, "custodian.db", "original db");
+        set_aside(d).unwrap();
+        write(d, "custodian.db", "partial restore");
+        set_aside(d).unwrap();
+        assert!(read(d, "custodian.db").is_none());
+        assert_eq!(
+            read(d, "custodian.db.before-restore").as_deref(),
+            Some("original db")
+        );
+    }
+
+    /// A crash on a failed restore's path after its restore record was dropped, or before the
+    /// original was put back: the next start puts the original back rather than deleting it,
+    /// and never opens the partial store as live.
+    #[test]
+    fn a_start_without_a_restore_puts_the_original_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        write(d, "custodian.db", "original db");
+        set_aside(d).unwrap();
+        write(d, "custodian.db", "partial restore");
+        put_back(d).unwrap();
+        assert_eq!(read(d, "custodian.db").as_deref(), Some("original db"));
+        assert!(read(d, "custodian.db.before-restore").is_none());
     }
 }
 
