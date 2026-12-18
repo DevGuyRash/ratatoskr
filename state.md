@@ -6,7 +6,7 @@ The owner's goal was to “finish W2, W8, the Windows issues and all remaining p
 
 ## Where the work lives
 
-Start in the root checkout on `fix/complete-daemon`. GitHub listed only `main`. Local `main` and the cached `origin/main` both pointed to `632d706f`. At the code checkpoint, the working branch contained all of that history plus 299 commits. The fixes and this handoff are local. No push, PR, merge or release was made in this pass.
+Start in the root checkout on `fix/complete-daemon`. At the code checkpoint, `main` and `origin/main` both pointed to `632d706f`. The working branch contained all of that history plus 299 commits. The owner later authorized pushing all branches and this handoff to GitHub. The tables record the code checkpoint and the separate worktree snapshots. No PR, merge or release was requested.
 
 The other checkout paths below are relative to `.claude/worktrees/`. **Six have uncommitted work.** Preserve those edits and untracked tests. The `w2-` branch names mean development wave 2. They are separate from the PRD's W2 hot-space workload.
 
@@ -25,6 +25,21 @@ The other checkout paths below are relative to `.claude/worktrees/`. **Six have 
 | `feat/w2-wasm` | `badebbe1` | `w2-wasm` | 23 outside. Three modified files covering SDK effects, extension swap and socket confinement tests. |
 
 “Outside” counts commits reachable from that tip but absent from `7a42a285`. Bridges, calls, secrets and WASM diverged at `ebc5a3d7`. Ancestry alone cannot establish missing functionality. Compare the actual behavior and tests before porting anything. Use `git worktree list`, `git -C <checkout> status --short -uall`, `git -C <checkout> diff HEAD` and `git log --oneline 7a42a285..<branch>`. Inspect untracked files separately.
+
+### Recover the unfinished work from GitHub
+
+Git does not transfer linked checkout directories. Each signed snapshot below has the original feature tip as its sole parent and includes all modified and untracked source and test files from that checkout. The local files, indexes and feature tips were left intact. These snapshots preserve unfinished work and have no release qualification. The three clean worktrees are fully represented by their original branches above.
+
+| Checkout under `.claude/worktrees/` | Snapshot branch on `origin` | Snapshot | Parent | Files |
+|---|---|---|---|---:|
+| `w2-bridges` | `codex/wip-w2-bridges` | `2444e71c` | `34894ba6` | 16 |
+| `w2-links` | `codex/wip-w2-links` | `6344b0df` | `997585bb` | 1 |
+| `w2-policy` | `codex/wip-w2-policy` | `2e463c6f` | `670c60df` | 13 |
+| `w2-sdk` | `codex/wip-w2-sdk` | `329d4cf0` | `455659a5` | 6 |
+| `w2-secrets` | `codex/wip-w2-secrets` | `ba7641ca` | `ba8327c7` | 4 |
+| `w2-wasm` | `codex/wip-w2-wasm` | `e7ca5c72` | `badebbe1` | 3 |
+
+After `git fetch origin`, inspect a snapshot with `git show --stat origin/codex/wip-w2-bridges` or compare it with its parent using `git diff 34894ba6 2444e71c`. Check for later local edits before applying any snapshot to an existing worktree.
 
 Local historical records include `.git/rtk-orchestrator-state.md`, `.git/review*-gpt-w2-*.md`, `.git/eff-*-opus.md` and `.local/takeover-2026101{3,4}/`. Check each review's target SHA. The last available wave reviews requested fixes for bridges, calls, policy, SDK, secrets and WASM. Some tips or local edits postdate those reports. Authority round 4 approved integration. None of these reviews signs off the current combined branch.
 
@@ -57,4 +72,4 @@ Earlier measurements in `target/eff-release.md` cover W1 fleet, W3 churn, W4 wak
 3. **Finish service assembly.** Start with the preserved bridge worker and its native tests. Compare them with [daemon dispatch](crates/rtkd-core/src/ops/integration.rs), [webhook registration](crates/rtkd-core/src/ops/webhook.rs), [notification ownership](crates/rtkd-core/src/ops/notify.rs) and the [platform milestones](crates/rtkd-core/bridge-milestones.json). Ping, egress and ingest registration, key rotation and manual redrive still return `target-unavailable`. The email milestone covers registration. Credential-bound sending and receipt at the intended destination remain unverified. Bridge operations report `capability-absent` without ingest and mirror evidence. Verify end-to-end behavior before changing those claims. Live provider work needs appropriate operator access and an authorized destination.
 4. **Requalify the combined revision.** Follow [AGENTS.md](AGENTS.md), [the PRD](context/PRD.md), [architecture](docs/ARCHITECTURE.md) and [open findings](docs/FOLLOWUPS.md). Recheck `RUSTSEC-2026-0387` and `RUSTSEC-2026-0620` against the locked graph without forks or waivers. Run affected tests, workspace checks, CI, rehearsal, native and workload gates on the source being evaluated. Hosted CI is [manual](.github/workflows/ci.yml). The last solo pass had no independent Opus review. Required review and independent protocol qualification remain outstanding.
 
-The owner lifted the percentage cap, requested solo work and later said “stop for now.” This handoff does not restart execution. Repository rules keep changes on the local signed branch. Elevation requires a separate notice and a user-visible prompt for manual approval.
+The owner lifted the percentage cap, requested solo work and later said “stop for now.” The subsequent handoff and push requests leave development paused. Elevation requires a separate notice and a user-visible prompt for manual approval.
