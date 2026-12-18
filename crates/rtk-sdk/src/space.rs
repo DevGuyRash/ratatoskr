@@ -2980,6 +2980,12 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, offer: JoinOffer) -> Result<PendingAdmiss
     let identity = ctx.identity()?;
     let me = identity.certificate.statement.clone();
     let space = offer.invitation.statement.space;
+    // In a space with calls the committer hands the newcomer its call state: only a device
+    // that holds the members' state may (§6.14).
+    #[cfg(feature = "calls")]
+    if crate::calls::enabled(ctx, space).is_ok() {
+        crate::calls::anchor::synchronized(ctx, space)?;
+    }
     // The peer answered a proposed direct space: it goes live now (§6.11).
     if find(ctx.tx, space)?.is_none()
         && offer.invitation.statement.inviter_device == ctx.inner.device

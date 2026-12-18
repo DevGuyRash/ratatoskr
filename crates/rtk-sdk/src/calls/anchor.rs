@@ -163,6 +163,9 @@ fn epoch(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<u64> {
 
 /// A commit was applied: the state now is the state at the start of the new epoch.
 pub(crate) fn epoch_started(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    if super::enabled(ctx, space).is_err() {
+        return Ok(());
+    }
     let mut record = record(ctx.tx, space)?;
     record.start = Some((epoch(ctx, space)?, digest(&snapshot(ctx, space)?)?));
     store(ctx.tx, space, &record)
@@ -171,6 +174,9 @@ pub(crate) fn epoch_started(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
 /// A call control or authority change was applied history-only: this device no longer holds
 /// what the members hold.
 pub(crate) fn lost(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
+    if super::enabled(ctx, space).is_err() {
+        return Ok(());
+    }
     let mut record = record(ctx.tx, space)?;
     record.holding = Holding::Lost;
     store(ctx.tx, space, &record)
@@ -240,11 +246,12 @@ pub(crate) fn falsify(ctx: &Ctx<'_>, space: SpaceId, policy: SpeakingPolicy) -> 
 fn queue_anchor(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     let mut record = record(ctx.tx, space)?;
     let current = epoch(ctx, space)?;
+    // Only a device that holds the members' state at the start of this epoch can vouch for it.
     let Some((start, digest)) = record.start.filter(|(e, _)| *e == current) else {
-        return Err(Outcome::PolicyInputStale.into());
+        return Ok(());
     };
     if record.holding != Holding::Synchronized {
-        return Err(Outcome::PolicyInputStale.into());
+        return Ok(());
     }
     let thread = space::load(ctx.tx, space)?.main_thread;
     let body = rtk_codec::to_vec(&Anchor {
