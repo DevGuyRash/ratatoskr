@@ -162,7 +162,8 @@ enum Body {
     Post {
         text: String,
         files: Vec<File>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        /// Always encoded: the sealed plan is positional (RCE), so a skipped field cannot be
+        /// decoded back when a delivery is restored.
         mail_fallback: Option<String>,
     },
     Delete {
