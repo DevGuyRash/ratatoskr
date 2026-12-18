@@ -21,6 +21,9 @@ use std::collections::BTreeSet;
 
 pub(crate) const CONSENT_CONTROL: &str = "rtk-sdk.derivative-consent";
 const CONSENT: &str = "derivative-consent";
+/// The projection this endpoint last queued for its own principal in a space, before it is
+/// sequenced and applied as `CONSENT`.
+const CONSENT_QUEUED: &str = "derivative-consent-queued";
 const EXPORTED: &str = "derived-effect";
 const SOURCE: &str = "derived-source";
 const COPIES: &str = "derived-copies";
@@ -133,6 +136,48 @@ impl DerivedContent {
     }
 }
 
+/// The latest projection of `me` in `space` this endpoint knows: the one it last queued when
+/// that is newer than the last one applied. Each publication takes the next generation after it,
+/// so a second publication before the first is sequenced does not repeat a generation, which
+/// every member, this one included, refuses as a regression (§12.9).
+pub(crate) fn latest_own_projection(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    me: PrincipalId,
+) -> Result<Option<rtk_policy::ConsentProjection>> {
+    let key = rtk_codec::to_vec(&(space, me))?;
+    let applied: Option<rtk_policy::ConsentProjection> = ctx.tx.get(CONSENT, &key)?;
+    let queued: Option<rtk_policy::ConsentProjection> = ctx.tx.get(CONSENT_QUEUED, &key)?;
+    Ok(match (applied, queued) {
+        (Some(applied), Some(queued)) if queued.cg > applied.cg => Some(queued),
+        (applied, queued) => applied.or(queued),
+    })
+}
+
+/// Queue this principal's projection for its space and remember it as the latest queued.
+pub(crate) fn queue_projection(
+    ctx: &mut Ctx<'_>,
+    thread: ThreadId,
+    projection: &rtk_policy::ConsentProjection,
+) -> Result<crate::OutboxId> {
+    ctx.tx.put(
+        CONSENT_QUEUED,
+        &rtk_codec::to_vec(&(projection.space, projection.principal))?,
+        projection,
+    )?;
+    crate::outbox::queue(
+        ctx,
+        Compose::new(
+            projection.space,
+            thread,
+            Payload::Control(ControlPayload::Domain {
+                name: CONSENT_CONTROL.into(),
+                body: rtk_codec::to_vec(projection)?,
+            }),
+        ),
+    )
+}
+
 pub(crate) fn apply_consent(
     ctx: &Ctx<'_>,
     space: SpaceId,
@@ -175,8 +220,7 @@ impl Endpoint {
             {
                 return Err(Outcome::DeclinedByRecipientPolicy.into());
             }
-            let old: Option<rtk_policy::ConsentProjection> =
-                ctx.tx.get(CONSENT, &rtk_codec::to_vec(&(space, me))?)?;
+            let old = latest_own_projection(ctx, space, me)?;
             let rank = |value| match value {
                 DerivativeValue::Deny => 0,
                 DerivativeValue::WithinSpace => 1,
@@ -205,17 +249,7 @@ impl Endpoint {
                     .unwrap_or_default(),
                 published_at: ctx.now,
             };
-            crate::outbox::queue(
-                ctx,
-                Compose::new(
-                    space,
-                    record.main_thread,
-                    Payload::Control(ControlPayload::Domain {
-                        name: CONSENT_CONTROL.into(),
-                        body: rtk_codec::to_vec(&projection)?,
-                    }),
-                ),
-            )
+            queue_projection(ctx, record.main_thread, &projection)
         })
         .await
     }

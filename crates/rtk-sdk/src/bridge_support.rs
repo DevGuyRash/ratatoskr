@@ -516,9 +516,7 @@ impl Endpoint {
                 })
                 .map(|candidate| candidate.registration)
                 .collect();
-            let key = rtk_codec::to_vec(&(space, me))?;
-            let old: Option<rtk_policy::ConsentProjection> =
-                ctx.tx.get("derivative-consent", &key)?;
+            let old = crate::derivation::latest_own_projection(ctx, space, me)?;
             let held = old
                 .as_ref()
                 .map(|p| p.bridge_attachments.clone())
@@ -544,18 +542,7 @@ impl Endpoint {
                 bridge_attachments: named,
                 published_at: ctx.now,
             };
-            crate::outbox::queue(
-                ctx,
-                crate::Compose::new(
-                    space,
-                    record.main_thread,
-                    Payload::Control(rtk_proto::ControlPayload::Domain {
-                        name: crate::derivation::CONSENT_CONTROL.into(),
-                        body: rtk_codec::to_vec(&projection)?,
-                    }),
-                ),
-            )
-            .map(Some)
+            crate::derivation::queue_projection(ctx, record.main_thread, &projection).map(Some)
         })
         .await
     }
