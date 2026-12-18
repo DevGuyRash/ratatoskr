@@ -315,7 +315,15 @@ pub(crate) fn bridge_attachers(
     policy: &mut rtk_broker::SpacePolicy,
 ) {
     const ROLE: &str = "bridge-attacher";
+    // Marks an assignment that exists only to give the role to a holder otherwise on the
+    // default roles. It is dropped on every derivation and rebuilt from the current defaults,
+    // so a later change to the defaults still reaches that holder.
+    const ON_DEFAULTS: &str = "bridge-attacher-on-defaults";
     policy.roles.remove(ROLE);
+    policy.roles.remove(ON_DEFAULTS);
+    policy
+        .assignments
+        .retain(|_, roles| !roles.contains(ON_DEFAULTS));
     for roles in policy.assignments.values_mut() {
         roles.remove(ROLE);
     }
@@ -333,11 +341,16 @@ pub(crate) fn bridge_attachers(
         ROLE.into(),
         crate::space::rights(&[crate::space::BRIDGE_ATTACH]),
     );
+    policy.roles.insert(ON_DEFAULTS.into(), Default::default());
     for holder in holders {
         policy
             .assignments
             .entry(holder)
-            .or_insert_with(|| policy.default_roles.clone())
+            .or_insert_with(|| {
+                let mut roles = policy.default_roles.clone();
+                roles.insert(ON_DEFAULTS.into());
+                roles
+            })
             .insert(ROLE.into());
     }
 }
