@@ -784,10 +784,31 @@ impl rtk_broker::registration::DeclarationPublisher for EndpointPublisher<'_> {
 /// declaration is sealed into the space, and only then does the plaintext inventory name the
 /// notify destination. Removal is an authority event the broker commits before this returns.
 pub struct NotifyJournal<'a> {
-    pub endpoint: &'a rtk_sdk::Endpoint,
-    pub client: &'a rtk_sdk::BrokerClient,
-    pub space: SpaceId,
-    pub registration: RegistrationId,
+    endpoint: &'a rtk_sdk::Endpoint,
+    client: &'a rtk_sdk::BrokerClient,
+    space: SpaceId,
+    registration: RegistrationId,
+    removal: std::sync::OnceLock<rtk_broker::wire::NotifyRemoved>,
+}
+impl<'a> NotifyJournal<'a> {
+    pub fn new(
+        endpoint: &'a rtk_sdk::Endpoint,
+        client: &'a rtk_sdk::BrokerClient,
+        space: SpaceId,
+        registration: RegistrationId,
+    ) -> Self {
+        Self {
+            endpoint,
+            client,
+            space,
+            registration,
+            removal: Default::default(),
+        }
+    }
+    /// The broker's acknowledgement of the removal this journal committed, once it has.
+    pub fn into_removal(self) -> Option<rtk_broker::wire::NotifyRemoved> {
+        self.removal.into_inner()
+    }
 }
 impl RegistrationJournal for NotifyJournal<'_> {
     async fn declare(&self, declaration: &ControlPayload) -> rtk_webhooks::Result<()> {
@@ -845,7 +866,7 @@ impl RegistrationJournal for NotifyJournal<'_> {
                 "notify removal binding",
             ));
         }
-        let _: rtk_broker::wire::NotifyRemoved = self
+        let committed: rtk_broker::wire::NotifyRemoved = self
             .client
             .request(
                 &rtk_broker::wire::NotifyRemove {
@@ -856,6 +877,8 @@ impl RegistrationJournal for NotifyJournal<'_> {
             )
             .await
             .map_err(|error| rtk_webhooks::Error::new(error.outcome(), "notify removal journal"))?;
-        Ok(())
+        self.removal.set(committed).map_err(|_| {
+            rtk_webhooks::Error::new(Outcome::CasConflict, "duplicate notify acknowledgement")
+        })
     }
 }

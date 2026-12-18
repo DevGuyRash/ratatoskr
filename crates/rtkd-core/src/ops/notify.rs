@@ -313,94 +313,6 @@ pub(crate) mod enabled {
         ))
     }
 
-    struct Journal<'a> {
-        endpoint: &'a rtk_sdk::Endpoint,
-        client: &'a rtk_sdk::BrokerClient,
-        space: rtk_types::SpaceId,
-        registration: RegistrationId,
-        removal: std::sync::OnceLock<rtk_broker::wire::NotifyRemoved>,
-    }
-    impl rtk_webhooks::registration::RegistrationJournal for Journal<'_> {
-        async fn declare(
-            &self,
-            declaration: &rtk_proto::ControlPayload,
-        ) -> rtk_webhooks::Result<()> {
-            let convert = |error: rtk_sdk::SdkError| {
-                rtk_webhooks::Error::new(error.outcome(), "notify publication")
-            };
-            let _: rtk_broker::wire::AuthorityAck = self
-                .client
-                .request(
-                    &rtk_broker::wire::NotifyDeclare {
-                        space: self.space,
-                        registration: self.registration,
-                    },
-                    std::time::Duration::from_secs(30),
-                )
-                .await
-                .map_err(convert)?;
-            let publisher = rtk_bridges::registration::EndpointPublisher {
-                endpoint: self.endpoint,
-                client: self.client,
-            };
-            use rtk_broker::registration::DeclarationPublisher;
-            publisher
-                .publish(self.space, declaration)
-                .await
-                .map_err(|error| rtk_webhooks::Error::new(error.outcome(), "notify declaration"))?;
-            let rtk_proto::ControlPayload::Domain { body, .. } = declaration else {
-                return Err(rtk_webhooks::Error::new(
-                    Outcome::Malformed,
-                    "notify declaration",
-                ));
-            };
-            let declaration: rtk_bridges::registration::Declaration = rtk_codec::from_slice(body)
-                .map_err(|_| {
-                rtk_webhooks::Error::new(Outcome::Malformed, "notify declaration")
-            })?;
-            let id = self
-                .endpoint
-                .publish_notify_destination(self.space, declaration.destination, false)
-                .await
-                .map_err(convert)?;
-            self.client
-                .wait_accepted(id, std::time::Duration::from_secs(30))
-                .await
-                .map_err(convert)?;
-            Ok(())
-        }
-        async fn remove(&self, event: &rtk_proto::AuthorityEvent) -> rtk_webhooks::Result<()> {
-            if event
-                != &(rtk_proto::AuthorityEvent::RegistrationRemoved {
-                    space: self.space,
-                    registration: self.registration,
-                    kind: rtk_proto::RegistrationKind::Notify,
-                })
-            {
-                return Err(rtk_webhooks::Error::new(
-                    Outcome::PolicyDenied,
-                    "notify removal binding",
-                ));
-            }
-            let committed = self
-                .client
-                .request(
-                    &rtk_broker::wire::NotifyRemove {
-                        space: self.space,
-                        registration: self.registration,
-                    },
-                    std::time::Duration::from_secs(30),
-                )
-                .await
-                .map_err(|error| {
-                    rtk_webhooks::Error::new(error.outcome(), "notify removal journal")
-                })?;
-            self.removal.set(committed).map_err(|_| {
-                rtk_webhooks::Error::new(Outcome::CasConflict, "duplicate notify acknowledgement")
-            })
-        }
-    }
-
     pub(super) async fn dispatch(
         operation: OperationId,
         request: Request,
@@ -438,16 +350,15 @@ pub(crate) mod enabled {
                     let registration = Registration::open(space_store.clone(), input.registration)
                         .await
                         .map_err(domain)?;
-                    let journal = Journal {
+                    let journal = rtk_bridges::registration::NotifyJournal::new(
                         endpoint,
-                        client: &client,
-                        space: destination.space,
-                        registration: input.registration,
-                        removal: Default::default(),
-                    };
+                        &client,
+                        destination.space,
+                        input.registration,
+                    );
                     registration.remove(&journal).await.map_err(domain)?;
                     // The journal already received the committed head under the registration lock.
-                    committed = journal.removal.into_inner();
+                    committed = journal.into_removal();
                     if record.removed {
                         continue;
                     }
@@ -612,13 +523,12 @@ pub(crate) mod enabled {
                 },
                 &milestones()?,
                 store(context, destination.space)?,
-                &Journal {
+                &rtk_bridges::registration::NotifyJournal::new(
                     endpoint,
-                    client: &client,
-                    space: destination.space,
-                    registration: id,
-                    removal: Default::default(),
-                },
+                    &client,
+                    destination.space,
+                    id,
+                ),
                 rtk_env::SystemClock.now(),
             )
             .await

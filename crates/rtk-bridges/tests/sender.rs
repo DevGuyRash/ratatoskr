@@ -161,12 +161,7 @@ impl Scenario {
             },
             &milestones(),
             store,
-            &NotifyJournal {
-                endpoint: &bob.endpoint,
-                client: &b,
-                space,
-                registration: id,
-            },
+            &NotifyJournal::new(&bob.endpoint, &b, space, id),
             now,
         )
         .await
@@ -416,12 +411,12 @@ async fn removal_is_an_authority_event_and_stops_queued_work() {
     );
     s.peer_says("queued while the registration is live").await;
     s.registration
-        .remove(&NotifyJournal {
-            endpoint: &s.bob.endpoint,
-            client: &s.b,
-            space: s.space,
-            registration: s.journal_id,
-        })
+        .remove(&NotifyJournal::new(
+            &s.bob.endpoint,
+            &s.b,
+            s.space,
+            s.journal_id,
+        ))
         .await
         .unwrap();
     assert!(sender.pass(&s.registration, &s.aliases).await.is_err());
