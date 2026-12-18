@@ -493,6 +493,9 @@ async fn a_newcomer_counts_no_carried_role_its_editor_could_not_write() {
     let carol = Member::enroll(&t.pki, 9753, PrincipalKind::Human).await;
     introduce(&t.alice, &carol).await;
     introduce(&t.bob, &carol).await;
+    // Carol receives the members' vouches through her own broker session.
+    let c = BrokerClient::start(carol.endpoint.clone(), t._broker.connector());
+    c.connected(WAIT).await.unwrap();
     t.role(
         RoleMutation::Create,
         write("caller", 0, &["call:start"], &[t.bob.principal]),
