@@ -428,7 +428,7 @@ async fn a_notice_reaches_the_platform_only_through_the_custodian_and_carries_no
     })
     .await;
     world::acknowledge_pending(&base.bob, base.space).await;
-    bob_says(&base, "the launch code is swordfish").await;
+    bob_says(&base, None, "the launch code is swordfish").await;
     awaited("the notice at the platform", || async {
         !platform.texts().is_empty()
     })
@@ -466,7 +466,7 @@ async fn a_notice_reaches_the_platform_only_through_the_custodian_and_carries_no
             registration: registration.registration,
         })
         .await;
-    bob_says(&base, "after the removal").await;
+    bob_says(&base, None, "after the removal").await;
     tokio::time::sleep(Duration::from_secs(12)).await;
     assert_eq!(platform.texts().len(), 1, "no notice after the removal");
     worker.shutdown().await;
@@ -478,7 +478,11 @@ async fn a_notice_reaches_the_platform_only_through_the_custodian_and_carries_no
 /// Bob says `text` in the shared space, as any member does, whether or not a bridge is in it. He
 /// allows it to be cross-posted to the bridge's platform, which a message does only when its
 /// sender says so (PRD §13.4).
-async fn bob_says(base: &world::Base, text: &str) -> rtk_types::MessageRef {
+async fn bob_says(
+    base: &world::Base,
+    daemon: Option<&Daemon>,
+    text: &str,
+) -> rtk_types::MessageRef {
     let thread = base
         .bob
         .endpoint
@@ -500,7 +504,30 @@ async fn bob_says(base: &world::Base, text: &str) -> rtk_types::MessageRef {
         ..Default::default()
     };
     let sent = base.bob.endpoint.send(compose).await.unwrap();
-    base.b.wait_accepted(sent, PATIENCE).await.unwrap();
+    // The bridge's declaration can reach Bob's endpoint after he composed: it grows the space's
+    // declared destinations, and his endpoint then pauses the send until he confirms the growth
+    // in a ceremony (PRD §4.3 pre-send rule), which he does through his own daemon.
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    while base
+        .b
+        .wait_accepted(sent, Duration::from_secs(10))
+        .await
+        .is_err()
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Bob's message was never accepted"
+        );
+        if let Some(daemon) = daemon
+            && let Ok(proposal) = base
+                .bob
+                .endpoint
+                .propose_egress_acknowledgment(base.space)
+                .await
+        {
+            confirm(daemon, &base.bob, proposal).await;
+        }
+    }
     base.bob.endpoint.sent_ref(sent).await.unwrap()
 }
 
@@ -597,6 +624,93 @@ async fn attach(
     .await
 }
 
+/// `member` confirms `proposal` in a ceremony on a separated device, through their daemon.
+async fn confirm(daemon: &Daemon, member: &sdk::Member, proposal: rtk_types::ProposalId) {
+    let rendered = member.endpoint.proposal(proposal).await.unwrap();
+    let key = member
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let confirmation = Signed::sign(
+        CeremonyConfirmation {
+            proposal,
+            class: rendered.proposal.class,
+            decision: CeremonyDecision::Confirm,
+            rendered: rendered.digest,
+            channel: CeremonyChannel::SeparateDevice,
+            device: member.device,
+            confirmed_at: member.endpoint.now(),
+        },
+        &key,
+    )
+    .unwrap();
+    let _ = daemon
+        .call::<ops::Confirm>(&ConfirmRequest {
+            secret_grants: Vec::new(),
+            proposal,
+            confirmation: Some(Rce::new(&confirmation).unwrap()),
+        })
+        .await;
+}
+
+/// The operator's provisioning space: Carol creates it, admits the bridge, and grants the bridge
+/// `secret:create` and `secret:use` there, as she would any member (PRD §12.1).
+async fn operator_space(base: &world::Base) -> SpaceId {
+    let pki = &base.world.pki;
+    let space = base
+        .carol
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Team),
+            rtk_sdk::SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    base.world.publish(&base.carol, &base.c, space).await;
+    base.world
+        .join(&base.carol, &base.c, &base.member, space)
+        .await;
+    let mut rights = base
+        .carol
+        .endpoint
+        .authority_view(space, base.member.principal)
+        .await
+        .unwrap()
+        .rights;
+    for right in ["secret:create", "secret:use"] {
+        rights.insert(rtk_policy::Right::new(right).unwrap());
+    }
+    let granted = base
+        .carol
+        .endpoint
+        .publish_authority(
+            space,
+            base.member.principal,
+            rtk_sdk::AuthorityRules {
+                rights: Some(rights.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    base.c.wait_accepted(granted, PATIENCE).await.unwrap();
+    base.carol
+        .endpoint
+        .publish_managed_policy(&base.c, space)
+        .await
+        .unwrap();
+    awaited("the bridge to hold the operator's grant", || async {
+        base.member
+            .endpoint
+            .authority_view(space, base.member.principal)
+            .await
+            .is_ok_and(|view| view.rights == rights)
+    })
+    .await;
+    space
+}
+
 async fn a_mirrored_post_and_its_deletion_reach_the_platform_only_through_the_bridges_custodian() {
     let mut base = world::Base::build_for(Arc::new(rtk_env::SystemClock), Platform::Slack).await;
     let pki = &base.world.pki;
@@ -630,14 +744,18 @@ async fn a_mirrored_post_and_its_deletion_reach_the_platform_only_through_the_br
         Some(keys),
     )
     .await;
-    // The bridge keeps its platform credential for itself, in its note-to-self space (PRD §6.11).
-    let runtime = bridge_daemon.context.endpoint().unwrap();
-    let (solo, _) = runtime.ensure_solo().await.unwrap();
+    // The bridge's operator, Carol here, provisions its platform credential (PRD §17.3, §17.5,
+    // §12.1). In a space she administers she admits the bridge and grants it, by an ordinary role
+    // grant, only the rights to import and use a secret; the bridge's custodian holds the value and
+    // the bridge process holds only the handle. This assembly seals a secret only to its
+    // importer's own custodian (secret.put refuses other recipients), so the bridge imports the
+    // value she hands it, under her grant.
+    let provisioning = operator_space(&base).await;
     let handle = credential(
         &bridge_daemon,
         &base.member,
         &second,
-        solo,
+        provisioning,
         &platform,
         &["send", "receive", "upload", "download"],
     )
@@ -711,8 +829,18 @@ async fn a_mirrored_post_and_its_deletion_reach_the_platform_only_through_the_br
 
     // Bob speaks; the bridge's worker mirrors it through its custodian to the platform. The
     // bridge's declaration made the space's declared recipients grow, which he confirms first.
+    // Bob's endpoint must have seen the bridge's declaration before his confirmation covers it;
+    // a confirmation given earlier leaves the send paused (PRD §4.3 pre-send rule).
+    awaited("Bob's endpoint to see the destinations grow", || async {
+        base.bob
+            .endpoint
+            .egress_growth(space)
+            .await
+            .is_ok_and(|growth| !growth.is_empty())
+    })
+    .await;
     world::acknowledge_pending(&base.bob, space).await;
-    let message = bob_says(&base, "hello from the other side").await;
+    let message = bob_says(&base, Some(&bob), "hello from the other side").await;
     awaited("the post at the platform", || async {
         platform
             .texts()
@@ -757,7 +885,7 @@ async fn a_mirrored_post_and_its_deletion_reach_the_platform_only_through_the_br
             .await
             .reply,
     );
-    bob_says(&base, "after the detach").await;
+    bob_says(&base, Some(&bob), "after the detach").await;
     tokio::time::sleep(Duration::from_secs(12)).await;
     assert_eq!(platform.texts().len(), 1, "nothing is posted after detach");
     assert_value_nowhere(&platform, &[state.path(), base.member.db.parent().unwrap()]);
