@@ -308,26 +308,6 @@ impl Meter {
         global.bytes += bytes;
         Ok(())
     }
-    pub fn refund_external_bytes(
-        &mut self,
-        destination: &str,
-        bytes: u64,
-        reserved_at: Timestamp,
-    ) -> Result<()> {
-        let mut shared = self.shared.lock().map_err(|_| Error::Host)?;
-        for window in [
-            self.windows.get_mut(destination),
-            shared.windows.get_mut(destination),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if window.start.is_some_and(|start| start <= reserved_at) {
-                window.bytes = window.bytes.saturating_sub(bytes);
-            }
-        }
-        Ok(())
-    }
 }
 impl Drop for Meter {
     fn drop(&mut self) {

@@ -12,6 +12,7 @@ publish.workspace = true
 default = []
 openpgp = ["rtk-authority/openpgp"]
 opaque = ["rtk-authority/opaque"]
+wasmtime = ["rtk-wasm/wasmtime"]
 acme = ["rtk-broker/acme"]
 ohttp = ["rtk-sdk/ohttp", "rtk-broker/ohttp"]
 lan = ["dep:mdns-sd"]
@@ -64,6 +65,7 @@ rtk-links.workspace = true
 rtk-bridges = { workspace = true, optional = true }
 rtk-webhooks.workspace = true
 rtk-kt.workspace = true
+rtk-wasm.workspace = true
 axum.workspace = true
 hyper = { workspace = true, features = ["http1", "server", "client"] }
 hyper-util = { workspace = true, features = ["tokio", "service"] }

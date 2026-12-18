@@ -2315,6 +2315,44 @@ fn within_space_derivatives_accept_the_default_and_preserve_author_denial() {
 }
 
 #[test]
+fn each_extension_capability_has_its_own_grant_operation_under_its_own_right() {
+    // PRD §16.4: every capability is a separate grant, made under the matching grant right.
+    let registry = OperationRegistry::core();
+    let operations = [
+        "metadata",
+        "plaintext",
+        "output",
+        "log",
+        "state",
+        "resources",
+        "timer",
+        "network",
+    ]
+    .map(|capability| format!("ext:grant:{capability}"));
+    let mut rights = BTreeSet::new();
+    for operation in &operations {
+        let descriptor = registry.resolve(operation);
+        assert_eq!(descriptor.effect_class, EffectClass::E1, "{operation}");
+        assert!(!descriptor.approval_required, "{operation}");
+        assert_eq!(
+            descriptor
+                .required_rights
+                .iter()
+                .map(Right::as_str)
+                .collect::<Vec<_>>(),
+            [operation.as_str()],
+            "{operation} must require exactly its own right"
+        );
+        rights.extend(descriptor.required_rights);
+    }
+    assert_eq!(
+        rights.len(),
+        operations.len(),
+        "no two operations share a right"
+    );
+}
+
+#[test]
 fn an_unbound_mirror_is_withheld_even_if_an_attachment_has_the_zero_id() {
     let author = rtk_types::PrincipalId::from_bytes([1; 16]);
     let space = SpaceId::from_bytes([4; 16]);

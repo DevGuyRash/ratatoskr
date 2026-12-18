@@ -199,8 +199,20 @@ fn main() {
     };
     std::process::exit(code);
 }
+/// Logs go to stderr. Nothing secret is ever logged. Unless `RUST_LOG` says otherwise only the
+/// logs an extension module declared for export are shown (PRD §16.2d): no other output of the
+/// daemon changes.
+fn init_logging() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("off,rtk_extension=info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .try_init();
+}
 fn entry() -> Result<()> {
     let cli = Cli::parse();
+    init_logging();
     #[cfg(target_os = "linux")]
     if let Command::Broker {
         parent_pid: Some(parent),
@@ -245,6 +257,14 @@ fn entry() -> Result<()> {
         return runtime()?.block_on(rtkd_core::supervisor::run_child(
             bootstrap,
             rtkd_core::custody::run,
+        ));
+    }
+    #[cfg(unix)]
+    if matches!(cli.command, Command::ExtHost) {
+        let bootstrap = rtkd_core::supervisor::read_child_bootstrap(ProcessRole::ExtHost)?;
+        return runtime()?.block_on(rtkd_core::supervisor::run_child(
+            bootstrap,
+            rtkd_core::extension::ext_host,
         ));
     }
     #[cfg(any(unix, windows))]
@@ -496,7 +516,8 @@ fn entry() -> Result<()> {
             {
                 runtime()?.block_on(async move {
                     let config = rtk_broker::BrokerConfig::load(&config).map_err(service_error)?;
-                    let broker = rtk_broker::launch(&config, restored)
+                    let policy = rtkd_core::extension::load_broker_policy(&config.state.dir)?;
+                    let broker = rtk_broker::launch_with_metadata(&config, restored, policy)
                         .await
                         .map_err(service_error)?;
                     #[cfg(target_os = "linux")]
@@ -644,12 +665,14 @@ fn entry() -> Result<()> {
             Outcome::CapabilityAbsent,
             "custodian IPC construction",
         )),
-        Command::ExtHost | Command::Authority | Command::Witness { .. } | Command::Verifier => {
-            Err(Error::refused(
-                Outcome::TargetUnavailable,
-                "role requires authenticated deployment configuration",
-            ))
-        }
+        Command::ExtHost => Err(Error::refused(
+            Outcome::CapabilityAbsent,
+            "extension process isolation construction",
+        )),
+        Command::Authority | Command::Witness { .. } | Command::Verifier => Err(Error::refused(
+            Outcome::TargetUnavailable,
+            "role requires authenticated deployment configuration",
+        )),
     }
 }
 fn runtime() -> Result<tokio::runtime::Runtime> {

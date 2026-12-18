@@ -34,7 +34,7 @@ use crate::space::{self, SpaceRecord};
 use crate::store::{Tx, kind, seq_key};
 
 const CONSENT: &[u8] = b"consent-manifest";
-const AGENT_POLICY: &[u8] = b"agent-consent-policy";
+pub(crate) const AGENT_POLICY: &[u8] = b"agent-consent-policy";
 
 /// Queue a fenced result inside the caller's transaction (PRD §6.5, §10.4).
 pub(crate) fn queue_result(

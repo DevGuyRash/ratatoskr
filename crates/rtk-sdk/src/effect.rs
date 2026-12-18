@@ -1415,6 +1415,56 @@ impl EffectRunner {
         Ok(known)
     }
 
+    /// The signed attempt record this device journaled for the request's effect, once the
+    /// journal has acknowledged it (§10.3). A reader that must name the attempt of an effect it
+    /// just ran uses this: the recovered-record table only fills from a journal replay.
+    pub async fn journaled_attempt(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+    ) -> Result<Option<Signed<AttemptRecord>>> {
+        let log = self.log(space, request).await?;
+        Ok(log.record.filter(|_| log.record_acked))
+    }
+
+    /// This device's attempt for the request's effect while that effect is unreconciled: the
+    /// journal acknowledged the attempt, no definite outcome was recorded for it, and no
+    /// reconciler resolved that attempt (§10.2, §10.3). `None` when no attempt was journaled or the effect
+    /// has been settled. A component that must name the effects a swap leaves running reads
+    /// this: the answer comes from the journal, not from any process's memory.
+    pub async fn unreconciled_attempt(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+    ) -> Result<Option<Signed<AttemptRecord>>> {
+        self.endpoint
+            .run(move |ctx| {
+                let key = log_key(space, request);
+                let Some(log) = ctx.tx.get::<AttemptLog>(kind::ATTEMPT, &key)? else {
+                    return Ok(None);
+                };
+                let definite = log
+                    .outcome
+                    .as_ref()
+                    .is_some_and(|outcome| outcome.statement.status != OutcomeStatus::Unknown);
+                // A resolution settles only the attempt it names (the rule `run` applies): one
+                // for an earlier attempt, such as the `confirmed-not-done` that allowed this
+                // deliberate re-run, settles nothing here.
+                let resolutions = ctx
+                    .tx
+                    .scan::<Signed<ReconciliationRecord>>(kind::RECONCILIATION, &key)?;
+                let reconciled = log.record.as_ref().is_some_and(|attempt| {
+                    resolutions.iter().any(|(_, resolution)| {
+                        resolution.statement.attempt_id == attempt.statement.attempt_id
+                    })
+                });
+                Ok(log
+                    .record
+                    .filter(|_| log.record_acked && !definite && !reconciled))
+            })
+            .await
+    }
+
     /// Authenticated attempt records for diagnostics. Failed stored integrity is a local
     /// storage fault. The returned records contain metadata and commitments only.
     pub async fn attempt_records(
@@ -2332,7 +2382,14 @@ impl<S: ExternalSystem> Run<'_, S> {
     /// that is counted (§10.2).
     fn retry(&mut self, mut log: AttemptLog) -> Result<RunStep> {
         self.retries = self.retries.saturating_add(1);
-        if self.retries > AT_LEAST_ONCE_RETRIES {
+        // A 2xx says the sink accepted the request (§17.3). However its outcome was recorded,
+        // it is never sent again automatically: a retry would duplicate what was accepted.
+        let accepted = log
+            .response
+            .as_ref()
+            .and_then(|response| response.status)
+            .is_some_and(|status| (200..300).contains(&status));
+        if accepted || self.retries > AT_LEAST_ONCE_RETRIES {
             return Ok(std::ops::ControlFlow::Break(EffectOutcome::unknown(
                 log.evidence_gap,
             )));

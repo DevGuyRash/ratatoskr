@@ -200,6 +200,25 @@ pub async fn launch_with_enrollment(
     restored: bool,
     enrollment: Option<Arc<dyn crate::DeviceCodeService>>,
 ) -> BrokerResult<Launched> {
+    launch_with(config, restored, enrollment, None).await
+}
+
+/// [`launch`] with an operator-installed header policy (§16.1). The runtime that executes the
+/// policy belongs to a later tier, so the daemon assembler builds it and passes it in.
+pub async fn launch_with_metadata(
+    config: &BrokerConfig,
+    restored: bool,
+    metadata: Option<Arc<dyn crate::metadata::MetadataExtension>>,
+) -> BrokerResult<Launched> {
+    launch_with(config, restored, None, metadata).await
+}
+
+async fn launch_with(
+    config: &BrokerConfig,
+    restored: bool,
+    enrollment: Option<Arc<dyn crate::DeviceCodeService>>,
+    metadata: Option<Arc<dyn crate::metadata::MetadataExtension>>,
+) -> BrokerResult<Launched> {
     if enrollment.is_some() && config.server.proxy_ca.is_some() {
         return Err(BrokerError::Config(
             "device codes require direct TLS".into(),
@@ -238,7 +257,7 @@ pub async fn launch_with_enrollment(
             let evidence =
                 open_sqlite(config.state_path(e), |path| SqliteJournalStore::open(path)).await?;
             start(
-                config, primary, authority, evidence, false, restored, enrollment,
+                config, primary, authority, evidence, false, restored, enrollment, metadata,
             )
             .await
         }
@@ -250,7 +269,7 @@ pub async fn launch_with_enrollment(
                 (JournalTarget::Postgres { .. }, JournalTarget::Postgres { .. }) => {
                     let (authority, evidence) = pg_journals(config, &primary).await?;
                     start(
-                        config, primary, authority, evidence, true, restored, enrollment,
+                        config, primary, authority, evidence, true, restored, enrollment, metadata,
                     )
                     .await
                 }
@@ -262,7 +281,7 @@ pub async fn launch_with_enrollment(
                         open_sqlite(config.state_path(e), |path| SqliteJournalStore::open(path))
                             .await?;
                     start(
-                        config, primary, authority, evidence, true, restored, enrollment,
+                        config, primary, authority, evidence, true, restored, enrollment, metadata,
                     )
                     .await
                 }
@@ -344,6 +363,8 @@ async fn pg_journals(
     Ok((authority, evidence))
 }
 
+// The two optional services each come from a different assembler (enrollment, the header policy).
+#[allow(clippy::too_many_arguments)]
 async fn start<P, J>(
     config: &BrokerConfig,
     primary: P,
@@ -352,6 +373,7 @@ async fn start<P, J>(
     postgres: bool,
     restored: bool,
     enrollment: Option<Arc<dyn crate::DeviceCodeService>>,
+    metadata: Option<Arc<dyn crate::metadata::MetadataExtension>>,
 ) -> BrokerResult<Launched>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -512,6 +534,10 @@ where
     .restored(restored)
     .postgres(postgres)
     .enrollment(enrollment);
+    let broker = match metadata {
+        Some(extension) => broker.metadata_extension(extension),
+        None => broker,
+    };
     #[cfg(feature = "acme")]
     let broker = match renewal {
         Some(owner) => broker.certificate_renewal(owner),

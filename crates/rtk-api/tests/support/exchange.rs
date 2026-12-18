@@ -37,6 +37,11 @@ pub fn exchange(
         Request::HandlingReport(args) => Box::pin(unary::<ops::HandlingReport>(client, args)),
         Request::HandlingGet(args) => Box::pin(unary::<ops::HandlingGet>(client, args)),
 
+        Request::ExtAuthorize(args) => Box::pin(unary::<ops::ExtAuthorize>(client, args)),
+        Request::ExtInstall(args) => Box::pin(unary::<ops::ExtInstall>(client, args)),
+        Request::ExtGrant(args) => Box::pin(unary::<ops::ExtGrant>(client, args)),
+        Request::ExtInvoke(args) => Box::pin(unary::<ops::ExtInvoke>(client, args)),
+        Request::ExtSwap(args) => Box::pin(unary::<ops::ExtSwap>(client, args)),
         Request::SpaceInventory(args) => Box::pin(unary::<ops::SpaceInventory>(client, args)),
         Request::SpaceLabelsSet(args) => Box::pin(unary::<ops::SpaceLabelsSet>(client, args)),
         Request::EgressPrepareJoin(args) => Box::pin(unary::<ops::EgressPrepareJoin>(client, args)),

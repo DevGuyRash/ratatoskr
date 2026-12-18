@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 tracing.workspace = true
+tracing-subscriber.workspace = true
 rtkd-core.workspace = true
 rtk-types.workspace = true
 rtk-api.workspace = true
@@ -37,6 +38,7 @@ ohttp = ["rtk-broker?/ohttp", "rtkd-core/ohttp"]
 notify = ["rtkd-core/notify"]
 broker = ["dep:rtk-broker"]
 lan = ["rtkd-core/lan"]
+wasmtime = ["rtkd-core/wasmtime"]
 postgres = ["broker", "rtk-broker/postgres", "rtkd-core/postgres"]
 raft = ["broker", "rtk-broker/raft"]
 egress-proxy = ["rtkd-core/egress-proxy"]

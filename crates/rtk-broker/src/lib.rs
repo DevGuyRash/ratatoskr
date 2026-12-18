@@ -79,6 +79,7 @@ mod limits;
 #[cfg(feature = "gateway-links")]
 mod links;
 mod member_hook;
+pub mod metadata;
 pub mod mls;
 mod peer_trust;
 #[cfg(feature = "postgres")]
@@ -106,8 +107,9 @@ pub use error::{BrokerError, BrokerResult};
 pub use journal::{RestoreReport, ServingMode, WitnessedHeads};
 pub use keys::BrokerKeys;
 pub use kt::KtLog;
-pub use launch::{launch, launch_with_enrollment, operator_statement};
+pub use launch::{launch, launch_with_enrollment, launch_with_metadata, operator_statement};
 pub use lease::Leases;
+pub use metadata::MetadataExtension;
 pub use peer_trust::PeerKt;
 pub use policy::SpacePolicy;
 pub use pool::PoolClass;

@@ -830,7 +830,7 @@ pub(super) async fn dispatch(
     }
 }
 
-fn view(snapshot: RequestSnapshot) -> rtk_api::dto::RequestView {
+pub(super) fn view(snapshot: RequestSnapshot) -> rtk_api::dto::RequestView {
     let state = snapshot.state.into();
     let accepted = snapshot.accepted;
     let result = snapshot.result.map(|(_, message)| message);

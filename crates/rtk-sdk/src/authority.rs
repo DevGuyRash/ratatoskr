@@ -283,46 +283,8 @@ impl Endpoint {
         principal: PrincipalId,
         rules: AuthorityRules,
     ) -> Result<OutboxId> {
-        self.run_changed(move |ctx| {
-            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
-            let record = crate::space::load(ctx.tx, space)?;
-            if ctx.principal()? != record.policy.creator
-                || !record.policy.rights.contains_key(&principal)
-            {
-                return Err(SdkError::Outcome(Outcome::PolicyDenied));
-            }
-            validate_rules(ctx, &record, principal, &rules)?;
-            let snapshot = Signed::sign(
-                AuthoritySnapshot {
-                    space,
-                    principal,
-                    issuer: ctx.inner.device,
-                    generation: Generation(
-                        record
-                            .policy
-                            .generation
-                            .0
-                            .checked_add(1)
-                            .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?,
-                    ),
-                    at: ctx.now,
-                    rules,
-                },
-                ctx.inner.keys().signing(),
-            )?;
-            crate::outbox::queue(
-                ctx,
-                crate::Compose::new(
-                    space,
-                    record.main_thread,
-                    Payload::Control(ControlPayload::Domain {
-                        name: CONTROL.into(),
-                        body: rtk_codec::to_vec(&snapshot)?,
-                    }),
-                ),
-            )
-        })
-        .await
+        self.run_changed(move |ctx| queue_authority(ctx, space, principal, rules))
+            .await
     }
 
     /// Apply the stale-authority gate before a service starts an effect, uses a secret, or
@@ -335,3 +297,124 @@ impl Endpoint {
         .await
     }
 }
+
+/// Sign and queue one complete authority revision as the space's policy issuer.
+fn queue_authority(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    principal: PrincipalId,
+    rules: AuthorityRules,
+) -> Result<OutboxId> {
+    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    let record = crate::space::load(ctx.tx, space)?;
+    if ctx.principal()? != record.policy.creator || !record.policy.rights.contains_key(&principal) {
+        return Err(SdkError::Outcome(Outcome::PolicyDenied));
+    }
+    validate_rules(ctx, &record, principal, &rules)?;
+    let snapshot = Signed::sign(
+        AuthoritySnapshot {
+            space,
+            principal,
+            issuer: ctx.inner.device,
+            generation: Generation(
+                record
+                    .policy
+                    .generation
+                    .0
+                    .checked_add(1)
+                    .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?,
+            ),
+            at: ctx.now,
+            rules,
+        },
+        ctx.inner.keys().signing(),
+    )?;
+    crate::outbox::queue(
+        ctx,
+        crate::Compose::new(
+            space,
+            record.main_thread,
+            Payload::Control(ControlPayload::Domain {
+                name: CONTROL.into(),
+                body: rtk_codec::to_vec(&snapshot)?,
+            }),
+        ),
+    )
+}
+
+impl Endpoint {
+    /// Add `added` to a member's rights as the space's policy issuer, at both layers that
+    /// decide an operation: the sealed authority snapshot, which keeps every other part of the
+    /// member's current authority (grants, restrictions, inherited constraints), and the
+    /// sequencer's header-level role document, which every endpoint intersects with it (the
+    /// stricter of the two wins). The snapshot passes the same floor checks as any other
+    /// authority revision.
+    pub async fn extend_authority(
+        &self,
+        client: &crate::BrokerClient,
+        space: SpaceId,
+        principal: PrincipalId,
+        added: BTreeSet<Right>,
+    ) -> Result<OutboxId> {
+        let granted = added.clone();
+        let change = self
+            .run(move |ctx| {
+                let record = crate::space::load(ctx.tx, space)?;
+                if ctx.principal()? != record.policy.creator
+                    || !record.policy.rights.contains_key(&principal)
+                {
+                    return Err(SdkError::Outcome(Outcome::PolicyDenied));
+                }
+                let mut policy = ctx
+                    .tx
+                    .get::<rtk_broker::SpacePolicy>("native-broker-policy", space.as_bytes())?
+                    .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+                let mut held = policy
+                    .assignments
+                    .get(&principal)
+                    .unwrap_or(&policy.default_roles)
+                    .clone();
+                held.insert(EXTENSION_ROLE.to_owned());
+                policy
+                    .roles
+                    .entry(EXTENSION_ROLE.to_owned())
+                    .or_default()
+                    .extend(granted);
+                policy.assignments.insert(principal, held);
+                policy.generation = Generation(
+                    policy
+                        .generation
+                        .0
+                        .checked_add(1)
+                        .ok_or(SdkError::Outcome(Outcome::Malformed))?,
+                );
+                Ok(rtk_broker::wire::PolicyChange { space, policy })
+            })
+            .await?;
+        let _: rtk_broker::wire::AuthorityAck = client
+            .request(&change, std::time::Duration::from_secs(10))
+            .await?;
+        self.run_changed(move |ctx| {
+            ctx.tx
+                .put("native-broker-policy", space.as_bytes(), &change.policy)
+        })
+        .await?;
+        self.run_changed(move |ctx| {
+            let record = crate::space::load(ctx.tx, space)?;
+            let mut rules = record
+                .policy
+                .authority
+                .get(&principal)
+                .map(|snapshot| snapshot.statement.rules.clone())
+                .unwrap_or_default();
+            let mut rights = record.policy.rights_of(principal);
+            rights.extend(added);
+            rules.rights = Some(rights);
+            queue_authority(ctx, space, principal, rules)
+        })
+        .await
+    }
+}
+
+/// The sequencer's role document for the rights an operator's extension operations need.
+const EXTENSION_ROLE: &str = "extension";

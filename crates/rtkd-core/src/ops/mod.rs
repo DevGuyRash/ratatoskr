@@ -16,6 +16,7 @@ pub mod config;
 pub mod daemon;
 pub mod device;
 pub mod diagnostics;
+pub mod extension;
 pub mod gateway;
 pub mod governance;
 pub mod handle;
@@ -319,6 +320,9 @@ pub async fn dispatch_with_caller(
     }
     let joins = context.clone();
     let result = match operation {
+        ExtAuthorize | ExtInstall | ExtGrant | ExtInvoke | ExtSwap => {
+            extension::dispatch(operation, request, context).await
+        }
         SpaceInventory | SpaceLabelsSet | EgressPrepareJoin | EgressPublish | EgressRefresh
         | EgressAcknowledge | AdmissionReattest | DisclosureDetail => {
             labels::dispatch(operation, request, context).await

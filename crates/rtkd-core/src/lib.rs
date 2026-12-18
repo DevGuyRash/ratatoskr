@@ -21,6 +21,8 @@ pub(crate) mod descriptor;
 #[cfg(any(unix, windows))]
 pub mod endpoint;
 mod error;
+#[cfg(unix)]
+pub mod extension;
 pub mod forms;
 pub mod frontend;
 #[cfg(any(unix, windows))]
