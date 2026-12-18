@@ -54,6 +54,7 @@ fn supply_commands_are_wired_and_ci_reaches_all_gates_in_order() {
         r#"#!/bin/sh
 set -eu
 printf '%s\n' "$*" >> "$FAKE_CARGO_LOG"
+if [ "$1" = "${FAIL_GATE:-none}" ] && [ "$2" != bin ]; then echo "blocked $1" >&2; exit 23; fi
 case "$*" in
   'fmt --all -- --check'|'auditable --version'|'audit bin --help') exit 0 ;;
   'test --locked -p rtk-identity --no-default-features --test minimal') echo 'minimal identity test reached' >&2; exit 0 ;;
@@ -98,11 +99,13 @@ esac
     )
     .unwrap();
     std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o700)).unwrap();
-    for (command, expected) in [
-        ("vet", "vet"),
-        ("vendor", "vendor"),
-        ("auditable", "auditable"),
-        ("ci", "vet"),
+    for (command, expected, failure) in [
+        ("vet", "vet", ""),
+        ("vendor", "vendor", ""),
+        ("auditable", "auditable", ""),
+        ("ci", "vet", "deny"),
+        ("ci", "vet", "audit"),
+        ("ci", "vet", ""),
     ] {
         if command == "ci" {
             std::fs::write(&log, "").unwrap();
@@ -112,6 +115,7 @@ esac
             .env("CARGO", &cargo)
             .env("CARGO_TARGET_DIR", dir.path().join("outputs"))
             .env("FAKE_CARGO_LOG", &log)
+            .env("FAIL_GATE", failure)
             .env("FAKE_CI_MODE", if command == "ci" { "1" } else { "0" })
             .env("RTK_ALLOW_SKIP_PG", "1")
             .env("RTK_PG_BIN", dir.path().join("missing-pg"))
@@ -123,7 +127,7 @@ esac
             .unwrap();
         assert_eq!(
             output.status.success(),
-            command == "ci",
+            command == "ci" && failure.is_empty(),
             "{command}: {output:?}"
         );
         if matches!(command, "vendor" | "auditable") {
@@ -154,6 +158,17 @@ esac
                 "CI must enforce the recorded DCO baseline: {output:?}"
             );
             let stderr = String::from_utf8_lossy(&output.stderr);
+            if !failure.is_empty() {
+                assert!(stderr.contains("release blocked"), "{output:?}");
+                let calls = std::fs::read_to_string(&log).unwrap();
+                assert!(calls.contains("test --locked --workspace --message-format=json"));
+                assert_eq!(calls.contains("auditable build"), failure == "audit");
+                assert!(
+                    !dir.path()
+                        .join("outputs/xtask-results/backend-gaps.json")
+                        .exists()
+                );
+            }
             assert!(
                 stderr.contains("minimal identity test reached"),
                 "{output:?}"
@@ -241,5 +256,46 @@ fn inventory_honors_configured_pg_tools_skip_policy_and_target_directory() {
             .as_str()
             .unwrap()
             .contains("unproven in this build")
+    );
+}
+
+#[test]
+fn inventory_uses_the_private_socket_despite_inherited_client_settings() {
+    let target = tempfile::tempdir().unwrap();
+    let socket = target
+        .path()
+        .join(if cfg!(windows) { "a'b c" } else { "a'b\" c" });
+    std::fs::create_dir(&socket).unwrap();
+    let run = |dir: &std::path::Path| {
+        Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .arg("inventory")
+            .env("CARGO_TARGET_DIR", target.path())
+            .env("TMPDIR", dir)
+            .env("TEMP", dir)
+            .env("TMP", dir)
+            .env("PGSERVICE", "missing-inventory-service")
+            .env("PGSERVICEFILE", target.path().join("no-services"))
+            .env("PGHOSTADDR", "invalid-host-address")
+            .env("PGOPTIONS", "--invalid-inventory-option")
+            .output()
+            .unwrap()
+    };
+    let ok = run(&socket);
+    assert!(ok.status.success(), "{ok:?}");
+    let report: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(target.path().join("xtask-supply/inventory.json")).unwrap(),
+    )
+    .unwrap();
+    if report["postgres"].is_null() {
+        assert_eq!(std::env::var("RTK_ALLOW_SKIP_PG").as_deref(), Ok("1"));
+        return;
+    }
+    let bad = target.path().join("a,b");
+    std::fs::create_dir(&bad).unwrap();
+    let rejected = run(&bad);
+    assert!(!rejected.status.success());
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr).contains("cannot contain commas"),
+        "{rejected:?}"
     );
 }

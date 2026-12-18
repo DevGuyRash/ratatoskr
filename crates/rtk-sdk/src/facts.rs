@@ -103,7 +103,7 @@ impl Statement for RecoveryBinding {
 }
 
 /// What the endpoint knows, authenticated, about one principal: its credential, its
-/// device-set chain in order (the first entry a self-admitted first device), and KT inclusion
+/// device-set chain in order (starting with the verified enrollment), and KT inclusion
 /// evidence for its devices.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PrincipalFacts {
@@ -170,6 +170,21 @@ impl PrincipalFacts {
         self.credential.statement.principal_id
     }
 
+    pub(crate) fn sponsored_admission(&self) -> Option<&Signed<rtk_proto::SponsoredAdmission>> {
+        let first = self.chain.first()?;
+        self.kt
+            .iter()
+            .filter(|proof| {
+                proof.lookup.identifier == rtk_kt::LookupIdentifier::Principal(self.principal())
+                    && proof
+                        .lookup
+                        .entry
+                        .devices
+                        .contains(&first.certificate.statement)
+            })
+            .find_map(|proof| proof.lookup.entry.sponsored_admission())
+    }
+
     /// Rebuild the authenticated device set, verifying every signature in the chain.
     pub(crate) fn device_set_with_trust(
         &self,
@@ -223,6 +238,25 @@ impl PrincipalFacts {
             }
             DeviceSet::from_initial_org(
                 first.certificate.clone(),
+                &self.authority,
+                trust.root(self.credential.statement.org)?,
+                now,
+                self.credential.statement.kind,
+                self.recovery_key,
+            )?
+        } else if let rtk_proto::Admitter::Device(id) = first.certificate.statement.admitted_by
+            && id != first.certificate.statement.device
+        {
+            let trust = trust.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+            let admission = self
+                .sponsored_admission()
+                .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+            if admission.statement.signer != first.signer {
+                return Err(Outcome::NotAdmitted.into());
+            }
+            DeviceSet::from_sponsored(
+                first.certificate.clone(),
+                admission,
                 &self.authority,
                 trust.root(self.credential.statement.org)?,
                 now,
@@ -479,7 +513,6 @@ pub(crate) fn record(
     }
     let credential =
         crate::trust::verify_credential(tx, trust, &facts.credential, &facts.authority, now)?;
-    facts.device_set_with_trust(now, trust)?;
     for proof in &facts.kt {
         if proof.checkpoint.head().origin != trust.kt.origin
             || proof.checkpoint.head() != &proof.lookup.head
@@ -491,6 +524,9 @@ pub(crate) fn record(
         if entry.principal != credential.principal_id {
             return Err(SdkError::Outcome(Outcome::NotAdmitted));
         }
+    }
+    facts.device_set_with_trust(now, trust)?;
+    for proof in &facts.kt {
         if let Some((left, right)) =
             crate::verification::kt_conflict(tx, &trust.kt, &proof.checkpoint, now)?
         {
@@ -631,12 +667,40 @@ pub(crate) fn device_key(
 /// recorded chain certifies. An `Err` is this endpoint's own storage failing to be read, which
 /// says nothing about the device, and is never "not certified".
 pub(crate) fn principal_of(tx: &Tx<'_>, device: DeviceId) -> Result<Option<PrincipalId>> {
-    let records: Vec<(Vec<u8>, PrincipalFacts)> = tx.scan(kind::PEER, &[])?;
-    Ok(records.into_iter().find_map(|(_, facts)| {
-        facts
-            .entry(device)
-            .map(|entry| entry.certificate.statement.principal)
-    }))
+    if let Some(principal) = tx.get::<PrincipalId>(kind::DEVICE_PRINCIPAL, device.as_bytes())? {
+        let facts: PrincipalFacts =
+            tx.require(kind::PEER, principal.as_bytes(), "device principal")?;
+        if facts.principal() != principal
+            || facts
+                .entry(device)
+                .is_none_or(|e| e.certificate.statement.principal != principal)
+        {
+            return Err(crate::store::corrupt("device principal"));
+        }
+        return Ok(Some(principal));
+    }
+    // Rebuild from the same ordered records as a cold lookup. Preserve the first
+    // principal in key order if historical chains mention the same device.
+    let mut owners = std::collections::BTreeMap::new();
+    for (key, facts) in tx.scan::<PrincipalFacts>(kind::PEER, &[])? {
+        for entry in &facts.chain {
+            let certificate = &entry.certificate.statement;
+            if key != certificate.principal.as_bytes() || facts.principal() != certificate.principal
+            {
+                return Err(crate::store::corrupt("device principal"));
+            }
+            owners
+                .entry(certificate.device)
+                .or_insert(certificate.principal);
+        }
+    }
+    if !owners.contains_key(&device) {
+        return Ok(None);
+    }
+    for (id, principal) in &owners {
+        tx.put(kind::DEVICE_PRINCIPAL, id.as_bytes(), principal)?;
+    }
+    Ok(owners.get(&device).copied())
 }
 
 fn admission_key(
@@ -803,6 +867,10 @@ pub(crate) fn apply_feeds(ctx: &Ctx<'_>, signed: Signed<AuthorityFeeds>) -> Resu
 /// nothing and acts on no loosening. Every such action calls this first; the refusal is
 /// `policy-input-stale`.
 pub(crate) fn require_fresh_authority(tx: &Tx<'_>, now: Timestamp) -> Result<()> {
+    fresh_authority_marks(tx, now).map(drop)
+}
+
+pub(crate) fn fresh_authority_marks(tx: &Tx<'_>, now: Timestamp) -> Result<Marks> {
     // An authenticated log fork is sticky evidence, not an ordinary stale/offline condition.
     // Every effect/secret boundary using this common gate stops with the affected spaces.
     if tx.exists(kind::SINGLETON, b"kt-contradiction")? {
@@ -823,7 +891,7 @@ pub(crate) fn require_fresh_authority(tx: &Tx<'_>, now: Timestamp) -> Result<()>
         tracing::info!(target: "rtk_sdk", "refused an effect-starting action under stale authority");
         return Err(SdkError::Outcome(Outcome::PolicyInputStale));
     }
-    Ok(())
+    Ok(marks)
 }
 
 /// Verify a broker-signed tombstone's authorization (§8.6) against the target's broker

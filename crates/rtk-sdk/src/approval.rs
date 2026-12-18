@@ -346,7 +346,7 @@ fn evaluate(
     args: &[u8],
     selected: Option<&BTreeSet<ApprovalDigest>>,
 ) -> Result<BTreeSet<ApprovalDigest>> {
-    let descriptor = ctx.inner.registry.resolve(op);
+    let descriptor = crate::links::request_descriptor(ctx, record, op, args);
     if !required(record, &descriptor) {
         return Ok(BTreeSet::new());
     }

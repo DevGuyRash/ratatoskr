@@ -312,75 +312,6 @@ impl Endpoint {
         .await
     }
 
-    /// Verify listings against authenticated owner/device state before exposing any card.
-    /// Unresolved owners require an authenticated KT/device-set lookup by the transport.
-    pub async fn verify_directory_cards(
-        &self,
-        cards: Vec<rtk_proto::Signed<rtk_proto::Card>>,
-    ) -> Result<Vec<rtk_proto::Card>> {
-        self.run(move |ctx| {
-            let mut verified = Vec::new();
-            for card in cards {
-                let value = &card.statement;
-                if value.version == 0 || value.issued_at > ctx.now {
-                    continue;
-                }
-                match value.subject {
-                    rtk_proto::CardSubject::Principal(principal) if principal != value.owner => {
-                        continue;
-                    }
-                    rtk_proto::CardSubject::Space(space) => {
-                        let Ok(record) = crate::space::load(ctx.tx, space) else {
-                            return Err(Outcome::TargetUnavailable.into());
-                        };
-                        if record.policy.creator != value.owner
-                            || record.policy.policy.discoverability
-                                != rtk_types::Discoverability::Listed
-                        {
-                            continue;
-                        }
-                    }
-                    _ => {}
-                }
-                let owner = crate::facts::load(ctx.tx, value.owner)?
-                    .ok_or(SdkError::Outcome(Outcome::TargetUnavailable))?;
-                if owner.credential.statement.expiry <= ctx.now {
-                    continue;
-                }
-                let devices = owner.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
-                let mut valid = false;
-                for entry in &owner.chain {
-                    let certificate = &entry.certificate.statement;
-                    if certificate.issued_at <= value.issued_at
-                        && devices
-                            .device(certificate.device)
-                            .is_some_and(|device| device.is_active())
-                        && card.verify(&certificate.device_key).is_ok()
-                    {
-                        valid = true;
-                        break;
-                    }
-                }
-                if !valid {
-                    continue;
-                }
-                let key = rtk_codec::to_vec(&value.subject)?;
-                let digest = rtk_crypto::sha256(&rtk_codec::to_vec(value)?);
-                if let Some((version, old)) = ctx
-                    .tx
-                    .get::<(u64, [u8; 32])>("directory-card-version", &key)?
-                    && (value.version < version || (value.version == version && old != digest))
-                {
-                    continue;
-                }
-                ctx.tx
-                    .put("directory-card-version", &key, &(value.version, digest))?;
-                verified.push(card.statement);
-            }
-            Ok(verified)
-        })
-        .await
-    }
     /// The generation of this device's existing live claim. An API retry must reuse the
     /// claim instead of acquiring the same fencing generation a second time.
     pub async fn owned_claim_generation(
@@ -395,7 +326,7 @@ impl Endpoint {
                 Some(claim)
                     if claim.device == ctx.inner.device
                         && claim.principal == ctx.principal()?
-                        && claim.at.saturating_add(crate::effect::CLAIM_LEASE) > ctx.now =>
+                        && claim.expires() > ctx.now =>
                 {
                     Ok(Some(claim.generation))
                 }
@@ -475,20 +406,31 @@ impl Endpoint {
                 .push(rtk_explain::explain::Denial::Outcome(Outcome::TargetBurned));
         }
         let item = if let Some(request) = request {
-            let held = self
-                .run(move |ctx| crate::request::require(ctx.tx, reference.space, request))
+            let (held, possible_duplicates, pending) = self
+                .run(move |ctx| {
+                    let held = crate::request::require(ctx.tx, reference.space, request)?;
+                    if held.message() != reference {
+                        return Err(Outcome::TargetMismatch.into());
+                    }
+                    let (duplicates, pending) = crate::effect::execution_summary(ctx, &held)?;
+                    Ok((held, duplicates, pending))
+                })
                 .await?;
             rtk_explain::explain::Item::Request(rtk_explain::explain::RequestReport {
                 id: request,
+                possible_duplicates,
                 state: if held.result.is_some() {
                     rtk_delivery::RequestState::OperationallyClosed
                 } else {
                     rtk_delivery::RequestState::Submitted
                 },
-                final_outcome: held.result.and_then(|(status, _)| match status {
-                    rtk_proto::ResultStatus::Failed(outcome) => Some(outcome),
-                    rtk_proto::ResultStatus::Completed => None,
-                }),
+                final_outcome: held
+                    .result
+                    .and_then(|(status, _)| match status {
+                        rtk_proto::ResultStatus::Failed(outcome) => Some(outcome),
+                        rtk_proto::ResultStatus::Completed => None,
+                    })
+                    .or(pending),
             })
         } else if wake {
             rtk_explain::explain::Item::Wake(rtk_explain::explain::WakeReport {

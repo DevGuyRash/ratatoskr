@@ -12,7 +12,7 @@ use tokio::process::Command;
 
 #[tokio::test]
 async fn curl_and_stock_age_fetch_descriptor_and_deposit_armored_ciphertext() {
-    let mut root_params = rcgen::CertificateParams::new(vec!["dropbox test root".into()]).unwrap();
+    let mut root_params = rcgen::CertificateParams::default();
     root_params
         .distinguished_name
         .push(rcgen::DnType::CommonName, "dropbox test root");
@@ -170,6 +170,9 @@ async fn curl_and_stock_age_fetch_descriptor_and_deposit_armored_ciphertext() {
     let public = PublicLinkUrl::new(origin, id(211)).unwrap();
     let curl = || {
         let mut command = Command::new("curl");
+        // The ephemeral test CA publishes no revocation list for Schannel.
+        #[cfg(windows)]
+        command.arg("--ssl-revoke-best-effort");
         command
             .args([
                 "--http1.1",
@@ -188,13 +191,16 @@ async fn curl_and_stock_age_fetch_descriptor_and_deposit_armored_ciphertext() {
             .arg(public.as_str());
         command
     };
+    let check_curl = |response: &std::process::Output| {
+        assert!(
+            response.status.success(),
+            "curl {:?}: {}",
+            response.status.code(),
+            String::from_utf8_lossy(&response.stderr)
+        );
+    };
     let response = curl().output().await.unwrap();
-    assert!(
-        response.status.success(),
-        "curl {:?}: {}",
-        response.status.code(),
-        String::from_utf8_lossy(&response.stderr)
-    );
+    check_curl(&response);
     let mut file = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
     file.write_all(&response.stdout).unwrap();
     let opened = Command::new("age")
@@ -238,7 +244,7 @@ async fn curl_and_stock_age_fetch_descriptor_and_deposit_armored_ciphertext() {
             .output()
             .await
             .unwrap();
-        assert!(response.status.success());
+        check_curl(&response);
         assert_eq!(response.stdout, expected);
     }
     server.await.unwrap();

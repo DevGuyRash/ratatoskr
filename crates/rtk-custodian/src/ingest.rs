@@ -13,7 +13,9 @@
 use crate::custodian::Custodian;
 use crate::envelope::{self, PolicyBundle};
 use crate::error::{Error, Result};
-use crate::protocol::{CreatorContext, ExchangeSpec, GenerateSpec, IngestAnswer, ValueSource};
+use crate::protocol::{
+    CreatorContext, ExchangeSpec, GenerateSpec, IngestAnswer, SecretText, ValueSource,
+};
 use crate::state::PendingImport;
 use crate::value::SecretValue;
 use rtk_proto::{
@@ -104,20 +106,7 @@ impl Custodian {
         if request.origin != IngestOrigin::Generate {
             return IngestAnswer::Refused(Outcome::PolicyDenied);
         }
-        let kind_matches = match spec {
-            GenerateSpec::Ed25519SigningKey => matches!(
-                request.kind,
-                rtk_types::SecretKind::SigningKey | rtk_types::SecretKind::SshKey
-            ),
-            GenerateSpec::MacKey => request.kind == rtk_types::SecretKind::MacKey,
-            GenerateSpec::Token { .. } => matches!(
-                request.kind,
-                rtk_types::SecretKind::Token
-                    | rtk_types::SecretKind::Password
-                    | rtk_types::SecretKind::Opaque
-            ),
-        };
-        if !kind_matches {
+        if !spec.creates(request.kind) {
             return IngestAnswer::Refused(Outcome::PolicyDenied);
         }
         let (value, entropy, public) = match spec {
@@ -218,6 +207,11 @@ impl Custodian {
                         }
                     }
                 }
+                // Only a retry under a bound key answers without its code; a first redemption
+                // needs one.
+                if spec.code.expose().is_empty() {
+                    return Err(Error::malformed("an exchange needs its authorization code"));
+                }
                 txn.put_attempt(
                     spec.ext_key.0,
                     crate::state::AttemptBinding {
@@ -241,7 +235,11 @@ impl Custodian {
         }
         rtk_env::failpoint!("custodian.exchange.after_bind")?;
         let issued = self
-            .redeem_code(&spec, &spec.code, spec.code_verifier.as_deref())
+            .redeem_code(
+                &spec,
+                spec.code.expose(),
+                spec.code_verifier.as_ref().map(SecretText::expose),
+            )
             .await;
         let (value, expires_in, issuer_scope) = match issued {
             Ok(v) => v,
@@ -264,8 +262,12 @@ impl Custodian {
         let twin = match &spec.twin {
             Some(twin) => Some((
                 twin.request.clone(),
-                self.redeem_code(&spec, &twin.code, twin.code_verifier.as_deref())
-                    .await?,
+                self.redeem_code(
+                    &spec,
+                    twin.code.expose(),
+                    twin.code_verifier.as_ref().map(SecretText::expose),
+                )
+                .await?,
             )),
             None => None,
         };

@@ -16,7 +16,7 @@ fn creation_frame_must_match_creator_ledger_and_canonical_row() {
     let event = plan
         .disclosure_event(attempt(232), &effect_key(), &signer())
         .unwrap();
-    let ledger = ledger_from_event(event.clone());
+    let ledger = ledger_from_event(event.clone(), Some(plan.declaration().link));
     let frame = NewLink::new(
         plan.activate(&ledger, &effect_key(), NOW).unwrap(),
         None,
@@ -26,6 +26,11 @@ fn creation_frame_must_match_creator_ledger_and_canonical_row() {
     .into_request(vec![1], event.clone(), &signer())
     .unwrap();
     CreateRequest::verify(frame.clone(), &certificate(), &ledger, NOW).unwrap();
+
+    for other in [None, Some(id(231))] {
+        let unrelated = ledger_from_event(event.clone(), other);
+        assert!(CreateRequest::verify(frame.clone(), &certificate(), &unrelated, NOW).is_err());
+    }
 
     for cert in [
         rtk_proto::DeviceCertificate {
@@ -88,7 +93,7 @@ fn broker_refuses_dropbox_creation_without_the_holder_factor() {
     let event = plan
         .disclosure_event(attempt(240), &effect_key(), &signer())
         .unwrap();
-    let ledger = ledger_from_event(event.clone());
+    let ledger = ledger_from_event(event.clone(), Some(plan.declaration().link));
     let fragment =
         urls::Fragment::generate(rtk_net::Origin::parse("https://broker.example").unwrap());
     let descriptor = dropbox::seal_box(
@@ -197,5 +202,89 @@ fn configured_link_lifetimes_preserve_explicit_expiry_burn_caps_and_level_maxima
         Outcome::BoundViolated {
             parameter: Param::LinkL3Lifetime
         }
+    );
+}
+
+fn handle_spec(n: u8) -> CreateSpec {
+    let mut spec = spec(n, LinkLevel::L0, LinkVerb::View);
+    spec.ledger = handle_ledger(spec.id);
+    spec
+}
+
+fn handle_request(spec: CreateSpec) -> rtk_proto::Signed<rtk_links::wire::CreateHandle> {
+    let plan = prepare(spec, &authority(), NOW, &registry()).unwrap();
+    NewLink::new(plan.activate_handle().unwrap(), None, None)
+        .unwrap()
+        .into_handle_request(vec![1], &signer())
+        .unwrap()
+}
+
+#[test]
+fn an_l0_handle_is_accepted_only_for_its_creator_device_ledger_and_canonical_row() {
+    use rtk_links::wire::CreateHandle;
+    let frame = handle_request(handle_spec(250));
+    CreateHandle::verify(frame.clone(), &certificate(), NOW).unwrap();
+
+    // Another principal or another device cannot present the creator's frame.
+    for cert in [
+        rtk_proto::DeviceCertificate {
+            principal: PrincipalId::from_bytes([77; 16]),
+            ..certificate()
+        },
+        rtk_proto::DeviceCertificate {
+            device: DeviceId::from_bytes([77; 16]),
+            ..certificate()
+        },
+    ] {
+        assert!(CreateHandle::verify(frame.clone(), &cert, NOW).is_err());
+    }
+
+    // A signed record that is not the canonical fresh row cannot be imported.
+    let resign = |edit: &dyn Fn(&mut serde_json::Value)| {
+        let mut value = serde_json::to_value(&frame.statement).unwrap();
+        edit(&mut value);
+        let statement: CreateHandle = serde_json::from_value(value).unwrap();
+        Signed::sign(statement, &signer()).unwrap()
+    };
+    let mutated = resign(&|v| v["record"]["redemptions"] = 1.into());
+    assert!(CreateHandle::verify(mutated, &certificate(), NOW).is_err());
+
+    // The ledger must be the one the link names, so one ledger can never carry two links.
+    let foreign = resign(&|v| {
+        v["record"]["declaration"]["ledger"] =
+            serde_json::to_value(rtk_proto::LedgerId::from_bytes([9; 16])).unwrap()
+    });
+    assert!(CreateHandle::verify(foreign, &certificate(), NOW).is_err());
+
+    // An empty sealed declaration is nothing to publish into the room.
+    let empty = resign(&|v| v["sealed_declaration"] = serde_json::json!([]));
+    assert!(CreateHandle::verify(empty, &certificate(), NOW).is_err());
+
+    // A handle past its expiry is refused.
+    let late = NOW.saturating_add(DurationMs::from_days(400));
+    assert!(CreateHandle::verify(frame, &certificate(), late).is_err());
+}
+
+#[test]
+fn the_handle_path_never_activates_a_link_that_carries_content_or_authority() {
+    // L1/L2 links disclose content, so they need the journaled disclosure; the ledgerless
+    // activation refuses them and any L0 link that does not hold an admission key.
+    for level in [LinkLevel::L1, LinkLevel::L2] {
+        let mut spec = spec(251, level, LinkVerb::View);
+        spec.ledger = handle_ledger(spec.id);
+        let plan = prepare(spec, &authority(), NOW, &registry()).unwrap();
+        assert!(plan.activate_handle().is_err());
+    }
+    let mut keyless = handle_spec(252);
+    keyless.admission_key = None;
+    if let Ok(plan) = prepare(keyless, &authority(), NOW, &registry()) {
+        assert!(plan.activate_handle().is_err());
+    }
+    let mut foreign = spec(253, LinkLevel::L0, LinkVerb::View);
+    foreign.ledger = rtk_proto::LedgerId::from_bytes([9; 16]);
+    let plan = prepare(foreign, &authority(), NOW, &registry()).unwrap();
+    assert!(
+        plan.activate_handle().is_err(),
+        "a handle whose ledger is not its own name is refused"
     );
 }

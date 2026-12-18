@@ -543,7 +543,16 @@ fn dispatch_consent(
         space_confidentiality: Some(record.policy.policy.confidentiality),
         ..Default::default()
     };
-    let (manifest, policy) = crate::ops::consent_config(ctx.tx)?;
+    let (manifest, mut policy) = crate::ops::consent_config(ctx.tx)?;
+    // Creating a link is the creator's own act on its own endpoint, which is also the executor:
+    // the operator's allow-list for dispatch (§12.9) includes it, while a published rule of the
+    // principal's own that denies it still does.
+    if sender == ctx.principal()? && crate::links::is_creation(op) {
+        policy
+            .get_or_insert_with(Default::default)
+            .operation_allow_list
+            .insert(op.to_owned());
+    }
     Ok(rtk_policy::evaluate_private_consent(
         ctx.now,
         manifest.as_ref(),
@@ -1289,12 +1298,20 @@ fn follow_chain(
     crate::chain::append(ctx, annotation.statement.seq, header)
 }
 
-/// A bundle item's freshness decides how its inbox entry is held (§5.1).
+impl crate::dispatch::InboxState {
+    /// A bundle item's freshness decides how its inbox entry is held (§5.1).
+    pub fn bundle_hold(freshness: Option<&Outcome>) -> Option<Self> {
+        match freshness {
+            Some(Outcome::BundleStale) => Some(Self::HistoryOnly),
+            Some(Outcome::OfflineStale) => Some(Self::Held(Outcome::OfflineStale)),
+            _ => None,
+        }
+    }
+}
+
 fn hold_as(ctx: &Ctx<'_>, message: MessageRef, freshness: Option<&Outcome>) -> Result<()> {
-    let state = match freshness {
-        Some(Outcome::BundleStale) => crate::dispatch::InboxState::HistoryOnly,
-        Some(Outcome::OfflineStale) => crate::dispatch::InboxState::Held(Outcome::OfflineStale),
-        _ => return Ok(()),
+    let Some(state) = crate::dispatch::InboxState::bundle_hold(freshness) else {
+        return Ok(());
     };
     if let Some(mut entry) = crate::dispatch::inbox_entry(ctx.tx, message)? {
         entry.state = state;

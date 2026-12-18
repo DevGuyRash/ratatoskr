@@ -311,3 +311,63 @@ fn completion_checks_actual_minted_expiry_against_intent_start() {
         book.complete(id, vec![handle(1)], &[], now()).unwrap();
     }
 }
+
+/// AF5 detections join the permanent quarantine book (§7.11 closure semantics 4): the lineage
+/// shows authority possibly live until every detected item is confirmed revoked; an item the
+/// book already holds, from a detection or an issuance closure, is not quarantined again.
+#[test]
+fn af5_detections_stay_quarantined_until_each_item_is_confirmed_revoked() {
+    let mut book = IssuanceBook::default();
+    start(&mut book, 1);
+    let lineage = LineageId::from_bytes([77; 16]);
+    let detection = |n: u8| Intent {
+        instance: IssuanceId([100 + n; 16]),
+        issuer: "https://issuer.test".into(),
+        idempotency_key: None,
+        lineage,
+    };
+    let items = BTreeSet::from([AuthorityHandleId([1; 32]), AuthorityHandleId([2; 32])]);
+    assert!(!book.authority_possibly_live(lineage, now()));
+    let quarantined = book
+        .quarantine_detected(
+            detection(1),
+            BTreeSet::from(["api-key".to_owned()]),
+            &items,
+            [7; 32],
+            now(),
+        )
+        .unwrap();
+    assert_eq!(quarantined, items);
+    assert!(book.authority_possibly_live(lineage, now()));
+    assert!(book.targets_closure(AuthorityHandleId([1; 32])));
+    // The same items listed again, with one new one: only the new one is quarantined.
+    let again = BTreeSet::from([AuthorityHandleId([2; 32]), AuthorityHandleId([3; 32])]);
+    assert_eq!(
+        book.quarantine_detected(detection(2), BTreeSet::new(), &again, [7; 32], now())
+            .unwrap(),
+        BTreeSet::from([AuthorityHandleId([3; 32])])
+    );
+    // Nothing new: no record, and no clash with a record's identifier.
+    assert!(
+        book.quarantine_detected(detection(2), BTreeSet::new(), &items, [7; 32], now())
+            .unwrap()
+            .is_empty()
+    );
+    for (index, item) in [1u8, 2, 3].into_iter().enumerate() {
+        assert!(book.authority_possibly_live(lineage, now()), "item {index}");
+        book.confirm_revoked(AuthorityHandleId([item; 32]), true)
+            .unwrap();
+    }
+    assert!(!book.authority_possibly_live(lineage, now()));
+    // A detection record's identifier is never reused.
+    assert!(
+        book.quarantine_detected(
+            detection(1),
+            BTreeSet::new(),
+            &BTreeSet::from([AuthorityHandleId([4; 32])]),
+            [7; 32],
+            now()
+        )
+        .is_err()
+    );
+}

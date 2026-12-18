@@ -52,8 +52,15 @@ pub fn list(
     manifest: &ConsentManifest,
     history: &[ConsentManifest],
     now: Timestamp,
-) -> Vec<StandingAllowance> {
-    manifest
+) -> Result<Vec<StandingAllowance>, crate::Error> {
+    let mut next_version = manifest.version;
+    for previous in history.iter().rev() {
+        if previous.principal != manifest.principal || previous.version >= next_version {
+            return Err(crate::Error(Outcome::Malformed));
+        }
+        next_version = previous.version;
+    }
+    Ok(manifest
         .rules
         .iter()
         .filter(|rule| {
@@ -77,7 +84,7 @@ pub fn list(
                     > rtk_types::DurationMs::from_days(30),
             }
         })
-        .collect()
+        .collect())
 }
 
 /// Calls exactly the public policy evaluator, including published defaults and `Unknown`.

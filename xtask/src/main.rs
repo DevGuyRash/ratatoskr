@@ -137,7 +137,7 @@ fn ci() -> Step {
     supply::vet(&supply::cargo_path(), &workspace::root())?;
     supply::vendor(&workspace::root())?;
     check_inventory()?;
-    cargo(&[
+    let deny = cargo(&[
         "deny",
         "--locked",
         "check",
@@ -145,7 +145,7 @@ fn ci() -> Step {
         "bans",
         "advisories",
         "sources",
-    ])?;
+    ]);
     cargo(&[
         "clippy",
         "--locked",
@@ -169,7 +169,12 @@ fn ci() -> Step {
         ])?;
     }
     check_minimal()?;
-    let binaries = check_auditable()?;
+    // Tests still diagnose regressions on a blocked dependency graph. Never build
+    // release artifacts after a deny failure or sign evidence for an unaudited build.
+    let binaries = deny.and_then(|()| check_auditable());
+    if let Err(reason) = &binaries {
+        eprintln!("xtask ci: release blocked ({reason}), continuing with tests");
+    }
     let results = fresh_results_dir()?;
     let configuration = format!(
         "release;all-features;{}-{}",
@@ -193,6 +198,10 @@ fn ci() -> Step {
     }
     // Only the capability-bound cases actually run can contribute implementation evidence.
     // Publish backend gaps even after failed tests, preserving the primary test error.
+    let binaries = binaries.map_err(|reason| match &test_result {
+        Ok(()) => reason,
+        Err(tests) => format!("{reason}\n{tests}"),
+    })?;
     evidence::publish_builds(&binaries, &configuration, &results, test_result)?;
     let unproven = results::unproven(&results)?;
     if unproven.is_empty() {

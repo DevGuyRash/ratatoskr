@@ -42,6 +42,7 @@ pub trait BlobTransport: Send + Sync {
 /// Uploaded attachment ready for exactly one space. Its key cannot be logged or serialized;
 /// moving it into `Compose.attachments` puts the key only in the sealed message body.
 pub struct PreparedAttachment {
+    pub(crate) source: Option<MessageRef>,
     pub(crate) space: SpaceId,
     pub(crate) attachment: Attachment,
 }
@@ -69,6 +70,17 @@ impl AttachmentInfo {
         }
     }
 }
+fn validate_metadata(name: &str, media_type: &str) -> Result<()> {
+    if name.len() > 255
+        || media_type.len() > 255
+        || name.chars().any(char::is_control)
+        || media_type.chars().any(char::is_control)
+    {
+        return Err(Outcome::Malformed.into());
+    }
+    Ok(())
+}
+
 fn io_error(_: std::io::Error) -> SdkError {
     Outcome::TargetUnavailable.into()
 }
@@ -304,20 +316,14 @@ impl Endpoint {
         max_bytes: u64,
         blobs: &B,
     ) -> Result<PreparedAttachment> {
-        if name.len() > 255
-            || media_type.len() > 255
-            || name.chars().any(char::is_control)
-            || media_type.chars().any(char::is_control)
-        {
-            return Err(Outcome::Malformed.into());
-        }
+        validate_metadata(&name, &media_type)?;
         let sealer = self
             .run(move |ctx| {
                 crate::space::require_sendable(&crate::space::load(ctx.tx, space)?)?;
                 Ok(AttachmentSealer::new(&mut *ctx.rng))
             })
             .await?;
-        let (mut file, attachment, chunks) = self
+        let (file, attachment, chunks) = self
             .pool
             .submit(move || -> Result<_> {
                 let mut sealer = sealer;
@@ -363,6 +369,29 @@ impl Endpoint {
                 }
             })?
             .await??;
+        self.upload(
+            space,
+            attachment.sealed.ciphertext_hash,
+            file,
+            chunks,
+            blobs,
+        )
+        .await?;
+        Ok(PreparedAttachment {
+            space,
+            attachment,
+            source: None,
+        })
+    }
+
+    async fn upload<B: BlobTransport>(
+        &self,
+        space: SpaceId,
+        hash: [u8; 32],
+        mut file: std::fs::File,
+        chunks: u32,
+        blobs: &B,
+    ) -> Result<()> {
         for index in 0..chunks {
             let (returned, bytes) = self
                 .pool
@@ -374,14 +403,130 @@ impl Endpoint {
                 })?
                 .await??;
             file = returned;
-            blobs
-                .put(space, attachment.sealed.ciphertext_hash, index, bytes)
-                .await?;
+            blobs.put(space, hash, index, bytes).await?;
         }
-        blobs
-            .seal(space, attachment.sealed.ciphertext_hash, chunks)
+        blobs.seal(space, hash, chunks).await?;
+        Ok(())
+    }
+
+    /// Copy a stored attachment into a new message of the same space (§7.9): the original's
+    /// complete STREAM is authenticated chunk by chunk while it is resealed under a fresh key, so
+    /// the copy shares no key or ciphertext with its source and burns independently of it. Only
+    /// one plaintext chunk is resident. The prepared copy carries its source into the new
+    /// message's lineage, inheriting burn and retention classes (§6.6, §8.8). Copying into another
+    /// space is a managed derivative and goes through a cross-post, never this path.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn copy_stored_attachment<B: BlobTransport>(
+        &self,
+        source: MessageRef,
+        index: usize,
+        destination: SpaceId,
+        name: String,
+        media_type: String,
+        max_bytes: u64,
+        blobs: &B,
+    ) -> Result<PreparedAttachment> {
+        validate_metadata(&name, &media_type)?;
+        if source.space != destination {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let (original, once, sealer) = self
+            .run_changed(move |ctx| {
+                let (original, once) = match attachment(ctx, source, index)? {
+                    Ok(original) => original,
+                    Err(outcome) => return Ok(Err(outcome)),
+                };
+                if original.size > max_bytes {
+                    return Ok(Err(Outcome::Overloaded));
+                }
+                // An in-space copy is a quote of the attachment: the author's quote policy and
+                // any published narrowing apply (§6.7, §12.9).
+                let held = crate::receive::held(ctx.tx, source)?;
+                let body = crate::receive::held_body(ctx.tx, &held)?;
+                crate::derivation::quote_consent(ctx, source, held.sender, &body)?;
+                crate::space::require_sendable(&crate::space::load(ctx.tx, destination)?)?;
+                Ok(Ok((original, once, AttachmentSealer::new(&mut *ctx.rng))))
+            })
+            .await?
+            .map_err(SdkError::Outcome)?;
+        if once {
+            self.dispatch_part(
+                source,
+                u64::try_from(index)
+                    .ok()
+                    .and_then(|index| index.checked_add(1))
+                    .ok_or(SdkError::Outcome(Outcome::Malformed))?,
+            )
             .await?;
-        Ok(PreparedAttachment { space, attachment })
+        }
+        let hash = original.sealed.ciphertext_hash;
+        let size = original.size;
+        let chunks = u32::try_from(size.max(1).div_ceil(CHUNK_SIZE as u64))
+            .map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
+        let mut opener = AttachmentOpener::new(&original.sealed.key, hash);
+        let mut sealer = sealer;
+        let mut file = self
+            .pool
+            .submit(|| tempfile::tempfile().map_err(io_error))?
+            .await??;
+        let mut sealed = None;
+        for chunk in 0..chunks {
+            let ciphertext = blobs.get(source.space, hash, chunk).await?;
+            let last = chunk + 1 == chunks;
+            let expected = if last {
+                (size - u64::from(chunk) * CHUNK_SIZE as u64) as usize + 16
+            } else {
+                SEALED_CHUNK_SIZE
+            };
+            if ciphertext.len() != expected {
+                return Err(Outcome::HeaderMismatch.into());
+            }
+            if last {
+                let (returned, value) = self
+                    .pool
+                    .submit(move || -> Result<_> {
+                        let plain = Zeroizing::new(opener.open_final(&ciphertext)?);
+                        let (bytes, value) = sealer.seal_final(&plain)?;
+                        file.write_all(&bytes).map_err(io_error)?;
+                        file.seek(SeekFrom::Start(0)).map_err(io_error)?;
+                        Ok((file, value))
+                    })?
+                    .await??;
+                file = returned;
+                sealed = Some(value);
+                break;
+            }
+            let (returned, next_opener, next_sealer) = self
+                .pool
+                .submit(move || -> Result<_> {
+                    let plain = Zeroizing::new(opener.open_chunk(&ciphertext)?);
+                    file.write_all(&sealer.seal_chunk(&plain)?)
+                        .map_err(io_error)?;
+                    Ok((file, opener, sealer))
+                })?
+                .await??;
+            file = returned;
+            opener = next_opener;
+            sealer = next_sealer;
+        }
+        let sealed = sealed.ok_or(SdkError::Outcome(Outcome::HeaderMismatch))?;
+        // The source authenticated completely; it must still be readable before the copy is
+        // uploaded where other members can fetch it.
+        self.run_changed(move |ctx| read_gate(ctx, source))
+            .await?
+            .map_err(SdkError::Outcome)?;
+        self.upload(destination, sealed.ciphertext_hash, file, chunks, blobs)
+            .await?;
+        Ok(PreparedAttachment {
+            source: Some(source),
+            space: destination,
+            attachment: Attachment {
+                sealed,
+                size,
+                name,
+                media_type,
+            },
+        })
     }
 
     /// Retrieve and authenticate an attachment. No plaintext is returned until the final
@@ -515,6 +660,7 @@ pub(crate) fn global_burn(
 pub(crate) fn copy_prepared(value: &PreparedAttachment) -> PreparedAttachment {
     let a = &value.attachment;
     PreparedAttachment {
+        source: value.source,
         space: value.space,
         attachment: Attachment {
             name: a.name.clone(),

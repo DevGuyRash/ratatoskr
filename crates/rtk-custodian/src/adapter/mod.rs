@@ -9,6 +9,8 @@
 //! agent-chosen bytes exists anywhere (Appendix F).
 #[cfg(feature = "adapter-aws")]
 pub mod aws;
+#[cfg(feature = "adapter-ci")]
+pub(crate) mod ci;
 #[cfg(feature = "adapter-cloud")]
 pub mod cloud;
 #[cfg(feature = "adapter-git")]
@@ -26,6 +28,8 @@ pub mod platform;
 pub mod postgres;
 pub(crate) mod registry;
 pub mod schema;
+#[cfg(feature = "adapter-http")]
+pub mod shlink;
 #[cfg(feature = "adapter-ssh")]
 pub mod ssh;
 
@@ -41,9 +45,9 @@ use rtk_types::{PrincipalId, Timestamp};
 
 pub use registry::{AdapterEvidence, AdapterStatus, QUEUE, built, review_identity};
 pub use schema::{
-    AdapterKind, AdapterManifest, Charset, CredentialPlacement, FieldRuleSpec, FieldSpec,
-    FieldType, HttpOperation, OperationManifest, ParamMap, ParamSpec, ParamType, PredicateSpec,
-    ProjectedValue, Projection, ReviewState,
+    AdapterKind, AdapterManifest, AuthorityListing, Charset, CredentialPlacement, FieldRuleSpec,
+    FieldSpec, FieldType, HttpOperation, OperationManifest, ParamMap, ParamSpec, ParamType,
+    PredicateSpec, ProjectedValue, Projection, ReviewState,
 };
 
 /// What an adapter plans from: the operation, its typed parameters and document, and the

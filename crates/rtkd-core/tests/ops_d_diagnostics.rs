@@ -378,7 +378,7 @@ async fn link_and_revocation_explanations_read_the_brokers_own_lifecycle_records
         uses: None,
         sources: vec![],
         gateway: None,
-        shortener: None,
+        shortener: Some("https://short.example".into()),
         approve_on_redeem: false,
         join_target: None,
         guest_threads: Default::default(),
@@ -466,6 +466,10 @@ async fn link_and_revocation_explanations_read_the_brokers_own_lifecycle_records
             clock.now(),
             None,
         )
+        .unwrap()
+        .for_exported_object(rtk_labels::ledger::ExportedObjectId::Link(
+            plan.declaration().link,
+        ))
         .unwrap();
     let id = ledger
         .apply(
@@ -524,6 +528,14 @@ async fn link_and_revocation_explanations_read_the_brokers_own_lifecycle_records
     assert_eq!(registration.fetches, 0);
     assert_eq!(registration.redemptions, 0);
     assert!(!registration.revoked);
+    // The shortener operator is named in the link's disclosure (§13.7).
+    assert!(
+        registration
+            .declaration
+            .contains("shortener https://short.example sees click metadata."),
+        "{}",
+        registration.declaration
+    );
     assert!(result.mermaid.is_some());
 
     let outsider = Api::start(fixture.dirs[2].path(), fixture.members[2].clone()).await;

@@ -318,13 +318,14 @@ proptest! {
     }
 
     #[test]
-    fn signed_manifest_mutations_never_panic_or_verify(index in 0usize..65_536, change in 1u8..=255) {
+    fn signed_manifest_mutations_never_panic_or_verify(index in any::<prop::sample::Index>(), change in 1u8..=255) {
         let mut rng = SeededRng::from_u64(503);
         let key = SigningKey::generate(&mut rng, KeyClass::ReleaseSigner);
-        let mut manifest = EvidenceManifest::new([1; 32], "sqlite");
+        let record = artifact("sqlite", "runtime", cap(), EvidenceKind::RuntimeFaultInjectionAndTrace, RunOutcome::Passed);
+        let mut manifest = EvidenceManifest::from_results([1; 32], "sqlite", vec![record]).unwrap();
         sign(&mut manifest, &key);
         let mut bytes = rtk_codec::to_vec(&manifest).unwrap();
-        let index = index % bytes.len();
+        let index = index.index(bytes.len());
         bytes[index] ^= change;
         let accepted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             rtk_codec::from_slice::<EvidenceManifest>(&bytes)

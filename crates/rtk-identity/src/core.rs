@@ -181,7 +181,7 @@ pub struct DeviceSet {
     recovery_key: Option<VerifyingKey>,
     initial_recovery_key: Option<VerifyingKey>,
     org_enrollment_key: Option<VerifyingKey>,
-    org_enrollment_org: Option<OrgId>,
+    enrollment_org: Option<OrgId>,
     org_enrollment_expiry: Option<Timestamp>,
     principal_kind: Option<PrincipalKind>,
     /// The position of the principal's identity journal that holds each key rotation and
@@ -226,9 +226,7 @@ impl From<Timestamp> for JournalPoint {
 }
 
 impl DeviceSet {
-    /// Starts a set from the first device certificate.  The initial certificate is still
-    /// verified under its declared admitting key; for a human, callers must provide a device or
-    /// recovery signer, while an org-managed agent may use the identity-authority key.
+    /// Starts a set from a self-admitted first device (§4.1).
     pub fn from_initial(
         signed: Signed<DeviceCertificate>,
         signer: &VerifyingKey,
@@ -236,29 +234,75 @@ impl DeviceSet {
     ) -> Result<Self, IdentityError> {
         let certificate = signed
             .verify(signer)
-            .map_err(|_| IdentityError::SignatureInvalid)?
-            .clone();
+            .map_err(|_| IdentityError::SignatureInvalid)?;
         if !matches!(certificate.admitted_by, Admitter::Device(device)
             if device == certificate.device && certificate.device_key == *signer)
         {
             return Err(IdentityError::PolicyDenied);
         }
-        let principal = certificate.principal;
+        Self::first(signed, recovery_key, None)
+    }
+
+    /// The authority attests to the external approver's key. Only the new agent's
+    /// device enters the set. The approver acquires no authority over later additions.
+    pub fn from_sponsored(
+        signed: Signed<DeviceCertificate>,
+        admission: &Signed<rtk_proto::SponsoredAdmission>,
+        authority: &crate::org::IdentityAuthorityKeyCertificate,
+        root: &crate::org::OrgRoot,
+        now: Timestamp,
+        kind: PrincipalKind,
+        recovery_key: Option<VerifyingKey>,
+    ) -> Result<Self, IdentityError> {
+        // The approval is historical. The caller verifies the live principal
+        // credential independently, including its current expiration and standing.
+        authority.verify(root, admission.statement.confirmed_at)?;
+        let proof = admission
+            .verify(&authority.key)
+            .map_err(|_| IdentityError::SignatureInvalid)?;
+        let cert = &signed.statement;
+        if !matches!(kind, PrincipalKind::Agent | PrincipalKind::Service)
+            || !matches!(cert.admitted_by, Admitter::Device(id) if id != cert.device)
+            || cert.issued_at > proof.confirmed_at
+            || proof.confirmed_at > now
+            || proof.signer == cert.device_key
+        {
+            return Err(IdentityError::NotAdmitted);
+        }
+        let expected = rtk_proto::SponsoredAdmission::new(
+            root.org(),
+            kind,
+            proof.signer,
+            proof.confirmed_at,
+            &signed,
+        )
+        .map_err(|_| IdentityError::SignatureInvalid)?;
+        if proof != &expected {
+            return Err(IdentityError::NotAdmitted);
+        }
+        let mut set = Self::first(signed, recovery_key, Some(kind))?;
+        set.enrollment_org = Some(authority.org);
+        Ok(set)
+    }
+
+    fn first(
+        signed: Signed<DeviceCertificate>,
+        recovery_key: Option<VerifyingKey>,
+        principal_kind: Option<PrincipalKind>,
+    ) -> Result<Self, IdentityError> {
         let mut set = DeviceSet {
-            principal,
+            principal: signed.statement.principal,
             entries: Vec::new(),
             devices: BTreeMap::new(),
             recovery_key,
             initial_recovery_key: recovery_key,
             org_enrollment_key: None,
-            org_enrollment_org: None,
+            enrollment_org: None,
             org_enrollment_expiry: None,
-            principal_kind: None,
+            principal_kind,
             sequenced: None,
         };
-        if matches!(certificate.admitted_by, Admitter::OrgEnrollment(_)) {
-            return Err(IdentityError::PolicyDenied);
-        }
+        let certificate = signed.statement.clone();
         set.append_certificate(signed, certificate)?;
         Ok(set)
     }
@@ -282,25 +326,14 @@ impl DeviceSet {
         authority_key.verify(root, now)?;
         let certificate = signed
             .verify(&authority_key.key)
-            .map_err(|_| IdentityError::SignatureInvalid)?
-            .clone();
+            .map_err(|_| IdentityError::SignatureInvalid)?;
         if certificate.admitted_by != Admitter::OrgEnrollment(authority_key.org) {
             return Err(IdentityError::PolicyDenied);
         }
-        let principal = certificate.principal;
-        let mut set = DeviceSet {
-            principal,
-            entries: Vec::new(),
-            devices: BTreeMap::new(),
-            recovery_key,
-            initial_recovery_key: recovery_key,
-            org_enrollment_key: Some(authority_key.key),
-            org_enrollment_org: Some(authority_key.org),
-            org_enrollment_expiry: Some(authority_key.expiry),
-            principal_kind: Some(principal_kind),
-            sequenced: None,
-        };
-        set.append_certificate(signed, certificate)?;
+        let mut set = Self::first(signed, recovery_key, Some(principal_kind))?;
+        set.org_enrollment_key = Some(authority_key.key);
+        set.enrollment_org = Some(authority_key.org);
+        set.org_enrollment_expiry = Some(authority_key.expiry);
         Ok(set)
     }
 
@@ -447,7 +480,7 @@ impl DeviceSet {
             }
             Admitter::OrgEnrollment(org) => {
                 if self.org_enrollment_key != Some(*signer)
-                    || self.org_enrollment_org != Some(org)
+                    || self.enrollment_org != Some(org)
                     || self
                         .org_enrollment_expiry
                         .is_none_or(|expiry| now >= expiry)
@@ -846,7 +879,7 @@ impl Principal {
             return Err(IdentityError::Invalid("principal/device-set mismatch"));
         }
         if devices
-            .org_enrollment_org
+            .enrollment_org
             .is_some_and(|org| org != credential.org)
         {
             return Err(IdentityError::PolicyDenied);

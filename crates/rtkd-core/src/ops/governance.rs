@@ -37,7 +37,7 @@ fn statement_matches(operation: OperationId, body: &rtk_proto::ControllerStateme
     )
 }
 
-pub async fn dispatch(
+pub(super) async fn dispatch(
     operation: OperationId,
     request: Request,
     context: Arc<DispatchContext>,
@@ -268,7 +268,8 @@ pub async fn dispatch(
                     .map_err(domain)?
             };
             let capability = endpoint
-                .endpoint()
+                .sequencer()
+                .await?
                 .issue_grant(
                     input.space,
                     input.principal,

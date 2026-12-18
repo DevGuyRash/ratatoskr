@@ -117,6 +117,12 @@ impl LineageRegistry {
         self.terminated.insert(slot);
         Ok(())
     }
+    /// A restored custodian (§7.11 "Backups") retires a handle its backup left out (a partitioned
+    /// slice, or a revoked, burned or expired secret): its envelope is never accepted here again,
+    /// so no restore re-spends a count or revives what was revoked.
+    pub fn retire_slot(&mut self, slot: SecretHandleId) {
+        self.terminated.insert(slot);
+    }
     /// Whether the handle was revoked or burned before this custodian held it.
     pub fn slot_terminated(&self, slot: SecretHandleId) -> bool {
         self.terminated.contains(&slot)
@@ -566,6 +572,12 @@ impl LineageRegistry {
             } else {
                 guarantee_available = false;
             }
+        }
+        // Appendix G displays the active lineage last, regardless of opaque version IDs.
+        if let Some(current) = self.current.get(&slot).and_then(|id| self.versions.get(id))
+            && let Some(&index) = seen.get(&current.lineage)
+        {
+            terms[index..].rotate_left(1);
         }
         Recovery {
             unevidenced_live_values: terms.len(),

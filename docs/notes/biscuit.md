@@ -1,4 +1,10 @@
-# biscuit-auth 6 for rtk-policy: verified note
+# Biscuit integration for rtk-policy
+
+The workspace now uses `biscuit-auth` 7 with all default features off. See [the dependency record](../DEPENDENCIES.md#biscuit-auth) and [the policy implementation](../../crates/rtk-policy/src/token.rs). Version 7 removed `KeyPair`. Use `PrivateKey` and the injected next key with `build_with_key_pair` and `append_third_party_with_key`. The SDK requests sealed transport bytes from the policy crate. Each claim query and the final authorization have a separate limit of 1,000 matching steps, enough to visit a full fact set. Holder discovery cannot consume the final check’s allowance.
+
+## Historical probe for version 6
+
+The following results and snippets apply to the original probe only.
 
 Scope: the rtk-policy capability-token wrapper (ARCHITECTURE §2 `rtk-policy`, §3.1 rule 5). It covers spec 02 §2.18/§6.10 (135–146), spec 10 §2.1, spec 12 §3.1, spec 06 §2.5 and 07 §2.1/§11 item 6 (use policies), and spec 11 §935 (link-ticket ceiling). Every claim below is asserted by the probe at `scratchpad/probes/biscuit/src/main.rs` (`cargo run` prints `ALL PROBES PASSED`; clippy is clean). The probe ran on rustc 1.98.1.
 

@@ -25,8 +25,9 @@
 //!   next requests can fail before the effect or lose the answer after it.
 //! - [`WebhookSink`] ([`Reply`], [`Delivery`]): an HTTPS webhook sink that records deliveries
 //!   and can fail, delay, or respond slowly.
-//! - [`canary`]: planted values and scans of captures, files and streams; diagnostics contain
-//!   only canary indices, representations and offsets.
+//! - [`canary`] scans captures, streams, files and quiescent directories. Embedded base64 at
+//!   all alignments requires at least seven input bytes. Diagnostics contain only canary indices,
+//!   representations, offsets and file paths for directory scans.
 //! - [`FakeDns`] and [`s3`]: rebinding/mixed answers and authenticated conditional object writes.
 //! - [`destinations`]: echo/extraction, reflection-declaration violations and redirectors.
 //! - [`shortener`]: shlink create/lookup/list/edit/delete, author isolation and malicious redirects.
@@ -54,8 +55,7 @@ mod sink;
 mod time;
 mod tls;
 
-pub use bin::bin_path;
-pub use bin::bin_path_with_features;
+pub use bin::{bin_path, bin_path_with_features, crash_command};
 pub use dns::FakeDns;
 pub use external::{Disposition, ExternalCounts, ExternalFake, ExternalMode, IDEMPOTENCY_KEY};
 pub use pg::{PgCluster, PgNode, Skip};
@@ -63,3 +63,16 @@ pub use port::free_port;
 pub use sink::{Delivery, Reply, WebhookSink};
 pub use time::{assert_pending, with_paused_time};
 pub use tls::{ServerCert, TestCa};
+
+/// Private per-test state for fixtures that store identity or service keys (§4.4).
+pub fn private_tempdir() -> std::io::Result<tempfile::TempDir> {
+    let dir = tempfile::tempdir()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(windows)]
+    rtk_crypto::private_fs::restrict_empty_directory(dir.path())?;
+    Ok(dir)
+}

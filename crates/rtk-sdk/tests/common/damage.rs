@@ -130,9 +130,12 @@ impl DamagedBody {
         key: Vec<u8>,
         damage: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
     ) -> Self {
-        let database = rusqlite::Connection::open(&member.db).unwrap();
+        let mut database = rusqlite::Connection::open(&member.db).unwrap();
         database.busy_timeout(Duration::from_secs(5)).unwrap();
-        let kept: Vec<u8> = database
+        let tx = database
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        let kept: Vec<u8> = tx
             .query_row(
                 "SELECT secret FROM sdk_records WHERE kind=?1 AND key=?2",
                 rusqlite::params![kind, key],
@@ -145,12 +148,14 @@ impl DamagedBody {
             Some(kept.as_slice()),
             "a body to damage"
         );
-        database
+        let changed = tx
             .execute(
                 "UPDATE sdk_records SET secret=?3 WHERE kind=?1 AND key=?2",
                 rusqlite::params![kind, key, damaged],
             )
             .unwrap();
+        assert_eq!(changed, 1, "a record to change");
+        tx.commit().unwrap();
         Self {
             database,
             kind,
@@ -190,22 +195,26 @@ impl DamagedBody {
         damage
     }
     pub fn taken_out(member: &Member, kind: &'static str, key: Vec<u8>) -> Self {
-        let database = rusqlite::Connection::open(&member.db).unwrap();
+        let mut database = rusqlite::Connection::open(&member.db).unwrap();
         database.busy_timeout(Duration::from_secs(5)).unwrap();
-        let row: (Vec<u8>, Option<Vec<u8>>) = database
+        let tx = database
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        let row: (Vec<u8>, Option<Vec<u8>>) = tx
             .query_row(
                 "SELECT value, secret FROM sdk_records WHERE kind=?1 AND key=?2",
                 rusqlite::params![kind, key],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
-        let removed = database
+        let removed = tx
             .execute(
                 "DELETE FROM sdk_records WHERE kind=?1 AND key=?2",
                 rusqlite::params![kind, key],
             )
             .unwrap();
         assert_eq!(removed, 1, "a record to take out");
+        tx.commit().unwrap();
         Self {
             database,
             kind,
@@ -256,9 +265,11 @@ impl<S: rtk_sdk::ExternalSystem> rtk_sdk::ExternalSystem for DamagedCall<'_, S> 
         op: &str,
         args: &[u8],
     ) -> rtk_sdk::CallResult {
-        let damage = (self.damage)();
+        // The endpoint may hold the SQLite writer while it waits for a runtime
+        // worker. Leave that worker available during synchronous lock waits.
+        let damage = tokio::task::block_in_place(&self.damage);
         let result = self.inner.call(permit, op, args).await;
-        damage.lift();
+        tokio::task::block_in_place(|| damage.lift());
         result
     }
     async fn lookup(&self, permit: &rtk_sdk::EffectPermit) -> rtk_sdk::LookupAnswer {

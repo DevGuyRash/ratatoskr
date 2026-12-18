@@ -271,7 +271,6 @@
     "query": ""
   },
   "dm": {
-    "from_bridged": null,
     "new": false,
     "target": {
       "kind": "id",
@@ -703,6 +702,14 @@
     "enforcement": "X0",
     "secrets": []
   },
+  "secret.forward": {
+    "message": {
+      "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "seq": 0,
+      "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
   "secret.get": {
     "handle": "secret:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
@@ -1035,5 +1042,14 @@
     "if_generation": 1,
     "policy": "BAlhZG1pc3Npb24PSG9zdEluZGVwZW5kZW50DGhvc3RfcGFydGllcwAQZWdyZXNzX2V4cGFuc2lvbgZOb3RpZnkVYXBwcm92ZWRfZGVzdGluYXRpb25zAA==",
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "reminder.set": {
+    "at": 1000,
+    "note": "stand-up"
+  },
+  "reminder.list": {
+    "cursor": null,
+    "limit": 1,
+    "space": null
   }
 }

@@ -783,12 +783,7 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool, part: u64) -> Res
             header.parent_request.unwrap_or(header.request_id),
         )?
         .and_then(|request| request.claim);
-        if group
-            || !claim.is_some_and(|claim| {
-                claim.principal == me
-                    && claim.at.saturating_add(crate::effect::CLAIM_LEASE) > ctx.now
-            })
-        {
+        if group || !claim.is_some_and(|claim| claim.principal == me && claim.expires() > ctx.now) {
             consent_ceiling = WakeLevel::None;
         }
     }
@@ -1413,7 +1408,8 @@ pub struct SealedBodyView {
 }
 
 impl SealedBodyView {
-    pub(crate) fn of(
+    /// Project authenticated local content, omitting secret envelopes and use-policy bytes.
+    pub fn of(
         body: &SealedBody,
         reply: Option<crate::ops::ReplyState>,
         reply_meta: Option<crate::ops::ReplyMeta>,

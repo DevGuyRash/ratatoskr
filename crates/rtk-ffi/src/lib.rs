@@ -222,7 +222,7 @@ pub fn prepare_enrollment_token(token: Arc<EnrollmentToken>) -> Result<u64, Outc
     handles::insert(Resource::Token(token))
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn open_bootstrapped_endpoint(path: &Path) -> Result<Endpoint, Outcome> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
@@ -236,7 +236,7 @@ fn open_bootstrapped_endpoint(path: &Path) -> Result<Endpoint, Outcome> {
     Ok(endpoint.endpoint().clone())
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn open_bootstrapped_endpoint(_path: &Path) -> Result<Endpoint, Outcome> {
     Err(Outcome::CapabilityAbsent)
 }
@@ -249,13 +249,13 @@ struct WssProvision {
     addresses: Vec<std::net::IpAddr>,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn provisioned_connector(config: WssProvision) -> Result<WssConnector, Outcome> {
     rtkd_core::endpoint::remote_connector(&config.endpoint, config.ca, config.addresses)
         .map_err(|error| error.outcome())
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn provisioned_connector(_config: WssProvision) -> Result<WssConnector, Outcome> {
     Err(Outcome::CapabilityAbsent)
 }

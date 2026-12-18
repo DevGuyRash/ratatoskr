@@ -392,10 +392,7 @@ pub(crate) fn inputs(
             independent_witnesses: marks.kt_witnesses,
         },
         release_trust_independent: crate::conformance::release_verified(ctx.tx)?,
-        member_embedded_sequencer: ctx
-            .tx
-            .get("label-member-embedded", b"current")?
-            .unwrap_or(false),
+        member_embedded_sequencer: crate::operator_labels::embedded(ctx.tx)?,
         operator,
         violated_bounds: BTreeSet::new(),
     })
@@ -706,10 +703,49 @@ pub(crate) fn ledger(
 ) -> Result<(rtk_labels::DisclosureLedger, LabelHistory)> {
     let mut history = history(tx, space)?;
     let mut ledger = rtk_labels::DisclosureLedger::new(space);
-    for (index, event) in events(tx, space)?.into_iter().enumerate() {
-        ledger
-            .replay(event, Seq(index as u64 + 1), &mut history)
-            .map_err(refused)?;
+    let events = events(tx, space)?;
+    // The links this endpoint made name the ledger entry of their disclosure and the time their
+    // serving ended; only a space with a link disclosure pays for reading them.
+    let linked = events.iter().any(|event| {
+        matches!(event, EvidenceEvent::Attempt(attempt)
+        if attempt.disclosure().is_some_and(|intent| {
+            matches!(intent.statement.path, rtk_proto::DisclosurePath::Link(_))
+        }))
+    });
+    let links = if linked {
+        crate::links::ledger_links(tx, space)?
+    } else {
+        Default::default()
+    };
+    for (index, event) in events.into_iter().enumerate() {
+        let position = Seq(index as u64 + 1);
+        let link = match &event {
+            EvidenceEvent::Attempt(attempt) => attempt
+                .disclosure()
+                .filter(|intent| {
+                    matches!(intent.statement.path, rtk_proto::DisclosurePath::Link(_))
+                })
+                .and_then(|intent| links.bindings.get(&intent.statement.ledger_id)),
+            _ => None,
+        };
+        match (event, link) {
+            (EvidenceEvent::Attempt(attempt), Some(link)) => ledger.replay_for_exported_object(
+                *attempt,
+                rtk_labels::ledger::ExportedObjectId::Link(*link),
+                position,
+                &mut history,
+            ),
+            (event, _) => ledger.replay(event, position, &mut history),
+        }
+        .map_err(refused)?;
+    }
+    for (link, at) in links.ended {
+        // A link whose disclosure this endpoint's ledger does not hold has nothing to revoke.
+        if let Err(error) =
+            ledger.revoke_exported_object(rtk_labels::ledger::ExportedObjectId::Link(link), at)
+        {
+            tracing::debug!(%link, outcome = %error.outcome(), "link revocation not applied to the ledger");
+        }
     }
     Ok((ledger, history))
 }

@@ -145,7 +145,12 @@ pub async fn enroll(state: &Path, second: &Path) -> (rtkd_core::endpoint::Public
                     .credential
                     .statement
                     .principal_id]),
-                operation_allow_list: std::collections::BTreeSet::from(["secret.use".into()]),
+                operation_allow_list: std::collections::BTreeSet::from([
+                    "secret.use".into(),
+                    "secret.create".into(),
+                    // A custody backup is journaled in each space as the user's own backup.
+                    rtk_sdk::BACKUP_OPERATION.into(),
+                ]),
                 ..Default::default()
             }),
         )

@@ -1,4 +1,5 @@
 //! Value-free identity and authority facts for the daemon's §7.11 custodian driver.
+use crate::endpoint::Ctx;
 use crate::{Endpoint, Result, SdkError};
 use rtk_broker::endpoint_feeds::FeedCursor;
 use rtk_crypto::VerifyingKey;
@@ -33,11 +34,11 @@ fn approvals_satisfied(right: &str) -> bool {
     let Ok(right) = rtk_policy::Right::new(right) else {
         return false;
     };
-    rtk_policy::OperationRegistry::core()
-        .descriptors()
-        .all(|operation| {
-            !operation.required_rights.contains(&right) || !operation.approval_required
-        })
+    static CORE: std::sync::LazyLock<rtk_policy::OperationRegistry> =
+        std::sync::LazyLock::new(rtk_policy::OperationRegistry::core);
+    CORE.descriptors().all(|operation| {
+        !operation.required_rights.contains(&right) || !operation.approval_required
+    })
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -105,6 +106,41 @@ impl crate::BrokerClient {
     }
 }
 
+fn revoked(tx: &crate::store::Tx<'_>, handle: rtk_types::SecretHandleId) -> Result<bool> {
+    Ok(tx
+        .get::<bool>("native-secret-revoked", handle.as_bytes())?
+        .unwrap_or(false))
+}
+
+/// The gate facts for `right` in `space`, read in the caller's transaction: the endpoint's
+/// current authenticated rights, feed freshness, restore and andon gates.
+pub(crate) fn gate_state(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    right: &str,
+) -> Result<SecretGateState> {
+    crate::recovery_evidence::require_ready(ctx)?;
+    let marks = crate::facts::fresh_authority_marks(ctx.tx, ctx.now)?;
+    let identity = ctx.identity()?;
+    let principal = identity.certificate.statement.principal;
+    let record = crate::space::load(ctx.tx, space)?;
+    let authority_allowed = record.policy.holds(principal, right);
+    let andon_clear = !crate::andon::in_force(ctx.tx, space, principal)?.engaged();
+    let authority_allowed = authority_allowed
+        && crate::receive::verdict(crate::identity_journal::require_right(ctx, right))?.is_ok();
+    let (_, revocation_as_of) = marks
+        .revocation
+        .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+    Ok(SecretGateState {
+        caller_is_agent: identity.credential.statement.kind == rtk_proto::PrincipalKind::Agent,
+        revoked: marks.revoked.into_iter().collect(),
+        revocation_as_of,
+        authority_allowed,
+        andon_clear,
+        approvals_satisfied: approvals_satisfied(right),
+    })
+}
+
 impl Endpoint {
     /// Authenticated public identity facts for this principal, including the recovery binding
     /// and device-set chain that a second enrolled confirming device must preserve.
@@ -124,29 +160,23 @@ impl Endpoint {
         space: SpaceId,
         right: String,
     ) -> Result<SecretGateState> {
+        self.run(move |ctx| gate_state(ctx, space, &right)).await
+    }
+
+    /// Read the handle and gate facts in one transaction for a single mounted use.
+    /// The custodian still verifies the request and enforces the creator's policy.
+    pub async fn secret_use_state(
+        &self,
+        space: SpaceId,
+        handle: rtk_types::SecretHandleId,
+    ) -> Result<SecretGateState> {
         self.run(move |ctx| {
-            crate::recovery_evidence::require_ready(ctx)?;
-            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
-            let principal = ctx.principal()?;
-            let record = crate::space::load(ctx.tx, space)?;
-            let authority_allowed = record.policy.holds(principal, &right);
-            let andon_clear = !crate::andon::in_force(ctx.tx, space, principal)?.engaged();
-            let authority_allowed = authority_allowed
-                && crate::receive::verdict(crate::identity_journal::require_right(ctx, &right))?
-                    .is_ok();
-            let marks = crate::facts::marks(ctx.tx)?;
-            let (_, revocation_as_of) = marks
-                .revocation
-                .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
-            Ok(SecretGateState {
-                caller_is_agent: ctx.identity()?.credential.statement.kind
-                    == rtk_proto::PrincipalKind::Agent,
-                revoked: marks.revoked.into_iter().collect(),
-                revocation_as_of,
-                authority_allowed,
-                andon_clear,
-                approvals_satisfied: approvals_satisfied(&right),
-            })
+            if revoked(ctx.tx, handle)? {
+                return Err(Outcome::SecretUseDenied { reason: None }.into());
+            }
+            let state = gate_state(ctx, space, "secret:use")?;
+            state.require()?;
+            Ok(state)
         })
         .await
     }
@@ -171,13 +201,7 @@ impl Endpoint {
     }
     /// Durable handle revocations observed in the authenticated native feed.
     pub async fn secret_is_revoked(&self, handle: rtk_types::SecretHandleId) -> Result<bool> {
-        self.run(move |ctx| {
-            Ok(ctx
-                .tx
-                .get::<bool>("native-secret-revoked", handle.as_bytes())?
-                .unwrap_or(false))
-        })
-        .await
+        self.run(move |ctx| revoked(ctx.tx, handle)).await
     }
     /// The pinned key the space sequencer signs delivery annotations with: what a custodian
     /// verifies a sequenced budget's spend-register prefix under (§6.13, §7.11).

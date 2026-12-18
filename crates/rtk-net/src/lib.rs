@@ -58,4 +58,23 @@ pub use error::{Error, ErrorKind};
 pub use http_client::{HttpRequest, HttpResponse, USER_AGENT};
 pub use tokio_tungstenite::tungstenite::Message as WebSocketMessage;
 pub use transport::{Connection, Limits, Network, SendProgress};
-pub use websocket::WebSocket;
+pub use websocket::{WEBSOCKET_READ_BUFFER_BYTES, WebSocket};
+
+/// Transient listener errors do not end an otherwise healthy service (§15.2).
+pub fn retryable_accept(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    #[cfg(unix)]
+    if let Some(code) = error.raw_os_error() {
+        use nix::errno::Errno;
+        if [Errno::EBADF, Errno::EINVAL, Errno::ENOTSOCK]
+            .iter()
+            .any(|errno| code == *errno as i32)
+        {
+            return false;
+        }
+    }
+    !matches!(
+        error.kind(),
+        ErrorKind::InvalidInput | ErrorKind::NotConnected | ErrorKind::Unsupported
+    )
+}

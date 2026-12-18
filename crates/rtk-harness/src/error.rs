@@ -51,7 +51,22 @@ macro_rules! domain_error {
     })+};
 }
 domain_error!(
+    rtk_adapters::AdapterError,
+    rtk_explain::Error,
+    rtk_custodian::Error,
+    rtk_sdk::SdkError,
+    rtk_mls::Error,
+    rtk_broker::BrokerError,
+    rtk_wasm::Error,
     rtk_delivery::DeliveryError,
+    rtk_identity::IdentityError,
+    rtk_links::Error,
+    rtk_ipc::IpcError,
+    rtk_bridges::Error,
+    rtk_net::Error,
+    rtk_webhooks::Error,
+    rtk_policy::PolicyError,
+    rtk_secrets::Error,
     rtk_proto::ProtoError,
     rtk_crypto::CryptoError,
     rtk_store::StoreError,

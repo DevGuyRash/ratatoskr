@@ -44,6 +44,9 @@ pub struct ClassReport {
     pub basis: ClassBasis,
     #[schemars(with = "Vec<Via<CapabilityId>>")]
     pub unavailable: Vec<CapabilityId>,
+    /// Platform guidance for a user installation that cannot provide S2 custody.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s2_guidance: Option<String>,
 }
 
 /// Install the signed distribution; system installation requires OS consent.
@@ -220,16 +223,20 @@ pub struct EnrollRequest {
     pub display_name: String,
     #[schemars(with = "Option<Via<OrgId>>")]
     pub org: Option<OrgId>,
-    /// One step of linking a new device over a channel that does not pass through the broker.
+    /// An enrollment step, including native device-code requests to the org broker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<EnrollLink>,
 }
 
-/// One step of an out-of-band device link (§4.3). Each artifact is shown on one device and
-/// carried to the other as a QR code or typed text, never through the broker.
+/// Headless enrollment (§4.2) or a native handoff. Device-link artifacts (§4.3)
+/// are carried out of band, never through the broker.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "step", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum EnrollLink {
+    /// Prove a fresh device key and show a short code for a human approver.
+    DeviceCode,
+    /// Retrieve a separate device's approval with the original device signing key.
+    PollDeviceCode { ticket: String },
     /// On a device of the principal: the invitation to show the new device.
     Invite,
     /// On the new device: answer the invitation with this device's key. Compare the returned
@@ -389,9 +396,19 @@ pub enum TicketPrincipal {
     Human,
 }
 
+/// Public reference to a pending headless enrollment. Polling requires the device key.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PendingDeviceCode {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    pub ticket: String,
+}
+
 /// Public enrollment proposal, device and credential; secrets stay on the ceremony channel.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct EnrollmentResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_device_code: Option<PendingDeviceCode>,
     #[schemars(with = "Option<Via<ProposalId>>")]
     pub proposal: Option<ProposalId>,
     #[schemars(with = "Via<DeviceId>")]
@@ -979,6 +996,10 @@ pub struct RunRequest {
     pub secrets: Vec<SecretMount>,
     #[schemars(with = "Via<EnforcementClass>")]
     pub enforcement: EnforcementClass,
+    /// The monetary ledger a provider adapter's calls reserve their defensible maximum
+    /// against before the call, and settle on with the provider's usage (§14.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<Rce<rtk_delivery::BudgetId>>,
 }
 
 /// A handle mounted only toward its declared adapter/origin.

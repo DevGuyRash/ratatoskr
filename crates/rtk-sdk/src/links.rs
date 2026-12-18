@@ -1,0 +1,1975 @@
+//! Ordinary links on the endpoint (PRD §13.4–13.8, §13.10, §10.3, §10.6, §25 C1).
+//!
+//! Creating a link is a typed `link:create:⟨level⟩` request in the source space, run by the
+//! [`EffectRunner`](crate::EffectRunner) like every other disclosure: the attempt record and the
+//! disclosure intent are one evidence append, acknowledged by the broker's journal before the
+//! box is sealed or anything is declared (write-before-effect, §7.10); the sealed `link-created`
+//! control is accepted into the space before the broker is asked to serve the link
+//! (declaration-before-serving, §13.8); and the broker's own creation is the effect's external
+//! call, keyed by the link ID, so a retry after any crash finds the one link or creates it.
+//!
+//! The URL's fragment (an `age` identity), a passphrase and a gateway credential are private to
+//! this endpoint's store and leave only through the caller-owned handoff that the daemon stages
+//! for its authenticated client; they never enter a serializable type, a log or a request. What
+//! the broker learns of a link is its [`Declaration`]; what members learn is the same,
+//! sealed. The creator's endpoint ends serving (a signed `link.invalidate`) when it learns of a
+//! burn of an included message, a tightening by an included author, or the loss of its own
+//! authority, and revokes on request; neither recalls what a holder already acquired (§13.6).
+use crate::endpoint::Ctx;
+use crate::{BrokerClient, Compose, Endpoint, Result, SdkError};
+use rtk_links::{
+    LinkVerb, RetrievalMode,
+    endpoint::{self as wire, activate_runner},
+    machine::{Declaration, DropReceiver, IpClass, State},
+    snapshot::{Snapshot, SnapshotAttachment, SnapshotMessage},
+};
+use rtk_proto::{Payload, Signed};
+use rtk_types::*;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use zeroize::Zeroizing;
+
+mod dropbox;
+mod open;
+mod shortener;
+
+pub use dropbox::MAX_CIPHERTEXT;
+pub(crate) use dropbox::holds_send as holds_deposit;
+pub use open::{DropBoxInfo, OpenedLink};
+pub use rtk_links::deposits::DepositTask;
+pub(crate) use shortener::register_operations;
+pub use shortener::{
+    MAX_TAG_BYTES, MAX_TAGS, SHORTEN, ShortReleased, ShortUrl, ShortenArgs, ShortenSpec, UNSHORTEN,
+    UnshortenArgs, short_share_url,
+};
+
+const RECORD: &str = "link-record";
+const IMPORTED: &str = "link-import-ledger";
+const REFERENCE: &str = "link-reference";
+const SECRET: &str = "link-credential";
+const PASSPHRASE: &str = "link-passphrase";
+const REVOCATION: &str = "link-revocation";
+const CREATE_INTENT: &str = "link-create-intent";
+const PASTE: &str = "link-paste";
+const PASTE_CONSENT: &str = "link-paste-consent";
+const WRAP_INFO: &[u8] = b"ratatoskr.sdk.link-credential/1";
+/// The most unexpired links one endpoint keeps state for.
+const MAX_LINKS: usize = 4096;
+const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// What a creator asks for.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkCreate {
+    pub space: SpaceId,
+    pub level: LinkLevel,
+    pub verb: LinkVerb,
+    pub mode: RetrievalMode,
+    pub messages: Vec<MessageRef>,
+    pub expiry: Timestamp,
+    /// The rights the link would grant its holder; the ceiling refuses any it lists (§13.5).
+    pub rights: BTreeSet<rtk_policy::Right>,
+    /// Box content is exactly the single included message's attachment bytes (§13.10).
+    pub paste: bool,
+    /// A drop box (`verb = Post`): its quota, and for a secret box the receiver the custodian
+    /// prepared (§13.5).
+    pub drop: Option<DropSpec>,
+    /// A shortener to attach once the link is live (§13.7). It is part of the declaration.
+    pub shortener: Option<ShortenSpec>,
+}
+
+/// The most deposits one drop box may take (the per-link quota of §13.5).
+pub const MAX_DROP_USES: u32 = 1000;
+
+/// How a drop box receives.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DropSpec {
+    /// Deposits the box takes before it stops serving.
+    pub uses: u32,
+    /// For a secret drop box, the receiver its custodian prepared: `secret = true`, this
+    /// principal, and the custodian's `age` recipient. A plain box gets a fresh receiver key,
+    /// which this endpoint keeps to open what is posted to it.
+    pub secret_receiver: Option<DropReceiver>,
+}
+
+/// What a creation fixes besides its input, so that the plan can be remade identically at
+/// execution.
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Extras {
+    receiver: Option<DropReceiver>,
+    admission_key: Option<rtk_crypto::X25519Public>,
+}
+
+/// Whether this endpoint builds the form asked for, and whether it is well formed. A form the
+/// PRD offers that is not built here (join and enrollment tickets, the gateway's L3) is
+/// `capability-absent`; whether a level offers a verb at all (post on L0, say) is left to the link
+/// machine's typed verdict (§13.5), so that the refusal is the policy's own.
+fn check_shape(input: &LinkCreate) -> Result<()> {
+    // A ticket is never shortened (§13.7), whether or not tickets are built here.
+    if let Some(shortener) = &input.shortener {
+        shortener.check(input.level, input.verb)?;
+    }
+    if input.level == LinkLevel::L3 || matches!(input.verb, LinkVerb::JoinGuest | LinkVerb::Enroll)
+    {
+        return Err(Outcome::CapabilityAbsent.into());
+    }
+    let plain =
+        input.messages.is_empty() && !input.paste && input.mode == RetrievalMode::Repeatable;
+    let well_formed = match input.verb {
+        LinkVerb::Post => {
+            plain
+                && input
+                    .drop
+                    .as_ref()
+                    .is_some_and(|drop| (1..=MAX_DROP_USES).contains(&drop.uses))
+        }
+        _ => input.drop.is_none() && (input.level != LinkLevel::L0 || plain),
+    };
+    if well_formed {
+        Ok(())
+    } else {
+        Err(Outcome::Malformed.into())
+    }
+}
+
+/// A link as its creator's endpoint reports it: the broker's record without any credential.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkSummary {
+    pub declaration: Declaration,
+    pub state: State,
+    pub public_url: String,
+    pub fetches: u64,
+    pub redemptions: u32,
+    pub ip_classes: BTreeMap<IpClass, u64>,
+}
+
+/// A creation that is durably planned; running it is idempotent under this identity.
+#[derive(Debug)]
+pub struct LinkPrepared {
+    pub link: LinkId,
+    pub request: RequestId,
+    pub declaration: Declaration,
+}
+
+/// A live link and, for its creator only, the private factor that opens it.
+pub struct LinkCreated {
+    pub summary: LinkSummary,
+    pub credential: Option<Zeroizing<Vec<u8>>>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Reference {
+    space: SpaceId,
+    origin: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Saved {
+    input: LinkCreate,
+    origin: String,
+    link: LinkId,
+    request: RequestId,
+    created_at: Timestamp,
+    capability: rtk_proto::CapabilityRef,
+    draft: Declaration,
+    request_outbox: Option<crate::OutboxId>,
+    control: Option<crate::OutboxId>,
+    creation: Option<Signed<rtk_links::wire::CreateRequest>>,
+    /// An L0 handle's creation, which has no attempt to journal.
+    handle: Option<Signed<rtk_links::wire::CreateHandle>>,
+    extras: Extras,
+    committed: bool,
+    /// The cause serving was ended for, once this endpoint did so, and when.
+    ended: Option<EndedBy>,
+    ended_at: Option<Timestamp>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum EndedBy {
+    Revoked,
+    Invalidated,
+}
+
+fn mapped(error: impl HasOutcome) -> SdkError {
+    error.outcome().into()
+}
+
+fn private_put(ctx: &mut Ctx<'_>, kind: &str, link: LinkId, value: &[u8]) -> Result<()> {
+    let value = crate::keys::seal_local(
+        ctx.inner.keystore.as_ref(),
+        ctx.rng,
+        WRAP_INFO,
+        link.as_bytes(),
+        value,
+    )?;
+    ctx.tx.put(kind, link.as_bytes(), &value)
+}
+
+fn private_get(ctx: &Ctx<'_>, kind: &str, link: LinkId) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    ctx.tx
+        .get::<crate::keys::SealedLocal>(kind, link.as_bytes())?
+        .map(|sealed| {
+            crate::keys::open_local(
+                ctx.inner.keystore.as_ref(),
+                &sealed,
+                WRAP_INFO,
+                link.as_bytes(),
+            )
+        })
+        .transpose()
+}
+
+fn saved(ctx: &Ctx<'_>, link: LinkId) -> Result<Saved> {
+    ctx.tx
+        .get(RECORD, link.as_bytes())?
+        .ok_or_else(|| Outcome::NotFound.into())
+}
+
+fn passphrase(bytes: Option<Zeroizing<Vec<u8>>>) -> Result<Option<rtk_crypto::Passphrase>> {
+    bytes
+        .map(|bytes| {
+            if bytes.is_empty() || bytes.len() > 4096 {
+                return Err(Outcome::Malformed.into());
+            }
+            let text =
+                std::str::from_utf8(&bytes).map_err(|_| SdkError::from(Outcome::Malformed))?;
+            Ok(rtk_crypto::Passphrase::new(text.to_owned()))
+        })
+        .transpose()
+}
+
+fn public_url(d: &Declaration, origin: &str) -> Result<String> {
+    let origin = d
+        .gateway
+        .as_ref()
+        .map_or(origin, |gateway| gateway.origin.as_str());
+    Ok(
+        rtk_links::urls::PublicLinkUrl::new(rtk_net::Origin::parse(origin)?, d.link)
+            .map_err(mapped)?
+            .as_str()
+            .into(),
+    )
+}
+
+/// The declaration without the ledger entry its attempt made, which only the attempt knows.
+fn semantic_declaration(d: &Declaration) -> Declaration {
+    let mut d = d.clone();
+    d.ledger = rtk_proto::LedgerId::from_bytes([0; 16]);
+    d
+}
+
+/// The private handoff of a link's holder factor: the shareable URL with its fragment. Never
+/// `Debug`, `Display` or `Serialize`.
+pub struct LinkCredential {
+    pub space: SpaceId,
+    pub link: LinkId,
+    pub public_url: String,
+    fragment: rtk_links::urls::Fragment,
+}
+
+impl LinkCredential {
+    /// Parse the private export of [`Endpoint::link_credential`].
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > 4096 {
+            return Err(Outcome::Malformed.into());
+        }
+        let text = std::str::from_utf8(bytes).map_err(|_| SdkError::from(Outcome::Malformed))?;
+        let mut lines = text.split('\n');
+        if lines.next() != Some("rtk-link-credential/1") {
+            return Err(Outcome::Malformed.into());
+        }
+        let space = lines
+            .next()
+            .ok_or(Outcome::Malformed)?
+            .parse()
+            .map_err(|_| SdkError::from(Outcome::Malformed))?;
+        let url = lines.next().ok_or(Outcome::Malformed)?;
+        if lines.next().is_some() {
+            return Err(Outcome::Malformed.into());
+        }
+        let opened = rtk_links::urls::OpenUrl::parse(url).map_err(mapped)?;
+        opened.verify_final_origin().map_err(mapped)?;
+        let public =
+            rtk_links::urls::PublicLinkUrl::parse(opened.destination().url()).map_err(mapped)?;
+        Ok(Self {
+            space,
+            link: public.id(),
+            public_url: public.as_str().into(),
+            fragment: opened.fragment,
+        })
+    }
+
+    /// The URL to share, with the key in its fragment, as the private handoff bytes.
+    fn export(&self) -> Result<Zeroizing<Vec<u8>>> {
+        let url = self.fragment.share(&self.public_url).map_err(mapped)?;
+        Ok(Zeroizing::new(
+            format!("rtk-link-credential/1\n{}\n{}", self.space, url.as_str()).into_bytes(),
+        ))
+    }
+
+    /// The shareable URL.
+    pub fn share_url(&self) -> Result<Zeroizing<String>> {
+        self.fragment.share(&self.public_url).map_err(mapped)
+    }
+}
+
+fn required_rights(input: &LinkCreate) -> Result<BTreeSet<rtk_policy::Right>> {
+    let mut names = vec![
+        format!("link:create:{:?}", input.level),
+        "request:root".into(),
+    ];
+    // The registry's descriptor for `link:create:L1` and `L2` names `declassify`, whatever the verb.
+    if input.level != LinkLevel::L0 {
+        names.push("declassify".into());
+    }
+    if matches!(input.verb, LinkVerb::JoinGuest | LinkVerb::Enroll) {
+        names.push("invite".into());
+    }
+    names
+        .into_iter()
+        .map(|name| rtk_policy::Right::new(name).map_err(SdkError::from))
+        .collect()
+}
+
+/// A token for this device's own link-creation request, limited to rights the requester holds.
+fn mint_own_capability(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    required: BTreeSet<rtk_policy::Right>,
+) -> Result<rtk_proto::CapabilityRef> {
+    let record = crate::space::load(ctx.tx, space)?;
+    let principal = ctx.principal()?;
+    if record.policy.creator != principal {
+        return crate::governance::held_capability(ctx, &record, principal, &required)?
+            .ok_or_else(|| Outcome::PolicyDenied.into());
+    }
+    if !required
+        .iter()
+        .all(|right| record.policy.holds(principal, right.as_str()))
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let sealed = record.issuer.as_ref().ok_or(Outcome::PolicyDenied)?;
+    let seed = crate::keys::open_local(
+        ctx.inner.keystore.as_ref(),
+        sealed,
+        crate::space::ISSUER_INFO,
+        space.as_bytes(),
+    )?;
+    let seed: Zeroizing<[u8; 32]> = Zeroizing::new(
+        seed.as_slice()
+            .try_into()
+            .map_err(|_| SdkError::from(Outcome::Malformed))?,
+    );
+    let issuer = rtk_policy::CapabilityIssuer::from_bytes(&seed);
+    let mut claims = rtk_policy::CapabilityClaims::new(
+        format!("space:{}", space.to_bare_string()),
+        format!("space:{}", space.to_bare_string()),
+        ctx.inner.keys().verifying_key().to_bytes(),
+        required,
+        ctx.now,
+        ctx.now.saturating_add(DurationMs::from_mins(10)),
+    );
+    claims.scopes.insert(format!("space:{}", space));
+    Ok(rtk_proto::CapabilityRef(
+        issuer
+            .mint(&ctx.inner.registry, ctx.now, &claims, ctx.rng)?
+            .to_bytes(),
+    ))
+}
+
+/// The registry's descriptor for `op`, with the requirements §13.8 makes conditional on the
+/// link rather than on the level: the creation approval applies to L3 when space policy asks
+/// for it (not to every L1 and L2 disclosure), and only a `view` snapshot is a declassification.
+pub(crate) fn request_descriptor(
+    ctx: &Ctx<'_>,
+    record: &crate::space::SpaceRecord,
+    op: &str,
+    args: &[u8],
+) -> rtk_policy::OperationDescriptor {
+    let mut descriptor = ctx.inner.registry.resolve(op);
+    if matches!(
+        op,
+        "link:create:L0" | "link:create:L1" | "link:create:L2" | "link:create:L3"
+    ) && let Ok(declaration) = rtk_codec::from_slice::<Declaration>(args)
+        && declaration.space == record.space
+        && op == format!("link:create:{:?}", declaration.level)
+    {
+        descriptor.approval_required =
+            declaration.level == LinkLevel::L3 && record.policy.policy.approvals_on_e3;
+        descriptor.ceremony_required &= descriptor.approval_required;
+    }
+    descriptor
+}
+
+/// The effective rights of this member for `declaration`'s operation, evaluated per source
+/// thread so a thread-scoped grant cannot become a whole-space export.
+fn authorize_creation(
+    ctx: &Ctx<'_>,
+    declaration: &Declaration,
+    capability: &rtk_proto::CapabilityRef,
+) -> Result<BTreeSet<rtk_policy::Right>> {
+    crate::recovery_evidence::require_ready(ctx)?;
+    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    let record = crate::space::load(ctx.tx, declaration.space)?;
+    let mut threads = BTreeSet::new();
+    if let rtk_proto::ApprovalScope::Resolved(sources) = &declaration.scope {
+        for (seq, digest) in sources {
+            let held = crate::receive::message(ctx.tx, declaration.space, *seq)?
+                .filter(|held| held.reference().header_digest == *digest)
+                .ok_or(Outcome::NotVisible)?;
+            threads.insert(held.header.statement.thread);
+        }
+    }
+    if threads.is_empty() {
+        threads.insert(record.main_thread);
+    }
+    let certificate = ctx.identity()?.certificate.statement;
+    let mut intersection: Option<BTreeSet<rtk_policy::Right>> = None;
+    for thread in threads {
+        let operation = rtk_policy::OperationRequest {
+            space: Some(declaration.space),
+            thread: Some(thread),
+            ..rtk_policy::OperationRequest::new(
+                format!("link:create:{:?}", declaration.level),
+                rtk_codec::to_vec(declaration)?,
+            )
+        };
+        let rights = crate::receive::operation_authority(
+            ctx,
+            &record,
+            &certificate,
+            &operation,
+            capability,
+            certificate.device_key,
+            rtk_policy::Boundary::ExternalCall,
+            true,
+        )?;
+        intersection = Some(match intersection {
+            None => rights,
+            Some(old) => old.intersection(&rights).cloned().collect(),
+        });
+    }
+    intersection.ok_or_else(|| Outcome::PolicyDenied.into())
+}
+
+/// Whether `op` is the typed request that creates a link (`link:create:L<level>`).
+pub(crate) fn is_creation(op: &str) -> bool {
+    op.strip_prefix("link:create:")
+        .is_some_and(|level| matches!(level, "L0" | "L1" | "L2" | "L3"))
+}
+
+/// Whether the author of `reference` still allows a snapshot of it (§12.9, §8.8). A paste's
+/// note is the creator's own explicit act in its own note-to-self space: it allows the
+/// snapshot it was written to make for as long as the paste lives, though a published
+/// narrowing by the same author still ends it.
+fn source_consent(
+    ctx: &Ctx<'_>,
+    reference: MessageRef,
+    author: PrincipalId,
+    body: &rtk_proto::SealedBody,
+) -> Result<()> {
+    let record = crate::space::load(ctx.tx, reference.space)?;
+    let explicit_paste = ctx
+        .tx
+        .get::<(MessageRef, Timestamp)>(
+            PASTE_CONSENT,
+            &crate::store::seq_key(reference.space, reference.seq),
+        )?
+        .is_some_and(|(message, until)| message == reference && until > ctx.now)
+        && author == ctx.principal()?
+        && record.policy.kind == crate::SpaceKind::Solo
+        && body.derivative_policy.snapshot == rtk_proto::DerivativeValue::Allow;
+    if !explicit_paste {
+        return crate::derivation::author_consent(
+            ctx,
+            reference,
+            author,
+            body,
+            rtk_policy::DerivativeKind::Snapshot,
+        );
+    }
+    let held = crate::receive::message(ctx.tx, reference.space, reference.seq)?
+        .ok_or(Outcome::NotVisible)?;
+    crate::governance::derivative_narrowing_gate(
+        ctx,
+        &record,
+        author,
+        held.header.statement.thread,
+    )?;
+    if ctx
+        .tx
+        .get::<rtk_policy::ConsentProjection>(
+            "derivative-consent",
+            &rtk_codec::to_vec(&(reference.space, author))?,
+        )?
+        .is_some_and(|projection| projection.value != rtk_proto::DerivativeValue::Allow)
+    {
+        return Err(Outcome::DeclinedByRecipientPolicy.into());
+    }
+    Ok(())
+}
+
+/// A message the snapshot includes: its reference, author, thread, delivery time and body.
+type Included = (
+    MessageRef,
+    PrincipalId,
+    ThreadId,
+    Timestamp,
+    rtk_proto::SealedBody,
+);
+
+struct Sources {
+    sources: Vec<rtk_links::machine::SnapshotSource>,
+    messages: Vec<Included>,
+}
+
+/// Resolve the included messages to the facts `prepare` decides on, and the content to seal.
+fn resolve_sources(ctx: &Ctx<'_>, input: &LinkCreate) -> Result<Sources> {
+    let mut sources = Vec::new();
+    let mut messages = Vec::new();
+    for reference in &input.messages {
+        if reference.space != input.space {
+            return Err(Outcome::TargetMismatch.into());
+        }
+        let held = crate::receive::message(ctx.tx, input.space, reference.seq)?
+            .filter(|held| held.reference() == *reference && held.has_content())
+            .ok_or(Outcome::NotVisible)?;
+        let per_principal = held.header.statement.burn_class.is_per_principal();
+        if per_principal || held.header.statement.kind == Kind::Secret {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        crate::dispatch::retention_gate(ctx, *reference)?.map_err(SdkError::from)?;
+        let bytes = crate::receive::message_body(ctx.tx, input.space, reference.seq)?
+            .ok_or(Outcome::TargetBurned)?;
+        let body = rtk_proto::SealedBody::from_plaintext(&bytes)?;
+        let allowed = match source_consent(ctx, *reference, held.sender, &body) {
+            Ok(()) => true,
+            Err(error)
+                if matches!(
+                    error.outcome(),
+                    Outcome::PolicyDenied
+                        | Outcome::DeclinedByRecipientPolicy
+                        | Outcome::QuoteDeniedByAuthor
+                ) =>
+            {
+                false
+            }
+            Err(error) => return Err(error),
+        };
+        let mut burn_at = None;
+        for trigger in held.header.statement.burn_class.triggers.triggers() {
+            let at = match trigger {
+                BurnTrigger::AtTime { at } => Some(*at),
+                BurnTrigger::AfterDuration { after } => Some(
+                    held.annotation
+                        .statement
+                        .delivered_at
+                        .saturating_add(*after),
+                ),
+                _ => None,
+            };
+            if let Some(at) = at {
+                burn_at = Some(burn_at.map_or(at, |old: Timestamp| old.min(at)));
+            }
+        }
+        sources.push(rtk_links::machine::SnapshotSource {
+            message: *reference,
+            kind: held.header.statement.kind.clone(),
+            derivative_allowed: allowed,
+            per_principal_burn: per_principal,
+            burn_at,
+            ceiling_at: held
+                .header
+                .statement
+                .retention_class
+                .ceiling()
+                .map(|duration| {
+                    held.annotation
+                        .statement
+                        .delivered_at
+                        .saturating_add(duration)
+                }),
+        });
+        if allowed {
+            messages.push((
+                *reference,
+                held.sender,
+                held.header.statement.thread,
+                held.annotation.statement.delivered_at,
+                body,
+            ));
+        }
+    }
+    Ok(Sources { sources, messages })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan(
+    ctx: &mut Ctx<'_>,
+    input: &LinkCreate,
+    link: LinkId,
+    created_at: Timestamp,
+    capability: &rtk_proto::CapabilityRef,
+    ledger: rtk_proto::LedgerId,
+    extras: &Extras,
+) -> Result<(rtk_links::machine::CreationPlan, Vec<Included>)> {
+    let record = crate::space::load(ctx.tx, input.space)?;
+    crate::space::require_sendable(&record)?;
+    crate::recovery_evidence::require_ready(ctx)?;
+    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    if !rtk_policy::link_grants_allowed(&ctx.inner.registry, &input.rights) {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let token = rtk_policy::CapabilityToken::from_bytes(capability.0.clone())?;
+    let creator_revocation_ids = token.revocation_ids(record.policy.capability_root)?;
+    let resolved = resolve_sources(ctx, input)?;
+    let info = crate::space::info(ctx, input.space)?;
+    let spec = rtk_links::machine::CreateSpec {
+        id: link,
+        creator: ctx.principal()?,
+        device: ctx.inner.device,
+        space: input.space,
+        ledger,
+        level: input.level,
+        verb: input.verb,
+        mode: Some(input.mode),
+        expiry: Some(input.expiry),
+        uses: input.drop.as_ref().map(|drop| drop.uses),
+        sources: resolved.sources,
+        gateway: None,
+        shortener: input.shortener.as_ref().map(|spec| spec.origin.clone()),
+        approve_on_redeem: false,
+        join_target: None,
+        guest_threads: BTreeSet::new(),
+        enrollment_org: None,
+        receiver: extras.receiver.clone(),
+        reader: ReachClass::R3,
+        admission_key: extras.admission_key,
+    };
+    let mut authority = rtk_links::machine::CreationAuthority {
+        rights: record.policy.rights_of(ctx.principal()?),
+        level_enabled: true,
+        creator_active: true,
+        creator_revocation_ids,
+        source_label: info.label,
+        ceiling_at: record
+            .policy
+            .retention_ceiling
+            .map(|duration| created_at.saturating_add(duration)),
+        locked: info.kind != crate::SpaceKind::Group,
+        gateway_accepted: false,
+        approval_required: false,
+        approved_scope: None,
+        confirmed_scope: None,
+    };
+    // The preview fixes the immutable typed arguments. Nothing is activated or exported by it.
+    let preview =
+        rtk_links::machine::prepare(spec.clone(), &authority, created_at, &ctx.inner.registry)
+            .map_err(mapped)?;
+    authority.rights = authorize_creation(ctx, preview.declaration(), capability)?;
+    let plan = rtk_links::machine::prepare(spec, &authority, created_at, &ctx.inner.registry)
+        .map_err(mapped)?;
+    if plan.declaration().expiry <= ctx.now {
+        return Err(Outcome::NotFound.into());
+    }
+    Ok((plan, resolved.messages))
+}
+
+/// Why serving must end now, if it must (§13.8). `Ok(())` means it may continue; an error that
+/// is not one of the three causes is a gap in what this endpoint knows, never a revocation.
+#[derive(Debug)]
+enum Cause {
+    Burn,
+    AuthorTightening,
+    CreatorAuthorityLost,
+}
+
+fn serving_cause(ctx: &Ctx<'_>, d: &Declaration) -> Result<Option<Cause>> {
+    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    crate::recovery_evidence::require_ready(ctx)?;
+    if let rtk_proto::ApprovalScope::Resolved(sources) = &d.scope {
+        for (seq, digest) in sources {
+            let Some(held) = crate::receive::message(ctx.tx, d.space, *seq)?
+                .filter(|held| held.reference().header_digest == *digest && held.has_content())
+            else {
+                return Ok(Some(Cause::Burn));
+            };
+            match crate::dispatch::retention_gate(ctx, held.reference())? {
+                Ok(()) => {}
+                Err(Outcome::TargetBurned) => return Ok(Some(Cause::Burn)),
+                Err(outcome) => return Err(outcome.into()),
+            }
+            let Some(bytes) = crate::receive::message_body(ctx.tx, d.space, *seq)? else {
+                return Ok(Some(Cause::Burn));
+            };
+            let body = rtk_proto::SealedBody::from_plaintext(&bytes)?;
+            match source_consent(ctx, held.reference(), held.sender, &body) {
+                Ok(()) => {}
+                Err(error)
+                    if matches!(
+                        error.outcome(),
+                        Outcome::DeclinedByRecipientPolicy | Outcome::QuoteDeniedByAuthor
+                    ) =>
+                {
+                    return Ok(Some(Cause::AuthorTightening));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    // The creator's own authority: role rights, grants, restrictions and revocation, now.
+    let record = crate::space::load(ctx.tx, d.space)?;
+    let marks = crate::facts::marks(ctx.tx)?;
+    if d.creator_revocation_ids
+        .iter()
+        .any(|id| marks.revoked.contains(id))
+    {
+        return Ok(Some(Cause::CreatorAuthorityLost));
+    }
+    let neutral = crate::authority::AuthorityRules::default();
+    let rules = record
+        .policy
+        .authority
+        .get(&d.creator)
+        .map_or(&neutral, |s| &s.statement.rules);
+    let rights = record.policy.rights_of(d.creator);
+    let required = rtk_policy::Right::new(format!("link:create:{:?}", d.level))?;
+    if rules.revoked
+        || !rights.iter().any(|right| right.covers(&required))
+        || (d.level != LinkLevel::L0
+            && d.verb == LinkVerb::View
+            && !record.policy.holds(d.creator, "declassify"))
+    {
+        return Ok(Some(Cause::CreatorAuthorityLost));
+    }
+    let andon = crate::andon::in_force(ctx.tx, d.space, d.creator)?;
+    if andon.stop_execution {
+        return Ok(Some(Cause::CreatorAuthorityLost));
+    }
+    Ok(None)
+}
+
+/// What the disclosure ledger cannot learn from evidence events alone about the links this
+/// endpoint made (§7.10, §13.8): which ledger entry is each link's disclosure, and when serving
+/// ended, so that the room's inventory counts a revoked link as revoked rather than live until
+/// it would have expired.
+#[derive(Default)]
+pub(crate) struct LedgerLinks {
+    pub bindings: BTreeMap<rtk_proto::LedgerId, LinkId>,
+    pub ended: Vec<(LinkId, Timestamp)>,
+}
+
+/// The L3 operator holds no creator-side Saved record. Bind the broker-confirmed
+/// declaration in the same transaction as the disclosure and signature checks.
+#[cfg(feature = "gateway")]
+pub(crate) fn bind_import(tx: &crate::store::Tx<'_>, d: &Declaration) -> Result<()> {
+    if let Some(previous) = ledger_links(tx, d.space)?.bindings.get(&d.ledger) {
+        return if *previous == d.link {
+            Ok(())
+        } else {
+            Err(Outcome::Fenced.into())
+        };
+    }
+    let key = [
+        d.space.as_bytes().as_slice(),
+        d.ledger.as_bytes().as_slice(),
+    ]
+    .concat();
+    let binding = (d.ledger, d.link);
+    tx.put(IMPORTED, &key, &binding)
+}
+
+pub(crate) fn ledger_links(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<LedgerLinks> {
+    let mut links = LedgerLinks::default();
+    for (_, saved) in tx.scan::<Saved>(RECORD, &[])? {
+        if saved.input.space != space {
+            continue;
+        }
+        if let Some(creation) = &saved.creation {
+            links
+                .bindings
+                .insert(creation.statement.record.declaration().ledger, saved.link);
+        }
+        if let Some(at) = saved.ended_at {
+            links.ended.push((saved.link, at));
+        }
+    }
+    for (_, (ledger, link)) in
+        tx.scan::<(rtk_proto::LedgerId, LinkId)>(IMPORTED, space.as_bytes())?
+    {
+        if links
+            .bindings
+            .insert(ledger, link)
+            .is_some_and(|old| old != link)
+        {
+            return Err(Outcome::Fenced.into());
+        }
+    }
+    Ok(links)
+}
+
+impl Endpoint {
+    /// The space a link this endpoint created or imported belongs to.
+    pub async fn link_scope(&self, link: LinkId) -> Result<Option<SpaceId>> {
+        self.run(move |ctx| {
+            Ok(ctx
+                .tx
+                .get::<Reference>(REFERENCE, link.as_bytes())?
+                .map(|reference| reference.space))
+        })
+        .await
+    }
+
+    /// The private holder factor of a link this endpoint created, for its creator's handoff.
+    pub async fn link_credential(&self, link: LinkId) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        self.run(move |ctx| private_get(ctx, SECRET, link)).await
+    }
+
+    /// A handle exists only while its space is Unlisted or Listed (§13.9).
+    pub(crate) async fn require_visible_space(&self, space: SpaceId) -> Result<()> {
+        if self.space_info(space).await?.discoverability == Discoverability::Private {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        Ok(())
+    }
+
+    /// Plan one creation and queue its typed request, exactly once per distinct input: a retry
+    /// with the same input (and passphrase) resumes the same link, and any change selects a
+    /// different one.
+    pub async fn prepare_link(
+        &self,
+        input: LinkCreate,
+        origin: String,
+        pass: Option<Zeroizing<Vec<u8>>>,
+    ) -> Result<LinkPrepared> {
+        // A space handle advertises the space's current admission key (§13.9).
+        let admission_key = if input.level == LinkLevel::L0 {
+            self.require_visible_space(input.space).await?;
+            Some(self.admission_public_key(input.space).await?.public)
+        } else {
+            None
+        };
+        self.run_changed(move |ctx| {
+            if input.messages.len() > 256
+                || input.rights.len() > 64
+                || input
+                    .messages
+                    .iter()
+                    .copied()
+                    .collect::<BTreeSet<_>>()
+                    .len()
+                    != input.messages.len()
+                || (input.level != LinkLevel::L2 && pass.is_some())
+                || input.expiry <= ctx.now
+            {
+                return Err(Outcome::Malformed.into());
+            }
+            check_shape(&input)?;
+            let origin = rtk_net::Origin::parse(&origin)?.as_str().to_owned();
+            let digest = rtk_proto::tagged_digest(
+                "ratatoskr.sdk.link-create-intent/1",
+                &(ctx.inner.device, &input, &origin),
+            )?;
+            if let Some(link) = ctx.tx.get::<LinkId>(CREATE_INTENT, &digest)?
+                && let Some(old) = ctx.tx.get::<Saved>(RECORD, link.as_bytes())?
+            {
+                if let Some(pass) = pass
+                    && private_get(ctx, PASSPHRASE, link)?
+                        .as_deref()
+                        .map(|bytes| bytes.as_slice())
+                        != Some(pass.as_slice())
+                {
+                    return Err(Outcome::CasConflict.into());
+                }
+                return Ok(LinkPrepared {
+                    link,
+                    request: old.request,
+                    declaration: old.draft,
+                });
+            }
+            if ctx.tx.scan::<Saved>(RECORD, &[])?.len() >= MAX_LINKS {
+                return Err(Outcome::Overloaded.into());
+            }
+            if input.level == LinkLevel::L2 {
+                passphrase(pass.as_ref().map(|b| Zeroizing::new(b.to_vec())))?
+                    .ok_or(Outcome::PolicyDenied)?;
+            }
+            let link = LinkId::from_bytes(ctx.random());
+            let request = RequestId::from_bytes(ctx.random());
+            let capability = mint_own_capability(ctx, input.space, required_rights(&input)?)?;
+            let created_at = ctx.now;
+            let receiver = if input.verb == LinkVerb::Post {
+                let secret = input.drop.as_ref().and_then(|d| d.secret_receiver.clone());
+                Some(match secret {
+                    Some(receiver) => {
+                        if !receiver.secret || receiver.principal != ctx.principal()? {
+                            return Err(Outcome::PolicyDenied.into());
+                        }
+                        receiver
+                    }
+                    None => dropbox::new_receiver(ctx, link)?,
+                })
+            } else {
+                None
+            };
+            let extras = Extras {
+                receiver,
+                admission_key,
+            };
+            let (creation, _) = plan(
+                ctx,
+                &input,
+                link,
+                created_at,
+                &capability,
+                rtk_proto::LedgerId::from_bytes([0; 16]),
+                &extras,
+            )?;
+            let draft = creation.declaration().clone();
+            let mut value = Saved {
+                input,
+                origin: origin.clone(),
+                link,
+                request,
+                created_at,
+                capability,
+                draft: draft.clone(),
+                request_outbox: None,
+                control: None,
+                creation: None,
+                handle: None,
+                extras,
+                committed: false,
+                ended: None,
+                ended_at: None,
+            };
+            value.request_outbox = Some(queue_creation_request(ctx, &value)?);
+            if let Some(pass) = pass {
+                private_put(ctx, PASSPHRASE, link, &pass)?;
+            }
+            ctx.tx.put(
+                REFERENCE,
+                link.as_bytes(),
+                &Reference {
+                    space: value.input.space,
+                    origin,
+                },
+            )?;
+            ctx.tx.put(RECORD, link.as_bytes(), &value)?;
+            ctx.tx.put(CREATE_INTENT, &digest, &link)?;
+            Ok(LinkPrepared {
+                link,
+                request,
+                declaration: draft,
+            })
+        })
+        .await
+    }
+}
+
+fn queue_creation_request(ctx: &mut Ctx<'_>, state: &Saved) -> Result<crate::OutboxId> {
+    let record = crate::space::load(ctx.tx, state.input.space)?;
+    let (outbox, _) = crate::ops::queue_request(
+        ctx,
+        crate::RequestSpec {
+            space: state.input.space,
+            thread: record.main_thread,
+            op: format!("link:create:{:?}", state.input.level),
+            args: rtk_codec::to_vec(&state.draft)?,
+            capability: state.capability.clone(),
+            deadline: state
+                .input
+                .expiry
+                .min(ctx.now.saturating_add(DurationMs::from_mins(10))),
+            parent: None,
+            audience: rtk_proto::Audience::ThreadSubscribers,
+            wake: WakeLevel::None,
+            wake_targets: BTreeSet::new(),
+        },
+        None,
+        Some(state.request),
+        false,
+    )?;
+    Ok(outbox)
+}
+
+/// The link creation's external boundary: the broker's durable creation, keyed by the link ID.
+struct CreationSystem<'a> {
+    client: &'a BrokerClient,
+    link: LinkId,
+    target: String,
+    origin: String,
+    draft: Declaration,
+}
+
+impl crate::ExternalSystem for CreationSystem<'_> {
+    fn declaration(&self) -> crate::ExternalDeclaration {
+        crate::ExternalDeclaration {
+            durable_external_keys: true,
+            external_lookup: true,
+            external_retention: defaults::DEDUP_RETENTION,
+            duplicate_tolerant: false,
+        }
+    }
+
+    fn target(&self) -> &str {
+        &self.target
+    }
+
+    fn disclosure(&self) -> Option<crate::Disclosure> {
+        let object = match &self.draft.scope {
+            rtk_proto::ApprovalScope::Resolved(sources) if sources.len() == 1 => {
+                let (seq, header_digest) = sources[0];
+                rtk_proto::DisclosedObject::Message(MessageRef {
+                    space: self.draft.space,
+                    seq,
+                    header_digest,
+                })
+            }
+            _ => rtk_proto::DisclosedObject::Space,
+        };
+        Some(crate::Disclosure {
+            object,
+            path: rtk_proto::DisclosurePath::Link(self.draft.level),
+            recipient_class: if self.draft.level == LinkLevel::L3 {
+                rtk_proto::RecipientClass::Gateway
+            } else {
+                rtk_proto::RecipientClass::LinkHolders
+            },
+            host_operated: self
+                .draft
+                .gateway
+                .as_ref()
+                .is_some_and(|g| !g.declaration.independent()),
+            expiry: Some(self.draft.expiry),
+        })
+    }
+
+    async fn call(&self, permit: &crate::EffectPermit, op: &str, args: &[u8]) -> crate::CallResult {
+        match self.execute(*permit, op.to_owned(), args.to_vec()).await {
+            Ok(()) => crate::CallResult::Done(crate::ExternalResponse {
+                status: Some(201),
+                body: self.link.as_bytes().to_vec(),
+            }),
+            Err(error) => crate::CallResult::local_error(error),
+        }
+    }
+
+    async fn lookup(&self, _permit: &crate::EffectPermit) -> crate::LookupAnswer {
+        match self
+            .client
+            .link_get(self.draft.space, self.link, self.origin.clone())
+            .await
+        {
+            Ok(info) if semantic_declaration(&info.declaration) == self.draft => {
+                crate::LookupAnswer::Found(crate::ExternalResponse {
+                    status: Some(200),
+                    body: self.link.as_bytes().to_vec(),
+                })
+            }
+            Err(error) if error.outcome() == Outcome::NotFound => crate::LookupAnswer::NotFound,
+            _ => crate::LookupAnswer::Unknown,
+        }
+    }
+}
+
+impl CreationSystem<'_> {
+    async fn execute(&self, permit: crate::EffectPermit, op: String, args: Vec<u8>) -> Result<()> {
+        let link = self.link;
+        let target = self.target.clone();
+        let (messages, already) = self
+            .client
+            .endpoint
+            .run({
+                let (op, args, target) = (op.clone(), args.clone(), target.clone());
+                move |ctx| {
+                    crate::effect::verify_local_permit(ctx, &permit, &op, &args, &target)?;
+                    let state = saved(ctx, link)?;
+                    let (_, _) = crate::effect::local_attempt_event(ctx, &permit)?;
+                    let (plan, messages) = plan(
+                        ctx,
+                        &state.input,
+                        link,
+                        state.created_at,
+                        &state.capability,
+                        permit.disclosure.ok_or(Outcome::PolicyDenied)?,
+                        &state.extras,
+                    )?;
+                    if semantic_declaration(plan.declaration()) != state.draft {
+                        return Err(Outcome::PolicyDenied.into());
+                    }
+                    Ok((messages, state.creation.is_some()))
+                }
+            })
+            .await?;
+        // Attachment bytes are read (and authenticated) before the sealing transaction, which
+        // cannot await the blob store.
+        let mut contents: Vec<Vec<Vec<u8>>> = Vec::new();
+        if !already {
+            let mut remaining = rtk_links::snapshot::MAX_CONTENT as u64;
+            for (message, ..) in &messages {
+                let count = self
+                    .client
+                    .endpoint
+                    .run({
+                        let message = *message;
+                        move |ctx| {
+                            let bytes =
+                                crate::receive::message_body(ctx.tx, message.space, message.seq)?
+                                    .ok_or(Outcome::TargetBurned)?;
+                            Ok(rtk_proto::SealedBody::from_plaintext(&bytes)?
+                                .attachments
+                                .len())
+                        }
+                    })
+                    .await?;
+                let mut message_contents = Vec::new();
+                for index in 0..count {
+                    let content = self
+                        .client
+                        .endpoint
+                        .read_attachment(*message, index, remaining, self.client)
+                        .await?;
+                    remaining = remaining
+                        .checked_sub(content.len() as u64)
+                        .ok_or(Outcome::Overloaded)?;
+                    message_contents.push(content.to_vec());
+                }
+                contents.push(message_contents);
+            }
+        }
+        let (creation, control) = self
+            .client
+            .endpoint
+            .run_changed(move |ctx| {
+                crate::effect::verify_local_permit(ctx, &permit, &op, &args, &target)?;
+                let mut state = saved(ctx, link)?;
+                let (event, position) = crate::effect::local_attempt_event(ctx, &permit)?;
+                let (plan, _) = plan(
+                    ctx,
+                    &state.input,
+                    link,
+                    state.created_at,
+                    &state.capability,
+                    permit.disclosure.ok_or(Outcome::PolicyDenied)?,
+                    &state.extras,
+                )?;
+                if semantic_declaration(plan.declaration()) != state.draft {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                if let Some(creation) = state.creation {
+                    return Ok((creation, state.control.ok_or(Outcome::JournalUnavailable)?));
+                }
+                let mut ledger = rtk_labels::DisclosureLedger::new(state.input.space);
+                ledger
+                    .replay_for_exported_object(
+                        event.clone(),
+                        rtk_labels::ledger::ExportedObjectId::Link(link),
+                        position,
+                        &mut rtk_labels::LabelHistory::new(),
+                    )
+                    .map_err(mapped)?;
+                let key = crate::request::effect_key(ctx.tx, state.input.space, state.request)?;
+                let active = activate_runner(plan, &ledger, &key, &op, &args, &target, ctx.now)
+                    .map_err(mapped)?;
+                let declaration = active.declaration().clone();
+                let pass = passphrase(private_get(ctx, PASSPHRASE, link)?)?;
+                let options = pass
+                    .as_ref()
+                    .map(|pass| (pass, rtk_crypto::Argon2Params::DEFAULT));
+                let fragment =
+                    rtk_links::urls::Fragment::generate(rtk_net::Origin::parse(&state.origin)?);
+                let row = match (declaration.level, declaration.verb) {
+                    // A space handle serves instructions only: no box, no key (§13.5).
+                    (LinkLevel::L0, _) => {
+                        rtk_links::machine::NewLink::new(active, None, None).map_err(mapped)?
+                    }
+                    // A drop box serves the receiver descriptor with its bearer factor.
+                    (_, LinkVerb::Post) => {
+                        let boxed = rtk_links::dropbox::seal_box(
+                            &declaration,
+                            &fragment,
+                            options,
+                            ctx.inner.keys().signing(),
+                            ctx.rng,
+                        )
+                        .map_err(mapped)?;
+                        rtk_links::machine::NewLink::dropbox(active, boxed).map_err(mapped)?
+                    }
+                    _ => {
+                        let content =
+                            box_content(&state.input, &declaration.skipped, &messages, &contents)?;
+                        let provenance = rtk_links::linkbox::Provenance {
+                            link,
+                            creator: declaration.creator,
+                            device: declaration.device,
+                            created_at: declaration.created_at,
+                            source_label: declaration.source_label,
+                            level: declaration.level,
+                            content_digest: [0; 32],
+                        };
+                        let ciphertext = rtk_links::linkbox::seal(
+                            &fragment,
+                            options,
+                            provenance,
+                            &content,
+                            ctx.inner.keys().signing(),
+                            ctx.rng,
+                        )
+                        .map_err(mapped)?;
+                        rtk_links::machine::NewLink::new(active, Some(ciphertext), None)
+                            .map_err(mapped)?
+                    }
+                };
+                if declaration.level != LinkLevel::L0 {
+                    let credential = LinkCredential {
+                        space: declaration.space,
+                        link,
+                        public_url: public_url(&declaration, &state.origin)?,
+                        fragment,
+                    };
+                    private_put(ctx, SECRET, link, &credential.export()?)?;
+                }
+                // The declaration is queued now and the broker is asked only once it is in the
+                // space (§13.8, below): the creation request carries the canonical declaration
+                // as the broker's durable record that it was made. The room's copy is sealed
+                // by the space's group and travels the ordinary outbox.
+                let record = crate::space::load(ctx.tx, declaration.space)?;
+                let control = crate::outbox::queue(
+                    ctx,
+                    Compose::new(
+                        declaration.space,
+                        record.main_thread,
+                        Payload::Control(declaration.control_message().map_err(mapped)?),
+                    ),
+                )?;
+                let creation = row
+                    .into_request(
+                        rtk_codec::to_vec(&declaration)?,
+                        event,
+                        ctx.inner.keys().signing(),
+                    )
+                    .map_err(mapped)?;
+                state.control = Some(control);
+                state.creation = Some(creation.clone());
+                ctx.tx.put(RECORD, link.as_bytes(), &state)?;
+                Ok((creation, control))
+            })
+            .await?;
+        // The declaration is in the room before the broker is asked to serve the link.
+        self.client
+            .wait_accepted(control, WAIT)
+            .await
+            .map_err(|_| SdkError::from(Outcome::OutcomeUnknown { reason: None }))?;
+        // Every byte beyond this point is ciphertext or public metadata. A transport failure
+        // is ambiguous: the runner queries the durable link ID before any retry.
+        let frame = self
+            .client
+            .domain_request(
+                capability(self.draft.level)?,
+                wire::CREATE.into(),
+                creation.statement.clone(),
+            )
+            .await
+            .map_err(|error| match error.outcome() {
+                // The broker answered and refused: the link was not created.
+                Outcome::TimedOut | Outcome::TargetUnavailable | Outcome::OutcomeUnknown { .. } => {
+                    SdkError::from(Outcome::OutcomeUnknown { reason: None })
+                }
+                _ => error,
+            })?;
+        let returned: LinkId = rtk_codec::from_slice(&frame.body)
+            .map_err(|_| SdkError::from(Outcome::OutcomeUnknown { reason: None }))?;
+        if returned != link {
+            return Err(Outcome::OutcomeUnknown { reason: None }.into());
+        }
+        self.client
+            .endpoint
+            .run_changed(move |ctx| {
+                let mut state = saved(ctx, link)?;
+                state.committed = true;
+                ctx.tx.put(RECORD, link.as_bytes(), &state)
+            })
+            .await
+            .map_err(|_| SdkError::from(Outcome::OutcomeUnknown { reason: None }))?;
+        Ok(())
+    }
+}
+
+fn capability(level: LinkLevel) -> Result<CapabilityId> {
+    wire::capability(level)
+        .parse()
+        .map_err(|_| Outcome::Malformed.into())
+}
+
+/// The content of a box: a snapshot of the included messages, or for a paste the one
+/// attachment's bytes exactly.
+fn box_content(
+    input: &LinkCreate,
+    skipped: &[MessageRef],
+    messages: &[(
+        MessageRef,
+        PrincipalId,
+        ThreadId,
+        Timestamp,
+        rtk_proto::SealedBody,
+    )],
+    contents: &[Vec<Vec<u8>>],
+) -> Result<Zeroizing<Vec<u8>>> {
+    if input.paste {
+        let [(_, _, _, _, body)] = messages else {
+            return Err(Outcome::PolicyDenied.into());
+        };
+        let [content] = contents else {
+            return Err(Outcome::PolicyDenied.into());
+        };
+        let [bytes] = content.as_slice() else {
+            return Err(Outcome::PolicyDenied.into());
+        };
+        let _ = body;
+        return Ok(Zeroizing::new(bytes.clone()));
+    }
+    let mut snapshot = Snapshot {
+        messages: Vec::new(),
+        skipped: skipped.to_vec(),
+    };
+    for ((message, author, thread, at, body), content) in messages.iter().zip(contents) {
+        if content.len() != body.attachments.len() {
+            return Err(Outcome::Malformed.into());
+        }
+        snapshot.messages.push(SnapshotMessage {
+            message: *message,
+            author: *author,
+            thread: *thread,
+            at: *at,
+            payload: body.payload.clone(),
+            reply_to: body.reply_to,
+            refs: body.refs.clone(),
+            attachments: body
+                .attachments
+                .iter()
+                .zip(content)
+                .map(|(attachment, bytes)| SnapshotAttachment {
+                    name: attachment.name.clone(),
+                    media_type: attachment.media_type.clone(),
+                    size: attachment.size,
+                    content: bytes.clone(),
+                })
+                .collect(),
+        });
+    }
+    Ok(Zeroizing::new(snapshot.encode().map_err(mapped)?))
+}
+
+impl BrokerClient {
+    /// A space handle advertises the space's current admission key (§13.9). A space that has
+    /// none yet (or whose holders changed since it was made) gets its creator's receiving key
+    /// published and the key rotated, both sequenced, before the handle is planned; a rotation
+    /// that cannot complete fails closed with the key's own outcome.
+    pub async fn ensure_admission_key(&self, space: SpaceId) -> Result<()> {
+        self.endpoint.require_visible_space(space).await?;
+        match self.endpoint.admission_public_key(space).await {
+            Ok(_) => {}
+            Err(error) if error.outcome() == Outcome::PolicyInputStale => {
+                let receiver = self.endpoint.publish_admission_receiver(space).await?;
+                self.wait_accepted(receiver, WAIT).await?;
+                let rotation = self.endpoint.rotate_admission_key(space).await?;
+                self.wait_accepted(rotation, WAIT).await?;
+                self.endpoint.admission_public_key(space).await?;
+            }
+            Err(error) => return Err(error),
+        }
+        self.endpoint.maintain_admission_key(self, space).await
+    }
+
+    /// Create a prepared link: wait for its typed request to be accepted, claim and run it
+    /// under the EffectRunner, and return the live link with its private factor.
+    pub async fn create_link(&self, link: LinkId) -> Result<LinkCreated> {
+        let state = self.endpoint.run(move |ctx| saved(ctx, link)).await?;
+        let space = state.input.space;
+        if state.input.level == LinkLevel::L0 {
+            return self.create_handle(link, state).await;
+        }
+        let system = CreationSystem {
+            client: self,
+            link,
+            target: public_url(&state.draft, &state.origin)?,
+            origin: state.origin.clone(),
+            draft: state.draft.clone(),
+        };
+        let runner = crate::EffectRunner::new(self.endpoint.clone());
+        if !state.committed {
+            self.wait_accepted(
+                state.request_outbox.ok_or(Outcome::JournalUnavailable)?,
+                WAIT,
+            )
+            .await?;
+            self.ensure_claim(&runner, space, state.request).await?;
+        }
+        let outcome = match runner.run(self, space, state.request, &system).await {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                // Once the exact creation object is staged, a local persistence failure cannot
+                // establish that the broker never created the link.
+                let contacted = self
+                    .endpoint
+                    .run(move |ctx| {
+                        let held = saved(ctx, link)?;
+                        Ok(held.committed || held.creation.is_some())
+                    })
+                    .await;
+                return match contacted {
+                    Ok(false) => Err(error),
+                    _ => Err(Outcome::OutcomeUnknown { reason: None }.into()),
+                };
+            }
+        };
+        match outcome {
+            crate::EffectOutcome::Done { .. } => {}
+            crate::EffectOutcome::Recovered { record }
+                if record.statement.status == rtk_proto::OutcomeStatus::Done => {}
+            crate::EffectOutcome::OutcomeUnknown { reason } => {
+                return Err(Outcome::OutcomeUnknown { reason }.into());
+            }
+            crate::EffectOutcome::FailedDefinite { response, .. } => {
+                let text = std::str::from_utf8(&response.body)
+                    .map_err(|_| SdkError::from(Outcome::PolicyDenied))?;
+                return Err(text
+                    .parse::<Outcome>()
+                    .unwrap_or(Outcome::PolicyDenied)
+                    .into());
+            }
+            _ => return Err(Outcome::PolicyDenied.into()),
+        }
+        let summary = self.link_get(space, link, state.origin.clone()).await?;
+        let credential = self
+            .endpoint
+            .run_changed(move |ctx| {
+                let mut state = saved(ctx, link)?;
+                state.committed = true;
+                ctx.tx.put(RECORD, link.as_bytes(), &state)?;
+                private_get(ctx, SECRET, link)
+            })
+            .await?;
+        Ok(LinkCreated {
+            summary,
+            credential,
+        })
+    }
+
+    /// Hold the claim on a creation request: this device's own unexpired claim stands, another
+    /// device's is fenced, and a lapsed one is taken over at the next generation.
+    async fn ensure_claim(
+        &self,
+        runner: &crate::EffectRunner,
+        space: SpaceId,
+        request: RequestId,
+    ) -> Result<()> {
+        let claim = self
+            .endpoint
+            .run(move |ctx| Ok(crate::request::require(ctx.tx, space, request)?.claim))
+            .await?;
+        match claim {
+            Some(claim)
+                if claim.device == self.endpoint.device()
+                    && claim.expires() > self.endpoint.now() => {}
+            Some(claim) if claim.expires() > self.endpoint.now() => {
+                return Err(Outcome::Fenced.into());
+            }
+            Some(claim) => {
+                runner
+                    .claim(
+                        self,
+                        space,
+                        request,
+                        Generation(claim.generation.0.checked_add(1).ok_or(Outcome::Fenced)?),
+                    )
+                    .await?
+            }
+            None => runner.claim(self, space, request, Generation(1)).await?,
+        }
+        Ok(())
+    }
+
+    /// Create an L0 handle (§13.5). Its operation is registered as an E1 request, which is the
+    /// broker's own transaction: it has no attempt to journal and discloses no content. The
+    /// order that matters still holds: the typed request is accepted, the sealed declaration is
+    /// accepted into the room, and only then is the broker asked to serve the handle.
+    async fn create_handle(&self, link: LinkId, state: Saved) -> Result<LinkCreated> {
+        let space = state.input.space;
+        self.wait_accepted(
+            state.request_outbox.ok_or(Outcome::JournalUnavailable)?,
+            WAIT,
+        )
+        .await?;
+        if state.committed {
+            let summary = self.link_get(space, link, state.origin.clone()).await?;
+            return Ok(LinkCreated {
+                summary,
+                credential: None,
+            });
+        }
+        let (creation, control) = self
+            .endpoint
+            .run_changed(move |ctx| {
+                let mut state = saved(ctx, link)?;
+                if let Some(creation) = state.handle.clone() {
+                    return Ok((creation, state.control.ok_or(Outcome::JournalUnavailable)?));
+                }
+                let (plan, _) = plan(
+                    ctx,
+                    &state.input,
+                    link,
+                    state.created_at,
+                    &state.capability,
+                    rtk_links::machine::handle_ledger(link),
+                    &state.extras,
+                )?;
+                if plan.operation().effect_class != EffectClass::E1
+                    || semantic_declaration(plan.declaration()) != state.draft
+                {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                let active = plan.activate_handle().map_err(mapped)?;
+                let declaration = active.declaration().clone();
+                let record = crate::space::load(ctx.tx, space)?;
+                let control = crate::outbox::queue(
+                    ctx,
+                    Compose::new(
+                        space,
+                        record.main_thread,
+                        Payload::Control(declaration.control_message().map_err(mapped)?),
+                    ),
+                )?;
+                let creation = rtk_links::machine::NewLink::new(active, None, None)
+                    .map_err(mapped)?
+                    .into_handle_request(
+                        rtk_codec::to_vec(&declaration)?,
+                        ctx.inner.keys().signing(),
+                    )
+                    .map_err(mapped)?;
+                state.handle = Some(creation.clone());
+                state.control = Some(control);
+                ctx.tx.put(RECORD, link.as_bytes(), &state)?;
+                Ok((creation, control))
+            })
+            .await?;
+        self.wait_accepted(control, WAIT)
+            .await
+            .map_err(|_| SdkError::from(Outcome::OutcomeUnknown { reason: None }))?;
+        let frame = self
+            .domain_request(
+                capability(LinkLevel::L0)?,
+                wire::CREATE_HANDLE.into(),
+                creation.statement.clone(),
+            )
+            .await
+            .map_err(|error| match error.outcome() {
+                Outcome::TimedOut | Outcome::TargetUnavailable | Outcome::OutcomeUnknown { .. } => {
+                    SdkError::from(Outcome::OutcomeUnknown { reason: None })
+                }
+                _ => error,
+            })?;
+        let returned: LinkId = rtk_codec::from_slice(&frame.body)
+            .map_err(|_| SdkError::from(Outcome::OutcomeUnknown { reason: None }))?;
+        if returned != link {
+            return Err(Outcome::OutcomeUnknown { reason: None }.into());
+        }
+        self.endpoint
+            .run_changed(move |ctx| {
+                let mut state = saved(ctx, link)?;
+                state.committed = true;
+                ctx.tx.put(RECORD, link.as_bytes(), &state)
+            })
+            .await
+            .map_err(|_| SdkError::from(Outcome::OutcomeUnknown { reason: None }))?;
+        let summary = self.link_get(space, link, state.origin.clone()).await?;
+        Ok(LinkCreated {
+            summary,
+            credential: None,
+        })
+    }
+
+    /// One link's metadata from the broker: its state, and the fetches and redemptions it saw.
+    pub async fn link_get(
+        &self,
+        space: SpaceId,
+        link: LinkId,
+        origin: String,
+    ) -> Result<LinkSummary> {
+        let level = self.link_level(space, link).await?;
+        let frame = self
+            .domain_request(
+                capability(level)?,
+                wire::GET.into(),
+                wire::LinkQuery { space, link },
+            )
+            .await?;
+        let info: rtk_links::endpoint::LinkInfo = rtk_codec::from_slice(&frame.body)?;
+        if info.declaration.space != space || info.declaration.link != link {
+            return Err(Outcome::TargetMismatch.into());
+        }
+        summary(info, &origin)
+    }
+
+    /// The space's links of every level, in ID order after `after`, at most `limit`.
+    pub async fn link_list(
+        &self,
+        space: SpaceId,
+        after: Option<LinkId>,
+        limit: u16,
+        origin: String,
+    ) -> Result<Vec<LinkSummary>> {
+        if !(1..=256).contains(&limit) {
+            return Err(Outcome::Malformed.into());
+        }
+        let frame = self
+            .domain_request(
+                capability(LinkLevel::L1)?,
+                wire::LIST.into(),
+                wire::LinkListQuery {
+                    space,
+                    after,
+                    limit,
+                },
+            )
+            .await?;
+        let rows: Vec<rtk_links::endpoint::LinkInfo> = rtk_codec::from_slice(&frame.body)?;
+        if rows.len() > usize::from(limit)
+            || rows.iter().any(|row| {
+                row.declaration.space != space
+                    || after.is_some_and(|after| row.declaration.link <= after)
+            })
+            || rows
+                .windows(2)
+                .any(|rows| rows[0].declaration.link >= rows[1].declaration.link)
+        {
+            return Err(Outcome::Malformed.into());
+        }
+        rows.into_iter().map(|row| summary(row, &origin)).collect()
+    }
+
+    /// The level of a link of `space` this endpoint knows, or is about to be told of: the
+    /// capability a frame about it travels under names it.
+    async fn link_level(&self, space: SpaceId, link: LinkId) -> Result<LinkLevel> {
+        let known = self
+            .endpoint
+            .run(move |ctx| ctx.tx.get::<Saved>(RECORD, link.as_bytes()))
+            .await?;
+        if let Some(saved) = known {
+            return Ok(saved.draft.level);
+        }
+        // A link of someone else's: each level answers only for its own links.
+        for level in [LinkLevel::L1, LinkLevel::L2, LinkLevel::L0] {
+            let found = self
+                .domain_request(
+                    capability(level)?,
+                    wire::GET.into(),
+                    wire::LinkQuery { space, link },
+                )
+                .await;
+            if found.is_ok() {
+                return Ok(level);
+            }
+        }
+        Err(Outcome::NotFound.into())
+    }
+
+    /// Revoke future serving of a link, journal-first (§13.8). The receipt is kept, so a
+    /// retry after a lost reply returns it; nothing already fetched is recalled.
+    pub async fn revoke_link(&self, space: SpaceId, link: LinkId) -> Result<wire::LinkRevoked> {
+        let prior = self
+            .endpoint
+            .run(move |ctx| {
+                let prior: Option<(SpaceId, wire::LinkRevoked)> =
+                    ctx.tx.get(REVOCATION, link.as_bytes())?;
+                if prior.as_ref().is_some_and(|(scope, _)| *scope != space) {
+                    return Err(Outcome::TargetMismatch.into());
+                }
+                Ok(prior.map(|(_, receipt)| receipt))
+            })
+            .await?;
+        let committed = match prior {
+            Some(receipt) => receipt,
+            None => {
+                let level = self.link_level(space, link).await?;
+                let frame = self
+                    .domain_request(
+                        capability(level)?,
+                        wire::REVOKE.into(),
+                        wire::LinkQuery { space, link },
+                    )
+                    .await
+                    .map_err(|error| match error.outcome() {
+                        Outcome::NotFound => error,
+                        _ => SdkError::from(Outcome::OutcomeUnknown { reason: None }),
+                    })?;
+                let receipt: wire::LinkRevoked = rtk_codec::from_slice(&frame.body)
+                    .map_err(|_| SdkError::from(Outcome::OutcomeUnknown { reason: None }))?;
+                if receipt.position == 0 {
+                    return Err(Outcome::OutcomeUnknown { reason: None }.into());
+                }
+                receipt
+            }
+        };
+        let retained = committed.clone();
+        self.endpoint
+            .run_changed(move |ctx| {
+                ctx.tx
+                    .put(REVOCATION, link.as_bytes(), &(space, retained))?;
+                if let Some(mut state) = ctx.tx.get::<Saved>(RECORD, link.as_bytes())? {
+                    state.ended = Some(EndedBy::Revoked);
+                    state.ended_at = Some(ctx.now);
+                    ctx.tx.put(RECORD, link.as_bytes(), &state)?;
+                }
+                ctx.tx.delete(SECRET, link.as_bytes())?;
+                ctx.tx.delete(PASSPHRASE, link.as_bytes())
+            })
+            .await
+            .map_err(|_| SdkError::from(Outcome::OutcomeUnknown { reason: None }))?;
+        Ok(committed)
+    }
+
+    async fn live_links(&self) -> Result<Vec<Declaration>> {
+        self.endpoint
+            .run(|ctx| {
+                Ok(ctx
+                    .tx
+                    .scan::<Saved>(RECORD, &[])?
+                    .into_iter()
+                    .filter(|(_, saved)| {
+                        saved.committed && saved.ended.is_none() && saved.draft.expiry > ctx.now
+                    })
+                    .map(|(_, saved)| saved.draft)
+                    .collect())
+            })
+            .await
+    }
+
+    /// One sweep of the action-time checks of every live link this endpoint created (§13.8):
+    /// serving ends, by a signed invalidation the broker journals, for a burn of an included
+    /// message, a tightening by an included author, or the loss of the creator's own
+    /// authority. A gap in what this endpoint knows ends nothing. Returns the links ended.
+    pub async fn enforce_links(&self) -> Result<Vec<LinkId>> {
+        let candidates = self.live_links().await?;
+        let mut ended = Vec::new();
+        for d in candidates {
+            let checked = {
+                let d = d.clone();
+                self.endpoint
+                    .run(move |ctx| match serving_cause(ctx, &d) {
+                        Ok(cause) => Ok(Some(cause)),
+                        // What this endpoint cannot know yet is no reason to end serving.
+                        Err(error) if !crate::receive::item_error(&error) => Err(error),
+                        Err(_) => Ok(None),
+                    })
+                    .await
+            };
+            let cause = match checked {
+                Ok(Some(Some(cause))) => cause,
+                Ok(_) => continue,
+                Err(error) => {
+                    tracing::debug!(outcome = %error.outcome(), "link check deferred");
+                    continue;
+                }
+            };
+            let cause = match cause {
+                Cause::Burn => rtk_links::wire::InvalidationCause::Burn,
+                Cause::AuthorTightening => rtk_links::wire::InvalidationCause::AuthorTightening,
+                Cause::CreatorAuthorityLost => {
+                    rtk_links::wire::InvalidationCause::CreatorAuthorityLost
+                }
+            };
+            match self
+                .domain_request(
+                    capability(d.level)?,
+                    wire::INVALIDATE.into(),
+                    rtk_links::wire::InvalidateLink {
+                        link: d.link,
+                        space: d.space,
+                        device: self.endpoint.device(),
+                        cause,
+                    },
+                )
+                .await
+            {
+                Ok(_) => {
+                    let link = d.link;
+                    self.endpoint
+                        .run_changed(move |ctx| {
+                            if let Some(mut state) = ctx.tx.get::<Saved>(RECORD, link.as_bytes())? {
+                                state.ended = Some(EndedBy::Invalidated);
+                                state.ended_at = Some(ctx.now);
+                                ctx.tx.put(RECORD, link.as_bytes(), &state)?;
+                            }
+                            ctx.tx.delete(SECRET, link.as_bytes())?;
+                            ctx.tx.delete(PASSPHRASE, link.as_bytes())
+                        })
+                        .await?;
+                    ended.push(d.link);
+                }
+                // Already ended elsewhere (revoked, expired): nothing left to end.
+                Err(error) if error.outcome() == Outcome::NotFound => {
+                    let link = d.link;
+                    self.endpoint
+                        .run_changed(move |ctx| {
+                            if let Some(mut state) = ctx.tx.get::<Saved>(RECORD, link.as_bytes())? {
+                                state.ended = Some(EndedBy::Invalidated);
+                                state.ended_at = Some(ctx.now);
+                                ctx.tx.put(RECORD, link.as_bytes(), &state)?;
+                            }
+                            Ok(())
+                        })
+                        .await?;
+                }
+                Err(error) => {
+                    tracing::debug!(outcome = %error.outcome(), "link invalidation deferred");
+                }
+            }
+        }
+        Ok(ended)
+    }
+}
+
+fn summary(info: rtk_links::endpoint::LinkInfo, origin: &str) -> Result<LinkSummary> {
+    Ok(LinkSummary {
+        public_url: public_url(&info.declaration, origin)?,
+        declaration: info.declaration,
+        state: info.state,
+        fetches: info.fetches,
+        redemptions: info.redemptions,
+        ip_classes: info.ip_classes,
+    })
+}
+
+// The paste flow (§13.10): the content is a message in a transient note-to-self space of the
+// creator, and the link is an ordinary L1 (or L2) `view` of it.
+#[derive(Clone, Serialize, Deserialize)]
+struct PasteState {
+    space: SpaceId,
+    expiry: Timestamp,
+    note: Option<crate::OutboxId>,
+}
+
+impl Endpoint {
+    /// Allocate the paste's note-to-self space once for the canonical paste `intent`.
+    pub async fn prepare_paste(
+        &self,
+        intent: [u8; 32],
+        expiry: Timestamp,
+        template: rtk_policy::TemplateDocument,
+    ) -> Result<SpaceId> {
+        self.run_changed(move |ctx| {
+            if expiry <= ctx.now || expiry.saturating_since(ctx.now) > DurationMs::from_days(30) {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            if let Some(state) = ctx.tx.get::<PasteState>(PASTE, &intent)? {
+                if state.expiry != expiry {
+                    return Err(Outcome::CasConflict.into());
+                }
+                return Ok(state.space);
+            }
+            let retention =
+                RetentionClass::new(DurationMs::ZERO, Some(expiry.saturating_since(ctx.now)))
+                    .ok_or(Outcome::Malformed)?;
+            let space = crate::space_management::create_named(
+                ctx,
+                template,
+                crate::SpaceKind::Solo,
+                crate::space_management::CreationOptions {
+                    name: "Paste".into(),
+                    policy: None,
+                    confidentiality: Confidentiality::Sealed,
+                    discoverability: Discoverability::Private,
+                    retention: Some(retention),
+                    group: rtk_mls::GroupPolicy::default(),
+                    witness_k: None,
+                    kt_max_staleness: None,
+                },
+                true,
+            )?;
+            ctx.tx.put(
+                PASTE,
+                &intent,
+                &PasteState {
+                    space,
+                    expiry,
+                    note: None,
+                },
+            )?;
+            Ok(space)
+        })
+        .await
+    }
+
+    /// The paste's note, queued once: its content is an attachment, snapshot-allowed by its own
+    /// author, and burns when the link would expire.
+    pub async fn queue_paste(
+        &self,
+        intent: [u8; 32],
+        attachment: crate::PreparedAttachment,
+    ) -> Result<crate::OutboxId> {
+        self.run_changed(move |ctx| {
+            let mut state: PasteState = ctx.tx.get(PASTE, &intent)?.ok_or(Outcome::NotFound)?;
+            if let Some(note) = state.note {
+                return Ok(note);
+            }
+            let record = crate::space::load(ctx.tx, state.space)?;
+            if record.policy.kind != crate::SpaceKind::Solo
+                || record.policy.creator != ctx.principal()?
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            let mut compose = Compose::new(
+                state.space,
+                record.main_thread,
+                Payload::Text(rtk_proto::TextPayload {
+                    text: String::new(),
+                    supersedes: None,
+                }),
+            );
+            compose.attachments.push(attachment);
+            compose.derivative_policy.snapshot = rtk_proto::DerivativeValue::Allow;
+            compose.burn = Some(rtk_proto::HeaderBurnClass {
+                triggers: BurnClass::new(vec![BurnTrigger::AtTime { at: state.expiry }]),
+                hide_until_floor: false,
+            });
+            let note = crate::outbox::queue(ctx, compose)?;
+            state.note = Some(note);
+            ctx.tx.put(PASTE, &intent, &state)?;
+            Ok(note)
+        })
+        .await
+    }
+
+    /// The accepted note of a paste.
+    pub async fn paste_message(&self, intent: [u8; 32]) -> Result<MessageRef> {
+        self.run_changed(move |ctx| {
+            let state: PasteState = ctx.tx.get(PASTE, &intent)?.ok_or(Outcome::NotFound)?;
+            let outbox = crate::outbox::load(ctx.tx, state.note.ok_or(Outcome::NotFound)?)?
+                .ok_or(Outcome::NotFound)?;
+            let crate::outbox::EntryState::Accepted { annotation, .. } = outbox.state else {
+                return Err(Outcome::JournalUnavailable.into());
+            };
+            let message = annotation.statement.message_ref();
+            ctx.tx.put(
+                PASTE_CONSENT,
+                &crate::store::seq_key(message.space, message.seq),
+                &(message, state.expiry),
+            )?;
+            Ok(message)
+        })
+        .await
+    }
+
+    /// The paste's note, if it was already queued by an earlier attempt of this paste.
+    pub async fn paste_note(&self, intent: [u8; 32]) -> Result<Option<crate::OutboxId>> {
+        self.run(move |ctx| {
+            Ok(ctx
+                .tx
+                .get::<PasteState>(PASTE, &intent)?
+                .and_then(|state| state.note))
+        })
+        .await
+    }
+}

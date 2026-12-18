@@ -100,6 +100,7 @@ pub fn authority() -> CreationAuthority {
 }
 pub fn facts() -> ActionFacts {
     ActionFacts {
+        admission_key: None,
         creator_authorized: true,
         revoked_capabilities: Default::default(),
         visible: true,
@@ -161,7 +162,7 @@ pub fn ledger_for(plan: &CreationPlan, n: u8) -> DisclosureLedger {
     let event = plan
         .disclosure_event(attempt(n), &effect_key(), &signer())
         .unwrap();
-    ledger_from_event(event)
+    ledger_from_event(event, Some(plan.declaration().link))
 }
 pub fn certificate() -> rtk_proto::DeviceCertificate {
     rtk_proto::DeviceCertificate {
@@ -174,7 +175,7 @@ pub fn certificate() -> rtk_proto::DeviceCertificate {
         issued_at: NOW,
     }
 }
-pub fn ledger_from_event(event: rtk_proto::AttemptEvent) -> DisclosureLedger {
+pub fn ledger_from_event(event: rtk_proto::AttemptEvent, link: Option<LinkId>) -> DisclosureLedger {
     let mut ledger = DisclosureLedger::new(space());
     let mut h = history();
     let auth = ledger
@@ -187,6 +188,12 @@ pub fn ledger_from_event(event: rtk_proto::AttemptEvent) -> DisclosureLedger {
             None,
         )
         .unwrap();
+    let auth = match link {
+        Some(id) => auth
+            .for_exported_object(rtk_labels::ledger::ExportedObjectId::Link(id))
+            .unwrap(),
+        None => auth,
+    };
     let lid = ledger
         .apply(
             auth,

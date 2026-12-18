@@ -1,0 +1,251 @@
+//! Opt-in custody backup and restore (PRD §7.9 "Endpoint backups", §7.11 "Backups"; spec 07).
+//!
+//! Custodian keys are backed up only when the user opts in with the exact declaration, and then
+//! only sealed to the user's recovery key. With them go the secrets this custodian holds, each
+//! as its `secret` message payload (the envelope sealed to this custodian's key and the
+//! creator-signed policy), also sealed to the recovery key: a backup is only ciphertext. A
+//! secret with a partitioned budget slice is never backed up, so a restore cannot re-spend uses:
+//! the restored custodian retires it, and those left out as revoked, burned or expired, and never
+//! accepts their envelopes again.
+//!
+//! A restore adopts the backed-up custodian identity in a custodian that holds nothing yet: the
+//! seeds are opened with the recovery key and wrapped under this host's key store, and the
+//! restored custodian holds the backed-up secrets again. The custodian being replaced stops,
+//! atomically with its check that it holds nothing, so nothing it accepts is lost with its
+//! store. It never re-mints leakage budget: each restored lineage is held with an empty slice here, so no charged release can spend bits the
+//! old custodian may already have spent; uncharged uses work as before.
+use crate::custodian::Custodian;
+use crate::error::{Error, Result};
+use crate::keys::{CustodianKeys, KeyBackup, WrappedSeeds};
+use crate::protocol::AcceptFacts;
+use rtk_crypto::{AeadNonce, KeyStore, Rng, X25519Public, X25519Secret};
+use rtk_proto::{CustodyBackup, SecretPayload};
+use rtk_types::{Outcome, SecretHandleId, SpaceId};
+use serde::{Deserialize, Serialize};
+
+const HELD_INFO: &[u8] = b"ratatoskr.custodian.custody-backup";
+/// What every operation of a custodian stopped for a restore answers until it restarts.
+const REPLACED: Outcome = Outcome::TargetUnavailable;
+const RESTORE_AAD: &[u8] = b"ratatoskr.custodian.restored-secrets";
+
+/// One held secret in a backup: its `secret` message payload, and what accepting it needs.
+#[derive(Serialize, Deserialize)]
+struct Held {
+    payload: SecretPayload,
+    facts: AcceptFacts,
+}
+
+/// What a backup holds: the secrets backed up, and the handles this custodian held that it left
+/// out (a partitioned slice, or a revoked, burned or expired secret). A restored custodian
+/// retires those: their envelopes are never accepted there again, so no restore re-spends a
+/// count or revives a revoked secret.
+#[derive(Serialize, Deserialize)]
+struct Contents {
+    held: Vec<Held>,
+    retired: Vec<SecretHandleId>,
+}
+
+/// The recovery key a 32-byte recovery seed names (§7.9): the X25519 key a ChaCha20 stream
+/// keyed by the seed yields. Only the recovery-key holder can derive it.
+pub fn recovery_key(seed: &[u8; 32]) -> X25519Secret {
+    X25519Secret::generate(&mut rtk_crypto::SeededRng::from_seed(*seed))
+}
+
+/// A backup opened with the recovery key, ready for a fresh custodian to adopt: the seeds
+/// wrapped under this host's key store, and the held secrets sealed under the restored state key.
+#[derive(Serialize, Deserialize)]
+pub struct RestoredCustody {
+    custodian: X25519Public,
+    wrapped: WrappedSeeds,
+    nonce: [u8; 12],
+    #[serde(with = "serde_bytes")]
+    held: Vec<u8>,
+}
+
+impl RestoredCustody {
+    /// The custodian whose identity this restores.
+    pub fn custodian(&self) -> X25519Public {
+        self.custodian
+    }
+
+    /// Open `backup` with the recovery key `seed` names. Refused (`decrypt-failed`) under any
+    /// other key; nothing of the backup is trusted before it opens.
+    pub fn open(
+        backup: &CustodyBackup,
+        seed: &[u8; 32],
+        store: &dyn KeyStore,
+        rng: &mut dyn Rng,
+    ) -> Result<Self> {
+        let recovery = recovery_key(seed);
+        let (keys, wrapped) = CustodianKeys::restore_backup(
+            &KeyBackup {
+                custodian: backup.custodian,
+                recovery_key: backup.recovery_key,
+                declaration: backup.declaration.clone(),
+                envelope: backup.keys.clone(),
+            },
+            &recovery,
+            store,
+            rng,
+        )?;
+        let held = rtk_crypto::hpke_open(
+            &recovery,
+            HELD_INFO,
+            &aad(backup.custodian, &backup.declaration),
+            &backup.secrets,
+        )
+        .map_err(|_| Error::new(Outcome::DecryptFailed, "custody backup does not open"))?;
+        let _: Contents = rtk_codec::from_slice(&held)?;
+        let nonce = AeadNonce::random(rng);
+        let sealed = keys.state_key().seal(&nonce, RESTORE_AAD, &held)?;
+        Ok(Self {
+            custodian: backup.custodian,
+            wrapped,
+            nonce: nonce.0,
+            held: sealed,
+        })
+    }
+
+    pub(crate) fn wrapped(&self) -> &WrappedSeeds {
+        &self.wrapped
+    }
+}
+
+fn aad(custodian: X25519Public, declaration: &str) -> Vec<u8> {
+    let mut aad = custodian.to_bytes().to_vec();
+    aad.extend_from_slice(declaration.as_bytes());
+    aad
+}
+
+impl Custodian {
+    /// Back up this custodian's keys and the secrets it holds, sealed to `recovery`, on the
+    /// user's opt-in with the exact declaration (`ceremony-required` otherwise). A revoked,
+    /// burned or expired secret, and any with a partitioned budget slice, is left out. Returns
+    /// the backup and the secrets in it, with their spaces.
+    pub async fn backup_custody(
+        &self,
+        recovery: X25519Public,
+        declaration: &str,
+    ) -> Result<(CustodyBackup, Vec<(SecretHandleId, SpaceId)>)> {
+        let keys = self.inner.keys.backup(recovery, declaration)?;
+        let now = self.now();
+        let (records, retired) = self
+            .read(|state, _| {
+                let (kept, retired): (Vec<_>, Vec<_>) =
+                    state.handles.values().cloned().partition(|record| {
+                        record.envelope.is_some()
+                            && record.bundle.policy.budget.mode.backed_up()
+                            && record.state.live(&record.bundle.policy, now, now).is_ok()
+                    });
+                Ok((
+                    kept,
+                    retired
+                        .into_iter()
+                        .map(|record| record.bundle.policy.handle)
+                        .collect::<Vec<_>>(),
+                ))
+            })
+            .await?;
+        let mut held = Vec::with_capacity(records.len());
+        let mut included = Vec::with_capacity(records.len());
+        for record in records {
+            let Some(envelope) = record.envelope.clone() else {
+                continue;
+            };
+            included.push((record.bundle.policy.handle, record.space));
+            held.push(Held {
+                payload: SecretPayload {
+                    handle: self.render(&record).await?,
+                    envelopes: vec![envelope],
+                    policy: record.bundle.encode()?,
+                },
+                facts: AcceptFacts {
+                    creator_root: record.creator_root,
+                    space: record.space,
+                    sequencer: record.sequencer,
+                    twin_of: None,
+                    origin: record.origin,
+                    relay_signers: record.relay_signers.clone(),
+                    activation: None,
+                },
+            });
+        }
+        let held = Contents { held, retired };
+        let plain = zeroize::Zeroizing::new(rtk_codec::to_vec(&held)?);
+        let secrets = rtk_crypto::hpke_seal(
+            &recovery,
+            HELD_INFO,
+            &aad(keys.custodian, declaration),
+            &plain,
+        )?;
+        Ok((
+            CustodyBackup {
+                custodian: keys.custodian,
+                recovery_key: keys.recovery_key,
+                declaration: keys.declaration,
+                keys: keys.envelope,
+                secrets,
+            },
+            included,
+        ))
+    }
+
+    /// Stop this custodian for a restore that replaces its whole store (§7.11 "Backups"), if it
+    /// holds no secret, accepted or pending its activation (`policy-denied` otherwise). The check
+    /// and the stop happen together under the commit lock, so no secret is accepted between
+    /// them: every later operation, ingest and acceptance included, is refused
+    /// (`target-unavailable`) until the custodian restarts and adopts the restore, or until
+    /// [`Custodian::resume_without_restore`] when the restore could not be kept.
+    pub async fn stop_for_restore(&self) -> Result<()> {
+        let mut durable = self.inner.durable.lock().await;
+        if let Some(outcome) = &durable.halted {
+            return Err(Error::new(outcome.clone(), "custodian halted"));
+        }
+        if !durable.state.handles.is_empty() || !durable.state.pending.is_empty() {
+            return Err(Error::new(
+                Outcome::PolicyDenied,
+                "a restore goes only into a custodian that holds no secret",
+            ));
+        }
+        durable.halted = Some(REPLACED);
+        Ok(())
+    }
+
+    /// Serve again after [`Custodian::stop_for_restore`], when the restore was not kept.
+    pub async fn resume_without_restore(&self) {
+        let mut durable = self.inner.durable.lock().await;
+        if durable.halted == Some(REPLACED) {
+            durable.halted = None;
+        }
+    }
+
+    /// Hold the secrets of a restored backup again (§7.11 "Backups"). Each is accepted as this
+    /// custodian held it, with an empty leakage slice: a restore never re-mints charged-channel
+    /// budget. One secret's fault is logged and leaves the others to restore.
+    pub(crate) async fn restore_held(&self, restored: &RestoredCustody) -> Result<usize> {
+        let plain = self
+            .inner
+            .keys
+            .state_key()
+            .open(&AeadNonce(restored.nonce), RESTORE_AAD, &restored.held)
+            .map_err(|_| Error::new(Outcome::DecryptFailed, "restored secrets do not open"))?;
+        let Contents { held, retired } = rtk_codec::from_slice(&plain)?;
+        self.transact(|txn, _| {
+            for slot in &retired {
+                txn.registry_mut().retire_slot(*slot);
+            }
+            Ok(())
+        })
+        .await?;
+        let mut count = 0;
+        for Held { payload, facts } in held {
+            match self.accept_restored(payload, facts).await {
+                Ok(_) => count += 1,
+                Err(error) => {
+                    tracing::warn!(outcome = %error.outcome, "a backed-up secret was not restored")
+                }
+            }
+        }
+        Ok(count)
+    }
+}

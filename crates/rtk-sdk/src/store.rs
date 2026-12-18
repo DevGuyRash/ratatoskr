@@ -49,6 +49,7 @@ const STORED: Limits = Limits {
 pub(crate) mod kind {
     pub const SINGLETON: &str = "singleton";
     pub const PEER: &str = "peer";
+    pub const DEVICE_PRINCIPAL: &str = "device-principal-cache";
     pub const ADMISSION: &str = "admission";
     pub const ADMISSION_DATA: &str = "admission-data";
     pub const SPACE: &str = "space";
@@ -288,6 +289,7 @@ impl Db {
             tx.raw().execute_batch(SCHEMA)?;
             // Derived label inputs are disposable across builds; never migrate a cache layout.
             tx.delete_prefix(LABEL_INPUT_CACHE, &[])?;
+            tx.delete_prefix(kind::DEVICE_PRINCIPAL, &[])?;
             // PRD §4.2/§22.8: old signed/persisted layouts require an explicit migration.
             // Refuse before loading MLS or partially opening a legacy space collection.
             let version: Option<u32> = tx.get(kind::SINGLETON, RECORD_VERSION_KEY)?;
@@ -314,11 +316,17 @@ impl Db {
         // not that post-commit checkpoint against another independently opened handle.
         let _gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
         let mut failure = None;
-        let result = self.store.with_txn(|tx| match apply(&Tx { tx }) {
-            Ok(value) => Ok(value),
-            Err(error) => {
-                failure = Some(error);
-                Err(StoreError::Invalid("transaction rolled back".into()))
+        let result = self.store.with_txn(|tx| {
+            let lookup = record_lookup(tx);
+            match apply(&Tx {
+                tx,
+                lookup: &lookup,
+            }) {
+                Ok(value) => Ok(value),
+                Err(error) => {
+                    failure = Some(error);
+                    Err(StoreError::Invalid("transaction rolled back".into()))
+                }
             }
         });
         match (result, failure) {
@@ -332,6 +340,29 @@ impl Db {
 /// One live endpoint transaction.
 pub(crate) struct Tx<'a> {
     tx: &'a Transaction<'a>,
+    lookup: &'a RecordLookup<'a>,
+}
+
+type RecordLookup<'a> = dyn Fn(&str, &[u8]) -> rusqlite::Result<Option<Vec<u8>>> + 'a;
+
+// Keep the prepared statement inside its transaction. Prepare lazily because
+// setup creates the table inside the first transaction. Never cache row data.
+fn record_lookup(
+    tx: &Transaction<'_>,
+) -> impl Fn(&str, &[u8]) -> rusqlite::Result<Option<Vec<u8>>> {
+    let cached = std::cell::Cell::new(None);
+    move |kind, key| {
+        let mut statement = match cached.take() {
+            Some(statement) => statement,
+            None => tx.prepare("SELECT value FROM sdk_records WHERE kind=?1 AND key=?2")?,
+        };
+        let value = statement
+            .query_row(params![kind, key], |row| row.get(0))
+            .optional()?;
+        statement.clear_bindings();
+        cached.set(Some(statement));
+        Ok(value)
+    }
 }
 
 impl Tx<'_> {
@@ -345,14 +376,7 @@ impl Tx<'_> {
         kind: &str,
         key: &[u8],
     ) -> Result<Option<T>> {
-        let value: Option<Vec<u8>> = self
-            .tx
-            .query_row(
-                "SELECT value FROM sdk_records WHERE kind=?1 AND key=?2",
-                params![kind, key],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let value = (self.lookup)(kind, key)?;
         value.map(|bytes| stored(kind, &bytes)).transpose()
     }
 
@@ -388,7 +412,7 @@ impl Tx<'_> {
         value: &T,
     ) -> Result<()> {
         let bytes = encode(value)?;
-        self.invalidate_label_inputs(kind, key, Some(&bytes))?;
+        self.invalidate_derived_inputs(kind, key, Some(&bytes))?;
         self.tx.execute(
             "INSERT INTO sdk_records(kind,key,value,secret) VALUES (?1,?2,?3,NULL)
              ON CONFLICT(kind,key) DO UPDATE SET value=excluded.value",
@@ -406,7 +430,7 @@ impl Tx<'_> {
         secret: Option<&[u8]>,
     ) -> Result<()> {
         let bytes = encode(value)?;
-        self.invalidate_label_inputs(kind, key, Some(&bytes))?;
+        self.invalidate_derived_inputs(kind, key, Some(&bytes))?;
         self.tx.execute(
             "INSERT INTO sdk_records(kind,key,value,secret) VALUES (?1,?2,?3,?4)
              ON CONFLICT(kind,key) DO UPDATE SET value=excluded.value, secret=excluded.secret",
@@ -438,7 +462,7 @@ impl Tx<'_> {
     }
 
     pub(crate) fn delete(&self, kind: &str, key: &[u8]) -> Result<()> {
-        self.invalidate_label_inputs(kind, key, None)?;
+        self.invalidate_derived_inputs(kind, key, None)?;
         self.tx.execute(
             "DELETE FROM sdk_records WHERE kind=?1 AND key=?2",
             params![kind, key],
@@ -448,7 +472,7 @@ impl Tx<'_> {
 
     /// Delete every record of `kind` whose key starts with `prefix`.
     pub(crate) fn delete_prefix(&self, kind: &str, prefix: &[u8]) -> Result<()> {
-        self.invalidate_label_inputs(kind, prefix, None)?;
+        self.invalidate_derived_inputs(kind, prefix, None)?;
         match upper_bound(prefix) {
             Some(upper) => self.tx.execute(
                 "DELETE FROM sdk_records WHERE kind=?1 AND key>=?2 AND key<?3",
@@ -465,7 +489,19 @@ impl Tx<'_> {
     /// PRD §3.5/§7.5: invalidate derived inputs in the same transaction as their evidence.
     /// Policy generation and roster epoch are checked by the cache reader. Evidence changes
     /// are rare, so invalidating all spaces avoids a second index of cross-space dependencies.
-    fn invalidate_label_inputs(&self, kind: &str, key: &[u8], value: Option<&[u8]>) -> Result<()> {
+    fn invalidate_derived_inputs(
+        &self,
+        kind: &str,
+        key: &[u8],
+        value: Option<&[u8]>,
+    ) -> Result<()> {
+        if kind == kind::PEER {
+            self.tx.execute(
+                "DELETE FROM sdk_records WHERE kind=?1 AND NOT EXISTS(
+                    SELECT 1 FROM sdk_records WHERE kind=?2 AND key=?3 AND value=?4)",
+                params![kind::DEVICE_PRINCIPAL, kind, key, value],
+            )?;
+        }
         let relevant = matches!(
             kind,
             kind::PEER
@@ -630,6 +666,28 @@ mod tests {
     use super::*;
     use crate::receive::{item_error, permanent_fault};
     use rtk_types::{HasOutcome, Outcome};
+
+    #[test]
+    fn repeated_reads_follow_writes_and_savepoint_rollback() {
+        let db = Db::new(EndpointStore::in_memory().unwrap(), [19; 32]).unwrap();
+        db.txn(|tx| {
+            let read = |kind, key| tx.get::<u64>(kind, key);
+            assert_eq!(read("first", b"a")?, None);
+            tx.put("first", b"a", &7_u64)?;
+            tx.put("first", b"b", &11_u64)?;
+            tx.put("second", b"a", &13_u64)?;
+            assert_eq!(read("first", b"a")?, Some(7));
+            assert_eq!(read("first", b"b")?, Some(11));
+            assert_eq!(read("second", b"a")?, Some(13));
+            tx.raw().execute_batch("SAVEPOINT edit")?;
+            tx.put("first", b"a", &17_u64)?;
+            assert_eq!(read("first", b"a")?, Some(17));
+            tx.raw().execute_batch("ROLLBACK TO edit; RELEASE edit")?;
+            assert_eq!(read("first", b"a")?, Some(7));
+            Ok(())
+        })
+        .unwrap();
+    }
 
     /// A record this endpoint stored that does not decode is the endpoint's own fault, whichever
     /// way it is read, and recurs on every read; the same bytes as wire input are the item's.

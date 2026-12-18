@@ -21,7 +21,8 @@ async fn release() {
     .unwrap();
 }
 fn signal(value: &str) {
-    println!("RTK-{value}");
+    // Serial libtest leaves the test name on the current line.
+    println!("\nRTK-{value}");
     std::io::stdout().flush().unwrap();
 }
 
@@ -109,7 +110,7 @@ pub async fn processes(env: &[(&str, String)]) {
     let spawn = |mode: &str| {
         let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
         command
-            .args(["--exact", "fence_child", "--nocapture"])
+            .args(["--exact", "fence_child", "--nocapture", "--test-threads=1"])
             .env("RTK_STORE_TEST_ROLE", mode)
             .envs(env.iter().map(|(k, v)| (*k, v)))
             .stdin(Stdio::piped())

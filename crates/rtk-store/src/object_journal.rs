@@ -18,6 +18,10 @@ use std::time::Duration;
 
 const MAX_BODY: usize = 16 * 1024 * 1024;
 const REQUESTED_RETENTION: &str = "x-amz-meta-rtk-retain-until";
+/// For independent journals, readers need conditional write access to the head object.
+/// A previously unverified retention lock must be repaired and verified before returning
+/// the head, including during a dedup retry that may never reach append_cas. The repair
+/// preserves the holder and generation and can fence a concurrent writer once.
 #[derive(Clone)]
 pub struct ObjectJournalStore<S> {
     client: Client,
@@ -401,7 +405,10 @@ where
             // A legacy head or a failed lock verification must not wedge the journal.
             // Re-lock the same head under its ETag; a concurrent successor fences this
             // repair. save_head verifies the newly written version before returning it.
-            let tag = self.save_head(&document, object.tag).await?;
+            let tag = self
+                .save_head(&document, object.tag)
+                .await?
+                .ok_or(StoreError::CommitUnknown)?;
             return Ok((document, Some(tag)));
         }
         Ok((document, object.tag))
@@ -448,11 +455,14 @@ where
     async fn committed_dedup(
         &self,
         mut cursor: JournalHead,
+        indexed_position: u64,
         key: DedupKey,
     ) -> StoreResult<Option<JournalEntry>> {
         // An append-only index may name an orphan. Only a matching entry reachable from
         // the committed head counts, including a later retry that left the index intact.
-        while cursor.position > 0 {
+        // The immutable index is reserved before writing the first candidate entry.
+        // A later winner can only be at that position or above it.
+        while cursor.position >= indexed_position {
             let entry = self.entry(cursor).await?;
             if entry.dedup_key() == key {
                 return Ok(Some(entry));
@@ -466,7 +476,11 @@ where
         }
         Ok(None)
     }
-    async fn save_head(&self, document: &HeadDocument, tag: Option<String>) -> StoreResult<String> {
+    async fn save_head(
+        &self,
+        document: &HeadDocument,
+        tag: Option<String>,
+    ) -> StoreResult<Option<String>> {
         let condition = tag
             .map(|t| ("if-match", t))
             .unwrap_or(("if-none-match", "*".into()));
@@ -480,7 +494,7 @@ where
             .await?;
         match response.status {
             StatusCode::PRECONDITION_FAILED => Err(StoreError::Fenced),
-            s if s.is_success() => response.tag.ok_or(StoreError::CommitUnknown),
+            s if s.is_success() => Ok(response.tag),
             s if s.is_server_error() => Err(StoreError::CommitUnknown),
             _ => Err(StoreError::Unavailable),
         }
@@ -546,10 +560,11 @@ where
         Ok(self.load_head(scope).await?.0.head)
     }
     async fn find_dedup(&self, scope: Scope, key: DedupKey) -> StoreResult<Option<JournalEntry>> {
-        if self.dedup_index(scope, key).await?.is_none() {
+        let Some(prior) = self.dedup_index(scope, key).await? else {
             return Ok(None);
-        }
-        self.committed_dedup(self.head(scope).await?, key).await
+        };
+        self.committed_dedup(self.head(scope).await?, prior.position, key)
+            .await
     }
     async fn read_from(
         &self,
@@ -617,8 +632,10 @@ where
         }
         let index_key = self.key(scope, &format!("dedup/{}", hex(&key.0)))?;
         let prior = self.dedup_index(scope, key).await?;
-        if prior.is_some()
-            && let Some(entry) = self.committed_dedup(document.head, key).await?
+        if let Some(index) = prior
+            && let Some(entry) = self
+                .committed_dedup(document.head, index.position, key)
+                .await?
         {
             return Ok(AppendOutcome::Deduplicated(entry));
         }

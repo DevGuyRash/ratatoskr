@@ -41,6 +41,17 @@ fn clap_failures_name_the_requested_catalogue_operation() {
     for (words, expected) in [
         (vec!["secret", "put", "--unknown"], "secret.put"),
         (vec!["role", "edit", "--unknown"], "role.edit"),
+        (vec!["directory", "search", "--unknown"], "directory.search"),
+        (vec!["thread", "list", "--unknown"], "thread.list"),
+        (vec!["request", "submit", "--unknown"], "request.submit"),
+        (vec!["inbox", "watch", "--unknown"], "inbox.watch"),
+        (vec!["claim", "renew", "--unknown"], "claim.renew"),
+        (vec!["controller", "object", "--unknown"], "identity.veto"),
+        (vec!["space", "labels-set", "--unknown"], "space.labels.set"),
+        (
+            vec!["call", "set-speaking-mode", "--unknown"],
+            "call.set_speaking_mode",
+        ),
         (
             vec!["consent", "derivative-relax", "--unknown"],
             "consent.derivative-relax",
@@ -96,27 +107,56 @@ fn missing_api_token_matches_mcp_policy_denial() {
     assert_eq!(value["reply"]["outcome"], "policy-denied");
 }
 
+#[cfg(feature = "rehearse")]
 #[test]
-fn rehearsal_failure_reports_seed_and_missing_prerequisite() {
-    let binary = rtk_testkit::bin_path("rtk-cli", "rtk");
-    let output = Command::new(binary)
-        .args(["--json", "rehearse", "--scenario", "H-CNT-2", "--seed", "1"])
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1));
+fn rehearsal_reports_all_102_passes_for_every_requested_seed() {
+    let home = tempfile::tempdir().unwrap();
+    let run = |scenario: &str, seeds: &str| {
+        Command::new(env!("CARGO_BIN_EXE_rtk"))
+            .arg("--state-dir")
+            .arg(home.path())
+            .args([
+                "--json",
+                "rehearse",
+                "--scenario",
+                scenario,
+                "--seeds",
+                seeds,
+            ])
+            .output()
+            .unwrap()
+    };
+    let output = run("all", "3");
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(value["reply"]["outcome"], "failed");
-    let reason = value["reply"]["reason"].as_str().unwrap();
-    assert!(reason.contains("H-CNT-2 seed 1"));
-    assert!(reason.contains("Federation coordinator"));
+    assert!(output.status.success(), "{value}");
+    let result = &value["reply"]["result"];
+    assert_eq!(result["passed"], true);
+    let rows = result["scenarios"].as_array().unwrap();
+    assert_eq!(rows.len(), 306);
+    for (seed, rows) in rows.as_chunks::<102>().0.iter().enumerate() {
+        assert!(
+            rows.iter()
+                .all(|r| r["passed"] == true && r["seed"] == seed && r["outcome"].is_null())
+        );
+        assert!(
+            rows.iter()
+                .map(|r| r["scenario"].as_str().unwrap())
+                .eq(rtk_harness::scenario_registry().iter().copied())
+        );
+    }
+    let unknown = run("H-UNKNOWN-1", "1");
+    assert!(!unknown.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&unknown.stdout).unwrap();
+    assert_eq!(value["reply"]["outcome"], "not-found");
 }
 
 #[test]
-fn bridged_dm_reports_its_catalogue_dependency() {
+fn bridged_dm_rejects_a_second_target() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_rtk"))
         .args([
             "--json",
             "dm",
+            "another-peer",
             "--from-bridged",
             "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
         ])
@@ -124,12 +164,28 @@ fn bridged_dm_reports_its_catalogue_dependency() {
         .output()
         .unwrap();
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(output.status.code(), Some(4));
-    assert_eq!(value["reply"]["outcome"], "target-unavailable");
-    assert!(
-        value["reply"]["reason"]
-            .as_str()
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(value["reply"]["outcome"], "malformed");
+}
+
+#[test]
+fn inbox_and_watch_start_with_an_immediate_bounded_page() {
+    use clap::Parser;
+    use rtk_api::OperationId;
+    use rtk_cli::command::{Cli, invocation};
+
+    for (args, operation) in [
+        (&["rtk", "inbox"][..], OperationId::Inbox),
+        (&["rtk", "inbox", "watch"][..], OperationId::InboxWatch),
+    ] {
+        let request = invocation(Cli::try_parse_from(args).unwrap().command)
             .unwrap()
-            .contains("rtk-api DmRequest")
-    );
+            .unwrap();
+        assert_eq!(request.operation, operation);
+        let body: serde_json::Value = serde_json::from_slice(&request.arguments).unwrap();
+        assert_eq!(body["page"]["limit"], 256);
+        assert_eq!(body["wait"], 0);
+        assert_eq!(body["mentioned"], false);
+        assert_eq!(body["replied_to"], false);
+    }
 }

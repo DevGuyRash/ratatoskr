@@ -27,17 +27,47 @@ fn json(path: &Path, value: &impl serde::Serialize) {
 }
 fn private(path: &Path, bytes: &[u8]) {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
+    rtk_crypto::private_fs::create(path)
         .unwrap()
         .write_all(bytes)
         .unwrap();
 }
+async fn start_managed(path: &Path) -> tokio::process::Child {
+    let config = rtk_gateway::launch::load(path).unwrap();
+    let mut managed = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk-gateway"))
+        .arg("managed")
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    use rtk_sdk::services::api::{Request as ManagementRequest, dto};
+    let started = managed_call(
+        managed.stdin.as_mut().unwrap(),
+        managed.stdout.as_mut().unwrap(),
+        ManagementRequest::GatewayStart(dto::GatewayRequest {
+            operator: "gateway test operator".into(),
+            infrastructure: "gateway account".into(),
+            custodian: config.custodian_device.unwrap(),
+            listen: config.listen,
+        }),
+    )
+    .await;
+    assert_eq!(started["reply"]["status"], "completed", "{started}");
+    managed
+}
+
+// A managed pipe gives Windows tests an acknowledged shutdown without
+// sending a console interrupt to unrelated processes.
+#[cfg(windows)]
 async fn start(config: &Path) -> tokio::process::Child {
+    start_managed(config).await
+}
+#[cfg(not(windows))]
+use start_standalone as start;
+async fn start_standalone(config: &Path) -> tokio::process::Child {
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk-gateway"))
         .arg("run")
         .arg(config)
@@ -60,12 +90,26 @@ async fn start(config: &Path) -> tokio::process::Child {
     child
 }
 async fn stop(mut child: tokio::process::Child) {
-    let pid = child.id().unwrap();
-    tokio::process::Command::new("kill")
-        .args(["-INT", &pid.to_string()])
-        .status()
-        .await
-        .unwrap();
+    #[cfg(windows)]
+    {
+        use rtk_sdk::services::api::{Request, dto};
+        let reply = managed_call(
+            child.stdin.as_mut().unwrap(),
+            child.stdout.as_mut().unwrap(),
+            Request::GatewayStop(dto::Empty {}),
+        )
+        .await;
+        assert_eq!(reply["reply"]["status"], "completed", "{reply}");
+    }
+    #[cfg(not(windows))]
+    {
+        let pid = child.id().unwrap();
+        tokio::process::Command::new("kill")
+            .args(["-INT", &pid.to_string()])
+            .status()
+            .await
+            .unwrap();
+    }
     assert!(
         tokio::time::timeout(Duration::from_secs(30), child.wait())
             .await
@@ -275,31 +319,6 @@ async fn scenario(mut env: Env) {
         .create_space(template, SpaceKind::Group)
         .await
         .unwrap();
-    let core_identity = common::Identity {
-        principal: member.principal,
-        device: member.device,
-        key: member
-            .keystore
-            .signing_key(rtk_sdk::DEVICE_KEY)
-            .unwrap()
-            .unwrap(),
-        certificate: identity.certificate.clone(),
-        credential: identity.credential.clone(),
-    };
-    let mut raw = common::Client::connect(broker.addr, &env.ca, &core_identity).await;
-    let frame = raw
-        .call(&rtk_broker::wire::SpaceCreate {
-            space,
-            epoch: 0,
-            policy: rtk_broker::SpacePolicy::new_private(member.principal),
-        })
-        .await;
-    assert!(
-        !frame.is::<rtk_proto::Refused>(),
-        "{:?}",
-        frame.open::<rtk_proto::Refused>()
-    );
-    raw.close().await;
     let connector = || {
         rtk_sdk::WssConnector::new(
             sdk::loopback_network(&env.ca, pki.clock.clone(), &[broker.addr.port()]),
@@ -307,12 +326,14 @@ async fn scenario(mut env: Env) {
             rtk_net::Limits::default(),
         )
     };
-    let client = BrokerClient::start_gateway(member.endpoint.clone(), connector());
+    let client = BrokerClient::start_bootstrap(member.endpoint.clone(), connector());
     assert_eq!(pki.broker.verifying_key(), broker.key);
     client
         .connected(WAIT)
         .await
         .unwrap_or_else(|e| panic!("broker session {e}; {:?}", *client.status().borrow()));
+    member.endpoint.publish_space(&client, space).await.unwrap();
+    client.flush();
     let export = member
         .endpoint
         .publish_authority(
@@ -558,16 +579,33 @@ async fn scenario(mut env: Env) {
         created_links.push(pair);
     }
     client.register_gateway_state().await.unwrap();
+    // A refused import must not turn a recorded disclosure into a live link.
+    // Repeating a signed import after that refusal must count exactly one link.
+    let (creation, header) = &created_links[0];
+    let mut changed = creation.clone();
+    changed.statement.sealed_declaration.push(1);
+    let inventory = || member.endpoint.space_inventories(space);
+    let before = inventory().await.unwrap().exported.live;
+    let rejected = client.import_gateway_link(changed, header.clone()).await;
+    assert!(
+        matches!(rejected, Err(ref error) if rtk_types::HasOutcome::outcome(error) == rtk_types::Outcome::SignatureInvalid)
+    );
+    assert_eq!(inventory().await.unwrap().exported.live, before);
+    for _ in 0..2 {
+        client
+            .import_gateway_link(creation.clone(), header.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            inventory().await.unwrap().exported.live.get("link"),
+            Some(&1)
+        );
+    }
     client.close().await;
     let state = sdk::process::snapshot(&member, pki.now());
-    std::fs::set_permissions(state.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    std::fs::create_dir(state.path().join("endpoint-keys")).unwrap();
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(
-        state.path().join("endpoint-keys"),
-        std::fs::Permissions::from_mode(0o700),
-    )
-    .unwrap();
+    rtk_sdk::services::ipc::ensure_secure_socket_dir(state.path().join("endpoint-keys")).unwrap();
     std::fs::rename(
         state.path().join("machine-key"),
         state.path().join("endpoint-keys/machine.key"),
@@ -612,7 +650,7 @@ async fn scenario(mut env: Env) {
     let mut config = GatewayConfig {
         acme: None,
         state: state.path().to_owned(),
-        custodian_device: None,
+        custodian_device: Some(member.device),
         listen: format!("127.0.0.1:{port}").parse().unwrap(),
         origin: origin.clone(),
         operator_key: controller.verifying_key(),
@@ -702,8 +740,7 @@ async fn scenario(mut env: Env) {
     }
     json(&path("config.json"), &config);
     let handoffs = state.path().join("delegate-handoffs");
-    std::fs::create_dir(&handoffs).unwrap();
-    std::fs::set_permissions(&handoffs, std::fs::Permissions::from_mode(0o700)).unwrap();
+    rtk_sdk::services::ipc::ensure_secure_socket_dir(&handoffs).unwrap();
     private(&handoffs.join("expired"), &[1, 2, 3]);
     private(
         &handoffs.join("expired.expires"),
@@ -713,6 +750,9 @@ async fn scenario(mut env: Env) {
         &handoffs.join("retrieved.expires"),
         &rtk_codec::to_vec(&rtk_types::Timestamp::UNIX_EPOCH).unwrap(),
     );
+    #[cfg(windows)]
+    rtk_crypto::private_fs::directory(state.path()).unwrap();
+    #[cfg(unix)]
     assert_eq!(
         std::fs::metadata(state.path())
             .unwrap()
@@ -774,28 +814,23 @@ async fn scenario(mut env: Env) {
     .unwrap();
     stop(child).await;
     let inventory_reader = state.path().join("inventory-reader");
-    std::fs::create_dir(&inventory_reader).unwrap();
+    broker_directory(&inventory_reader);
     std::fs::copy(
         state.path().join("endpoint.db"),
         inventory_reader.join("endpoint.db"),
     )
     .unwrap();
     std::fs::copy(state.path().join("now"), inventory_reader.join("now")).unwrap();
-    std::fs::copy(
-        state.path().join("endpoint-keys/machine.key"),
-        inventory_reader.join("machine-key"),
-    )
-    .unwrap();
-    std::os::unix::fs::symlink(
-        state.path().join("endpoint-keys/keys"),
-        inventory_reader.join("keys"),
-    )
-    .unwrap();
-    std::os::unix::fs::symlink(
-        state.path().join("endpoint-keys/keys.params"),
-        inventory_reader.join("keys.params"),
-    )
-    .unwrap();
+    for (source, target) in [
+        ("machine.key", "machine-key"),
+        ("keys", "keys"),
+        ("keys.params", "keys.params"),
+    ] {
+        let mut key =
+            rtk_crypto::private_fs::open(state.path().join("endpoint-keys").join(source)).unwrap();
+        let mut copy = rtk_crypto::private_fs::create(inventory_reader.join(target)).unwrap();
+        std::io::copy(&mut key, &mut copy).unwrap();
+    }
     let (gateway_endpoint, _) = sdk::process::open(&inventory_reader).await;
     let inventories = gateway_endpoint.gateway_inventories(space).await.unwrap();
     assert_eq!(inventories.len(), 1);
@@ -1372,10 +1407,11 @@ async fn scenario(mut env: Env) {
         serde_json::to_value(work).unwrap(),
         "{a2a}"
     );
+    // The default broker accepts custom leases up to ten minutes.
     let wrong_lease = http(
         &network,
         format!("{origin}/v1/operations/claim"),
-        Some(serde_json::json!({"space":space,"request":work,"generation":1,"lease":1000})),
+        Some(serde_json::json!({"space":space,"request":work,"generation":1,"lease":600001})),
         Some(&authorization),
         Some((&key, &key_id, "wrong-lease")),
     )
@@ -1387,7 +1423,7 @@ async fn scenario(mut env: Env) {
     let no_claim = http(
         &network,
         format!("{origin}/v1/operations/claim"),
-        Some(serde_json::json!({"space":space,"request":work,"generation":1,"lease":600000})),
+        Some(serde_json::json!({"space":space,"request":work,"generation":1,"lease":240000})),
         Some(&no_claim_header),
         Some((&key, &key_id, "no-claim-right")),
     )
@@ -1399,7 +1435,7 @@ async fn scenario(mut env: Env) {
     let claim = http(
         &network,
         format!("{origin}/v1/operations/claim"),
-        Some(serde_json::json!({"space":space,"request":work,"generation":1,"lease":600000})),
+        Some(serde_json::json!({"space":space,"request":work,"generation":1,"lease":240000})),
         Some(&authorization),
         Some((&key, &key_id, "claim-1")),
     )
@@ -1505,32 +1541,11 @@ async fn scenario(mut env: Env) {
         );
     }
     drop(reader);
-    config.custodian_device = Some(member.device);
     json(&path("config.json"), &config);
-    let mut managed = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk-gateway"))
-        .arg("managed")
-        .arg(path("config.json"))
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::inherit())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+    use rtk_sdk::services::api::{Request as ManagementRequest, dto};
+    let mut managed = start_managed(&path("config.json")).await;
     let mut input = managed.stdin.take().unwrap();
     let mut output = managed.stdout.take().unwrap();
-    use rtk_sdk::services::api::{Request as ManagementRequest, dto};
-    let started = managed_call(
-        &mut input,
-        &mut output,
-        ManagementRequest::GatewayStart(dto::GatewayRequest {
-            operator: "gateway test operator".into(),
-            infrastructure: "gateway account".into(),
-            custodian: member.device,
-            listen: config.listen,
-        }),
-    )
-    .await;
-    assert_eq!(started["reply"]["status"], "completed", "{started}");
     let created_principal = rtk_types::PrincipalId::from_bytes([128; 16]);
     let created = managed_call(
         &mut input,
@@ -1549,6 +1564,9 @@ async fn scenario(mut env: Env) {
         .as_str()
         .unwrap();
     let credential_file = handoffs.join(proposal);
+    #[cfg(windows)]
+    rtk_crypto::private_fs::open(&credential_file).unwrap();
+    #[cfg(unix)]
     assert_eq!(
         std::fs::metadata(&credential_file)
             .unwrap()
@@ -1671,12 +1689,43 @@ async fn scenario(mut env: Env) {
         .delegates
         .retain(|delegate| delegate.token_file == path("no-claim.token"));
     json(&path("config.json"), &config);
-    let host = start(&path("config.json")).await;
+    let host = start_standalone(&path("config.json")).await;
+    assert_eq!(
+        http(&network, format!("{origin}/"), None, None, None)
+            .await
+            .status,
+        200
+    );
+    #[cfg(not(windows))]
     stop(host).await;
+    #[cfg(windows)]
+    {
+        let mut host = host;
+        host.kill().await.unwrap();
+    }
     sender_client.close().await;
     broker.stop().await;
 }
-on_both! { standalone_gateway => scenario; }
+
+async fn run_process_scenario(env: Env) {
+    // The complete process scenario overflows libtest's default stack on debug MSVC.
+    let runtime = tokio::runtime::Handle::current();
+    std::thread::Builder::new()
+        .name(
+            std::thread::current()
+                .name()
+                .unwrap_or("standalone_gateway")
+                .to_owned(),
+        )
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || runtime.block_on(scenario(env)))
+        .unwrap()
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+on_both! { standalone_gateway => run_process_scenario; }
+
 #[test]
 fn undeclared_binary_refuses_before_listening() {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_rtk-gateway"))

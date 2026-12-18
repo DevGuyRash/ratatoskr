@@ -10,7 +10,7 @@ use crate::operation::OperationRegistry;
 use biscuit_auth::builder::{Algorithm, Rule, Term};
 use biscuit_auth::datalog::SymbolTable;
 use biscuit_auth::{
-    Authorizer, AuthorizerBuilder, AuthorizerLimits, Biscuit, KeyPair, PrivateKey, PublicKey,
+    Authorizer, AuthorizerBuilder, AuthorizerLimits, Biscuit, PrivateKey, PublicKey,
 };
 use rtk_crypto::Rng;
 use rtk_types::{EffectClass, Generation, Param, Timestamp, WakeLevel, defaults};
@@ -25,6 +25,9 @@ pub const MAX_TOKEN_BYTES: usize = 64 * 1024;
 pub const MAX_FACTS: u64 = 1_000;
 /// Bounded Datalog iteration limit used for every authorization.
 pub const MAX_ITERATIONS: u64 = 100;
+/// Each query or final authorization may match a full fact set. The wrapper
+/// does not generate Cartesian products of arbitrary holder or rights facts.
+pub const MAX_STEPS: u64 = MAX_FACTS;
 /// A finite deadline large enough that Biscuit's monotonic watchdog cannot affect a decision.
 pub const MAX_TIME: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
 
@@ -61,9 +64,8 @@ impl CapabilityIssuer {
     pub fn root(&self) -> Result<CapabilityRoot, PolicyError> {
         let key = PrivateKey::from_bytes(self.seed.as_ref(), Algorithm::Ed25519)
             .map_err(|_| PolicyError::InvalidToken)?;
-        let pair = KeyPair::from(&key);
         Ok(CapabilityRoot(
-            pair.public()
+            key.public()
                 .to_bytes()
                 .try_into()
                 .map_err(|_| PolicyError::InvalidToken)?,
@@ -92,7 +94,6 @@ impl CapabilityIssuer {
         validate_claims(registry, now, claims)?;
         let private = PrivateKey::from_bytes(self.seed.as_ref(), Algorithm::Ed25519)
             .map_err(|_| PolicyError::InvalidToken)?;
-        let root = KeyPair::from(&private);
         let mut params = HashMap::new();
         params.insert("issuer".to_owned(), Term::Str(claims.issuer.clone()));
         params.insert("audience".to_owned(), Term::Str(claims.audience.clone()));
@@ -149,9 +150,8 @@ impl CapabilityIssuer {
         let builder = biscuit_auth::Biscuit::builder()
             .code_with_params(source, params, HashMap::new())
             .map_err(|_| PolicyError::InvalidToken)?;
-        let mut rng_ref = rng;
         let biscuit = builder
-            .build_with_rng(&root, SymbolTable::default(), &mut rng_ref)
+            .build_with_key_pair(&private, SymbolTable::default(), &next_key(rng)?)
             .map_err(|_| PolicyError::InvalidToken)?;
         let bytes = biscuit.to_vec().map_err(|_| PolicyError::InvalidToken)?;
         CapabilityToken::from_bytes(bytes)
@@ -260,6 +260,20 @@ impl CapabilityToken {
         self.bytes.to_vec()
     }
 
+    /// Verify and remove the private proof for transport in a public header (§22.6).
+    /// The bearer itself must never be returned, even for an already sealed token.
+    pub fn sealed_bytes(&self, root: CapabilityRoot) -> Result<Vec<u8>, PolicyError> {
+        let sealed = self
+            .parse(root)?
+            .seal()
+            .and_then(|token| token.to_vec())
+            .map_err(|_| PolicyError::InvalidToken)?;
+        if sealed.as_slice() == self.bytes.as_slice() {
+            return Err(PolicyError::InvalidToken);
+        }
+        Ok(sealed)
+    }
+
     fn parse(&self, root: CapabilityRoot) -> Result<Biscuit, PolicyError> {
         let public = PublicKey::from_bytes(root.as_bytes(), Algorithm::Ed25519)
             .map_err(|_| PolicyError::InvalidToken)?;
@@ -306,8 +320,7 @@ impl CapabilityToken {
             .authorizer()
             .map_err(|_| PolicyError::InvalidToken)?;
         let current = token_holders(&mut authorizer, biscuit.block_count())?;
-        let delegator_keypair = KeyPair::from(delegator);
-        let delegator_holder: [u8; 32] = delegator_keypair
+        let delegator_holder: [u8; 32] = delegator
             .public()
             .to_bytes()
             .try_into()
@@ -330,10 +343,8 @@ impl CapabilityToken {
             .map_err(|_| PolicyError::InvalidToken)?
             .create_block(delegator, block)
             .map_err(|_| PolicyError::InvalidToken)?;
-        let mut rng_ref = rng;
-        let next_keypair = KeyPair::new_with_rng(Algorithm::Ed25519, &mut rng_ref);
         let child = biscuit
-            .append_third_party_with_keypair(delegator_keypair.public(), third_party, next_keypair)
+            .append_third_party_with_key(delegator.public(), third_party, next_key(rng)?)
             .map_err(|_| PolicyError::InvalidToken)?;
         CapabilityToken::from_bytes(child.to_vec().map_err(|_| PolicyError::InvalidToken)?)
     }
@@ -524,8 +535,10 @@ pub fn verify_capability(
     {
         return Err(PolicyError::PolicyDenied);
     }
+    // Holder discovery already charged its own bounded queries. Give the final checks
+    // their own budget, independent of how many delegations preceded them.
     authorizer
-        .authorize()
+        .authorize_with_limits(limits())
         .map_err(|_| PolicyError::PolicyDenied)?;
 
     if !holders.contains(&holder) {
@@ -1164,10 +1177,17 @@ fn escape(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+fn next_key(rng: &mut dyn Rng) -> Result<PrivateKey, PolicyError> {
+    let mut seed = Zeroizing::new([0u8; 32]);
+    rng.fill_bytes(seed.as_mut());
+    PrivateKey::from_bytes(seed.as_ref(), Algorithm::Ed25519).map_err(|_| PolicyError::InvalidToken)
+}
+
 fn limits() -> AuthorizerLimits {
     AuthorizerLimits {
         max_facts: MAX_FACTS,
         max_iterations: MAX_ITERATIONS,
         max_time: MAX_TIME,
+        max_steps: MAX_STEPS,
     }
 }

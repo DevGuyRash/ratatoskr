@@ -268,6 +268,24 @@ pub struct AdapterManifest {
     pub leaks: &'static str,
     /// The closed operation set.
     pub operations: &'static [OperationManifest],
+    /// The issuer-side authority it declares enumerable (§7.11 AF5), if any.
+    pub authority: Option<AuthorityListing>,
+}
+
+/// How an adapter lists the issuer-side authority it declares enumerable (§7.11 AF5): a `GET`
+/// of `path` at the policy's pinned origin, with the credential where the manifest places it,
+/// answering a JSON object whose `list` array holds objects identified by their `id` field.
+/// Only identifiers leave the listing; nothing else of the answer is kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuthorityListing {
+    /// The enumerable authority types (authenticators, grants, memberships) it covers.
+    pub types: &'static [&'static str],
+    /// The listing path.
+    pub path: &'static str,
+    /// The array field of the answer.
+    pub list: &'static str,
+    /// The identifier field of each element.
+    pub id: &'static str,
 }
 impl AdapterManifest {
     /// The operation named `name`, or `secret-use-denied: outside adapter`.

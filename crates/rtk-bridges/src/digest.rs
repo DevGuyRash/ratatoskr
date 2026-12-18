@@ -135,7 +135,8 @@ impl Registration {
                 None
             },
             opt_ins,
-        )?;
+        )
+        .map_err(crate::error::mapped)?;
         Ok(Some(Batch {
             notice,
             source: last.message,

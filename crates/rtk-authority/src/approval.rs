@@ -307,7 +307,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             return Err(Error::Refused(Outcome::SeparationRequired));
         }
         if proposal.class == CeremonyClass::HumanApproval {
-            let set = self.device_set(&human)?.ok_or_else(denied)?;
+            let set = self.device_set(&human).await?.ok_or_else(denied)?;
             rtk_identity::require_human_separation(
                 Some(confirmation),
                 Some(&set),

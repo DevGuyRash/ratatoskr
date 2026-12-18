@@ -94,6 +94,9 @@ fn policy_shape(policy: &SpacePolicy, group: &GroupPolicy) -> Result<()> {
     document.signature = vec![0; 64];
     document.policy = policy.policy.clone();
     document.validate()?;
+    if policy.policy.join_mode == rtk_proto::JoinMode::AutoAdmit {
+        return Err(Outcome::CapabilityAbsent.into());
+    }
     if policy.policy.confidentiality == rtk_types::Confidentiality::Transparent {
         return Err(Outcome::UnsupportedRequirementUnqualified.into());
     }
@@ -196,9 +199,6 @@ fn plan_named(
         planned.policy.kt_max_staleness = age;
     }
     policy_shape(&planned.policy, &planned.group)?;
-    for granted in planned.policy.rights.values_mut() {
-        *granted = BTreeSet::new();
-    }
     let principals: Vec<_> = planned.policy.rights.keys().copied().collect();
     for principal in principals {
         let rights = space::expected_rights(&planned.policy, principal);
@@ -215,7 +215,7 @@ fn plan_named(
     )?;
     Ok(planned)
 }
-fn create_named(
+pub(crate) fn create_named(
     ctx: &mut Ctx<'_>,
     template: TemplateDocument,
     kind: SpaceKind,
@@ -496,7 +496,10 @@ impl Endpoint {
                     .retention_options
                     .as_ref()
                     .is_none_or(|o| o.force_mls_update),
-                reporting_enabled: next.retention_options.as_ref().is_some_and(|o| o.reporting),
+                reporting_enabled: next
+                    .retention_options
+                    .as_ref()
+                    .map_or(next.policy.community_reporting, |o| o.reporting),
             }
             .validate_content_audit(
                 &space::roster(ctx, space)?
@@ -659,10 +662,26 @@ impl Endpoint {
         let (policy, retention) = self
             .run(move |ctx| {
                 let record = space::load(ctx.tx, space)?;
-                Ok((
-                    crate::local_broker::initial_policy(&record)?,
-                    record.policy.envelope()?.retention,
-                ))
+                let stored = ctx
+                    .tx
+                    .get::<rtk_broker::SpacePolicy>(crate::join::BROKER_POLICY, space.as_bytes())?;
+                // A listing change must preserve the broker's role assignments and budget slices.
+                let mut policy = match &stored {
+                    Some(previous) => previous.clone(),
+                    None => crate::local_broker::initial_policy(&record)?,
+                };
+                policy.visibility = record.policy.policy.discoverability;
+                policy.confidentiality = record.policy.policy.confidentiality;
+                crate::join::apply_listing(ctx, &record, stored.as_ref(), &mut policy)?;
+                // The broker fences on its own generation, which a listing or floor change
+                // advances without a sealed policy revision: publish its successor.
+                if let Some(stored) = &stored {
+                    policy.generation = stored
+                        .generation
+                        .next()
+                        .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
+                }
+                Ok((policy, record.policy.envelope()?.retention))
             })
             .await?;
         let generation = policy.generation;

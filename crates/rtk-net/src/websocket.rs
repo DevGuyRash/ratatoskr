@@ -14,6 +14,10 @@ use tokio_tungstenite::{
     },
 };
 
+/// Tungstenite clears the available read buffer before each read. Size it for
+/// one TLS record. Frames and messages can span reads up to their own limits.
+pub const WEBSOCKET_READ_BUFFER_BYTES: usize = 16 * 1024;
+
 /// Adopted RFC 6455 framing over the same policy-checked TLS connection as HTTP/mail.
 pub struct WebSocket {
     socket: WebSocketStream<Connection>,
@@ -43,6 +47,7 @@ impl Network {
             http::HeaderValue::from_static(USER_AGENT),
         );
         let config = WebSocketConfig::default()
+            .read_buffer_size(WEBSOCKET_READ_BUFFER_BYTES)
             .max_message_size(Some(limits.response_bytes))
             .max_frame_size(Some(limits.response_bytes));
         let (socket, _) = tokio::time::timeout_at(

@@ -327,7 +327,9 @@ impl Endpoint {
 
     /// Mint a holder-bound Biscuit grant after checking the issuer's grant right and that it
     /// holds every right it grants, and sequence it in the space so every member's boundaries
-    /// (and the grantee's endpoint, which receives the capability) know it (§12.3).
+    /// (and the grantee's endpoint, which receives the capability) know it (§12.3). This is
+    /// local issuance for a space without a native broker; published spaces use
+    /// [crate::BrokerClient::issue_grant] so the current sequencer can fence the operation.
     #[allow(clippy::too_many_arguments)]
     pub async fn issue_grant(
         &self,
@@ -339,6 +341,24 @@ impl Endpoint {
         thread: Option<rtk_types::ThreadId>,
         request: Option<rtk_types::RequestId>,
     ) -> Result<CapabilityRef> {
+        self.mint_grant(
+            space, principal, holder, rights, expiry, thread, request, None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn mint_grant(
+        &self,
+        space: SpaceId,
+        principal: PrincipalId,
+        holder: VerifyingKey,
+        rights: BTreeSet<Right>,
+        expiry: Timestamp,
+        thread: Option<rtk_types::ThreadId>,
+        request: Option<rtk_types::RequestId>,
+        fence: Option<(rtk_types::Seq, Generation, u64)>,
+    ) -> Result<CapabilityRef> {
         self.run_changed(move |ctx| {
             let record = space::load(ctx.tx, space)?;
             let issuer = ctx.principal()?;
@@ -346,6 +366,20 @@ impl Endpoint {
             crate::authority_admission::require_established(ctx, space)?;
             if !covers(&record.policy.rights_at(issuer, ctx.now), "grant:issue") {
                 return Err(SdkError::Outcome(Outcome::PolicyDenied));
+            }
+            space::require_sendable(&record)?;
+            match fence {
+                Some((applied, policy, membership))
+                    if record.cursor < applied
+                        || record.policy.generation != policy
+                        || record.membership_generation != membership =>
+                {
+                    return Err(Outcome::PolicyInputStale.into());
+                }
+                None if space::broker_generation(ctx.tx, space)?.is_some() => {
+                    return Err(Outcome::Fenced.into());
+                }
+                _ => {}
             }
             if rights.is_empty()
                 || rights.len() > MAX_RIGHTS
@@ -700,6 +734,41 @@ fn keep_revoked(
         return Err(Outcome::Overloaded.into());
     }
     Ok(())
+}
+
+/// The capability of a live, unrevoked sequenced grant to `principal` in `record`'s space whose
+/// rights cover every one of `required`, issued by a principal that still holds `grant:issue`
+/// (§12.3).
+pub(crate) fn held_capability(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    principal: PrincipalId,
+    required: &BTreeSet<Right>,
+) -> Result<Option<CapabilityRef>> {
+    let revoked = revoked_grants(ctx)?;
+    Ok(record
+        .policy
+        .grants
+        .iter()
+        .map(|signed| &signed.statement)
+        .filter(|issuance| issuance.grantee() == Some(principal))
+        .filter(|issuance| !issuance.revocation.iter().any(|id| revoked.contains(id)))
+        .filter(|issuance| {
+            covers(
+                &record.policy.rights_at(issuance.issuer, ctx.now),
+                "grant:issue",
+            )
+        })
+        .find(|issuance| {
+            issuance.grants.iter().all(|grant| grant.expiry > ctx.now)
+                && required.iter().all(|right| {
+                    issuance
+                        .grants
+                        .iter()
+                        .any(|grant| grant.right.covers(right))
+                })
+        })
+        .map(|issuance| issuance.capability.clone()))
 }
 
 pub(crate) fn revoked_grants(ctx: &Ctx<'_>) -> Result<Vec<Vec<u8>>> {
@@ -1790,4 +1859,55 @@ pub(crate) fn derivative_narrowing_gate(
         }
     }
     Ok(())
+}
+
+impl crate::BrokerClient {
+    /// Fence issuance against the current sequencer, then recheck the issuer's
+    /// rights and authority generations in the transaction that records the grant (§12.1, §18.4).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn issue_grant(
+        &self,
+        space: SpaceId,
+        principal: PrincipalId,
+        holder: VerifyingKey,
+        rights: BTreeSet<Right>,
+        expiry: Timestamp,
+        thread: Option<rtk_types::ThreadId>,
+        request: Option<rtk_types::RequestId>,
+    ) -> Result<CapabilityRef> {
+        let (applied, policy, membership) = self
+            .endpoint
+            .run(move |ctx| {
+                let record = space::load(ctx.tx, space)?;
+                require_right(&record, ctx.principal()?, "grant:issue")?;
+                space::require_sendable(&record)?;
+                Ok((
+                    record.cursor,
+                    record.policy.generation,
+                    record.membership_generation,
+                ))
+            })
+            .await?;
+        let ack: rtk_broker::wire::Accepted = self
+            .request(
+                &rtk_broker::wire::GrantFence { space, applied },
+                std::time::Duration::from_secs(10),
+            )
+            .await?;
+        if ack.seq != Some(applied) {
+            return Err(Outcome::Fenced.into());
+        }
+        self.endpoint
+            .mint_grant(
+                space,
+                principal,
+                holder,
+                rights,
+                expiry,
+                thread,
+                request,
+                Some((applied, policy, membership)),
+            )
+            .await
+    }
 }

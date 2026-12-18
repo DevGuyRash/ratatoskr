@@ -51,6 +51,6 @@ pub(crate) fn use_mechanisms(
             rtk_policy::adapter_capability(adapter).map_err(domain)?,
         ],
         UseForm::Contained { .. } => vec![named("secret.s2.contained")?],
-        UseForm::Veiled { .. } => Vec::new(),
+        UseForm::Veiled { .. } | UseForm::VeiledAt { .. } => Vec::new(),
     })
 }

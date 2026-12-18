@@ -53,41 +53,75 @@ impl Fixture {
         failpoints: Option<&str>,
         features: &[&'static str],
     ) -> Self {
+        Self::fleet(
+            backend,
+            &[std::slice::from_ref(canary)],
+            failpoints,
+            features,
+        )
+        .await
+        .pop()
+        .unwrap()
+    }
+
+    /// Independent daemon installations connected to the same broker (§15.3 W8).
+    /// The first installation owns that process and is stopped last.
+    pub async fn fleet(
+        backend: Backend,
+        canaries: &[&[Canary]],
+        failpoints: Option<&str>,
+        features: &[&'static str],
+    ) -> Vec<Self> {
         let env = Env::new(backend).await.expect("PostgreSQL is required");
-        let api = CredentialApi::start(&env.ca, canary.value()).await;
-        let other = CredentialApi::start(&env.ca, canary.value()).await;
-        let state = tempfile::tempdir().unwrap();
-        let second = tempfile::tempdir().unwrap();
-        let (bootstrap, keys) = devices::enroll(state.path(), second.path()).await;
         let broker_state = env.path("secret-broker");
         std::fs::create_dir_all(&broker_state).unwrap();
-        let cert = rtk_codec::from_slice::<rtkd_core::endpoint::PublicBootstrap>(
-            &std::fs::read(second.path().join("endpoint-bootstrap.rce")).unwrap(),
-        )
-        .unwrap()
-        .identity
-        .certificate
-        .statement;
-        let importing = bootstrap.identity.certificate.statement.device;
-        let confirming = cert.device;
-        let entry = rtk_kt::KtEntry {
-            principal: bootstrap.identity.credential.statement.principal_id,
-            devices: vec![bootstrap.identity.certificate.statement.clone(), cert],
-            custodian_keys: Vec::new(),
-            credentials: vec![bootstrap.identity.credential.statement.clone()],
-            controller_set: bootstrap
-                .identity
-                .credential
-                .statement
-                .controller_set
-                .clone(),
-            attributes: Vec::new(),
-        };
-        std::fs::write(
-            broker_state.join("kt-bootstrap-0.rce"),
-            rtk_codec::to_vec(&entry).unwrap(),
-        )
-        .unwrap();
+        let mut endpoints = Vec::new();
+        let mut anchors = Vec::new();
+        // Provision independent identities in order, with bounded concurrent
+        // key-store work. Each pair still owns separate state directories.
+        use futures::StreamExt;
+        let mut enrollments = futures::stream::iter(0..canaries.len())
+            .map(|index| {
+                tokio::spawn(async move {
+                    let state = tempfile::tempdir().unwrap();
+                    let second = tempfile::tempdir().unwrap();
+                    let (bootstrap, keys) = devices::enroll(state.path(), second.path()).await;
+                    (index, state, second, bootstrap, keys)
+                })
+            })
+            .buffered(4);
+        while let Some(enrolled) = enrollments.next().await {
+            let (index, state, second, bootstrap, keys) = enrolled.unwrap();
+            let cert = rtk_codec::from_slice::<rtkd_core::endpoint::PublicBootstrap>(
+                &std::fs::read(second.path().join("endpoint-bootstrap.rce")).unwrap(),
+            )
+            .unwrap()
+            .identity
+            .certificate
+            .statement;
+            let importing = bootstrap.identity.certificate.statement.device;
+            let confirming = cert.device;
+            let entry = rtk_kt::KtEntry {
+                principal: bootstrap.identity.credential.statement.principal_id,
+                devices: vec![bootstrap.identity.certificate.statement.clone(), cert],
+                custodian_keys: Vec::new(),
+                credentials: vec![bootstrap.identity.credential.statement.clone()],
+                controller_set: bootstrap
+                    .identity
+                    .credential
+                    .statement
+                    .controller_set
+                    .clone(),
+                attributes: Vec::new(),
+            };
+            std::fs::write(
+                broker_state.join(format!("kt-bootstrap-{index}.rce")),
+                rtk_codec::to_vec(&entry).unwrap(),
+            )
+            .unwrap();
+            anchors.push(bootstrap.anchor);
+            endpoints.push((state, second, keys, importing, confirming));
+        }
         let broker_key = rtk_broker::BrokerKeys::load_or_create(&broker_state, "rtk.broker.kt")
             .unwrap()
             .verifying_key();
@@ -95,46 +129,12 @@ impl Fixture {
             &env,
             &broker_state,
             &Stores::main(&env),
-            &[&bootstrap.anchor],
+            &anchors.iter().collect::<Vec<_>>(),
             "",
         );
         let (broker, address, mode) =
             Process::broker(&config, &env.path("captures"), None, false).await;
         assert_eq!(mode, "Serving");
-        let remote = rtkd_core::endpoint::RemoteBrokerProvision {
-            endpoint: format!("wss://{address}/v1/ws"),
-            ca: env.ca.cert_der().to_vec(),
-            broker: broker_key,
-            anchor: bootstrap.anchor,
-            addresses: vec![address.ip()],
-        };
-        for directory in [state.path(), second.path()] {
-            std::fs::write(
-                directory.join("remote-broker.rce"),
-                rtk_codec::to_vec(&remote).unwrap(),
-            )
-            .unwrap();
-        }
-        let postgres = if let Some(pg) = &env.pg {
-            let db = pg.cluster.create_database().await;
-            Some(pg.conninfo(&db))
-        } else {
-            None
-        };
-        let network = rtkd_core::custody::NetworkProvision {
-            ca: env.ca.cert_der().to_vec(),
-            destinations: vec![rtkd_core::custody::PinnedDestination {
-                origin: api.origin(),
-                addresses: vec!["127.0.0.1".parse().unwrap()],
-                spki: api.spki(),
-            }],
-            postgres,
-        };
-        std::fs::write(
-            state.path().join("custodian-network.rce"),
-            rtk_codec::to_vec(&network).unwrap(),
-        )
-        .unwrap();
         let mut features = features.to_vec();
         features.push("postgres");
         let binary = tokio::task::spawn_blocking(move || {
@@ -142,29 +142,84 @@ impl Fixture {
         })
         .await
         .unwrap();
-        let daemon = Daemon::resume_binary_with_failpoints(state, binary.clone(), failpoints).await;
-        let up = completed(
-            daemon
-                .call::<ops::Up>(&UpRequest {
-                    broker: Some(remote.endpoint.clone()),
-                    display_name: None,
-                })
-                .await,
-        );
-        Self {
-            daemon,
-            second,
-            env,
-            broker: Some(broker),
-            api,
-            other,
-            up,
-            binary,
-            keys,
-            importing,
-            confirming,
-            remote: remote.endpoint,
+        let ca = env.ca.cert_der().to_vec();
+        let mut owner = Some((env, broker));
+        let mut ready = Vec::new();
+        for ((canary, anchor), (state, second, keys, importing, confirming)) in
+            canaries.iter().zip(anchors).zip(endpoints)
+        {
+            let (env, broker) = match owner.take() {
+                Some((env, broker)) => (env, Some(broker)),
+                None => (Env::new(backend).await.unwrap(), None),
+            };
+            let (canary, more) = canary.split_first().unwrap();
+            let api = CredentialApi::with_bearers(
+                &env.ca,
+                canary.value(),
+                &more.iter().map(Canary::value).collect::<Vec<_>>(),
+            )
+            .await;
+            let other = CredentialApi::start(&env.ca, canary.value()).await;
+            let remote = rtkd_core::endpoint::RemoteBrokerProvision {
+                endpoint: format!("wss://{address}/v1/ws"),
+                ca: ca.clone(),
+                broker: broker_key,
+                anchor,
+                addresses: vec![address.ip()],
+            };
+            for directory in [state.path(), second.path()] {
+                std::fs::write(
+                    directory.join("remote-broker.rce"),
+                    rtk_codec::to_vec(&remote).unwrap(),
+                )
+                .unwrap();
+            }
+            let postgres = if let Some(pg) = &env.pg {
+                let db = pg.cluster.create_database().await;
+                Some(pg.conninfo(&db))
+            } else {
+                None
+            };
+            let network = rtkd_core::custody::NetworkProvision {
+                ca: env.ca.cert_der().to_vec(),
+                destinations: vec![rtkd_core::custody::PinnedDestination {
+                    origin: api.origin(),
+                    addresses: vec!["127.0.0.1".parse().unwrap()],
+                    spki: api.spki(),
+                }],
+                postgres,
+            };
+            std::fs::write(
+                state.path().join("custodian-network.rce"),
+                rtk_codec::to_vec(&network).unwrap(),
+            )
+            .unwrap();
+            let daemon =
+                Daemon::resume_binary_with_failpoints(state, binary.clone(), failpoints).await;
+            let up = completed(
+                daemon
+                    .call::<ops::Up>(&UpRequest {
+                        broker: Some(remote.endpoint.clone()),
+                        display_name: None,
+                    })
+                    .await,
+            );
+            ready.push(Self {
+                daemon,
+                second,
+                env,
+                broker,
+                api,
+                other,
+                up,
+                binary: binary.clone(),
+                keys,
+                importing,
+                confirming,
+                remote: remote.endpoint,
+            });
         }
+        ready
     }
     /// Raise the controller set's use threshold to two keys (§12.9): a `controller:change`
     /// signed by both keys of the set, which meets its change threshold.
@@ -448,6 +503,102 @@ impl Fixture {
         value: &[u8],
         adjust: impl FnOnce(&mut serde_json::Value),
     ) -> (std::process::ExitStatus, serde_json::Value) {
+        // A cold optimized CLI build can exceed the import policy lifetime.
+        // Start that clock only after the command is available.
+        crate::support::binary("rtk-cli", "rtk").await;
+        let metadata = self.metadata(value.len(), adjust);
+        self.daemon
+            .cli(
+                &["secret", "put", "--metadata", &metadata.to_string()],
+                Some(value),
+            )
+            .await
+    }
+    /// Have the custodian generate `generate` (§7.11 "generate") under the fixture's policy,
+    /// adjusted by `adjust`: nothing is uploaded. The put creates the secret at once, or, when
+    /// the policy carries pass-through uses whose controller grants need the ceremony, asks for
+    /// its activation. `rotates` names the handle whose next generation this is (§7.11
+    /// "rotate").
+    pub async fn generate(
+        &self,
+        generate: serde_json::Value,
+        rotates: Option<SecretHandleId>,
+        adjust: impl FnOnce(&mut serde_json::Value),
+    ) -> (SecretHandleId, Result<SecretCreated, rtk_proto::Proposal>) {
+        let metadata = self.metadata(0, |metadata| {
+            metadata["origin"] = "generate".into();
+            metadata["declared_entropy_bits"] = serde_json::Value::Null;
+            adjust(metadata);
+        });
+        let mut request = serde_json::json!({"metadata": metadata, "generate": generate});
+        if let Some(handle) = rotates {
+            request["rotates"] = serde_json::json!(handle);
+        }
+        let (status, response) = self
+            .daemon
+            .cli(&["secret", "put", "--metadata", &request.to_string()], None)
+            .await;
+        if status.success() {
+            let created: SecretCreated =
+                serde_json::from_value(response["reply"]["result"].clone())
+                    .unwrap_or_else(|_| panic!("a generated secret: {response}"));
+            return (created.secret.handle.decode().unwrap().id(), Ok(created));
+        }
+        assert_eq!(
+            response["reply"]["outcome"],
+            "ceremony-required",
+            "generate decision: {response}; daemon diagnostics: {}",
+            String::from_utf8_lossy(&self.daemon.process.as_ref().unwrap().stderr())
+        );
+        let (handle, proposal) = self.proposal(&response).await;
+        (handle, Err(proposal))
+    }
+    /// Have the custodian redeem `code` (`code [LF verifier]`) at the fixture API's token
+    /// endpoint (§7.11 "exchange"): the CLI streams the code straight to the custodian, which
+    /// holds it until the activation.
+    pub async fn exchange(&self, code: &[u8]) -> (SecretHandleId, rtk_proto::Proposal) {
+        // The issuer documents its tokens as 64 hexadecimal characters: 256 bits.
+        let metadata = self.metadata(code.len(), |metadata| {
+            metadata["origin"] = "exchange".into();
+        });
+        let request = serde_json::json!({
+            "metadata": metadata,
+            "exchange": {
+                "token_url": format!("{}/oauth/token", self.api.origin()),
+                "client_id": rtk_testkit::credential_api::OAUTH_CLIENT,
+                "redirect_uri": "https://localhost/callback"
+            }
+        });
+        let (status, response) = self
+            .daemon
+            .cli(
+                &["secret", "put", "--metadata", &request.to_string()],
+                Some(code),
+            )
+            .await;
+        self.pending(status, response).await
+    }
+    /// The proposal a put named.
+    async fn proposal(
+        &self,
+        response: &serde_json::Value,
+    ) -> (SecretHandleId, rtk_proto::Proposal) {
+        let proposal = serde_json::from_value(response["reply"]["proposal_id"].clone()).unwrap();
+        let view = completed(
+            self.daemon
+                .call::<ops::ProposalGet>(&ProposalRequest { proposal })
+                .await,
+        );
+        let proposal = view.proposal.decode().unwrap();
+        let (policy, _) = rtkd_core::ops::secret::activation_decision(&proposal.decision).unwrap();
+        (policy.handle, proposal)
+    }
+    /// The fixture's import metadata for a value of `value_len` bytes, adjusted by `adjust`.
+    pub fn metadata(
+        &self,
+        value_len: usize,
+        adjust: impl FnOnce(&mut serde_json::Value),
+    ) -> serde_json::Value {
         let golden: serde_json::Value = serde_json::from_slice(include_bytes!(
             "../../../rtk-api/tests/golden/requests.json"
         ))
@@ -457,7 +608,7 @@ impl Fixture {
         metadata["recipients"] = serde_json::json!([self.up.principal]);
         metadata["display_name"] = "pinned e2e credential".into();
         metadata["origin"] = "import".into();
-        metadata["value_len"] = value.len().into();
+        metadata["value_len"] = value_len.into();
         metadata["declared_entropy_bits"] = 256.into();
         metadata["policy"]["budget"] = serde_json::json!({"mode":"partitioned","uses":2,"slices":[{"recipient":self.up.principal,"size":2}]});
         metadata["policy"]["expiry"] = serde_json::json!(
@@ -471,12 +622,7 @@ impl Fixture {
         adjust(&mut metadata);
         let _: SecretMetadataInput = serde_json::from_value(metadata.clone())
             .expect("fixture uses the public secret metadata contract");
-        self.daemon
-            .cli(
-                &["secret", "put", "--metadata", &metadata.to_string()],
-                Some(value),
-            )
-            .await
+        metadata
     }
     /// The proposal an import left pending activation.
     async fn pending(
@@ -491,16 +637,7 @@ impl Fixture {
             "import metadata decision: {response}; daemon diagnostics: {}",
             String::from_utf8_lossy(&self.daemon.process.as_ref().unwrap().stderr())
         );
-        let proposal = serde_json::from_value(response["reply"]["proposal_id"].clone()).unwrap();
-        let view = completed(
-            self.daemon
-                .call::<ops::ProposalGet>(&ProposalRequest { proposal })
-                .await,
-        );
-        let proposal = view.proposal.decode().unwrap();
-        let policy: rtk_secrets::policy::UsePolicy =
-            rtk_codec::from_slice(&proposal.decision).unwrap();
-        (policy.handle, proposal)
+        self.proposal(&response).await
     }
     pub async fn confirm(&self, proposal: &rtk_proto::Proposal) -> ConfirmRequest {
         let binary = self.binary.clone();
@@ -536,11 +673,16 @@ impl Fixture {
                 );
                 std::thread::sleep(Duration::from_millis(10));
             };
-            assert!(
+            // A pass-through use is shown reveal-equivalent; a policy without one is not.
+            let (policy, _) =
+                rtkd_core::ops::secret::activation_decision(&proposal.decision).unwrap();
+            assert_eq!(
                 rendered["rendered"]
                     .as_str()
                     .unwrap()
-                    .contains("reveal-equivalent")
+                    .contains("reveal-equivalent"),
+                policy.uses.iter().any(|clause| clause.class
+                    == rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4))
             );
             // The test plays the human: it types back the code this device printed. A real
             // human compares the code shown on both sides (§20.1); the digest is checked below.
@@ -582,8 +724,7 @@ impl Fixture {
         &self,
         proposal: &rtk_proto::Proposal,
     ) -> Vec<rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>> {
-        let policy: rtk_secrets::policy::UsePolicy =
-            rtk_codec::from_slice(&proposal.decision).unwrap();
+        let (policy, _) = rtkd_core::ops::secret::activation_decision(&proposal.decision).unwrap();
         policy
             .uses
             .iter()

@@ -12,6 +12,8 @@ const RECEIVER: &str = "admission-receiver";
 const KEY: &str = "admission-shared-key";
 pub(crate) const RECEIVER_CONTROL: &str = "rtk-sdk.admission-receiver";
 pub(crate) const KEY_CONTROL: &str = "rtk-sdk.admission-key";
+/// The admission-key control this endpoint queued last for a space and has yet to see sequenced.
+const MAINTENANCE: &str = "admission-key-maintenance";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdmissionReceiver {
     pub space: SpaceId,
@@ -194,10 +196,138 @@ pub(crate) fn apply(
     )
 }
 fn current(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<AdmissionPublicKey> {
-    let value: Signed<Distribution> = ctx
-        .tx
-        .get(KEY, space.as_bytes())?
-        .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+    if let Some(key) = current_key(ctx, space)? {
+        return Ok(key);
+    }
+    ctx.tx.clear_secret(KEY, space.as_bytes())?;
+    Err(Outcome::PolicyInputStale.into())
+}
+/// Queue this device's receiving key for a space it holds `admit` or `invite` in.
+fn publish_receiver(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<OutboxId> {
+    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    let record = crate::space::load(ctx.tx, space)?;
+    if !holds(&record, ctx.principal()?) {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let name = key_name(space);
+    let key = match ctx.inner.keystore.agreement_key(&name)? {
+        Some(k) => k,
+        None => {
+            let k = X25519Secret::generate(ctx.rng);
+            ctx.inner.keystore.put_agreement_key(&name, &k)?;
+            k
+        }
+    };
+    let signed = Signed::sign(
+        AdmissionReceiver {
+            space,
+            principal: ctx.principal()?,
+            device: ctx.inner.device,
+            public: key.public_key(),
+        },
+        ctx.inner.keys().signing(),
+    )?;
+    crate::outbox::queue(
+        ctx,
+        crate::Compose::new(
+            space,
+            record.main_thread,
+            Payload::Control(ControlPayload::Domain {
+                name: RECEIVER_CONTROL.into(),
+                body: rtk_codec::to_vec(&signed)?,
+            }),
+        ),
+    )
+}
+
+/// Queue a new admission key shared with exactly the current holders' devices.
+fn rotate(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<OutboxId> {
+    crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
+    let record = crate::space::load(ctx.tx, space)?;
+    if !holds(&record, ctx.principal()?) {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let owners = holders(ctx, space)?;
+    if owners.len() > 64 {
+        return Err(Outcome::Overloaded.into());
+    }
+    let old: Option<Signed<Distribution>> = ctx.tx.get(KEY, space.as_bytes())?;
+    if let Some(old) = &old {
+        old.verify(
+            &crate::receive::verdict(crate::evidence::historical_signer(
+                ctx,
+                old.statement.issuer,
+                old,
+            ))?
+            .map_err(|_| crate::store::corrupt("admission key signer"))?,
+        )
+        .map_err(|_| crate::store::corrupt("admission key"))?;
+    }
+    let generation = Generation(
+        old.map_or(0, |d| d.statement.public.generation.0)
+            .checked_add(1)
+            .ok_or(SdkError::Outcome(Outcome::Malformed))?,
+    );
+    let seed = Zeroizing::new(ctx.random());
+    let key = crate::keys::agreement_from_seed(&seed);
+    let public = AdmissionPublicKey {
+        space,
+        generation,
+        public: key.public_key(),
+    };
+    let aad = rtk_codec::to_vec(&public)?;
+    let mut shares = BTreeMap::new();
+    for device in owners.keys() {
+        let receiver: Signed<AdmissionReceiver> = ctx
+            .tx
+            .get(RECEIVER, &receiver_key(space, *device))?
+            .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+        receiver
+            .verify(
+                &crate::receive::verdict(crate::evidence::historical_signer(
+                    ctx, *device, &receiver,
+                ))?
+                .map_err(|_| crate::store::corrupt("admission receiver signer"))?,
+            )
+            .map_err(|_| crate::store::corrupt("admission receiver"))?;
+        shares.insert(
+            *device,
+            rtk_crypto::hpke_seal(
+                &receiver.statement.public,
+                b"ratatoskr.admission-key",
+                &aad,
+                seed.as_slice(),
+            )?,
+        );
+    }
+    let signed = Signed::sign(
+        Distribution {
+            public,
+            holders: holder_digest(ctx, space)?,
+            issuer: ctx.inner.device,
+            shares,
+        },
+        ctx.inner.keys().signing(),
+    )?;
+    crate::outbox::queue(
+        ctx,
+        crate::Compose::new(
+            space,
+            record.main_thread,
+            Payload::Control(ControlPayload::Domain {
+                name: KEY_CONTROL.into(),
+                body: rtk_codec::to_vec(&signed)?,
+            }),
+        ),
+    )
+}
+
+/// The current public admission key, without clearing anything: `None` while no distribution
+/// matches the space's current holders (§13.9: the service then fails closed).
+pub(crate) fn current_key(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<AdmissionPublicKey>> {
+    let Some(value) = ctx.tx.get::<Signed<Distribution>>(KEY, space.as_bytes())? else {
+        return Ok(None);
+    };
     value
         .verify(
             &crate::receive::verdict(crate::evidence::historical_signer(
@@ -208,137 +338,146 @@ fn current(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<AdmissionPublicKey> {
             .map_err(|_| crate::store::corrupt("admission key signer"))?,
         )
         .map_err(|_| crate::store::corrupt("admission key"))?;
-    if value.statement.holders != holder_digest(ctx, space)? {
-        ctx.tx.clear_secret(KEY, space.as_bytes())?;
-        return Err(Outcome::PolicyInputStale.into());
-    }
-    Ok(value.statement.public)
+    Ok((value.statement.holders == holder_digest(ctx, space)?).then_some(value.statement.public))
 }
+
+/// The next admission-key step for one space (§13.9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// Nothing to do, or waiting for another holder or a queued control.
+    Idle,
+    /// Publish this device's receiving key.
+    Receiver,
+    /// Share a new key with exactly the current holders' devices.
+    Rotate,
+    /// Bring the broker's card in line with the current key (or withdraw it while none is).
+    Card,
+}
+
+fn step(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Step> {
+    let record = crate::space::load(ctx.tx, space)?;
+    if record.state != crate::SpaceState::Active {
+        return Ok(Step::Idle);
+    }
+    let me = ctx.principal()?;
+    let visibility = record.policy.policy.discoverability;
+    let Some(broker) = ctx
+        .tx
+        .get::<rtk_broker::SpacePolicy>(crate::join::BROKER_POLICY, space.as_bytes())?
+    else {
+        return Ok(Step::Idle);
+    };
+    let publisher = crate::join::may_publish(&broker, visibility, me);
+    if visibility == rtk_types::Discoverability::Private {
+        return Ok(if publisher && broker.card.is_some() {
+            Step::Card
+        } else {
+            Step::Idle
+        });
+    }
+    let holder = holds(&record, me);
+    if !holder && !publisher {
+        return Ok(Step::Idle);
+    }
+    // One control at a time: the next step is decided on the state that control produces, once
+    // this endpoint has applied it.
+    if let Some(id) = ctx.tx.get::<OutboxId>(MAINTENANCE, space.as_bytes())?
+        && crate::outbox::load(ctx.tx, id)?.is_some_and(|entry| match entry.state {
+            crate::outbox::EntryState::Queued | crate::outbox::EntryState::Prepared { .. } => true,
+            crate::outbox::EntryState::Accepted { seq, .. } => record.cursor < seq,
+            crate::outbox::EntryState::Failed(_) => false,
+        })
+    {
+        return Ok(Step::Idle);
+    }
+    if let Some(key) = current_key(ctx, space)? {
+        if publisher
+            && (broker.visibility != visibility
+                || !broker
+                    .card
+                    .as_ref()
+                    .is_some_and(|card| crate::join::card_current(card, &record, &key)))
+        {
+            return Ok(Step::Card);
+        }
+    } else if publisher && broker.card.is_some() {
+        // Withdraw the old key even if this publisher lost the last admission right.
+        return Ok(Step::Card);
+    } else if holder {
+        if !ctx
+            .tx
+            .exists(RECEIVER, &receiver_key(space, ctx.inner.device))?
+        {
+            return Ok(Step::Receiver);
+        }
+        for device in holders(ctx, space)?.keys() {
+            if !ctx.tx.exists(RECEIVER, &receiver_key(space, *device))? {
+                return Ok(Step::Idle);
+            }
+        }
+        return Ok(Step::Rotate);
+    }
+    Ok(Step::Idle)
+}
+
 impl Endpoint {
+    /// Keep every space's admission key in step with the `admit`/`invite` holders (§13.9): this
+    /// device publishes its receiving key when it becomes a holder of a Listed or Unlisted space,
+    /// a holder shares a new key with exactly the current holders whenever that set changes (a
+    /// removed holder gets nothing new), and a holder of `list` withdraws the card while no key
+    /// is shared and republishes it with the new key once every current holder has it. One space's
+    /// fault never stops the others; the first fault is returned after the pass.
+    pub async fn maintain_admission_keys(&self, client: &crate::BrokerClient) -> Result<()> {
+        let mut failure = None;
+        for space in self.spaces().await? {
+            if let Err(error) = self.maintain_admission_key(client, space).await {
+                tracing::warn!(
+                    target: "rtk_sdk",
+                    outcome = %rtk_types::HasOutcome::outcome(&error),
+                    "admission key maintenance deferred"
+                );
+                failure.get_or_insert(error);
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    pub(crate) async fn maintain_admission_key(
+        &self,
+        client: &crate::BrokerClient,
+        space: SpaceId,
+    ) -> Result<()> {
+        match self.run(move |ctx| step(ctx, space)).await? {
+            Step::Idle => Ok(()),
+            Step::Card => self.publish_managed_policy(client, space).await,
+            step => {
+                self.run_changed(move |ctx| {
+                    // Decided again inside the writing transaction.
+                    if self::step(ctx, space)? != step {
+                        return Ok(());
+                    }
+                    let id = match step {
+                        Step::Receiver => publish_receiver(ctx, space)?,
+                        _ => rotate(ctx, space)?,
+                    };
+                    ctx.tx.put(MAINTENANCE, space.as_bytes(), &id)
+                })
+                .await?;
+                client.flush();
+                Ok(())
+            }
+        }
+    }
+
     /// A newly admitted holder publishes this once before another holder can rotate to it.
     pub async fn publish_admission_receiver(&self, space: SpaceId) -> Result<OutboxId> {
-        self.run_changed(move |ctx| {
-            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
-            let record = crate::space::load(ctx.tx, space)?;
-            if !holds(&record, ctx.principal()?) {
-                return Err(Outcome::PolicyDenied.into());
-            }
-            let name = key_name(space);
-            let key = match ctx.inner.keystore.agreement_key(&name)? {
-                Some(k) => k,
-                None => {
-                    let k = X25519Secret::generate(ctx.rng);
-                    ctx.inner.keystore.put_agreement_key(&name, &k)?;
-                    k
-                }
-            };
-            let signed = Signed::sign(
-                AdmissionReceiver {
-                    space,
-                    principal: ctx.principal()?,
-                    device: ctx.inner.device,
-                    public: key.public_key(),
-                },
-                ctx.inner.keys().signing(),
-            )?;
-            crate::outbox::queue(
-                ctx,
-                crate::Compose::new(
-                    space,
-                    record.main_thread,
-                    Payload::Control(ControlPayload::Domain {
-                        name: RECEIVER_CONTROL.into(),
-                        body: rtk_codec::to_vec(&signed)?,
-                    }),
-                ),
-            )
-        })
-        .await
+        self.run_changed(move |ctx| publish_receiver(ctx, space))
+            .await
     }
     /// Rotation is sequenced. Any holder-set change makes the old public key unavailable
     /// immediately; until current holders publish receiving keys the service fails closed.
     pub async fn rotate_admission_key(&self, space: SpaceId) -> Result<OutboxId> {
-        self.run_changed(move |ctx| {
-            crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
-            let record = crate::space::load(ctx.tx, space)?;
-            if !holds(&record, ctx.principal()?) {
-                return Err(Outcome::PolicyDenied.into());
-            }
-            let owners = holders(ctx, space)?;
-            if owners.len() > 64 {
-                return Err(Outcome::Overloaded.into());
-            }
-            let old: Option<Signed<Distribution>> = ctx.tx.get(KEY, space.as_bytes())?;
-            if let Some(old) = &old {
-                old.verify(
-                    &crate::receive::verdict(crate::evidence::historical_signer(
-                        ctx,
-                        old.statement.issuer,
-                        old,
-                    ))?
-                    .map_err(|_| crate::store::corrupt("admission key signer"))?,
-                )
-                .map_err(|_| crate::store::corrupt("admission key"))?;
-            }
-            let generation = Generation(
-                old.map_or(0, |d| d.statement.public.generation.0)
-                    .checked_add(1)
-                    .ok_or(SdkError::Outcome(Outcome::Malformed))?,
-            );
-            let seed = Zeroizing::new(ctx.random());
-            let key = crate::keys::agreement_from_seed(&seed);
-            let public = AdmissionPublicKey {
-                space,
-                generation,
-                public: key.public_key(),
-            };
-            let aad = rtk_codec::to_vec(&public)?;
-            let mut shares = BTreeMap::new();
-            for device in owners.keys() {
-                let receiver: Signed<AdmissionReceiver> = ctx
-                    .tx
-                    .get(RECEIVER, &receiver_key(space, *device))?
-                    .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
-                receiver
-                    .verify(
-                        &crate::receive::verdict(crate::evidence::historical_signer(
-                            ctx, *device, &receiver,
-                        ))?
-                        .map_err(|_| crate::store::corrupt("admission receiver signer"))?,
-                    )
-                    .map_err(|_| crate::store::corrupt("admission receiver"))?;
-                shares.insert(
-                    *device,
-                    rtk_crypto::hpke_seal(
-                        &receiver.statement.public,
-                        b"ratatoskr.admission-key",
-                        &aad,
-                        seed.as_slice(),
-                    )?,
-                );
-            }
-            let signed = Signed::sign(
-                Distribution {
-                    public,
-                    holders: holder_digest(ctx, space)?,
-                    issuer: ctx.inner.device,
-                    shares,
-                },
-                ctx.inner.keys().signing(),
-            )?;
-            crate::outbox::queue(
-                ctx,
-                crate::Compose::new(
-                    space,
-                    record.main_thread,
-                    Payload::Control(ControlPayload::Domain {
-                        name: KEY_CONTROL.into(),
-                        body: rtk_codec::to_vec(&signed)?,
-                    }),
-                ),
-            )
-        })
-        .await
+        self.run_changed(move |ctx| rotate(ctx, space)).await
     }
     /// This is the only portion a card or L0 page publishes; it contains no roster.
     pub async fn admission_public_key(&self, space: SpaceId) -> Result<AdmissionPublicKey> {

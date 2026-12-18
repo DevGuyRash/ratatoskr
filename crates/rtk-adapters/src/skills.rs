@@ -1,13 +1,13 @@
-//! Tier E is an installed skill for explicit CLI polling. MCP schemas belong to rtk-api/rtk-mcp.
-//! The skill has no wake or enforcement-class claim. Its live CLI path is unavailable until
-//! those surfaces are implemented; installation alone is not evidence of working delivery.
+//! Explicit Tier E polling (§17.2). Both plugin hosts and the standalone
+//! installer use the same instructions. MCP schemas belong to rtk-api.
 
 use crate::AdapterError;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-pub const TIER_E_SKILL: &str = include_str!("../skills/ratatoskr-inbox/SKILL.md");
+pub const TIER_E_SKILL: &str =
+    include_str!("../../../plugins/ratatoskr/skills/ratatoskr-inbox/SKILL.md");
 
 /// Installs the bundled skill below a harness's skill directory. Existing identical content is
 /// a no-op; conflicting user content is left untouched. Does not configure a polling loop.

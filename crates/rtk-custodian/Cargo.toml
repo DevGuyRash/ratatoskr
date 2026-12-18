@@ -21,6 +21,8 @@ adapter-aws = ["adapter-http", "dep:time", "dep:url", "dep:bytes"]
 adapter-llm = ["adapter-http"]
 adapter-git = ["adapter-http", "dep:tempfile"]
 adapter-registry = ["adapter-http"]
+# CI runners, GitHub Actions first (§25 E1 queue 7).
+adapter-ci = ["adapter-http"]
 adapter-ssh = ["dep:russh"]
 adapter-postgres = ["dep:pbkdf2", "dep:sha2", "dep:stringprep", "dep:subtle"]
 adapter-platform = ["dep:url"]
@@ -47,6 +49,9 @@ postgres = ["dep:tokio-postgres", "dep:deadpool-postgres"]
 # contract for tests. It is not T-CELL: hosts without a supported hypervisor report veiled use
 # unavailable, and rtkd never enables this.
 cell-test-backend = []
+# T-CELL on Linux KVM hosts: a fresh QEMU/KVM virtual machine per veiled run, with the
+# `rtk-cell-init` guest (§7.11). Hosts without KVM, QEMU or a kernel image report it unavailable.
+cell-hypervisor = ["dep:nix", "dep:tempfile"]
 
 [dependencies]
 rtk-types.workspace = true
@@ -58,6 +63,7 @@ rtk-policy.workspace = true
 rtk-secrets.workspace = true
 rtk-delivery.workspace = true
 rtk-net.workspace = true
+rtk-links.workspace = true
 rtk-ipc.workspace = true
 serde.workspace = true
 serde_bytes.workspace = true
@@ -80,6 +86,7 @@ hyper-util = { workspace = true, optional = true, features = ["tokio"] }
 http-body-util = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
+nix = { workspace = true, optional = true, features = ["sched", "term"] }
 russh = { workspace = true, optional = true }
 pbkdf2 = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
@@ -115,6 +122,11 @@ hyper-util = { workspace = true, features = ["tokio"] }
 http-body-util.workspace = true
 bytes.workspace = true
 
+[[bin]]
+name = "rtk-cell-init"
+path = "src/bin/rtk-cell-init.rs"
+required-features = ["cell-hypervisor"]
+
 [[test]]
 name = "http_use"
 required-features = ["adapter-reference"]
@@ -124,12 +136,20 @@ name = "crypto"
 required-features = ["adapter-crypto", "adapter-decrypt"]
 
 [[test]]
+name = "ci"
+required-features = ["adapter-ci"]
+
+[[test]]
 name = "postgres"
 required-features = ["postgres"]
 
 [[test]]
 name = "cells"
 required-features = ["cell-test-backend"]
+
+[[test]]
+name = "tcell"
+required-features = ["cell-hypervisor"]
 
 [[test]]
 name = "pass2"

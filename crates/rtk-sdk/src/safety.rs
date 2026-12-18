@@ -370,9 +370,7 @@ fn holder(
         return requester(ctx, space, request, sender);
     }
     if held.claim.is_none_or(|claim| {
-        claim.device != device
-            || claim.generation != generation
-            || claim.at.saturating_add(crate::CLAIM_LEASE) <= at
+        claim.device != device || claim.generation != generation || claim.expires() <= at
     }) {
         return Err(Outcome::Fenced.into());
     }

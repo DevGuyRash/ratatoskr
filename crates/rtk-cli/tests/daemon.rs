@@ -1,4 +1,4 @@
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 
 #[doc = "Real daemon fixture for PRD §§6.12 and 21.4 locator opening."]
 #[path = "../../rtkd-core/tests/support/ops_daemon.rs"]
@@ -14,7 +14,7 @@ use std::time::Duration;
 
 #[tokio::test]
 async fn owned_daemon_lease_bootstraps_and_calls_up() {
-    let state = tempfile::tempdir().unwrap();
+    let state = rtk_testkit::private_tempdir().unwrap();
     let lease = DaemonLease::start_with_binary(state.path(), rtk_testkit::bin_path("rtkd", "rtkd"))
         .await
         .unwrap();
@@ -33,8 +33,106 @@ async fn owned_daemon_lease_bootstraps_and_calls_up() {
         .unwrap();
     let response: rtk_api::dto::Response<rtk_api::dto::UpResult> =
         serde_json::from_slice(&response).unwrap();
-    assert!(matches!(response.reply, Reply::Completed { .. }));
+    let Reply::Completed { result } = response.reply else {
+        panic!("local up failed")
+    };
+    assert!(result.embedded_broker);
+    #[cfg(windows)]
+    {
+        assert_eq!(result.classes.custodian, rtk_types::CustodianClass::Sc3);
+        assert_eq!(result.classes.enforcement, rtk_types::EnforcementClass::X1);
+        assert!(
+            result
+                .classes
+                .unavailable
+                .iter()
+                .any(|id| id.as_str() == "secret.s2.bound")
+        );
+        assert!(
+            result
+                .classes
+                .s2_guidance
+                .as_deref()
+                .unwrap()
+                .contains("SC-1")
+        );
+    }
+    let address = broker_address(state.path());
     lease.shutdown().await;
+    wait_for_exit(address).await;
+
+    let status = async || {
+        let lease =
+            DaemonLease::start_with_binary(state.path(), rtk_testkit::bin_path("rtkd", "rtkd"))
+                .await
+                .unwrap();
+        let body = lease
+            .client()
+            .call(ops::DaemonStatus::spec(), b"{}", Duration::from_secs(30))
+            .await
+            .unwrap();
+        let response: rtk_api::dto::Response<rtk_api::dto::DaemonStatus> =
+            serde_json::from_slice(&body).unwrap();
+        lease.shutdown().await;
+        support::completed(response)
+    };
+    assert!(
+        status()
+            .await
+            .running
+            .contains(&rtk_api::dto::DaemonRole::Broker)
+    );
+    let journal = state.path().join("broker/evidence.db");
+    std::fs::rename(&journal, state.path().join("offline.db")).unwrap();
+    assert!(
+        !status()
+            .await
+            .running
+            .contains(&rtk_api::dto::DaemonRole::Broker)
+    );
+    assert!(
+        !journal.exists(),
+        "reopening must never silently replace a lost journal"
+    );
+}
+
+/// PRD §5 and §13.1. A malformed query must not initiate the first direct directory fetch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn directory_search_validates_before_the_first_direct_fetch() {
+    let mut daemon = support::Daemon::start().await;
+    daemon.up().await;
+    for (args, code, disclosures) in [
+        (r#"{"query":"one","query":"two","page":{"limit":5}}"#, 2, 0),
+        (r#"{"query":"unlisted","page":{"limit":5}}"#, 0, 1),
+    ] {
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk"))
+            .env_clear()
+            .envs(rtkd_core::process::child_environment())
+            .env("RTK_API_TOKEN", daemon.authorization.as_str())
+            .args(["--json", "--state-dir"])
+            .arg(daemon.state.path())
+            .args(["directory", "search", "--args", args])
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(code), "{response}");
+        assert_eq!(response["operation"], "directory.search");
+        assert_eq!(response["schema"], "cli.json.directory.search/3");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr)
+                .matches("The host sees the fetch IP.")
+                .count(),
+            disclosures
+        );
+        if code == 0 {
+            assert_eq!(response["reply"]["result"]["items"], serde_json::json!([]));
+        } else {
+            assert_eq!(response["reply"]["outcome"], "malformed");
+        }
+    }
+    daemon.stop();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -83,39 +181,244 @@ async fn binary_opens_a_members_locator_against_the_real_daemon() {
     })
     .await
     .expect("message reaches the local endpoint");
-    let located = completed(
-        daemon
-            .call::<ops::Locate>(&LocateRequest {
-                target: rtk_proto::LocatorTarget {
-                    space: delivered.message.space,
-                    kind: rtk_proto::LocatorKind::Message,
-                    seq: delivered.message.seq,
-                    header_digest: delivered.message.header_digest,
-                },
-                web: true,
-            })
-            .await,
-    );
-    let native = rtk_sdk::native_locator(&located.locator.decode().unwrap());
-    for url in [native, located.url.unwrap()] {
-        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk"))
+    use rtk_proto::{LocatorKind, LocatorTarget};
+    use rtk_types::{HeaderDigest, Seq};
+    let space = up.solo.space;
+    for kind in [
+        LocatorKind::Message,
+        LocatorKind::Thread,
+        LocatorKind::Space,
+    ] {
+        let (seq, header_digest) = if kind == LocatorKind::Message {
+            (delivered.message.seq, delivered.message.header_digest)
+        } else {
+            (Seq(0), HeaderDigest::from_bytes([0; 32]))
+        };
+        let located = completed(
+            daemon
+                .call::<ops::Locate>(&LocateRequest {
+                    target: LocatorTarget {
+                        space,
+                        kind,
+                        seq,
+                        header_digest,
+                    },
+                    web: true,
+                })
+                .await,
+        );
+        let native = rtk_sdk::native_locator(&located.locator.decode().unwrap());
+        for url in [native, located.url.unwrap()] {
+            let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk"))
+                .env_clear()
+                .envs(rtkd_core::process::child_environment())
+                .env("RTK_API_TOKEN", daemon.authorization.as_str())
+                .args(["--json", "--state-dir"])
+                .arg(daemon.state.path())
+                .args(["open", &url])
+                .kill_on_drop(true)
+                .output()
+                .await
+                .unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(output.status.code(), Some(0), "{value}");
+            assert_eq!(value["operation"], "locator.resolve");
+            assert_eq!(value["schema"], "cli.json.locator.resolve/3");
+            let result = &value["reply"]["result"];
+            match kind {
+                LocatorKind::Message => {
+                    assert_eq!(result["kind"], "message");
+                    assert_eq!(result["message"]["text"], "native locator content");
+                    assert_eq!(
+                        result["message"]["message"],
+                        serde_json::json!(delivered.message)
+                    );
+                    assert!(result["edited"].is_null());
+                }
+                LocatorKind::Thread => {
+                    assert_eq!(result["kind"], "thread");
+                    assert_eq!(
+                        result["thread"]["thread"],
+                        serde_json::json!(delivered.thread)
+                    );
+                    assert_eq!(result["thread"]["title"], "main");
+                }
+                LocatorKind::Space => {
+                    assert_eq!(result["kind"], "space");
+                    assert_eq!(result["space"]["space"], serde_json::json!(space));
+                    assert_eq!(result["space"]["name"], up.solo.name);
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+    daemon.stop();
+}
+
+/// A solo lock cannot supply the linked pair required by §6.11. The endpoint decides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bridged_dm_uses_the_source_lock_without_a_separate_target() {
+    let mut daemon = support::Daemon::start().await;
+    let solo = daemon.up().await.solo.space;
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk"))
+        .env_clear()
+        .envs(rtkd_core::process::child_environment())
+        .env("RTK_API_TOKEN", daemon.authorization.as_str())
+        .args(["--json", "--state-dir"])
+        .arg(daemon.state.path())
+        .args(["dm", "--from-bridged", &solo.to_string()])
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["schema"], "cli.json.dm/4");
+    assert_eq!(value["reply"]["outcome"], "not-admitted");
+    daemon.stop();
+}
+
+/// PRD §6.10 and P15: reminders are set and listed through the CLI, and the daemon fires them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn binary_sets_a_reminder_the_daemon_fires() {
+    use rtk_env::Clock;
+    use support::Daemon;
+    let mut daemon = Daemon::start().await;
+    let rtk = |args: Vec<String>| {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk"));
+        command
             .env_clear()
+            .envs(rtkd_core::process::child_environment())
             .env("RTK_API_TOKEN", daemon.authorization.as_str())
             .args(["--json", "--state-dir"])
             .arg(daemon.state.path())
-            .args(["open", &url])
-            .kill_on_drop(true)
+            .args(args)
+            .kill_on_drop(true);
+        command
+    };
+    let at = rtk_env::SystemClock
+        .now()
+        .saturating_add(rtk_types::DurationMs::from_secs(1));
+    let output = rtk(vec![
+        "reminder".into(),
+        "set".into(),
+        "--args".into(),
+        serde_json::json!({"at": at, "note": "from the command line"}).to_string(),
+    ])
+    .output()
+    .await
+    .unwrap();
+    let set: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{set}");
+    assert_eq!(set["operation"], "reminder.set");
+    let reminder = set["reply"]["result"]["reminder"].clone();
+    let listed = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let output = rtk(vec![
+                "reminder".into(),
+                "list".into(),
+                "--args".into(),
+                r#"{"limit":10}"#.into(),
+            ])
             .output()
             .await
             .unwrap();
-        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(output.status.code(), Some(0), "{value}");
-        assert_eq!(value["operation"], "locator.resolve");
-        assert_eq!(value["reply"]["result"]["text"], "native locator content");
-        assert_eq!(
-            value["reply"]["result"]["message"],
-            serde_json::to_value(delivered.message).unwrap()
-        );
-    }
+            let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(output.status.code(), Some(0), "{value}");
+            let item = value["reply"]["result"]["items"][0].clone();
+            if !item["fired_at"].is_null() {
+                break item;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("the daemon fires the reminder");
+    assert_eq!(listed["reminder"], reminder);
+    assert_eq!(listed["note"], "from the command line");
+    assert_eq!(listed["late"], false);
     daemon.stop();
+}
+
+fn broker_address(state: &std::path::Path) -> std::net::SocketAddr {
+    let config = std::fs::read_to_string(state.join("broker/broker.toml")).unwrap();
+    config
+        .lines()
+        .find_map(|line| line.strip_prefix("listen = "))
+        .unwrap()
+        .trim_matches('"')
+        .parse()
+        .unwrap()
+}
+
+async fn wait_for_exit(address: std::net::SocketAddr) {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while tokio::net::TcpStream::connect(address).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("embedded broker survived its owner");
+}
+
+#[tokio::test]
+async fn broker_exits_with_abruptly_terminated_daemon_and_same_state_reopens() {
+    let mut daemon = support::Daemon::start().await;
+    let up = daemon.up().await;
+    let address = broker_address(daemon.state.path());
+    drop(tokio::net::TcpStream::connect(address).await.unwrap());
+    daemon.kill();
+    wait_for_exit(address).await;
+    daemon.restart().await;
+    let reopened = daemon.up().await;
+    assert_eq!(reopened.device, up.device);
+    assert_eq!(reopened.solo.space, up.solo.space);
+    assert!(reopened.embedded_broker);
+}
+
+#[tokio::test]
+async fn owned_inbox_uses_a_bounded_first_page_and_stops_cleanly() {
+    let state = rtk_testkit::private_tempdir().unwrap();
+    let binary = rtk_testkit::bin_path("rtkd", "rtkd");
+    let invoke = |args: &[&str]| {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk"));
+        command
+            .env_clear()
+            .envs(rtkd_core::process::child_environment())
+            .env("RTKD_BIN", &binary)
+            .arg("--state-dir")
+            .arg(state.path())
+            .arg("--json")
+            .args(args)
+            .kill_on_drop(true);
+        command
+    };
+    let up = invoke(&["up"]).output().await.unwrap();
+    assert!(up.status.success());
+    assert!(
+        up.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&up.stderr)
+    );
+    let page = invoke(&["--start-daemon", "inbox"]).output().await.unwrap();
+    assert!(page.status.success());
+    assert!(
+        page.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&page.stderr)
+    );
+    let response: rtk_api::dto::Response<rtk_api::dto::InboxPage> =
+        serde_json::from_slice(&page.stdout).unwrap();
+    assert_eq!(response.operation, rtk_api::OperationId::Inbox);
+    let first = support::completed(response);
+    assert!(first.messages.is_empty());
+    assert!(first.next_cursor.is_none());
+    let bad = invoke(&["--start-daemon", "inbox", "--args", "{}"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!bad.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bad.stdout).unwrap()["reply"]["outcome"],
+        "malformed"
+    );
 }

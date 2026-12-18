@@ -1,4 +1,4 @@
-//! The closed ≤512-byte schema. No peer-supplied names or content enter this API.
+//! PRD §17.6. The closed ≤512-byte schema. No peer-supplied names or content enter this API.
 use crate::{Error, Result};
 use rtk_types::{Outcome, PrincipalId, SpaceId};
 use serde::{Deserialize, Serialize};
@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 pub const MAX_NOTICE_BYTES: usize = 512;
 pub const DERIVED_EVENTS_NOTICE: &str = "Mention and reply events are derived from sealed content.";
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Event {
     NewMessage,
@@ -16,6 +16,27 @@ pub enum Event {
     Digest,
     Mention,
     Reply,
+}
+impl Serialize for Event {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> core::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+impl Event {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NewMessage => "new-message",
+            Self::NewMember => "new-member",
+            Self::Request => "request",
+            Self::DecisionPending => "decision-pending",
+            Self::Digest => "digest",
+            Self::Mention => "mention",
+            Self::Reply => "reply",
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CountBucket {
@@ -31,7 +52,7 @@ pub enum CountBucket {
 impl CountBucket {
     pub fn of(count: u64) -> Result<Self> {
         match count {
-            0 => Err(Outcome::Malformed.into()),
+            0 => Err(Error::malformed()),
             1 => Ok(Self::One),
             2..=5 => Ok(Self::TwoToFive),
             6..=20 => Ok(Self::SixToTwenty),
@@ -59,7 +80,7 @@ impl LocalAliases {
 }
 fn alias(value: &str) -> Result<()> {
     if value.is_empty() || value.chars().count() > 32 || value.chars().any(char::is_control) {
-        return Err(Outcome::Malformed.into());
+        return Err(Error::malformed());
     }
     Ok(())
 }
@@ -70,35 +91,9 @@ pub struct Locator(String);
 impl Locator {
     pub fn parse(value: String) -> Result<Self> {
         if value.len() > 384 {
-            return Err(Outcome::Malformed.into());
+            return Err(Error::malformed());
         }
-        let token = if let Some(token) = value.strip_prefix("ratatoskr:loc/") {
-            token.to_owned()
-        } else {
-            let url = url::Url::parse(&value).map_err(crate::error::malformed)?;
-            if url.scheme() != "https"
-                || url.host_str().is_none()
-                || !url.username().is_empty()
-                || url.password().is_some()
-                || url.path() != "/r"
-                || url.query().is_some()
-            {
-                return Err(Outcome::Malformed.into());
-            }
-            url.fragment().ok_or(Error(Outcome::Malformed))?.to_owned()
-        };
-        let Some((key, sealed)) = token.split_once('.') else {
-            return Err(Outcome::Malformed.into());
-        };
-        if key.is_empty()
-            || sealed.is_empty()
-            || token
-                .bytes()
-                .any(|b| !b.is_ascii_alphanumeric() && !b"._-".contains(&b))
-            || sealed.contains('.')
-        {
-            return Err(Outcome::Malformed.into());
-        }
+        crate::locator::parse(&value).map_err(|_| Error::malformed())?;
         Ok(Self(value))
     }
     pub fn as_str(&self) -> &str {
@@ -117,6 +112,21 @@ pub struct OptIns {
     pub sender_alias: bool,
 }
 impl OptIns {
+    pub fn permits(self, event: Event, sender_alias: bool) -> bool {
+        self.allows(event) && (!sender_alias || self.sender_alias)
+    }
+    /// A queued notice can outlive the recipient's previous opt-ins.
+    pub fn check_frozen(self, bytes: &[u8]) -> Result<Event> {
+        let (event, sender) = validate(bytes)?;
+        if !self.permits(event, sender) {
+            return Err(Error::new(
+                Outcome::DeclinedByRecipientPolicy,
+                "notice opt-in",
+            ));
+        }
+        Ok(event)
+    }
+
     pub fn allows(self, event: Event) -> bool {
         match event {
             Event::Mention => self.mention,
@@ -126,7 +136,12 @@ impl OptIns {
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct Notice {
+#[serde(transparent)]
+pub struct Notice(Fields);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Fields {
     event: Event,
     space_alias: String,
     count: CountBucket,
@@ -146,15 +161,14 @@ impl Notice {
         opt: OptIns,
     ) -> Result<Self> {
         if !opt.allows(event) {
-            return Err(Outcome::DeclinedByRecipientPolicy.into());
+            return Err(Error::new(
+                Outcome::DeclinedByRecipientPolicy,
+                "notice opt-in",
+            ));
         }
-        let value = Self {
+        let value = Self(Fields {
             event,
-            space_alias: aliases
-                .spaces
-                .get(&space)
-                .ok_or(Error(Outcome::PolicyDenied))?
-                .clone(),
+            space_alias: aliases.spaces.get(&space).ok_or(Error::denied())?.clone(),
             count: CountBucket::of(count)?,
             locator,
             sender_alias: if opt.sender_alias {
@@ -162,24 +176,44 @@ impl Notice {
             } else {
                 None
             },
-        };
+        });
         value.bytes()?;
         Ok(value)
     }
     pub fn bytes(&self) -> Result<Vec<u8>> {
-        let bytes = serde_json::to_vec(self).map_err(crate::error::malformed)?;
+        let bytes = serde_json::to_vec(self).map_err(|_| Error::malformed())?;
         if bytes.len() > MAX_NOTICE_BYTES {
-            return Err(Outcome::Malformed.into());
+            return Err(Error::malformed());
         }
         Ok(bytes)
     }
     pub fn event(&self) -> Event {
-        self.event
+        self.0.event
     }
     pub fn has_sender_alias(&self) -> bool {
-        self.sender_alias.is_some()
+        self.0.sender_alias.is_some()
     }
     pub fn locator(&self) -> &Locator {
-        &self.locator
+        &self.0.locator
     }
+}
+
+/// Validate the frozen notice at the outbound boundary. A caller can
+/// inspect the event and alias flag but cannot create a Notice this way.
+pub fn validate(bytes: &[u8]) -> Result<(Event, bool)> {
+    if bytes.len() > MAX_NOTICE_BYTES {
+        return Err(Error::malformed());
+    }
+    let fields: Fields = serde_json::from_slice(bytes).map_err(|_| Error::malformed())?;
+    alias(&fields.space_alias)?;
+    if let Some(sender) = &fields.sender_alias {
+        alias(sender)?;
+    }
+    // Accept exactly the bytes the endpoint freezes, including omission
+    // of absent fields. Never forward arbitrary padding or alternate forms.
+    let notice = Notice(fields);
+    if notice.bytes()? != bytes {
+        return Err(Error::malformed());
+    }
+    Ok((notice.event(), notice.has_sender_alias()))
 }

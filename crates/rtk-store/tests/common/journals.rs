@@ -194,6 +194,30 @@ pub async fn protocol<P: JournalApplier, J: JournalStore>(
             .await
             .unwrap();
         assert_eq!(state.is_some(), point == "journal.after_apply");
+        let absent = DedupKey([253; 32]);
+        let marker = DedupKey([n; 32]);
+        let other = Scope::Principal(rtk_types::PrincipalId::from_bytes([217; 16]));
+        assert!(
+            !primary
+                .contains_either(JournalKind::Authority, other, [marker, absent])
+                .await
+                .unwrap()
+        );
+        for keys in [[absent, marker], [marker, absent], [marker, marker]] {
+            assert_eq!(
+                primary
+                    .contains_either(JournalKind::Authority, scope, keys)
+                    .await
+                    .unwrap(),
+                point == "journal.after_apply"
+            );
+        }
+        assert!(
+            !primary
+                .contains_either(JournalKind::Evidence, scope, [marker, absent])
+                .await
+                .unwrap()
+        );
         replay_journal(primary, authority, JournalKind::Authority, scope, &apply)
             .await
             .unwrap();

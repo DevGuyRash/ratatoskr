@@ -62,6 +62,45 @@ pub fn compiled(id: &str) -> Option<Arc<dyn BoundAdapter>> {
         .cloned()
 }
 
+/// Exercise one generated HTTP operation against a local fake with a synthetic marker.
+/// Return only the adapter projection, never the request or the raw response.
+pub fn project_http(
+    adapter: &dyn BoundAdapter,
+    input: &PlanInput<'_>,
+    credential: &[u8],
+    fake: impl FnOnce(&FakeRequest<'_>) -> FakeResponse,
+) -> Result<Option<super::Projection>> {
+    let Plan::Http(plan) = adapter.plan(input)? else {
+        return Err(Error::failed("the reflection harness runs HTTP operations"));
+    };
+    let mut headers: Vec<(String, Vec<u8>)> = plan
+        .headers
+        .iter()
+        .map(|(k, v)| (k.as_str().to_owned(), v.as_bytes().to_vec()))
+        .collect();
+    if let super::CredentialPlacement::Header { name, prefix } = adapter.manifest().placement {
+        let mut value = prefix.as_bytes().to_vec();
+        value.extend_from_slice(credential);
+        headers.push((name.to_owned(), value));
+    }
+    let response = fake(&FakeRequest {
+        method: &plan.method,
+        path: &plan.path,
+        headers: &headers,
+        body: &plan.body,
+    });
+    match adapter.finish(
+        input,
+        StepResult::Http {
+            status: response.status,
+            body: &response.body,
+        },
+    ) {
+        Ok(Finish::Output(p)) => Ok(Some(p)),
+        Ok(_) | Err(_) => Ok(None),
+    }
+}
+
 /// Run `operation` under each of two distinct credentials against `fake` and compare the
 /// projections field by field.
 pub fn check_reflection(
@@ -88,35 +127,7 @@ pub fn check_reflection(
             expires: Timestamp::from_millis(u64::MAX / 2),
             ext_key: None,
         };
-        let Plan::Http(plan) = adapter.plan(&input)? else {
-            return Err(Error::failed("the reflection harness runs HTTP operations"));
-        };
-        let mut headers: Vec<(String, Vec<u8>)> = plan
-            .headers
-            .iter()
-            .map(|(k, v)| (k.as_str().to_owned(), v.as_bytes().to_vec()))
-            .collect();
-        if let super::CredentialPlacement::Header { name, prefix } = manifest.placement {
-            let mut value = prefix.as_bytes().to_vec();
-            value.extend_from_slice(credential);
-            headers.push((name.to_owned(), value));
-        }
-        let response = fake(&FakeRequest {
-            method: &plan.method,
-            path: &plan.path,
-            headers: &headers,
-            body: &plan.body,
-        });
-        let projection = match adapter.finish(
-            &input,
-            StepResult::Http {
-                status: response.status,
-                body: &response.body,
-            },
-        ) {
-            Ok(Finish::Output(p)) => Some(p),
-            _ => None,
-        };
+        let projection = project_http(adapter, &input, credential, &mut fake)?;
         projections.push((credential, projection));
     }
     let mut broken = Vec::new();
@@ -149,4 +160,59 @@ pub fn check_reflection(
         operation: op.name,
         broken,
     })
+}
+
+/// Reflection declarations in this build, including feature-selected adapters (§21.2).
+pub fn manifests() -> Vec<&'static super::AdapterManifest> {
+    super::registry::Registry::compiled().manifests().collect()
+}
+
+/// Public two-symbol fixtures (§21.2). The harness receives only verdicts.
+pub struct EchoObservation {
+    pub channel: &'static str,
+    pub detected: bool,
+    pub replaced: bool,
+    pub distinguishable: bool,
+}
+
+/// Run the real response scrubber against two public markers. Non-literal
+/// external outcomes are injected as opaque symbols, per §15.4.
+pub fn echo_observations() -> Vec<EchoObservation> {
+    let markers = [b"public rehearsal color A", b"public rehearsal color B"];
+    let scrubbers = markers.map(|marker| crate::scrub::Scrubber::new(marker));
+    let examine = |channel, pair: [Vec<u8>; 2]| {
+        let [(left, a), (right, b)] = [0, 1].map(|i| scrubbers[i].scrub(&pair[i], b"handle"));
+        EchoObservation {
+            channel,
+            detected: a && b,
+            replaced: left == b"handle" && right == b"handle",
+            distinguishable: left != right,
+        }
+    };
+    vec![
+        examine("plain", markers.map(|m| m.to_vec())),
+        examine(
+            "base64",
+            markers.map(|m| data_encoding::BASE64.encode(m).into_bytes()),
+        ),
+        examine(
+            "hex",
+            markers.map(|m| data_encoding::HEXLOWER.encode(m).into_bytes()),
+        ),
+        examine("constant response", [b"ok".to_vec(), b"ok".to_vec()]),
+        examine("chunked", [b"chunk-A".to_vec(), b"chunk-B".to_vec()]),
+        examine(
+            "compressed",
+            [b"compressed-A".to_vec(), b"compressed-B".to_vec()],
+        ),
+        examine(
+            "reader-selected encryption",
+            [b"box-A".to_vec(), b"box-B".to_vec()],
+        ),
+        examine("comparison", [b"no".to_vec(), b"yes".to_vec()]),
+        examine(
+            "transformed process output",
+            markers.map(|m| rtk_crypto::sha256(m).to_vec()),
+        ),
+    ]
 }

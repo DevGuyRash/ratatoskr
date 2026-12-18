@@ -1405,6 +1405,7 @@ where
     })
     .await??;
     let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+        .read_buffer_size(rtk_net::WEBSOCKET_READ_BUFFER_BYTES)
         .max_message_size(Some(MAX_MESSAGE))
         .max_frame_size(Some(MAX_MESSAGE));
     let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(

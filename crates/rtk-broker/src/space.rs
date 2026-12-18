@@ -34,7 +34,7 @@ use rtk_proto::{
     SendAccepted, SendMessage, SessionId, Signed, StateChange,
 };
 use rtk_store::{
-    JournalApplier, JournalKind, JournalStore, PrimaryStore, QueuePointer, SeqClaim, SequencedTxn,
+    JournalApplier, JournalKind, JournalStore, PrimaryStore, SeqClaim, SequencedTxn,
     SequencerLease, StateTable,
 };
 use rtk_types::{
@@ -98,6 +98,11 @@ pub(crate) enum Command {
         seqs: Vec<Seq>,
         reply: oneshot::Sender<BrokerResult<Vec<bool>>>,
     },
+    MemberTransport {
+        device: DeviceId,
+        operation: crate::member_hook::Operation,
+        reply: oneshot::Sender<BrokerResult<Seq>>,
+    },
     DeliveryState {
         target: rtk_types::MessageRef,
         device: DeviceId,
@@ -146,6 +151,11 @@ pub(crate) enum Command {
     Member {
         caller: Caller,
         reply: oneshot::Sender<BrokerResult<Recipient>>,
+    },
+    GrantFence {
+        caller: Caller,
+        applied: Seq,
+        reply: oneshot::Sender<BrokerResult<()>>,
     },
     /// A member's rights under the space's policy (a non-member gets the uniform not-found).
     Rights {
@@ -415,7 +425,6 @@ where
             }
             continue;
         }
-        let stop = matches!(command, Command::LeaseLost);
         match command {
             Command::Session { session, command } => {
                 if let Some(reason) = session.ended(shared.now()) {
@@ -430,7 +439,7 @@ where
             }
             command => actor.handle(command).await,
         }
-        if stop || actor.deposed {
+        if actor.deposed {
             break;
         }
     }
@@ -461,6 +470,7 @@ fn refuse(command: Command, error: BrokerError) {
         Command::RetentionTick => {}
         Command::BudgetSettle { reply, .. } => drop(reply.send(Err(error))),
         Command::Deliver { reply, .. } => drop(reply.send(Err(error))),
+        Command::MemberTransport { reply, .. } => drop(reply.send(Err(error))),
         Command::DeliveryState { reply, .. } => drop(reply.send(Err(error))),
         Command::Session { command, .. } => refuse(*command, error),
         Command::IdentityMembership { reply, .. } => drop(reply.send(Err(error))),
@@ -470,6 +480,7 @@ fn refuse(command: Command, error: BrokerError) {
         Command::Exists { reply } => drop(reply.send(false)),
         Command::Subscribe { reply, .. } => drop(reply.send(Err(error))),
         Command::Member { reply, .. } => drop(reply.send(Err(error))),
+        Command::GrantFence { reply, .. } => drop(reply.send(Err(error))),
         Command::Rights { reply, .. } => drop(reply.send(Err(error))),
         Command::Receipts { reply, .. } => drop(reply.send(Err(error))),
         Command::Policy { reply, .. }
@@ -558,6 +569,10 @@ fn join_pending_index_key() -> rtk_proto::DedupKey {
     state_key("join-pending-index", &[])
 }
 
+fn grant_head_key() -> rtk_proto::DedupKey {
+    state_key("grant-authority-head", &[])
+}
+
 /// The sequencer machine names its holder as a device ID; the broker's holder is its broker ID.
 fn holder_device(lease: SequencerLease) -> DeviceId {
     let bytes = lease.holder.as_bytes();
@@ -578,7 +593,6 @@ struct Actor<P, J> {
     backlog: VecDeque<StoredAcceptance>,
     drained: Arc<AtomicUsize>,
     consumed: usize,
-    pending: BTreeMap<DeviceId, u32>,
     fanout: mpsc::Sender<Fanout>,
     subscribers: usize,
     budgets: WakeBudgetLedger,
@@ -664,7 +678,6 @@ where
             backlog: VecDeque::new(),
             drained,
             consumed: 0,
-            pending: BTreeMap::new(),
             fanout,
             subscribers: 0,
             budgets: WakeBudgetLedger::new(
@@ -703,7 +716,6 @@ where
                         tx.commit().await?;
                     }
                     let _ = actor.publish_notices().await;
-                    let _ = actor.count_pending().await;
                 }
             }
         }
@@ -932,6 +944,7 @@ where
             | Command::Commit { caller, .. }
             | Command::Subscribe { caller, .. }
             | Command::Member { caller, .. }
+            | Command::GrantFence { caller, .. }
             | Command::Rights { caller, .. }
             | Command::Receipts { caller, .. }
             | Command::Policy { caller, .. }
@@ -1041,6 +1054,30 @@ where
                 let result = self.deliver_batch(&requests).await;
                 let _ = reply.send(self.fenced(result).await);
             }
+            Command::MemberTransport {
+                device,
+                operation,
+                reply,
+            } => {
+                let result = async {
+                    self.shared.journals.require_not_fail_closed()?;
+                    if self.shared.journals.needs_repair(Scope::Space(self.space)) {
+                        self.refresh().await?;
+                    }
+                    let lease = self.writable().await?;
+                    let declaration = operation.declaration(&self.shared, self.space).await?;
+                    let tx = self.begin(lease).await?;
+                    let seq = operation
+                        .apply(tx, device, self.now(), self.shared.limits.max_connections)
+                        .await?;
+                    if let Some(event) = declaration {
+                        self.hosted_event(event).await?;
+                    }
+                    Ok(seq)
+                }
+                .await;
+                let _ = reply.send(self.fenced(result).await);
+            }
             Command::DeliveryState {
                 target,
                 device,
@@ -1116,6 +1153,14 @@ where
                     joined_at: entry.joined_at,
                 }));
             }
+            Command::GrantFence {
+                caller,
+                applied,
+                reply,
+            } => {
+                let result = self.grant_fence(caller, applied).await;
+                let _ = reply.send(self.fenced(result).await);
+            }
             Command::Rights { caller, reply } => {
                 let _ = reply.send(
                     self.member(&caller)
@@ -1165,7 +1210,7 @@ where
                 let _ = reply.send(result);
             }
             Command::JoinCard { reply } => {
-                let result = if self.policy.visibility == Discoverability::Listed {
+                let result = if self.policy.visibility != Discoverability::Private {
                     self.policy
                         .card
                         .as_ref()
@@ -1196,8 +1241,11 @@ where
                 let _ = reply.send(result);
             }
             Command::LeaseLost => {
-                self.lease = None;
-                self.deposed = true;
+                // A delayed notification can reach a replacement actor.
+                if self.shared.leases.held(Scope::Space(self.space)).is_none() {
+                    self.lease = None;
+                    self.deposed = true;
+                }
             }
         }
     }
@@ -1429,7 +1477,7 @@ where
         if policy.generation != Generation(1)
             || !holds(&creator_rights, rights::ADMIN)
             || !policy.lock_permits(caller.principal)
-            || (policy.visibility == Discoverability::Listed && caller.probationary)
+            || (policy.card.is_some() && caller.probationary)
         {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
@@ -1536,6 +1584,25 @@ where
         })
     }
 
+    async fn grant_fence(&mut self, caller: Caller, applied: Seq) -> BrokerResult<()> {
+        self.member_write(&caller).await?;
+        let lease = self.writable().await?;
+        let mut tx = self.begin(lease).await?;
+        let state = self.sync(&mut tx).await?;
+        self.member(&caller)?;
+        // Older stores without the watermark require a fully caught-up issuer.
+        let head = tx
+            .get(StateTable::Registers, grant_head_key())
+            .await?
+            .map(|bytes| decode::<Seq>(&bytes))
+            .transpose()?
+            .unwrap_or(Seq(state.next_seq.0.saturating_sub(1)));
+        self.machine(lease, state.next_seq)?
+            .check_grant(applied, head)?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Accept, deduplicate, schedule and fan out one application message (§10.1, §6.4).
     async fn send(
         &mut self,
@@ -1579,9 +1646,7 @@ where
             }
             _ => return Err(BrokerError::refused(Outcome::PolicyDenied)),
         };
-        if epoch != state.epoch {
-            return Err(BrokerError::refused(Outcome::EpochStale));
-        }
+        crate::mls::check_epoch(epoch, state.epoch)?;
         if header.policy_generation != self.policy.generation {
             return Err(BrokerError::refused(Outcome::PolicyInputStale));
         }
@@ -1834,7 +1899,8 @@ where
         tx.put(StateTable::Registers, space_state_key(), encode(&state)?)
             .await?;
         tx.put_dedup(key, encode(&(digest, &result))?).await?;
-        self.queue_pointers(&mut tx, &record, item.seq, caller.device)
+        let recipients = self
+            .queue_pointers(&mut tx, &record, item.seq, caller.device)
             .await?;
         if approvals.is_none() {
             tx.commit().await?;
@@ -1846,12 +1912,6 @@ where
             .get(StateTable::LedgerSlices, crate::budget::key(&settle.ledger))
             .await?
             .ok_or_else(BrokerError::not_found)?;
-        let mut recipients = Vec::new();
-        for device in self.roster.members.keys() {
-            if tx.queue(*device).await?.contains(&item.seq) {
-                recipients.push(*device);
-            }
-        }
         let settled_key = crate::budget::settled_key(&settle.ledger, settle.request);
         let settled = tx
             .get(StateTable::LedgerSlices, settled_key)
@@ -1880,9 +1940,7 @@ where
                 before_ledger,
             )
             .await;
-        let refreshed = self.count_pending().await;
         let committed = committed?;
-        refreshed?;
         if let rtk_store::AppendOutcome::Deduplicated(entry) = committed {
             let prior: crate::e1::Envelope = decode(entry.body())?;
             let (_, mut result): ([u8; 32], crate::wire::BudgetSettled) =
@@ -2082,7 +2140,7 @@ where
                 Some(bytes) => decode(&bytes)?,
                 None => ClaimRecord::default(),
             };
-        if record.closed_at.is_some() && matches!(change, StateChange::Claim | StateChange::Renew) {
+        if record.closed_at.is_some() && change.lease().is_some() {
             return Err(BrokerError::refused(Outcome::Fenced));
         }
         // A claim held by a device that was revoked or left the space is fenced (§4.7): the
@@ -2105,10 +2163,13 @@ where
             record.declined.clone(),
         )?;
         coordinator.set_quorum(QuorumStatus::Established);
-        let lease = DurationMs::from_millis(self.shared.limits.claim_lease_ms);
+        let lease = change.lease().unwrap_or(DurationMs::ZERO);
+        if lease.as_millis() > self.shared.limits.claim_lease_ms {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
         let mut closed = false;
         match change {
-            StateChange::Claim => {
+            StateChange::Claim | StateChange::ClaimFor(_) => {
                 if matches!(coordinator.state(), ClaimState::Held(current) if current.valid_at(now))
                 {
                     // Exactly one claim generation is valid at a time: a contender loses.
@@ -2129,7 +2190,7 @@ where
                     return Err(BrokerError::refused(Outcome::Fenced));
                 }
             }
-            StateChange::Renew => {
+            StateChange::Renew | StateChange::RenewFor(_) => {
                 coordinator.renew(caller.device, header.claim_generation, now, lease)?;
             }
             StateChange::Decline => {
@@ -2337,13 +2398,21 @@ where
     /// Write one pointer per recipient queue (§15.1); a recipient at its queue limit gets none
     /// and catches up by cursor instead (§15.2).
     async fn queue_pointers(
-        &mut self,
+        &self,
         txn: &mut P::Txn,
         record: &LogRecord,
         seq: Seq,
         sender: DeviceId,
-    ) -> BrokerResult<()> {
+    ) -> BrokerResult<Vec<DeviceId>> {
+        // Sealed policy changes are controls. Membership commits and broker notices
+        // also fence grants. Ordinary posts cannot move the authority watermark.
+        if !matches!(record, LogRecord::Message(m) if m.header.statement.kind != Kind::Control) {
+            txn.put(StateTable::Registers, grant_head_key(), encode(&seq)?)
+                .await?;
+        }
         if matches!(record, LogRecord::Message(_)) {
+            // A previous-version lease holder can still hand off this new
+            // message. A burn needs the roster to find those legacy receipts.
             let devices: Vec<_> = self.roster.members.keys().copied().collect();
             txn.put(
                 StateTable::Registers,
@@ -2352,8 +2421,7 @@ where
             )
             .await?;
         }
-        let limit = u32::try_from(self.shared.limits.recipient_queue_limit).unwrap_or(u32::MAX);
-        let recipients: Vec<Recipient> = self
+        let members = self
             .roster
             .members
             .iter()
@@ -2362,57 +2430,29 @@ where
                 device: *device,
                 principal: entry.principal,
                 joined_at: entry.joined_at,
+            });
+        let adds = match record {
+            LogRecord::Commit(commit) => commit.adds.as_slice(),
+            _ => &[],
+        };
+        let newcomers = adds.iter().map(|cert| Recipient {
+            device: cert.statement.device,
+            principal: cert.statement.principal,
+            joined_at: seq,
+        });
+        let recipients: Vec<_> = members
+            .chain(newcomers)
+            .filter(|recipient| {
+                crate::wire::classify(record, seq, *recipient) != crate::wire::ViewClass::Skip
             })
+            .map(|recipient| recipient.device)
             .collect();
-        let mut added: Vec<Recipient> = Vec::new();
-        if let LogRecord::Commit(commit) = record {
-            for cert in &commit.adds {
-                added.push(Recipient {
-                    device: cert.statement.device,
-                    principal: cert.statement.principal,
-                    joined_at: seq,
-                });
-            }
+        if recipients.is_empty() {
+            return Ok(recipients);
         }
-        for recipient in recipients.into_iter().chain(added) {
-            if crate::wire::classify(record, seq, recipient) == crate::wire::ViewClass::Skip {
-                continue;
-            }
-            if txn
-                .get_cursor(recipient.device)
-                .await?
-                .is_some_and(|cursor| cursor >= seq)
-            {
-                continue;
-            }
-            let pending = self.pending.entry(recipient.device).or_insert(0);
-            if *pending >= limit {
-                continue;
-            }
-            txn.queue_pointer(QueuePointer {
-                recipient: recipient.device,
-                seq,
-            })
-            .await?;
-            *pending += 1;
-        }
-        Ok(())
-    }
-
-    /// Count each member's undelivered pointers (after its stored cursor).
-    async fn count_pending(&mut self) -> BrokerResult<()> {
-        let lease = self.writable().await?;
-        let mut txn = self.begin(lease).await?;
-        let devices: Vec<DeviceId> = self.roster.members.keys().copied().collect();
-        for device in devices {
-            let cursor = txn.get_cursor(device).await?.unwrap_or_default();
-            let queued = txn.queue(device).await?;
-            let pending = queued.iter().filter(|seq| **seq > cursor).count();
-            self.pending
-                .insert(device, u32::try_from(pending).unwrap_or(u32::MAX));
-        }
-        drop(txn);
-        Ok(())
+        Ok(txn
+            .queue_recipients(seq, recipients, self.shared.limits.recipient_queue_limit)
+            .await?)
     }
 
     /// A content-free ping to each woken principal's devices that have no live session (§5).
@@ -2616,9 +2656,7 @@ where
             }
             return self.accepted(prior.seq, true).await;
         }
-        if envelope.epoch != state.epoch {
-            return Err(BrokerError::refused(Outcome::EpochStale));
-        }
+        crate::mls::check_epoch(envelope.epoch, state.epoch)?;
         if header.policy_generation != self.policy.generation {
             return Err(BrokerError::refused(Outcome::PolicyInputStale));
         }
@@ -2827,9 +2865,6 @@ where
         txn.commit().await?;
         self.state = next;
         self.roster = roster;
-        for device in &removed {
-            self.pending.remove(device);
-        }
         self.backlog.push_back(StoredAcceptance {
             key,
             accepted: acceptance,
@@ -2917,11 +2952,6 @@ where
         if let Some(seq) = delivered_through {
             txn.set_cursor(caller.device, seq).await?;
             txn.prune_acknowledged(caller.device).await?;
-            let cursor = txn.get_cursor(caller.device).await?.unwrap_or(seq);
-            let queued = txn.queue(caller.device).await?;
-            let pending = queued.iter().filter(|s| **s > cursor).count();
-            self.pending
-                .insert(caller.device, u32::try_from(pending).unwrap_or(u32::MAX));
         }
         txn.commit().await?;
         for signed in receipts {
@@ -3182,9 +3212,9 @@ where
             caller.principal,
             floor_update.as_ref().map(|(action, _)| action),
         )?;
-        let listing = policy.visibility == Discoverability::Listed
-            && (current.visibility != Discoverability::Listed || policy.card != current.card);
-        if listing {
+        if policy.card.is_some()
+            && (current.visibility != policy.visibility || policy.card != current.card)
+        {
             if caller.probationary {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
@@ -3282,49 +3312,60 @@ where
             self.refresh().await?;
         }
         let lease = self.writable().await?;
-        let shared = self.shared.clone();
         let mut tx = self.begin(lease).await?;
-        let mut results = Vec::with_capacity(requests.len());
+        // Every viewer still gets a separate authorization. Only the signed
+        // record and burn history are common within this fenced transaction.
+        let mut viewers = BTreeMap::new();
+        for (index, &(recipient, seq)) in requests.iter().enumerate() {
+            viewers
+                .entry(seq)
+                .or_insert_with(Vec::new)
+                .push((index, recipient));
+        }
+        let mut results = vec![false; requests.len()];
         let mut dirty = false;
-        for &(recipient, seq) in requests {
-            let rows = shared
-                .journals
-                .primary
-                .read_space_from(self.space, seq, 1)
-                .await?;
-            let Some(item) = rows.into_iter().find(|item| item.seq == seq) else {
-                results.push(false);
+        for (seq, recipients) in viewers {
+            let Some(ciphertext) = tx.ciphertext(seq).await? else {
                 continue;
             };
-            let record = LogRecord::decode(&item.ciphertext)?;
-            if crate::wire::classify(&record, seq, recipient) == crate::wire::ViewClass::Skip {
-                results.push(false);
-                continue;
-            }
-            if !matches!(record, LogRecord::Message(_)) {
-                results.push(true);
-                continue;
-            }
-            let target = rtk_types::MessageRef {
-                space: self.space,
-                seq,
-                header_digest: record.digest()?,
+            let record = LogRecord::decode(&ciphertext)?;
+            let key = crate::delivery_outcome::key(seq);
+            let mut delivery = if matches!(record, LogRecord::Message(_)) {
+                let target = rtk_types::MessageRef {
+                    space: self.space,
+                    seq,
+                    header_digest: record.digest()?,
+                };
+                let history = tx
+                    .get(StateTable::Registers, key)
+                    .await?
+                    .map(|bytes| decode::<crate::delivery_outcome::DeliveryHistory>(&bytes))
+                    .transpose()?
+                    .unwrap_or_else(|| crate::delivery_outcome::DeliveryHistory::new(target));
+                if history.target != target || history.burned {
+                    continue;
+                }
+                Some(history)
+            } else {
+                None
             };
-            let history = tx
-                .get(StateTable::Registers, crate::delivery_outcome::key(seq))
-                .await?
-                .map(|bytes| decode::<crate::delivery_outcome::DeliveryHistory>(&bytes))
-                .transpose()?;
-            if history.is_some_and(|h| h.target != target || h.burned) {
-                results.push(false);
-                continue;
+            let mut changed = false;
+            for (index, recipient) in recipients {
+                if crate::wire::classify(&record, seq, recipient) == crate::wire::ViewClass::Skip {
+                    continue;
+                }
+                if let Some(history) = &mut delivery {
+                    changed |= history.delivered.insert(recipient.device);
+                }
+                results[index] = true;
             }
-            let key = crate::delivery_outcome::recipient_key(seq, recipient.device);
-            if tx.get(StateTable::Registers, key).await?.is_none() {
-                tx.put(StateTable::Registers, key, encode(&target)?).await?;
+            // The fence serializes read/merge/write, even for duplicate holders.
+            // Store one monotonic set per sequence instead of a row per viewer.
+            if let Some(history) = delivery.filter(|_| changed) {
+                tx.put(StateTable::Registers, key, encode(&history)?)
+                    .await?;
                 dirty = true;
             }
-            results.push(true);
         }
         if dirty {
             tx.commit().await?;
@@ -3352,9 +3393,12 @@ where
         let history = value
             .map(|bytes| decode::<crate::delivery_outcome::DeliveryHistory>(&bytes))
             .transpose()?;
-        if let Some(history) = history.filter(|h| h.target == target) {
+        if let Some(history) = history.filter(|h| h.target == target)
+            && (history.burned || history.delivered.contains(&device))
+        {
             return Ok(Some(history.state(device)));
         }
+        // A live message can still have a handoff from a pre-upgrade writer.
         let decision = rtk_store::ApplyTxn::get_sequenced(
             &mut tx,
             StateTable::Registers,
@@ -3480,9 +3524,8 @@ where
             }
         };
         let seq = notice.seq;
-        let history_key = crate::delivery_outcome::key(seq);
         let mut tx = self.begin(lease).await?;
-        let (prior, history) = crate::delivery_outcome::for_burn(&mut tx, target).await?;
+        let (inputs, history) = crate::delivery_outcome::for_burn(&mut tx, target).await?;
         drop(tx);
         let event = rtk_proto::AuthorityEvent::Burn(notice);
         let outcome = shared
@@ -3496,23 +3539,7 @@ where
                     burn_proof,
                     ..Default::default()
                 },
-                move |tx| {
-                    Box::pin(async move {
-                        // Re-read under the journal transaction's fence: the journal records exactly
-                        // the delivery decisions that preceded its burn, including after restore.
-                        if rtk_store::ApplyTxn::get_sequenced(
-                            tx,
-                            StateTable::Registers,
-                            history_key,
-                        )
-                        .await?
-                            != prior
-                        {
-                            return Err(rtk_store::StoreError::Refused(Outcome::CasConflict));
-                        }
-                        Ok(())
-                    })
-                },
+                move |tx| inputs.validate(tx),
             )
             .await?;
         // Decided: no queued frame of the item is sent from now on.
