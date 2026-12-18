@@ -127,31 +127,45 @@ impl Endpoint {
         limit: usize,
     ) -> Result<Vec<MessageFacts>> {
         self.run(move |ctx| {
-            let rows: Vec<(Vec<u8>, crate::receive::MessageRecord)> =
-                ctx.tx.scan(crate::store::kind::MESSAGE, space.as_bytes())?;
-            Ok(rows
-                .into_iter()
-                .map(|(_, record)| record)
-                .filter(|record| {
-                    record.reference().seq > after
-                        && matches!(
-                            record.status,
-                            crate::receive::MessageStatus::Validated
-                                | crate::receive::MessageStatus::Own
-                                | crate::receive::MessageStatus::Commit
-                        )
-                })
-                .take(limit)
-                .map(|record| MessageFacts {
-                    message: record.reference(),
-                    author: record.sender,
-                    thread: record.header.statement.thread,
-                    kind: record.header.statement.kind.clone(),
-                    view_limited: record.header.statement.burn_class.is_per_principal(),
-                    commit: record.status == crate::receive::MessageStatus::Commit,
-                    at: record.annotation.statement.delivered_at,
-                })
-                .collect())
+            // Read from just after `after`, a page at a time, so the cost of a pass follows
+            // new activity, not the length of the space's history.
+            let mut from = crate::store::seq_key(space, after);
+            let mut facts = Vec::new();
+            while facts.len() < limit {
+                let rows: Vec<(Vec<u8>, crate::receive::MessageRecord)> = ctx.tx.scan_after(
+                    crate::store::kind::MESSAGE,
+                    space.as_bytes(),
+                    Some(&from),
+                    limit.max(1),
+                )?;
+                let Some((last, _)) = rows.last() else {
+                    break;
+                };
+                from = last.clone();
+                facts.extend(
+                    rows.into_iter()
+                        .map(|(_, record)| record)
+                        .filter(|record| {
+                            matches!(
+                                record.status,
+                                crate::receive::MessageStatus::Validated
+                                    | crate::receive::MessageStatus::Own
+                                    | crate::receive::MessageStatus::Commit
+                            )
+                        })
+                        .map(|record| MessageFacts {
+                            message: record.reference(),
+                            author: record.sender,
+                            thread: record.header.statement.thread,
+                            kind: record.header.statement.kind.clone(),
+                            view_limited: record.header.statement.burn_class.is_per_principal(),
+                            commit: record.status == crate::receive::MessageStatus::Commit,
+                            at: record.annotation.statement.delivered_at,
+                        }),
+                );
+            }
+            facts.truncate(limit);
+            Ok(facts)
         })
         .await
     }
