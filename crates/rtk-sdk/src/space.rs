@@ -3505,6 +3505,8 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<Spac
         present,
         true,
     )?;
+    // The newcomer passes on the withdrawals it holds, which may not have reached the space.
+    crate::withdrawal::republish(ctx, space)?;
     // The broker sequenced the commit this Welcome follows, so the space is published there
     // whichever device of this principal created it.
     ctx.tx
@@ -3662,6 +3664,9 @@ pub(crate) fn commit_accepted(
         // The newcomer gets the space's current locator key, so locators made from now on
         // resolve for it too (§6.12).
         crate::ops::redistribute_locator_key(ctx, space)?;
+        // And every withdrawal this member holds, which it may have applied before the
+        // newcomer could read the space (§23.4).
+        crate::withdrawal::republish(ctx, space)?;
     }
     Ok(())
 }

@@ -606,7 +606,9 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(void(error)?));
                 }
             }
-            crate::withdrawal::CONTROL if !history_only => {
+            // A withdrawal's authority is its release signature and it only ever refuses more,
+            // so one read from history applies as a live one does (§23.4).
+            crate::withdrawal::CONTROL => {
                 if let Err(error) = crate::withdrawal::receive(ctx, bytes) {
                     return Ok(Some(void(error)?));
                 }

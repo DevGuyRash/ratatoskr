@@ -51,6 +51,27 @@ fn apply(ctx: &mut Ctx<'_>, signed: &Signed<CapabilityWithdrawal>) -> Result<boo
     Ok(fresh)
 }
 
+/// Pass every withdrawal this endpoint holds into `space`: a member admitted there after a
+/// withdrawal reached the space still learns of it (§23.4). Applying one is idempotent, so a
+/// member that already holds it only ignores it.
+pub(crate) fn republish(ctx: &mut Ctx<'_>, space: rtk_types::SpaceId) -> Result<()> {
+    let record = crate::space::load(ctx.tx, space)?;
+    for signed in withdrawals(ctx.tx)?.statements() {
+        crate::outbox::queue(
+            ctx,
+            crate::Compose::new(
+                space,
+                record.main_thread,
+                rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                    name: CONTROL.into(),
+                    body: rtk_codec::to_vec(signed)?,
+                }),
+            ),
+        )?;
+    }
+    Ok(())
+}
+
 /// A withdrawal another member sealed into a space: applied as one this endpoint received
 /// directly. Its authority is the release signer's signature, not the sender's.
 pub(crate) fn receive(ctx: &mut Ctx<'_>, bytes: &[u8]) -> Result<()> {

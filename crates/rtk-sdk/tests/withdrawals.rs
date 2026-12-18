@@ -319,3 +319,80 @@ async fn a_withdrawal_refuses_implicit_requirements_and_a_welcome_that_follows_i
     a.close().await;
     c.close().await;
 }
+
+/// A withdrawal reaches members admitted after it, in spaces made after it: the member that
+/// admits a newcomer passes on every withdrawal it holds, and the newcomer refuses the
+/// mechanism as everyone else does (§23.4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_withdrawal_reaches_a_member_admitted_after_it() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 9821, PrincipalKind::Human).await;
+    let carol = Member::enroll(&pki, 9823, PrincipalKind::Human).await;
+    introduce(&alice, &carol).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let c = BrokerClient::start(carol.endpoint.clone(), broker.connector());
+    for client in [&a, &c] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let jwt = adapter_capability("jwt").unwrap();
+    assert!(
+        alice
+            .endpoint
+            .withdraw_capability(
+                Signed::sign(
+                    CapabilityWithdrawal {
+                        capability: jwt.clone(),
+                        withdrawn_at: pki.now(),
+                        reason: "found broken".into(),
+                    },
+                    &pki.release,
+                )
+                .unwrap()
+            )
+            .await
+            .unwrap()
+    );
+    // Carol holds one Alice has not seen.
+    let sshsig = adapter_capability("sshsig").unwrap();
+    assert!(
+        carol
+            .endpoint
+            .withdraw_capability(
+                Signed::sign(
+                    CapabilityWithdrawal {
+                        capability: sshsig.clone(),
+                        withdrawn_at: pki.now(),
+                        reason: "found broken".into(),
+                    },
+                    &pki.release,
+                )
+                .unwrap()
+            )
+            .await
+            .unwrap()
+    );
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(&pki, &alice, &a, &carol, space).await;
+    for member in [&alice, &carol] {
+        eventually(&member.endpoint, || async {
+            member.endpoint.withdrawals().await.unwrap().len() == 2
+        })
+        .await;
+    }
+    assert_eq!(
+        carol
+            .endpoint
+            .require_mechanisms(vec![jwt.clone()])
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::CapabilityWithdrawn { id: jwt }
+    );
+    a.close().await;
+    c.close().await;
+}
