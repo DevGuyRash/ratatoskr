@@ -1459,7 +1459,9 @@ async fn one_eligible_principal_sequencing_a_false_state_does_not_fork_the_newco
             .unwrap();
     t.ac.wait_accepted(removed, WAIT).await.unwrap();
     let c = t.admit_unconfirmed(15003, &[]).await;
-    // A hears nothing for now, so its genuine word cannot come first.
+    // A hears nothing for now (once everything it sent is in), so its genuine word cannot come
+    // first.
+    caught_up(&t, &[&t.a.endpoint, &c.member.endpoint]).await;
     t.gate.hold();
     // A false state from A's device: no call, visible speaking at generation 9.
     let everyone = [t.a.principal, c.member.principal].into();
@@ -1492,7 +1494,18 @@ async fn two_colluding_principals_without_call_rights_do_not_fork_the_newcomer()
     })
     .await;
     t.confirm_growth_of(&d.member).await;
-    // Nobody hears anything for now, so the two false words come first.
+    // Nobody hears anything for now (once everything sent is in), so the two false words come
+    // first.
+    caught_up(
+        &t,
+        &[
+            &t.a.endpoint,
+            &t.b.endpoint,
+            &d.member.endpoint,
+            &c.member.endpoint,
+        ],
+    )
+    .await;
     t.gate.hold();
     t.gate_b.hold();
     d.gate.hold();
