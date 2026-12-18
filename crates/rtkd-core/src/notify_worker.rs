@@ -17,7 +17,7 @@ use rtk_crypto::{KeyClass, OsRng, SigningKey};
 use rtk_custodian::{
     CellKind,
     adapter::platform::{Profile, Request},
-    protocol::{GateAnswer, GateCall, GateFacts, UseCall},
+    protocol::{AcceptFacts, GateAnswer, GateCall, GateFacts, UseCall},
 };
 use rtk_proto::{Signed, UseEffect, UseRequest};
 use rtk_secrets::policy::{Destination, ParameterRule, UseClause};
@@ -237,6 +237,8 @@ pub(crate) struct SecretUse<G> {
     pub(crate) gate: Arc<G>,
     cell: tokio::sync::Mutex<Option<Cell>>,
     recorded: std::sync::Mutex<BTreeSet<(SecretHandleId, String)>>,
+    /// Handles the custodian was handed in this process; it keeps them across restarts.
+    held: tokio::sync::Mutex<BTreeSet<SecretHandleId>>,
 }
 impl<G: Gate> SecretUse<G> {
     pub(crate) fn new(context: Arc<DispatchContext>, gate: Arc<G>) -> Self {
@@ -245,7 +247,50 @@ impl<G: Gate> SecretUse<G> {
             gate,
             cell: tokio::sync::Mutex::new(None),
             recorded: Default::default(),
+            held: Default::default(),
         }
+    }
+
+    /// The custodian holds the credential an activation made. Activation leaves the secret
+    /// message with this endpoint, and a custodian answers a use only for a handle it was handed
+    /// (PRD §7.11 S1: the creator's endpoint delivers the message to its own custodian). Handing
+    /// it over again is the custodian's no-op, so this is done once for each handle a process
+    /// uses and again after a restart.
+    async fn hold(&self, handle: SecretHandleId, record: &secret_state::Record) -> Result<()> {
+        let mut held = self.held.lock().await;
+        if held.contains(&handle) {
+            return Ok(());
+        }
+        let payload = record
+            .payload
+            .clone()
+            .ok_or_else(|| Error::refused(Outcome::CeremonyRequired, "credential activation"))?;
+        let runtime = self.context.endpoint()?;
+        match self
+            .gate
+            .call(GateCall::Accept {
+                payload,
+                facts: AcceptFacts {
+                    creator_root: record.creator.root,
+                    space: record.space,
+                    sequencer: Some(runtime.endpoint().secret_sequencer_key()),
+                    twin_of: None,
+                    origin: rtk_proto::IngestOrigin::Import,
+                    relay_signers: Vec::new(),
+                    activation: None,
+                },
+            })
+            .await
+            .map_err(|error| Error::refused(error.outcome(), "credential acceptance"))?
+        {
+            GateAnswer::Accepted(_) => {}
+            GateAnswer::Refused(outcome) => {
+                return Err(Error::refused(outcome, "credential acceptance"));
+            }
+            _ => return Err(Error::malformed("credential acceptance reply")),
+        }
+        held.insert(handle);
+        Ok(())
     }
 
     /// The endpoint's execution cell, registered with the custodian and renewed before it
@@ -297,6 +342,7 @@ impl<G: Gate> SecretUse<G> {
         let runtime = self.context.endpoint()?;
         let endpoint = runtime.endpoint();
         let record = secret_state::load(&self.context.state_dir, handle)?;
+        self.hold(handle, &record).await?;
         let name = format!("{CLAUSE}{}", request.operation());
         let clause: &UseClause = record
             .policy
@@ -395,8 +441,18 @@ impl<G: Gate> SecretUse<G> {
         let reveal_equivalent = record.policy.uses.iter().any(|clause| {
             clause.name == name && clause.class == UseClass::Mediated(MraClass::Mra4)
         });
+        // A pass-through grant records exposure to an agent recipient (PRD §7.11 D4). A service
+        // or a person using their own credential has no such exposure to record, and the
+        // custodian refuses a grant for one.
+        let me = self.context.endpoint()?.principal();
+        let agent = record
+            .policy
+            .recipients
+            .iter()
+            .any(|recipient| recipient.agent && recipient.principal == me);
         let key = (handle, name);
-        if !reveal_equivalent
+        if !agent
+            || !reveal_equivalent
             || self
                 .recorded
                 .lock()

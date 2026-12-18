@@ -35,7 +35,7 @@ pub async fn dispatch(
         }
         true
     };
-    let (_space, info) = endpoint.ensure_solo().await?;
+    let (_space, info) = endpoint.ensure_home().await?;
     let proposal = match endpoint.endpoint().prepare_recovery_handoff().await {
         Ok(proposal) => proposal,
         Err(error) => {

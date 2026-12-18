@@ -124,3 +124,9 @@ workspace = true
 name = "ops_identity_native_members"
 path = "tests/ops_identity_native_members.rs"
 harness = false
+
+[[test]]
+name = "bridge_workers"
+path = "tests/bridge_workers.rs"
+harness = false
+required-features = ["notify"]
