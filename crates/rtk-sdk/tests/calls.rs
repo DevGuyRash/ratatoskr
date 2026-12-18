@@ -1895,6 +1895,46 @@ async fn a_membership_commit_ends_a_barrier() {
     t.close().await;
 }
 
+#[tokio::test]
+async fn a_join_right_revoked_while_a_synchronization_is_open_reaches_the_newcomer() {
+    let clock = driven_clock();
+    let t = Team::on(common::Pki::new(clock.clone())).await;
+    let message = t.start().await;
+    t.rights(t.b.principal, false, true).await;
+    t.command(&t.b, &t.bc, t.join_command(&t.b, message).await)
+        .await;
+    // C asks. A answers at once; B's answer, the call as it stands at the request, waits for
+    // B's human to confirm the larger audience.
+    let c = t.admit_unconfirmed(15003, &[]).await;
+    let request = requested(&t, c.member.device).await;
+    sequenced_after(&t, t.a.device, request, 1).await;
+    eventually(&t.b.endpoint, || async {
+        t.b.endpoint.space_info(t.space).await.unwrap().cursor >= request
+    })
+    .await;
+    // B loses `call:join` inside the barrier, and both members take B out of the call there.
+    t.rights(t.b.principal, false, false).await;
+    for endpoint in [&t.a.endpoint, &t.b.endpoint] {
+        let state = endpoint.call_session(message).await.unwrap();
+        assert!(state.call.participants().is_empty());
+    }
+    // Now B's answer goes out. The two answers agree, but on the call before the revocation,
+    // so they give the newcomer nothing.
+    t.confirm_growth().await;
+    sequenced_after(&t, t.b.device, request, 1).await;
+    all_caught_up(&t, &[&c]).await;
+    assert!(!c.member.endpoint.call_synchronized(t.space).await.unwrap());
+    // Asked again when it may, the members answer with the call as they hold it now.
+    clock.advance(seconds(11));
+    assert_eq!(fixture::ask(&c.member).await.len(), 1);
+    t.synchronized(&c).await;
+    all_agree(&t, &c, message).await;
+    let call = c.member.endpoint.call_session(message).await.unwrap().call;
+    assert!(call.participants().is_empty());
+    c.close().await;
+    t.close().await;
+}
+
 /// C is waiting, its barrier ended by the admission of D, and its human has not yet confirmed
 /// D's arrival: what it queues stays with it.
 async fn c_waits_after_d_is_admitted(t: &Team) -> (fixture::Guest, fixture::Guest) {

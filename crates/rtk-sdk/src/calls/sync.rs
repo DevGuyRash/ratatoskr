@@ -14,7 +14,10 @@
 //! * the barrier completes when `min(2, eligible)` distinct eligible principals (those in the
 //!   roster now that entered it before the requester's Add) have each sequenced
 //!   the same state, and it describes this group. Completion makes the requester synchronized;
-//!   at the requester it also installs that state. It changes nothing else at any member.
+//!   at the requester it also installs that state. It changes nothing else at any member;
+//! * a sequenced authority change ends a barrier in force as a membership commit does, since it
+//!   can change the call (a revoked `call:join` leaves it) where the requester holds no call to
+//!   change, and the votes already cast describe the state before it.
 //!
 //! Eligibility is kept in a size linear in the roster, so that the state always fits what a
 //! receiver accepts: each waiting device carries the position of the commit that added it, and
@@ -176,6 +179,20 @@ pub(super) fn commit(
     let roster = principals(ctx, space)?;
     record.membership_changed(commit, at, &roster, adds, removes);
     store(ctx.tx, space, &record)
+}
+
+/// An authority change was sequenced at `seq`: a barrier open there ends.
+pub(super) fn authority_changed(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    seq: Seq,
+    at: Timestamp,
+) -> Result<()> {
+    let mut record = record(ctx.tx, space)?;
+    if record.end_barrier(seq, at) {
+        store(ctx.tx, space, &record)?;
+    }
+    Ok(())
 }
 
 impl Record {

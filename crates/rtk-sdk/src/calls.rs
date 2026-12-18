@@ -218,6 +218,17 @@ pub(crate) fn admitted(ctx: &mut Ctx<'_>, space: SpaceId, commit: Seq) -> Result
     sync::admitted(ctx, space, commit)
 }
 
+/// A sequenced authority change at `seq`: it ends a synchronization in force at every member
+/// (see [`sync`]), whatever it does to the call.
+pub(crate) fn authority_changed(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    seq: Seq,
+    at: Timestamp,
+) -> Result<()> {
+    sync::authority_changed(ctx, space, seq, at)
+}
+
 /// A sealed synchronization message, sequenced.
 pub(crate) fn receive_sync(
     ctx: &mut Ctx<'_>,
