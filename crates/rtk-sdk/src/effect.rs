@@ -1259,7 +1259,7 @@ impl EffectRunner {
 
     /// This device's attempt for the request's effect while that effect is unreconciled: the
     /// journal acknowledged the attempt, no definite outcome was recorded for it, and no
-    /// reconciler resolved it (§10.2, §10.3). `None` when no attempt was journaled or the effect
+    /// reconciler resolved that attempt (§10.2, §10.3). `None` when no attempt was journaled or the effect
     /// has been settled. A component that must name the effects a swap leaves running reads
     /// this: the answer comes from the journal, not from any process's memory.
     pub async fn unreconciled_attempt(
@@ -1277,10 +1277,17 @@ impl EffectRunner {
                     .outcome
                     .as_ref()
                     .is_some_and(|outcome| outcome.statement.status != OutcomeStatus::Unknown);
-                let reconciled = !ctx
+                // A resolution settles only the attempt it names (the rule `run` applies): one
+                // for an earlier attempt, such as the `confirmed-not-done` that allowed this
+                // deliberate re-run, settles nothing here.
+                let resolutions = ctx
                     .tx
-                    .scan::<Signed<ReconciliationRecord>>(kind::RECONCILIATION, &key)?
-                    .is_empty();
+                    .scan::<Signed<ReconciliationRecord>>(kind::RECONCILIATION, &key)?;
+                let reconciled = log.record.as_ref().is_some_and(|attempt| {
+                    resolutions.iter().any(|(_, resolution)| {
+                        resolution.statement.attempt_id == attempt.statement.attempt_id
+                    })
+                });
                 Ok(log
                     .record
                     .filter(|_| log.record_acked && !definite && !reconciled))
