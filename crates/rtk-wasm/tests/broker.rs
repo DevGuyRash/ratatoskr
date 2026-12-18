@@ -1,7 +1,7 @@
 //! The broker-side host: header-only policy modules (PRD §16.1, §16.3, §16.4).
 mod common;
 use common::*;
-use rtk_types::{HasOutcome, MeterAxis, Outcome, PrincipalId, RegistrationId, SpaceId};
+use rtk_types::{HasOutcome, MeterAxis, Outcome, PrincipalId, RegistrationId, RequestId, SpaceId};
 use rtk_wasm::*;
 
 fn broker_manifest() -> Manifest {
@@ -102,8 +102,8 @@ fn a_message_refused_at_admission_leaves_no_grant_behind() {
         // Too small for the runtime's reservation: every invocation is refused at admission.
         budgets.invocation.host_allocation = 1024;
         let policy = policy_host(&*host, "i32.const 0", budgets);
-        let header = public_header(s.space, s.request);
-        for _ in 0..10 {
+        for message in 0..10u8 {
+            let header = public_header(s.space, RequestId::from_bytes([message; 16]));
             assert_eq!(
                 policy.admit(&header).unwrap_err().outcome(),
                 Outcome::ExtensionBudgetExceeded {
