@@ -2382,7 +2382,14 @@ impl<S: ExternalSystem> Run<'_, S> {
     /// that is counted (§10.2).
     fn retry(&mut self, mut log: AttemptLog) -> Result<RunStep> {
         self.retries = self.retries.saturating_add(1);
-        if self.retries > AT_LEAST_ONCE_RETRIES {
+        // A 2xx says the sink accepted the request (§17.3). However its outcome was recorded,
+        // it is never sent again automatically: a retry would duplicate what was accepted.
+        let accepted = log
+            .response
+            .as_ref()
+            .and_then(|response| response.status)
+            .is_some_and(|status| (200..300).contains(&status));
+        if accepted || self.retries > AT_LEAST_ONCE_RETRIES {
             return Ok(std::ops::ControlFlow::Break(EffectOutcome::unknown(
                 log.evidence_gap,
             )));

@@ -47,7 +47,15 @@ fn manifest_descriptors_are_namespaced_and_default_to_e3() {
         m.operations[0].completion = [status].into();
         assert!(m.validate().is_err(), "{status}");
     }
+    // An at-least-once operation retries what is ambiguous, so it must say what is done.
+    m.operations[0].effect_class = Some(EffectClass::E3);
+    m.operations[0].e3_stance = rtk_types::E3Stance::AtLeastOnce;
+    m.operations[0].duplicate_tolerant = true;
+    m.operations[0].completion = [200].into();
+    m.validate().unwrap();
     m.operations[0].completion.clear();
+    assert!(m.validate().is_err(), "at-least-once without a contract");
+    m.operations[0].e3_stance = rtk_types::E3Stance::AtMostOnce;
     m.operations[0].name = "another.run".parse().unwrap();
     assert!(m.validate().is_err());
 }

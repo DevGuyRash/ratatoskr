@@ -167,6 +167,10 @@ impl Manifest {
                     .completion
                     .iter()
                     .any(|status| !(200..300).contains(status))
+                // An at-least-once operation retries an ambiguous outcome automatically (§10.2).
+                // Without a contract every accepted response is ambiguous, and each success
+                // would be sent again.
+                || (op.e3_stance == E3Stance::AtLeastOnce && op.completion.is_empty())
             {
                 return Err(Error::Invalid(Invalid::Manifest));
             }
