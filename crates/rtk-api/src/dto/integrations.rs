@@ -516,6 +516,11 @@ pub struct BridgeAttachRequest {
     pub stance: E3Stance,
     #[schemars(with = "Option<Via<ProposalId>>")]
     pub approval: Option<ProposalId>,
+    /// For relay-sealed mail, the caller's armored OpenPGP certificate. The bridge encrypts only
+    /// to the key the caller's live mail-encryption binding names in it (PRD §4.11, §17.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = 1048576))]
+    pub relay_certificate: Option<String>,
 }
 
 /// A declared bridge attachment and its operator exposure.
@@ -543,6 +548,17 @@ pub struct BridgeLinkRequest {
     #[schemars(with = "Via<PrincipalId>")]
     pub principal: PrincipalId,
     pub platform_account: String,
+    /// Second phase: the proposal the first phase returned. Absent in the first phase, which
+    /// asks the bridge to post a one-time code to the platform account.
+    #[schemars(with = "Option<Via<ProposalId>>")]
+    pub proposal: Option<ProposalId>,
+    /// Second phase: the one-time code the platform account received.
+    pub code: Option<String>,
+    /// Second phase: the confirmation an enrolled device signed over the rendered proposal.
+    #[schemars(
+        description = "Canonical RCE artifact: Signed<CeremonyConfirmation>. Verified against the principal's enrolled devices."
+    )]
+    pub confirmation: Option<Rce<rtk_proto::Signed<rtk_proto::CeremonyConfirmation>>>,
 }
 
 /// Register the caller's own fixed-schema notices; mention/reply are explicit opt-ins.
@@ -558,6 +574,11 @@ pub struct NotifyAddRequest {
     pub cadence: DigestCadence,
     #[schemars(with = "Option<Via<SecretHandleId>>")]
     pub credential: Option<SecretHandleId>,
+    /// Where the platform delivers the caller's notices: a mailbox address, a channel or user
+    /// ID, an issue number or a phone number, in the platform's own syntax. The caller's own
+    /// choice; never taken from a message.
+    #[schemars(length(min = 1, max = 256))]
+    pub target: String,
 }
 
 /// A recipient-chosen local alias; never another principal's display name.

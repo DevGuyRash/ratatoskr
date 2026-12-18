@@ -73,6 +73,22 @@ fn current_entry<'a>(
     Ok(entry)
 }
 
+/// `principal`'s entry as `response` shows it at the fresh head `freshness` accepted: what a
+/// reader of the entry's attributes relies on (an external-key role binding, §4.11).
+pub fn principal_entry_at_fresh_head<'a>(
+    freshness: &KtFreshness,
+    response: &'a crate::LookupResponse,
+    vrf: crate::VrfPublicKey,
+    principal: rtk_types::PrincipalId,
+    now: Timestamp,
+) -> Result<&'a KtEntry, KtError> {
+    let entry = current_entry(freshness, response, vrf, now)?;
+    if entry.principal != principal {
+        return Err(KtError::SignatureInvalid);
+    }
+    Ok(entry)
+}
+
 /// Admission requires the exact certificate in the current authenticated state. Certificate-chain
 /// authorization is rtk-identity's separate check; the KT proof cannot substitute an unrelated leaf.
 pub fn require_inclusion_at_fresh_head(

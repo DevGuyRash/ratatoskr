@@ -59,6 +59,9 @@ pub mod rights {
     pub const LIST: &str = "list";
     /// Administer the space policy, and step visibility between Private and Unlisted.
     pub const ADMIN: &str = "space:admin";
+    /// Attach a mirror or relay-sealed bridge (§17.6). A floor right no template hands out; it
+    /// is delegated on its own, without administering the space.
+    pub const BRIDGE_ATTACH: &str = "bridge:attach";
     /// Record reconciler resolutions (§10.2).
     pub const RECONCILE: &str = "reconcile";
 }

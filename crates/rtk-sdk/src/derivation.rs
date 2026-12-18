@@ -21,6 +21,9 @@ use std::collections::BTreeSet;
 
 pub(crate) const CONSENT_CONTROL: &str = "rtk-sdk.derivative-consent";
 const CONSENT: &str = "derivative-consent";
+/// The projection this endpoint last queued for its own principal in a space, before it is
+/// sequenced and applied as `CONSENT`.
+const CONSENT_QUEUED: &str = "derivative-consent-queued";
 const EXPORTED: &str = "derived-effect";
 const SOURCE: &str = "derived-source";
 const COPIES: &str = "derived-copies";
@@ -133,6 +136,105 @@ impl DerivedContent {
     }
 }
 
+/// The latest projection of `me` in `space` this endpoint knows: the one it last queued when
+/// that is newer than the last one applied. Each publication takes the next generation after it,
+/// so a second publication before the first is sequenced does not repeat a generation, which
+/// every member, this one included, refuses as a regression (§12.9).
+pub(crate) fn latest_own_projection(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    me: PrincipalId,
+) -> Result<Option<rtk_policy::ConsentProjection>> {
+    let key = rtk_codec::to_vec(&(space, me))?;
+    let applied: Option<rtk_policy::ConsentProjection> = ctx.tx.get(CONSENT, &key)?;
+    let queued: Option<rtk_policy::ConsentProjection> = ctx.tx.get(CONSENT_QUEUED, &key)?;
+    Ok(match (applied, queued) {
+        (Some(applied), Some(queued)) if queued.cg > applied.cg => Some(queued),
+        (applied, queued) => applied.or(queued),
+    })
+}
+
+/// How much a derivative decision allows: a lower value is narrower (§12.9).
+fn breadth(value: DerivativeValue) -> u8 {
+    match value {
+        DerivativeValue::Deny => 0,
+        DerivativeValue::WithinSpace => 1,
+        DerivativeValue::Allow => 2,
+    }
+}
+
+/// This device's projection `lost` was sequenced after another projection of the same author
+/// took its generation, and was refused at every member (§12.9). A tightening must reach the
+/// export boundary within `consent-freshness` plus synchronization time, so what `lost` narrows
+/// is published again at the next generation: the narrower value of the two, and only the bridge
+/// attachments both name. A loosening is not carried forward; its author learns it lost
+/// (`cas-conflict`). Returns whether the tightening was published again.
+pub(crate) fn carry_lost_tightening(
+    ctx: &mut Ctx<'_>,
+    thread: ThreadId,
+    lost: &[u8],
+) -> Result<bool> {
+    let lost: rtk_policy::ConsentProjection = rtk_codec::from_slice(lost)?;
+    let key = rtk_codec::to_vec(&(lost.space, lost.principal))?;
+    let Some(held) = ctx.tx.get::<rtk_policy::ConsentProjection>(CONSENT, &key)? else {
+        return Ok(false);
+    };
+    let value = if breadth(lost.value) < breadth(held.value) {
+        lost.value
+    } else {
+        held.value
+    };
+    let bridge_attachments: BTreeSet<_> = held
+        .bridge_attachments
+        .intersection(&lost.bridge_attachments)
+        .copied()
+        .collect();
+    if value == held.value && bridge_attachments == held.bridge_attachments {
+        return Ok(false);
+    }
+    let next = latest_own_projection(ctx, lost.space, lost.principal)?
+        .map_or(held.cg, |latest| latest.cg.max(held.cg))
+        .checked_add(1)
+        .ok_or(SdkError::Outcome(Outcome::Malformed))?;
+    queue_projection(
+        ctx,
+        thread,
+        &rtk_policy::ConsentProjection {
+            principal: lost.principal,
+            space: lost.space,
+            cg: next,
+            value,
+            bridge_attachments,
+            published_at: ctx.now,
+        },
+    )?;
+    Ok(true)
+}
+
+/// Queue this principal's projection for its space and remember it as the latest queued.
+pub(crate) fn queue_projection(
+    ctx: &mut Ctx<'_>,
+    thread: ThreadId,
+    projection: &rtk_policy::ConsentProjection,
+) -> Result<crate::OutboxId> {
+    ctx.tx.put(
+        CONSENT_QUEUED,
+        &rtk_codec::to_vec(&(projection.space, projection.principal))?,
+        projection,
+    )?;
+    crate::outbox::queue(
+        ctx,
+        Compose::new(
+            projection.space,
+            thread,
+            Payload::Control(ControlPayload::Domain {
+                name: CONSENT_CONTROL.into(),
+                body: rtk_codec::to_vec(projection)?,
+            }),
+        ),
+    )
+}
+
 pub(crate) fn apply_consent(
     ctx: &Ctx<'_>,
     space: SpaceId,
@@ -175,16 +277,10 @@ impl Endpoint {
             {
                 return Err(Outcome::DeclinedByRecipientPolicy.into());
             }
-            let old: Option<rtk_policy::ConsentProjection> =
-                ctx.tx.get(CONSENT, &rtk_codec::to_vec(&(space, me))?)?;
-            let rank = |value| match value {
-                DerivativeValue::Deny => 0,
-                DerivativeValue::WithinSpace => 1,
-                DerivativeValue::Allow => 2,
-            };
+            let old = latest_own_projection(ctx, space, me)?;
             if old
                 .as_ref()
-                .is_some_and(|old| rank(value) > rank(old.value))
+                .is_some_and(|old| breadth(value) > breadth(old.value))
             {
                 return Err(Outcome::CeremonyRequired.into());
             }
@@ -192,24 +288,20 @@ impl Endpoint {
                 principal: me,
                 space,
                 cg: old
+                    .as_ref()
                     .map_or(0, |p| p.cg)
                     .checked_add(1)
                     .ok_or(SdkError::Outcome(Outcome::Malformed))?,
                 value,
-                bridge_attachments: BTreeSet::new(),
+                // The general decision is not a bridge decision: the attachments the author's
+                // manifest names stay named, and only their own sync changes them.
+                bridge_attachments: old
+                    .as_ref()
+                    .map(|p| p.bridge_attachments.clone())
+                    .unwrap_or_default(),
                 published_at: ctx.now,
             };
-            crate::outbox::queue(
-                ctx,
-                Compose::new(
-                    space,
-                    record.main_thread,
-                    Payload::Control(ControlPayload::Domain {
-                        name: CONSENT_CONTROL.into(),
-                        body: rtk_codec::to_vec(&projection)?,
-                    }),
-                ),
-            )
+            queue_projection(ctx, record.main_thread, &projection)
         })
         .await
     }

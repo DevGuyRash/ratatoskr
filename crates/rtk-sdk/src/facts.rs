@@ -378,7 +378,12 @@ impl PrincipalFacts {
         let proof = self
             .kt
             .iter()
-            .filter(|p| p.lookup.entry.devices.contains(certificate))
+            .filter(|p| {
+                // Admission rests on the principal's own lookup. A handle's lookup (§13.9) is
+                // held beside it and is no evidence of a device.
+                matches!(p.lookup.identifier, rtk_kt::LookupIdentifier::Principal(_))
+                    && p.lookup.entry.devices.contains(certificate)
+            })
             .max_by_key(|p| p.lookup.head.size)
             .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
         let freshness = rtk_kt::evaluate_freshness(
@@ -497,6 +502,9 @@ pub(crate) fn load(tx: &Tx<'_>, principal: PrincipalId) -> Result<Option<Princip
 }
 
 /// Verify and record `facts`, refusing a chain that does not extend the recorded one.
+/// How many principal lookups the facts of one principal keep (the newest by head).
+const PRINCIPAL_LOOKUPS_KEPT: usize = 64;
+
 pub(crate) fn record(
     tx: &Tx<'_>,
     trust: &TrustAnchors,
@@ -597,6 +605,28 @@ pub(crate) fn record(
                 facts.kt.push(evidence);
             }
         }
+    }
+    // A principal lookup is evidence at its head, and readers take the newest one that shows
+    // what they need. Only the newest are kept, so refreshing a peer's lookup whenever the
+    // held one goes stale never fills the record.
+    let principal_lookup = |proof: &KtProof| {
+        matches!(
+            proof.lookup.identifier,
+            rtk_kt::LookupIdentifier::Principal(_)
+        )
+    };
+    let mut heads: Vec<u64> = facts
+        .kt
+        .iter()
+        .filter(|proof| principal_lookup(proof))
+        .map(|proof| proof.lookup.head.size)
+        .collect();
+    if heads.len() > PRINCIPAL_LOOKUPS_KEPT {
+        heads.sort_unstable_by(|a, b| b.cmp(a));
+        let oldest_kept = heads[PRINCIPAL_LOOKUPS_KEPT - 1];
+        facts
+            .kt
+            .retain(|proof| !principal_lookup(proof) || proof.lookup.head.size >= oldest_kept);
     }
     if facts.kt.len() > 4096 {
         return Err(SdkError::Outcome(Outcome::Malformed));

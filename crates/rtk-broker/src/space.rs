@@ -189,6 +189,19 @@ pub(crate) enum Command {
     JoinCard {
         reply: oneshot::Sender<BrokerResult<Accepted>>,
     },
+    BridgeHandoff {
+        caller: Caller,
+        registration: rtk_types::RegistrationId,
+        invitation: Option<Vec<u8>>,
+        offer: Option<Vec<u8>>,
+        welcome: Option<Vec<u8>>,
+        recipient: Option<PrincipalId>,
+        reply: oneshot::Sender<BrokerResult<Accepted>>,
+    },
+    BridgeHandoffs {
+        caller: Caller,
+        reply: oneshot::Sender<BrokerResult<crate::wire::BridgeHandoffs>>,
+    },
     Evidence {
         caller: Caller,
         event: EvidenceEvent,
@@ -489,6 +502,8 @@ fn refuse(command: Command, error: BrokerError) {
         | Command::Authority { reply, .. } => drop(reply.send(Err(error))),
         Command::JoinRequest { reply, .. } => drop(reply.send(Err(error))),
         Command::JoinCard { reply } => drop(reply.send(Err(error))),
+        Command::BridgeHandoff { reply, .. } => drop(reply.send(Err(error))),
+        Command::BridgeHandoffs { reply, .. } => drop(reply.send(Err(error))),
         Command::Evidence { reply, .. } => drop(reply.send(Err(error))),
         Command::Unsubscribe { .. } | Command::LeaseLost => {}
     }
@@ -539,6 +554,27 @@ struct JoinPending {
     #[serde(default)]
     sealed: Vec<u8>,
 }
+
+/// One bridge attachment's admission handoff, kept until it lapses (PRD §17.6, §4.3).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct BridgeHandoffState {
+    registrant: PrincipalId,
+    bridge: PrincipalId,
+    invitation: Vec<u8>,
+    offer: Option<Vec<u8>>,
+    welcome: Option<Vec<u8>>,
+    expires: Timestamp,
+}
+fn bridge_handoff_key(registration: rtk_types::RegistrationId) -> rtk_proto::DedupKey {
+    state_key("bridge-handoff", registration.as_bytes())
+}
+fn bridge_handoff_index_key() -> rtk_proto::DedupKey {
+    state_key("bridge-handoff-index", &[])
+}
+/// A handoff awaits its bridge this long.
+const BRIDGE_HANDOFF_LIFETIME: DurationMs = DurationMs::from_hours(24);
+/// At most this many handoffs wait in one space.
+const BRIDGE_HANDOFF_LIMIT: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum JoinPhase {
@@ -950,6 +986,8 @@ where
             | Command::Policy { caller, .. }
             | Command::Burn { caller, .. }
             | Command::JoinRequest { caller, .. }
+            | Command::BridgeHandoff { caller, .. }
+            | Command::BridgeHandoffs { caller, .. }
             | Command::Evidence { caller, .. } => Some(caller),
             _ => None,
         };
@@ -1208,6 +1246,24 @@ where
                     .await;
                 let result = self.fenced(result).await;
                 let _ = reply.send(result);
+            }
+            Command::BridgeHandoff {
+                caller,
+                registration,
+                invitation,
+                offer,
+                welcome,
+                recipient,
+                reply,
+            } => {
+                let result = self
+                    .bridge_handoff(caller, registration, invitation, offer, welcome, recipient)
+                    .await;
+                let result = self.fenced(result).await;
+                let _ = reply.send(result);
+            }
+            Command::BridgeHandoffs { caller, reply } => {
+                let _ = reply.send(self.bridge_handoffs(&caller).await);
             }
             Command::JoinCard { reply } => {
                 let result = if self.policy.visibility != Discoverability::Private {
@@ -3762,6 +3818,187 @@ where
         txn.commit().await?;
         self.sequence_join_request(caller.principal, request, sealed)
             .await
+    }
+
+    /// The registrant's invitation, or the bridge's offer, for one attachment. The bridge is not
+    /// a member; the registrant is a member holding `invite` or `admit`.
+    async fn bridge_handoff(
+        &mut self,
+        caller: Caller,
+        registration: rtk_types::RegistrationId,
+        invitation: Option<Vec<u8>>,
+        offer: Option<Vec<u8>>,
+        welcome: Option<Vec<u8>>,
+        recipient: Option<PrincipalId>,
+    ) -> BrokerResult<Accepted> {
+        self.shared.journals.require_not_fail_closed()?;
+        let now = self.now();
+        if !self.exists() {
+            return Err(BrokerError::not_found());
+        }
+        let lease = self.writable().await?;
+        let mut txn = self.begin(lease).await?;
+        self.sync(&mut txn).await?;
+        let key = bridge_handoff_key(registration);
+        let mut state = txn
+            .get(StateTable::Registers, key)
+            .await?
+            .map(|bytes| decode::<BridgeHandoffState>(&bytes))
+            .transpose()?
+            .filter(|state| state.expires > now);
+        match (invitation, offer, welcome) {
+            (Some(invitation), None, None) => {
+                let rights = self.policy.rights_of(caller.principal);
+                if self.member(&caller).is_err()
+                    || !holds(&rights, rights::ADMIT) && !holds(&rights, rights::INVITE)
+                {
+                    return Err(BrokerError::refused(Outcome::PolicyDenied));
+                }
+                let bridge = recipient.ok_or_else(|| BrokerError::refused(Outcome::Malformed))?;
+                if invitation.is_empty() || bridge == caller.principal {
+                    return Err(BrokerError::refused(Outcome::Malformed));
+                }
+                if let Some(old) = &state {
+                    if old.registrant != caller.principal
+                        || old.bridge != bridge
+                        || old.offer.is_some()
+                    {
+                        return Err(BrokerError::refused(Outcome::CasConflict));
+                    }
+                    if old.invitation == invitation {
+                        return Ok(Accepted {
+                            seq: None,
+                            data: None,
+                        });
+                    }
+                }
+                state = Some(BridgeHandoffState {
+                    registrant: caller.principal,
+                    bridge,
+                    invitation,
+                    offer: None,
+                    welcome: None,
+                    expires: now.saturating_add(BRIDGE_HANDOFF_LIFETIME),
+                });
+            }
+            (None, Some(offer), None) => {
+                let Some(mut old) = state else {
+                    return Err(BrokerError::not_found());
+                };
+                if old.bridge != caller.principal || offer.is_empty() {
+                    return Err(BrokerError::refused(Outcome::PolicyDenied));
+                }
+                if old.offer.as_ref().is_some_and(|held| *held != offer) {
+                    return Err(BrokerError::refused(Outcome::CasConflict));
+                }
+                old.offer = Some(offer);
+                state = Some(old);
+            }
+            (None, None, Some(welcome)) => {
+                let Some(mut old) = state else {
+                    return Err(BrokerError::not_found());
+                };
+                if old.registrant != caller.principal || old.offer.is_none() || welcome.is_empty() {
+                    return Err(BrokerError::refused(Outcome::PolicyDenied));
+                }
+                if old.welcome.as_ref().is_some_and(|held| *held != welcome) {
+                    return Err(BrokerError::refused(Outcome::CasConflict));
+                }
+                old.welcome = Some(welcome);
+                state = Some(old);
+            }
+            _ => return Err(BrokerError::refused(Outcome::Malformed)),
+        }
+        let Some(state) = state else {
+            return Err(BrokerError::not_found());
+        };
+        let index_key = bridge_handoff_index_key();
+        let mut index = txn
+            .get(StateTable::Registers, index_key)
+            .await?
+            .map(|bytes| decode::<BTreeMap<rtk_types::RegistrationId, Timestamp>>(&bytes))
+            .transpose()?
+            .unwrap_or_default();
+        index.retain(|_, expires| *expires > now);
+        if !index.contains_key(&registration) && index.len() >= BRIDGE_HANDOFF_LIMIT {
+            return Err(BrokerError::refused(Outcome::Overloaded));
+        }
+        index.insert(registration, state.expires);
+        txn.put(StateTable::Registers, key, encode(&state)?).await?;
+        txn.put(StateTable::Registers, index_key, encode(&index)?)
+            .await?;
+        txn.commit().await?;
+        Ok(Accepted {
+            seq: None,
+            data: None,
+        })
+    }
+
+    /// What waits for the caller: invitations when it is the bridge, offers when it is the
+    /// registrant. Nothing else about any handoff is visible.
+    async fn bridge_handoffs(&self, caller: &Caller) -> BrokerResult<crate::wire::BridgeHandoffs> {
+        if !self.exists() {
+            return Err(BrokerError::not_found());
+        }
+        if self
+            .shared
+            .is_revoked(caller.principal, caller.device)
+            .await?
+        {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
+        let now = self.now();
+        let mut handoffs = crate::wire::BridgeHandoffs::default();
+        let Some(bytes) = self
+            .shared
+            .journals
+            .primary
+            .read_register(self.space, bridge_handoff_index_key())
+            .await?
+        else {
+            return Ok(handoffs);
+        };
+        let index: BTreeMap<rtk_types::RegistrationId, Timestamp> = decode(&bytes)?;
+        for (registration, expires) in index {
+            if expires <= now {
+                continue;
+            }
+            let Some(bytes) = self
+                .shared
+                .journals
+                .primary
+                .read_register(self.space, bridge_handoff_key(registration))
+                .await?
+            else {
+                continue;
+            };
+            let state: BridgeHandoffState = decode(&bytes)?;
+            if state.expires <= now {
+                continue;
+            }
+            if state.bridge == caller.principal && state.offer.is_none() {
+                handoffs
+                    .invitations
+                    .push((registration, serde_bytes::ByteBuf::from(state.invitation)));
+            }
+            let delivered = state.welcome.is_some();
+            if state.bridge == caller.principal
+                && let Some(welcome) = state.welcome
+            {
+                handoffs
+                    .welcomes
+                    .push((registration, serde_bytes::ByteBuf::from(welcome)));
+            }
+            if state.registrant == caller.principal
+                && !delivered
+                && let Some(offer) = state.offer
+            {
+                handoffs
+                    .offers
+                    .push((registration, serde_bytes::ByteBuf::from(offer)));
+            }
+        }
+        Ok(handoffs)
     }
 
     async fn sequence_join_request(

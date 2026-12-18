@@ -544,6 +544,14 @@
           "principal": {
             "$ref": "#/components/schemas/PrincipalId"
           },
+          "relay_certificate": {
+            "description": "For relay-sealed mail, the caller's armored OpenPGP certificate. The bridge encrypts only\nto the key the caller's live mail-encryption binding names in it (PRD §4.11, §17.6).",
+            "maxLength": 1048576,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "space": {
             "$ref": "#/components/schemas/SpaceId"
           },
@@ -566,11 +574,40 @@
         "additionalProperties": false,
         "description": "Prepare the two-sided platform-account-linking ceremony.",
         "properties": {
+          "code": {
+            "description": "Second phase: the one-time code the platform account received.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "confirmation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Rce"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Canonical RCE artifact: Signed<CeremonyConfirmation>. Verified against the principal's enrolled devices."
+          },
           "platform_account": {
             "type": "string"
           },
           "principal": {
             "$ref": "#/components/schemas/PrincipalId"
+          },
+          "proposal": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProposalId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Second phase: the proposal the first phase returned. Absent in the first phase, which\nasks the bridge to post a one-time code to the platform account."
           },
           "registration": {
             "$ref": "#/components/schemas/RegistrationId"
@@ -5750,6 +5787,12 @@
           },
           "sender_alias": {
             "type": "boolean"
+          },
+          "target": {
+            "description": "Where the platform delivers the caller's notices: a mailbox address, a channel or user\nID, an issue number or a phone number, in the platform's own syntax. The caller's own\nchoice; never taken from a message.",
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
           }
         },
         "required": [
@@ -5759,7 +5802,8 @@
           "replies",
           "sender_alias",
           "choice",
-          "cadence"
+          "cadence",
+          "target"
         ],
         "type": "object"
       },
@@ -19530,7 +19574,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.bridge.attach/2"
+                          "const": "cli.json.bridge.attach/3"
                         }
                       }
                     }
@@ -19555,7 +19599,7 @@
         },
         "summary": "Attach a declared bridge; this never grants author opt-in.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.bridge.attach/2",
+        "x-rtk-json-capability": "cli.json.bridge.attach/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",
@@ -19980,7 +20024,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.bridge.link/2"
+                          "const": "cli.json.bridge.link/3"
                         }
                       }
                     }
@@ -20005,7 +20049,7 @@
         },
         "summary": "Prepare a two-sided platform-account-linking ceremony.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.bridge.link/2",
+        "x-rtk-json-capability": "cli.json.bridge.link/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -35215,7 +35259,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.notify.add/2"
+                          "const": "cli.json.notify.add/3"
                         }
                       }
                     }
@@ -35240,7 +35284,7 @@
         },
         "summary": "Register the caller's fixed-schema platform notifications.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.notify.add/2",
+        "x-rtk-json-capability": "cli.json.notify.add/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",
@@ -36075,7 +36119,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.preflight/13"
+                          "const": "cli.json.preflight/14"
                         }
                       }
                     }
@@ -36100,7 +36144,7 @@
         },
         "summary": "Evaluate a proposed action on a named snapshot without consuming state.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.preflight/13",
+        "x-rtk-json-capability": "cli.json.preflight/14",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",

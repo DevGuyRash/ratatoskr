@@ -94,7 +94,7 @@ impl Identities {
         account: Account,
         principal: PrincipalId,
         now: Timestamp,
-        rng: &mut dyn Rng,
+        rng: &mut (dyn Rng + Send),
     ) -> Result<(Proposal, LinkCode)> {
         account.validate()?;
         let mut bytes = [0; 16];
@@ -232,7 +232,7 @@ pub fn render(proposal: &Proposal) -> Result<String> {
         _ => Err(Outcome::PolicyDenied.into()),
     }
 }
-fn confirm(
+pub(crate) fn confirm(
     proposal: &Proposal,
     confirmation: Option<&Signed<CeremonyConfirmation>>,
     device: &EnrolledDevice,
@@ -289,6 +289,12 @@ pub struct ConfirmedOperation {
     operation: Operation,
 }
 impl ConfirmedOperation {
+    pub(crate) fn new(principal: PrincipalId, operation: Operation) -> Self {
+        Self {
+            principal,
+            operation,
+        }
+    }
     pub fn principal(&self) -> PrincipalId {
         self.principal
     }
@@ -326,7 +332,7 @@ impl Identities {
         principal: Option<PrincipalId>,
         operation: Operation,
         now: Timestamp,
-        rng: &mut dyn Rng,
+        rng: &mut (dyn Rng + Send),
     ) -> Result<Proposal> {
         operation.validate()?;
         let principal = principal.ok_or(Error(Outcome::CeremonyRequired))?;
@@ -383,6 +389,7 @@ impl Identities {
     }
 }
 pub const BRIDGED_OFFER: &str = "A bridged pair space will be created; the bridge operator and the platform read everything here.";
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StartOffer {
     BridgedOnly,
     NativeOrBridged { principal: PrincipalId },

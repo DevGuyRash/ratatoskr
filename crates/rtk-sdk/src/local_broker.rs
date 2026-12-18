@@ -293,6 +293,7 @@ pub(crate) fn initial_policy(
         .ok_or(Outcome::PolicyDenied)?
         .extend(crate::space::rights(&crate::space::LINK_RIGHTS));
     policy.lock = crate::space::admission_lock(&record.group);
+    bridge_attachers(record, &mut policy);
     // The initial notice precedes the first sealed admission-key distribution.
     // Publish a Listed card only after the current holders share its key (§13.9).
     if record.policy.policy.discoverability != rtk_types::Discoverability::Private {
@@ -302,4 +303,54 @@ pub(crate) fn initial_policy(
     policy.confidentiality = record.policy.policy.confidentiality;
     policy.generation = record.policy.generation;
     Ok(policy)
+}
+
+/// The floor right `bridge:attach` (PRD §17.6) is delegated on its own. The broker's authority
+/// journal enforces the named right, so each current holder carries it as a role of its own and
+/// needs no administration to attach. The role follows the sealed policy: it is derived afresh
+/// whenever the broker policy is published, so a grant reaches the broker and a withdrawal
+/// leaves it.
+pub(crate) fn bridge_attachers(
+    record: &crate::space::SpaceRecord,
+    policy: &mut rtk_broker::SpacePolicy,
+) {
+    const ROLE: &str = "bridge-attacher";
+    // Marks an assignment that exists only to give the role to a holder otherwise on the
+    // default roles. It is dropped on every derivation and rebuilt from the current defaults,
+    // so a later change to the defaults still reaches that holder.
+    const ON_DEFAULTS: &str = "bridge-attacher-on-defaults";
+    policy.roles.remove(ROLE);
+    policy.roles.remove(ON_DEFAULTS);
+    policy
+        .assignments
+        .retain(|_, roles| !roles.contains(ON_DEFAULTS));
+    for roles in policy.assignments.values_mut() {
+        roles.remove(ROLE);
+    }
+    let holders: Vec<_> = record
+        .policy
+        .rights
+        .keys()
+        .copied()
+        .filter(|principal| record.policy.holds(*principal, crate::space::BRIDGE_ATTACH))
+        .collect();
+    if holders.is_empty() {
+        return;
+    }
+    policy.roles.insert(
+        ROLE.into(),
+        crate::space::rights(&[crate::space::BRIDGE_ATTACH]),
+    );
+    policy.roles.insert(ON_DEFAULTS.into(), Default::default());
+    for holder in holders {
+        policy
+            .assignments
+            .entry(holder)
+            .or_insert_with(|| {
+                let mut roles = policy.default_roles.clone();
+                roles.insert(ON_DEFAULTS.into());
+                roles
+            })
+            .insert(ROLE.into());
+    }
 }

@@ -70,8 +70,19 @@ enum Command {
         #[arg(long, hide = true, requires = "config")]
         parent_stdin: bool,
     },
+    /// Run as a bridge for one platform: the daemon assembly enrolled as a service whose device
+    /// keys the configured operator holds, serving mirror and relay-sealed attachments (§17.6).
     Bridge {
         platform: String,
+        #[arg(long, required_unless_present = "web_session_state")]
+        state_dir: Option<PathBuf>,
+        /// The operator's provisioning: operator name, served spaces, workspace, conversation and
+        /// the credential's custodian handle. It holds no secret value.
+        #[arg(long, required_unless_present = "web_session_state")]
+        config: Option<PathBuf>,
+        /// Receive the initial client's fresh 32-byte token seed through a private stdin pipe.
+        #[arg(long)]
+        token_stdin: bool,
         /// Serve human web sessions on a private socket beside the local authority API.
         #[arg(long)]
         web_session_state: Option<PathBuf>,
@@ -463,7 +474,7 @@ fn entry() -> Result<()> {
             };
             #[cfg(any(unix, windows))]
             {
-                runtime()?.block_on(run(state_dir, config, seed, resume_embedded))
+                runtime()?.block_on(run(state_dir, config, seed, resume_embedded, None))
             }
             #[cfg(not(any(unix, windows)))]
             {
@@ -559,10 +570,13 @@ fn entry() -> Result<()> {
         }
         Command::Bridge {
             platform,
+            state_dir,
+            config,
+            token_stdin,
             web_session_state,
         } => {
-            let role = ProcessRole::parse(&["bridge".into(), platform])?;
-            let ProcessRole::Bridge(platform) = role else {
+            let ProcessRole::Bridge(platform) = ProcessRole::parse(&["bridge".into(), platform])?
+            else {
                 unreachable!("parsed bridge")
             };
             #[cfg(all(any(unix, windows), feature = "opaque"))]
@@ -574,11 +588,45 @@ fn entry() -> Result<()> {
                 ));
             }
             #[cfg(not(all(any(unix, windows), feature = "opaque")))]
-            let _ = (platform, web_session_state);
-            Err(Error::refused(
-                Outcome::CapabilityAbsent,
-                "bridge process surface is not enabled",
-            ))
+            let _ = web_session_state;
+            #[cfg(all(unix, feature = "notify"))]
+            {
+                let (Some(state_dir), Some(config)) = (state_dir, config) else {
+                    return Err(Error::refused(
+                        Outcome::Malformed,
+                        "bridge --state-dir and --config",
+                    ));
+                };
+                if !token_stdin {
+                    return Err(Error::refused(
+                        Outcome::PolicyDenied,
+                        "bridge requires a client token through --token-stdin",
+                    ));
+                }
+                let role = rtkd_core::bridge_role::Role {
+                    platform,
+                    config: rtkd_core::bridge_role::BridgeConfig::load(&config)?,
+                };
+                // A platform this build cannot serve is refused before anything starts.
+                role.platform()?;
+                let mut seed = zeroize::Zeroizing::new([0; 32]);
+                std::io::stdin().lock().read_exact(&mut *seed)?;
+                let daemon = state_dir.join("daemon.toml");
+                let daemon = if daemon.try_exists()? {
+                    rtkd_core::config::DaemonConfig::load(daemon)?
+                } else {
+                    Default::default()
+                };
+                runtime()?.block_on(run(state_dir, daemon, seed, false, Some(role)))
+            }
+            #[cfg(not(all(unix, feature = "notify")))]
+            {
+                let _ = (platform, state_dir, config, token_stdin);
+                Err(Error::refused(
+                    Outcome::CapabilityAbsent,
+                    "bridges are not built into this daemon (PRD §22.8)",
+                ))
+            }
         }
         Command::Broker { config: None, .. } => Err(Error::refused(
             if cfg!(feature = "broker") {
@@ -721,6 +769,8 @@ async fn run(
     config: rtkd_core::config::DaemonConfig,
     seed: zeroize::Zeroizing<[u8; 32]>,
     resume_embedded: bool,
+    #[cfg(feature = "notify")] bridge: Option<rtkd_core::bridge_role::Role>,
+    #[cfg(not(feature = "notify"))] bridge: Option<std::convert::Infallible>,
 ) -> Result<()> {
     use rtkd_core::{
         api::LocalApi,
@@ -865,7 +915,17 @@ async fn run(
                 .map_err(|error| Error::refused(error.outcome(), "configuration compute pool"))?,
             ),
         )?;
-        let endpoint = rtkd_core::endpoint::EndpointRuntime::open(&state_dir).await?;
+        #[cfg(feature = "notify")]
+        let enroll = match &bridge {
+            Some(role) => role.enroll_as()?,
+            None => rtkd_core::endpoint::EnrollAs::Agent,
+        };
+        #[cfg(not(feature = "notify"))]
+        let enroll = {
+            let _ = &bridge;
+            rtkd_core::endpoint::EnrollAs::Agent
+        };
+        let endpoint = rtkd_core::endpoint::EndpointRuntime::open_as(&state_dir, &enroll).await?;
         endpoint
             .endpoint()
             .configure_operational_defaults(config.operational().clone())
@@ -909,7 +969,7 @@ async fn run(
             classes,
             running,
             peers,
-            custodian: Some(custodian_peer),
+            custodian: Some(custodian_peer.clone()),
             state_dir: state_dir.clone(),
             embedded_broker,
             gateway: Default::default(),
@@ -926,6 +986,32 @@ async fn run(
             .configure_operational_defaults(config.operational())
             .await?;
         context.resume_joins().await;
+        // A bridge process serves its platform's attachments through its custodian, and nothing
+        // else: a bridge is no recipient of notices, attaches no bridges and has no note-to-self
+        // space (PRD §6.11, §17.6). Every other daemon delivers its own notify registrations and
+        // runs the attaching principal's side of its bridges.
+        #[cfg(feature = "notify")]
+        let (notify, bridges, bridge_service) = match bridge {
+            Some(role) => (
+                None,
+                None,
+                Some(rtkd_core::bridge_role::BridgeServiceWorker::start(
+                    context.clone(),
+                    custodian_peer,
+                    role,
+                )?),
+            ),
+            None => (
+                Some(rtkd_core::notify_worker::NotifyWorker::start(
+                    context.clone(),
+                    custodian_peer,
+                )),
+                Some(rtkd_core::bridge_worker::BridgeWorker::start(context.clone())),
+                None,
+            ),
+        };
+        #[cfg(not(feature = "notify"))]
+        drop(custodian_peer);
         // Keep the principal's identity journal current and publish its state in KT.
         let maintenance = context.endpoint.clone().map(|runtime| {
             tokio::spawn(rtkd_core::identity::run_maintenance(
@@ -1004,6 +1090,18 @@ async fn run(
                 }
             })
             .await;
+        #[cfg(feature = "notify")]
+        {
+            if let Some(notify) = notify {
+                notify.shutdown().await;
+            }
+            if let Some(bridges) = bridges {
+                bridges.shutdown().await;
+            }
+            if let Some(service) = bridge_service {
+                service.shutdown().await;
+            }
+        }
         context.close_joins().await;
         context.lifecycle.shutdown.cancel();
         let _ = admission.await;

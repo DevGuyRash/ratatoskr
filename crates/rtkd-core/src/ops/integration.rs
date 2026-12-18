@@ -37,22 +37,11 @@ pub(super) async fn dispatch(
         Request::WebhookRotate(_) | Request::WebhookRedrive(_) => {
             unavailable(operation, "webhook registration service assembly")
         }
-        Request::BridgeAttach(_)
+        request @ (Request::BridgeAttach(_)
         | Request::BridgeDetach(_)
         | Request::BridgeList(_)
         | Request::BridgeLink(_)
-        | Request::BridgeConfirm(_) => {
-            if super::notify::bridge_milestone_present() {
-                unavailable(operation, "bridge runtime is not configured")
-            } else {
-                crate::api::reported(
-                    operation,
-                    Outcome::CapabilityAbsent,
-                    None,
-                    Some("bridge milestone not present in this build"),
-                )
-            }
-        }
+        | Request::BridgeConfirm(_)) => super::bridge::dispatch(operation, request, context).await,
         _ => Err(Error::malformed("integration operation mismatch")),
     }
 }

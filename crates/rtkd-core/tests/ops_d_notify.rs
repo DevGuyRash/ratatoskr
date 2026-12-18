@@ -26,6 +26,7 @@ async fn email_notify_is_recipient_owned_policy_checked_declared_and_removed_dur
         choice: DigestChoice::EveryMessage,
         cadence: DigestCadence::Immediate,
         credential: Some(rtk_types::SecretHandleId::from_bytes([93; 16])),
+        target: "owner@example.test".into(),
     };
     let refused = api.call::<ops::NotifyAdd>(&input).await;
     assert!(
@@ -254,6 +255,7 @@ async fn minimal_build_reports_notify_capability_absent_through_the_daemon_api()
         choice: DigestChoice::EveryMessage,
         cadence: DigestCadence::Immediate,
         credential: None,
+        target: "owner@example.test".into(),
     };
     let add = api.call::<ops::NotifyAdd>(&input).await;
     assert!(matches!(
@@ -289,6 +291,57 @@ async fn minimal_build_reports_notify_capability_absent_through_the_daemon_api()
             ..
         }
     ));
+    // Bridges are the same optional capability: every operation refuses the same way.
+    let registration = rtk_types::RegistrationId::from_bytes([95; 16]);
+    fn refused<T: std::fmt::Debug>(reply: Reply<T>) {
+        assert!(
+            matches!(
+                reply,
+                Reply::Reported {
+                    outcome: Outcome::CapabilityAbsent,
+                    ..
+                }
+            ),
+            "{reply:?}"
+        )
+    }
+    refused(
+        api.call::<ops::BridgeAttach>(&BridgeAttachRequest {
+            space,
+            principal: runtime.principal(),
+            platform: Platform::Email,
+            mode: rtk_proto::BridgeMode::Mirror,
+            operator: "operator".into(),
+            infrastructure: "infrastructure".into(),
+            stance: rtk_types::E3Stance::AtMostOnce,
+            approval: None,
+            relay_certificate: None,
+        })
+        .await
+        .reply,
+    );
+    refused(
+        api.call::<ops::BridgeDetach>(&RegistrationRequest { registration })
+            .await
+            .reply,
+    );
+    refused(
+        api.call::<ops::BridgeList>(&PageRequest {
+            space: None,
+            cursor: None,
+            limit: 10,
+        })
+        .await
+        .reply,
+    );
+    refused(
+        api.call::<ops::Explain>(&ExplainRequest {
+            target: ExplainTarget::Bridge(registration),
+            diagram: false,
+        })
+        .await
+        .reply,
+    );
     api.close().await;
     drop(runtime);
     server.shutdown().await;

@@ -5,6 +5,8 @@ use rtk_types::Outcome;
 
 pub use crate::registration::{RELAY_LABEL, UNPROTECTED_FIELDS};
 pub const OUTER_SUBJECT: &str = "Encrypted message";
+/// The subject of a mirrored message's mail.
+pub const MIRROR_SUBJECT: &str = "Ratatoskr message";
 pub const UNAUTHENTICATED_SENDER: &str = "unauthenticated";
 pub const EVIDENCE: rtk_types::EvidenceStatus = rtk_types::EvidenceStatus::Unreviewed;
 
@@ -162,6 +164,69 @@ impl BoundEncryptionKey {
             principal,
             valid_until,
         })
+    }
+}
+#[cfg(feature = "openpgp")]
+impl BoundEncryptionKey {
+    /// The encryption subkey of the certificate a live mail-encryption binding names (PRD §4.11,
+    /// §17.6). The binding names the certificate's signing key with its primary, so the
+    /// certificate is the bound one only when one of its keys, with its primary, is that key; the
+    /// certificate's own verified binding signatures then tie the encryption subkey to it. Where
+    /// the certificate came from therefore does not matter, and nothing outside it is trusted.
+    /// The encryption subkey is the one the certificate currently binds for encryption at `now`
+    /// (never a revoked or expired one), valid until the earlier of its own expiry and the
+    /// binding's.
+    pub fn from_binding(
+        armored: &str,
+        binding: &rtk_sdk::MailEncryptionBinding,
+        now: rtk_types::Timestamp,
+    ) -> Result<Self> {
+        use pgp::{
+            composed::{Deserializable, SignedPublicKey},
+            types::KeyDetails,
+        };
+        if armored.len() > 1024 * 1024 {
+            return Err(Outcome::Malformed.into());
+        }
+        let valid_until = binding.expires_at.ok_or(Error(Outcome::PolicyDenied))?;
+        let (cert, _) = SignedPublicKey::from_string(armored).map_err(malformed)?;
+        cert.verify_bindings()
+            .map_err(|_| Error(Outcome::SignatureInvalid))?;
+        let primary = cert.primary_key.fingerprint().as_bytes().to_vec();
+        let named = |fingerprint: &[u8]| {
+            rtk_proto::KeyMaterial::OpenPgp {
+                fingerprint: fingerprint.to_vec(),
+                primary: primary.clone(),
+            }
+            .id()
+            .is_ok_and(|id| id.0.as_slice() == binding.fingerprint.as_slice())
+        };
+        if !named(&primary)
+            && !cert
+                .public_subkeys
+                .iter()
+                .any(|sub| named(sub.key.fingerprint().as_bytes()))
+        {
+            return Err(Outcome::SignatureInvalid.into());
+        }
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_millis(now.as_millis());
+        let (encryption, expires) = rtk_crypto::OpenPgpCert::from_armored(armored)
+            .map_err(crate::error::mapped)?
+            .encryption_subkey(at)
+            .map_err(|_| Error(Outcome::PolicyDenied))?;
+        let valid_until = match expires {
+            Some(expires) => {
+                let millis = expires
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(malformed)?
+                    .as_millis();
+                valid_until.min(rtk_types::Timestamp::from_millis(
+                    u64::try_from(millis).map_err(malformed)?,
+                ))
+            }
+            None => valid_until,
+        };
+        Self::parse(armored, &encryption, binding.principal, valid_until)
     }
 }
 #[cfg(feature = "openpgp")]
@@ -356,7 +421,7 @@ pub fn mirror_mail(
     address(to)?;
     let boundary = "ratatoskr-mirror-part";
     let mut message = format!(
-        "From: {from}\r\nTo: {to}\r\nSubject: Ratatoskr message\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n"
+        "From: {from}\r\nTo: {to}\r\nSubject: {MIRROR_SUBJECT}\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n"
     );
     mime_parts(
         &mut message,
@@ -508,4 +573,48 @@ fn collect_mail(
         result.text.push_str(&text);
     }
     Ok(())
+}
+
+/// `now` as an RFC 5322 date in UTC, as a mail's `Date` header carries it.
+#[cfg(feature = "openpgp")]
+pub(crate) fn date(now: rtk_types::Timestamp) -> String {
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let seconds = now.as_millis() / 1000;
+    let days = seconds / 86_400;
+    let (hour, minute, second) = (seconds / 3600 % 24, seconds / 60 % 60, seconds % 60);
+    // Civil date from days since 1970-01-01 (H. Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    format!(
+        "{}, {day} {} {year} {hour:02}:{minute:02}:{second:02} +0000",
+        DAYS[usize::try_from(days % 7).unwrap_or(0)],
+        MONTHS[usize::try_from(month - 1).unwrap_or(0)],
+    )
+}
+
+#[cfg(all(test, feature = "openpgp"))]
+mod date_tests {
+    #[test]
+    fn dates_are_rfc_5322_in_utc() {
+        let at = rtk_types::Timestamp::from_millis;
+        assert_eq!(super::date(at(1_000)), "Thu, 1 Jan 1970 00:00:01 +0000");
+        assert_eq!(
+            super::date(at(1_709_164_800_000)),
+            "Thu, 29 Feb 2024 00:00:00 +0000"
+        );
+        assert_eq!(
+            super::date(at(1_798_761_599_000)),
+            "Thu, 31 Dec 2026 23:59:59 +0000"
+        );
+    }
 }

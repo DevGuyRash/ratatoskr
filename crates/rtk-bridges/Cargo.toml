@@ -46,6 +46,7 @@ pulldown-cmark = { workspace = true, optional = true }
 time = { workspace = true, optional = true }
 serde_bytes.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 tokio.workspace = true
 http.workspace = true
 url.workspace = true

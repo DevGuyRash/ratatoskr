@@ -70,8 +70,11 @@
     "registration": "registration:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
   "bridge.link": {
+    "code": null,
+    "confirmation": null,
     "platform_account": "",
     "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "proposal": null,
     "registration": "registration:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
   "bridge.list": {
@@ -505,7 +508,8 @@
     "mentions": false,
     "platform": "email",
     "replies": false,
-    "sender_alias": false
+    "sender_alias": false,
+    "target": "owner@example.test"
   },
   "notify.list": {
     "cursor": null,

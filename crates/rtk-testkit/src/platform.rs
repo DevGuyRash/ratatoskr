@@ -97,6 +97,10 @@ impl PlatformFake {
     pub fn url(&self) -> String {
         self.server.base_url()
     }
+    /// The SPKI hash of the certificate the fake serves: what a custodian pins its origin by.
+    pub fn spki(&self) -> [u8; 32] {
+        self.server.spki()
+    }
     pub fn rate_limit_next(&self, retry_after_seconds: u32) {
         self.state
             .lock()

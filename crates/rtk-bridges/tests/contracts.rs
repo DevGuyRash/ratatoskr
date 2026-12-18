@@ -163,10 +163,6 @@ fn absent_credentials_and_deferred_platforms_are_exact_refusals() {
             p.compiled()
         );
     }
-    assert_eq!(
-        approve_on_platform().unwrap_err().outcome(),
-        Outcome::CeremonyRequired
-    );
 }
 #[test]
 fn every_platform_declares_the_prd_e3_stance() {
@@ -215,20 +211,23 @@ fn milestone_streams_follow_e3_order_without_notify_waiting_for_ingest() {
     }
     assert_eq!(m.records().len(), 18);
 
+    // The notify stream ships first: no ingest/mirror record is accepted while any first-wave
+    // platform still lacks its notify record, even for a platform whose own notify shipped.
+    let mut interleaved = Milestones::default();
+    interleaved
+        .record(record(Platform::Email, Stage::NotifyEgress))
+        .unwrap();
+    assert_eq!(
+        interleaved
+            .record(record(Platform::Email, Stage::IngestMirror))
+            .unwrap_err()
+            .outcome(),
+        Outcome::CapabilityAbsent
+    );
     let mut without_voice = Milestones::default();
-    for p in [
-        Platform::Email,
-        Platform::Slack,
-        Platform::Github,
-        Platform::Discord,
-        Platform::Sms,
-        Platform::Teams,
-    ] {
+    for p in Platform::FIRST_WAVE {
         without_voice
             .record(record(p, Stage::NotifyEgress))
-            .unwrap();
-        without_voice
-            .record(record(p, Stage::IngestMirror))
             .unwrap();
     }
     assert!(
@@ -236,6 +235,11 @@ fn milestone_streams_follow_e3_order_without_notify_waiting_for_ingest() {
             .record(record(Platform::Telegram, Stage::NotifyEgress))
             .is_err()
     );
+    for p in Platform::FIRST_WAVE {
+        without_voice
+            .record(record(p, Stage::IngestMirror))
+            .unwrap();
+    }
     for p in [Platform::Matrix, Platform::Telegram] {
         without_voice
             .record(record(p, Stage::NotifyEgress))

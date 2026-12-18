@@ -18,17 +18,69 @@ pub trait BoundUseAuthorizer: Send + Sync {
         request: &Request,
         effect: Option<&EffectPermit>,
     ) -> impl Future<Output = Result<UseCall>> + Send;
+    /// Publish the custodian-signed use-ledger record of a finished use to the secret's
+    /// space (PRD §7.11). The default has nowhere to publish.
+    fn record_use(
+        &self,
+        ledger: rtk_proto::Signed<rtk_custodian::UseLedgerEntry>,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let _ = ledger;
+        async { Ok(()) }
+    }
 }
-/// Native platform client over the custodian's authenticated local socket. This object
-/// contains a client token for IPC and a SecretHandleId at call time, never provider values.
-pub struct CustodianPlatform<A> {
+/// How an endpoint reaches its custodian's gate: the authenticated local socket of a
+/// separately run custodian, or the supervisor's channel to the managed custodian child.
+pub trait Gate: Send + Sync {
+    fn call(&self, call: GateCall) -> impl Future<Output = Result<GateAnswer>> + Send;
+}
+impl<A: BoundUseAuthorizer + ?Sized> BoundUseAuthorizer for Arc<A> {
+    fn authorize_bound(
+        &self,
+        handle: SecretHandleId,
+        profile: &Profile,
+        request: &Request,
+        effect: Option<&EffectPermit>,
+    ) -> impl Future<Output = Result<UseCall>> + Send {
+        (**self).authorize_bound(handle, profile, request, effect)
+    }
+    fn record_use(
+        &self,
+        ledger: rtk_proto::Signed<rtk_custodian::UseLedgerEntry>,
+    ) -> impl Future<Output = Result<()>> + Send {
+        (**self).record_use(ledger)
+    }
+}
+impl<G: Gate + ?Sized> Gate for Arc<G> {
+    fn call(&self, call: GateCall) -> impl Future<Output = Result<GateAnswer>> + Send {
+        (**self).call(call)
+    }
+}
+/// The custodian's authenticated use socket. The token is for IPC only.
+pub struct SocketGate {
     socket: PathBuf,
     token: Arc<rtk_ipc::ClientToken>,
+}
+impl SocketGate {
+    pub fn new(socket: PathBuf, token: Arc<rtk_ipc::ClientToken>) -> Self {
+        Self { socket, token }
+    }
+}
+impl Gate for SocketGate {
+    async fn call(&self, call: GateCall) -> Result<GateAnswer> {
+        rtk_custodian::serve::gate(&self.socket, &self.token, &call)
+            .await
+            .map_err(crate::error::mapped)
+    }
+}
+/// Native platform client over the custodian's gate. This object contains a gate and a
+/// SecretHandleId at call time, never provider values.
+pub struct CustodianPlatform<A, G = SocketGate> {
+    gate: G,
     origin: rtk_net::Origin,
     profile: Profile,
     authorizer: A,
 }
-impl<A: BoundUseAuthorizer> CustodianPlatform<A> {
+impl<A: BoundUseAuthorizer> CustodianPlatform<A, SocketGate> {
     pub fn new(
         socket: PathBuf,
         token: Arc<rtk_ipc::ClientToken>,
@@ -36,9 +88,13 @@ impl<A: BoundUseAuthorizer> CustodianPlatform<A> {
         profile: Profile,
         authorizer: A,
     ) -> Self {
+        Self::with_gate(SocketGate::new(socket, token), origin, profile, authorizer)
+    }
+}
+impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
+    pub fn with_gate(gate: G, origin: rtk_net::Origin, profile: Profile, authorizer: A) -> Self {
         Self {
-            socket,
-            token,
+            gate,
             origin,
             profile,
             authorizer,
@@ -83,24 +139,33 @@ impl<A: BoundUseAuthorizer> CustodianPlatform<A> {
         }
         let answer = tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            rtk_custodian::serve::gate(&self.socket, &self.token, &GateCall::Use(Box::new(call))),
+            self.gate.call(GateCall::Use(Box::new(call))),
         )
         .await
-        .map_err(|_| crate::Error(Outcome::OutcomeUnknown { reason: None }))?
-        .map_err(crate::error::mapped)?;
+        .map_err(|_| crate::Error(Outcome::OutcomeUnknown { reason: None }))??;
         match answer {
-            GateAnswer::Use(answer) => match answer.result {
-                rtk_proto::UseResult::Done { output, .. } => {
-                    Output::decode(&output).map_err(crate::error::mapped)
+            GateAnswer::Use(answer) => {
+                if let Some(ledger) = answer.ledger.clone() {
+                    // The use happened or was refused on the record; if that record cannot be
+                    // published the caller cannot know what the space was told.
+                    self.authorizer
+                        .record_use(ledger)
+                        .await
+                        .map_err(|_| crate::Error(Outcome::OutcomeUnknown { reason: None }))?;
                 }
-                rtk_proto::UseResult::Refused(o) => Err(o.into()),
-            },
+                match answer.result {
+                    rtk_proto::UseResult::Done { output, .. } => {
+                        Output::decode(&output).map_err(crate::error::mapped)
+                    }
+                    rtk_proto::UseResult::Refused(o) => Err(o.into()),
+                }
+            }
             GateAnswer::Refused(o) => Err(o.into()),
             _ => Err(Outcome::Malformed.into()),
         }
     }
 }
-impl<A: BoundUseAuthorizer> PlatformTransport for CustodianPlatform<A> {
+impl<A: BoundUseAuthorizer, G: Gate> PlatformTransport for CustodianPlatform<A, G> {
     fn origin(&self) -> &str {
         self.origin.as_str()
     }
@@ -172,7 +237,7 @@ pub struct SessionEvent {
     pub acknowledge: Option<String>,
     pub cursor: Option<rtk_custodian::adapter::platform::Cursor>,
 }
-impl<A: BoundUseAuthorizer> CustodianPlatform<A> {
+impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
     pub async fn receive(
         &self,
         handle: SecretHandleId,
@@ -232,11 +297,13 @@ impl<A: BoundUseAuthorizer> CustodianPlatform<A> {
         }))
     }
 }
-pub struct AuthenticatedFiles<'a, A> {
-    pub transport: &'a CustodianPlatform<A>,
+pub struct AuthenticatedFiles<'a, A, G = SocketGate> {
+    pub transport: &'a CustodianPlatform<A, G>,
     pub credential: SecretHandleId,
 }
-impl<A: BoundUseAuthorizer> crate::ingest::AttachmentSource for AuthenticatedFiles<'_, A> {
+impl<A: BoundUseAuthorizer, G: Gate> crate::ingest::AttachmentSource
+    for AuthenticatedFiles<'_, A, G>
+{
     async fn fetch(
         &self,
         file: &crate::ingest::IncomingFile,
@@ -282,7 +349,7 @@ pub struct MailboxEvent {
     pub uid_validity: u32,
 }
 #[cfg(feature = "email")]
-impl<A: BoundUseAuthorizer> CustodianPlatform<A> {
+impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
     pub async fn receive_mail(
         &self,
         handle: SecretHandleId,
@@ -351,7 +418,7 @@ pub struct PollBatch {
     /// Typed per-event refusals; they do not hold the batch cursor back.
     pub skipped: Vec<Outcome>,
 }
-impl<A: BoundUseAuthorizer> CustodianPlatform<A> {
+impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
     pub async fn poll(
         &self,
         handle: SecretHandleId,
@@ -510,7 +577,7 @@ impl<A: BoundUseAuthorizer> CustodianPlatform<A> {
 }
 
 #[cfg(feature = "sms")]
-impl<A: BoundUseAuthorizer> CustodianPlatform<A> {
+impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
     /// Twilio does not timestamp its request signature. Verify the exact configured callback
     /// URL/form, then fetch the message over authenticated TLS to check its creation time and
     /// sender. An old signed request cannot become a new event after dedup retention expires.
@@ -595,5 +662,169 @@ impl<A: BoundUseAuthorizer> CustodianPlatform<A> {
         }
         let json = serde_json::json!({"data":{"payload":{"id":sid,"messaging_profile_id":self.profile.account,"from":{"phone_number":get("From")?},"text":get("Body")?,"media":media}}});
         crate::ingest::twilio_event(source, json)
+    }
+}
+
+/// Where a bound connection last left off, per attachment: the acknowledgment the next socket
+/// read sends, the mailbox position, or the poll cursor. Written only after the SDK holds the
+/// receipts of everything before it.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct Position {
+    acknowledge: Option<String>,
+    resume: Option<rtk_custodian::adapter::platform::Cursor>,
+    poll: Option<String>,
+    mail: Option<(u32, u32)>,
+}
+pub enum Progress {
+    None,
+    Socket {
+        acknowledge: Option<String>,
+        resume: Option<rtk_custodian::adapter::platform::Cursor>,
+    },
+    Poll(String),
+    Mail(u32, u32),
+}
+
+/// The outbound-connected inbound transports of a platform (PRD §17.6 platform table): Slack
+/// Socket Mode and the Discord gateway, IMAP mailbox reads, and Matrix and Telegram polling,
+/// each a bound use of the bridge's own credential through the custodian.
+pub struct CustodianInbound<A, G = SocketGate> {
+    pub transport: Arc<CustodianPlatform<A, G>>,
+    pub credential: SecretHandleId,
+    pub store: crate::store::BridgeStore,
+    pub clock: Arc<dyn rtk_env::Clock>,
+}
+impl<A: BoundUseAuthorizer, G: Gate> CustodianInbound<A, G> {
+    async fn position(&self, registration: &crate::registration::Registration) -> Result<Position> {
+        Ok(self
+            .store
+            .get(crate::store::key(
+                "inbound-position",
+                &registration.config().id,
+            )?)
+            .await?
+            .unwrap_or_default())
+    }
+}
+impl<A: BoundUseAuthorizer, G: Gate> crate::inbound::InboundSource for CustodianInbound<A, G> {
+    type Ack = Progress;
+    async fn next(
+        &self,
+        registration: &crate::registration::Registration,
+    ) -> Result<Vec<(Result<crate::inbound::Inbound>, Progress)>> {
+        use crate::inbound::Inbound;
+        let config = registration.config();
+        let position = self.position(registration).await?;
+        let source = format!("{}/{}", config.platform.name(), config.namespace);
+        let now = self.clock.now();
+        match self.transport.profile.platform.as_str() {
+            "slack" | "discord" => Ok(self
+                .transport
+                .receive(
+                    self.credential,
+                    &source,
+                    position.acknowledge,
+                    position.resume,
+                    now,
+                )
+                .await?
+                .into_iter()
+                .map(|session| {
+                    (
+                        session.event.map(Inbound::Event),
+                        Progress::Socket {
+                            acknowledge: session.acknowledge,
+                            resume: session.cursor,
+                        },
+                    )
+                })
+                .collect()),
+            "matrix" | "telegram" => {
+                let batch = self
+                    .transport
+                    .poll(
+                        self.credential,
+                        &source,
+                        &config.namespace,
+                        position.poll.clone(),
+                        now,
+                    )
+                    .await?;
+                let mut items: Vec<_> = batch
+                    .events
+                    .into_iter()
+                    .map(|event| (Ok(Inbound::Event(event)), Progress::None))
+                    .chain(
+                        batch
+                            .skipped
+                            .into_iter()
+                            .map(|outcome| (Err(outcome.into()), Progress::None)),
+                    )
+                    .collect();
+                match items.last_mut() {
+                    Some(last) => last.1 = Progress::Poll(batch.next_cursor),
+                    // Nothing to receipt: the cursor can move at once.
+                    None if position.poll.as_deref() != Some(batch.next_cursor.as_str()) => {
+                        self.commit_position(registration, vec![Progress::Poll(batch.next_cursor)])
+                            .await?;
+                    }
+                    None => {}
+                }
+                Ok(items)
+            }
+            #[cfg(feature = "email")]
+            "email" => {
+                let (after, validity) = position.mail.map_or((0, None), |(uid, v)| (uid, Some(v)));
+                Ok(self
+                    .transport
+                    .receive_mail(self.credential, "INBOX".into(), after, validity, false)
+                    .await?
+                    .into_iter()
+                    .map(|mail| {
+                        let progress = Progress::Mail(mail.uid, mail.uid_validity);
+                        (Ok(Inbound::Mail(mail)), progress)
+                    })
+                    .collect())
+            }
+            _ => Err(Outcome::CapabilityAbsent.into()),
+        }
+    }
+    async fn commit(
+        &self,
+        registration: &crate::registration::Registration,
+        acks: Vec<Progress>,
+    ) -> Result<()> {
+        self.commit_position(registration, acks).await
+    }
+}
+impl<A: BoundUseAuthorizer, G: Gate> CustodianInbound<A, G> {
+    async fn commit_position(
+        &self,
+        registration: &crate::registration::Registration,
+        acks: Vec<Progress>,
+    ) -> Result<()> {
+        let mut position = self.position(registration).await?;
+        for ack in acks {
+            match ack {
+                Progress::None => {}
+                Progress::Socket {
+                    acknowledge,
+                    resume,
+                } => {
+                    position.acknowledge = acknowledge;
+                    if resume.is_some() {
+                        position.resume = resume;
+                    }
+                }
+                Progress::Poll(cursor) => position.poll = Some(cursor),
+                Progress::Mail(uid, validity) => position.mail = Some((uid, validity)),
+            }
+        }
+        self.store
+            .put(
+                crate::store::key("inbound-position", &registration.config().id)?,
+                position,
+            )
+            .await
     }
 }

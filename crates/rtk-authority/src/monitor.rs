@@ -314,11 +314,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         entry.attributes.push(rtk_kt::KtAttribute::ExternalKeyRole(
             rtk_kt::ExternalKeyRoleBinding {
                 key_fingerprint: id.0.to_vec(),
-                role: match binding.role() {
-                    rtk_proto::BindingRole::Controller => "controller",
-                    rtk_proto::BindingRole::RecoverySigner => "recovery-signer",
-                }
-                .into(),
+                role: binding.role().kt_name().into(),
                 kt_position: position.checked_add(1).ok_or_else(denied)?,
                 valid_from: binding.validity_start(),
                 expires_at: Some(binding.expiry()),
@@ -457,11 +453,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             else {
                 continue;
             };
-            let role = match binding.role.as_str() {
-                "controller" => rtk_proto::BindingRole::Controller,
-                "recovery-signer" => rtk_proto::BindingRole::RecoverySigner,
-                _ => return Err(denied()),
-            };
+            let role = rtk_proto::BindingRole::from_kt_name(&binding.role).ok_or_else(denied)?;
             bindings.push((
                 rtk_proto::RoleBinding {
                     role,

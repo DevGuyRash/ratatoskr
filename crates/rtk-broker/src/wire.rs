@@ -63,6 +63,12 @@ pub mod ops {
     pub const JOIN_REQUEST: &str = "space.join-request";
     /// [`JoinCardRead`](super::JoinCardRead).
     pub const JOIN_CARD: &str = "space.join-card";
+    /// [`BridgeHandoffSubmit`](super::BridgeHandoffSubmit).
+    pub const BRIDGE_HANDOFF: &str = "space.bridge-handoff";
+    /// [`BridgeHandoffRead`](super::BridgeHandoffRead).
+    pub const BRIDGE_HANDOFF_READ: &str = "space.bridge-handoff-read";
+    /// [`BridgeHandoffs`](super::BridgeHandoffs).
+    pub const BRIDGE_HANDOFFS: &str = "space.bridge-handoffs";
     /// [`Accepted`](super::Accepted).
     pub const ACCEPTED: &str = "accepted";
     /// [`BurnSubmit`](super::BurnSubmit).
@@ -112,6 +118,11 @@ pub mod ops {
     pub const NOTIFY_GET: &str = "authority.notify-get";
     pub const NOTIFY_STATUS: &str = "authority.notify-status";
     pub const NOTIFY_REMOVED: &str = "authority.notify-removed";
+    pub const BRIDGE_DECLARE: &str = "authority.bridge-declare";
+    pub const BRIDGE_REMOVE: &str = "authority.bridge-remove";
+    pub const BRIDGE_GET: &str = "authority.bridge-get";
+    pub const BRIDGE_STATUS: &str = "authority.bridge-status";
+    pub const BRIDGE_REMOVED: &str = "authority.bridge-removed";
     pub const APPROVAL_CONSUMPTION: &str = "approval.consumption";
     pub const APPROVAL_CONSUMPTION_STATUS: &str = "approval.consumption-status";
     pub const AUTHORITY_HEADS: &str = "authority.heads";
@@ -737,6 +748,54 @@ frame_body!(
     ops::JOIN_REQUEST
 );
 frame_body!(Accepted, caps::SIGNATURE_BINDING, ops::ACCEPTED);
+/// The admission handoff of a bridge attachment (PRD §17.6, §4.3). The bridge endpoint is not
+/// yet a member, so the signed invitation and the bridge's signed offer cross the broker as
+/// opaque bytes: the registrant writes the invitation for the bridge it declared, the bridge
+/// writes its offer, and neither can read the other's slot except as the addressee.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeHandoffSubmit {
+    pub space: SpaceId,
+    pub registration: rtk_types::RegistrationId,
+    /// The registrant's invitation; `recipient` names the bridge principal.
+    #[serde(default, with = "serde_bytes")]
+    pub invitation: Option<Vec<u8>>,
+    /// The bridge's offer in answer to the invitation.
+    #[serde(default, with = "serde_bytes")]
+    pub offer: Option<Vec<u8>>,
+    /// The registrant's Welcome for the admitted bridge device.
+    #[serde(default, with = "serde_bytes")]
+    pub welcome: Option<Vec<u8>>,
+    #[serde(default)]
+    pub recipient: Option<PrincipalId>,
+}
+/// Read the handoffs addressed to the caller in one space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeHandoffRead {
+    pub space: SpaceId,
+}
+/// Invitations and Welcomes awaiting the caller as the bridge, and offers awaiting the caller
+/// as the registrant.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeHandoffs {
+    pub invitations: Vec<(rtk_types::RegistrationId, serde_bytes::ByteBuf)>,
+    pub offers: Vec<(rtk_types::RegistrationId, serde_bytes::ByteBuf)>,
+    pub welcomes: Vec<(rtk_types::RegistrationId, serde_bytes::ByteBuf)>,
+}
+frame_body!(
+    BridgeHandoffSubmit,
+    caps::SIGNATURE_BINDING,
+    ops::BRIDGE_HANDOFF
+);
+frame_body!(
+    BridgeHandoffRead,
+    caps::SIGNATURE_BINDING,
+    ops::BRIDGE_HANDOFF_READ
+);
+frame_body!(
+    BridgeHandoffs,
+    caps::SIGNATURE_BINDING,
+    ops::BRIDGE_HANDOFFS
+);
 frame_body!(JoinCardRead, caps::SIGNATURE_BINDING, ops::JOIN_CARD);
 frame_body!(TransparentPost, caps::SIGNATURE_BINDING, ops::POST);
 frame_body!(ChildSend, caps::SIGNATURE_BINDING, ops::SEND_CHILD);
@@ -830,6 +889,39 @@ pub struct NotifyRemoved {
     pub head: rtk_proto::JournalHead,
 }
 frame_body!(NotifyRemoved, AUTHORITY_CAP, ops::NOTIFY_REMOVED);
+/// Record a mirror or relay-sealed bridge attachment in the authority journal (PRD §17.6, §19).
+/// Only a holder of `bridge:attach` declares one; the broker never sees the attachment's content.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeDeclare {
+    pub space: SpaceId,
+    pub registration: rtk_types::RegistrationId,
+}
+/// Detach: an authority event committed before any further post may be made.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeRemove {
+    pub space: SpaceId,
+    pub registration: rtk_types::RegistrationId,
+}
+/// A member's read of an attachment's journaled state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeGet {
+    pub space: SpaceId,
+    pub registration: rtk_types::RegistrationId,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeStatus {
+    pub registrant: PrincipalId,
+    pub removed: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeRemoved {
+    pub head: rtk_proto::JournalHead,
+}
+frame_body!(BridgeDeclare, AUTHORITY_CAP, ops::BRIDGE_DECLARE);
+frame_body!(BridgeRemove, AUTHORITY_CAP, ops::BRIDGE_REMOVE);
+frame_body!(BridgeGet, AUTHORITY_CAP, ops::BRIDGE_GET);
+frame_body!(BridgeStatus, AUTHORITY_CAP, ops::BRIDGE_STATUS);
+frame_body!(BridgeRemoved, AUTHORITY_CAP, ops::BRIDGE_REMOVED);
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthorityHeadsRead {
     pub space: SpaceId,

@@ -75,6 +75,8 @@ pub struct PolicyChange {
     pub auditor: Option<Option<PrincipalId>>,
     pub witness_k: Option<u64>,
     pub kt_max_staleness: Option<DurationMs>,
+    /// How many distinct named approvers an operation that needs approval requires (§6.9).
+    pub approval_threshold: Option<usize>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Change {
@@ -434,6 +436,13 @@ impl Endpoint {
             if let Some(value) = options.kt_max_staleness {
                 next.kt_max_staleness = value;
             }
+            if let Some(value) = options.approval_threshold {
+                // At least one approver, and no more than the space can name.
+                if value == 0 || value > next.rights.len() {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                next.approval_threshold = value;
+            }
             let group = options.group.unwrap_or_else(|| record.group.clone());
             let mut before_hold = record.policy.clone();
             before_hold.generation = next.generation;
@@ -670,6 +679,7 @@ impl Endpoint {
                 };
                 policy.visibility = record.policy.policy.discoverability;
                 policy.confidentiality = record.policy.policy.confidentiality;
+                crate::local_broker::bridge_attachers(&record, &mut policy);
                 crate::join::apply_listing(ctx, &record, stored.as_ref(), &mut policy)?;
                 // The broker fences on its own generation, which a listing or floor change
                 // advances without a sealed policy revision: publish its successor.

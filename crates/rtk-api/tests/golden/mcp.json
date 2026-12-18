@@ -10136,6 +10136,14 @@
             "principal": {
               "$ref": "#/$defs/PrincipalId"
             },
+            "relay_certificate": {
+              "description": "For relay-sealed mail, the caller's armored OpenPGP certificate. The bridge encrypts only\nto the key the caller's live mail-encryption binding names in it (PRD §4.11, §17.6).",
+              "maxLength": 1048576,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "space": {
               "$ref": "#/$defs/SpaceId"
             },
@@ -10939,6 +10947,12 @@
             },
             "sender_alias": {
               "type": "boolean"
+            },
+            "target": {
+              "description": "Where the platform delivers the caller's notices: a mailbox address, a channel or user\nID, an issue number or a phone number, in the platform's own syntax. The caller's own\nchoice; never taken from a message.",
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
             }
           },
           "required": [
@@ -10948,7 +10962,8 @@
             "replies",
             "sender_alias",
             "choice",
-            "cadence"
+            "cadence",
+            "target"
           ],
           "type": "object"
         },
@@ -12555,7 +12570,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.preflight/13:request",
+      "$id": "urn:ratatoskr:cli.json.preflight/14:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Full arguments of a proposed action; the daemon evaluates them without executing it.",
@@ -19549,6 +19564,14 @@
             "principal": {
               "$ref": "#/$defs/PrincipalId"
             },
+            "relay_certificate": {
+              "description": "For relay-sealed mail, the caller's armored OpenPGP certificate. The bridge encrypts only\nto the key the caller's live mail-encryption binding names in it (PRD §4.11, §17.6).",
+              "maxLength": 1048576,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "space": {
               "$ref": "#/$defs/SpaceId"
             },
@@ -19608,7 +19631,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.bridge.attach/2:request",
+      "$id": "urn:ratatoskr:cli.json.bridge.attach/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Attach a declared bridge; authors still need their own opt-in.",
@@ -19637,6 +19660,14 @@
         },
         "principal": {
           "$ref": "#/$defs/PrincipalId"
+        },
+        "relay_certificate": {
+          "description": "For relay-sealed mail, the caller's armored OpenPGP certificate. The bridge encrypts only\nto the key the caller's live mail-encryption binding names in it (PRD §4.11, §17.6).",
+          "maxLength": 1048576,
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "space": {
           "$ref": "#/$defs/SpaceId"
@@ -19787,11 +19818,40 @@
           "additionalProperties": false,
           "description": "Prepare the two-sided platform-account-linking ceremony.",
           "properties": {
+            "code": {
+              "description": "Second phase: the one-time code the platform account received.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "confirmation": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Rce"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Canonical RCE artifact: Signed<CeremonyConfirmation>. Verified against the principal's enrolled devices."
+            },
             "platform_account": {
               "type": "string"
             },
             "principal": {
               "$ref": "#/$defs/PrincipalId"
+            },
+            "proposal": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ProposalId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Second phase: the proposal the first phase returned. Absent in the first phase, which\nasks the bridge to post a one-time code to the platform account."
             },
             "registration": {
               "$ref": "#/$defs/RegistrationId"
@@ -19808,21 +19868,61 @@
           "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         },
+        "ProposalId": {
+          "pattern": "^proposal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
+        },
         "RegistrationId": {
           "pattern": "^registration:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.bridge.link/2:request",
+      "$id": "urn:ratatoskr:cli.json.bridge.link/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Prepare the two-sided platform-account-linking ceremony.",
       "properties": {
+        "code": {
+          "description": "Second phase: the one-time code the platform account received.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "confirmation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Rce"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Canonical RCE artifact: Signed<CeremonyConfirmation>. Verified against the principal's enrolled devices."
+        },
         "platform_account": {
           "type": "string"
         },
         "principal": {
           "$ref": "#/$defs/PrincipalId"
+        },
+        "proposal": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProposalId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Second phase: the proposal the first phase returned. Absent in the first phase, which\nasks the bridge to post a one-time code to the platform account."
         },
         "registration": {
           "$ref": "#/$defs/RegistrationId"
@@ -19981,6 +20081,12 @@
             },
             "sender_alias": {
               "type": "boolean"
+            },
+            "target": {
+              "description": "Where the platform delivers the caller's notices: a mailbox address, a channel or user\nID, an issue number or a phone number, in the platform's own syntax. The caller's own\nchoice; never taken from a message.",
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
             }
           },
           "required": [
@@ -19990,7 +20096,8 @@
             "replies",
             "sender_alias",
             "choice",
-            "cadence"
+            "cadence",
+            "target"
           ],
           "type": "object"
         },
@@ -20034,7 +20141,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.notify.add/2:request",
+      "$id": "urn:ratatoskr:cli.json.notify.add/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Register the caller's own fixed-schema notices; mention/reply are explicit opt-ins.",
@@ -20072,6 +20179,12 @@
         },
         "sender_alias": {
           "type": "boolean"
+        },
+        "target": {
+          "description": "Where the platform delivers the caller's notices: a mailbox address, a channel or user\nID, an issue number or a phone number, in the platform's own syntax. The caller's own\nchoice; never taken from a message.",
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
         }
       },
       "required": [
@@ -20081,7 +20194,8 @@
         "replies",
         "sender_alias",
         "choice",
-        "cadence"
+        "cadence",
+        "target"
       ],
       "type": "object"
     },

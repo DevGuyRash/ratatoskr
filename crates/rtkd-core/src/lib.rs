@@ -8,6 +8,10 @@
 
 #[cfg(any(unix, windows))]
 pub mod api;
+#[cfg(all(unix, feature = "notify"))]
+pub mod bridge_role;
+#[cfg(all(unix, feature = "notify"))]
+pub mod bridge_worker;
 pub mod ceremony;
 pub mod config;
 #[cfg(any(unix, windows))]
@@ -27,6 +31,8 @@ mod identity_authority;
 pub mod lan;
 #[cfg(any(unix, windows))]
 pub mod monitoring;
+#[cfg(all(unix, feature = "notify"))]
+pub mod notify_worker;
 #[cfg(any(unix, windows))]
 pub mod ops;
 pub mod platform;

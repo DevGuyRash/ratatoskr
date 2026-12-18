@@ -46,6 +46,9 @@ pub use broker::TestBroker;
 
 pub type SqliteBroker = TestBroker<SqlitePrimaryStore, SqliteJournalStore>;
 
+/// The domain the test org's handles end in.
+pub const HANDLE_DOMAIN: &str = "test.example";
+
 /// The trust roots of one test deployment.
 pub struct Pki {
     kt_log: std::sync::Mutex<kt::Log>,
@@ -154,9 +157,24 @@ impl Pki {
     }
 
     pub fn trust(&self) -> TrustAnchors {
+        // The org's domain is pinned under its root, so a handle `name@test.example` resolves to
+        // a principal of this org and of no other (F4).
+        let mut org = OrgRoot::new(self.org, self.root.verifying_key());
+        org.pin_namespace(
+            &Signed::sign(
+                rtk_identity::OrgNamespace {
+                    org: self.org,
+                    domain: HANDLE_DOMAIN.into(),
+                    root_generation: 0,
+                },
+                &self.root,
+            )
+            .unwrap(),
+        )
+        .unwrap();
         TrustAnchors {
             kt: kt::trust(),
-            org_roots: vec![OrgRoot::new(self.org, self.root.verifying_key())],
+            org_roots: vec![org],
             broker: self.broker.verifying_key(),
             release_signers: vec![self.release.verifying_key()],
         }
@@ -205,6 +223,19 @@ impl Pki {
             .lock()
             .unwrap()
             .record_with_attributes(certificate, attributes, self.now())
+    }
+
+    /// KT inclusion evidence that `handle` names `certificate`'s principal, at a head witnessed
+    /// now: what a member holds of a peer whose handle it can resolve (§13.9).
+    pub fn kt_handle(
+        &self,
+        certificate: rtk_proto::DeviceCertificate,
+        handle: &str,
+    ) -> rtk_sdk::KtProof {
+        self.kt_log
+            .lock()
+            .unwrap()
+            .record_handle(certificate, handle, self.now())
     }
 
     pub fn kt_consistency(&self, old: &rtk_kt::LogHead) -> Vec<u8> {

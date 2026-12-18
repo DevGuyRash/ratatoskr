@@ -1494,6 +1494,7 @@ async fn saved_bridge_choices(
         choice: DigestChoice::MentionsAndReplies,
         cadence: DigestCadence::Hourly,
         credential: Some(rtk_types::SecretHandleId::from_bytes([93; 16])),
+        target: "recipient@example.test".into(),
     };
     let removed = api::completed(api.call::<ops::NotifyAdd>(&input).await).registration;
     api::completed(

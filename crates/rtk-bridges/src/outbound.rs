@@ -17,7 +17,7 @@ use rtk_sdk::{
 };
 use rtk_types::{
     DurationMs, E3Stance, EffectClass, MessageRef, Outcome, PrincipalId, RequestId, SecretHandleId,
-    Timestamp,
+    SpaceId, Timestamp,
 };
 use rtk_webhooks::workers::Workers;
 use serde::{Deserialize, Serialize};
@@ -123,6 +123,23 @@ pub trait PlatformTransport: Send + Sync {
         permit: &EffectPermit,
     ) -> impl Future<Output = CallResult> + Send;
 }
+/// A transport shared by the outbound posts and the inbound reads of one platform account.
+impl<T: PlatformTransport + ?Sized> PlatformTransport for Arc<T> {
+    fn origin(&self) -> &str {
+        (**self).origin()
+    }
+    fn request(&self, delivery: &Delivery, registration: &Registration) -> Result<PlatformRequest> {
+        (**self).request(delivery, registration)
+    }
+    fn send(
+        &self,
+        credential: SecretHandleId,
+        request: PlatformRequest,
+        permit: &EffectPermit,
+    ) -> impl Future<Output = CallResult> + Send {
+        (**self).send(credential, request, permit)
+    }
+}
 /// Real-time domain decisions. Called again before each network call, including retries;
 /// implementations obtain policy, burn and authority from their owning crates.
 /// For content posts, re-evaluate G3 (consent using `evaluate_derivative_export_kind`
@@ -145,7 +162,8 @@ enum Body {
     Post {
         text: String,
         files: Vec<File>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        /// Always encoded: the sealed plan is positional (RCE), so a skipped field cannot be
+        /// decoded back when a delivery is restored.
         mail_fallback: Option<String>,
     },
     Delete {
@@ -157,6 +175,12 @@ enum Body {
     },
     #[cfg_attr(not(feature = "openpgp"), allow(dead_code))]
     Mail(Vec<u8>),
+    /// A statement from the bridge itself to one platform account: the link code, what a
+    /// conversation start creates. It carries no author's content.
+    Direct {
+        user: String,
+        text: String,
+    },
 }
 #[derive(Clone, Serialize)]
 pub struct Delivery {
@@ -166,6 +190,10 @@ pub struct Delivery {
     queued_at: Timestamp,
     content_allowed: bool,
     body: Body,
+    /// The space whose request and attempt journal carry this delivery when it is not the
+    /// message's own. Never part of the sealed plan: the executor chooses where it records.
+    #[serde(skip)]
+    carrier: Option<SpaceId>,
 }
 impl Delivery {
     /// Supply the URL results of separately journaled uploads to an operator-declared
@@ -209,6 +237,15 @@ impl Delivery {
         runner: &EffectRunner,
         request: RequestId,
     ) -> Result<Self> {
+        Self::restore_in(registration, runner, registration.config.space, request).await
+    }
+    /// As [`Self::restore`], for a delivery whose request lives in `carrier`.
+    pub async fn restore_in(
+        registration: &Registration,
+        runner: &EffectRunner,
+        carrier: SpaceId,
+        request: RequestId,
+    ) -> Result<Self> {
         #[derive(Serialize, Deserialize)]
         struct Stored {
             registration: rtk_types::RegistrationId,
@@ -219,20 +256,12 @@ impl Delivery {
             body: Body,
         }
         let args = runner
-            .outbound_arguments(registration.config.space, request)
+            .outbound_arguments(carrier, request)
             .await
             .map_err(mapped)?;
         let (event, payload) = rtk_sdk::OutboundEvent::decode_arguments(&args).map_err(mapped)?;
         let stored: Stored = rtk_codec::from_slice(&payload).map_err(malformed)?;
-        if stored.registration != registration.config.id
-            || stored.generation != registration.config.generation
-            || event.registration != stored.registration
-            || event.generation != stored.generation
-            || event.message != stored.message
-            || event.message.space != registration.config.space
-        {
-            return Err(Outcome::TargetMismatch.into());
-        }
+
         let delivery = Self {
             registration: stored.registration,
             generation: stored.generation,
@@ -240,7 +269,18 @@ impl Delivery {
             queued_at: stored.queued_at,
             content_allowed: stored.content_allowed,
             body: stored.body,
-        };
+            carrier: None,
+        }
+        .carried_in(carrier);
+        if stored.registration != registration.config.id
+            || stored.generation != registration.config.generation
+            || event.registration != stored.registration
+            || event.generation != stored.generation
+            || event.message != delivery.identity()
+            || stored.message.space != registration.config.space
+        {
+            return Err(Outcome::TargetMismatch.into());
+        }
         delivery
             .check_notice_origin(registration, runner, request)
             .await?;
@@ -257,11 +297,105 @@ impl Delivery {
         if matches!(self.body, Body::Notice(_)) {
             let config = registration.config();
             runner
-                .require_local_request(config.space, request, config.registrant, config.device)
+                .require_local_request(
+                    self.request_space(),
+                    request,
+                    config.registrant,
+                    config.device,
+                )
                 .await
                 .map_err(mapped)?;
         }
         Ok(())
+    }
+    /// Record this delivery's request and attempts in `carrier`, a space the executing
+    /// endpoint administers, instead of the message's space. Authority, consent and burn
+    /// checks still name the message's space; only the journal location moves.
+    pub fn carried_in(mut self, carrier: SpaceId) -> Self {
+        self.carrier = (carrier != self.message.space).then_some(carrier);
+        self
+    }
+    /// Author, accept and claim this delivery's request in `carrier`, a space this endpoint
+    /// created, under this endpoint's own authority (PRD §10.6). The operation's right is
+    /// added to the carrier's broker owner role first, so no other member's space carries a
+    /// request this executor could not authorize. The request is addressed to `executor`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn submit(
+        &self,
+        endpoint: &rtk_sdk::Endpoint,
+        client: &BrokerClient,
+        carrier: SpaceId,
+        executor: PrincipalId,
+        platform: Platform,
+        request: RequestId,
+        now: Timestamp,
+    ) -> Result<()> {
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+        let op = self.operation(platform);
+        let right = rtk_policy::Right::new(&op).map_err(mapped)?;
+        endpoint
+            .authorize_outbound_ops(client, carrier, vec![right.clone()])
+            .await
+            .map_err(mapped)?;
+        let info = endpoint.space_info(carrier).await.map_err(mapped)?;
+        let capability = endpoint
+            .grant_capability(
+                carrier,
+                endpoint.device_key(),
+                [right].into(),
+                DurationMs::from_mins(30),
+            )
+            .await
+            .map_err(mapped)?;
+        let (outbox, request) = endpoint
+            .request_with_id(
+                rtk_sdk::RequestSpec {
+                    space: carrier,
+                    thread: info.main_thread,
+                    op,
+                    args: self.arguments()?,
+                    capability,
+                    deadline: now.saturating_add(DurationMs::from_hours(1)),
+                    parent: None,
+                    audience: rtk_proto::Audience::Principals([executor].into()),
+                    wake: rtk_types::WakeLevel::None,
+                    wake_targets: Default::default(),
+                },
+                request,
+            )
+            .await
+            .map_err(mapped)?;
+        client.wait_accepted(outbox, WAIT).await.map_err(mapped)?;
+        EffectRunner::new(endpoint.clone())
+            .claim(client, carrier, request, rtk_types::Generation(1))
+            .await
+            .map_err(mapped)
+    }
+    /// Whether this is the bridge's own statement to a platform user, not a mirrored message.
+    pub fn is_statement(&self) -> bool {
+        matches!(self.body, Body::Direct { .. })
+    }
+    /// Whether the author's own content is in this delivery, rather than a placeholder.
+    pub fn carries_content(&self) -> bool {
+        self.content_allowed
+    }
+    /// Where the request, claim and attempt journal for this delivery live.
+    pub fn request_space(&self) -> SpaceId {
+        self.carrier.unwrap_or(self.message.space)
+    }
+    /// The message reference inside the SDK's outbound identity: the message itself, or a
+    /// digest-derived reference in the carrier space, which must contain the identity's space.
+    fn identity(&self) -> MessageRef {
+        match self.carrier {
+            None => self.message,
+            Some(carrier) => MessageRef {
+                space: carrier,
+                seq: rtk_types::Seq(0),
+                header_digest: rtk_types::HeaderDigest::from_bytes(rtk_crypto::sha256(
+                    &rtk_codec::to_vec(&("rtk-bridges.carried", self.message)).unwrap_or_default(),
+                )),
+            },
+        }
     }
     /// Native authenticated grammar, after the endpoint has filtered the disclosure.
     #[cfg(feature = "custodian-http")]
@@ -296,6 +430,21 @@ impl Delivery {
                 target,
                 notice: notice.clone(),
             },
+            Body::Direct { user, text } => {
+                #[cfg(feature = "email")]
+                if registration.config.platform == Platform::Email {
+                    return native_request(Request::Mail {
+                        from: from.into(),
+                        to: user.clone(),
+                        mime: crate::email::mirror_mail(from, user, text, &[])?,
+                    });
+                }
+                Request::Post {
+                    target: user.clone(),
+                    text: text.clone(),
+                    files: Vec::new(),
+                }
+            }
             Body::Post {
                 text,
                 files,
@@ -504,7 +653,39 @@ impl Delivery {
             queued_at,
             content_allowed: false,
             body,
+            carrier: None,
         }
+    }
+    /// A statement from the bridge to one platform account, about `about` in the registration's
+    /// space: it identifies the delivery in the ledger and discloses nothing of any author.
+    pub fn direct(
+        registration: &Registration,
+        about: MessageRef,
+        user: &str,
+        text: &str,
+        now: Timestamp,
+    ) -> Result<Self> {
+        crate::store::check_id(user)?;
+        if matches!(registration.config.mode, Mode::Notify { .. })
+            || about.space != registration.config.space
+            || text.is_empty()
+            || text.len() > platform_text_limit(registration.config.platform)
+            || !matches!(
+                registration.config.platform,
+                Platform::Slack | Platform::Email | Platform::Sms
+            )
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        Ok(Self::new(
+            registration,
+            about,
+            now,
+            Body::Direct {
+                user: user.into(),
+                text: text.into(),
+            },
+        ))
     }
     pub async fn burn_delete(
         registration: &Registration,
@@ -530,14 +711,14 @@ impl Delivery {
     pub fn arguments(&self) -> Result<Vec<u8>> {
         rtk_sdk::OutboundEvent {
             registration: self.registration,
-            message: self.message,
+            message: self.identity(),
             generation: self.generation,
         }
         .arguments(&rtk_codec::to_vec(self).map_err(malformed)?)
         .map_err(mapped)
     }
     pub fn event_id(&self, request: RequestId) -> Result<rtk_types::EffectId> {
-        outbound::outbound_event_id(self.registration, self.message, request, self.generation)
+        outbound::outbound_event_id(self.registration, self.identity(), request, self.generation)
             .map_err(mapped)
     }
     fn authorize_horizon(
@@ -661,7 +842,7 @@ impl Delivery {
             target: format!("{}#{}", transport.origin(), registration.config.target),
         };
         runner
-            .run(client, self.message.space, request, &system)
+            .run(client, self.request_space(), request, &system)
             .await
             .map_err(mapped)
     }
@@ -790,10 +971,13 @@ impl<T: PlatformTransport, G: BoundaryChecks> ExternalSystem for System<'_, T, G
             object: DisclosedObject::Message(self.delivery.message),
             path: self.path.clone()?,
             recipient_class: RecipientClass::NamedPlatform,
-            host_operated: matches!(
-                self.registration.config.placement,
-                rtk_labels::inventory::Placement::Service { .. }
-            ),
+            // A bridge that names no operator counts as host-operated (PRD §17.6); one that
+            // names its operator and infrastructure is a declared third party.
+            host_operated: self
+                .registration
+                .config
+                .placement
+                .host_operated(&Default::default()),
             expiry: None,
         })
     }

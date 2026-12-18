@@ -11,6 +11,7 @@ use serde_json::Value;
 use std::{path::PathBuf, sync::Arc};
 use tokio::sync::watch;
 
+pub(crate) mod bridge;
 pub mod config;
 pub mod daemon;
 pub mod device;
@@ -24,7 +25,7 @@ mod labels;
 pub mod link;
 pub mod message;
 pub mod notification;
-mod notify;
+pub(crate) mod notify;
 #[cfg(all(feature = "opaque", feature = "notify"))]
 pub(crate) use notify::saved_preferences;
 mod reminder;

@@ -150,9 +150,25 @@ impl Drop for BrokerSession {
     }
 }
 
+/// Who the endpoint is when it first enrolls.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EnrollAs {
+    /// A local agent whose keys it holds itself.
+    Agent,
+    /// A bridge: a service whose device keys a named operator holds (PRD §17.6, §4.1), so it can
+    /// never be a member of a direct or note-to-self space.
+    Bridge(rtk_types::OperatingParty),
+}
+
 impl EndpointRuntime {
     /// Open or create the endpoint in `state_dir`, then ensure a local agent identity exists.
     pub async fn open(state_dir: &Path) -> Result<Self> {
+        Self::open_as(state_dir, &EnrollAs::Agent).await
+    }
+
+    /// As [`Self::open`], enrolling as `identity` on first use. An identity that already exists
+    /// is never changed by a later call.
+    pub async fn open_as(state_dir: &Path, who: &EnrollAs) -> Result<Self> {
         let monitoring = crate::monitoring::load(state_dir)?;
         #[cfg(windows)]
         rtk_ipc::ensure_secure_socket_dir(state_dir)?;
@@ -247,6 +263,19 @@ impl EndpointRuntime {
                 release_signers: local_trust.release_signers.clone(),
             },
         );
+        #[allow(unused_mut)]
+        let mut operations = OperationRegistry::core();
+        // Notify and bridge deliveries are typed requests like every other external effect;
+        // their operations, with each platform's declared E3 stance, must be registered
+        // before the endpoint opens (PRD §10.6).
+        #[cfg(feature = "notify")]
+        for platform in rtk_bridges::Platform::ORDER {
+            for descriptor in
+                rtk_bridges::outbound::operation_descriptors(platform).map_err(domain)?
+            {
+                operations.register(descriptor).map_err(domain)?;
+            }
+        }
         let endpoint = Endpoint::open_or_create(
             EndpointStore::open(state_dir.join("endpoint.db")).map_err(domain)?,
             EndpointConfig {
@@ -256,7 +285,7 @@ impl EndpointRuntime {
                 pool,
                 profiles: approved_profiles(&release)?,
                 trust,
-                operations: OperationRegistry::core(),
+                operations,
                 wake: rtk_sdk::WakeLimits::default(),
             },
         )
@@ -289,7 +318,10 @@ impl EndpointRuntime {
                     &claim,
                     principal,
                     ClientClass::Native,
-                    KeyCustody::PrincipalHeld,
+                    match who {
+                        EnrollAs::Agent => KeyCustody::PrincipalHeld,
+                        EnrollAs::Bridge(operator) => KeyCustody::OperatedBy(operator.clone()),
+                    },
                     now,
                     Some(endpoint.device()),
                 )
@@ -298,7 +330,10 @@ impl EndpointRuntime {
             let credential = Signed::sign(
                 PrincipalCredential {
                     principal_id: principal,
-                    kind: PrincipalKind::Agent,
+                    kind: match who {
+                        EnrollAs::Agent => PrincipalKind::Agent,
+                        EnrollAs::Bridge(_) => PrincipalKind::Service,
+                    },
                     org,
                     handle: None,
                     controller_set: Some(
@@ -399,6 +434,27 @@ impl EndpointRuntime {
         })
     }
 
+    /// This runtime with the key store its bridge signer is kept in. A runtime assembled around
+    /// an existing endpoint has none until it is given one.
+    pub fn with_key_store(mut self, keystore: Arc<FileKeyStore>) -> Self {
+        self.keystore = Some(keystore);
+        self
+    }
+
+    /// The key a bridge signs its inbound handoffs with. It is made once and kept in the key
+    /// store, because the endpoint binds an attachment's route to it and cannot rebind it.
+    pub fn bridge_signer(&self) -> Result<Arc<SigningKey>> {
+        let store = self
+            .keystore
+            .as_ref()
+            .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "endpoint key store"))?;
+        Ok(Arc::new(signing_key(
+            store.as_ref(),
+            "bridge-ingest-signer",
+            KeyClass::Device,
+        )?))
+    }
+
     /// PRD §§4.4 and 7.11. Like the endpoint keys, the separate policy store
     /// is unlocked once per installation and shared only by that runtime.
     pub(crate) async fn policy_keys(&self, create: bool) -> Result<Arc<FileKeyStore>> {
@@ -421,6 +477,16 @@ impl EndpointRuntime {
     pub fn endpoint(&self) -> &Endpoint {
         &self.endpoint
     }
+    /// Where this daemon reads key-transparency lookups of other principals: the provisioned
+    /// monitoring network and broker, when monitoring is configured (§7.6).
+    pub async fn kt_source(&self) -> Option<rtk_sdk::KtSource> {
+        self.monitor
+            .lock()
+            .await
+            .as_ref()
+            .map(crate::monitoring::Monitor::kt_source)
+    }
+
     pub async fn stop_monitoring(&self) {
         if let Some(monitor) = self.monitor.lock().await.take() {
             monitor.shutdown().await;
