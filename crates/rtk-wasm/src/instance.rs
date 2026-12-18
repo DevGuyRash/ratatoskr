@@ -797,6 +797,15 @@ impl ExtensionInstance {
     }
     /// After durable reconciliation/recording, release bounded report storage. This
     /// never deletes an attempt from the independent journal.
+    /// Start a new budget window for the instance-wide cumulative axes (fuel, wall clock and
+    /// output, §16.3). The live gauges are left alone: they track what is held now.
+    pub(crate) fn renew_cumulative_usage(&self) -> Result<()> {
+        let mut account = self.inner.account.lock().map_err(|_| Error::Host)?;
+        account.usage.fuel = 0;
+        account.usage.wall_clock_ms = 0;
+        account.usage.output = 0;
+        Ok(())
+    }
     pub fn acknowledge_effect(&self, attempt: AttemptId) -> Result<()> {
         let removed = self
             .inner

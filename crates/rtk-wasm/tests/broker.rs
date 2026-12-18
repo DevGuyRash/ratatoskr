@@ -43,6 +43,54 @@ fn the_verdict_is_the_modules_and_only_covered_spaces_are_judged() {
     }
 }
 
+/// PRD §16.3 meters a module so it cannot overrun, not so a broker stops sequencing after a fixed
+/// number of messages: the instance-wide budget of a policy that runs for the broker's life is
+/// spent per window. Within a window it still refuses with the typed axis.
+#[test]
+fn a_spent_instance_budget_is_renewed_by_the_next_window() {
+    let s = scope();
+    for host in runtimes() {
+        let clock = rtk_env::ManualClock::new(rtk_types::Timestamp::from_millis(1_000_000));
+        let mut budgets = Budgets::default();
+        budgets.instance.wall_clock = rtk_types::DurationMs::from_millis(20);
+        let policy = BrokerMetadataHost::install(
+            compiled(
+                &*host,
+                broker_manifest(),
+                &module(&["metadata_len"], "i32.const 0"),
+            ),
+            RegistrationId::from_bytes([7; 16]),
+            budgets,
+            HostServices {
+                clock: std::sync::Arc::new(clock.clone()),
+                ..HostServices::default()
+            },
+            BrokerPolicy {
+                operation: s.operation.clone(),
+                principal: PrincipalId::from_bytes([8; 16]),
+                spaces: [s.space].into(),
+            },
+        )
+        .unwrap();
+        let header = public_header(s.space, s.request);
+        let spent = (0..1000)
+            .map(|_| policy.admit(&header))
+            .find_map(Result::err)
+            .expect("each admission costs at least a millisecond of the instance's wall clock");
+        assert_eq!(
+            spent.outcome(),
+            Outcome::ExtensionBudgetExceeded {
+                axis: MeterAxis::WallClock
+            }
+        );
+        clock.advance(BROKER_BUDGET_WINDOW);
+        assert!(
+            policy.admit(&header).is_ok(),
+            "the next window admits again"
+        );
+    }
+}
+
 #[test]
 fn a_policy_that_cannot_be_evaluated_never_admits() {
     let s = scope();

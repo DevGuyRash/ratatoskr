@@ -18,6 +18,11 @@ use std::collections::BTreeSet;
 /// How long a per-invocation grant may exist before it is consumed.
 const GRANT_WINDOW: DurationMs = DurationMs::from_secs(60);
 
+/// A broker policy runs for the broker's whole life under one generation, so its instance-wide
+/// fuel, wall-clock and output budgets (§16.3) are renewed every window instead of being spent
+/// once: a long-running broker keeps admitting, and a module still cannot overrun any window.
+pub const BROKER_BUDGET_WINDOW: DurationMs = DurationMs::from_hours(1);
+
 /// Operator authority over one broker-side policy module.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrokerPolicy {
@@ -34,6 +39,8 @@ pub struct BrokerMetadataHost {
     id: RegistrationId,
     instance: ExtensionInstance,
     policy: BrokerPolicy,
+    /// When the current budget window began.
+    window: std::sync::Mutex<rtk_types::Timestamp>,
 }
 impl BrokerMetadataHost {
     /// Install a module compiled for [`Placement::Broker`]. Installation grants nothing.
@@ -45,10 +52,12 @@ impl BrokerMetadataHost {
         policy: BrokerPolicy,
     ) -> Result<Self> {
         module.manifest().operation(&policy.operation)?;
+        let window = std::sync::Mutex::new(services.clock.now());
         Ok(Self {
             id,
             instance: ExtensionInstance::install(id, module, Placement::Broker, budgets, services)?,
             policy,
+            window,
         })
     }
 
@@ -64,13 +73,15 @@ impl BrokerMetadataHost {
             request: header.request_id,
             operation: self.policy.operation.clone(),
         };
-        let expires_at = self
-            .instance
-            .inner
-            .services
-            .clock
-            .now()
-            .saturating_add(GRANT_WINDOW);
+        let now = self.instance.inner.services.clock.now();
+        {
+            let mut window = self.window.lock().map_err(|_| Error::Host)?;
+            if now.saturating_since(*window) >= BROKER_BUDGET_WINDOW {
+                *window = now;
+                self.instance.renew_cumulative_usage()?;
+            }
+        }
+        let expires_at = now.saturating_add(GRANT_WINDOW);
         let capability = Capability::Metadata;
         self.instance.grant(
             &GrantAuthority {

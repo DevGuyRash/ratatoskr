@@ -17,7 +17,7 @@ mod error;
 mod handles;
 mod manifest;
 mod meter;
-pub use broker::{BrokerMetadataHost, BrokerPolicy};
+pub use broker::{BROKER_BUDGET_WINDOW, BrokerMetadataHost, BrokerPolicy};
 pub use checkpoint::InstanceCheckpoint;
 pub use error::{Error, Invalid, Result};
 use handles::{Handle, HandleTable, Resource};
