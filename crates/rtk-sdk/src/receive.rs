@@ -1488,6 +1488,7 @@ fn settle_own(
     let seq = annotation.verify(&ctx.inner.trust.broker)?.seq;
     ctx.tx.raw().execute_batch("SAVEPOINT rtk_settle")?;
     let refused = entry.clone();
+    let sequenced = annotation.clone();
     match verdict(accept_entry(ctx, entry, annotation)) {
         Ok(Ok(())) => {
             ctx.tx.raw().execute_batch("RELEASE rtk_settle")?;
@@ -1497,10 +1498,32 @@ fn settle_own(
             ctx.tx
                 .raw()
                 .execute_batch("ROLLBACK TO rtk_settle; RELEASE rtk_settle")?;
-            let EntryState::Prepared { header, .. } = refused.state.clone() else {
+            let EntryState::Prepared { header, mls, .. } = refused.state.clone() else {
                 return Err(SdkError::Outcome(outcome));
             };
             tracing::warn!(target: "rtk_sdk", %outcome, "a sequenced entry of this device was refused here");
+            // The history keeps the position as every other member's does: a denied row, so
+            // nothing else can later be accepted there.
+            let message = sequenced.statement.message_ref();
+            let key = seq_key(message.space, message.seq);
+            if ctx.tx.get::<MessageRecord>(kind::MESSAGE, &key)?.is_none() {
+                let identity = ctx.identity()?;
+                ctx.tx.put(
+                    kind::MESSAGE,
+                    &key,
+                    &MessageRecord {
+                        annotation: sequenced,
+                        header: header.clone(),
+                        mls,
+                        sender: identity.certificate.statement.principal,
+                        sender_certificate: Some(identity.certificate.statement),
+                        status: MessageStatus::Denied(outcome.clone()),
+                        received_at: ctx.now,
+                        superseded_by: None,
+                        refused_at: None,
+                    },
+                )?;
+            }
             refuse_own(ctx, refused, seq, &header, outcome)
         }
         Ok(Err(outcome)) => {
