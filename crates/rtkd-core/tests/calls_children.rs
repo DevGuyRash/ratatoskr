@@ -138,12 +138,12 @@ async fn media_that_cannot_take_the_new_epoch_is_stopped_and_leaves_the_call() {
     t.close().await;
 }
 
-/// Poll the daemon's own report of a call until it names `outcome` as held.
-async fn held_as(socket: &Socket, request: &CallRequest, outcome: rtk_types::Outcome) {
+/// Poll the daemon's own report of a call until it holds a refusal of something it sent.
+async fn held(socket: &Socket, request: &CallRequest) {
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let status = completed(socket.call::<api_ops::CallMediaStatus>(request).await);
-            if status.held == Some(outcome.clone()) {
+            if status.held.is_some() {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -154,7 +154,7 @@ async fn held_as(socket: &Socket, request: &CallRequest, outcome: rtk_types::Out
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_withdrawal_refused_while_a_synchronization_is_open_is_sent_again() {
+async fn a_withdrawal_refused_across_an_epoch_change_is_sent_again() {
     let _serial = SERIAL.lock().await;
     let t = Team::new().await;
     t.rights(t.b.principal, false, true).await;
@@ -171,13 +171,13 @@ async fn a_withdrawal_refused_while_a_synchronization_is_open_is_sent_again() {
     else {
         panic!("B's join started one media process");
     };
-    // A device is admitted and asks for the call state; A has vouched, B's human has not yet
-    // confirmed the larger audience, so the synchronization stays open at both. B's media
-    // process dies in that time; B's daemon asks to withdraw and is refused.
+    // B hears nothing while A admits a device, so the epoch moves on without it. B's media
+    // process dies in that time; the withdrawal B's daemon sends is framed in the old epoch
+    // and refused.
+    t.gate_b.hold();
     let c = t.admit_unconfirmed(15003, &[]).await;
-    t.settled().await;
     signal("-KILL", theirs);
-    held_as(&b, &request, rtk_types::Outcome::PolicyInputStale).await;
+    held(&b, &request).await;
     assert!(
         t.a.endpoint
             .call_session(request.announcement)
@@ -187,7 +187,9 @@ async fn a_withdrawal_refused_while_a_synchronization_is_open_is_sent_again() {
             .participants()
             .contains_key(&t.b.device)
     );
-    // B's human confirms, the newcomer holds the call, and the withdrawal goes through.
+    // B catches up, its human confirms the larger audience (§4.3), and its daemon sends the
+    // withdrawal again until the call shows it.
+    t.gate_b.release();
     t.catch_up_and_confirm().await;
     common::eventually(&t.a.endpoint, || async {
         !t.a.endpoint
@@ -207,21 +209,24 @@ async fn a_withdrawal_refused_while_a_synchronization_is_open_is_sent_again() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_end_refused_while_a_synchronization_is_open_is_sent_again() {
+async fn an_end_refused_across_an_epoch_change_is_sent_again() {
     let _serial = SERIAL.lock().await;
     let t = Team::new().await;
+    t.grant(t.b.principal, "invite").await;
     let a = Socket::start(&t.a, t.ac.clone(), &t.pki).await;
     let request = start(&a, &t).await;
     completed(a.call::<api_ops::CallJoin>(&request).await);
     let [forwarder] = children("rtk-forwarder")[..] else {
         panic!("one forwarder serves the call");
     };
-    // The synchronization of a new device is open at the owner. Its forwarder dies in that
-    // time; its daemon asks to end the call it can no longer serve and is refused.
-    let c = t.admit_unconfirmed(15003, &[]).await;
-    t.settled().await;
+    // The owner hears nothing while B admits a device. Its forwarder dies in that time; the
+    // end its daemon sends is framed in the old epoch and refused.
+    t.gate.hold();
+    let c = t.enroll(15003, &[]).await;
+    let welcome = t.welcome_for(&t.b, &t.bc, &c.member).await;
+    c.member.endpoint.accept_welcome(welcome).await.unwrap();
     signal("-KILL", forwarder);
-    held_as(&a, &request, rtk_types::Outcome::PolicyInputStale).await;
+    held(&a, &request).await;
     assert!(
         t.b.endpoint
             .call_session(request.announcement)
@@ -230,7 +235,15 @@ async fn an_end_refused_while_a_synchronization_is_open_is_sent_again() {
             .call
             .is_active()
     );
-    t.catch_up_and_confirm().await;
+    // The owner catches up, its human confirms the larger audience (§4.3), and its daemon
+    // sends the end again until the call shows it.
+    t.gate.release();
+    let epoch = t.b.endpoint.space_info(t.space).await.unwrap().epoch;
+    common::eventually(&t.a.endpoint, || async {
+        t.a.endpoint.space_info(t.space).await.unwrap().epoch == epoch
+    })
+    .await;
+    t.confirm_growth_of(&t.a).await;
     common::eventually(&t.b.endpoint, || async {
         !t.b.endpoint
             .call_session(request.announcement)

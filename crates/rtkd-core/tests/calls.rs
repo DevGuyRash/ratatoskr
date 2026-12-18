@@ -606,7 +606,7 @@ async fn an_epoch_change_reaches_every_live_media_process() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_daemon_admitted_into_a_space_asks_for_the_call_state_on_its_first_call_operation() {
+async fn a_daemon_admitted_into_a_space_during_a_call_takes_its_state_and_joins() {
     let t = Team::new().await;
     t.rights(t.b.principal, false, true).await;
     let a = Socket::start(&t.a, t.ac.clone(), &t.pki).await;
@@ -614,11 +614,12 @@ async fn a_daemon_admitted_into_a_space_asks_for_the_call_state_on_its_first_cal
     let request = call_of(&a, &t, true).await;
     completed(a.call::<api_ops::CallJoin>(&request).await);
     completed(b.call::<api_ops::CallJoin>(&request).await);
-    // The newcomer is admitted and nothing in the test asks for the call on its behalf; the
-    // other member's human confirms the larger audience, as every admission needs.
-    let c = t.admit_without_asking(15003, &[]).await;
+    // The newcomer is admitted with the call state its Welcome carries, which the anchor its
+    // committer sequenced confirms; the other member's human confirms the larger audience, as
+    // every admission needs.
+    let c = t.admit_unconfirmed(15003, &[]).await;
     t.catch_up_and_confirm().await;
-    assert!(!c.member.endpoint.call_synchronized(t.space).await.unwrap());
+    t.synchronized(&c).await;
     t.rights(c.member.principal, false, true).await;
     common::eventually(&c.member.endpoint, || async {
         c.member
@@ -631,18 +632,8 @@ async fn a_daemon_admitted_into_a_space_asks_for_the_call_state_on_its_first_cal
             })
     })
     .await;
-    // Its daemon starts. The first call operation it is asked for is refused for as long as it
-    // holds no call, in the typed outcome, and starts the call driver, which asks the members
-    // on its own and is given the call as the others hold it.
+    // Its daemon starts, joins the call as the others hold it, and hears and is heard.
     let newcomer = Socket::start(&c.member, c.client.clone(), &t.pki).await;
-    assert!(matches!(
-        newcomer.call::<api_ops::CallJoin>(&request).await.reply,
-        Reply::Reported {
-            outcome: Outcome::PolicyInputStale,
-            ..
-        }
-    ));
-    t.synchronized(&c).await;
     completed(newcomer.call::<api_ops::CallJoin>(&request).await);
     assert!(hears(&a, &newcomer, &request, t.a.device).await);
     assert!(hears(&newcomer, &b, &request, c.member.device).await);
