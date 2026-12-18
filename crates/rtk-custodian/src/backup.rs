@@ -20,7 +20,6 @@ use crate::keys::{CustodianKeys, KeyBackup, WrappedSeeds};
 use crate::protocol::AcceptFacts;
 use rtk_crypto::{AeadNonce, KeyStore, Rng, X25519Public, X25519Secret};
 use rtk_proto::{CustodyBackup, SecretPayload};
-use rtk_secrets::budget::BudgetMode;
 use rtk_types::{Outcome, SecretHandleId, SpaceId};
 use serde::{Deserialize, Serialize};
 
@@ -135,7 +134,7 @@ impl Custodian {
                 let (kept, retired): (Vec<_>, Vec<_>) =
                     state.handles.values().cloned().partition(|record| {
                         record.envelope.is_some()
-                            && record.bundle.policy.budget.mode != BudgetMode::Partitioned
+                            && record.bundle.policy.budget.mode.backed_up()
                             && record.state.live(&record.bundle.policy, now, now).is_ok()
                     });
                 Ok((
