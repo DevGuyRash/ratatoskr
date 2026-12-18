@@ -367,7 +367,13 @@ pub(crate) async fn refresh_authority(
     if !complete {
         return Err(Outcome::PolicyInputStale.into());
     }
-    if endpoint.resync_pending().await? {
+    // The query above covers active spaces only: a space still waiting for its readmission has
+    // had none of its feeds replayed, so the hold on E2/E3 work stays until the refresh after
+    // its fresh leaf (§4.6 step 5).
+    if endpoint
+        .run(|ctx| crate::rejoin::resync_due(ctx.tx))
+        .await?
+    {
         for space in endpoint.spaces().await? {
             client.synchronize_evidence(space).await?;
         }
