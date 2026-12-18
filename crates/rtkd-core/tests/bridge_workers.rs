@@ -858,18 +858,13 @@ async fn a_mirrored_post_and_its_deletion_reach_the_platform_only_through_the_br
         .unwrap();
     assert_eq!(ledger.len(), 1);
 
-    // Alice, who holds the space's burn right, burns it; the worker asks the platform to delete
-    // the post it made.
-    let request = std::sync::Mutex::new(None);
-    awaited("Alice to hold Bob's message", || async {
-        let asked = base.alice.endpoint.request_burn(message).await;
-        let asked = asked.ok();
-        let held = asked.is_some();
-        *request.lock().unwrap() = asked;
-        held
+    // Alice, who administers the space, takes its burn right by an ordinary grant (PRD §12.1)
+    // and burns Bob's message; the worker asks the platform to delete the post it made.
+    base.grant(&base.alice, |rights| {
+        rights.insert(rtk_policy::Right::new("burn").unwrap());
     })
     .await;
-    let request = request.lock().unwrap().take().unwrap();
+    let request = base.alice.endpoint.request_burn(message).await.unwrap();
     base.a.burn(request).await.unwrap();
     awaited("the platform to be asked to delete the post", || async {
         platform.fake.posts().iter().all(|post| post.deleted)

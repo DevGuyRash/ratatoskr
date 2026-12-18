@@ -44,7 +44,7 @@
   {
     "platform": "slack",
     "stage": "IngestMirror",
-    "test_record": "rtk-bridges tests/{mirror,inbound,identity,pair,start,approval,service}.rs; worker mirror journey (rtkd-core tests/bridge_workers.rs) does not pass yet; Socket Mode read: rtk-custodian tests/platform.rs.",
+    "test_record": "rtk-bridges tests/{mirror,inbound,identity,pair,start,approval,service}.rs; rtkd-core tests/bridge_workers.rs (BridgeServiceWorker mirror and burn deletion via real custodian); Socket Mode read: rtk-custodian tests/platform.rs.",
     "at": 1791716820000
   }
 ]
