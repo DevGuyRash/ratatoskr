@@ -153,7 +153,9 @@ impl Restores {
     }
     /// Open the backup staged as `id` with the recovery seed, keep it for the next start, and
     /// restart the custodian, which then adopts it. Refused (`policy-denied`) while the
-    /// custodian holds a secret: a restore replaces its whole store.
+    /// custodian holds a secret: a restore replaces its whole store. The custodian stops,
+    /// together with that check, before the restore is kept, and takes no secret until the
+    /// restart has adopted it: the next start adopts a kept restore before serving anything.
     pub(crate) async fn open(
         &self,
         custodian: &Custodian,
@@ -173,9 +175,6 @@ impl Restores {
             return IngestAnswer::Refused(Outcome::Malformed);
         };
         let seed = Zeroizing::new(seed);
-        if !matches!(custodian.holds_secrets().await, Ok(false)) {
-            return IngestAnswer::Refused(Outcome::PolicyDenied);
-        }
         let restored = match rtk_custodian::backup::RestoredCustody::open(
             &backup,
             &seed,
@@ -185,6 +184,9 @@ impl Restores {
             Ok(restored) => restored,
             Err(error) => return IngestAnswer::Refused(error.outcome),
         };
+        if let Err(error) = custodian.stop_for_restore().await {
+            return IngestAnswer::Refused(error.outcome);
+        }
         let written = (|| -> Result<()> {
             let bytes = rtk_codec::to_vec(&restored).map_err(domain)?;
             let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
@@ -196,6 +198,7 @@ impl Restores {
             Ok(())
         })();
         if let Err(error) = written {
+            custodian.resume_without_restore().await;
             return IngestAnswer::Refused(error.outcome());
         }
         // The answer goes out before the custodian restarts and adopts the restored identity.
