@@ -173,7 +173,14 @@ impl BoundEncryptionKey {
     /// certificate is the bound one only when one of its keys, with its primary, is that key; the
     /// certificate's own verified binding signatures then tie the encryption subkey to it. Where
     /// the certificate came from therefore does not matter, and nothing outside it is trusted.
-    pub fn from_binding(armored: &str, binding: &rtk_sdk::MailEncryptionBinding) -> Result<Self> {
+    /// The encryption subkey is the one the certificate currently binds for encryption at `now`
+    /// (never a revoked or expired one), valid until the earlier of its own expiry and the
+    /// binding's.
+    pub fn from_binding(
+        armored: &str,
+        binding: &rtk_sdk::MailEncryptionBinding,
+        now: rtk_types::Timestamp,
+    ) -> Result<Self> {
         use pgp::{
             composed::{Deserializable, SignedPublicKey},
             types::KeyDetails,
@@ -202,16 +209,23 @@ impl BoundEncryptionKey {
         {
             return Err(Outcome::SignatureInvalid.into());
         }
-        let encryption = cert
-            .public_subkeys
-            .iter()
-            .find(|sub| {
-                sub.signatures
-                    .iter()
-                    .any(|s| s.key_flags().encrypt_comms() || s.key_flags().encrypt_storage())
-            })
-            .map(|sub| sub.key.fingerprint().as_bytes().to_vec())
-            .ok_or(Error(Outcome::PolicyDenied))?;
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_millis(now.as_millis());
+        let (encryption, expires) = rtk_crypto::OpenPgpCert::from_armored(armored)
+            .map_err(crate::error::mapped)?
+            .encryption_subkey(at)
+            .map_err(|_| Error(Outcome::PolicyDenied))?;
+        let valid_until = match expires {
+            Some(expires) => {
+                let millis = expires
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(malformed)?
+                    .as_millis();
+                valid_until.min(rtk_types::Timestamp::from_millis(
+                    u64::try_from(millis).map_err(malformed)?,
+                ))
+            }
+            None => valid_until,
+        };
         Self::parse(armored, &encryption, binding.principal, valid_until)
     }
 }

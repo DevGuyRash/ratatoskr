@@ -168,6 +168,54 @@ impl OpenPgpCert {
     }
 }
 
+impl OpenPgpCert {
+    /// The subkey mail to this certificate's holder is encrypted to at `now`, with when it stops
+    /// being valid: of the subkeys whose current binding signature flags them for encryption,
+    /// that no verified revocation names and that have not expired (nor has the primary), the
+    /// most recently created one. A revoked or expired encryption subkey listed first never
+    /// decides (§17.6 relay-sealed: ciphertext to the human's own key).
+    pub fn encryption_subkey(
+        &self,
+        now: SystemTime,
+    ) -> Result<(Vec<u8>, Option<SystemTime>), CryptoError> {
+        let cert = &self.0;
+        let primary = &cert.primary_key;
+        if primary_revoked(cert) {
+            return Err(CryptoError::VerificationFailed);
+        }
+        let primary_signature =
+            current_primary_signature(cert).ok_or(CryptoError::VerificationFailed)?;
+        let primary_expiry = expiry(primary.created_at(), primary_signature);
+        cert.public_subkeys
+            .iter()
+            .filter_map(|subkey| {
+                let revoked = subkey.signatures.iter().any(|sig| {
+                    sig.typ() == Some(SignatureType::SubkeyRevocation)
+                        && sig.verify_subkey_binding(primary, &subkey.key).is_ok()
+                });
+                let binding = latest(subkey.signatures.iter().filter(|sig| {
+                    sig.typ() == Some(SignatureType::SubkeyBinding)
+                        && sig.verify_subkey_binding(primary, &subkey.key).is_ok()
+                }))?;
+                let flags = binding.key_flags();
+                let until = earliest(primary_expiry, expiry(subkey.key.created_at(), binding));
+                (!revoked
+                    && (flags.encrypt_comms() || flags.encrypt_storage())
+                    && until.is_none_or(|until| now < until))
+                .then(|| {
+                    (
+                        subkey.key.created_at().as_secs(),
+                        subkey.key.fingerprint().as_bytes().to_vec(),
+                        until,
+                    )
+                })
+            })
+            .max_by_key(|(created, _, _)| *created)
+            .map(|(_, fingerprint, until)| (fingerprint, until))
+            .ok_or(CryptoError::VerificationFailed)
+    }
+}
+
 /// A signing-capable key of a certificate.
 enum Signer<'a> {
     Primary(&'a PublicKey),

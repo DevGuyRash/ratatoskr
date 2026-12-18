@@ -213,7 +213,7 @@ async fn guards(
             .mail_encryption_binding(me, kt)
             .await
             .map_err(mapped)?;
-        crate::email::BoundEncryptionKey::from_binding(certificate, &binding)?;
+        crate::email::BoundEncryptionKey::from_binding(certificate, &binding, endpoint.now())?;
     }
     let identity = endpoint.identity().await.map_err(mapped)?;
     let me = identity.certificate.statement.principal;

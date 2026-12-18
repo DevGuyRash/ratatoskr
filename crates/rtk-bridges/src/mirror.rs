@@ -205,7 +205,8 @@ impl<T: PlatformTransport> Bridge<T> {
                 .mail_encryption_binding(config.registrant, self.kt.as_ref())
                 .await
                 .map_err(mapped)?;
-            crate::email::BoundEncryptionKey::from_binding(&certificate, &binding).map(Some)
+            crate::email::BoundEncryptionKey::from_binding(&certificate, &binding, self.clock.now())
+                .map(Some)
         }
     }
 

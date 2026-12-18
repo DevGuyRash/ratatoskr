@@ -254,6 +254,7 @@ fn only_the_certificate_a_mail_encryption_binding_names_gives_its_encryption_key
     let key = rtk_bridges::email::BoundEncryptionKey::from_binding(
         &bound.to_armored_string(Default::default()).unwrap(),
         &binding,
+        rtk_types::Timestamp::from_millis(5_000),
     )
     .unwrap();
     assert_eq!(key.principal, principal);
@@ -272,10 +273,71 @@ fn only_the_certificate_a_mail_encryption_binding_names_gives_its_encryption_key
             rtk_bridges::email::BoundEncryptionKey::from_binding(
                 &certificate.to_armored_string(Default::default()).unwrap(),
                 &binding,
+                rtk_types::Timestamp::from_millis(5_000),
             )
             .err()
             .map(|error| rtk_types::HasOutcome::outcome(&error)),
             Some(rtk_types::Outcome::SignatureInvalid)
         );
     }
+}
+
+/// Review MINOR-2 (PRD §17.6): an encryption subkey its holder revoked, listed before the current
+/// one, never decides where relay-sealed mail goes: the current subkey does.
+#[cfg(feature = "openpgp")]
+#[test]
+fn a_revoked_encryption_subkey_listed_first_gives_way_to_the_current_one() {
+    use pgp::{
+        packet::{SignatureConfig, SignatureType, Subpacket, SubpacketData},
+        types::{KeyDetails, Password, Timestamp},
+    };
+    let mut rng = rtk_crypto::SeededRng::from_u64(12);
+    let secret = mail::recipient_with_two_encryption_subkeys(&mut rng);
+    let mut public = secret.to_public_key();
+    let mut config = SignatureConfig::from_key(
+        &mut rng,
+        &secret.primary_key,
+        SignatureType::SubkeyRevocation,
+    )
+    .unwrap();
+    config.hashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+        Subpacket::regular(SubpacketData::IssuerFingerprint(
+            secret.primary_key.fingerprint(),
+        ))
+        .unwrap(),
+    ];
+    let revocation = config
+        .sign_subkey_binding(
+            &secret.primary_key,
+            secret.primary_key.public_key(),
+            &Password::empty(),
+            &public.public_subkeys[0].key,
+        )
+        .unwrap();
+    public.public_subkeys[0].signatures.push(revocation);
+    let primary = public.primary_key.fingerprint().as_bytes().to_vec();
+    let binding = rtk_sdk::MailEncryptionBinding {
+        principal: rtk_types::PrincipalId::from_bytes([4; 16]),
+        fingerprint: rtk_proto::KeyMaterial::OpenPgp {
+            fingerprint: primary.clone(),
+            primary,
+        }
+        .id()
+        .unwrap()
+        .0
+        .to_vec(),
+        expires_at: Some(rtk_types::Timestamp::from_millis(10_000)),
+    };
+    let key = rtk_bridges::email::BoundEncryptionKey::from_binding(
+        &public.to_armored_string(Default::default()).unwrap(),
+        &binding,
+        rtk_types::Timestamp::from_millis(5_000),
+    );
+    assert!(
+        key.is_ok(),
+        "{:?}",
+        key.err()
+            .map(|error| rtk_types::HasOutcome::outcome(&error))
+    );
 }
