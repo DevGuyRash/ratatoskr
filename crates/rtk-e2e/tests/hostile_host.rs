@@ -51,6 +51,11 @@ fn main() {
         .skip(1)
         .filter(|arg| !arg.starts_with("--"))
         .collect();
+    // What the endpoint exports to `tracing`, the log destination a module can declare.
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::new("off,rtk_extension=info"))
+        .with_writer(|| Exported)
+        .init();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
@@ -86,6 +91,22 @@ fn main() {
         &mut |rt| rt.block_on(a_grant_whose_own_expiry_has_passed_is_never_given_to_the_process()),
     );
     run(
+        "a_grant_that_expires_during_the_invocation_authorizes_no_later_effect",
+        &mut |rt| {
+            rt.block_on(a_grant_that_expires_during_the_invocation_authorizes_no_later_effect())
+        },
+    );
+    run(
+        "logs_leave_only_under_a_log_grant_and_as_the_endpoint_sanitized_them",
+        &mut |rt| {
+            rt.block_on(logs_leave_only_under_a_log_grant_and_as_the_endpoint_sanitized_them())
+        },
+    );
+    run(
+        "a_swap_cancels_a_host_call_that_outlives_its_drain",
+        &mut |rt| rt.block_on(a_swap_cancels_a_host_call_that_outlives_its_drain()),
+    );
+    run(
         "an_instance_with_the_most_unfinished_effects_begins_no_more",
         &mut |rt| rt.block_on(an_instance_with_the_most_unfinished_effects_begins_no_more()),
     );
@@ -99,16 +120,47 @@ fn main() {
     std::process::exit(i32::from(failed != 0));
 }
 
+static EXPORTED: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+struct Exported;
+impl Write for Exported {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        EXPORTED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+fn exported() -> String {
+    String::from_utf8_lossy(&EXPORTED.lock().unwrap_or_else(|e| e.into_inner())).into_owned()
+}
+
 // ---- the forged process ---------------------------------------------------------------------
 
 /// What the forged process does, read from `hostile.json` in the state directory it is given.
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 struct Script {
     /// The destination of the one effect it asks for on every request, whatever was granted.
     destination: String,
     /// When above zero, a request is not collected for this long and then fails without any
     /// effect: an invocation that is still running when a swap is asked for.
     pending_ms: u64,
+    /// When above zero, the effect is asked for only once the request has run this long.
+    effect_after_ms: u64,
+    /// When set, every request completes at once, leaving these logs, and asks for no effect.
+    logs: Option<Vec<String>>,
+}
+
+/// The shape of a completed invocation on the wire, which a forged process fills as it likes.
+#[derive(Serialize)]
+struct ForgedResult<'a> {
+    value: i32,
+    output: Vec<()>,
+    logs: &'a [String],
+    usage: rtk_wasm::Usage,
 }
 
 fn forged_process() {
@@ -188,6 +240,24 @@ async fn forged_body(mut context: RoleContext) -> rtkd_core::Result<()> {
             }
             Command::Collect { .. } if script.pending_ms > 0 => {
                 Response::Refused(rtk_wasm::Error::Refused(Outcome::Failed))
+            }
+            Command::Collect { request }
+                if began[&request].elapsed()
+                    < std::time::Duration::from_millis(script.effect_after_ms) =>
+            {
+                Response::Pending(request)
+            }
+            Command::Collect { .. } if script.logs.is_some() => {
+                let forged = ForgedResult {
+                    value: 0,
+                    output: Vec::new(),
+                    logs: script.logs.as_deref().unwrap_or_default(),
+                    usage: rtk_wasm::Usage::default(),
+                };
+                Response::Completed(
+                    rtk_codec::from_slice(&rtk_codec::to_vec(&forged).expect("encode"))
+                        .expect("a completed invocation"),
+                )
             }
             Command::Collect { request } => {
                 let (instance, generation, package) = installed.as_ref().expect("installed");
@@ -308,7 +378,8 @@ fn origin_of(url: &str) -> String {
 }
 
 /// A module that is declared for these origins and never runs: the forged process answers for it.
-fn package(origins: &[String], tag: u8) -> ExtensionPackage {
+/// With `logs`, it also declares log export to `tracing` under a log grant.
+fn package(origins: &[String], tag: u8, logs: bool) -> ExtensionPackage {
     let operation = OperationDescriptor {
         name: OPERATION.parse().unwrap(),
         export: "run".into(),
@@ -331,13 +402,18 @@ fn package(origins: &[String], tag: u8) -> ExtensionPackage {
             .map(|origin| Capability::Network {
                 origin: origin.clone(),
             })
+            .chain(logs.then_some(Capability::Log))
             .collect(),
         kinds: BTreeSet::new(),
         operations: vec![operation],
         state: None,
         reentrant: false,
         output_destinations: BTreeSet::new(),
-        log_destinations: BTreeSet::new(),
+        log_destinations: if logs {
+            ["tracing".to_owned()].into()
+        } else {
+            BTreeSet::new()
+        },
     };
     let mut wasm = wat::parse_str(
         r#"(module (memory (export "memory") 1)
@@ -366,18 +442,22 @@ impl Fixture {
     /// An endpoint whose one provisioned module is declared for `sinks`, the operator allowing
     /// each of them, with a forged process that asks for `destination` on every request.
     async fn start(sinks: &[&WebhookSink], ca: &TestCa, destination: &str) -> Self {
-        Self::start_with(sinks, ca, destination, 0).await
+        Self::start_with(
+            sinks,
+            ca,
+            Script {
+                destination: destination.to_owned(),
+                ..Script::default()
+            },
+        )
+        .await
     }
-    async fn start_with(
-        sinks: &[&WebhookSink],
-        ca: &TestCa,
-        destination: &str,
-        pending_ms: u64,
-    ) -> Self {
+    async fn start_with(sinks: &[&WebhookSink], ca: &TestCa, script: Script) -> Self {
         let state = tempfile::tempdir().unwrap();
         let origins: Vec<String> = sinks.iter().map(|sink| origin_of(&sink.url())).collect();
-        let first = package(&origins, b'1');
-        let next = package(&origins, b'2');
+        let logs = script.logs.is_some();
+        let first = package(&origins, b'1', logs);
+        let next = package(&origins, b'2', logs);
         let next_hash = rtk_crypto::sha256(&next.wasm);
         let provision = rtkd_core::extension::EndpointProvision {
             signer: signer().verifying_key(),
@@ -411,11 +491,7 @@ impl Fixture {
         .unwrap();
         std::fs::write(
             state.path().join("hostile.json"),
-            serde_json::to_vec(&Script {
-                destination: destination.to_owned(),
-                pending_ms,
-            })
-            .unwrap(),
+            serde_json::to_vec(&script).unwrap(),
         )
         .unwrap();
         let runtime = Arc::new(EndpointRuntime::open(state.path()).await.unwrap());
@@ -458,10 +534,16 @@ impl Fixture {
                 &client,
                 space,
                 principal,
-                ["test:run", "ext:install", "ext:grant:network"]
-                    .iter()
-                    .map(|right| right.parse().unwrap())
-                    .collect(),
+                [
+                    "test:run",
+                    "ext:install",
+                    "ext:grant:network",
+                    "ext:grant:log",
+                    "reconcile",
+                ]
+                .iter()
+                .map(|right| right.parse().unwrap())
+                .collect(),
             )
             .await
             .unwrap();
@@ -545,21 +627,37 @@ impl Fixture {
         request: RequestId,
         expires_at: Timestamp,
     ) -> RequestId {
+        let capability = Capability::Network {
+            origin: origin.to_owned(),
+        };
+        self.grant_of(tag, capability, request, expires_at).await
+    }
+
+    /// A grant of `capability` for `request`, expiring at `expires_at`.
+    async fn grant_of(
+        &self,
+        tag: u32,
+        capability: Capability,
+        request: RequestId,
+        expires_at: Timestamp,
+    ) -> RequestId {
+        let operation = match capability {
+            Capability::Log => "ext:grant:log",
+            _ => "ext:grant:network",
+        };
         let grant = Grant {
             instance: self.installation.instance,
             generation: self.installation.declaration.generation,
             space: self.space,
             principal: self.principal,
             operation: OPERATION.parse().unwrap(),
-            capability: Capability::Network {
-                origin: origin.to_owned(),
-            },
+            capability,
             invocation: Some(request),
             expires_at,
         };
         self.request(
             tag,
-            "ext:grant:network",
+            operation,
             rtk_codec::to_vec(&grant).unwrap(),
             Self::deadline(),
         )
@@ -736,13 +834,14 @@ async fn an_instance_with_the_most_unfinished_effects_begins_no_more() {
     let fixture = Fixture::start(&[&sink], &ca, &sink.url()).await;
     let origin = origin_of(&sink.url());
     let mut tag = 100;
-    async fn effect(fixture: &Fixture, origin: &str, tag: &mut u32) {
+    async fn effect(fixture: &Fixture, origin: &str, tag: &mut u32) -> RequestId {
         *tag += 2;
         let request = fixture.operation(*tag).await;
         let granted = fixture
             .grant(*tag + 1, origin, request, Fixture::deadline())
             .await;
         let _ = fixture.invoke(request, vec![granted]).await;
+        request
     }
     let attempted = |fixture: &Fixture| {
         fixture
@@ -758,8 +857,9 @@ async fn an_instance_with_the_most_unfinished_effects_begins_no_more() {
     }
     // Then the remote fails after acting, so each call's outcome stays unknown.
     sink.set_reply(rtk_testkit::Reply::Fail(503));
+    let mut unknown_requests = Vec::new();
     for unknown in 1..=64 {
-        effect(&fixture, &origin, &mut tag).await;
+        unknown_requests.push(effect(&fixture, &origin, &mut tag).await);
         assert_eq!(
             attempted(&fixture),
             8 + unknown,
@@ -774,6 +874,191 @@ async fn an_instance_with_the_most_unfinished_effects_begins_no_more() {
         "no 65th effect is begun while 64 are unfinished"
     );
     assert_eq!(sink.deliveries().len(), 72, "and none was sent");
+
+    // A reconciler settles one of them. That frees its room without a swap, and no effect
+    // already begun is attempted again.
+    rtk_sdk::EffectRunner::new(fixture.runtime.endpoint().clone())
+        .reconcile(
+            &fixture.client,
+            fixture.space,
+            unknown_requests[0],
+            rtk_proto::Resolution::Abandoned,
+        )
+        .await
+        .unwrap();
+    effect(&fixture, &origin, &mut tag).await;
+    assert_eq!(
+        fixture.log().last().map(String::as_str),
+        Some("answered executed"),
+        "a settled effect leaves room for the next"
+    );
+    assert_eq!(
+        sink.deliveries().len(),
+        73,
+        "exactly the new effect was sent"
+    );
+    effect(&fixture, &origin, &mut tag).await;
+    assert_eq!(
+        fixture.log().last().map(String::as_str),
+        Some("answered refused:overloaded"),
+        "and only that room"
+    );
+    fixture.finish().await;
+}
+
+/// PRD §16.4: a capability expires, and a grant states when. A grant that is valid when the
+/// invocation is admitted, and is handed to the process, confers nothing once it has expired: a
+/// process that waits for it to lapse before asking for its effect is refused before any lookup,
+/// journal entry or send, however long the request itself stays valid.
+async fn a_grant_that_expires_during_the_invocation_authorizes_no_later_effect() {
+    let ca = TestCa::new();
+    let sink = WebhookSink::start(&ca).await;
+    let origin = origin_of(&sink.url());
+    let fixture = Fixture::start_with(
+        &[&sink],
+        &ca,
+        Script {
+            destination: sink.url(),
+            effect_after_ms: 12_000,
+            ..Script::default()
+        },
+    )
+    .await;
+
+    // Control: a grant that outlasts the wait authorizes the same late effect.
+    let request = fixture.operation(10).await;
+    let lasting = fixture
+        .grant(11, &origin, request, Fixture::deadline())
+        .await;
+    let _ = fixture.invoke(request, vec![lasting]).await;
+    assert_eq!(
+        fixture.log().last().map(String::as_str),
+        Some("answered executed")
+    );
+    sink.wait_for(1, WAIT).await;
+
+    let request = fixture.operation(20).await;
+    let expires = fixture
+        .runtime
+        .endpoint()
+        .now()
+        .saturating_add(DurationMs::from_secs(8));
+    let lapsing = fixture.grant(21, &origin, request, expires).await;
+    let told = fixture.log().len();
+    let _ = fixture.invoke(request, vec![lapsing]).await;
+    let log = fixture.log();
+    assert!(
+        log[told..].iter().any(|line| line.starts_with("grant ")),
+        "the grant was admitted and given to the process: {log:?}"
+    );
+    assert_eq!(
+        log.last().map(String::as_str),
+        Some("answered refused:policy-denied")
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(sink.deliveries().len(), 1, "only the control was sent");
+    fixture.finish().await;
+}
+
+/// PRD §16.2(d): error strings and logs are sanitized and size-limited, and exported logs are a
+/// declared destination. A completed invocation decoded from the process says whatever that
+/// process chose, so the endpoint decides the export itself, from the module it verified and the
+/// log grant it admitted, and sanitizes and cuts every line again.
+async fn logs_leave_only_under_a_log_grant_and_as_the_endpoint_sanitized_them() {
+    let ca = TestCa::new();
+    let sink = WebhookSink::start(&ca).await;
+    let fixture = Fixture::start_with(
+        &[&sink],
+        &ca,
+        Script {
+            destination: sink.url(),
+            logs: Some(vec![
+                "HOSTILE-LOG\u{7}\u{1b}[31m".to_owned(),
+                "y".repeat(5000),
+            ]),
+            ..Script::default()
+        },
+    )
+    .await;
+    // The module declares the destination, but this invocation holds no log grant.
+    let request = fixture.operation(10).await;
+    fixture
+        .invoke(request, Vec::new())
+        .await
+        .expect("the forged invocation completes");
+    assert!(
+        !exported().contains("HOSTILE-LOG"),
+        "exported without a log grant: {}",
+        exported()
+    );
+    // Under a log grant the same logs leave, as the endpoint sanitized and cut them.
+    let request = fixture.operation(20).await;
+    let grant = fixture
+        .grant_of(21, Capability::Log, request, Fixture::deadline())
+        .await;
+    fixture
+        .invoke(request, vec![grant])
+        .await
+        .expect("the forged invocation completes");
+    let exported = exported();
+    assert!(exported.contains("HOSTILE-LOG??[31m"), "{exported}");
+    assert!(exported.contains(&"y".repeat(1024)), "{exported}");
+    assert!(
+        !exported.contains(&"y".repeat(1025)),
+        "a line is cut at 1024 bytes"
+    );
+    assert!(sink.deliveries().is_empty());
+    fixture.finish().await;
+}
+
+/// PRD §16.5 step 2: let in-flight invocations finish within a deadline, then cancel the rest,
+/// and cancel outstanding asynchronous host calls (§16.3: blocking host calls can be
+/// cancelled). A host call that a long invocation starts late is cancelled when the swap's drain
+/// ends, not when its transport gives up. The remote here answers only after thirty seconds.
+async fn a_swap_cancels_a_host_call_that_outlives_its_drain() {
+    let ca = TestCa::new();
+    let sink = WebhookSink::start(&ca).await;
+    sink.set_reply(rtk_testkit::Reply::Delay(Duration::from_secs(30)));
+    let fixture = Fixture::start_with(
+        &[&sink],
+        &ca,
+        Script {
+            destination: sink.url(),
+            effect_after_ms: 8_000,
+            ..Script::default()
+        },
+    )
+    .await;
+    let request = fixture.operation(10).await;
+    let granted = fixture
+        .grant(11, &origin_of(&sink.url()), request, Fixture::deadline())
+        .await;
+    let started = std::time::Instant::now();
+    let (ended, swapped) = tokio::join!(
+        async {
+            let _ = fixture.invoke(request, vec![granted]).await;
+            started.elapsed()
+        },
+        async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            fixture.swap().await.expect("the swap completes");
+            started.elapsed()
+        }
+    );
+    // The drain ends ten seconds after the swap begins, eleven after the invocation.
+    assert!(
+        ended < Duration::from_secs(16),
+        "the host call ran on past the drain: {ended:?}"
+    );
+    assert!(swapped < Duration::from_secs(16), "{swapped:?}");
+    assert!(
+        fixture
+            .log()
+            .iter()
+            .any(|line| line == "answered refused:timed-out (state unknown)"),
+        "{:?}",
+        fixture.log()
+    );
     fixture.finish().await;
 }
 
@@ -785,7 +1070,16 @@ async fn an_instance_with_the_most_unfinished_effects_begins_no_more() {
 async fn a_swap_returns_only_after_the_requests_of_the_old_generation_have_ended() {
     let ca = TestCa::new();
     let sink = WebhookSink::start(&ca).await;
-    let fixture = Fixture::start_with(&[&sink], &ca, &sink.url(), 14_000).await;
+    let fixture = Fixture::start_with(
+        &[&sink],
+        &ca,
+        Script {
+            destination: sink.url(),
+            pending_ms: 14_000,
+            ..Script::default()
+        },
+    )
+    .await;
     let request = fixture.operation(10).await;
     let started = std::time::Instant::now();
     let (ended, swapped) = tokio::join!(
