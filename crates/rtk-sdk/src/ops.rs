@@ -412,7 +412,7 @@ pub(crate) fn apply_sequenced(
             #[cfg(feature = "calls")]
             crate::calls::CONTROL if !history_only => {
                 if let Err(error) = crate::calls::receive(ctx, annotation, header, sender, bytes) {
-                    return denial_or_retry(error);
+                    return Ok(Some(void(error)?));
                 }
             }
             #[cfg(feature = "calls")]
@@ -420,7 +420,7 @@ pub(crate) fn apply_sequenced(
                 if let Err(error) =
                     crate::calls::receive_sync(ctx, annotation, header, sender, bytes)
                 {
-                    return denial_or_retry(error);
+                    return Ok(Some(void(error)?));
                 }
             }
             crate::acceptance::CONTROL if !history_only => {

@@ -551,8 +551,13 @@ fn record(
         crate::ceremony::Separation::Required,
         at,
     )?;
-    let posture = crate::posture::current(ctx.tx, proof.confirmation.statement.device, at)?
-        .ok_or(Outcome::SeparationRequired)?;
+    let posture = crate::posture::current(
+        ctx.tx,
+        &ctx.inner.trust,
+        proof.confirmation.statement.device,
+        at,
+    )?
+    .ok_or(Outcome::SeparationRequired)?;
     if posture.principal != sender
         || posture.declaration.controller_separation == rtk_types::ControllerSeparation::Cc3
     {
@@ -648,11 +653,11 @@ pub(crate) fn confirm_recording(
     declaration.policy_generation = space::load(ctx.tx, state.call.space())?.policy.generation;
     let inventory = Signed::sign(
         crate::GatewayInventory {
-            declaration: Signed::sign(declaration, ctx.inner.keys.signing())?,
+            declaration: Signed::sign(declaration, ctx.inner.keys().signing())?,
             host_parties: existing.statement.host_parties,
             org_attestation: None,
         },
-        ctx.inner.keys.signing(),
+        ctx.inner.keys().signing(),
     )?;
     let ledger = LedgerId::from_bytes(ctx.random());
     let attempt = rtk_types::AttemptId::from_bytes(ctx.random());
@@ -681,11 +686,14 @@ pub(crate) fn confirm_recording(
             disclosure_ref: Some(ledger),
             args_commitment: ArgsCommitment([0; 32]),
         },
-        ctx.inner.keys.signing(),
+        ctx.inner.keys().signing(),
     )?;
     let event = AttemptEvent::new(
         record,
-        Some(Signed::sign(started.disclosure, ctx.inner.keys.signing())?),
+        Some(Signed::sign(
+            started.disclosure,
+            ctx.inner.keys().signing(),
+        )?),
         Default::default(),
     )?;
     let command = CallCommand::Record(Box::new(CallRecordingProof {
