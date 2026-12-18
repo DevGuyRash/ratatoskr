@@ -2,49 +2,49 @@
   {
     "platform": "email",
     "stage": "NotifyEgress",
-    "test_record": "rtk-bridges tests/sender.rs one_fixed_schema_notice (email: closed schema, ledger before send, target); rtkd-core ops_d_notify.rs. SMTP grammar: rtk-custodian tests/platform.rs. Real-custodian run: TST-17.6-HARNESS.",
+    "test_record": "rtk-bridges tests/sender.rs (closed schema, ledger before send, crash resume); rtkd-core ops_d_notify.rs. Worker, custodian and platform fake together: rtkd-core tests/bridge_workers.rs (Slack; this platform's grammar: rtk-custodian tests/platform.rs).",
     "at": 1791716400000
   },
   {
     "platform": "slack",
     "stage": "NotifyEgress",
-    "test_record": "rtk-bridges tests/sender.rs one_fixed_schema_notice (slack: closed schema, ledger before send, target); rtkd-core ops_d_notify.rs. Slack grammar: rtk-custodian tests/platform.rs; tests/pipeline.rs TLS. Real-custodian run: TST-17.6-HARNESS.",
+    "test_record": "rtk-bridges tests/sender.rs (closed schema, ledger before send, crash resume); rtkd-core ops_d_notify.rs, tests/bridge_workers.rs (NotifyWorker, real custodian, conforming Slack).",
     "at": 1791716460000
   },
   {
     "platform": "github",
     "stage": "NotifyEgress",
-    "test_record": "rtk-bridges tests/sender.rs one_fixed_schema_notice (github: closed schema, ledger before send, target); rtkd-core ops_d_notify.rs. Grammar: rtk-custodian tests/platform.rs. Real-custodian run: TST-17.6-HARNESS.",
+    "test_record": "rtk-bridges tests/sender.rs (closed schema, ledger before send, crash resume); rtkd-core ops_d_notify.rs. Worker, custodian and platform fake together: rtkd-core tests/bridge_workers.rs (Slack; this platform's grammar: rtk-custodian tests/platform.rs).",
     "at": 1791716520000
   },
   {
     "platform": "discord",
     "stage": "NotifyEgress",
-    "test_record": "rtk-bridges tests/sender.rs one_fixed_schema_notice (discord: closed schema, ledger before send, target); rtkd-core ops_d_notify.rs. Grammar: rtk-custodian tests/platform.rs. Real-custodian run: TST-17.6-HARNESS.",
+    "test_record": "rtk-bridges tests/sender.rs (closed schema, ledger before send, crash resume); rtkd-core ops_d_notify.rs. Worker, custodian and platform fake together: rtkd-core tests/bridge_workers.rs (Slack; this platform's grammar: rtk-custodian tests/platform.rs).",
     "at": 1791716580000
   },
   {
     "platform": "sms",
     "stage": "NotifyEgress",
-    "test_record": "rtk-bridges tests/sender.rs one_fixed_schema_notice (sms: closed schema, ledger before send, target); rtkd-core ops_d_notify.rs. Grammar: rtk-custodian tests/platform.rs. Real-custodian run: TST-17.6-HARNESS.",
+    "test_record": "rtk-bridges tests/sender.rs (closed schema, ledger before send, crash resume); rtkd-core ops_d_notify.rs. Worker, custodian and platform fake together: rtkd-core tests/bridge_workers.rs (Slack; this platform's grammar: rtk-custodian tests/platform.rs).",
     "at": 1791716640000
   },
   {
     "platform": "teams",
     "stage": "NotifyEgress",
-    "test_record": "rtk-bridges tests/sender.rs one_fixed_schema_notice (teams: closed schema, ledger before send, target); rtkd-core ops_d_notify.rs. Grammar: rtk-custodian tests/platform.rs. Real-custodian run: TST-17.6-HARNESS.",
+    "test_record": "rtk-bridges tests/sender.rs (closed schema, ledger before send, crash resume); rtkd-core ops_d_notify.rs. Worker, custodian and platform fake together: rtkd-core tests/bridge_workers.rs (Slack; this platform's grammar: rtk-custodian tests/platform.rs).",
     "at": 1791716700000
   },
   {
     "platform": "email",
     "stage": "IngestMirror",
-    "test_record": "rtk-bridges tests/mail_bridge.rs (mirror, mailbox ingest, loop drop), mirror/identity/pair/service.rs; rtkd-core ops_d_bridge.rs (attach, link, confirm, detach). Real-custodian run: TST-17.6-HARNESS.",
+    "test_record": "MIRROR MODE ONLY: relay-sealed is capability-absent (no section 4.11 bound-key source). rtk-bridges tests/mail_bridge.rs, mirror.rs, approval.rs, start.rs; rtkd-core ops_d_bridge.rs. Worker with custodian: Slack only.",
     "at": 1791716760000
   },
   {
     "platform": "slack",
     "stage": "IngestMirror",
-    "test_record": "rtk-bridges tests/{mirror,inbound,identity,pair,service}.rs (member bridge, real broker, signed Slack events); rtkd-core ops_d_bridge.rs. Real-custodian run: TST-17.6-HARNESS.",
+    "test_record": "rtk-bridges tests/{mirror,inbound,identity,pair,start,approval,service}.rs; rtkd-core tests/bridge_workers.rs (BridgeServiceWorker mirror and burn via real custodian); Socket Mode read: rtk-custodian tests/platform.rs.",
     "at": 1791716820000
   }
 ]

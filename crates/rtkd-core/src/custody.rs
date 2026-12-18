@@ -326,8 +326,34 @@ pub(crate) fn key_store(path: &Path) -> Result<Arc<FileKeyStore>> {
     Ok(Arc::new(store))
 }
 
+/// What a user install establishes about its custodian: a signed build statement and nothing
+/// that earns more than SC-3, same-host custody (ARCHITECTURE §17.5). The key-transparency
+/// digest binding and the reproducible harness pass are release evidence an installation has to
+/// bring; without them the class evaluates to SC-3 whatever is claimed.
+pub fn user_install() -> Conformance {
+    Conformance {
+        claimed: CustodianClass::Sc3,
+        signed_build_statement: true,
+        kt_digest_bound: false,
+        every_construction_listed: true,
+        reproducible_harness_pass: false,
+        pinned_vendor_attestation: false,
+        key_build_binding: false,
+        attested_until: None,
+    }
+}
+
 /// The managed custodian body, invoked only after synchronous role bootstrap in `main`.
-pub async fn run(mut context: RoleContext) -> Result<()> {
+pub async fn run(context: RoleContext) -> Result<()> {
+    run_declared(context, user_install()).await
+}
+
+/// The managed custodian body, declaring the `facts` of the installation that started it. A
+/// custodian holds a secret for an S2 use (a bridge's or notify sender's platform credential)
+/// only at SC-2 or better, which an installation under separate service identities earns when it
+/// brings the release evidence (PRD §17.5); the class is evaluated from the facts, never from
+/// the claim alone.
+pub async fn run_declared(mut context: RoleContext, facts: Conformance) -> Result<()> {
     let state = context
         .state_directory
         .as_ref()
@@ -407,16 +433,7 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
     };
     let conformance = ConformanceInput {
         issued_at: clock.now(),
-        facts: Conformance {
-            claimed: CustodianClass::Sc3,
-            signed_build_statement: true,
-            kt_digest_bound: false,
-            every_construction_listed: true,
-            reproducible_harness_pass: false,
-            pinned_vendor_attestation: false,
-            key_build_binding: false,
-            attested_until: None,
-        },
+        facts,
         build_digest,
         constructions: vec!["none".into()],
     };

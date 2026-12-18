@@ -197,30 +197,10 @@ fn store(context: &DispatchContext) -> Result<BridgeStore> {
     Ok(store)
 }
 
-/// The bridge's own ledger space, where its post requests and attempts are journaled. It is a
-/// general space only the bridge belongs to, made once.
-async fn carrier(
-    context: &DispatchContext,
-    runtime: &crate::endpoint::EndpointRuntime,
-) -> Result<SpaceId> {
-    let path = context.state_dir.join("bridge-role/carrier");
-    if let Ok(bytes) = std::fs::read_to_string(&path)
-        && let Ok(space) = bytes.trim().parse::<SpaceId>()
-        && runtime.endpoint().space_info(space).await.is_ok()
-    {
-        return Ok(space);
-    }
-    let space = runtime
-        .endpoint()
-        .create_space(
-            runtime.release_template(rtk_policy::SpaceTemplate::Team)?,
-            rtk_sdk::SpaceKind::Group,
-        )
-        .await
-        .map_err(|error| Error::refused(error.outcome(), "bridge ledger space"))?;
-    runtime.publish_space(space).await?;
-    std::fs::write(&path, space.to_string())?;
-    Ok(space)
+/// The bridge's own ledger space, where its post requests and attempts are journaled and its
+/// platform credential is kept: its home (PRD §17.6).
+async fn carrier(runtime: &crate::endpoint::EndpointRuntime) -> Result<SpaceId> {
+    Ok(runtime.ensure_home().await?.0)
 }
 
 async fn round<G: Gate + 'static>(
@@ -247,7 +227,7 @@ async fn round<G: Gate + 'static>(
         runtime.endpoint().clone(),
         client,
         store.clone(),
-        carrier(context, &runtime).await?,
+        carrier(&runtime).await?,
         Provision {
             platform,
             local: Local {
@@ -279,6 +259,9 @@ async fn round<G: Gate + 'static>(
         pair_template: runtime.release_template(rtk_policy::SpaceTemplate::Team)?,
     };
     let report = service.round().await;
+    for attachment in &report.attachments {
+        eprintln!("DBG round mirror {:?} inbound {:?} dialogue {:?}", attachment.mirror, attachment.inbound, attachment.dialogue);
+    }
     for (space, handoff) in &report.handoffs {
         if let Err(error) = handoff {
             tracing::warn!(%space, outcome = %error.0, "bridge handoff failed");

@@ -141,6 +141,7 @@ pub(crate) fn apply_consent(
 ) -> Result<()> {
     let value: rtk_policy::ConsentProjection = rtk_codec::from_slice(bytes)?;
     if value.principal != sender || value.space != space || value.published_at > ctx.now {
+        eprintln!("DBGSDK apply_consent denied: principal {:?} sender {:?} space_ok {} published {:?} now {:?}", value.principal, sender, value.space == space, value.published_at, ctx.now);
         return Err(Outcome::PolicyDenied.into());
     }
     let key = rtk_codec::to_vec(&(space, sender))?;

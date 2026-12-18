@@ -1042,6 +1042,12 @@ async fn flush<T: FrameTransport>(
             Ok((redrives, ready))
         })
         .await?;
+    {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 40 == 0 {
+            eprintln!("DBGSDK flush ready {} inflight_sends {} ids {} redrives {}", ready.len(), inflight.sends.len(), inflight.ids.len(), redrives.len());
+        }
+    }
     for id in redrives {
         inflight.sends.retain(|_, pending| *pending != id);
         inflight.ids.remove(&id);
@@ -1140,6 +1146,7 @@ async fn handle_frame(
             Ok(_) => {}
             Err(SdkError::Outcome(Outcome::NotFound)) => {}
             Err(error) => {
+                eprintln!("DBGSDK delivery not processed {:?}", error);
                 tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), "delivery not processed; it is redelivered on resume");
             }
         }
@@ -1149,11 +1156,22 @@ async fn handle_frame(
             let broker = endpoint.inner.trust.broker;
             accepted.receipt.verify(&broker)?;
             let annotation = accepted.annotation;
+            let dbg_seq = annotation.statement.seq;
+            let dbg_space = annotation.statement.space;
             let taken = endpoint
                 .run_changed(move |ctx| {
                     receive::take(ctx, receive::Sequenced::Accepted { id, annotation })
                 })
                 .await?;
+            if matches!(taken, receive::Taken::Already) {
+                let info = endpoint.run(move |ctx| {
+                    let entry = outbox::load(ctx.tx, id)?;
+                    let cursor = space::find(ctx.tx, dbg_space)?.map(|r| r.cursor);
+                    Ok(format!("entry {:?} cursor {:?} seq {:?} held {:?}", entry.map(|e| std::mem::discriminant(&e.state)), cursor, dbg_seq, crate::receive::message(ctx.tx, dbg_space, dbg_seq)?.map(|m| (m.sender, m.status, m.header.statement.sender_device, m.header.statement.kind.clone(), m.header.statement.op_class, m.annotation.statement.header_digest))))
+                }).await;
+                eprintln!("DBGSDK already {:?}", info);
+            }
+            eprintln!("DBGSDK accepted {:?} -> {}", id, match &taken { receive::Taken::Applied(_) => "applied", receive::Taken::Held => "HELD", receive::Taken::Already => "already" });
             match taken {
                 receive::Taken::Applied(_) => {
                     inflight.ids.remove(&id);
@@ -1250,6 +1268,7 @@ async fn refuse(
     id: OutboxId,
     outcome: Outcome,
 ) -> Result<()> {
+    eprintln!("DBGSDK refuse {:?} {:?}", id, outcome);
     inflight.ids.remove(&id);
     match outcome {
         Outcome::Overloaded | Outcome::OutcomeUnknown { reason: None } => {

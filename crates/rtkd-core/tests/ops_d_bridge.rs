@@ -7,6 +7,8 @@
 mod deployment;
 #[path = "../../rtk-bridges/tests/support/enrollment.rs"]
 mod enrollment;
+#[path = "support/member_daemon.rs"]
+mod member_daemon;
 #[path = "../../rtk-bridges/tests/support/platform.rs"]
 mod platform;
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
@@ -14,13 +16,12 @@ mod sdk;
 #[path = "../../rtk-bridges/tests/support/world.rs"]
 mod world;
 
+use member_daemon::Daemon;
 use rtk_api::{
-    Operation, Request,
     dto::{
-        BridgeAttachRequest, BridgeLinkRequest, BridgeView, ClassBasis, ClassReport, Committed,
-        ConfirmRequest, DaemonRole, ExplainRequest, ExplainTarget, PageRequest, PreflightAction,
-        PreflightRequest, Rce, RegistrationKind, RegistrationMode, RegistrationRequest, Reply,
-        Response,
+        BridgeAttachRequest, BridgeLinkRequest, BridgeView, Committed, ConfirmRequest,
+        ExplainRequest, ExplainTarget, PageRequest, PreflightAction, PreflightRequest, Rce,
+        RegistrationKind, RegistrationMode, RegistrationRequest, Reply, Response,
     },
     ops,
 };
@@ -29,133 +30,9 @@ use rtk_bridges::{
 };
 use rtk_proto::{BridgeMode, CeremonyChannel, CeremonyConfirmation, CeremonyDecision, Signed};
 use rtk_types::{Outcome, ProposalId, RegistrationId};
-use rtkd_core::{
-    api::{ApiCaller, ApiExecutor, LocalApi},
-    ops::DispatchContext,
-};
 use std::{sync::Arc, time::Duration};
-use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use world::{Base, NoFiles, OPERATOR, SERIAL};
-
-struct Executor(Arc<DispatchContext>);
-impl ApiExecutor for Executor {
-    async fn execute(
-        &self,
-        _: ApiCaller,
-        request: Request,
-    ) -> rtkd_core::Result<serde_json::Value> {
-        rtkd_core::ops::dispatch(request.operation(), request, self.0.clone()).await
-    }
-    fn changes(&self) -> watch::Receiver<u64> {
-        self.0.changes.subscribe()
-    }
-}
-
-/// The member's daemon: its endpoint behind the local API, as `rtkd run` serves it.
-struct Daemon {
-    client: rtk_api::LocalClient,
-    context: Arc<DispatchContext>,
-    cancel: CancellationToken,
-    task: tokio::task::JoinHandle<rtkd_core::Result<()>>,
-    _directory: tempfile::TempDir,
-}
-impl Daemon {
-    async fn start(base: &Base) -> Self {
-        Self::start_for(base, &base.alice, base.a.clone()).await
-    }
-    /// The daemon of `member`, whose messages reach the broker through `client`.
-    async fn start_for(
-        base: &Base,
-        member: &sdk::Member,
-        client: Arc<rtk_sdk::BrokerClient>,
-    ) -> Self {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("api.sock");
-        let pki = &base.world.pki;
-        let tokens = rtk_ipc::TokenRegistry::new();
-        let token = tokens.mint(&mut rand_core::OsRng).unwrap();
-        let (changes, _) = watch::channel(0);
-        let runtime = Arc::new(
-            rtkd_core::endpoint::EndpointRuntime::from_endpoint(
-                member.endpoint.clone(),
-                pki.release.clone(),
-                pki.root.verifying_key(),
-                directory.path().to_owned(),
-                Some(client),
-            )
-            .await
-            .unwrap(),
-        );
-        let context = Arc::new(DispatchContext {
-            endpoint: Some(runtime),
-            config: rtkd_core::config::ConfigStore::open(
-                directory.path().join("daemon.toml"),
-                Default::default(),
-                pki.pool.clone(),
-            )
-            .unwrap(),
-            classes: ClassReport {
-                construction_id: None,
-                enforcement: rtk_types::EnforcementClass::X0,
-                custodian: rtk_types::CustodianClass::Sc3,
-                controller: rtk_types::ControllerSeparation::Cc3,
-                delegate: rtk_types::DelegateClass::D2,
-                basis: ClassBasis::Declared,
-                unavailable: vec![],
-            },
-            running: vec![DaemonRole::Endpoint],
-            peers: vec![],
-            custodian: None,
-            state_dir: directory.path().to_owned(),
-            embedded_broker: false,
-            gateway: Default::default(),
-            join_driver: Default::default(),
-            changes,
-            tokens: tokens.clone(),
-            agents: Default::default(),
-            caller: None,
-            lifecycle: Default::default(),
-        });
-        let api = LocalApi::bind(
-            &path,
-            nix::unistd::geteuid().as_raw(),
-            tokens,
-            Arc::new(Executor(context.clone())),
-            &rtkd_core::config::LoopbackConfig::default(),
-        )
-        .await
-        .unwrap();
-        let cancel = CancellationToken::new();
-        let stop = cancel.clone();
-        let task = tokio::spawn(async move { api.run(stop.cancelled()).await });
-        let mut client = rtk_api::LocalClient::new(path, nix::unistd::geteuid().as_raw());
-        client.set_token(token.authorization_header());
-        Self {
-            client,
-            context,
-            cancel,
-            task,
-            _directory: directory,
-        }
-    }
-    async fn call<O: Operation>(&self, input: &O::Request) -> Response<O::Result> {
-        self.client
-            .call::<O>(input, Duration::from_secs(90))
-            .await
-            .unwrap()
-    }
-    /// One pass of the daemon's bridge worker, which `rtkd run` repeats every few seconds.
-    async fn worker_pass(&self) {
-        rtkd_core::bridge_worker::pass(&self.context, &CancellationToken::new())
-            .await
-            .unwrap();
-    }
-    async fn close(self) {
-        self.cancel.cancel();
-        self.task.await.unwrap().unwrap();
-    }
-}
 
 fn completed<T: std::fmt::Debug>(response: Response<T>) -> T {
     match response.reply {

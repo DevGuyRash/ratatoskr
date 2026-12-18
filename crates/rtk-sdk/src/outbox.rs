@@ -1099,17 +1099,23 @@ pub(crate) fn sendable(ctx: &mut Ctx<'_>, limit: usize) -> Result<Vec<(OutboxId,
         }
         ctx.tx.raw().execute_batch("RELEASE self_remove")?;
         erase(ctx, space.space)?;
+        static DBGN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dbg = DBGN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 150 == 0;
         if let Some(entry) = first_open(ctx.tx, space.space)?
             && !crate::transmission::ready(ctx, entry.id)?
         {
+            if dbg { if let Ok(Some(bytes)) = body(ctx.tx, &entry) { if let Ok(b) = SealedBody::from_plaintext(&bytes) { eprintln!("DBGSDK stuck payload {}", match &b.payload { Payload::Control(rtk_proto::ControlPayload::Domain { name, .. }) => name.clone(), other => format!("{:?}", other).chars().take(60).collect::<String>() }); } } }
+            if dbg { eprintln!("DBGSDK not ready {:?} state {:?} dev {:?} kind {:?} created {:?} now {:?} retry {}", entry.id, std::mem::discriminant(&entry.state), ctx.inner.device, entry.meta.kind, entry.created_at, ctx.now, crate::transmission::dbg_due(ctx, entry.id)); }
             continue;
         }
         prepare_space(ctx, space.space)?;
         let record = space::load(ctx.tx, space.space)?;
         if !record.is_operational() && record.state != space::SpaceState::Leaving {
+            if dbg { eprintln!("DBGSDK not operational"); }
             continue;
         }
         let next = first_open(ctx.tx, space.space)?;
+        if dbg { if let Some(e) = &next { eprintln!("DBGSDK next {:?} kind {:?} pending_commit {:?}", e.id, e.meta.kind, record.pending_commit); } }
         if let Some(entry) = &next
             && let Some(carrier) = ctx
                 .tx

@@ -47,6 +47,12 @@ fn current(ctx: &Ctx<'_>, id: OutboxId) -> Result<Option<Retry>> {
     }
     Ok(Some(retry))
 }
+pub(crate) fn dbg_due(ctx: &Ctx<'_>, id: OutboxId) -> String {
+    match current(ctx, id) {
+        Ok(Some(r)) => format!("attempts {} due {:?} started {:?} exhausted {}", r.attempts, r.due, r.started, r.exhausted),
+        other => format!("none {}", other.is_ok()),
+    }
+}
 pub(crate) fn ready(ctx: &Ctx<'_>, id: OutboxId) -> Result<bool> {
     Ok(current(ctx, id)?.is_none_or(|r| !r.exhausted && r.due <= ctx.now))
 }

@@ -224,7 +224,10 @@ impl<A: BoundUseAuthorizer, G: Gate> PlatformTransport for CustodianPlatform<A, 
                     _ => CallResult::Ambiguous(response),
                 }
             }
-            Err(e) => failure(e.0),
+            Err(e) => {
+                eprintln!("DBG send failed: {:?}", e.0);
+                failure(e.0)
+            }
         }
     }
 }
