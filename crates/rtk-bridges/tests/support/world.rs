@@ -728,6 +728,7 @@ impl Scenario {
             attacher_store.clone(),
             &milestones(),
             &plan,
+            None,
             pki.now(),
         )
         .await

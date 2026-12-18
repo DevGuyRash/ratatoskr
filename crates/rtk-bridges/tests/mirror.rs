@@ -394,6 +394,7 @@ async fn an_attachment_by_a_member_without_the_attach_right_is_refused() {
         store,
         &milestones(),
         &plan,
+        None,
         s.world.pki.now(),
     )
     .await;
@@ -505,7 +506,7 @@ async fn an_administrator_without_the_attach_right_is_refused() {
         expires: s.world.pki.now().saturating_add(DurationMs::from_hours(4)),
         relay_certificate: None,
     };
-    let refused = attach::check(&s.alice.endpoint, &plan).await;
+    let refused = attach::check(&s.alice.endpoint, &plan, None).await;
     assert!(
         matches!(
             refused,
@@ -533,6 +534,7 @@ async fn an_administrator_without_the_attach_right_is_refused() {
             space: s.space,
             ..plan
         },
+        None,
     )
     .await
     .unwrap();
@@ -600,7 +602,7 @@ async fn a_delegate_holding_only_the_attach_right_declares_without_administering
         relay_certificate: None,
     };
     sdk::eventually(&s.carol.endpoint, || async {
-        attach::check(&s.carol.endpoint, &plan).await.is_ok()
+        attach::check(&s.carol.endpoint, &plan, None).await.is_ok()
     })
     .await;
 }
@@ -631,11 +633,11 @@ async fn relay_sealed_mode_needs_the_attachers_certificate_and_is_absent_without
         relay_certificate: None,
     };
     assert!(
-        attach::check(&s.alice.endpoint, &plan(BridgeMode::Mirror))
+        attach::check(&s.alice.endpoint, &plan(BridgeMode::Mirror), None)
             .await
             .is_ok()
     );
-    let refused = attach::check(&s.alice.endpoint, &plan(BridgeMode::RelaySealed)).await;
+    let refused = attach::check(&s.alice.endpoint, &plan(BridgeMode::RelaySealed), None).await;
     assert!(
         matches!(&refused, Err(rtk_bridges::Error(outcome)) if *outcome == expected),
         "relay-sealed mail needs a verified bound key: {refused:?}"
@@ -651,6 +653,7 @@ async fn relay_sealed_mode_needs_the_attachers_certificate_and_is_absent_without
         store,
         &milestones(),
         &plan(BridgeMode::RelaySealed),
+        None,
         s.world.pki.now(),
     )
     .await;

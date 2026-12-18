@@ -202,7 +202,7 @@ impl<T: PlatformTransport> Bridge<T> {
                 .ok_or(Error(Outcome::PolicyDenied))?;
             let binding = self
                 .endpoint
-                .mail_encryption_binding(config.registrant)
+                .mail_encryption_binding(config.registrant, self.kt.as_ref())
                 .await
                 .map_err(mapped)?;
             crate::email::BoundEncryptionKey::from_binding(&certificate, &binding).map(Some)

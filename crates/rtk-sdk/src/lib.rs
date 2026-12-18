@@ -115,7 +115,7 @@ mod evidence;
 pub use egress::{EgressGrowth, StandingPath};
 mod facts;
 mod transparency;
-pub use transparency::{MonitorState, OperatorObservation, TransparencyStatus};
+pub use transparency::{KtSource, MonitorState, OperatorObservation, TransparencyStatus};
 mod gateway_inventory;
 mod governance;
 pub mod identity_ops;

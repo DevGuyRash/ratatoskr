@@ -289,7 +289,7 @@ pub(crate) mod enabled {
         );
         Ok((
             rtk_delivery::BridgeAuthorization {
-                attachment: attach::check(endpoint, &plan)
+                attachment: attach::check(endpoint, &plan, runtime.kt_source().await.as_ref())
                     .await
                     .map_err(|error| error.0),
                 // The space's own approval, judged as the commit point would judge it.
@@ -415,7 +415,9 @@ pub(crate) mod enabled {
                 &identity,
             );
             // No ceremony is offered for an attachment the guards would refuse.
-            attach::check(endpoint, &plan).await.map_err(domain)?;
+            attach::check(endpoint, &plan, runtime.kt_source().await.as_ref())
+                .await
+                .map_err(domain)?;
             let attachment = plan.attachment(me, endpoint.device()).map_err(domain)?;
             let request = endpoint
                 .bridge_attach_request(plan.space, &attachment)
@@ -482,6 +484,7 @@ pub(crate) mod enabled {
             store.clone(),
             &super::super::notify::milestones()?,
             &held,
+            runtime.kt_source().await.as_ref(),
             now,
         )
         .await

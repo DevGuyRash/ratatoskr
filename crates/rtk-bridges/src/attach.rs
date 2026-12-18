@@ -183,6 +183,7 @@ impl RegistrationJournal for BridgeJournal<'_> {
 async fn guards(
     endpoint: &rtk_sdk::Endpoint,
     plan: &AttachPlan,
+    kt: Option<&rtk_sdk::KtSource>,
 ) -> Result<(Config, RegistrationChecks)> {
     // The stance is the platform's declared E3 class, not a choice (PRD §17.6).
     if plan.stance != plan.platform.outbound_kind().default_stance() {
@@ -208,7 +209,10 @@ async fn guards(
             .certificate
             .statement
             .principal;
-        let binding = endpoint.mail_encryption_binding(me).await.map_err(mapped)?;
+        let binding = endpoint
+            .mail_encryption_binding(me, kt)
+            .await
+            .map_err(mapped)?;
         crate::email::BoundEncryptionKey::from_binding(certificate, &binding)?;
     }
     let identity = endpoint.identity().await.map_err(mapped)?;
@@ -246,9 +250,14 @@ async fn guards(
 }
 
 /// Whether `plan` could be attached now. It changes nothing, so a ceremony is not offered for an
-/// attachment the guards would refuse.
-pub async fn check(endpoint: &rtk_sdk::Endpoint, plan: &AttachPlan) -> Result<()> {
-    guards(endpoint, plan).await.map(drop)
+/// attachment the guards would refuse. `kt` is where a fresh key-transparency lookup is read
+/// when the one held cannot decide a relay-sealed attachment (§4.11).
+pub async fn check(
+    endpoint: &rtk_sdk::Endpoint,
+    plan: &AttachPlan,
+    kt: Option<&rtk_sdk::KtSource>,
+) -> Result<()> {
+    guards(endpoint, plan, kt).await.map(drop)
 }
 
 /// The space's approval of `plan` as the commit point judges it now, without consuming it: the
@@ -296,9 +305,10 @@ pub async fn begin(
     store: BridgeStore,
     milestones: &Milestones,
     plan: &AttachPlan,
+    kt: Option<&rtk_sdk::KtSource>,
     now: Timestamp,
 ) -> Result<Registration> {
-    let (config, mut checks) = guards(endpoint, plan).await?;
+    let (config, mut checks) = guards(endpoint, plan, kt).await?;
     let (attachment, standing) = approval(endpoint, plan).await?;
     checks.approval = Ok(());
     // What the announcement will carry is kept before anything is declared, so an attachment that

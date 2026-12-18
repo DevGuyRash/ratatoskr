@@ -38,7 +38,7 @@
   {
     "platform": "email",
     "stage": "IngestMirror",
-    "test_record": "Mirror and relay-sealed: rtk-bridges tests/mail_bridge.rs (relay-sealed decrypts only with Alice's KT-bound key; stops at revocation), mirror.rs, approval.rs; rtkd-core ops_d_bridge.rs. Bridge process via deployable custodian: unproven.",
+    "test_record": "Mirror: rtk-bridges mail_bridge.rs, mirror.rs, approval.rs; rtkd-core ops_d_bridge.rs. Relay-sealed: mail_bridge.rs, KT lookup injected; binding read from witnessed KT: rtk-e2e journal_witness.rs. Bridge process via deployable custodian: unproven.",
     "at": 1791716760000
   },
   {

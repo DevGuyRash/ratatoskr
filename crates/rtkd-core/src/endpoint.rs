@@ -477,6 +477,16 @@ impl EndpointRuntime {
     pub fn endpoint(&self) -> &Endpoint {
         &self.endpoint
     }
+    /// Where this daemon reads key-transparency lookups of other principals: the provisioned
+    /// monitoring network and broker, when monitoring is configured (§7.6).
+    pub async fn kt_source(&self) -> Option<rtk_sdk::KtSource> {
+        self.monitor
+            .lock()
+            .await
+            .as_ref()
+            .map(crate::monitoring::Monitor::kt_source)
+    }
+
     pub async fn stop_monitoring(&self) {
         if let Some(monitor) = self.monitor.lock().await.take() {
             monitor.shutdown().await;

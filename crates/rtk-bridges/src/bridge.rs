@@ -44,6 +44,9 @@ pub struct Bridge<T> {
     pub(crate) clock: Arc<dyn rtk_env::Clock>,
     pub(crate) signer: Arc<SigningKey>,
     pub(crate) milestones: Milestones,
+    /// Where a fresh key-transparency lookup of an attacher is read when the one held cannot
+    /// decide its relay-sealed key (§4.11, §17.6).
+    pub(crate) kt: Option<rtk_sdk::KtSource>,
 }
 
 /// What serving one space's admission handoffs did.
@@ -88,7 +91,13 @@ impl<T> Bridge<T> {
             clock,
             signer,
             milestones,
+            kt: None,
         }
+    }
+    /// Read attachers' key-transparency lookups from `kt` when the ones held are stale.
+    pub fn with_kt(mut self, kt: Option<rtk_sdk::KtSource>) -> Self {
+        self.kt = kt;
+        self
     }
     pub fn identities(&self) -> Identities {
         Identities::new(self.store.clone())

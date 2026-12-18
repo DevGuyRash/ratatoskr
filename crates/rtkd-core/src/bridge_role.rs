@@ -243,26 +243,29 @@ async fn round<G: Gate + 'static>(
     ));
     let store = store(context)?;
     let clock: Arc<dyn Clock> = Arc::new(rtk_env::SystemClock);
-    let bridge = Arc::new(Bridge::new(
-        runtime.endpoint().clone(),
-        client,
-        store.clone(),
-        carrier(context, &runtime).await?,
-        Provision {
-            platform,
-            local: Local {
-                credential: handle,
-                namespace: role.config.workspace.clone(),
-                target: role.config.target.clone(),
+    let bridge = Arc::new(
+        Bridge::new(
+            runtime.endpoint().clone(),
+            client,
+            store.clone(),
+            carrier(context, &runtime).await?,
+            Provision {
+                platform,
+                local: Local {
+                    credential: handle,
+                    namespace: role.config.workspace.clone(),
+                    target: role.config.target.clone(),
+                },
+                private_repository: role.config.private_repository,
             },
-            private_repository: role.config.private_repository,
-        },
-        transport.clone(),
-        workers.clone(),
-        clock.clone(),
-        runtime.bridge_signer()?,
-        crate::ops::notify::milestones()?,
-    ));
+            transport.clone(),
+            workers.clone(),
+            clock.clone(),
+            runtime.bridge_signer()?,
+            crate::ops::notify::milestones()?,
+        )
+        .with_kt(runtime.kt_source().await),
+    );
     let service = Service {
         bridge,
         source: CustodianInbound {

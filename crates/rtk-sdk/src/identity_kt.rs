@@ -309,8 +309,30 @@ impl crate::Endpoint {
     /// closed with `policy-input-stale`; a binding that is not live there (not yet in force,
     /// revoked, compromised or expired) is no binding, and `not-found` is returned. Only a binding
     /// of this role counts: a controller or recovery binding of the same key authorizes no
-    /// encryption (§4.11).
+    /// encryption (§4.11). With a `source`, a held lookup that is stale or shows no live binding
+    /// is replaced by a fresh one read from KT first.
     pub async fn mail_encryption_binding(
+        &self,
+        principal: rtk_types::PrincipalId,
+        source: Option<&crate::KtSource>,
+    ) -> Result<MailEncryptionBinding> {
+        match (self.held_mail_encryption_binding(principal).await, source) {
+            // What this endpoint holds may predate the binding, its revocation or the last hour:
+            // a fresh lookup is read from KT before deciding.
+            (
+                Err(crate::SdkError::Outcome(
+                    rtk_types::Outcome::PolicyInputStale | rtk_types::Outcome::NotFound,
+                )),
+                Some(source),
+            ) => {
+                self.refresh_principal_kt(source, principal).await?;
+                self.held_mail_encryption_binding(principal).await
+            }
+            (held, _) => held,
+        }
+    }
+
+    async fn held_mail_encryption_binding(
         &self,
         principal: rtk_types::PrincipalId,
     ) -> Result<MailEncryptionBinding> {
@@ -330,26 +352,27 @@ impl crate::Endpoint {
                 .ok_or(crate::SdkError::Outcome(
                     rtk_types::Outcome::PolicyInputStale,
                 ))?;
-            let device = proof
-                .lookup
-                .entry
-                .devices
-                .first()
-                .map(|certificate| certificate.device)
-                .ok_or(crate::SdkError::Outcome(
-                    rtk_types::Outcome::PolicyInputStale,
-                ))?;
-            facts.kt_evidence(
-                device,
-                &ctx.inner.trust.kt,
-                &ctx.inner.trust,
+            // Freshness and inclusion are proven on this proof, the one whose attributes are read.
+            let trust = &ctx.inner.trust.kt;
+            let freshness = rtk_kt::evaluate_freshness(
+                &proof.checkpoint,
+                None,
+                &[],
+                &trust.witnesses,
                 ctx.now,
                 rtk_types::defaults::KT_MAX_STALENESS,
+                &trust.origin,
+                &trust.log_key,
+            )?;
+            let entry = rtk_kt::principal_entry_at_fresh_head(
+                &freshness,
+                &proof.lookup,
+                trust.vrf,
+                principal,
+                ctx.now,
             )?;
             let role = BindingRole::MailEncryption.kt_name();
-            proof
-                .lookup
-                .entry
+            entry
                 .attributes
                 .iter()
                 .find_map(|attribute| match attribute {

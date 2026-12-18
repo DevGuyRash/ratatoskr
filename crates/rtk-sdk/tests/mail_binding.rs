@@ -37,7 +37,7 @@ async fn only_a_live_mail_encryption_binding_at_a_fresh_head_names_a_key() {
     let read = |member: &common::Member| {
         let endpoint = bridge.endpoint.clone();
         let principal = member.principal;
-        async move { endpoint.mail_encryption_binding(principal).await }
+        async move { endpoint.mail_encryption_binding(principal, None).await }
     };
     // A principal this endpoint has never looked up has no binding it can use.
     assert_eq!(read(&human).await.unwrap_err().outcome(), Outcome::NotFound);
