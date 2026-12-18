@@ -2132,6 +2132,9 @@ pub(crate) fn plan_space(
 
 /// Create a planned space's MLS group and store its record: the space is live from here.
 pub(crate) fn materialize(ctx: &mut Ctx<'_>, planned: ProposedSpace) -> Result<SpaceId> {
+    // A space never requires a mechanism withdrawn here, whether its creator named the
+    // requirement or the space's kind implies it (§23.4).
+    crate::withdrawal::require_usable(ctx.tx, &planned.group.required)?;
     let identity = ctx.identity()?;
     let keys = ctx.inner.keys();
     let signer = keys.mls();
@@ -3325,6 +3328,9 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<Spac
     {
         return Err(SdkError::Outcome(Outcome::CasConflict));
     }
+    // A mechanism withdrawn since the invitation was considered stops the join here, before
+    // the group is joined (§23.4).
+    crate::withdrawal::require_usable(ctx.tx, &statement.group.required)?;
     // A retry can leave more than one signed consent for this space. Select only the
     // KeyPackage named by this Welcome, then authenticate it before consuming any key.
     let (decision, _) = admission_consent(ctx, &statement)?;

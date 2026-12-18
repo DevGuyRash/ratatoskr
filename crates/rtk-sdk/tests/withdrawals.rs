@@ -219,3 +219,103 @@ async fn a_withdrawn_mechanism_is_refused_by_every_member_it_reaches() {
     b.close().await;
     c.close().await;
 }
+
+/// A withdrawal refuses a mechanism a space requires implicitly (a direct space requires
+/// `space.direct`), and one learned between an invitation and its Welcome stops the join at
+/// the Welcome, before anything of the group is merged (§23.4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_withdrawal_refuses_implicit_requirements_and_a_welcome_that_follows_it() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 9811, PrincipalKind::Human).await;
+    let carol = Member::enroll(&pki, 9813, PrincipalKind::Human).await;
+    introduce(&alice, &carol).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let c = BrokerClient::start(carol.endpoint.clone(), broker.connector());
+    for client in [&a, &c] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let locator: CapabilityId = "locator".parse().unwrap();
+    let direct: CapabilityId = "space.direct".parse().unwrap();
+    let statement = |capability: &CapabilityId| {
+        Signed::sign(
+            CapabilityWithdrawal {
+                capability: capability.clone(),
+                withdrawn_at: pki.now(),
+                reason: "found broken".into(),
+            },
+            &pki.release,
+        )
+        .unwrap()
+    };
+    let requiring = alice
+        .endpoint
+        .create_named_space(
+            pki.template(SpaceTemplate::Team),
+            SpaceKind::Group,
+            options(&[&locator]),
+        )
+        .await
+        .unwrap();
+    let invitation = alice
+        .endpoint
+        .invite(requiring, carol.principal)
+        .await
+        .unwrap();
+    let offer = match carol
+        .endpoint
+        .consider_invitation(invitation)
+        .await
+        .unwrap()
+    {
+        rtk_sdk::JoinDecision::Offer(offer) => *offer,
+        rtk_sdk::JoinDecision::Held { .. } => common::accept_from_airlock(&carol, requiring).await,
+        other => panic!("{other:?}"),
+    };
+    // Carol learns of the withdrawal after she accepted the invitation.
+    assert!(
+        carol
+            .endpoint
+            .withdraw_capability(statement(&locator))
+            .await
+            .unwrap()
+    );
+    let pending = alice.endpoint.admit(offer).await.unwrap();
+    a.wait_accepted(pending.commit, WAIT).await.unwrap();
+    let welcome = alice.endpoint.welcome(pending).await.unwrap();
+    assert_eq!(
+        carol
+            .endpoint
+            .accept_welcome(welcome)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::CapabilityWithdrawn { id: locator }
+    );
+    assert!(carol.endpoint.space_info(requiring).await.is_err());
+
+    // A direct space requires `space.direct` without the caller naming it.
+    assert!(
+        alice
+            .endpoint
+            .withdraw_capability(statement(&direct))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        alice
+            .endpoint
+            .create_space(
+                pki.template(SpaceTemplate::Direct),
+                SpaceKind::Direct {
+                    peer: carol.principal
+                },
+            )
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::CapabilityWithdrawn { id: direct }
+    );
+    a.close().await;
+    c.close().await;
+}
