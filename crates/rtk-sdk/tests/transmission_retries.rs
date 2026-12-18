@@ -497,13 +497,17 @@ async fn stale_during_backoff(burn: bool) {
             && sender.endpoint.space_info(space).await.unwrap().epoch == initial.epoch + 1
     })
     .await;
+    // The broker counts an attempt when it receives it, before the sender has handled the
+    // refusal. Only the recorded refusal lets an export seal again, so wait for that effect.
+    eventually(&sender.endpoint, || async {
+        let exported = common::exported_messages(&sender, space).await;
+        exported.len() == 1
+            && rtk_mls::Envelope::decode(&exported[0].mls).unwrap().epoch == initial.epoch + 1
+    })
+    .await;
     let exported = common::exported_messages(&sender, space).await;
     assert_eq!(exported.len(), 1);
     assert_eq!(exported[0].header, original.header);
-    assert_eq!(
-        rtk_mls::Envelope::decode(&exported[0].mls).unwrap().epoch,
-        initial.epoch + 1
-    );
     assert!(exported[0].device_generation > original.device_generation);
     if burn {
         b.close().await;
