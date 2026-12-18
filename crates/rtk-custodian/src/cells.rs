@@ -127,7 +127,27 @@ impl CellBackend {
     /// `init` is the `rtk-cell-init` binary; `programs` holds the veiled programs by digest.
     #[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
     pub fn hypervisor(init: &std::path::Path, programs: &std::path::Path) -> Self {
-        match crate::hypervisor::Hypervisor::detect(init, programs) {
+        Self::detect(init, programs, None)
+    }
+
+    /// As [`CellBackend::hypervisor`], for a cell init whose bytes must hash to `digest`, the
+    /// one its signed distribution artifact names; any other init constructs no T-CELL.
+    #[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
+    pub fn hypervisor_signed(
+        init: &std::path::Path,
+        programs: &std::path::Path,
+        digest: [u8; 32],
+    ) -> Self {
+        Self::detect(init, programs, Some(digest))
+    }
+
+    #[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
+    fn detect(
+        init: &std::path::Path,
+        programs: &std::path::Path,
+        digest: Option<[u8; 32]>,
+    ) -> Self {
+        match crate::hypervisor::Hypervisor::detect(init, programs, digest) {
             Ok(hypervisor) => Self::Hypervisor(Arc::new(hypervisor)),
             Err(reason) => {
                 tracing::info!(reason, "T-CELL unavailable; veiled uses are refused");

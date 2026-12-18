@@ -792,18 +792,55 @@ pub(crate) fn key_store(path: &Path) -> Result<Arc<FileKeyStore>> {
     Ok(Arc::new(store))
 }
 
-/// T-CELL where this host constructs it (§7.11): the cell init ships beside `rtkd`, and the
-/// operator provisions veiled programs under `custodian/veiled`, one directory per SHA-256.
+/// T-CELL where this host constructs it (§7.11): the cell init ships beside `rtkd` under its
+/// own release-signed distribution artifact, which is checked against the configured release
+/// signers before the init is used, and the operator provisions veiled programs under
+/// `custodian/veiled`, one directory per SHA-256.
 fn cells(directory: &Path) -> CellBackend {
     #[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
     if let Ok(executable) = std::env::current_exe() {
-        return CellBackend::hypervisor(
-            &executable.with_file_name("rtk-cell-init"),
-            &directory.join("veiled"),
-        );
+        return match signed_cell_init(directory) {
+            Ok(digest) => CellBackend::hypervisor_signed(
+                &executable.with_file_name(crate::ops::daemon::CELL_INIT),
+                &directory.join("veiled"),
+                digest,
+            ),
+            Err(error) => {
+                tracing::info!(outcome = %error.outcome(), "T-CELL unavailable: the cell init has no valid signed distribution artifact");
+                CellBackend::Unavailable
+            }
+        };
     }
     let _ = directory;
     CellBackend::Unavailable
+}
+
+/// The digest the cell init's signed distribution artifact names, verified against the release
+/// signers this daemon's configuration trusts.
+#[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
+fn signed_cell_init(custodian: &Path) -> Result<[u8; 32]> {
+    use rtk_env::Clock;
+    let state = custodian
+        .parent()
+        .ok_or_else(|| Error::malformed("custodian state directory"))?;
+    let artifact: rtk_proto::Signed<rtk_sdk::installation::DistributionArtifact> =
+        rtk_codec::from_slice(&std::fs::read(
+            state.join(crate::ops::daemon::CELL_INIT_DISTRIBUTION),
+        )?)
+        .map_err(|_| Error::refused(Outcome::SignatureInvalid, "cell init distribution"))?;
+    let config = crate::config::DaemonConfig::from_toml(&std::fs::read_to_string(
+        state.join("daemon.toml"),
+    )?)?;
+    let digest = artifact.statement.sha256;
+    rtk_sdk::installation::DistributionArtifact::check(
+        &artifact,
+        crate::ops::daemon::CELL_INIT,
+        digest,
+        rtk_env::SystemClock.now(),
+        config.release_signers(),
+    )
+    .map_err(domain)?;
+    Ok(digest)
 }
 
 /// The managed custodian body, invoked only after synchronous role bootstrap in `main`.

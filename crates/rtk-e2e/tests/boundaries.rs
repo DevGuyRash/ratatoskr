@@ -2232,6 +2232,69 @@ async fn build_cell_init() {
     .unwrap();
 }
 
+/// The cell init's release-signed distribution artifact (§7.11, §20.1): the custodian uses a
+/// cell init only when a release signer the daemon trusts signed its exact bytes. The daemon
+/// restarts to read it.
+#[cfg(target_os = "linux")]
+async fn sign_cell_init(fixture: &mut secret::Fixture) {
+    use rtk_env::Clock;
+    let init = fixture.daemon.executable().with_file_name("rtk-cell-init");
+    let key = rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::SeededRng::from_u64(9177),
+        rtk_crypto::KeyClass::ReleaseSigner,
+    );
+    let mut config: toml::Value = toml::from_str(
+        &completed(
+            fixture
+                .daemon
+                .call::<ops::ConfigGet>(&rtk_api::dto::Empty {})
+                .await,
+        )
+        .toml,
+    )
+    .unwrap();
+    config
+        .as_table_mut()
+        .unwrap()
+        .entry("trust")
+        .or_insert_with(|| toml::Value::Table(Default::default()))
+        .as_table_mut()
+        .unwrap()
+        .insert(
+            "release_signers".into(),
+            toml::Value::try_from(vec![key.verifying_key()]).unwrap(),
+        );
+    completed(
+        fixture
+            .daemon
+            .call::<ops::ConfigSet>(&rtk_api::dto::ConfigDocument {
+                toml: toml::to_string(&config).unwrap(),
+            })
+            .await,
+    );
+    let now = rtk_env::SystemClock.now();
+    let artifact = rtk_proto::Signed::sign(
+        rtk_sdk::installation::DistributionArtifact {
+            executable: "rtk-cell-init".into(),
+            sha256: rtk_crypto::sha256(&std::fs::read(&init).unwrap()),
+            not_before: now,
+            expires: now.saturating_add(rtk_types::DurationMs::from_days(1)),
+        },
+        &key,
+    )
+    .unwrap();
+    std::fs::write(
+        fixture
+            .daemon
+            .state
+            .path()
+            .join("cell-init-distribution.rce"),
+        rtk_codec::to_vec(&artifact).unwrap(),
+    )
+    .unwrap();
+    fixture.restart(None).await;
+}
+
 /// The CPUs a `status` file's `Cpus_allowed_list` line names, such as `0-3,6`.
 #[cfg(target_os = "linux")]
 fn allowed_cpus(status: &str) -> Vec<usize> {
@@ -2287,6 +2350,7 @@ async fn a_generated_secret_without_pass_through_uses_is_created_without_a_cerem
     let canary = Canary::generate(&mut rand_core::OsRng);
     let mut fixture =
         secret::Fixture::with_features(common::Backend::Sqlite, &canary, TYPED_FEATURES).await;
+    sign_cell_init(&mut fixture).await;
     let digest = provision_bash(&fixture);
     let (handle, created) = fixture
         .generate(
@@ -2359,6 +2423,7 @@ async fn veiled_run(backend: common::Backend) {
     let canary = Canary::generate(&mut rand_core::OsRng);
     let scanner = CanaryScanner::new([Canary::new(canary.value().to_vec()).unwrap()]).unwrap();
     let mut fixture = secret::Fixture::with_features(backend, &canary, TYPED_FEATURES).await;
+    sign_cell_init(&mut fixture).await;
     let digest = provision_bash(&fixture);
     // Each program answers from the value: 2 when it starts with its first character, else 3.
     let first = char::from(canary.value()[0]);
@@ -2990,6 +3055,7 @@ async fn a_carrier_forwards_a_sealed_secret_unchanged_sqlite() {
     build_cell_init().await;
     let canary = Canary::generate(&mut rand_core::OsRng);
     let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    sign_cell_init(&mut fixture).await;
     fixture.record_postures().await;
     let space = completed(
         fixture

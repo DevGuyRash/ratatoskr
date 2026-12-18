@@ -62,7 +62,13 @@ impl Hypervisor {
     /// The backend this host can construct, or why it cannot. `init` is the `rtk-cell-init`
     /// binary; `programs` holds each veiled program in a directory named by its SHA-256, as
     /// `program` plus any files it needs at their absolute paths.
-    pub fn detect(init: &Path, programs: &Path) -> Result<Self, &'static str> {
+    /// With `expected`, the cell init's bytes must hash to it: the digest its signed
+    /// distribution artifact names (§7.11, §20.1).
+    pub fn detect(
+        init: &Path,
+        programs: &Path,
+        expected: Option<[u8; 32]>,
+    ) -> Result<Self, &'static str> {
         if !cfg!(target_arch = "x86_64") {
             return Err("T-CELL is built for x86-64 KVM hosts only");
         }
@@ -95,11 +101,11 @@ impl Hypervisor {
         base.device("dev/ttyS0", 4, 64);
         base.device("dev/console", 5, 1);
         base.device("dev/null", 1, 3);
-        base.file(
-            "init",
-            0o100755,
-            &std::fs::read(init).map_err(|_| "the cell init is unreadable")?,
-        );
+        let init_bytes = std::fs::read(init).map_err(|_| "the cell init is unreadable")?;
+        if expected.is_some_and(|digest| rtk_crypto::sha256(&init_bytes) != digest) {
+            return Err("the cell init is not its signed distribution's");
+        }
+        base.file("init", 0o100755, &init_bytes);
         for library in libraries(init)? {
             let bytes = std::fs::read(&library).map_err(|_| "a cell init library is unreadable")?;
             base.file(
