@@ -1188,6 +1188,24 @@ fn check_grant_issuance(
             return Err(Outcome::PolicyDenied.into());
         }
     }
+    // The record must describe the capability it carries, under the space's root: the same
+    // rights, generation and expiry, and the revocation identifiers the token itself has, so
+    // revoking the capability ends every record of it (§12.3).
+    let token = rtk_policy::CapabilityToken::from_bytes(issuance.capability.0.clone())
+        .map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
+    let claims = token
+        .claims(policy.capability_root)
+        .map_err(|_| SdkError::Outcome(Outcome::PolicyDenied))?;
+    let ids = token
+        .revocation_ids(policy.capability_root)
+        .map_err(|_| SdkError::Outcome(Outcome::PolicyDenied))?;
+    if ids != issuance.revocation
+        || claims.rights != rights.iter().map(|right| (*right).clone()).collect()
+        || claims.authority_generation != first.authority_generation
+        || claims.expires.as_millis() / 1000 != first.expiry.as_millis() / 1000
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
     let held = policy.rights_at(issuance.issuer, first.issued_at);
     if !covers(&held, "grant:issue")
         || !issuance

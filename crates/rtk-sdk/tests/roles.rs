@@ -842,3 +842,77 @@ async fn a_grant_cannot_confer_a_floor_right_on_a_member_below_the_floor() {
     t.a.close().await;
     t.b.close().await;
 }
+
+/// A sequenced grant binds its revocation identifiers to its capability (§12.3): a device-signed
+/// issuance that pairs a real capability with other identifiers counts nowhere, so revoking the
+/// capability ends every grant that carries it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grant_whose_revocation_does_not_match_its_capability_counts_nowhere() {
+    use rtk_crypto::KeyStore;
+    use rtk_proto::{ControlPayload, Payload, Signed};
+    let t = team(9781).await;
+    t.role(
+        RoleMutation::Create,
+        write("host", 0, &["call:join"], &[t.alice.principal]),
+    )
+    .await;
+    let capability = t.grant(&["call:join"], None).await.unwrap();
+    t.bob_reaches("call:join", None, None).await;
+    let now = t.alice.endpoint.now();
+    let generation = t
+        .alice
+        .endpoint
+        .authority(t.space, t.alice.principal, None)
+        .await
+        .unwrap()
+        .authority_generation;
+    let forged = rtk_sdk::GrantIssuance {
+        space: t.space,
+        issuer: t.alice.principal,
+        device: t.alice.device,
+        grants: vec![
+            rtk_policy::ScopedGrant::new(
+                &rtk_policy::OperationRegistry::core(),
+                t.bob.principal,
+                Right::new("call:join").unwrap(),
+                rtk_policy::GrantTarget::Space(t.space),
+                now,
+                now.saturating_add(DurationMs::from_mins(30)),
+                generation,
+            )
+            .unwrap(),
+        ],
+        capability: capability.clone(),
+        revocation: vec![vec![17; 32]],
+    };
+    let key = t
+        .alice
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let id = t
+        .alice
+        .endpoint
+        .send(Compose::new(
+            t.space,
+            t.thread,
+            Payload::Control(ControlPayload::Domain {
+                name: "rtk-sdk.grant".into(),
+                body: rtk_codec::to_vec(&Signed::sign(forged, &key).unwrap()).unwrap(),
+            }),
+        ))
+        .await
+        .unwrap();
+    // The forged record is refused, here before it is sent or at every member that receives it.
+    let _ = t.a.wait_accepted(id, WAIT).await;
+    t.alice
+        .endpoint
+        .revoke_grant(t.space, capability)
+        .await
+        .unwrap();
+    t.bob_reaches("call:join", None, Some(Outcome::PolicyDenied))
+        .await;
+    t.a.close().await;
+    t.b.close().await;
+}

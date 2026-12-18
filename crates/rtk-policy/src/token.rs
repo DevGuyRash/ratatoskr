@@ -297,6 +297,18 @@ impl CapabilityToken {
         Ok(token_claims_with_holders(&mut authorizer, &holders)?.claims)
     }
 
+    /// The claims a token carries, after verifying its signature against `root` (§12.3): what a
+    /// record that names the token must agree with.
+    pub fn claims(&self, root: CapabilityRoot) -> Result<CapabilityClaims, PolicyError> {
+        let biscuit = self.parse(root)?;
+        let mut authorizer = AuthorizerBuilder::new()
+            .set_limits(limits())
+            .build(&biscuit)
+            .map_err(|_| PolicyError::InvalidToken)?;
+        let holders = token_holders(&mut authorizer, biscuit.block_count())?;
+        Ok(token_claims_with_holders(&mut authorizer, &holders)?.claims)
+    }
+
     /// Return the token's revocation identifiers after signature verification.
     pub fn revocation_ids(&self, root: CapabilityRoot) -> Result<Vec<Vec<u8>>, PolicyError> {
         Ok(self.parse(root)?.revocation_identifiers())
