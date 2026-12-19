@@ -1,70 +1,62 @@
 # Ratatoskr handoff
 
-**Resumed by the owner on December 18, 2026, with the instruction to "get this project to completion fully". Work stopped the same day before the owner's usage stop point. Hold release.** The integration branch is `fix/complete-daemon`; its code checkpoint is `6f5c8c8d`, and only this documentation commit follows it. It is pushed to `origin` with the lane branches below. `main` is unchanged at `632d706f`. No PR, merge to `main` or release was made.
+**Development is paused. Hold release.** Resume only when the owner asks, and start with [Questions for the owner](#questions-for-the-owner). The integration branch is `fix/complete-daemon`; its last code commit is `6f5c8c8d` and only documentation follows it. It is pushed to `origin`. `main` and `origin/main` are at `632d706f`. No pull request, merge to `main` or release has been made.
 
-The owner's standing goal was to "finish W2, W8, the Windows issues and all remaining production integrations" and leave only upstream advisories. **Still open:** W8, W2 on durable storage, the calls and policy lanes, the SDK and links lanes, the bridge credential path and the remaining platform services, native Windows requalification of the merged branch, and every opposite-family (GPT) review of today's work. The owner had no GPT usage on December 18 and forbade launching GPT models; all of today's reviews are fresh Claude reviews, a substitute for the required GPT review, recorded below.
+The owner's goal is to "finish W2, W8, the Windows issues and all remaining production integrations" and leave only upstream advisories. **Still open:** the calls and policy lanes (blocked on questions 1 and 2), the SDK and links lanes, the bridge credential path and the remaining platform services, W8, W2 on durable storage, T-CELL and native Windows runs of the integrated branch, and the opposite-family (GPT) review of the work merged since the previous handoff.
 
-## Owner decisions on December 18
+## Before you change anything
 
-- No GPT/Codex use anywhere, including subagents. Stop all work at 30% weekly usage. Keep builds niced and resource-bounded and clean up processes and files.
-- Secrets F4, the PRD §7.9 backup key: **Defer**. Both backups still seal to a caller-supplied key, recorded as an open PRD deviation in `docs/FOLLOWUPS.md`. When it is built, users whose recovery signer is an OpenPGP card or HSM get a typed refusal.
-- Secrets F8, the PRD §10.6 reconciler for outcome-unknown exchanges: **Defer**, recorded the same way.
+- Follow [AGENTS.md](AGENTS.md) and [CLAUDE.md](CLAUDE.md), and read [the PRD](context/PRD.md), [the architecture](docs/ARCHITECTURE.md) and [open findings](docs/FOLLOWUPS.md).
+- **Review debt.** The secrets, bridges and WASM lanes and the fixes merged on top of them (`dd940b62` through `6f5c8c8d`) were reviewed only by fresh Claude reviewers, because no GPT model was available. The repository requires a GPT review of all of it before anything reaches `main`; see question 5.
+- **Settled owner decisions,** recorded as PRD deviations in `docs/FOLLOWUPS.md`: the PRD §7.9 backup key is deferred, and when it is built a user whose recovery signer is an OpenPGP card or an HSM gets a typed refusal; the PRD §10.6 reconciler for an outcome-unknown exchange is deferred.
+- Elevation needs a separate notice to the owner and a user-visible OS prompt that the owner approves manually.
 
-## Decisions waiting for the owner
+## Where the work lives
 
-1. **Calls newcomer state** (`feat/w2-calls`, not merged). Three designs failed fresh review: vote/barrier, Welcome handoff (`evidence/calls-welcome-handoff`) and sealed epoch anchor (`feat/w2-calls` at `77815fcb`). See `.git/diagnosis-calls-sync.md` and `.git/review-claude-w2-calls.md`. Options: **A** two-source confirmation (the committer's handoff must match an anchor from a different holder; recommended) or **B** detect-and-flag (a lying committer can briefly mislead a newcomer but never undetectably).
-2. **Policy newcomer authority state** (`feat/w2-policy` at `61bca4b0`, not merged). The vouch mechanism (from the GPT-written WIP) failed review with one CRITICAL: vouched state is installed without signature or rights checks (`.git/review-claude-w2-policy.md`, F1–F9). It has the same root as the calls problem; one shared anchor design for calls and policy is likely right, so decide item 1 first. Also **R6**: only a space's creator can create capabilities. Options: (a) the creator's endpoint fulfils issuance for others, (b) a delegable token per member, (c) per-member issuer keys in the space policy.
-3. **Bridge credential path.** No deployable custodian provides S2 platform credentials in this build: SC-2 (Linux system install) is gated off and no SC-1 remote-custodian server ships. Bridge and notify workers therefore cannot use a platform credential in any deployment; `crates/rtkd-core/bridge-milestones.json` says so. Options: **A** build SC-2 on a Linux system install (PRD-specified; several sessions; proving it needs root through a user-approved prompt; recommended), **B** ship an SC-1 server plus non-creator secret use, **C** amend the spec to let the bridge host seal straight to a remote custodian.
-4. **Bridge self-approval.** The attacher's own approval no longer counts as the space's approval. A space whose only human `approval:sign` holder is the attacher can therefore never attach a bridge. Confirm or relax.
+Worktree paths are under `.claude/worktrees/`. Git does not transfer worktrees or local edits, so each one with uncommitted edits also has a signed snapshot branch on `origin`.
 
-## What landed on `fix/complete-daemon` today
-
-| Change | Commits | Review |
-|---|---|---|
-| wasmtime 51.0.2 for RUSTSEC-2026-0691/0692/0693 (published 2026-12-17) | `dd940b62` | self-reviewed lockfile bump |
-| Secrets lane: restore race, budget settlement (explicit `before_call`), backup disclosure entries, `rtk-cell-init` shipped under a signed artifact, rotation lock, restore crash order, T-CELL status, deferred F4/F8 docs | ff to `2effa4c1` | two fresh Claude rounds; round-2 fixes self-checked |
-| Windows: `transmission_retries` waited on the wrong signal | `6e9ddfef` | self-reviewed |
-| Bridges lane: attach regression after merge, own-entry settlement without rewinding the sender chain, consent generations and lost-tightening republish, requester exclusion, `rtkd bridge` starts only the bridge worker, email relay-sealed with a `MailEncryption` binding read from a fresh witnessed KT lookup, mirrored-copy burn, notify journal with one owner, mail_fallback decode fix | merge `3cda877a` | three fresh Claude rounds; last round's fixes not re-reviewed |
-| WASM lane: F5–F11, per-operation completion contracts (uncontracted 2xx is outcome-unknown; at-least-once requires a contract; 2xx never retried), effect reports pruned from the journal, broker policy budget renews hourly | merge `c4556963` | two fresh Claude rounds; last round's fixes not re-reviewed |
-| Integration fixes: harness records the first wave's notify milestones; sender test compares the field set | `e7c21059`, `6f5c8c8d` | self-reviewed |
-
-Lane reports with every disposition, command and exit code: `.git/lane-{bridges,secrets,calls,calls-repair,wasm,policy}-report.md`. Fresh reviews: `.git/review-claude-w2-*.md` (earlier versions kept as `*.prev-*.md`).
-
-## Verification at `6f5c8c8d`
-
-- `cargo test --locked --workspace --no-fail-fast`: 3,659 passed, 6 failed, 13 ignored. All 6 failures are T-CELL: two `rtk-custodian` tcell tests and four `rtk-e2e` boundaries cases that create veiled-use secrets and get `capability-absent` (no readable kernel image).
-- `--all-features` per crate on this head: rtkd-core 222, rtk-net 83, rtk-store 64, rtk-wasm 54, rtk-bridges 102 (1 ignored, live Microsoft metadata), all passing; rtk-custodian 192 passed and the same 2 T-CELL failures. rtk-adapters, rtk-broker, rtk-calls and rtk-crypto passed with all features at `6e9ddfef` (45, 345, 49, 84) and were not rerun after the bridges and WASM merges.
-- Before the merge commit: `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings`, rtkd-core checked alone and the rtk-api schema and contract tests all passed.
-
-Logs are in the ignored `target-logs/` directory. `cargo xtask ci` was last run at `2effa4c1`: every gate before tests passed (fmt, tiers, unsafe, deps, secrets, license, dco, sans-io, src, minimal, inventory, vet, clippy workspace and per crate); advisories failed only on RUSTSEC-2026-0387 and RUSTSEC-2026-0620; its test phase stopped at the T-CELL tests.
-
-**T-CELL needs a reboot.** An update removed the running kernel's (7.3.8) modules and image, so T-CELL cannot be built until the host boots 7.3.9. After rebooting, run `cargo test -p rtk-custodian --all-features --test tcell`, the T-CELL cases of `rtk-e2e --test boundaries`, secrets F5 (veiled-program files shadowing base files) and the R3a reversion.
-
-**Windows.** The native run at `53392bc7` on `winpc` passed the all-target check and 3,077 tests with two failures. `transmission_retries` was a test defect, fixed in `6e9ddfef` and verified 10/10 on winpc. The Raft `a_minority_holder_stops_and_a_majority_takes_over::sqlite` failure is load-sensitive (3/3 alone, about 40% failure with both variants in parallel on 4 CPUs); residual product limits are the 5 s SQLite init-lock deadline in `launch.rs` and the 30 s federation redial cap. A native run of the merged branch is still needed. Launch only through a scheduled task in the logged-on session (`q1218-run.cmd` in `%USERPROFILE%\ratatoskr-qa-jODc2PKy` is the template); WMI or a plain SSH child makes `cl.exe` crash with 0xc0000142.
-
-## Branches and checkouts
-
-| Branch | Tip | Checkout under `.claude/worktrees/` | State |
+| Branch | Tip | Worktree | State |
 |---|---|---|---|
-| `fix/complete-daemon` | `6f5c8c8d` | repository root | integration branch |
-| `feat/w2-calls` | `77815fcb` | `w2-calls` | not merged; decision 1 |
-| `evidence/calls-welcome-handoff` | `9d39e682` | none | failed design, evidence only |
-| `feat/w2-policy` | `61bca4b0` | `w2-policy` | not merged; decision 2; R8, R10–R13, calls F4 open |
-| `feat/w2-sdk` | `455659a5` | `w2-sdk` | untouched today; 9 MAJOR from its last review; WIP on `codex/wip-w2-sdk` |
-| `feat/w2-links` | `997585bb` | `w2-links` | untouched; one local change |
-| `feat/w2-secrets`, `feat/w2-bridges`, `feat/w2-wasm` | merged | removed | fully contained in the integration branch |
-| `integrate/wave0`, `feat/w2-authority` | unchanged | unchanged | included earlier |
+| `fix/complete-daemon` | `6f5c8c8d` + docs | repository root | Integration branch. Contains `integrate/wave0`, `feat/w2-authority`, `feat/w2-secrets`, `feat/w2-bridges` and `feat/w2-wasm`; those branches remain only on `origin`. |
+| `feat/w2-calls` | `77815fcb` | `w2-calls`, clean | Not merged; blocked on question 1. Call-state sync, epoch keys, resend timing. |
+| `evidence/calls-welcome-handoff` | `9d39e682` | none | A failed calls design, kept as evidence. |
+| `feat/w2-policy` | `61bca4b0` | `w2-policy`, clean | Not merged; blocked on question 2. Also open: findings R8 and R10–R13, and calls F4. |
+| `feat/w2-sdk` | `455659a5` | `w2-sdk`, five modified files | Readmission, secret gate, daemon maintenance. Its last review requested fixes for 9 MAJOR findings. Local edits are snapshotted on `origin/codex/wip-w2-sdk`. |
+| `feat/w2-links` | `997585bb` | `w2-links`, one modified file | Links and drop boxes. Local edit snapshotted on `origin/codex/wip-w2-links`. |
+
+The `origin/codex/wip-w2-{bridges,secrets,wasm,policy}` snapshots predate the finished lanes and are superseded by them; check before deleting.
+
+**Local-only records** (not in a clone): lane reports with every finding's disposition, command and exit code in `.git/lane-{bridges,secrets,wasm,calls,calls-repair,policy}-report.md`; fresh Claude reviews in `.git/review-claude-w2-*.md` (earlier rounds as `*.prev-*.md`); the calls diagnosis in `.git/diagnosis-calls-sync.md`; older GPT reviews in `.git/review*-gpt-*.md`; earlier takeovers in `.local/`. Test and CI logs are in the ignored `target/`: `target/logs-w2-integration/` for the integrated branch and `target/nx-*.log` for earlier W2, W8 and Windows runs. `target/profile-run` is a retained profiling run.
+
+## Verified state of `6f5c8c8d`
+
+- `cargo test --locked --workspace --no-fail-fast`: 3,659 passed, 6 failed, 13 ignored. All six failures are T-CELL: two `rtk-custodian` `tcell` tests and four `rtk-e2e` `boundaries` cases that get `capability-absent` because the host had no readable kernel image.
+- `--all-features` per crate: `rtkd-core`, `rtk-net`, `rtk-store`, `rtk-wasm` and `rtk-bridges` passed; `rtk-custodian` passed except the same two T-CELL tests. `rtk-adapters`, `rtk-broker`, `rtk-calls` and `rtk-crypto` last passed with all features at `6e9ddfef`, before the bridges and WASM merges.
+- `cargo check --workspace --all-targets` and `cargo clippy --workspace --all-targets -- -D warnings` passed just before the merge commits.
+- `cargo xtask ci` last ran at `2effa4c1`: every gate before tests passed; `advisories` failed only on the accepted upstream RUSTSEC-2026-0387 and RUSTSEC-2026-0620; its tests stopped at T-CELL.
+- **Windows** (native run at `53392bc7`): the all-target check passed and 3,077 tests passed with two failures. `transmission_retries` was a test defect, fixed in `6e9ddfef`. The Raft `a_minority_holder_stops_and_a_majority_takes_over::sqlite` failure is load-sensitive: it passes alone and fails about 40% of the time with both variants in parallel on 4 CPUs. Contributing product limits are the 5 s SQLite init-lock deadline in `launch.rs` and the 30 s federation redial cap.
+- **Workloads.** W2 passed once at `c46b9718` on RAM-backed storage (30,000 sends in 600 s, zero overloads); durable storage is unverified. W8 has never produced a valid full run: at `a4b15a37` the 200-agent run timed out after 17 authorizations, and the cause of the slowdown is unresolved.
 
 ## Remaining work, in order
 
-1. Get the owner's answers to the four decisions. Then build the shared newcomer-state anchor for calls and policy, finish policy R8, R10–R13 and calls F4, and integrate both.
-2. SDK lane (`feat/w2-sdk`, 9 MAJOR) and links lane.
-3. Bridge credential path (decision 3), then GitHub, Discord, SMS and Teams ingest/mirror, inbound email signature mapping (member-verified from OpenPGP/S/MIME), and the state.md step 3 integrations: ping, egress/ingest registration, key rotation, manual redrive. Live provider verification needs credentials and an authorized destination.
-4. W8 diagnosis and measurement on an idle reference host (`crates/rtk-e2e/tests/support/custody_scale.rs`); W2 on durable NVMe.
-5. Reboot, then T-CELL tests; native Windows run of the merged branch.
-6. GPT (opposite-family) review of all December 18 work once GPT is available; required by `CLAUDE.md` before anything reaches `main`.
+1. Answer questions 1 and 2, then build one shared newcomer-state anchor for calls and policy, finish policy R8, R10–R13 and calls F4, and integrate both lanes.
+2. The SDK lane (`feat/w2-sdk`, 9 MAJOR findings) and the links lane.
+3. The bridge credential path (question 3). Then GitHub, Discord, SMS and Teams ingest and mirror; inbound email signature mapping (member-verified OpenPGP or S/MIME); ping, egress and ingest registration, key rotation and manual redrive, which still return `target-unavailable`. `crates/rtkd-core/bridge-milestones.json` records what is verified. Live provider checks need operator credentials and an authorized destination.
+4. W8 on an otherwise idle reference host: run the release `boundaries` test `custody_scale::w8_secret_uses` ([harness](crates/rtk-e2e/tests/support/custody_scale.rs)); if it fails, measure queue time apart from authority refresh, journal and ledger commits, TLS, projection and scrubbing in [the use path](crates/rtkd-core/src/secret_run.rs). Then W2 on durable NVMe with no concurrent builds. The [workload guide](crates/rtk-e2e/README.md#capacity-workloads) lists commands.
+5. T-CELL tests (`cargo test -p rtk-custodian --all-features --test tcell`, the T-CELL cases of `rtk-e2e --test boundaries`, secrets F5 and the R3a reversion) and a native Windows run of the integrated branch.
+6. The GPT review of every unreviewed batch (question 5), fixes, then `cargo xtask ci` at the merge commit before anything reaches `main`.
 
 ## Machine notes
 
-- The `dev-cache` cargo wrapper routes builds without an explicit `CARGO_TARGET_DIR` to `/opt/dev-cache` (99 GB), which filled and crashed linkers with bus errors. Always set `CARGO_TARGET_DIR` on `/home`. The wrapper also leaks three lock-file descriptors into test processes; confined-extension tests refuse inherited descriptors, so run them with a runner that closes descriptors 3–9. Both are issues for the dev-cache project.
-- Per-crate `--all-features` runs each build a separate copy of the workspace; one root target reached 185 GB. Use `CARGO_INCREMENTAL=0` and delete stale targets between runs.
+- The `dev-cache` cargo wrapper sends builds without an explicit `CARGO_TARGET_DIR` to `/opt/dev-cache`, which can fill `/opt` and crash the linker with bus errors. Always set `CARGO_TARGET_DIR` to a directory on `/home`. The wrapper also leaks three lock-file descriptors into test processes, which the confined-extension tests refuse; run those through a runner that closes descriptors 3–9. Both are defects in the dev-cache project.
+- Per-crate `--all-features` runs each build a separate copy of the workspace, and incremental caches grow past 60 GB per worktree. Use `CARGO_INCREMENTAL=0`, delete stale targets between runs, and keep builds niced.
+- T-CELL needs the running kernel's modules and image. After a kernel package update, reboot before running T-CELL tests.
+- `winpc` keeps a disposable checkout at `%USERPROFILE%\ratatoskr-qa-jODc2PKy`. Launch builds there only through a scheduled task in the logged-on session (`q1218-run.cmd` is the template); from WMI or a plain SSH child, `cl.exe` crashes with 0xc0000142.
+
+## Questions for the owner
+
+1. **Calls: how does a newcomer learn the current call state?** Three designs failed review: a vote with a barrier, a Welcome handoff (`evidence/calls-welcome-handoff`) and a sealed epoch anchor (`feat/w2-calls`). All three let one member's claim stand in for state the whole group verifies. **A (recommended):** two-source confirmation; the committer's handoff must match an anchor from a different holder before the newcomer acts on it. **B:** detect and flag; a lying committer can briefly mislead a newcomer, but never undetectably.
+2. **Policy: how does a newcomer learn the space's authority state, and who may create capabilities?** The vouch mechanism on `feat/w2-policy` failed review with a critical finding: vouched state is installed without signature or rights checks (`.git/review-claude-w2-policy.md`, F1–F9). It shares the calls root cause, so the plan is to reuse whatever anchor question 1 settles; confirm or object. Separately (R6), only a space's creator can create capabilities today. **(a)** the creator's endpoint issues on others' behalf (smallest change, but the creator's endpoint becomes a liveness dependency); **(b)** a delegable issuance token per member; **(c)** per-member issuer keys in the space policy.
+3. **Bridges: how do bridge and notify workers get platform credentials?** No deployable custodian provides them: SC-2 (a Linux system install) is gated off and no SC-1 remote-custodian server ships. **A (recommended):** build SC-2 on a Linux system install as the PRD specifies; it takes several sessions and proving it needs root through a prompt the owner approves. **B:** ship an SC-1 server plus non-creator secret use. **C:** amend the spec so the bridge host seals straight to a remote custodian.
+4. **Bridges: may a space's only approver approve their own bridge attachment?** Today the attacher's own approval does not count, so a space whose only human `approval:sign` holder is the attacher can never attach a bridge. Confirm or relax.
+5. **Review: wait for GPT, or accept substitutes?** Should the Claude-only reviews of the merged lanes stand in for the required GPT review so the work can reach `main`, or should `main` wait until a GPT review is available?
