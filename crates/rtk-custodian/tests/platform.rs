@@ -187,7 +187,19 @@ async fn native_files_use_provider_grammars_over_tls_and_never_return_credential
                     assert!(seen.path.starts_with(&format!("/bot{value}/")));
                     return Reply::Json(200,json!({"ok":true,"result":{"message_id":1}}));
                 }
-                assert_eq!(seen.authorization.as_deref(),Some(format!("{} {value}",if platform=="discord" {"Bot"}else{"Bearer"}).as_str()));
+                if seen.path=="/tenant/oauth2/v2.0/token" {
+                    // The Teams credential is the bot's client secret; only this exchange sees it.
+                    assert_eq!(platform,"teams");
+                    assert!(seen.authorization.is_none());
+                    let form: std::collections::BTreeMap<_,_> = url::form_urlencoded::parse(&seen.body).into_owned().collect();
+                    assert_eq!(form["grant_type"],"client_credentials");
+                    assert_eq!(form["client_id"],"app-1");
+                    assert_eq!(form["client_secret"],value);
+                    assert_eq!(form["scope"],"https://api.botframework.com/.default");
+                    return Reply::Json(200,json!({"token_type":"Bearer","expires_in":3600,"access_token":"minted-access"}));
+                }
+                let bearer = match platform { "discord" => format!("Bot {value}"), "teams" => "Bearer minted-access".into(), _ => format!("Bearer {value}") };
+                assert_eq!(seen.authorization.as_deref(),Some(bearer.as_str()));
                 match seen.path.as_str() {
                     "/api/files.getUploadURLExternal"=>Reply::Json(200,json!({"ok":true,"file_id":"F123","upload_url":format!("{}/upload",origin.lock().unwrap())})),
                     "/api/files.completeUploadExternal"=>Reply::Json(200,json!({"ok":true,"files":[{"id":"F123"}]})),
@@ -199,13 +211,13 @@ async fn native_files_use_provider_grammars_over_tls_and_never_return_credential
                         Reply::Json(200,json!({"ok":true,"ts":"1.2"}))
                     },
                     "/api/chat.delete"=>{assert_eq!(serde_json::from_slice::<serde_json::Value>(&seen.body).unwrap(),json!({"channel":"channel","ts":"1.2"}));Reply::Json(200,json!({"ok":true}))},
-                    "/v3/conversations/channel/attachments"=>Reply::Json(200,json!({"id":"attachment"})),
-                    "/v3/conversations/channel/activities"=>Reply::Json(200,json!({"id":"post"})),
+                    "/teams/v3/conversations/channel/attachments"=>Reply::Json(200,json!({"id":"attachment"})),
+                    "/teams/v3/conversations/channel/activities"=>Reply::Json(200,json!({"id":"post"})),
                     "/api/v10/channels/channel/messages"=>{assert!(seen.body.windows(26).any(|w|w==b"file from a platform human"));Reply::Json(200,json!({"id":"post"}))},
                     "/v2/media"=>Reply::Json(200,json!({"data":{"id":"media","url":"https://media.example/file"}})),
                     "/v2/messages"=>Reply::Json(200,json!({"data":{"id":"post"}})),
                     path if path.starts_with("/repos/owner/repo/contents/")=>Reply::Json(201,json!({"content":{"html_url":"https://github.example/owner/repo/blob/icon@2x.png","sha":"object"}})),
-                    "/repos/owner/repo/issues/channel/comments"=>{let body:serde_json::Value=serde_json::from_slice(&seen.body).unwrap();let body=body["body"].as_str().unwrap();assert!(body.contains("@\u{200b}someone"));assert!(body.contains("https://github.example/owner/repo/blob/icon@2x.png"));assert!(!body.contains("icon@\u{200b}2x.png"));Reply::Json(201,json!({"id":17}))},
+                    "/repos/owner/repo/issues/channel/comments"=>{let body:serde_json::Value=serde_json::from_slice(&seen.body).unwrap();let body=body["body"].as_str().unwrap();assert!(body.contains("@\u{200b}someone"));assert!(body.contains("https://github.example/owner/repo/blob/icon@2x.png"));assert!(!body.contains("icon@\u{200b}2x.png"));assert!(body.ends_with(rtk_custodian::adapter::platform::GITHUB_MARK));Reply::Json(201,json!({"id":17}))},
                     path if path.starts_with("/_matrix/media/v3/upload?")=>Reply::Json(200,json!({"content_uri":"mxc://matrix.example/file"})),
                     path if path.starts_with("/_matrix/client/v3/rooms/channel/send/")=>{assert_eq!(seen.method,"PUT");Reply::Json(200,json!({"event_id":"event"}))},
                     other=>panic!("unexpected provider route {other}"),
@@ -219,13 +231,17 @@ async fn native_files_use_provider_grammars_over_tls_and_never_return_credential
         let c = Custodian::open(config).await.unwrap();
         let profile = Profile {
             platform: platform.into(),
-            account: if platform == "github" {
-                "owner/repo"
-            } else {
-                "sender"
+            account: match platform {
+                "github" => "owner/repo",
+                "teams" => "app-1/teams",
+                _ => "sender",
             }
             .into(),
-            gateway: fake.origin.clone(),
+            gateway: if platform == "teams" {
+                format!("{}/tenant/oauth2/v2.0/token", fake.origin)
+            } else {
+                fake.origin.clone()
+            },
             gateway_pin: fake.pin,
         };
         let request = Request::Post {
@@ -281,6 +297,16 @@ async fn native_files_use_provider_grammars_over_tls_and_never_return_credential
         let (status, _) = output(&answer, value.as_bytes());
         assert!((200..300).contains(&status));
         assert!(!fake.seen().is_empty());
+        if platform == "teams" {
+            // The upload and the post shared one minted token.
+            assert_eq!(
+                fake.seen()
+                    .iter()
+                    .filter(|seen| seen.path.ends_with("/token"))
+                    .count(),
+                1
+            );
+        }
         if platform == "slack" {
             let delete = Request::Delete {
                 target: "channel".into(),
@@ -1099,9 +1125,31 @@ async fn slack_socket_mode_acks_after_receipt_and_discord_gateway_auth_stays_in_
                     &env,
                 ))
                 .await;
-            let (status, body) = output(&answer, token.as_bytes());
+            let (status, mut body) = output(&answer, token.as_bytes());
             assert_eq!(status, 200);
-            let event: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let mut event: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            if platform == "discord" {
+                // The session's position comes before any message, so a quiet session resumes.
+                assert!(event["event"].is_null());
+                assert_eq!(event["cursor"], json!({"session":"session-1","sequence":1}));
+                let next = Request::Socket {
+                    acknowledge: None,
+                    resume: serde_json::from_value(event["cursor"].clone()).unwrap(),
+                };
+                let answer = gate
+                    .call(call(
+                        &creator,
+                        &cell,
+                        &p,
+                        &profile,
+                        &next,
+                        UseEffect::Internal,
+                        &env,
+                    ))
+                    .await;
+                body = output(&answer, token.as_bytes()).1;
+                event = serde_json::from_slice(&body).unwrap();
+            }
             if platform == "slack" {
                 assert_eq!(event["acknowledge"], "env-1");
                 let replay = gate
@@ -1418,9 +1466,19 @@ async fn downloads_are_file_reads_and_cannot_spend_receive_only_authority_on_pos
         let env = Env::new();
         let ca = rtk_testkit::TestCa::new();
         let fake = Fake::start(&ca, move |seen| {
+            if platform == "teams" && seen.path == "/token" {
+                return Reply::Json(
+                    200,
+                    json!({"token_type":"Bearer","expires_in":3600,"access_token":"minted"}),
+                );
+            }
             assert_eq!(seen.method, "GET");
             assert_eq!(seen.path, safe);
-            assert_eq!(seen.authorization.is_some(), platform != "discord");
+            // Discord's files, and those at an SMS provider's media origin, are public links.
+            assert_eq!(
+                seen.authorization.is_some(),
+                !matches!(platform, "discord" | "sms")
+            );
             Reply::Raw(200, vec![], b"downloaded file".to_vec())
         })
         .await;
@@ -1436,7 +1494,11 @@ async fn downloads_are_file_reads_and_cannot_spend_receive_only_authority_on_pos
                 "account"
             }
             .into(),
-            gateway: fake.origin.clone(),
+            gateway: if platform == "teams" {
+                format!("{}/token", fake.origin)
+            } else {
+                fake.origin.clone()
+            },
             gateway_pin: fake.pin,
         };
         let request = Request::Download {
@@ -1516,7 +1578,12 @@ async fn downloads_are_file_reads_and_cannot_spend_receive_only_authority_on_pos
                 output(&answer, credential.as_bytes()).1.as_slice(),
                 b"downloaded file"
             );
-            assert_eq!(fake.seen().len(), 1);
+            let files = fake
+                .seen()
+                .iter()
+                .filter(|seen| seen.path != "/token")
+                .count();
+            assert_eq!(files, 1);
         }
     }
 }
@@ -2703,4 +2770,228 @@ async fn twilio_message_lookup_uses_a_fixed_read_only_resource() {
         .await;
     assert_eq!(output(&answer, b"test-read-credential").0, 200);
     assert_eq!(fake.seen().len(), 1);
+}
+
+/// GitHub signs the raw body with the webhook secret, a handle of its own, and only the verdict
+/// leaves custody. The tag is GitHub's published test vector.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_github_delivery_signature_is_judged_in_custody() {
+    let env = Env::new();
+    let mut config = env.config();
+    config.reviewed_adapters.insert(reviewed("bridge-platform"));
+    let c = Custodian::open(config).await.unwrap();
+    // GitHub's published example, whose secret is a phrase. A phrase is weak enough that the
+    // custodian answers only a few questions about it in its lifetime; a real webhook's secret is
+    // random, and is asked about for as long as the webhook lives.
+    let phrase = b"It's a Secret to Everybody";
+    assert_eq!(
+        data_encoding::HEXLOWER.encode(&rtk_crypto::hmac_sha256(phrase, b"Hello, World!")),
+        "757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17"
+    );
+    let key = data_encoding::HEXLOWER.encode(&random32());
+    let key = key.as_bytes();
+    let profile = Profile {
+        platform: "github".into(),
+        account: "owner/repo".into(),
+        gateway: "https://bridge.example.test/github".into(),
+        gateway_pin: [0; 32],
+    };
+    let signed = |signature: &str, body: &[u8]| Request::VerifyGithub {
+        signature: signature.into(),
+        body: body.to_vec(),
+    };
+    let good = format!(
+        "sha256={}",
+        data_encoding::HEXLOWER.encode(&rtk_crypto::hmac_sha256(key, b"Hello, World!"))
+    );
+    let good = good.as_str();
+    let (creator, cell, p) = install(
+        &c,
+        &env,
+        &profile,
+        executable(),
+        &signed(good, b"Hello, World!"),
+        key,
+    )
+    .await;
+    for (signature, body, valid) in [
+        (good, b"Hello, World!".as_slice(), true),
+        (good, b"Hello, World?".as_slice(), false),
+        (&good[7..], b"Hello, World!".as_slice(), false),
+        (&good[..40], b"Hello, World!".as_slice(), false),
+        ("", b"Hello, World!".as_slice(), false),
+    ] {
+        let answer = c
+            .use_secret(call(
+                &creator,
+                &cell,
+                &p,
+                &profile,
+                &signed(signature, body),
+                UseEffect::Internal,
+                &env,
+            ))
+            .await;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&output(&answer, key).1).unwrap(),
+            json!({"valid":valid}),
+            "{signature}"
+        );
+    }
+}
+
+/// GitHub answers its rate limits with 403 as well as 429. A limited comment was not refused:
+/// the attempt stays unresolved and a later journaled attempt posts it. A permission refusal,
+/// also 403, is final.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_github_rate_limit_is_not_a_refusal() {
+    for limited in [true, false] {
+        let env = Env::new();
+        let ca = rtk_testkit::TestCa::new();
+        let fake = Fake::start(&ca, move |_| {
+            Reply::Raw(
+                403,
+                if limited {
+                    vec![("x-ratelimit-remaining", "0".into())]
+                } else {
+                    vec![("x-ratelimit-remaining", "4999".into())]
+                },
+                b"{}".to_vec(),
+            )
+        })
+        .await;
+        let mut config = env.config();
+        config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+        config.reviewed_adapters.insert(reviewed("bridge-platform"));
+        let c = Custodian::open(config).await.unwrap();
+        let profile = Profile {
+            platform: "github".into(),
+            account: "owner/repo".into(),
+            gateway: fake.origin.clone(),
+            gateway_pin: fake.pin,
+        };
+        let request = Request::Post {
+            target: "7".into(),
+            text: "hello".into(),
+            files: vec![],
+        };
+        let value = b"github-api-credential";
+        let (creator, cell, p) =
+            install(&c, &env, &profile, fake.destination(), &request, value).await;
+        let answer = c
+            .use_secret(call(
+                &creator,
+                &cell,
+                &p,
+                &profile,
+                &request,
+                effect(),
+                &env,
+            ))
+            .await;
+        if limited {
+            assert!(matches!(refusal(&answer), Outcome::OutcomeUnknown { .. }));
+        } else {
+            assert_eq!(output(&answer, value).0, 403);
+        }
+    }
+}
+
+/// A connector that no longer accepts an access token took nothing under it: the next attempt
+/// exchanges the client secret again and posts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_teams_access_token_is_minted_again() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let minted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fake = Fake::start(&ca, {
+        let minted = minted.clone();
+        move |seen| {
+            if seen.path == "/token" {
+                let n = minted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Reply::Json(
+                    200,
+                    json!({"token_type":"Bearer","expires_in":3600,"access_token":format!("access-{n}")}),
+                );
+            }
+            assert_eq!(seen.path, "/teams/v3/conversations/channel/activities");
+            if seen.authorization.as_deref() == Some("Bearer access-1") {
+                Reply::Json(201, json!({"id":"activity"}))
+            } else {
+                Reply::Json(401, json!({}))
+            }
+        }
+    })
+    .await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    config.reviewed_adapters.insert(reviewed("bridge-platform"));
+    let c = Custodian::open(config).await.unwrap();
+    let profile = Profile {
+        platform: "teams".into(),
+        account: "app-1/teams".into(),
+        gateway: format!("{}/token", fake.origin),
+        gateway_pin: fake.pin,
+    };
+    let request = Request::Post {
+        target: "channel".into(),
+        text: "hello".into(),
+        files: vec![],
+    };
+    let value = b"teams-client-credential";
+    let (creator, cell, p) = install(&c, &env, &profile, fake.destination(), &request, value).await;
+    let attempt = || call(&creator, &cell, &p, &profile, &request, effect(), &env);
+    // Nothing was taken under the refused token, so the attempt was not made.
+    assert_eq!(
+        refusal(&c.use_secret(attempt()).await),
+        Outcome::TargetUnavailable
+    );
+    assert_eq!(output(&c.use_secret(attempt()).await, value).0, 201);
+}
+
+/// Discord ends a session it will not resume with op 9 (`false`). The use says so, so the caller
+/// forgets its cursor, and the next use identifies anew instead of asking for the dead session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_discord_session_that_cannot_resume_is_started_again() {
+    use futures::{SinkExt, StreamExt};
+    let gateway = Gateway::start("discord").await;
+    let server = async {
+        let mut ws = gateway.accept(false).await;
+        ws.send(ws_text(json!({"op":10,"d":{"heartbeat_interval":120000}})))
+            .await
+            .unwrap();
+        let resume: serde_json::Value =
+            serde_json::from_slice(&ws.next().await.unwrap().unwrap().into_data()).unwrap();
+        assert_eq!(resume["op"], 6);
+        ws.send(ws_text(json!({"op":9,"d":false}))).await.unwrap();
+        let mut ws = gateway.accept(true).await;
+        ws.send(ws_text(
+            json!({"op":0,"s":1,"t":"READY","d":{"session_id":"session-2"}}),
+        ))
+        .await
+        .unwrap();
+        ws
+    };
+    let uses = async {
+        let dead = Request::Socket {
+            acknowledge: None,
+            resume: Some(rtk_custodian::adapter::platform::Cursor {
+                session: "session-1".into(),
+                sequence: 9,
+            }),
+        };
+        let read = |answer: &UseAnswer| -> serde_json::Value {
+            serde_json::from_slice(&Output::decode(&done(answer)).unwrap().1).unwrap()
+        };
+        let ended = read(&gateway.use_socket(&dead).await);
+        assert_eq!(ended["invalid_session"], true);
+        let fresh = read(&gateway.use_socket(&Gateway::receive()).await);
+        assert_eq!(fresh["cursor"], json!({"session":"session-2","sequence":1}));
+    };
+    // A hang guard only.
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        tokio::join!(server, uses);
+    })
+    .await
+    .expect("the sessions finish");
 }

@@ -60,6 +60,8 @@ pub(super) struct Session {
     delivered: Option<(Cursor, Vec<u8>, Vec<u8>)>,
     /// What the session read and holds for its next use, when its uses keep what they receive.
     held: Option<Held>,
+    /// The gateway ended the session for good; the next use opens another.
+    over: bool,
     tasks: tokio::task::JoinSet<()>,
 }
 impl Session {
@@ -188,6 +190,13 @@ async fn open_discord(
     Ok(interval)
 }
 const NO_EVENT: &[u8] = br#"{"event":null,"acknowledge":null,"cursor":null}"#;
+/// The gateway ended the session for good (Discord op 9, not resumable).
+const INVALID_SESSION: &[u8] =
+    br#"{"event":null,"acknowledge":null,"cursor":null,"invalid_session":true}"#;
+fn json_cursor(cursor: &Option<Cursor>) -> Result<Vec<u8>> {
+    serde_json::to_vec(&json!({"event":null,"acknowledge":null,"cursor":cursor}))
+        .map_err(|_| fixed_error())
+}
 impl Custodian {
     pub(super) async fn platform_socket(
         &self,
@@ -208,7 +217,8 @@ impl Custodian {
             // A session opened for uses that kept nothing, or one a Discord resume rewinds,
             // is replaced; what it held is kept with this use.
             Some(super::Session::Socket(s))
-                if s.held.is_some() != received.keeps()
+                if s.over
+                    || s.held.is_some() != received.keeps()
                     || plan.platform == "discord"
                         && s.delivered.as_ref().is_some_and(|(last, _, _)| {
                             resume.as_ref().is_some_and(|cursor| {
@@ -267,6 +277,10 @@ impl Custodian {
             Ok(None) => return Err(fixed_error()),
             Err(_) => (Vec::new(), NO_EVENT.to_vec()),
         };
+        if body.as_slice() == INVALID_SESSION {
+            session.over = true;
+            return Ok((super::Session::Socket(session), body));
+        }
         if body.as_slice() == NO_EVENT {
             return Ok((super::Session::Socket(session), body));
         }
@@ -394,6 +408,7 @@ impl Custodian {
             pending: None,
             delivered: None,
             held,
+            over: false,
             tasks,
         })
     }
@@ -468,6 +483,13 @@ async fn drive(
                     .await?;
                     continue;
                 }
+                Some(9) if json.get("d") == Some(&Value::Bool(false)) => {
+                    // The session is gone for good: a resume would be refused every time. The
+                    // caller forgets the cursor, and the next session identifies anew.
+                    hold(held, std::mem::take(frame))?;
+                    let _ = events.try_send((Vec::new(), Ok(INVALID_SESSION.to_vec())));
+                    return Ok(());
+                }
                 Some(0) => {
                     let sequence = json
                         .get("s")
@@ -495,15 +517,22 @@ async fn drive(
                     } else {
                         return Err(fixed_error());
                     }
-                    if !matches!(kind, "MESSAGE_CREATE" | "INTERACTION_CREATE") {
+                    if kind == "READY" {
+                        // Handed over before any message, so a session that ends while its
+                        // channel is quiet still resumes and misses nothing said in between.
+                        json_cursor(&state.cursor)?
+                    } else if !matches!(kind, "MESSAGE_CREATE" | "INTERACTION_CREATE") {
                         hold(held, std::mem::take(frame))?;
                         continue;
+                    } else {
+                        serde_json::to_vec(
+                            &json!({"event":json,"acknowledge":null,"cursor":state.cursor}),
+                        )
+                        .map_err(|_| fixed_error())?
                     }
-                    serde_json::to_vec(
-                        &json!({"event":json,"acknowledge":null,"cursor":state.cursor}),
-                    )
-                    .map_err(|_| fixed_error())?
                 }
+                // The gateway asks for a new connection (7), or refuses a resume it may accept
+                // later (9 with `true`): the next session resumes from the committed cursor.
                 _ => return Err(fixed_error()),
             }
         };
