@@ -25,8 +25,11 @@ fn role(space: rtk_types::SpaceId, generation: u64, right: &str) -> RoleWriteReq
         role: "worker".into(),
         if_generation: Generation(generation),
         rights: vec![rtk_policy::Right::new(right).unwrap()],
+        holders: vec![],
         parents: vec![],
         expires: None,
+        reason: format!("{right} for workers"),
+        stop: vec![],
     }
 }
 
@@ -209,10 +212,12 @@ async fn grant_issue_list_and_revoke_refuse_unauthorized_members() {
         Outcome::PolicyDenied,
     );
     let granted = api::completed(a.call::<ops::GrantIssue>(&grant).await);
-    assert_eq!(
-        api::completed(a.call::<ops::GrantList>(&page(f.space)).await).items,
-        vec![granted.clone()]
-    );
+    // The grant counts, and is listed, from its sequenced position on.
+    until(async || {
+        api::completed(a.call::<ops::GrantList>(&page(f.space)).await).items
+            == vec![granted.clone()]
+    })
+    .await;
     let revoke = GrantRevokeRequest {
         space: f.space,
         capability_ref: granted.capability_ref.clone(),
@@ -1456,5 +1461,451 @@ async fn explain_external_key_bindings_and_controller_suspect_ranges_use_retaine
             )
     );
     a.close().await;
+    f.close().await;
+}
+
+/// `call:start` and `call:join` reach another member's effective authority through the local
+/// API alone (PRD §6.14, §12.1–§12.3): a named role confers its rights on its holders, a scoped
+/// grant counts only in its thread and until it is revoked, and an edit that removes the holder
+/// is a tightening that applies at the next check. The role keeps its audited edit record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn call_rights_are_conferred_scoped_and_revoked_through_the_api() {
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
+    let alice = f.members[0].principal();
+    let bob = f.members[1].principal();
+    let thread = f.members[0]
+        .endpoint()
+        .space_info(f.space)
+        .await
+        .unwrap()
+        .main_thread;
+    let ask = |operation: &str, thread: Option<rtk_types::ThreadId>| AuthorityRequest {
+        space: f.space,
+        principal: bob,
+        operation: Some(operation.into()),
+        thread,
+    };
+    let decision = async |api: &api::Api, request: &AuthorityRequest| {
+        api::completed(api.call::<ops::AuthorityGet>(request).await)
+            .decision
+            .unwrap()
+    };
+    let start = decision(&b, &ask("call:start", None)).await;
+    assert!(!start.allowed);
+    assert_eq!(start.outcome, Some(Outcome::PolicyDenied));
+
+    let caller = |generation: u64, holders: Vec<rtk_types::PrincipalId>| RoleWriteRequest {
+        space: f.space,
+        role: "caller".into(),
+        if_generation: Generation(generation),
+        rights: vec![rtk_policy::Right::new("call:start").unwrap()],
+        holders,
+        parents: vec![],
+        expires: None,
+        reason: "bob runs the stand-up calls".into(),
+        stop: vec![],
+    };
+    reported(
+        b.call::<ops::RoleCreate>(&caller(0, vec![bob])).await,
+        Outcome::PolicyDenied,
+    );
+    reported(
+        a.call::<ops::RoleCreate>(&caller(0, vec![bob])).await,
+        Outcome::DurablyQueued,
+    );
+    until(async || decision(&b, &ask("call:start", None)).await.allowed).await;
+    until(async || decision(&a, &ask("call:start", None)).await.allowed).await;
+    let view = api::completed(b.call::<ops::AuthorityGet>(&ask("call:start", None)).await);
+    assert!(
+        view.rights
+            .contains(&rtk_policy::Right::new("call:start").unwrap())
+    );
+    assert_eq!(
+        view.roles,
+        vec![HeldRoleView {
+            role: "caller".into(),
+            version: Generation(1)
+        }]
+    );
+
+    // Alice holds `call:join` through her own role, and grants it to Bob for one thread.
+    reported(
+        a.call::<ops::RoleCreate>(&RoleWriteRequest {
+            role: "host".into(),
+            rights: vec![rtk_policy::Right::new("call:join").unwrap()],
+            holders: vec![alice],
+            reason: "alice hosts".into(),
+            ..caller(0, vec![])
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    let grant = GrantRequest {
+        space: f.space,
+        principal: bob,
+        rights: vec![rtk_policy::Right::new("call:join").unwrap()],
+        expiry: f.members[0]
+            .endpoint()
+            .now()
+            .saturating_add(DurationMs::from_mins(30)),
+        delegable: false,
+        thread: Some(thread),
+        request: None,
+    };
+    let granted = loop {
+        match a.call::<ops::GrantIssue>(&grant).await.reply {
+            Reply::Completed { result } => break result,
+            // Her role takes effect at its sequenced position.
+            _ => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+        }
+    };
+    until(async || decision(&b, &ask("call:join", Some(thread))).await.allowed).await;
+    assert!(!decision(&b, &ask("call:join", None)).await.allowed);
+    let listed = api::completed(b.call::<ops::GrantList>(&page(f.space)).await).items;
+    assert_eq!(listed, vec![granted.clone()]);
+    reported(
+        a.call::<ops::GrantRevoke>(&GrantRevokeRequest {
+            space: f.space,
+            capability_ref: granted.capability_ref,
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    until(async || !decision(&b, &ask("call:join", Some(thread))).await.allowed).await;
+
+    // Removing Bob from the role is a tightening.
+    reported(
+        a.call::<ops::RoleEdit>(&caller(1, vec![])).await,
+        Outcome::DurablyQueued,
+    );
+    until(async || !decision(&b, &ask("call:start", None)).await.allowed).await;
+    let role = api::completed(
+        b.call::<ops::RoleGet>(&RoleRequest {
+            space: f.space,
+            role: "caller".into(),
+        })
+        .await,
+    );
+    assert_eq!(role.version, Generation(2));
+    let edit = role.edit.unwrap().decode().unwrap();
+    assert_eq!(edit.editor, alice);
+    assert_eq!(edit.removed_holders, [bob].into());
+    assert_eq!(edit.reason, "bob runs the stand-up calls");
+    assert_eq!(edit.kind(), rtk_policy::RoleEditKind::Tightening);
+    a.close().await;
+    b.close().await;
+    f.close().await;
+}
+
+/// PRD §23.4 through the local API: a release signer's withdrawal applied at one daemon reaches
+/// the other members of its spaces, and each refuses a space that requires the mechanism with
+/// `capability-withdrawn:<id>`. A statement no release signer of the deployment signed withdraws
+/// nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_signed_withdrawal_is_applied_spread_and_refused_through_the_api() {
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
+    let release = &f
+        .shared_keys
+        .iter()
+        .find(|(name, _)| *name == "daemon-release-signer")
+        .unwrap()
+        .1;
+    let locator: rtk_types::CapabilityId = "locator".parse().unwrap();
+    let withdrawal = |key: &rtk_crypto::SigningKey| CapabilityWithdrawRequest {
+        statement: Rce::new(
+            &rtk_proto::Signed::sign(
+                rtk_policy::CapabilityWithdrawal {
+                    capability: locator.clone(),
+                    withdrawn_at: f.members[0].endpoint().now(),
+                    reason: "found broken".into(),
+                },
+                key,
+            )
+            .unwrap(),
+        )
+        .unwrap(),
+    };
+    let stranger = rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::SeededRng::from_u64(8801),
+        rtk_crypto::KeyClass::ReleaseSigner,
+    );
+    reported(
+        a.call::<ops::CapabilityWithdraw>(&withdrawal(&stranger))
+            .await,
+        Outcome::PolicyDenied,
+    );
+    let applied = api::completed(
+        a.call::<ops::CapabilityWithdraw>(&withdrawal(release))
+            .await,
+    );
+    assert_eq!(applied.capability, locator);
+    assert!(applied.newly_withdrawn);
+    assert!(
+        !api::completed(
+            a.call::<ops::CapabilityWithdraw>(&withdrawal(release))
+                .await
+        )
+        .newly_withdrawn
+    );
+    let requiring: SpaceCreateRequest = serde_json::from_value(serde_json::json!({
+        "name": "requires a withdrawn mechanism",
+        "template": "template.team",
+        "confidentiality": "sealed",
+        "discoverability": "private",
+        "required_capabilities": [locator.clone()],
+        "retention": null,
+        "policy": null,
+        "profile": "standard",
+        "history_policy": "none",
+        "archive_custodians": [],
+        "witnesses": null,
+        "kt_max_staleness": null
+    }))
+    .unwrap();
+    reported(
+        a.call::<ops::SpaceCreate>(&requiring).await,
+        Outcome::CapabilityWithdrawn {
+            id: locator.clone(),
+        },
+    );
+    // Bob's daemon learns it from the space they share.
+    until(async || {
+        matches!(
+            b.call::<ops::SpaceCreate>(&requiring).await.reply,
+            Reply::Reported {
+                outcome: Outcome::CapabilityWithdrawn { .. },
+                ..
+            }
+        )
+    })
+    .await;
+    a.close().await;
+    b.close().await;
+    f.close().await;
+}
+
+/// PRD §12.9 placements through the local API: by default the whole manifest stays at the
+/// endpoint, so the broker sequences a request the recipient then declines; once the recipient
+/// opts that rule into its broker filter, the broker refuses the request before it is sequenced,
+/// the reply names the rule as disclosed to host, and an empty selection removes the subset.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_opted_in_consent_rule_is_enforced_at_the_broker_and_disclosed_to_host() {
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
+    let alice = f.members[0].principal();
+    let bob = f.members[1].principal();
+    let version = f.members[1]
+        .endpoint()
+        .consent_manifest(bob)
+        .await
+        .unwrap()
+        .map_or(0, |signed| signed.statement.version);
+    reported(
+        b.call::<ops::ConsentNarrow>(&ConsentNarrowRequest {
+            base_version: version,
+            changes: vec![ConsentNarrowChange::AddDeny {
+                subject: rtk_proto::ConsentSubject::Principal(alice),
+                action: rtk_proto::ConsentAction::Dispatch,
+                scope: rtk_proto::ConsentScope::Global,
+                bridge: None,
+            }],
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    let rule = f.members[1]
+        .endpoint()
+        .consent_manifest(bob)
+        .await
+        .unwrap()
+        .unwrap()
+        .statement
+        .rules
+        .len()
+        - 1;
+    let thread = f.members[0]
+        .endpoint()
+        .space_info(f.space)
+        .await
+        .unwrap()
+        .main_thread;
+    let mut key = 170u8;
+    let mut request = async || {
+        key += 1;
+        a.call::<ops::RequestSubmit>(&RequestSubmitRequest {
+            independently_reproducible_evidence: false,
+            space: f.space,
+            thread,
+            request: rtk_types::RequestId::from_bytes([key; 16]),
+            operation: "send".into(),
+            args: serde_json::json!({"text": "for bob"}),
+            capability_ref: None,
+            parent_request: None,
+            deadline: f.members[0]
+                .endpoint()
+                .now()
+                .saturating_add(DurationMs::from_mins(5)),
+            wake: rtk_types::WakeLevel::None,
+            targets: vec![bob],
+            idempotency_key: rtk_types::RequestId::from_bytes([key; 16]),
+        })
+        .await
+    };
+    // Endpoint-only placement: the broker knows no rule and sequences the request.
+    api::completed(request().await);
+
+    let filter = |rules: Vec<u32>| BrokerConsentRequest {
+        rules,
+        rate_limit: None,
+    };
+    let published = api::completed(
+        b.call::<ops::ConsentBrokerFilter>(&filter(vec![rule as u32]))
+            .await,
+    );
+    assert_eq!(published.version, 1);
+    let disclosed: Vec<rtk_policy::RuleRef> = published
+        .disclosed_to_host
+        .iter()
+        .map(|rule| rule.decode().unwrap())
+        .collect();
+    assert_eq!(disclosed.len(), 1);
+    assert_eq!(disclosed[0].action, rtk_proto::ConsentAction::Dispatch);
+    reported(request().await, Outcome::DeclinedByRecipientPolicy);
+
+    let removed = api::completed(b.call::<ops::ConsentBrokerFilter>(&filter(vec![])).await);
+    assert_eq!(removed.version, 2);
+    assert!(removed.disclosed_to_host.is_empty());
+    api::completed(request().await);
+    reported(
+        b.call::<ops::ConsentBrokerFilter>(&filter(vec![99])).await,
+        Outcome::Malformed,
+    );
+    a.close().await;
+    b.close().await;
+    f.close().await;
+}
+
+/// PRD §12.9: opting one rule into the broker filter discloses that rule alone. Two of Alice's
+/// rules share a reference (subject, action, scope, bridge): an `ask` rule she opts in and a
+/// `deny` rule she keeps at her endpoint. The broker never learns the deny rule, so it does
+/// not refuse Bob's request at the broker boundary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn opting_in_one_rule_never_discloses_another_with_the_same_reference() {
+    use rtk_proto::{ConsentAction, ConsentDecision, ConsentRule, ConsentScope, ConsentSubject};
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
+    let alice = f.members[0].principal();
+    let bob = f.members[1].principal();
+    let old = f.members[0]
+        .endpoint()
+        .consent_manifest(alice)
+        .await
+        .unwrap()
+        .unwrap()
+        .statement;
+    let rule = |decision| {
+        ConsentRule::new(
+            ConsentSubject::Principal(bob),
+            ConsentAction::Dispatch,
+            decision,
+            None,
+            ConsentScope::Global,
+            None,
+            false,
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    let version = old.version + 1;
+    let replace = controller(
+        &f,
+        rtk_proto::ControllerStatementBody::ConsentReplace(rtk_proto::ConsentManifest {
+            version,
+            base_version: Some(old.version),
+            rules: vec![rule(ConsentDecision::Ask), rule(ConsentDecision::Deny)],
+            ..old
+        }),
+        true,
+    );
+    reported(
+        a.call::<ops::ConsentReplace>(&statement(&replace)).await,
+        Outcome::DurablyQueued,
+    );
+    until(|| async {
+        f.members[0]
+            .endpoint()
+            .consent_manifest(alice)
+            .await
+            .unwrap()
+            .is_some_and(|signed| signed.statement.version == version)
+    })
+    .await;
+    let published = api::completed(
+        a.call::<ops::ConsentBrokerFilter>(&BrokerConsentRequest {
+            rules: vec![0],
+            rate_limit: None,
+        })
+        .await,
+    );
+    assert_eq!(published.disclosed_to_host.len(), 1);
+    let thread = f.members[1]
+        .endpoint()
+        .space_info(f.space)
+        .await
+        .unwrap()
+        .main_thread;
+    // Only the space's creator mints its own request tokens; Bob requests under a grant.
+    let granted = api::completed(
+        a.call::<ops::GrantIssue>(&GrantRequest {
+            space: f.space,
+            principal: bob,
+            rights: vec![rtk_policy::Right::new("send").unwrap()],
+            expiry: f.members[0]
+                .endpoint()
+                .now()
+                .saturating_add(DurationMs::from_mins(10)),
+            delegable: false,
+            thread: None,
+            request: None,
+        })
+        .await,
+    );
+    until(async || {
+        !api::completed(b.call::<ops::GrantList>(&page(f.space)).await)
+            .items
+            .is_empty()
+    })
+    .await;
+    // The broker holds only the opted-in ask rule, so it sequences the request; the deny rule
+    // stays private and is applied at Alice's endpoint.
+    api::completed(
+        b.call::<ops::RequestSubmit>(&RequestSubmitRequest {
+            independently_reproducible_evidence: false,
+            space: f.space,
+            thread,
+            request: rtk_types::RequestId::from_bytes([201; 16]),
+            operation: "send".into(),
+            args: serde_json::json!({"text": "for alice"}),
+            capability_ref: Some(granted.capability_ref.clone()),
+            parent_request: None,
+            deadline: f.members[1]
+                .endpoint()
+                .now()
+                .saturating_add(DurationMs::from_mins(5)),
+            wake: rtk_types::WakeLevel::None,
+            targets: vec![alice],
+            idempotency_key: rtk_types::RequestId::from_bytes([201; 16]),
+        })
+        .await,
+    );
+    a.close().await;
+    b.close().await;
     f.close().await;
 }

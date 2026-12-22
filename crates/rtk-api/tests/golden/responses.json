@@ -73,6 +73,46 @@
     },
     "schema": "cli.json.attachment.read/3"
   },
+  "authority.get": {
+    "operation": "authority.get",
+    "reply": {
+      "result": {
+        "authority_generation": 1,
+        "decision": {
+          "allowed": true,
+          "operation": "call:start",
+          "outcome": null,
+          "thread": null
+        },
+        "grants": [
+          {
+            "authority_generation": 1,
+            "expiry": 5000,
+            "issued_at": 1000,
+            "operation": null,
+            "right": "send",
+            "thread": null
+          }
+        ],
+        "policy_generation": 2,
+        "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "rights": [
+          "call:join",
+          "call:start",
+          "read"
+        ],
+        "roles": [
+          {
+            "role": "caller",
+            "version": 1
+          }
+        ],
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.authority.get/1"
+  },
   "blob.read": {
     "operation": "blob.read",
     "reply": {
@@ -8194,11 +8234,16 @@
         ],
         "role": "reviewer",
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "version": 3
+        "version": 3,
+        "holders": [
+          "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        "authority_generation": 1,
+        "edit": null
       },
       "status": "completed"
     },
-    "schema": "cli.json.role.create/3"
+    "schema": "cli.json.role.create/4"
   },
   "role.edit": {
     "operation": "role.edit",
@@ -8212,11 +8257,16 @@
         ],
         "role": "reviewer",
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "version": 3
+        "version": 3,
+        "holders": [
+          "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        "authority_generation": 1,
+        "edit": null
       },
       "status": "completed"
     },
-    "schema": "cli.json.role.edit/3"
+    "schema": "cli.json.role.edit/4"
   },
   "role.get": {
     "operation": "role.get",
@@ -8230,11 +8280,16 @@
         ],
         "role": "reviewer",
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "version": 3
+        "version": 3,
+        "holders": [
+          "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        "authority_generation": 1,
+        "edit": null
       },
       "status": "completed"
     },
-    "schema": "cli.json.role.get/2"
+    "schema": "cli.json.role.get/3"
   },
   "role.list": {
     "operation": "role.list",
@@ -8250,14 +8305,17 @@
             ],
             "role": "reviewer",
             "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "version": 3
+            "version": 3,
+            "holders": [],
+            "authority_generation": 1,
+            "edit": null
           }
         ],
         "next_cursor": "page-2"
       },
       "status": "completed"
     },
-    "schema": "cli.json.role.list/2"
+    "schema": "cli.json.role.list/3"
   },
   "role.replace-authority": {
     "operation": "role.replace-authority",
@@ -8271,11 +8329,16 @@
         ],
         "role": "reviewer",
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "version": 3
+        "version": 3,
+        "holders": [
+          "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        "authority_generation": 1,
+        "edit": null
       },
       "status": "completed"
     },
-    "schema": "cli.json.role.replace-authority/3"
+    "schema": "cli.json.role.replace-authority/4"
   },
   "run": {
     "operation": "run",

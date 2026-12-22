@@ -444,7 +444,7 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<OutboxId>
     crate::egress::check_send(ctx, compose.space, &compose.payload)?;
     // The space's policy decides who posts what (`announce`: publishers send, members react).
     if let Some(right) = space::post_right(&compose.payload.kind())
-        && !record.policy.holds(ctx.principal()?, right)
+        && !record.policy.holds_at(ctx.principal()?, right, ctx.now)
     {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
@@ -692,6 +692,10 @@ fn admission_carrier(ctx: &Ctx<'_>, space: SpaceId, payload: &Payload) -> Result
             body,
         ))?
         .is_ok()
+    } else if name == crate::authority_admission::VOUCH_CONTROL
+        || name == crate::authority_admission::REQUEST_CONTROL
+    {
+        crate::authority_admission::admission_fact(ctx, space, name, body)?
     } else {
         false
     })
@@ -724,7 +728,7 @@ fn entry_gate(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Result<SendGate> {
         return Ok(SendGate::Refused);
     }
     if let Some(right) = space::post_right(&entry.meta.kind)
-        && !record.policy.holds(ctx.principal()?, right)
+        && !record.policy.holds_at(ctx.principal()?, right, ctx.now)
     {
         return Ok(SendGate::Refused);
     }

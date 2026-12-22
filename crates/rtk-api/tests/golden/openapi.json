@@ -364,6 +364,132 @@
         ],
         "type": "object"
       },
+      "AuthorityDecisionView": {
+        "description": "The effective-authority decision for one operation at a dispatch boundary now: allowed, or\nthe typed denial.",
+        "properties": {
+          "allowed": {
+            "type": "boolean"
+          },
+          "operation": {
+            "type": "string"
+          },
+          "outcome": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "thread": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ThreadId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "operation",
+          "allowed"
+        ],
+        "type": "object"
+      },
+      "AuthorityRequest": {
+        "additionalProperties": false,
+        "description": "Read a member's effective authority in a space now, optionally with the decision for one\nregistry operation, in the space or in one thread of it (§12.1, §12.3).",
+        "properties": {
+          "operation": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "principal": {
+            "$ref": "#/components/schemas/PrincipalId"
+          },
+          "space": {
+            "$ref": "#/components/schemas/SpaceId"
+          },
+          "thread": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ThreadId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "required": [
+          "space",
+          "principal"
+        ],
+        "type": "object"
+      },
+      "AuthorityView": {
+        "description": "A member's effective authority now (§12.1): its rights through member rights and held roles,\nthe role versions and authority generation governing it (§12.2), the scoped grants that count\n(§12.3), and for a named operation the evaluator's decision. Never a capability token.",
+        "properties": {
+          "authority_generation": {
+            "$ref": "#/components/schemas/Generation"
+          },
+          "decision": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AuthorityDecisionView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "grants": {
+            "items": {
+              "$ref": "#/components/schemas/ScopedGrantView"
+            },
+            "type": "array"
+          },
+          "policy_generation": {
+            "$ref": "#/components/schemas/Generation"
+          },
+          "principal": {
+            "$ref": "#/components/schemas/PrincipalId"
+          },
+          "rights": {
+            "items": {
+              "$ref": "#/components/schemas/Right"
+            },
+            "type": "array"
+          },
+          "roles": {
+            "items": {
+              "$ref": "#/components/schemas/HeldRoleView"
+            },
+            "type": "array"
+          },
+          "space": {
+            "$ref": "#/components/schemas/SpaceId"
+          }
+        },
+        "required": [
+          "space",
+          "principal",
+          "policy_generation",
+          "authority_generation",
+          "rights",
+          "roles",
+          "grants"
+        ],
+        "type": "object"
+      },
       "BlobReadRequest": {
         "additionalProperties": false,
         "properties": {
@@ -700,6 +826,95 @@
           "mode",
           "operator",
           "infrastructure"
+        ],
+        "type": "object"
+      },
+      "BrokerConsentRate": {
+        "additionalProperties": false,
+        "description": "A rate limit the broker counts for the opted-in actions.",
+        "properties": {
+          "maximum": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "window": {
+            "$ref": "#/components/schemas/DurationMs"
+          }
+        },
+        "required": [
+          "maximum",
+          "window"
+        ],
+        "type": "object"
+      },
+      "BrokerConsentRequest": {
+        "additionalProperties": false,
+        "description": "Opt chosen rules of the caller's consent manifest into the broker-enforced subset (§12.9),\nreplacing any earlier selection; an empty selection removes it. Rules are named by their\nposition in the current manifest.",
+        "properties": {
+          "rate_limit": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BrokerConsentRate"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "rules": {
+            "items": {
+              "format": "uint32",
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "rules"
+        ],
+        "type": "object"
+      },
+      "BrokerConsentView": {
+        "description": "What the broker now enforces and therefore knows: every listed rule is disclosed to host.",
+        "properties": {
+          "disclosed_to_host": {
+            "description": "Canonical RCE artifacts: RuleRef, each a rule disclosed to host.",
+            "items": {
+              "$ref": "#/components/schemas/Rce"
+            },
+            "type": "array"
+          },
+          "manifest_version": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rate_limit": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BrokerConsentRate"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "version": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "manifest_version",
+          "disclosed_to_host"
         ],
         "type": "object"
       },
@@ -1280,6 +1495,36 @@
         "minLength": 1,
         "pattern": "^[a-z](?:[a-z0-9_/-]|\\.[a-z0-9_/-])*\\.?[a-z0-9]$|^[a-z]$",
         "type": "string"
+      },
+      "CapabilityWithdrawRequest": {
+        "additionalProperties": false,
+        "description": "Apply a release signer's signed withdrawal of a broken mechanism (§23.4).",
+        "properties": {
+          "statement": {
+            "$ref": "#/components/schemas/Rce",
+            "description": "Canonical RCE artifact: Signed<CapabilityWithdrawal>. The release signer's signature is verified by the executor."
+          }
+        },
+        "required": [
+          "statement"
+        ],
+        "type": "object"
+      },
+      "CapabilityWithdrawView": {
+        "description": "The mechanism a withdrawal names, and whether it was not withdrawn here before. Either way it\nis refused from now on, with `capability-withdrawn:<id>`.",
+        "properties": {
+          "capability": {
+            "$ref": "#/components/schemas/CapabilityId"
+          },
+          "newly_withdrawn": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "capability",
+          "newly_withdrawn"
+        ],
+        "type": "object"
       },
       "CardResult": {
         "description": "Published card, using the canonical wire record.",
@@ -5040,6 +5285,22 @@
           }
         ]
       },
+      "HeldRoleView": {
+        "description": "A named role a member holds and the version in force.",
+        "properties": {
+          "role": {
+            "type": "string"
+          },
+          "version": {
+            "$ref": "#/components/schemas/Generation"
+          }
+        },
+        "required": [
+          "role",
+          "version"
+        ],
+        "type": "object"
+      },
       "HistoryPolicy": {
         "enum": [
           "none",
@@ -8635,6 +8896,79 @@
           }
         ]
       },
+      "Reply_AuthorityView": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/AuthorityView"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/AuthorityView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "Reply_BlobStatus": {
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
@@ -8752,6 +9086,79 @@
                 "anyOf": [
                   {
                     "$ref": "#/components/schemas/BridgeView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Reply_BrokerConsentView": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/BrokerConsentView"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/BrokerConsentView"
                   },
                   {
                     "type": "null"
@@ -9044,6 +9451,79 @@
                 "anyOf": [
                   {
                     "$ref": "#/components/schemas/CallView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Reply_CapabilityWithdrawView": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/CapabilityWithdrawView"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/CapabilityWithdrawView"
                   },
                   {
                     "type": "null"
@@ -14330,6 +14810,26 @@
         ],
         "type": "object"
       },
+      "Response_AuthorityView": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_AuthorityView"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
       "Response_BlobStatus": {
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
@@ -14358,6 +14858,26 @@
           },
           "reply": {
             "$ref": "#/components/schemas/Reply_BridgeView"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
+      "Response_BrokerConsentView": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_BrokerConsentView"
           },
           "schema": {
             "$ref": "#/components/schemas/CapabilityId"
@@ -14438,6 +14958,26 @@
           },
           "reply": {
             "$ref": "#/components/schemas/Reply_CallView"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
+      "Response_CapabilityWithdrawView": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_CapabilityWithdrawView"
           },
           "schema": {
             "$ref": "#/components/schemas/CapabilityId"
@@ -16076,8 +16616,28 @@
         "type": "object"
       },
       "RoleView": {
-        "description": "Effective role document and version.",
+        "description": "Effective role document and version, with who holds it, the audited edit record and the\nauthority generation of that version.",
         "properties": {
+          "authority_generation": {
+            "$ref": "#/components/schemas/Generation"
+          },
+          "edit": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Rce"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Canonical RCE artifact: RoleEditRecord, the editor, diff and reason of this version. Absent for a version written before audited edits."
+          },
+          "holders": {
+            "items": {
+              "$ref": "#/components/schemas/PrincipalId"
+            },
+            "type": "array"
+          },
           "parents": {
             "items": {
               "type": "string"
@@ -16105,13 +16665,15 @@
           "role",
           "version",
           "rights",
-          "parents"
+          "parents",
+          "holders",
+          "authority_generation"
         ],
         "type": "object"
       },
       "RoleWriteRequest": {
         "additionalProperties": false,
-        "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.",
+        "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.\nThe write names the role's complete next state: its rights, the members that hold it, and\nthe mandatory reason recorded with the editor and the diff (§12.2). A replacement-authority\nwrite may name in-flight requests to stop at their next safe point; every other in-flight\nrequest continues under its original limits.",
         "properties": {
           "expires": {
             "anyOf": [
@@ -16123,6 +16685,12 @@
               }
             ]
           },
+          "holders": {
+            "items": {
+              "$ref": "#/components/schemas/PrincipalId"
+            },
+            "type": "array"
+          },
           "if_generation": {
             "$ref": "#/components/schemas/Generation"
           },
@@ -16131,6 +16699,9 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "reason": {
+            "type": "string"
           },
           "rights": {
             "items": {
@@ -16143,6 +16714,13 @@
           },
           "space": {
             "$ref": "#/components/schemas/SpaceId"
+          },
+          "stop": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/RequestId"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -16150,7 +16728,9 @@
           "role",
           "if_generation",
           "rights",
-          "parents"
+          "holders",
+          "parents",
+          "reason"
         ],
         "type": "object"
       },
@@ -16319,6 +16899,46 @@
           "scenario",
           "seed",
           "passed"
+        ],
+        "type": "object"
+      },
+      "ScopedGrantView": {
+        "description": "One scoped grant that counts for a member now; its credential is never shown here.",
+        "properties": {
+          "authority_generation": {
+            "$ref": "#/components/schemas/Generation"
+          },
+          "expiry": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "issued_at": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "operation": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "right": {
+            "$ref": "#/components/schemas/Right"
+          },
+          "thread": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ThreadId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "right",
+          "issued_at",
+          "expiry",
+          "authority_generation"
         ],
         "type": "object"
       },
@@ -20093,6 +20713,150 @@
         "x-rtk-peer-credentials-required": true
       }
     },
+    "/v1/operations/authority.get": {
+      "post": {
+        "operationId": "authority.get",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AuthorityRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_AuthorityView"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "authority.get"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.authority.get/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Read a member's effective authority, the role versions and authority generation governing it, and the decision for a named operation.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.authority.get/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "capability-absent",
+          "capability-withdrawn",
+          "failed",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "not-visible",
+          "offline-stale",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "quote-hidden",
+          "target-mismatch",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "unknown",
+          "unsupported-for-reach-class",
+          "unsupported-requirement"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
     "/v1/operations/blob.read": {
       "post": {
         "operationId": "blob.read",
@@ -23726,6 +24490,158 @@
         "x-rtk-peer-credentials-required": true
       }
     },
+    "/v1/operations/capability.withdraw": {
+      "post": {
+        "operationId": "capability.withdraw",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CapabilityWithdrawRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_CapabilityWithdrawView"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "capability.withdraw"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.capability.withdraw/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Apply a release signer's signed withdrawal of a broken mechanism; the endpoint refuses the mechanism from then on and passes the withdrawal to its spaces.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.capability.withdraw/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "broker-record-regressed",
+          "capability-absent",
+          "capability-withdrawn",
+          "cas-conflict",
+          "ceremony-required",
+          "declined-by-recipient-policy",
+          "device-duplicate",
+          "failed",
+          "fenced",
+          "handle-retired",
+          "handle-unavailable",
+          "journal-unavailable",
+          "leave-pending",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "prohibited-combination",
+          "separation-required",
+          "signature-invalid",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "unsupported-for-reach-class",
+          "unsupported-requirement"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
     "/v1/operations/checkpoint": {
       "post": {
         "operationId": "checkpoint",
@@ -25159,6 +26075,158 @@
           "declined-by-recipient-policy",
           "device-duplicate",
           "durably-queued",
+          "failed",
+          "fenced",
+          "handle-retired",
+          "handle-unavailable",
+          "journal-unavailable",
+          "leave-pending",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "prohibited-combination",
+          "separation-required",
+          "signature-invalid",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "unsupported-for-reach-class",
+          "unsupported-requirement"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
+    "/v1/operations/consent.broker-filter": {
+      "post": {
+        "operationId": "consent.broker-filter",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BrokerConsentRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_BrokerConsentView"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "consent.broker-filter"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.consent.broker-filter/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Opt chosen manifest rules into the broker-enforced subset, each disclosed to host; an empty selection removes it.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.consent.broker-filter/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "broker-record-regressed",
+          "capability-absent",
+          "capability-withdrawn",
+          "cas-conflict",
+          "ceremony-required",
+          "declined-by-recipient-policy",
+          "device-duplicate",
           "failed",
           "fenced",
           "handle-retired",
@@ -42247,7 +43315,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.role.create/3"
+                          "const": "cli.json.role.create/4"
                         }
                       }
                     }
@@ -42270,9 +43338,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Create a sequenced role document.",
+        "summary": "Create a sequenced role document naming its rights, holders and reason.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.role.create/3",
+        "x-rtk-json-capability": "cli.json.role.create/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -42400,7 +43468,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.role.edit/3"
+                          "const": "cli.json.role.edit/4"
                         }
                       }
                     }
@@ -42423,9 +43491,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Replace a role at the expected generation.",
+        "summary": "Replace a role at the expected generation; a tightening reaches outstanding grants at their next boundary.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.role.edit/3",
+        "x-rtk-json-capability": "cli.json.role.edit/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -42553,7 +43621,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.role.get/2"
+                          "const": "cli.json.role.get/3"
                         }
                       }
                     }
@@ -42576,9 +43644,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Read a role and version.",
+        "summary": "Read a role, its version and holders.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.role.get/2",
+        "x-rtk-json-capability": "cli.json.role.get/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -42697,7 +43765,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.role.list/2"
+                          "const": "cli.json.role.list/3"
                         }
                       }
                     }
@@ -42722,7 +43790,7 @@
         },
         "summary": "List visible role documents.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.role.list/2",
+        "x-rtk-json-capability": "cli.json.role.list/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -42841,7 +43909,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.role.replace-authority/3"
+                          "const": "cli.json.role.replace-authority/4"
                         }
                       }
                     }
@@ -42864,9 +43932,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Replace effective authority under governance checks.",
+        "summary": "Issue replacement authority under a new authority generation; in-flight requests continue unless named to stop.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.role.replace-authority/3",
+        "x-rtk-json-capability": "cli.json.role.replace-authority/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",

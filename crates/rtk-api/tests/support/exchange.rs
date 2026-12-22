@@ -135,6 +135,13 @@ pub fn exchange(
         Request::GrantIssue(args) => Box::pin(unary::<ops::GrantIssue>(client, args)),
         Request::GrantRevoke(args) => Box::pin(unary::<ops::GrantRevoke>(client, args)),
         Request::GrantList(args) => Box::pin(unary::<ops::GrantList>(client, args)),
+        Request::AuthorityGet(args) => Box::pin(unary::<ops::AuthorityGet>(client, args)),
+        Request::ConsentBrokerFilter(args) => {
+            Box::pin(unary::<ops::ConsentBrokerFilter>(client, args))
+        }
+        Request::CapabilityWithdraw(args) => {
+            Box::pin(unary::<ops::CapabilityWithdraw>(client, args))
+        }
         Request::ConsentList(args) => Box::pin(unary::<ops::ConsentList>(client, args)),
         Request::ConsentNarrow(args) => Box::pin(unary::<ops::ConsentNarrow>(client, args)),
         Request::ConsentLoosen(args) => Box::pin(unary::<ops::ConsentLoosen>(client, args)),

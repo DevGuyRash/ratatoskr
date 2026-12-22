@@ -608,10 +608,62 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(void(error)?));
                 }
             }
-            crate::governance::GRANT_REVOKE_CONTROL if !history_only => {
+            crate::governance::ROLE_EDIT_CONTROL if !history_only => {
+                if let Err(error) = crate::governance::apply_role_edit(
+                    ctx,
+                    record,
+                    sender,
+                    (annotation.statement.seq, annotation.statement.delivered_at),
+                    bytes,
+                ) {
+                    return Ok(Some(void(error)?));
+                }
+            }
+            crate::governance::GRANT_CONTROL if !history_only => {
+                if let Err(error) = crate::governance::apply_grant_issuance(
+                    ctx,
+                    record,
+                    sender,
+                    annotation.statement.delivered_at,
+                    bytes,
+                ) {
+                    return Ok(Some(void(error)?));
+                }
+            }
+            // Vouches and requests are counted by the same rule at every receiver, whichever
+            // way they arrived, so every member agrees when an admission is established.
+            crate::authority_admission::VOUCH_CONTROL => {
                 if let Err(error) =
-                    crate::governance::apply_grant_revocation(ctx, record, sender, bytes)
+                    crate::authority_admission::apply_vouch(ctx, record, sender, bytes)
                 {
+                    return Ok(Some(void(error)?));
+                }
+            }
+            crate::authority_admission::REQUEST_CONTROL => {
+                if let Err(error) = crate::authority_admission::apply_request(
+                    ctx,
+                    record,
+                    header.statement.sender_device,
+                    bytes,
+                ) {
+                    return Ok(Some(void(error)?));
+                }
+            }
+            // A withdrawal's authority is its release signature and it only ever refuses more,
+            // so one read from history applies as a live one does (§23.4).
+            crate::withdrawal::CONTROL => {
+                if let Err(error) = crate::withdrawal::receive(ctx, bytes) {
+                    return Ok(Some(void(error)?));
+                }
+            }
+            crate::governance::GRANT_REVOKE_CONTROL if !history_only => {
+                if let Err(error) = crate::governance::apply_grant_revocation(
+                    ctx,
+                    record,
+                    sender,
+                    annotation.statement.delivered_at,
+                    bytes,
+                ) {
                     return Ok(Some(void(error)?));
                 }
             }

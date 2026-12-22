@@ -117,6 +117,10 @@ pub fn responses() -> BTreeMap<String, Value> {
     }
     let module = data_encoding::BASE64.encode(&[7; 32]);
     let instance = rtk_types::RegistrationId::from_bytes([0; 16]);
+    let spec = rtk_api::operation("consent.broker-filter").unwrap();
+    rows.insert("consent.broker-filter".into(), json!({"operation":spec.id,"schema":spec.schema_id(),"reply":{"status":"completed","result":{"version":2,"manifest_version":3,"disclosed_to_host":[],"rate_limit":{"maximum":10,"window":60000}}}}));
+    let spec = rtk_api::operation("capability.withdraw").unwrap();
+    rows.insert("capability.withdraw".into(), json!({"operation":spec.id,"schema":spec.schema_id(),"reply":{"status":"completed","result":{"capability":"secret.adapter.jwt","newly_withdrawn":true}}}));
     for (name, result) in [
         ("ext.authorize", json!({"generation":1,"seq":7})),
         (
@@ -191,6 +195,22 @@ pub fn requests() -> BTreeMap<String, Value> {
     }
     requests.get_mut("grant.revoke").unwrap()["capability_ref"] =
         json!(Rce::new(&rtk_proto::CapabilityRef(vec![1, 2, 3])).unwrap());
+    requests.insert(
+        "consent.broker-filter".into(),
+        json!({"rules": [0], "rate_limit": null}),
+    );
+    requests.insert(
+        "capability.withdraw".into(),
+        json!({"statement": Rce::new(&rtk_proto::Signed {
+            statement: rtk_policy::CapabilityWithdrawal {
+                capability: "secret.adapter.jwt".parse().unwrap(),
+                withdrawn_at: rtk_types::Timestamp::from_millis(1000),
+                reason: "reflects its key".into(),
+            },
+            signature: rtk_crypto::Signature::from_bytes(&[0; 64]),
+        })
+        .unwrap()}),
+    );
     requests.get_mut("locator.resolve").unwrap()["locator"] = json!(
         Rce::new(&rtk_proto::Locator {
             key_id: rtk_proto::LocatorKeyId([1; 16]),

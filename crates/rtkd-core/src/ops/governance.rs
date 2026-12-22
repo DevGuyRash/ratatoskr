@@ -235,7 +235,7 @@ pub(super) async fn dispatch(
                     .await
                     .map_err(domain)?
                 {
-                    roles.push(role_view(role));
+                    roles.push(role_view(role)?);
                 }
             }
             crate::api::completed(operation, super::thread::page(roles, &input)?)
@@ -246,7 +246,45 @@ pub(super) async fn dispatch(
                 .role_record(input.space, input.role)
                 .await
                 .map_err(domain)?;
-            crate::api::completed(operation, role_view(role))
+            crate::api::completed(operation, role_view(role)?)
+        }
+        (OperationId::AuthorityGet, Request::AuthorityGet(input)) => {
+            let thread = input.thread;
+            let view = endpoint
+                .endpoint()
+                .authority(
+                    input.space,
+                    input.principal,
+                    input
+                        .operation
+                        .map(|operation| rtk_sdk::AuthorityAction { operation, thread }),
+                )
+                .await
+                .map_err(domain)?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::AuthorityView {
+                    space: input.space,
+                    principal: input.principal,
+                    policy_generation: view.generation,
+                    authority_generation: view.authority_generation,
+                    rights: view.rights.into_iter().collect(),
+                    roles: view
+                        .roles
+                        .into_iter()
+                        .map(|(role, version)| rtk_api::dto::HeldRoleView { role, version })
+                        .collect(),
+                    grants: view.grants.into_iter().map(grant_view).collect(),
+                    decision: view.decision.map(|(operation, outcome)| {
+                        rtk_api::dto::AuthorityDecisionView {
+                            operation,
+                            thread,
+                            allowed: outcome.is_none(),
+                            outcome,
+                        }
+                    }),
+                },
+            )
         }
         (OperationId::GrantIssue, Request::GrantIssue(input)) => {
             let holder = if input.principal == endpoint.principal() {
@@ -456,13 +494,37 @@ pub(super) async fn dispatch(
     }
 }
 
-fn role_view(role: rtk_sdk::RoleRecord) -> rtk_api::dto::RoleView {
-    rtk_api::dto::RoleView {
+fn role_view(role: rtk_sdk::RoleRecord) -> Result<rtk_api::dto::RoleView> {
+    Ok(rtk_api::dto::RoleView {
         space: role.space,
         role: role.role,
         version: role.version,
         rights: role.rights.into_iter().collect(),
         parents: role.parents,
+        holders: role.holders.into_iter().collect(),
+        edit: role
+            .edit
+            .map(|edit| rtk_api::dto::Rce::new(&edit))
+            .transpose()
+            .map_err(|_| Error::malformed("role edit record"))?,
+        authority_generation: role.authority_generation,
+    })
+}
+
+fn grant_view(grant: rtk_policy::ScopedGrant) -> rtk_api::dto::ScopedGrantView {
+    let (thread, operation) = match grant.target {
+        rtk_policy::GrantTarget::Space(_) => (None, None),
+        rtk_policy::GrantTarget::Thread(_, thread) => (Some(thread), None),
+        rtk_policy::GrantTarget::Operation { op, .. } => (None, Some(op)),
+        rtk_policy::GrantTarget::OperationThread { thread, op, .. } => (Some(thread), Some(op)),
+    };
+    rtk_api::dto::ScopedGrantView {
+        right: grant.right,
+        thread,
+        operation,
+        issued_at: grant.issued_at,
+        expiry: grant.expiry,
+        authority_generation: grant.authority_generation,
     }
 }
 
@@ -476,11 +538,16 @@ async fn role_write(
         .endpoint()
         .write_role(
             input.space,
-            input.role.clone(),
-            input.if_generation,
-            input.rights.iter().cloned().collect(),
-            input.parents,
-            input.expires,
+            rtk_sdk::RoleWrite {
+                role: input.role,
+                expected: input.if_generation,
+                rights: input.rights.into_iter().collect(),
+                holders: input.holders.into_iter().collect(),
+                parents: input.parents,
+                expires: input.expires,
+                reason: input.reason,
+                stop: input.stop.into_iter().collect(),
+            },
             mutation,
         )
         .await
@@ -715,4 +782,50 @@ async fn join_approve(
         .await
         .map_err(domain)?;
     crate::api::reported(OperationId::JoinApprove, Outcome::DurablyQueued, None, None)
+}
+
+/// Publish the caller's broker-enforced consent subset (§12.9): the chosen manifest rules, each
+/// disclosed to host, journaled by the broker.
+pub async fn broker_consent(
+    operation: OperationId,
+    request: Request,
+    context: Arc<DispatchContext>,
+) -> Result<Value> {
+    let Request::ConsentBrokerFilter(input) = request else {
+        return Err(Error::malformed("consent operation mismatch"));
+    };
+    let endpoint = context.endpoint()?;
+    let client = endpoint.sequencer().await?;
+    let disclosure = endpoint
+        .endpoint()
+        .publish_broker_consent(
+            &client,
+            input
+                .rules
+                .iter()
+                .map(|rule| usize::try_from(*rule).map_err(|_| Error::malformed("rule")))
+                .collect::<Result<_>>()?,
+            input.rate_limit.map(|rate| (rate.maximum, rate.window)),
+        )
+        .await
+        .map_err(domain)?;
+    context
+        .changes
+        .send_modify(|value| *value = value.wrapping_add(1));
+    crate::api::completed(
+        operation,
+        rtk_api::dto::BrokerConsentView {
+            version: disclosure.version,
+            manifest_version: disclosure.manifest_version,
+            disclosed_to_host: disclosure
+                .rules
+                .iter()
+                .map(rtk_api::dto::Rce::new)
+                .collect::<std::result::Result<_, _>>()
+                .map_err(|_| Error::malformed("disclosed rule"))?,
+            rate_limit: disclosure
+                .rate_limit
+                .map(|(maximum, window)| rtk_api::dto::BrokerConsentRate { maximum, window }),
+        },
+    )
 }

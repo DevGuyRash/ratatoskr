@@ -339,21 +339,8 @@ fn mint_own_capability(
     let record = crate::space::load(ctx.tx, space)?;
     let principal = ctx.principal()?;
     if record.policy.creator != principal {
-        for (_, grant) in ctx
-            .tx
-            .scan::<crate::governance::GrantRecord>(crate::store::kind::GRANT, space.as_bytes())?
-        {
-            if grant.principal == principal
-                && !grant.revoked
-                && grant.expiry > ctx.now
-                && required
-                    .iter()
-                    .all(|right| grant.rights.iter().any(|held| held.covers(right)))
-            {
-                return Ok(grant.capability);
-            }
-        }
-        return Err(Outcome::PolicyDenied.into());
+        return crate::governance::held_capability(ctx, &record, principal, &required)?
+            .ok_or_else(|| Outcome::PolicyDenied.into());
     }
     if !required
         .iter()

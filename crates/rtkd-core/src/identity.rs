@@ -105,6 +105,13 @@ pub async fn maintain_with(
 ) -> Result<Option<KtPublished>> {
     let published = publish_with(endpoint, client, authority).await;
     let _ = endpoint.finish_device_rotation(client).await;
+    // A space whose members have not yet agreed on its authority state for this device is asked
+    // again, so a withheld or lost vouch does not hold the device there (§12.2).
+    if let Ok(spaces) = endpoint.unestablished_spaces().await {
+        for space in spaces {
+            let _ = endpoint.request_authority_state(space).await;
+        }
+    }
     published
 }
 

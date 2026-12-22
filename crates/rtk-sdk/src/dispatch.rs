@@ -472,6 +472,11 @@ pub(crate) fn revalidate_execution(
     if !crate::coordination::wait_gate(ctx, message)? {
         return Ok(Err(Outcome::DependencyMissing));
     }
+    // An action is never taken on an authority state the space's members have not agreed on
+    // (§12.1, §12.2): until they have, the input is not here yet.
+    if !crate::authority_admission::established(ctx, record.space)? {
+        return Ok(Err(Outcome::PolicyInputStale));
+    }
     revalidate_at(ctx, record, message, true)
 }
 fn revalidate_at(

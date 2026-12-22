@@ -1,0 +1,918 @@
+//! Role edits and scoped grants change real authority (PRD §12.1–§12.3): a named role confers its
+//! rights on the members that hold it at every member, a tightening reaches every outstanding
+//! grant and in-flight action at its next boundary, a loosening reaches only what is issued after
+//! it, and replacement authority advances a generation that old tokens and grants cannot use
+//! while in-flight requests continue unless the operator stopped them.
+
+mod common;
+
+use std::collections::BTreeSet;
+
+use common::{CHARGE_E2, Member, Pki, WAIT, eventually, introduce, join};
+use rtk_policy::{Right, RoleEditKind, SpaceTemplate};
+use rtk_proto::{Audience, CapabilityRef, PrincipalKind};
+use rtk_sdk::{
+    AuthorityAction, BrokerClient, Compose, RequestSpec, RoleMutation, RoleWrite, SdkError,
+    SpaceKind,
+};
+use rtk_types::{
+    DurationMs, Generation, HasOutcome, MessageRef, Outcome, PrincipalId, RequestId, SpaceId,
+    ThreadId, WakeLevel,
+};
+
+struct Team {
+    pki: Pki,
+    alice: Member,
+    bob: Member,
+    a: BrokerClient,
+    b: BrokerClient,
+    space: SpaceId,
+    thread: ThreadId,
+    _broker: common::SqliteBroker,
+}
+
+async fn team(seed: u64) -> Team {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, seed, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, seed + 1, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(&pki, &alice, &a, &bob, space).await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    Team {
+        pki,
+        alice,
+        bob,
+        a,
+        b,
+        space,
+        thread,
+        _broker: broker,
+    }
+}
+
+fn rights(names: &[&str]) -> BTreeSet<Right> {
+    names
+        .iter()
+        .map(|name| Right::new(*name).unwrap())
+        .collect()
+}
+
+fn write(role: &str, expected: u64, names: &[&str], holders: &[PrincipalId]) -> RoleWrite {
+    RoleWrite {
+        role: role.into(),
+        expected: Generation(expected),
+        rights: rights(names),
+        holders: holders.iter().copied().collect(),
+        parents: Vec::new(),
+        expires: None,
+        reason: format!("{role} at version {}", expected + 1),
+        stop: BTreeSet::new(),
+    }
+}
+
+impl Team {
+    /// Sequence a role write from Alice and wait until both members applied it.
+    async fn role(&self, mutation: RoleMutation, write: RoleWrite) {
+        let role = write.role.clone();
+        let version = Generation(write.expected.0 + 1);
+        let id = self
+            .alice
+            .endpoint
+            .write_role(self.space, write, mutation)
+            .await
+            .unwrap();
+        self.a.wait_accepted(id, WAIT).await.unwrap();
+        for member in [&self.alice, &self.bob] {
+            eventually(&member.endpoint, || async {
+                member
+                    .endpoint
+                    .role_record(self.space, role.clone())
+                    .await
+                    .is_ok_and(|record| record.version == version)
+            })
+            .await;
+        }
+    }
+
+    /// The effective-authority decision for `principal` at `member`'s endpoint.
+    async fn decision(
+        &self,
+        member: &Member,
+        principal: PrincipalId,
+        operation: &str,
+        thread: Option<ThreadId>,
+    ) -> Option<Outcome> {
+        member
+            .endpoint
+            .authority(
+                self.space,
+                principal,
+                Some(AuthorityAction {
+                    operation: operation.into(),
+                    thread,
+                }),
+            )
+            .await
+            .unwrap()
+            .decision
+            .unwrap()
+            .1
+    }
+
+    /// Wait until Bob's endpoint reaches `expected` for Bob's `operation`.
+    async fn bob_reaches(
+        &self,
+        operation: &str,
+        thread: Option<ThreadId>,
+        expected: Option<Outcome>,
+    ) {
+        eventually(&self.bob.endpoint, || async {
+            self.decision(&self.bob, self.bob.principal, operation, thread)
+                .await
+                == expected
+        })
+        .await;
+    }
+
+    async fn grant(
+        &self,
+        names: &[&str],
+        thread: Option<ThreadId>,
+    ) -> Result<CapabilityRef, SdkError> {
+        self.alice
+            .endpoint
+            .issue_grant(
+                self.space,
+                self.bob.principal,
+                self.bob.endpoint.device_key(),
+                rights(names),
+                self.alice
+                    .endpoint
+                    .now()
+                    .saturating_add(DurationMs::from_mins(30)),
+                thread,
+                None,
+            )
+            .await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_role_confers_its_rights_on_its_holders_until_a_tightening_removes_them() {
+    let t = team(9701).await;
+    let denied = Some(Outcome::PolicyDenied);
+    assert_eq!(
+        t.decision(&t.bob, t.bob.principal, "call:start", None)
+            .await,
+        denied,
+        "no template confers call rights"
+    );
+    t.role(
+        RoleMutation::Create,
+        write(
+            "caller",
+            0,
+            &["call:start", "call:join"],
+            &[t.bob.principal],
+        ),
+    )
+    .await;
+    // Every member derives the same rights from the sequenced version.
+    for member in [&t.alice, &t.bob] {
+        let view = member
+            .endpoint
+            .authority(t.space, t.bob.principal, None)
+            .await
+            .unwrap();
+        assert!(
+            view.rights
+                .is_superset(&rights(&["call:start", "call:join", "send"]))
+        );
+        assert_eq!(view.roles, vec![("caller".to_owned(), Generation(1))]);
+        assert_eq!(
+            t.decision(member, t.bob.principal, "call:start", None)
+                .await,
+            None
+        );
+        assert_eq!(
+            t.decision(member, t.alice.principal, "call:start", None)
+                .await,
+            denied,
+            "a role confers nothing on a member that does not hold it"
+        );
+    }
+    let created = t
+        .bob
+        .endpoint
+        .role_record(t.space, "caller".into())
+        .await
+        .unwrap();
+    let audit = created.edit.unwrap();
+    assert_eq!(audit.editor, t.alice.principal);
+    assert_eq!(audit.reason, "caller at version 1");
+    assert_eq!(audit.added_holders, BTreeSet::from([t.bob.principal]));
+    assert_eq!(audit.added_rights, rights(&["call:start", "call:join"]));
+    assert_eq!(audit.kind(), RoleEditKind::Loosening);
+
+    // Removing a right is a tightening: it applies at Bob's next check.
+    t.role(
+        RoleMutation::Edit,
+        write("caller", 1, &["call:join"], &[t.bob.principal]),
+    )
+    .await;
+    assert_eq!(
+        t.decision(&t.bob, t.bob.principal, "call:start", None)
+            .await,
+        denied
+    );
+    assert_eq!(
+        t.decision(&t.bob, t.bob.principal, "call:join", None).await,
+        None
+    );
+    let audit = t
+        .alice
+        .endpoint
+        .role_record(t.space, "caller".into())
+        .await
+        .unwrap()
+        .edit
+        .unwrap();
+    assert_eq!(audit.removed_rights, rights(&["call:start"]));
+    assert_eq!(audit.kind(), RoleEditKind::Tightening);
+
+    // Removing the holder is a tightening as well.
+    t.role(RoleMutation::Edit, write("caller", 2, &["call:join"], &[]))
+        .await;
+    assert_eq!(
+        t.decision(&t.bob, t.bob.principal, "call:join", None).await,
+        denied
+    );
+
+    // An edit needs its reason, and a member without `role:edit` cannot write one.
+    let mut unexplained = write("caller", 3, &["call:join"], &[t.bob.principal]);
+    unexplained.reason = " ".into();
+    assert_eq!(
+        t.alice
+            .endpoint
+            .write_role(t.space, unexplained, RoleMutation::Edit)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::Malformed
+    );
+    assert_eq!(
+        t.bob
+            .endpoint
+            .write_role(
+                t.space,
+                write("caller", 3, &["call:join"], &[t.bob.principal]),
+                RoleMutation::Edit
+            )
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    t.a.close().await;
+    t.b.close().await;
+}
+
+/// A signed role version from a member without `role:create` reaches the sequencer but every
+/// member refuses it, so it confers nothing anywhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unauthorized_role_version_is_refused_at_every_member() {
+    use rtk_crypto::KeyStore;
+    let t = team(9711).await;
+    let forged = rtk_proto::Signed::sign(
+        rtk_sdk::RoleEdit {
+            space: t.space,
+            editor: t.bob.principal,
+            issuer: t.bob.device,
+            issued_at: t.bob.endpoint.now(),
+            role: "self-made".into(),
+            version: Generation(1),
+            rights: rights(&["call:start"]),
+            holders: BTreeSet::from([t.bob.principal]),
+            parents: Vec::new(),
+            expires: None,
+            mutation: RoleMutation::Create,
+            reason: "mine".into(),
+            authority_generation: Generation(1),
+            stop: BTreeSet::new(),
+        },
+        &t.bob
+            .keystore
+            .signing_key(rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    let id = t
+        .bob
+        .endpoint
+        .send(Compose::new(
+            t.space,
+            t.thread,
+            rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                name: "rtk-sdk.role/2".into(),
+                body: rtk_codec::to_vec(&forged).unwrap(),
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        t.b.wait_accepted(id, WAIT).await.unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+    let marker = t
+        .alice
+        .endpoint
+        .send_text(t.space, t.thread, "after the forgery".into())
+        .await
+        .unwrap();
+    t.a.wait_accepted(marker, WAIT).await.unwrap();
+    let seen = t.alice.endpoint.sent_ref(marker).await.unwrap();
+    eventually(&t.bob.endpoint, || async {
+        t.bob.endpoint.space_info(t.space).await.unwrap().cursor >= seen.seq
+    })
+    .await;
+    for member in [&t.alice, &t.bob] {
+        assert_eq!(
+            member
+                .endpoint
+                .role_record(t.space, "self-made".into())
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::NotFound
+        );
+        assert_eq!(
+            t.decision(member, t.bob.principal, "call:start", None)
+                .await,
+            Some(Outcome::PolicyDenied)
+        );
+    }
+    t.a.close().await;
+    t.b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grant_counts_in_its_scope_until_revoked_or_its_issuer_is_tightened() {
+    let t = team(9721).await;
+    let other = t
+        .alice
+        .endpoint
+        .create_thread(t.space, "elsewhere".into())
+        .await
+        .unwrap();
+    // A grant never confers what its issuer does not hold.
+    assert_eq!(
+        t.grant(&["call:join"], Some(t.thread))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    t.role(
+        RoleMutation::Create,
+        write("host", 0, &["call:join"], &[t.alice.principal]),
+    )
+    .await;
+    let first = t.grant(&["call:join"], Some(t.thread)).await.unwrap();
+    t.bob_reaches("call:join", Some(t.thread), None).await;
+    // Scope: only the granted thread.
+    for thread in [None, Some(other)] {
+        assert_eq!(
+            t.decision(&t.bob, t.bob.principal, "call:join", thread)
+                .await,
+            Some(Outcome::PolicyDenied)
+        );
+    }
+    let listed = t.bob.endpoint.grant_records(t.space).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].capability, first);
+    assert_eq!(listed[0].rights, rights(&["call:join"]));
+
+    // Revocation stops it at every member.
+    t.alice.endpoint.revoke_grant(t.space, first).await.unwrap();
+    t.bob_reaches("call:join", Some(t.thread), Some(Outcome::PolicyDenied))
+        .await;
+    assert!(
+        t.bob
+            .endpoint
+            .grant_records(t.space)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Tightening the issuer reaches the grant it issued...
+    let second = t.grant(&["call:join"], None).await.unwrap();
+    t.bob_reaches("call:join", None, None).await;
+    t.role(RoleMutation::Edit, write("host", 1, &["call:join"], &[]))
+        .await;
+    t.bob_reaches("call:join", None, Some(Outcome::PolicyDenied))
+        .await;
+    // ...and loosening it again does not revive that grant: only a later grant has it.
+    t.role(
+        RoleMutation::Edit,
+        write("host", 2, &["call:join"], &[t.alice.principal]),
+    )
+    .await;
+    assert_eq!(
+        t.decision(&t.bob, t.bob.principal, "call:join", None).await,
+        Some(Outcome::PolicyDenied)
+    );
+    assert!(
+        t.bob
+            .endpoint
+            .grant_records(t.space)
+            .await
+            .unwrap()
+            .iter()
+            .all(|grant| grant.capability != second)
+    );
+    t.grant(&["call:join"], None).await.unwrap();
+    t.bob_reaches("call:join", None, None).await;
+    t.a.close().await;
+    t.b.close().await;
+}
+
+/// A member admitted later holds the same roles and grants as everyone else: they come with its
+/// invitation, each checked against its editor's or issuer's signature.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_later_member_derives_the_same_authority_from_its_invitation() {
+    let t = team(9731).await;
+    let carol = Member::enroll(&t.pki, 9733, PrincipalKind::Human).await;
+    introduce(&t.alice, &carol).await;
+    introduce(&t.bob, &carol).await;
+    t.role(
+        RoleMutation::Create,
+        write("caller", 0, &["call:start"], &[t.bob.principal]),
+    )
+    .await;
+    let c = BrokerClient::start(carol.endpoint.clone(), t._broker.connector());
+    c.connected(WAIT).await.unwrap();
+    join(&t.pki, &t.alice, &t.a, &carol, t.space).await;
+    assert_eq!(
+        t.decision(&carol, t.bob.principal, "call:start", None)
+            .await,
+        None
+    );
+    assert_eq!(
+        carol
+            .endpoint
+            .role_record(t.space, "caller".into())
+            .await
+            .unwrap()
+            .holders,
+        BTreeSet::from([t.bob.principal])
+    );
+    c.close().await;
+    t.a.close().await;
+    t.b.close().await;
+}
+
+/// A role version the inviter adds to an invitation, signed by a member who never had the right
+/// to write it, confers nothing at the newcomer: the newcomer holds the roles the members agreed
+/// on, and the carried one is not among them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newcomer_counts_no_carried_role_its_editor_could_not_write() {
+    use rtk_crypto::KeyStore;
+    let t = team(9751).await;
+    let carol = Member::enroll(&t.pki, 9753, PrincipalKind::Human).await;
+    introduce(&t.alice, &carol).await;
+    introduce(&t.bob, &carol).await;
+    // Carol receives the members' vouches through her own broker session.
+    let c = BrokerClient::start(carol.endpoint.clone(), t._broker.connector());
+    c.connected(WAIT).await.unwrap();
+    t.role(
+        RoleMutation::Create,
+        write("caller", 0, &["call:start"], &[t.bob.principal]),
+    )
+    .await;
+    let device_key = |member: &Member| {
+        member
+            .keystore
+            .signing_key(rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap()
+    };
+    // Bob signs a version of a role he has no right to create; the inviter carries it.
+    let forged = rtk_proto::Signed::sign(
+        rtk_sdk::RoleEdit {
+            space: t.space,
+            editor: t.bob.principal,
+            issuer: t.bob.device,
+            issued_at: t.bob.endpoint.now(),
+            role: "self-made".into(),
+            version: Generation(1),
+            rights: rights(&["space:admin", "call:join"]),
+            holders: BTreeSet::from([t.bob.principal]),
+            parents: Vec::new(),
+            expires: None,
+            mutation: RoleMutation::Create,
+            reason: "mine".into(),
+            authority_generation: Generation(1),
+            stop: BTreeSet::new(),
+        },
+        &device_key(&t.bob),
+    )
+    .unwrap();
+    let mut invitation = t
+        .alice
+        .endpoint
+        .invite(t.space, carol.principal)
+        .await
+        .unwrap()
+        .statement;
+    invitation.policy.roles.insert("self-made".into(), forged);
+    let invitation = rtk_proto::Signed::sign(invitation, &device_key(&t.alice)).unwrap();
+    let offer = match carol
+        .endpoint
+        .consider_invitation(invitation)
+        .await
+        .unwrap()
+    {
+        rtk_sdk::JoinDecision::Offer(offer) => *offer,
+        rtk_sdk::JoinDecision::Held { .. } => common::accept_from_airlock(&carol, t.space).await,
+        other => panic!("{other:?}"),
+    };
+    let pending = t.alice.endpoint.admit(offer).await.unwrap();
+    t.a.wait_accepted(pending.commit, WAIT).await.unwrap();
+    carol
+        .endpoint
+        .accept_welcome(t.alice.endpoint.welcome(pending).await.unwrap())
+        .await
+        .unwrap();
+    eventually(&carol.endpoint, || async {
+        carol
+            .endpoint
+            .authority_established(t.space)
+            .await
+            .unwrap_or(false)
+    })
+    .await;
+    assert_eq!(
+        t.decision(&carol, t.bob.principal, "call:start", None)
+            .await,
+        None,
+        "the sequenced role counts"
+    );
+    assert_eq!(
+        t.decision(&carol, t.bob.principal, "call:join", None).await,
+        Some(Outcome::PolicyDenied),
+        "the forged one does not"
+    );
+    assert_eq!(
+        carol
+            .endpoint
+            .role_record(t.space, "self-made".into())
+            .await
+            .err()
+            .map(|error| error.outcome()),
+        Some(Outcome::NotFound)
+    );
+}
+
+async fn charge(t: &Team, capability: CapabilityRef) -> (MessageRef, RequestId) {
+    let (id, request) = t
+        .alice
+        .endpoint
+        .request(RequestSpec {
+            space: t.space,
+            thread: t.thread,
+            op: CHARGE_E2.into(),
+            args: rtk_codec::to_vec(&5u32).unwrap(),
+            capability,
+            deadline: t
+                .alice
+                .endpoint
+                .now()
+                .saturating_add(DurationMs::from_hours(1)),
+            parent: None,
+            audience: Audience::ThreadSubscribers,
+            wake: WakeLevel::Normal,
+            wake_targets: BTreeSet::from([t.bob.principal]),
+        })
+        .await
+        .unwrap();
+    t.a.wait_accepted(id, WAIT).await.unwrap();
+    let message = t.alice.endpoint.sent_ref(id).await.unwrap();
+    eventually(&t.bob.endpoint, || async {
+        t.bob.endpoint.inbox_entry(message).await.unwrap().is_some()
+    })
+    .await;
+    (message, request)
+}
+
+async fn token(t: &Team) -> CapabilityRef {
+    t.alice
+        .endpoint
+        .grant_capability(
+            t.space,
+            t.alice.endpoint.device_key(),
+            rights(&[CHARGE_E2]),
+            DurationMs::from_mins(30),
+        )
+        .await
+        .unwrap()
+}
+
+async fn tool(t: &Team, request: MessageRef) -> Result<(), SdkError> {
+    t.bob
+        .endpoint
+        .authorize_tool(request, CHARGE_E2.into(), rtk_codec::to_vec(&5u32).unwrap())
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replacement_authority_fences_old_tokens_and_grants_but_in_flight_work_continues() {
+    let t = team(9741).await;
+    t.role(
+        RoleMutation::Create,
+        write("host", 0, &["call:join"], &[t.alice.principal]),
+    )
+    .await;
+    t.grant(&["call:join"], None).await.unwrap();
+    t.bob_reaches("call:join", None, None).await;
+    let old = token(&t).await;
+    let (continuing, _) = charge(&t, old.clone()).await;
+    let (stopped, stopped_id) = charge(&t, old.clone()).await;
+    tool(&t, continuing).await.unwrap();
+    tool(&t, stopped).await.unwrap();
+
+    // Emergency loosening: replacement authority under generation 2, stopping one request.
+    let mut replace = write(
+        "host",
+        1,
+        &["call:join", "call:start"],
+        &[t.alice.principal],
+    );
+    replace.stop = BTreeSet::from([stopped_id]);
+    t.role(RoleMutation::ReplaceAuthority, replace).await;
+    let view = t
+        .bob
+        .endpoint
+        .authority(t.space, t.bob.principal, None)
+        .await
+        .unwrap();
+    assert_eq!(view.authority_generation, Generation(2));
+    // The grant issued under generation 1 no longer counts.
+    assert_eq!(
+        t.decision(&t.bob, t.bob.principal, "call:join", None).await,
+        Some(Outcome::PolicyDenied)
+    );
+    // An in-flight request continues under its original limits by default; the one the
+    // operator named stops at its next boundary.
+    tool(&t, continuing).await.unwrap();
+    assert_eq!(
+        tool(&t, stopped).await.unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+    // A request sent now under a token from before the replacement is refused; one under a
+    // token of the new generation proceeds.
+    let late = charge_or_denial(&t, old).await;
+    assert!(late.is_err(), "an old-generation token starts no new work");
+    let (fresh, _) = charge(&t, token(&t).await).await;
+    tool(&t, fresh).await.unwrap();
+    // A grant issued under the new generation counts.
+    t.grant(&["call:join"], None).await.unwrap();
+    t.bob_reaches("call:join", None, None).await;
+    t.a.close().await;
+    t.b.close().await;
+}
+
+/// Send a charge request and return it once Bob holds it, or Bob's denial.
+async fn charge_or_denial(t: &Team, capability: CapabilityRef) -> Result<MessageRef, Outcome> {
+    let (id, _) = t
+        .alice
+        .endpoint
+        .request(RequestSpec {
+            space: t.space,
+            thread: t.thread,
+            op: CHARGE_E2.into(),
+            args: rtk_codec::to_vec(&5u32).unwrap(),
+            capability,
+            deadline: t
+                .alice
+                .endpoint
+                .now()
+                .saturating_add(DurationMs::from_hours(1)),
+            parent: None,
+            audience: Audience::ThreadSubscribers,
+            wake: WakeLevel::Normal,
+            wake_targets: BTreeSet::from([t.bob.principal]),
+        })
+        .await
+        .unwrap();
+    let seq = match t.a.wait_accepted(id, WAIT).await {
+        Ok(seq) => seq,
+        Err(error) => return Err(error.outcome()),
+    };
+    let message = t.alice.endpoint.sent_ref(id).await.unwrap();
+    eventually(&t.bob.endpoint, || async {
+        t.bob.endpoint.space_info(t.space).await.unwrap().cursor >= seq
+    })
+    .await;
+    match t.bob.endpoint.inbox_entry(message).await.unwrap() {
+        Some(_) => match tool(t, message).await {
+            Ok(()) => Ok(message),
+            Err(error) => Err(error.outcome()),
+        },
+        None => Err(Outcome::PolicyDenied),
+    }
+}
+
+/// A mandatory restriction on an issuer reaches what it issued (§12.1, §12.2): once Alice's
+/// sequenced authority denies her `call:join` and `role:create`, the grant of `call:join` she
+/// issued stops counting at every member, she cannot issue it again, and she cannot create a
+/// role.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mandatory_restriction_on_an_issuer_reaches_its_grants_and_its_edits() {
+    let t = team(9761).await;
+    t.role(
+        RoleMutation::Create,
+        write("host", 0, &["call:join"], &[t.alice.principal]),
+    )
+    .await;
+    t.grant(&["call:join"], None).await.unwrap();
+    t.bob_reaches("call:join", None, None).await;
+    let id = t
+        .alice
+        .endpoint
+        .publish_authority(
+            t.space,
+            t.alice.principal,
+            rtk_sdk::AuthorityRules {
+                restrictions: rtk_policy::MandatoryRestrictions {
+                    denied_rights: rights(&["call:join", "role:create"]),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    t.a.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&t.alice.endpoint, || async {
+        t.decision(&t.alice, t.alice.principal, "call:join", None)
+            .await
+            == Some(Outcome::PolicyDenied)
+    })
+    .await;
+    t.bob_reaches("call:join", None, Some(Outcome::PolicyDenied))
+        .await;
+    assert_eq!(
+        t.grant(&["call:join"], None).await.unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(
+        t.alice
+            .endpoint
+            .write_role(
+                t.space,
+                write("caller", 0, &["call:start"], &[t.bob.principal]),
+                RoleMutation::Create,
+            )
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    t.a.close().await;
+    t.b.close().await;
+}
+
+/// The template floor (§25 F1) holds for a grant as for a role: a member whose controllers are
+/// not separated (CC-3) is given `role:edit` neither by a role nor by a scoped grant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grant_cannot_confer_a_floor_right_on_a_member_below_the_floor() {
+    use rtk_proto::Signed;
+    let t = team(9771).await;
+    let mut posture = t
+        .bob
+        .endpoint
+        .posture(t.bob.device)
+        .await
+        .unwrap()
+        .unwrap()
+        .statement;
+    posture.generation = Generation(posture.generation.0 + 1);
+    posture.declaration.controller_separation = rtk_types::ControllerSeparation::Cc3;
+    for key in &mut posture.controllers {
+        key.separation = rtk_types::ControllerSeparation::Cc3;
+        key.on_agent_host = true;
+    }
+    let signed = Signed::sign(posture, &t.pki.root).unwrap();
+    for member in [&t.alice, &t.bob] {
+        member
+            .endpoint
+            .record_posture(signed.clone())
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        t.alice
+            .endpoint
+            .write_role(
+                t.space,
+                write("editor", 0, &["role:edit"], &[t.bob.principal]),
+                RoleMutation::Create,
+            )
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::SeparationRequired
+    );
+    assert_eq!(
+        t.grant(&["role:edit"], None).await.unwrap_err().outcome(),
+        Outcome::SeparationRequired
+    );
+    t.a.close().await;
+    t.b.close().await;
+}
+
+/// A sequenced grant binds its revocation identifiers to its capability (§12.3): a device-signed
+/// issuance that pairs a real capability with other identifiers counts nowhere, so revoking the
+/// capability ends every grant that carries it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grant_whose_revocation_does_not_match_its_capability_counts_nowhere() {
+    use rtk_crypto::KeyStore;
+    use rtk_proto::{ControlPayload, Payload, Signed};
+    let t = team(9781).await;
+    t.role(
+        RoleMutation::Create,
+        write("host", 0, &["call:join"], &[t.alice.principal]),
+    )
+    .await;
+    let capability = t.grant(&["call:join"], None).await.unwrap();
+    t.bob_reaches("call:join", None, None).await;
+    let now = t.alice.endpoint.now();
+    let generation = t
+        .alice
+        .endpoint
+        .authority(t.space, t.alice.principal, None)
+        .await
+        .unwrap()
+        .authority_generation;
+    let forged = rtk_sdk::GrantIssuance {
+        space: t.space,
+        issuer: t.alice.principal,
+        device: t.alice.device,
+        grants: vec![
+            rtk_policy::ScopedGrant::new(
+                &rtk_policy::OperationRegistry::core(),
+                t.bob.principal,
+                Right::new("call:join").unwrap(),
+                rtk_policy::GrantTarget::Space(t.space),
+                now,
+                now.saturating_add(DurationMs::from_mins(30)),
+                generation,
+            )
+            .unwrap(),
+        ],
+        capability: capability.clone(),
+        revocation: vec![vec![17; 32]],
+    };
+    let key = t
+        .alice
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let id = t
+        .alice
+        .endpoint
+        .send(Compose::new(
+            t.space,
+            t.thread,
+            Payload::Control(ControlPayload::Domain {
+                name: "rtk-sdk.grant".into(),
+                body: rtk_codec::to_vec(&Signed::sign(forged, &key).unwrap()).unwrap(),
+            }),
+        ))
+        .await
+        .unwrap();
+    // The forged record is refused, here before it is sent or at every member that receives it.
+    let _ = t.a.wait_accepted(id, WAIT).await;
+    t.alice
+        .endpoint
+        .revoke_grant(t.space, capability)
+        .await
+        .unwrap();
+    t.bob_reaches("call:join", None, Some(Outcome::PolicyDenied))
+        .await;
+    t.a.close().await;
+    t.b.close().await;
+}

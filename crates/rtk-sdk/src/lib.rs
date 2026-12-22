@@ -87,6 +87,7 @@ mod approval;
 mod archive;
 mod attachment;
 mod authority;
+mod authority_admission;
 mod backup;
 mod bridge_approval;
 mod bridge_support;
@@ -169,6 +170,7 @@ mod recovery_evidence;
 mod recovery_handoff;
 pub use identity_ticket::{FirstDeviceDecision, TicketPresented};
 pub use recovery_handoff::RECOVERY_CODE_CONTEXT;
+mod broker_consent;
 mod reinitialize;
 mod rejoin;
 mod reporting;
@@ -187,6 +189,8 @@ pub mod space_management;
 mod store;
 mod trust;
 mod verification;
+mod withdrawal;
+pub use broker_consent::BrokerConsentDisclosure;
 mod wss;
 
 pub use admission_key::{
@@ -197,7 +201,9 @@ pub use archive::{
     ArchiveConsent, ArchiveId, ArchivePackage, ArchivePlan, ArchiveSystem, ArchivedCiphertext,
 };
 pub use attachment::{AttachmentInfo, BlobTransport, PreparedAttachment};
-pub use authority::{AuthorityRules, AuthoritySnapshot, AuthorityView, ExportGrant};
+pub use authority::{
+    AuthorityAction, AuthorityRules, AuthoritySnapshot, AuthorityView, ExportGrant,
+};
 pub use backup::{
     BACKUP_OPERATION, BackupEnvelope, BackupMetadata, BackupPlan, BackupSystem, RestoredBackup,
 };
@@ -234,7 +240,10 @@ pub use facts::{
 };
 #[cfg(feature = "gateway")]
 pub use gateway_read::{GATEWAY_READ, GatewayDisclosure, GatewayRecipients, PreparedGatewayRead};
-pub use governance::{ControllerWrite, RoleMutation, RoleRecord};
+pub use governance::{
+    ControllerWrite, GrantIssuance, GrantRecord, Replacement, RoleEdit, RoleMutation, RoleRecord,
+    RoleWrite,
+};
 pub use handoff::{
     IngestAttachments, IngestEvent, IngestRoute, SecretDeliveryConstraints, VerifiedSecret,
 };

@@ -359,7 +359,7 @@ async fn a_commit_waiting_for_identity_facts_is_applied_once_they_arrive_case<P,
     common::join(pki, &alice, &a, &bob, space).await;
     let before = bob.endpoint.space_info(space).await.unwrap().epoch;
     // Carol is added before Bob has her identity facts; the device claim travels with the Add.
-    common::join(pki, &alice, &a, &carol, space).await;
+    common::join_unestablished(pki, &alice, &a, &carol, space).await;
     let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
     let id = alice
         .endpoint
@@ -430,7 +430,7 @@ async fn a_header_only_commit_accepts_its_full_retransmission_case<P, J>(
     common::join(pki, &alice, &a, &bob, space).await;
     b.close().await;
     let before = bob.endpoint.space_info(space).await.unwrap();
-    common::join(pki, &alice, &a, &carol, space).await;
+    common::join_unestablished(pki, &alice, &a, &carol, space).await;
     let id = alice
         .endpoint
         .send_text(

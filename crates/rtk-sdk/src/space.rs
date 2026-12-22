@@ -236,11 +236,23 @@ pub struct SpacePolicy {
     pub authority: BTreeMap<PrincipalId, Signed<crate::authority::AuthoritySnapshot>>,
 
     pub recovery: Option<crate::RecoveryMembership>,
+    /// Named roles (§12.2): each role's current signed version, sequenced in the space.
+    pub roles: BTreeMap<String, Signed<crate::governance::RoleEdit>>,
+    /// Sequenced scoped grants (§12.3) that could still count when they were last applied.
+    pub grants: Vec<Signed<crate::governance::GrantIssuance>>,
+    /// The replacement authority in force (§12.2), once an emergency loosening issued one.
+    pub replacement: Option<crate::governance::Replacement>,
+    /// Capability identifiers revoked in this space (§4.10, §12.3), each kept until the latest
+    /// expiry of a token it can name.
+    pub revoked: BTreeMap<Vec<u8>, Timestamp>,
 }
 // PRD §4.2 / §22.8: this changed record has an explicit version. RCE defaults cannot
 // migrate a signed field layout; legacy records are refused before decoding the payload.
+// Roles, grants and replacement authority joined the bundle after this version: a policy
+// without them encodes exactly as before (they are omitted while empty), and a policy encoded
+// before them decodes with none, so signatures over either keep verifying.
 #[derive(Serialize, Deserialize)]
-#[serde(remote = "SpacePolicy")]
+#[serde(remote = "SpacePolicy", deny_unknown_fields)]
 struct SpacePolicyFieldsV2 {
     labels: rtk_labels::labels::SpaceLabelPolicy,
 
@@ -282,11 +294,40 @@ struct SpacePolicyFieldsV2 {
 
     authority: BTreeMap<PrincipalId, Signed<crate::authority::AuthoritySnapshot>>,
     recovery: Option<crate::RecoveryMembership>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    roles: BTreeMap<String, Signed<crate::governance::RoleEdit>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    grants: Vec<Signed<crate::governance::GrantIssuance>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replacement: Option<crate::governance::Replacement>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    revoked: BTreeMap<Vec<u8>, Timestamp>,
 }
 #[derive(Serialize)]
 struct SpacePolicyRef<'a>(#[serde(with = "SpacePolicyFieldsV2")] &'a SpacePolicy);
-#[derive(Deserialize)]
-struct SpacePolicyOwned(#[serde(with = "SpacePolicyFieldsV2")] SpacePolicy);
+/// The payload decodes as a map, so the fields that are omitted while empty may be absent.
+struct SpacePolicyOwned(SpacePolicy);
+impl<'de> Deserialize<'de> for SpacePolicyOwned {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct Fields;
+        impl<'de> serde::de::Visitor<'de> for Fields {
+            type Value = SpacePolicyOwned;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("versioned SpacePolicy fields")
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                map: M,
+            ) -> std::result::Result<Self::Value, M::Error> {
+                SpacePolicyFieldsV2::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(SpacePolicyOwned)
+            }
+        }
+        deserializer.deserialize_map(Fields)
+    }
+}
 impl Serialize for SpacePolicy {
     fn serialize<S: serde::Serializer>(
         &self,
@@ -378,25 +419,63 @@ impl SpacePolicy {
         })
     }
 
+    /// The rights `principal` holds with no time given (§12.1, §12.2): its member rights (the
+    /// template's, or its sequenced authority snapshot's) and those of the named roles it holds
+    /// that never expire. A revoked member holds none.
     pub(crate) fn rights_of(&self, principal: PrincipalId) -> BTreeSet<Right> {
-        if let Some(snapshot) = self.authority.get(&principal) {
-            if snapshot.statement.rules.revoked {
-                return BTreeSet::new();
-            }
-            if let Some(rights) = &snapshot.statement.rules.rights {
-                return rights.clone();
-            }
+        self.member_rights(principal, None)
+    }
+
+    /// The rights `principal` holds at `now`: as [`rights_of`](Self::rights_of), with the named
+    /// roles that expire counted while they are live.
+    pub(crate) fn rights_at(&self, principal: PrincipalId, now: Timestamp) -> BTreeSet<Right> {
+        self.member_rights(principal, Some(now))
+    }
+
+    fn member_rights(&self, principal: PrincipalId, now: Option<Timestamp>) -> BTreeSet<Right> {
+        let mut rights = match self.authority.get(&principal) {
+            Some(snapshot) if snapshot.statement.rules.revoked => return BTreeSet::new(),
+            Some(snapshot) => snapshot.statement.rules.rights.clone(),
+            None => None,
         }
-        self.rights.get(&principal).cloned().unwrap_or_default()
+        .or_else(|| self.rights.get(&principal).cloned())
+        .unwrap_or_default();
+        // Only members hold roles: a principal that left keeps nothing a role named it for.
+        if self.rights.contains_key(&principal) {
+            rights.extend(self.role_rights(principal, now));
+        }
+        // A mandatory restriction removes a right however it is held, so it also bounds what
+        // the principal may confer, edit or keep granted (§12.1, §12.2).
+        if let Some(snapshot) = self.authority.get(&principal) {
+            let denied = &snapshot.statement.rules.restrictions.denied_rights;
+            rights.retain(|right| {
+                !denied
+                    .iter()
+                    .any(|denied| denied.covers(right) || right.covers(denied))
+            });
+        }
+        rights
     }
 
     pub(crate) fn holds(&self, principal: PrincipalId, right: &str) -> bool {
+        crate::governance::covers(&self.rights_of(principal), right)
+    }
+
+    /// Whether `principal` may exercise `right` anywhere in this space at `now`: through its
+    /// rights at `now`, or a live sequenced grant scoped to the whole space (§12.3).
+    pub(crate) fn holds_at(&self, principal: PrincipalId, right: &str, now: Timestamp) -> bool {
+        if crate::governance::covers(&self.rights_at(principal, now), right) {
+            return true;
+        }
         let Ok(required) = Right::new(right) else {
             return false;
         };
-        self.rights_of(principal)
-            .iter()
-            .any(|r| r.covers(&required))
+        self.live_grants(principal, now).iter().any(|grant| {
+            matches!(grant.target, rtk_policy::GrantTarget::Space(_))
+                && grant.right.covers(&required)
+                && grant.issued_at <= now
+                && now <= grant.expiry
+        })
     }
 }
 
@@ -691,8 +770,13 @@ impl Statement for PolicyStatement {
 pub(crate) fn policy_digest(policy: &SpacePolicy) -> Result<[u8; 32]> {
     let mut unsigned = policy.clone();
     unsigned.rights.clear();
-    // Mutable authority is authenticated by its own issuer-signed revision.
+    // Mutable authority is authenticated by its own issuer-signed revision, as roles and grants
+    // are by their editors' and issuers'.
     unsigned.authority.clear();
+    unsigned.roles.clear();
+    unsigned.grants.clear();
+    unsigned.replacement = None;
+    unsigned.revoked.clear();
     unsigned.generation = Generation(1);
     Ok(rtk_proto::tagged_digest(
         "ratatoskr.sdk.space-policy",
@@ -1813,6 +1897,7 @@ fn mint_capability(
     // The scope names the space in its typed form (`space:<SpaceId>`), as rtk-policy
     // matches it against the operation's space.
     claims.scopes.insert(format!("space:{space}"));
+    claims.authority_generation = record.policy.authority_generation();
     let token = issuer.mint(&ctx.inner.registry, ctx.now, &claims, &mut *ctx.rng)?;
     Ok(rtk_proto::CapabilityRef(token.to_bytes()))
 }
@@ -2071,6 +2156,10 @@ pub(crate) fn plan_space(
         auditor,
         authority: BTreeMap::new(),
         recovery: None,
+        roles: BTreeMap::new(),
+        grants: Vec::new(),
+        replacement: None,
+        revoked: BTreeMap::new(),
     };
     for principal in principals {
         let granted = expected_rights(&policy, principal);
@@ -2108,6 +2197,9 @@ pub(crate) fn plan_space(
 
 /// Create a planned space's MLS group and store its record: the space is live from here.
 pub(crate) fn materialize(ctx: &mut Ctx<'_>, planned: ProposedSpace) -> Result<SpaceId> {
+    // A space never requires a mechanism withdrawn here, whether its creator named the
+    // requirement or the space's kind implies it (§23.4).
+    crate::withdrawal::require_usable(ctx.tx, &planned.group.required)?;
     let identity = ctx.identity()?;
     let keys = ctx.inner.keys();
     let signer = keys.mls();
@@ -2325,6 +2417,7 @@ fn invite_with_intent(
     let me = identity.certificate.statement.principal;
     let record = load(ctx.tx, space)?;
     require_sendable(&record)?;
+    crate::authority_admission::require_established(ctx, space)?;
     record.policy.invitation_right(me, join_intent.is_some())?;
     // `invite` and `admit` are withheld while this principal's recovery window is open (§4.6).
     crate::identity_journal::require_high_risk(ctx)?;
@@ -2441,9 +2534,8 @@ fn verify_invitation_signature(ctx: &Ctx<'_>, invitation: &Signed<Invitation>) -
             statement.invitee,
         )?;
     }
-    let right = statement
-        .policy
-        .invitation_right(statement.inviter, statement.join_intent.is_some())?;
+    let policy = crate::governance::carried(ctx, statement.space, statement.policy.clone())?;
+    let right = policy.invitation_right(statement.inviter, statement.join_intent.is_some())?;
     if statement.policy.kind == SpaceKind::Group {
         crate::posture::floor(
             ctx.tx,
@@ -2560,6 +2652,8 @@ pub(crate) fn consider(ctx: &mut Ctx<'_>, invitation: Signed<Invitation>) -> Res
     if invitation.statement.invitee != me {
         return Err(SdkError::Outcome(Outcome::NotAdmitted));
     }
+    // A space that requires a mechanism withdrawn here is not joined (§23.4).
+    crate::withdrawal::require_usable(ctx.tx, &invitation.statement.group.required)?;
     if invitation.statement.revoked_grants.len() > 4096
         || invitation
             .statement
@@ -3073,6 +3167,7 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, offer: JoinOffer) -> Result<PendingAdmiss
     }
     let mut record = load(ctx.tx, space)?;
     require_sendable(&record)?;
+    crate::authority_admission::require_established(ctx, space)?;
     if record.pending_commit.is_some() {
         return Err(SdkError::Outcome(Outcome::CasConflict));
     }
@@ -3304,6 +3399,9 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<Spac
     {
         return Err(SdkError::Outcome(Outcome::CasConflict));
     }
+    // A mechanism withdrawn since the invitation was considered stops the join here, before
+    // the group is joined (§23.4).
+    crate::withdrawal::require_usable(ctx.tx, &statement.group.required)?;
     // A retry can leave more than one signed consent for this space. Select only the
     // KeyPackage named by this Welcome, then authenticate it before consuming any key.
     let (decision, _) = admission_consent(ctx, &statement)?;
@@ -3392,9 +3490,16 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<Spac
         .iter()
         .find(|head| head.sender == ctx.inner.device)
         .copied();
+    // The carried authority state is a provisional view only: the device's authority state is
+    // unestablished until the members present at its admission agree on it (§12.2).
+    let policy = crate::governance::carried(ctx, space, statement.policy.clone())?;
+    // Identifiers the inviter says were revoked only ever refuse more (§4.10).
+    for id in policy.revoked.keys() {
+        ctx.tx.put(kind::GRANT_REVOKED, id, &())?;
+    }
     let record = SpaceRecord {
         space,
-        policy: statement.policy.clone(),
+        policy,
         group: statement.group.clone(),
         state: SpaceState::Active,
         main_thread: statement.main_thread,
@@ -3457,6 +3562,23 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<Spac
         &inviter_key,
     )?;
     crate::label_state::advance(ctx, space)?;
+    let present = members
+        .iter()
+        .filter(|member| member.device != ctx.inner.device)
+        .map(|member| member.principal)
+        .collect();
+    crate::authority_admission::admitted(
+        ctx,
+        space,
+        ctx.inner.device,
+        identity.certificate.statement.principal,
+        commit_seq,
+        statement.inviter,
+        present,
+        true,
+    )?;
+    // The newcomer passes on the withdrawals it holds, which may not have reached the space.
+    crate::withdrawal::republish(ctx, space)?;
     // The broker sequenced the commit this Welcome follows, so the space is published there
     // whichever device of this principal created it.
     ctx.tx
@@ -3547,6 +3669,23 @@ pub(crate) fn commit_accepted(
                 .rights
                 .entry(*candidate)
                 .or_insert(candidate_rights);
+            let added = data.certificate.statement.device;
+            let present = snapshot
+                .members
+                .iter()
+                .filter(|member| member.device != added)
+                .map(|member| member.principal)
+                .collect();
+            crate::authority_admission::admitted(
+                ctx,
+                space,
+                added,
+                *candidate,
+                seq,
+                me.principal,
+                present,
+                false,
+            )?;
             for device in roster_devices(ctx, space)? {
                 if device != me.device {
                     crate::chain::start(ctx.tx, space, device)?;
@@ -3573,6 +3712,7 @@ pub(crate) fn commit_accepted(
         }
         CommitPurpose::Remove { device } => {
             crate::rejoin::consume_readmission(ctx.tx, space, me.device, *device)?;
+            crate::authority_admission::removed(ctx, space, *device)?;
             let leaving_direct = if matches!(record.group.membership, MembershipLock::Pair(..)) {
                 match facts::principal_of(ctx.tx, *device)? {
                     Some(principal) => crate::space_management::self_remove_requested(
@@ -3620,7 +3760,9 @@ pub(crate) fn commit_accepted(
         // The newcomer gets the space's current locator key, so locators made from now on
         // resolve for it too (§6.12).
         crate::ops::redistribute_locator_key(ctx, space)?;
-        crate::governance::redistribute_grant_revocations(ctx, space)?;
+        // And every withdrawal this member holds, which it may have applied before the
+        // newcomer could read the space (§23.4).
+        crate::withdrawal::republish(ctx, space)?;
     }
     Ok(())
 }
@@ -3734,6 +3876,7 @@ pub(crate) fn record_commit(
             summary.committer.device,
             removed.device,
         )?;
+        crate::authority_admission::removed(ctx, space, removed.device)?;
     }
     if !summary.adds.is_empty() {
         record.membership_generation = record.membership_generation.saturating_add(1);
@@ -3755,6 +3898,26 @@ pub(crate) fn record_commit(
                 .or_insert(added_rights);
             // Its chain starts here (a re-added device continues its own).
             crate::chain::start(ctx.tx, space, added.certificate.device)?;
+        }
+    }
+    let mut admissions = Vec::new();
+    if !summary.adds.is_empty() {
+        let added: BTreeSet<DeviceId> = summary
+            .adds
+            .iter()
+            .map(|added| added.certificate.device)
+            .collect();
+        let present: BTreeSet<PrincipalId> = roster(ctx, space)?
+            .into_iter()
+            .filter(|member| !added.contains(&member.device))
+            .map(|member| member.principal)
+            .collect();
+        for add in &summary.adds {
+            admissions.push((
+                add.certificate.device,
+                add.certificate.principal,
+                present.clone(),
+            ));
         }
     }
     let me = ctx.inner.device;
@@ -3797,6 +3960,18 @@ pub(crate) fn record_commit(
     #[cfg(feature = "calls")]
     if record.state != SpaceState::Removed {
         crate::calls::anchor::epoch_started(ctx, space)?;
+    }
+    for (device, principal, present) in admissions {
+        crate::authority_admission::admitted(
+            ctx,
+            space,
+            device,
+            principal,
+            seq,
+            summary.committer.principal,
+            present,
+            false,
+        )?;
     }
     Ok(())
 }
