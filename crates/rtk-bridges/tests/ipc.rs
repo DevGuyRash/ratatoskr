@@ -60,7 +60,7 @@ impl rtk_bridges::transport::BoundUseAuthorizer for Gate {
 #[cfg(all(feature = "matrix", feature = "telegram"))]
 #[tokio::test]
 async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gate() {
-    use rtk_bridges::transport::CustodianPlatform;
+    use rtk_bridges::transport::{CustodianPlatform, Session};
     use rtk_custodian::adapter::platform::Profile;
     for platform in ["matrix", "matrix-encrypted", "telegram", "slack"] {
         let dir = rtk_testkit::private_tempdir().unwrap();
@@ -180,23 +180,25 @@ async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gat
                 return;
             }
             let event = if platform == "slack" {
-                assert!(
+                assert!(matches!(
                     transport
                         .receive(handle, "slack/team", None, None, now)
                         .await
-                        .unwrap()
-                        .is_none()
-                );
-                let skipped = transport
+                        .unwrap(),
+                    Session::Quiet
+                ));
+                let Session::Event(skipped) = transport
                     .receive(handle, "slack/team", None, None, now)
                     .await
                     .unwrap()
-                    .unwrap();
+                else {
+                    panic!("the bot's own event");
+                };
                 assert_eq!(
                     skipped.event.err().unwrap().outcome(),
                     Outcome::PolicyDenied
                 );
-                transport
+                let Session::Event(command) = transport
                     .receive(
                         handle,
                         "slack/team",
@@ -206,9 +208,10 @@ async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gat
                     )
                     .await
                     .unwrap()
-                    .unwrap()
-                    .event
-                    .unwrap()
+                else {
+                    panic!("a slash command");
+                };
+                command.event.unwrap()
             } else {
                 let batch = transport
                     .poll(handle, "platform/test", "workspace", None, now)
@@ -902,6 +905,7 @@ async fn twilio_bridge_cross_checks_created_time_sender_body_sid_and_direction()
     for (field, _) in cases {
         let event = transport
             .verify_twilio(
+                &transport,
                 SecretHandleId::from_bytes([1; 16]),
                 "twilio/account",
                 url.into(),

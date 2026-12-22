@@ -165,6 +165,18 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
         }
     }
 }
+impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
+    /// Whether the custodian finds the signature in `request`, a verification use, valid.
+    pub(crate) async fn verdict(&self, handle: SecretHandleId, request: Request) -> Result<bool> {
+        let (status, bytes) = self.use_bound(handle, request, None).await?;
+        let answer: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(crate::error::malformed)?;
+        match answer.get("valid").and_then(serde_json::Value::as_bool) {
+            Some(valid) if status == 200 => Ok(valid),
+            _ => Err(Outcome::TargetUnavailable.into()),
+        }
+    }
+}
 impl<A: BoundUseAuthorizer, G: Gate> PlatformTransport for CustodianPlatform<A, G> {
     fn origin(&self) -> &str {
         self.origin.as_str()
@@ -231,6 +243,16 @@ impl<A: BoundUseAuthorizer, G: Gate> PlatformTransport for CustodianPlatform<A, 
 
 /// Non-secret session continuation. Persist it only after committing the event's SDK receipt.
 /// Slack acknowledgments are sent by the next poll, after the caller has persisted that receipt.
+pub enum Session {
+    /// Nothing new.
+    Quiet,
+    /// The connection's own position moved with nothing to take in.
+    Position(rtk_custodian::adapter::platform::Cursor),
+    /// The platform ended the session for good: its position is forgotten and the next read
+    /// starts a new one.
+    Ended,
+    Event(SessionEvent),
+}
 pub struct SessionEvent {
     /// A refused event still carries its acknowledgment/cursor and must be advanced.
     pub event: Result<crate::ingest::VerifiedEvent>,
@@ -245,7 +267,7 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
         acknowledge: Option<String>,
         resume: Option<rtk_custodian::adapter::platform::Cursor>,
         now: rtk_types::Timestamp,
-    ) -> Result<Option<SessionEvent>> {
+    ) -> Result<Session> {
         let (status, bytes) = self
             .use_bound(
                 handle,
@@ -266,9 +288,18 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
             "discord" => Platform::Discord,
             _ => return Err(Outcome::CapabilityAbsent.into()),
         };
-        let empty = json.get("event").is_none_or(serde_json::Value::is_null);
-        if empty {
-            return Ok(None);
+        let cursor = json
+            .get("cursor")
+            .filter(|v| !v.is_null())
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(crate::error::malformed)?;
+        if json.get("invalid_session") == Some(&serde_json::Value::Bool(true)) {
+            return Ok(Session::Ended);
+        }
+        if json.get("event").is_none_or(serde_json::Value::is_null) {
+            return Ok(cursor.map_or(Session::Quiet, Session::Position));
         }
         let event = crate::ingest::connection_event(
             platform,
@@ -283,14 +314,7 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
             .get("acknowledge")
             .and_then(|v| v.as_str())
             .map(str::to_owned);
-        let cursor = json
-            .get("cursor")
-            .filter(|v| !v.is_null())
-            .cloned()
-            .map(serde_json::from_value)
-            .transpose()
-            .map_err(crate::error::malformed)?;
-        Ok(Some(SessionEvent {
+        Ok(Session::Event(SessionEvent {
             event,
             acknowledge,
             cursor,
@@ -581,8 +605,14 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
     /// Twilio does not timestamp its request signature. Verify the exact configured callback
     /// URL/form, then fetch the message over authenticated TLS to check its creation time and
     /// sender. An old signed request cannot become a new event after dedup retention expires.
+    ///
+    /// `self` reads the message and `verify` judges the signature: they are two uses of one
+    /// credential whose creator fixes different routing for each (the sending number, and the
+    /// callback URL the signature covers).
+    #[allow(clippy::too_many_arguments)]
     pub async fn verify_twilio(
         &self,
+        verify: &Self,
         handle: SecretHandleId,
         source: &str,
         url: String,
@@ -607,27 +637,27 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
         };
         let sid = get("MessageSid")?;
         crate::store::check_id(&sid)?;
-        let (status, bytes) = self
-            .use_bound(
+        if !verify
+            .verdict(
                 handle,
                 Request::VerifyTwilio {
                     url,
                     form,
                     signature,
                 },
-                None,
             )
-            .await?;
-        let result: serde_json::Value =
-            serde_json::from_slice(&bytes).map_err(crate::error::malformed)?;
-        if status != 200 || result.get("valid") != Some(&serde_json::Value::Bool(true)) {
+            .await?
+        {
             return Err(Outcome::SignatureInvalid.into());
         }
         let (status, bytes) = self
             .use_bound(handle, Request::TwilioMessage { sid: sid.clone() }, None)
             .await?;
-        if status != 200 {
-            return Err(Outcome::SignatureInvalid.into());
+        match status {
+            200 => {}
+            // Signed by the account and unknown to it: not a message this account received.
+            404 => return Err(Outcome::SignatureInvalid.into()),
+            _ => return Err(Outcome::TargetUnavailable.into()),
         }
         let message: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(crate::error::malformed)?;
@@ -681,6 +711,8 @@ pub enum Progress {
         acknowledge: Option<String>,
         resume: Option<rtk_custodian::adapter::platform::Cursor>,
     },
+    /// The session cannot be resumed: its position is forgotten.
+    Ended,
     Poll(String),
     Mail(u32, u32),
 }
@@ -700,7 +732,7 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianInbound<A, G> {
             .store
             .get(crate::store::key(
                 "inbound-position",
-                &registration.config().id,
+                &crate::inbound::source_of(registration),
             )?)
             .await?
             .unwrap_or_default())
@@ -715,30 +747,57 @@ impl<A: BoundUseAuthorizer, G: Gate> crate::inbound::InboundSource for Custodian
         use crate::inbound::Inbound;
         let config = registration.config();
         let position = self.position(registration).await?;
-        let source = format!("{}/{}", config.platform.name(), config.namespace);
+        let source = crate::inbound::source_of(registration);
         let now = self.clock.now();
         match self.transport.profile.platform.as_str() {
-            "slack" | "discord" => Ok(self
-                .transport
-                .receive(
-                    self.credential,
-                    &source,
-                    position.acknowledge,
-                    position.resume,
-                    now,
-                )
-                .await?
-                .into_iter()
-                .map(|session| {
-                    (
-                        session.event.map(Inbound::Event),
-                        Progress::Socket {
-                            acknowledge: session.acknowledge,
-                            resume: session.cursor,
-                        },
-                    )
-                })
-                .collect()),
+            "slack" | "discord" => {
+                let mut position = position;
+                loop {
+                    let read = self
+                        .transport
+                        .receive(
+                            self.credential,
+                            &source,
+                            position.acknowledge.clone(),
+                            position.resume.clone(),
+                            now,
+                        )
+                        .await?;
+                    return match read {
+                        Session::Quiet => Ok(Vec::new()),
+                        // Nothing to receipt: the position is kept at once, and read on.
+                        Session::Position(cursor) => {
+                            if position.resume.as_ref() == Some(&cursor) {
+                                return Ok(Vec::new());
+                            }
+                            position.resume = Some(cursor);
+                            self.commit_position(
+                                registration,
+                                vec![Progress::Socket {
+                                    acknowledge: position.acknowledge.clone(),
+                                    resume: position.resume.clone(),
+                                }],
+                            )
+                            .await?;
+                            continue;
+                        }
+                        // Discord asks a bot to wait before it identifies again: the next round
+                        // does.
+                        Session::Ended => {
+                            self.commit_position(registration, vec![Progress::Ended])
+                                .await?;
+                            Err(Outcome::TargetUnavailable.into())
+                        }
+                        Session::Event(session) => Ok(vec![(
+                            session.event.map(Inbound::Event),
+                            Progress::Socket {
+                                acknowledge: session.acknowledge,
+                                resume: session.cursor,
+                            },
+                        )]),
+                    };
+                }
+            }
             "matrix" | "telegram" => {
                 let batch = self
                     .transport
@@ -807,6 +866,10 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianInbound<A, G> {
         for ack in acks {
             match ack {
                 Progress::None => {}
+                Progress::Ended => {
+                    position.acknowledge = None;
+                    position.resume = None;
+                }
                 Progress::Socket {
                     acknowledge,
                     resume,
@@ -822,7 +885,7 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianInbound<A, G> {
         }
         self.store
             .put(
-                crate::store::key("inbound-position", &registration.config().id)?,
+                crate::store::key("inbound-position", &crate::inbound::source_of(registration))?,
                 position,
             )
             .await
