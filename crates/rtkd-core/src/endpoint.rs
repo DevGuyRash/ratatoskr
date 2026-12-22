@@ -813,8 +813,28 @@ impl EndpointRuntime {
         let identity = self.endpoint.identity().await.map_err(domain)?;
         let directory = self.state_dir.join("broker");
         rtk_ipc::ensure_secure_socket_dir(&directory)?;
-        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        // Link and locator URLs carry the broker's origin, so it keeps its port across restarts.
+        let saved = directory.join("port");
+        let previous = std::fs::read_to_string(&saved)
+            .ok()
+            .and_then(|text| text.trim().parse::<u16>().ok())
+            .filter(|port| *port != 0);
+        let listener = match previous.and_then(|port| {
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).ok()
+        }) {
+            Some(listener) => listener,
+            None => {
+                if let Some(port) = previous {
+                    tracing::warn!(
+                        port,
+                        "the broker port is taken: URLs that name it stop resolving"
+                    );
+                }
+                std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?
+            }
+        };
         let port = listener.local_addr()?.port();
+        std::fs::write(&saved, port.to_string())?;
         rtk_sdk::local_broker::prepare(
             &directory,
             rtk_sdk::local_broker::TrustAnchor {

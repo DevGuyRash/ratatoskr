@@ -227,12 +227,12 @@ async fn deposit(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rtk_link_create_makes_a_drop_box_whose_deposits_the_daemon_screens() {
-    let (daemon, up) = bootstrap().await;
+    let (mut daemon, up) = bootstrap().await;
     let space = up.solo.space;
     let principal = up.principal;
     let request = LinkCreateRequest {
         passphrase_transfer: None,
-        uses: Some(2),
+        uses: Some(3),
         shortener: None,
         space,
         level: rtk_types::LinkLevel::L1,
@@ -268,6 +268,20 @@ async fn rtk_link_create_makes_a_drop_box_whose_deposits_the_daemon_screens() {
             .await,
     );
     assert_eq!(explained.registration.unwrap().redemptions, 1);
+    // The box, its receiver key and its count survive a killed daemon and broker.
+    daemon
+        .process
+        .as_ref()
+        .unwrap()
+        .signal(nix::sys::signal::Signal::SIGKILL);
+    assert!(!daemon.process.as_mut().unwrap().wait().await.success());
+    daemon.restart().await;
+    let (status, _) = daemon.cli(&["up"], None).await;
+    assert!(status.success(), "rtk up reopens the local broker");
+    assert_eq!(
+        deposit(&daemon, principal, url, link, b"after the restart").await,
+        Ok(200)
+    );
     // The creator ends it; the stranger then gets the uniform not-found.
     let args = format!(r#"{{"link":"{link}"}}"#);
     let (status, _) = daemon.cli(&["link", "revoke", "--args", &args], None).await;
