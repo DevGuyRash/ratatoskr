@@ -10,6 +10,9 @@ publish.workspace = true
 
 [features]
 default = ["openpgp"]
+calls = ["dep:rtk-calls"]
+# Hooks that let a test play a dishonest member (a committer that lies in its call handoff).
+test-support = []
 acme = ["rtk-net/acme"]
 ohttp = ["rtk-net/ohttp", "dep:rustls"]
 openpgp = ["rtk-identity/openpgp"]
@@ -25,6 +28,7 @@ rtk-custodian = { workspace = true, optional = true }
 rtk-secrets = { workspace = true, optional = true }
 rtk-webhooks = { workspace = true, optional = true }
 rtk-types.workspace = true
+rtk-calls = { workspace = true, optional = true }
 rtk-codec.workspace = true
 rtk-env.workspace = true
 rtk-crypto.workspace = true
@@ -57,6 +61,7 @@ data-encoding.workspace = true
 tempfile.workspace = true
 
 [dev-dependencies]
+rtk-sdk = { path = ".", default-features = false, features = ["test-support"] }
 age.workspace = true
 rtk-custodian = { workspace = true, features = ["adapter-http"] }
 rtk-secrets.workspace = true

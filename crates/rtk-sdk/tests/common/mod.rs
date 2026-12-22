@@ -881,7 +881,7 @@ pub async fn join(_pki: &Pki, a: &Member, a_client: &BrokerClient, b: &Member, s
     };
     let pending = a.endpoint.admit(offer).await.unwrap();
     a_client.wait_accepted(pending.commit, WAIT).await.unwrap();
-    let welcome = a.endpoint.welcome(pending).await.unwrap();
+    let welcome = released_welcome(a, &pending).await;
     b.endpoint.accept_welcome(welcome).await.unwrap();
     // The admission is complete when the newcomer holds the space's locator key, which the
     // committer sends it right after the commit.
@@ -889,6 +889,30 @@ pub async fn join(_pki: &Pki, a: &Member, a_client: &BrokerClient, b: &Member, s
         b.endpoint.create_space_locator(space).await.is_ok()
     })
     .await;
+}
+
+/// The committer's Welcome once it may go out: in a space with calls, once an anchor of the
+/// epoch it opens is sequenced (`policy-input-stale` until then).
+pub async fn released_welcome(
+    committer: &Member,
+    pending: &rtk_sdk::PendingAdmission,
+) -> rtk_sdk::Welcome {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            match committer.endpoint.welcome(*pending).await {
+                Ok(welcome) => return welcome,
+                Err(error)
+                    if rtk_types::HasOutcome::outcome(&error)
+                        == rtk_types::Outcome::PolicyInputStale =>
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(error) => panic!("the Welcome: {error:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the Welcome is released")
 }
 
 /// The member's controller accepts what waits in its airlock for `space`, in a ceremony

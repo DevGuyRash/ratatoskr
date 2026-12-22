@@ -12,6 +12,7 @@ use std::{path::PathBuf, sync::Arc};
 use tokio::sync::watch;
 
 pub(crate) mod bridge;
+mod call;
 pub mod config;
 pub mod daemon;
 pub mod device;
@@ -267,9 +268,14 @@ pub async fn dispatch_with_caller(
             .proposal(input.proposal)
             .await
             .map_err(domain)?;
-        if let rtk_sdk::TypedDecision::SpaceFork { destination, .. } =
-            rtk_codec::from_slice(&proposal.proposal.decision).map_err(domain)?
-        {
+        let decision: rtk_sdk::TypedDecision =
+            rtk_codec::from_slice(&proposal.proposal.decision).map_err(domain)?;
+        // Recording a call starts media at this endpoint, so the call driver completes it.
+        #[cfg(feature = "calls")]
+        if matches!(decision, rtk_sdk::TypedDecision::CallRecording(_)) {
+            return call::dispatch(operation, request, context).await;
+        }
+        if let rtk_sdk::TypedDecision::SpaceFork { destination, .. } = decision {
             let confirmation = input
                 .confirmation
                 .as_ref()
@@ -443,14 +449,10 @@ pub async fn dispatch_with_caller(
         NotifyAdd | NotifyRemove | NotifyList => {
             notify::dispatch(operation, request, context).await
         }
-        // Production media still awaits the independent §22.4 review.
-        CallStart | CallJoin | CallLeave | CallEnd | CallMute | CallRecord
-        | CallSetSpeakingMode => crate::api::reported(
-            operation,
-            Outcome::CapabilityAbsent,
-            None,
-            Some("unproven in this build"),
-        ),
+        CallMediaStatus | CallAudioWrite | CallAudioRead | CallStart | CallJoin | CallLeave
+        | CallEnd | CallMute | CallRecord | CallSetSpeakingMode => {
+            call::dispatch(operation, request, context).await
+        }
         BlobWrite | BlobRead | BlobRemove | BundleExport | BundleImport => {
             transfer::dispatch(operation, request, context).await
         }

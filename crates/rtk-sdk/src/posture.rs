@@ -45,6 +45,34 @@ impl Statement for MemberPosture {
         StatementClass::new("ratatoskr.sdk.member-posture", KeyClass::OrgRoot)
     }
 }
+/// The org-signed posture this device stores for `device`, as recorded.
+#[cfg(feature = "calls")]
+pub(crate) fn signed(tx: &Tx<'_>, device: DeviceId) -> Result<Option<Signed<MemberPosture>>> {
+    tx.get(POSTURE, device.as_bytes())
+}
+/// A posture another member presents for `device`, checked at the sequenced time `at`: signed
+/// by the org root of its principal and current then. Every member decides alike from it, where
+/// a posture looked up in its own store would depend on what that member happened to record.
+#[cfg(feature = "calls")]
+pub(crate) fn presented(
+    tx: &Tx<'_>,
+    trust: &crate::TrustAnchors,
+    value: &Signed<MemberPosture>,
+    device: DeviceId,
+    at: Timestamp,
+) -> Result<MemberPosture> {
+    let facts = crate::facts::load(tx, value.statement.principal)?.ok_or(Outcome::NotAdmitted)?;
+    let root = crate::trust::root_in(tx, trust, facts.credential.statement.org)
+        .map_err(|_| SdkError::Outcome(Outcome::NotAdmitted))?;
+    value
+        .verify(&root.key())
+        .map_err(|_| SdkError::Outcome(Outcome::SeparationRequired))?;
+    let posture = &value.statement;
+    if posture.device != device || posture.at > at || at >= posture.expires {
+        return Err(Outcome::SeparationRequired.into());
+    }
+    Ok(posture.clone())
+}
 pub(crate) fn current(
     tx: &Tx<'_>,
     trust: &crate::TrustAnchors,

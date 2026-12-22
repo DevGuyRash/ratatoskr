@@ -13,6 +13,7 @@ To run one suite, add `--test` and the name in the first column. For example, `c
 | [scenarios](tests/scenarios.rs) | CLI, API and MCP responses, enrollment, remote TLS attachment, message and reply delivery, request claims and results, burn, web locators, gateway access and revocation, broker journal crashes and recovery |
 | [authority](tests/authority.rs) | Ticket and device-code enrollment, organization-managed devices, binding status, OPAQUE sessions and backup retrieval, authority restart and fencing |
 | [boundaries](tests/boundaries.rs) | Custodian import, confirmation, use, output filtering, revocation, sequenced budgets, media review gates and restart at three bootstrap boundaries |
+| [calls](tests/calls.rs) | A call served by the shipped `rtkd` through its media processes against a standalone broker, and withdrawal of a killed media process |
 | [links](tests/links.rs) | One-use and passphrase-protected pastes, drop box creation and screening of deposits |
 | [delivery_coordination](tests/delivery_coordination.rs) | Durable decisions and disputes, commit and reveal, cancellation, claim fencing and summaries |
 | [fork_attachments](tests/fork_attachments.rs) | Fork creation, held attachment uploads and restart on both stores |

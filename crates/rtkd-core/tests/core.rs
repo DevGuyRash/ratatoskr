@@ -22,6 +22,36 @@ fn websocket_broker_configuration_accepts_the_shipped_session_path() {
 }
 
 #[test]
+fn call_provisioning_has_no_default_measurement_and_refuses_unusable_values() {
+    // B4 sets the participant cap from a measurement, so none is assumed.
+    let defaults = DaemonConfig::from_toml("").unwrap();
+    assert_eq!(defaults.calls().measured_downlink_bps, None);
+    assert_eq!(
+        defaults.calls().bind_ip,
+        std::net::IpAddr::from(std::net::Ipv4Addr::LOCALHOST)
+    );
+    let toml = "[calls]\nbind_ip=\"192.0.2.7\"\nmeasured_downlink_bps=160000\ncomponent_directory=\"/usr/libexec/rtk\"\n";
+    let config = DaemonConfig::from_toml(toml).unwrap();
+    assert_eq!(config.calls().measured_downlink_bps, Some(160_000));
+    let again = DaemonConfig::from_toml(&config.to_toml().unwrap()).unwrap();
+    assert_eq!(again.calls().bind_ip, config.calls().bind_ip);
+    assert_eq!(
+        again.calls().component_directory,
+        config.calls().component_directory
+    );
+    for refused in [
+        "[calls]\nbind_ip=\"0.0.0.0\"\n",
+        "[calls]\nbind_ip=\"224.0.0.1\"\n",
+        // Below the 80 kbit/s one stream costs, not even a two-party call fits.
+        "[calls]\nmeasured_downlink_bps=79999\n",
+        "[calls]\ncomponent_directory=\"relative/path\"\n",
+        "[calls]\nreview_record=\"present\"\n",
+    ] {
+        assert!(DaemonConfig::from_toml(refused).is_err(), "{refused}");
+    }
+}
+
+#[test]
 fn a_webauthn_relying_party_is_a_domain_with_an_exact_origin_on_it() {
     let config = DaemonConfig::from_toml(
         "[webauthn]\nrp_id = \"example.org\"\norigin = \"https://login.example.org\"\n",

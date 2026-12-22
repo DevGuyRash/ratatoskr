@@ -409,6 +409,28 @@ pub(crate) fn apply_sequenced(
             crate::introduction::hold(ctx, record, message, sender, bytes)?;
         }
         Payload::Control(ControlPayload::Domain { name, body: bytes }) => match name.as_str() {
+            #[cfg(feature = "calls")]
+            crate::calls::CONTROL if !history_only => {
+                if let Err(error) = crate::calls::receive(ctx, annotation, header, sender, bytes) {
+                    return Ok(Some(void(error)?));
+                }
+            }
+            #[cfg(feature = "calls")]
+            crate::calls::ANCHOR if !history_only => {
+                if let Err(error) =
+                    crate::calls::anchor::receive(ctx, annotation, header, sender, bytes)
+                {
+                    return Ok(Some(void(error)?));
+                }
+            }
+            // Call input this device takes as history only leaves its call state behind the
+            // members': it stops checking anchors and running calls there (§5.1).
+            #[cfg(feature = "calls")]
+            crate::calls::CONTROL | crate::calls::ANCHOR | crate::authority::CONTROL
+                if history_only =>
+            {
+                crate::calls::anchor::lost(ctx, record.space)?;
+            }
             crate::acceptance::CONTROL if !history_only => {
                 if let Err(error) = crate::acceptance::receive(
                     ctx,
@@ -1933,6 +1955,12 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let pending = crate::ceremony::pending(ctx.tx, proposal)?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            #[cfg(feature = "calls")]
+            if let crate::TypedDecision::CallRecording(decision) =
+                crate::ceremony::decision(&pending)?
+            {
+                return crate::calls::confirm_recording(ctx, pending, confirmation, decision);
+            }
             if let crate::TypedDecision::EgressExpansion {
                 space,
                 sequence,

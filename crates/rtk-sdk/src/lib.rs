@@ -44,6 +44,9 @@
 //! [`BurnRequest`](rtk_proto::BurnRequest) the broker's burn path consumes.
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "calls")]
+pub mod calls;
+
 pub mod public_fetch;
 /// Canonical managed-quote digest from the retention implementation (PRD §6.7).
 pub use rtk_retention::derivatives::excerpt_digest;

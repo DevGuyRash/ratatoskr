@@ -310,6 +310,21 @@ impl OperationSpec {
         if self.id == StateWrite {
             result.push(F::EpochStale);
         }
+        if matches!(
+            self.id,
+            CallStart
+                | CallJoin
+                | CallLeave
+                | CallEnd
+                | CallMute
+                | CallRecord
+                | CallAudioWrite
+                | CallAudioRead
+        ) {
+            // A call is named by its announcement, which another start can supersede, and a
+            // join can race an MLS commit that changes the key epoch.
+            result.extend([F::NotVisible, F::TargetMismatch, F::EpochStale]);
+        }
         result.sort_by_key(ToString::to_string);
         result.dedup_by(|a, b| outcomes::same_family(a, b));
         result
@@ -762,12 +777,15 @@ catalogue! {
     GatewayStop: "gateway.stop", 2, Empty => Empty, Write, false, "Stop gateway service without weakening delegate isolation.";
     DelegateCreate: "delegate.create", 2, DelegateCreateRequest => DelegateView, Identity, false, "Create a scoped delegate and separated credential handoff.";
     DelegateRevoke: "delegate.revoke", 2, PrincipalRequest => Committed, Identity, false, "Revoke a delegate and its future actions.";
-    CallStart: "call.start", 4, CallStartRequest => CallView, Write, false, "Start an MLS-keyed call with the selected speaking policy; media assurance is unproven until reviewed.";
-    CallJoin: "call.join", 4, CallRequest => CallView, Write, false, "Join the announced call as an authorized participant; media assurance is unproven until reviewed.";
-    CallLeave: "call.leave", 4, CallRequest => CallView, Write, false, "Leave the announced call and stop receiving media; media assurance is unproven until reviewed.";
-    CallEnd: "call.end", 4, CallRequest => CallView, Write, false, "End the announced call for its participants under call policy; media assurance is unproven until reviewed.";
-    CallMute: "call.mute", 4, CallControlRequest => CallView, Write, false, "Change the named participant mute state under moderation policy; media assurance is unproven until reviewed.";
-    CallRecord: "call.record", 2, CallRecordRequest => ProposalView, Write, false, "Propose recording the call through the required consent ceremony; media assurance is unproven until reviewed.";
+    CallStart: "call.start", 5, CallStartRequest => CallView, Write, false, "Start an MLS-keyed call with the selected speaking policy; media assurance is unproven until reviewed.";
+    CallJoin: "call.join", 5, CallRequest => CallView, Write, false, "Join the announced call as an authorized participant; media assurance is unproven until reviewed.";
+    CallLeave: "call.leave", 5, CallRequest => CallView, Write, false, "Leave the announced call and stop receiving media; media assurance is unproven until reviewed.";
+    CallEnd: "call.end", 5, CallRequest => CallView, Write, false, "End the announced call for its participants under call policy; media assurance is unproven until reviewed.";
+    CallMute: "call.mute", 5, CallControlRequest => CallView, Write, false, "Change the named participant mute state under moderation policy; media assurance is unproven until reviewed.";
+    CallRecord: "call.record", 3, CallRecordRequest => ProposalView, Write, false, "Propose recording the call through the required consent ceremony; media assurance is unproven until reviewed.";
+    CallMediaStatus: "call.media_status", 1, CallRequest => CallMediaView, Read, false, "Read call membership, this endpoint's media connection, the recorders and the participant cap; media assurance is unproven until reviewed.";
+    CallAudioWrite: "call.audio_write", 1, CallAudioInput => Empty, Write, false, "Queue one 20 ms PCM16 capture frame for this endpoint's media process; a full queue is overloaded.";
+    CallAudioRead: "call.audio_read", 1, CallRequest => CallAudioBatch, Write, false, "Drain the bounded playback queue of decoded frames from the other participants.";
     BlobWrite: "blob.write", 3, BlobWriteRequest => BlobStatus, Write, false, "Stage a bounded chunk in the authenticated caller's namespace; offsets are contiguous and retries must match stored bytes.";
     BlobRead: "blob.read", 3, BlobReadRequest => AttachmentChunk, Read, false, "Read a bounded range of the caller's staged export; an ID is never authority across callers.";
     BlobRemove: "blob.remove", 3, BlobRequest => Empty, Write, false, "Discard the caller's staged transfer; the daemon also expires abandoned transfers.";
