@@ -1394,38 +1394,6 @@ impl Endpoint {
             .await
     }
 
-    /// The first step of readmitting a restored device (§4.6): an `invite` holder commits the
-    /// removal of its old leaf, so its fresh leaf can be added.
-    pub(crate) async fn remove_for_readmission(
-        &self,
-        request: crate::rejoin::RejoinRequest,
-    ) -> Result<OutboxId> {
-        self.run_changed(move |ctx| {
-            let space = request.space;
-            let device = request.certificate.statement.device;
-            let body = rtk_codec::to_vec(&crate::rejoin::ReadmissionConsent {
-                target: device,
-                consent: request.consent,
-            })?;
-            crate::rejoin::record_readmission(ctx, space, ctx.inner.device, &body)?;
-            let record = load(ctx.tx, space)?;
-            let carrier = outbox::queue(
-                ctx,
-                Compose::new(
-                    space,
-                    record.main_thread,
-                    Payload::Control(ControlPayload::Domain {
-                        name: crate::rejoin::READMISSION_CONTROL.into(),
-                        body,
-                    }),
-                ),
-            )?;
-            outbox::prepare_membership(ctx, space, Some(carrier))?;
-            remove_device(ctx, space, device, true)
-        })
-        .await
-    }
-
     /// What changed in a space's membership since this device last acknowledged it: shown
     /// before the next send (§4.3 rule 49). A new device of an existing principal is always its
     /// own entry. Under `expansion: hold` it carries the ceremony proposal a human confirms.
@@ -3029,6 +2997,35 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, offer: JoinOffer) -> Result<PendingAdmiss
     })
 }
 
+/// The first step of readmitting a restored device (§4.6): an `invite` holder commits the
+/// removal of its old leaf, so its fresh leaf can be added.
+pub(crate) fn remove_for_readmission(
+    ctx: &mut Ctx<'_>,
+    request: crate::rejoin::RejoinRequest,
+) -> Result<OutboxId> {
+    let space = request.space;
+    let device = request.certificate.statement.device;
+    let body = rtk_codec::to_vec(&crate::rejoin::ReadmissionConsent {
+        target: device,
+        consent: request.consent,
+    })?;
+    crate::rejoin::record_readmission(ctx, space, ctx.inner.device, &body)?;
+    let record = load(ctx.tx, space)?;
+    let carrier = outbox::queue(
+        ctx,
+        Compose::new(
+            space,
+            record.main_thread,
+            Payload::Control(ControlPayload::Domain {
+                name: crate::rejoin::READMISSION_CONTROL.into(),
+                body,
+            }),
+        ),
+    )?;
+    outbox::prepare_membership(ctx, space, Some(carrier))?;
+    remove_device(ctx, space, device, true)
+}
+
 pub(crate) fn remove_device(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
@@ -3180,6 +3177,9 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<Spac
         .find(|head| head.sender == ctx.inner.device)
         .copied();
     let previous = find(ctx.tx, space)?;
+    let rejoined = previous
+        .as_ref()
+        .is_some_and(|p| p.state == SpaceState::Rejoining);
     let record = SpaceRecord {
         space,
         policy: statement.policy.clone(),
@@ -3211,6 +3211,9 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, welcome: Welcome) -> Result<Spac
         opened_at: ctx.now,
     };
     store(ctx.tx, &record)?;
+    if rejoined {
+        crate::rejoin::readmitted(ctx.tx, ctx.now)?;
+    }
     crate::label_state::accept_snapshot(ctx, space, &statement.label_snapshot)?;
     let members = crate::endpoint::with_mls_read(ctx, |p, v| {
         Ok(Group::from_space(space).info(p, v)?.members)

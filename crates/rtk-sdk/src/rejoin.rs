@@ -143,6 +143,28 @@ pub(crate) fn rejoin_state(tx: &Tx<'_>) -> Result<RejoinState> {
     Ok(tx.get(kind::SINGLETON, REJOIN)?.unwrap_or_default())
 }
 
+/// When a space last came back from rejoining with a fresh leaf: the feeds and the execution
+/// evidence must be resynchronized after that before the hold on E2/E3 work ends (§4.6 step 5).
+const READMITTED: &[u8] = b"rejoin-readmitted-at";
+
+/// Record that a rejoining space was readmitted now.
+pub(crate) fn readmitted(tx: &Tx<'_>, now: Timestamp) -> Result<()> {
+    tx.put(kind::SINGLETON, READMITTED, &now)
+}
+
+/// Whether any space still waits for its readmission with a fresh leaf.
+pub(crate) fn rejoining(tx: &Tx<'_>) -> Result<bool> {
+    Ok(space::all(tx)?
+        .iter()
+        .any(|record| record.state == SpaceState::Rejoining))
+}
+
+/// Whether the hold on E2/E3 work may end now: it is held, and no space still waits for its
+/// fresh leaf (none of a rejoining space's feeds has been replayed yet).
+pub(crate) fn resync_due(tx: &Tx<'_>) -> Result<bool> {
+    Ok(rejoin_state(tx)?.resync_pending && !rejoining(tx)?)
+}
+
 /// The startup check (spec 02 §4.5).
 pub(crate) fn startup(
     tx: &Tx<'_>,
@@ -348,16 +370,27 @@ impl Endpoint {
         self.run(|ctx| rejoin_state(ctx.tx)).await
     }
 
-    /// Complete resynchronization: the burn and revocation feeds must be current (applied
-    /// through [`apply_feeds`](Self::apply_feeds) after the restore) before E2/E3 work and secret
-    /// use resume (§4.6 rules 97–99).
+    /// Complete resynchronization: every space rejoined with a fresh leaf, and the burn and
+    /// revocation feeds and the execution evidence current since the restore and since the last
+    /// space came back (applied through [`apply_feeds`](Self::apply_feeds) after them), before
+    /// E2/E3 work and secret use resume (§4.6 rules 97–99). While a space still waits for its
+    /// readmission, none of its feeds has been replayed, and the hold stays
+    /// (`policy-input-stale`).
     pub async fn complete_resync(&self) -> Result<()> {
         self.run(|ctx| {
             let mut state = rejoin_state(ctx.tx)?;
+            if rejoining(ctx.tx)? {
+                return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+            }
             let marks = facts::marks(ctx.tx)?;
             let since = state
                 .detected_at
-                .unwrap_or(rtk_types::Timestamp::from_millis(0));
+                .unwrap_or(rtk_types::Timestamp::from_millis(0))
+                .max(
+                    ctx.tx
+                        .get(kind::SINGLETON, READMITTED)?
+                        .unwrap_or(rtk_types::Timestamp::from_millis(0)),
+                );
             let fresh = |head: Option<(rtk_proto::FeedHead, Timestamp)>, bound: DurationMs| {
                 head.is_some_and(|(_, at)| at >= since && ctx.now.saturating_since(at) <= bound)
             };
@@ -458,35 +491,42 @@ impl Endpoint {
     /// First step of readmitting a restored device (an `invite` holder): commit the removal of
     /// its old leaf.
     pub async fn readmit_remove(&self, request: &RejoinRequest) -> Result<OutboxId> {
-        self.remove_for_readmission(request.clone()).await
+        let request = request.clone();
+        self.run_changed(move |ctx| space::remove_for_readmission(ctx, request))
+            .await
     }
 
     /// Second step, once the removal is merged: admit the device's fresh leaf through the
     /// ordinary consent-gated path.
     pub async fn readmit_add(&self, request: RejoinRequest) -> Result<PendingAdmission> {
-        let invitation = self
-            .invite(request.space, request.certificate.statement.principal)
-            .await?;
-        let space = request.space;
-        let device = request.certificate.statement.device;
-        let egress = self
-            .run(move |ctx| {
-                ctx.tx.get(
-                    "admission-egress",
-                    &[space.as_bytes().as_slice(), device.as_bytes()].concat(),
-                )
-            })
-            .await?;
-        self.admit(crate::space::JoinOffer {
+        self.run_changed(move |ctx| readmit_add(ctx, request)).await
+    }
+}
+
+/// Invite the restored device's principal and queue the Add of its fresh leaf through the
+/// ordinary consent-gated admission (§4.3, §4.6 step 4).
+fn readmit_add(
+    ctx: &mut crate::endpoint::Ctx<'_>,
+    request: RejoinRequest,
+) -> Result<PendingAdmission> {
+    let space = request.space;
+    let device = request.certificate.statement.device;
+    let invitation = space::invite(ctx, space, request.certificate.statement.principal)?;
+    let egress = ctx.tx.get(
+        "admission-egress",
+        &[space.as_bytes().as_slice(), device.as_bytes()].concat(),
+    )?;
+    space::admit(
+        ctx,
+        space::JoinOffer {
             egress,
             permission: request.permission,
             invitation,
             key_package: request.key_package,
             consent: request.consent,
             certificate: request.certificate,
-        })
-        .await
-    }
+        },
+    )
 }
 
 /// A restored device's readmission in progress for one space (§4.6 step 4), kept so a restart
@@ -498,6 +538,11 @@ const READMIT: &str = "readmission-pending";
 const REJOIN_WAIT: DurationMs = DurationMs::from_hours(1);
 /// How long each readmission commit is awaited in one pass.
 const COMMIT_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+/// How long a readmitter waits after its first refused or failed step before it tries again; each
+/// further failure doubles the wait, up to [`RETRY_MAX`].
+const RETRY_FIRST: DurationMs = DurationMs::from_secs(5);
+/// The longest wait between two tries of one readmission.
+const RETRY_MAX: DurationMs = DurationMs::from_mins(5);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct RejoinFlow {
@@ -535,6 +580,10 @@ struct PendingReadmission {
     requester: PrincipalId,
     rejoin: RejoinRequest,
     phase: ReadmitPhase,
+    /// Failed or refused tries since the last step that succeeded.
+    failures: u32,
+    /// Not tried again before then.
+    retry_at: Option<Timestamp>,
 }
 
 fn readmit_key(space: SpaceId, request: rtk_types::RequestId) -> Vec<u8> {
@@ -542,9 +591,14 @@ fn readmit_key(space: SpaceId, request: rtk_types::RequestId) -> Vec<u8> {
 }
 
 /// The principal a restored device asks to readmit it: a holder of `invite`, preferring another
-/// principal over this device's own (whose other devices may hold the space). The restored
-/// device has no group state, so the space's policy is what it knows of the holders.
-fn readmitter(ctx: &mut crate::endpoint::Ctx<'_>, space: SpaceId) -> Result<PrincipalId> {
+/// principal over this device's own (whose other devices may hold the space), and after one
+/// that did not answer (`after`), the next holder in that order. The restored device has no
+/// group state, so the space's policy is what it knows of the holders.
+fn readmitter(
+    ctx: &mut crate::endpoint::Ctx<'_>,
+    space: SpaceId,
+    after: Option<PrincipalId>,
+) -> Result<PrincipalId> {
     let record = space::load(ctx.tx, space)?;
     let me = ctx.principal()?;
     let mut holders: Vec<PrincipalId> = record
@@ -555,9 +609,12 @@ fn readmitter(ctx: &mut crate::endpoint::Ctx<'_>, space: SpaceId) -> Result<Prin
         .filter(|principal| record.policy.holds(*principal, "invite"))
         .collect();
     holders.sort_by_key(|principal| (*principal == me, *principal));
+    let next = after
+        .and_then(|previous| holders.iter().position(|holder| *holder == previous))
+        .map_or(0, |index| (index + 1) % holders.len());
     holders
-        .into_iter()
-        .next()
+        .get(next)
+        .copied()
         .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))
 }
 
@@ -618,6 +675,8 @@ pub(crate) fn receive_rejoin_notice(
                 requester,
                 rejoin,
                 phase: ReadmitPhase::Remove,
+                failures: 0,
+                retry_at: None,
             },
         )?;
     }
@@ -656,10 +715,10 @@ impl Endpoint {
                 failure.get_or_insert(error);
             }
         }
-        // Resynchronizing the feeds and the execution evidence ends the hold (step 5).
-        if rejoining.is_empty()
-            && self.startup_state() == StartupState::Restored
-            && self.resync_pending().await?
+        // Resynchronizing the feeds and the execution evidence ends the hold (step 5), once no
+        // space still waits for its readmission.
+        if self.startup_state() == StartupState::Restored
+            && self.run(|ctx| resync_due(ctx.tx)).await?
         {
             client.refresh_authority().await?;
         }
@@ -667,12 +726,15 @@ impl Endpoint {
     }
 
     async fn rejoin_space(&self, client: &crate::BrokerClient, space: SpaceId) -> Result<()> {
-        let flow = self
+        // A request that lapsed unanswered names the readmitter that did not answer: the next
+        // request asks the next holder.
+        let (flow, unanswered) = self
             .run(move |ctx| {
-                Ok(ctx
-                    .tx
-                    .get::<RejoinFlow>(FLOW, space.as_bytes())?
-                    .filter(|flow| flow.expires > ctx.now))
+                Ok(match ctx.tx.get::<RejoinFlow>(FLOW, space.as_bytes())? {
+                    Some(flow) if flow.expires > ctx.now => (Some(flow), None),
+                    Some(flow) => (None, Some(flow.readmitter)),
+                    None => (None, None),
+                })
             })
             .await?;
         let flow = match flow {
@@ -681,7 +743,7 @@ impl Endpoint {
                 let (readmitter, request) = self
                     .run(move |ctx| {
                         Ok((
-                            readmitter(ctx, space)?,
+                            readmitter(ctx, space, unanswered)?,
                             rtk_types::RequestId::from_bytes(ctx.random()),
                         ))
                     })
@@ -726,13 +788,21 @@ impl Endpoint {
 
     /// Perform the readmissions this device was asked for (§4.6 step 4): commit the removal of
     /// each restored device's old leaf, add its fresh leaf through the consent-gated admission
-    /// path, and hand it the Welcome. Progress is durable, so a restart resumes each one.
+    /// path, and hand it the Welcome. Progress is durable, and each commit is queued in the same
+    /// transaction that records its step, so a restart resumes each one where it stood (failpoint
+    /// `readmission.after_step` follows each such transaction). Each
+    /// readmission takes each step at most once per pass; one that is refused or fails waits
+    /// before it is tried again, longer after each failure, so no readmission holds up the
+    /// others or the upkeep that calls this. The first fault is returned after the pass.
     pub async fn drive_readmissions(&self, client: &crate::BrokerClient) -> Result<()> {
         let pending = self
             .run(|ctx| ctx.tx.scan::<PendingReadmission>(READMIT, &[]))
             .await?;
         let mut failure = None;
         for (key, readmission) in pending {
+            if readmission.retry_at.is_some_and(|at| at > self.now()) {
+                continue;
+            }
             if let Err(error) = self.readmit(client, key, readmission).await {
                 failure.get_or_insert(error);
             }
@@ -749,8 +819,8 @@ impl Endpoint {
         let space = readmission.rejoin.space;
         let device = readmission.rejoin.certificate.statement.device;
         let expiry = readmission.rejoin.consent.statement.expiry;
-        // A commit the sequencer refused is retried from the step it belongs to; one that is
-        // only slow to arrive is awaited again at the next pass.
+        // A commit the sequencer refused is retried from the step it belongs to, at a later
+        // pass; one that is only slow to arrive is awaited again at the next pass.
         let settled = |error: &SdkError| {
             !matches!(
                 error.outcome(),
@@ -761,6 +831,7 @@ impl Endpoint {
                     | Outcome::OutcomeUnknown { .. }
             )
         };
+        // Every step moves the phase forward, or ends this pass: at most four steps.
         loop {
             if self.now() >= expiry {
                 // The device's consent lapsed: it asks again with a fresh one.
@@ -768,35 +839,63 @@ impl Endpoint {
                     .run_changed(move |ctx| ctx.tx.delete(READMIT, &key))
                     .await;
             }
-            readmission.phase = match readmission.phase {
-                // A removal this endpoint committed before it could record so is not repeated.
-                ReadmitPhase::Remove if !self.holds_leaf(space, device).await? => ReadmitPhase::Add,
+            match readmission.phase.clone() {
+                // A removal another commit made is not repeated.
+                ReadmitPhase::Remove if !self.holds_leaf(space, device).await? => {
+                    readmission.phase = ReadmitPhase::Add;
+                    self.keep_readmission(&key, &readmission).await?;
+                }
                 ReadmitPhase::Remove => {
-                    let removal = self.readmit_remove(&readmission.rejoin).await?;
-                    ReadmitPhase::Removing(removal)
+                    let (at, mut value) = (key.clone(), readmission.clone());
+                    let step = self
+                        .run_changed(move |ctx| {
+                            let removal = space::remove_for_readmission(ctx, value.rejoin.clone())?;
+                            value.phase = ReadmitPhase::Removing(removal);
+                            ctx.tx.put(READMIT, &at, &value)?;
+                            Ok(value)
+                        })
+                        .await;
+                    match step {
+                        Ok(value) => readmission = value,
+                        Err(error) => return self.defer(&key, readmission, error).await,
+                    }
+                    rtk_env::failpoint!("readmission.after_step")?;
                 }
                 ReadmitPhase::Removing(removal) => {
                     match client.wait_accepted(removal, COMMIT_WAIT).await {
-                        Ok(_) => ReadmitPhase::Add,
+                        Ok(_) => readmission.phase = ReadmitPhase::Add,
                         Err(error) if !settled(&error) => return Err(error),
-                        Err(_) if self.holds_leaf(space, device).await? => ReadmitPhase::Remove,
-                        Err(_) => ReadmitPhase::Add,
+                        Err(error) if self.holds_leaf(space, device).await? => {
+                            readmission.phase = ReadmitPhase::Remove;
+                            return self.defer(&key, readmission, error).await;
+                        }
+                        Err(_) => readmission.phase = ReadmitPhase::Add,
                     }
+                    self.keep_readmission(&key, &readmission).await?;
                 }
                 ReadmitPhase::Add => {
-                    let pending = self.readmit_add(readmission.rejoin.clone()).await?;
-                    ReadmitPhase::Adding(pending)
+                    let (at, mut value) = (key.clone(), readmission.clone());
+                    let step = self
+                        .run_changed(move |ctx| {
+                            let pending = readmit_add(ctx, value.rejoin.clone())?;
+                            value.phase = ReadmitPhase::Adding(pending);
+                            ctx.tx.put(READMIT, &at, &value)?;
+                            Ok(value)
+                        })
+                        .await;
+                    match step {
+                        Ok(value) => readmission = value,
+                        Err(error) => return self.defer(&key, readmission, error).await,
+                    }
+                    rtk_env::failpoint!("readmission.after_step")?;
                 }
                 ReadmitPhase::Adding(pending) => {
                     match client.wait_accepted(pending.commit, COMMIT_WAIT).await {
                         Ok(_) => {}
                         Err(error) if !settled(&error) => return Err(error),
-                        Err(_) => {
+                        Err(error) => {
                             readmission.phase = ReadmitPhase::Add;
-                            let (at, value) = (key.clone(), readmission.clone());
-                            self.run_changed(move |ctx| ctx.tx.put(READMIT, &at, &value))
-                                .await?;
-                            continue;
+                            return self.defer(&key, readmission, error).await;
                         }
                     }
                     let welcome = self.welcome(pending).await?;
@@ -814,10 +913,36 @@ impl Endpoint {
                         .run_changed(move |ctx| ctx.tx.delete(READMIT, &key))
                         .await;
                 }
-            };
-            let (at, value) = (key.clone(), readmission.clone());
-            self.run_changed(move |ctx| ctx.tx.put(READMIT, &at, &value))
-                .await?;
+            }
         }
+    }
+
+    /// Record a readmission's progress after a step that succeeded.
+    async fn keep_readmission(&self, key: &[u8], readmission: &PendingReadmission) -> Result<()> {
+        let (at, mut value) = (key.to_vec(), readmission.clone());
+        value.failures = 0;
+        value.retry_at = None;
+        self.run_changed(move |ctx| ctx.tx.put(READMIT, &at, &value))
+            .await
+    }
+
+    /// Record a refused or failed step: the readmission is tried again from its recorded phase
+    /// after a wait that doubles with each failure in a row, and the error ends this pass.
+    async fn defer(
+        &self,
+        key: &[u8],
+        mut readmission: PendingReadmission,
+        error: SdkError,
+    ) -> Result<()> {
+        readmission.failures = readmission.failures.saturating_add(1);
+        let wait = RETRY_FIRST
+            .as_millis()
+            .saturating_mul(1u64 << readmission.failures.saturating_sub(1).min(16))
+            .min(RETRY_MAX.as_millis());
+        readmission.retry_at = Some(self.now().saturating_add(DurationMs::from_millis(wait)));
+        let at = key.to_vec();
+        self.run_changed(move |ctx| ctx.tx.put(READMIT, &at, &readmission))
+            .await?;
+        Err(error)
     }
 }
