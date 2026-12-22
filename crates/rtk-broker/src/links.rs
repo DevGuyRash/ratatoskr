@@ -79,6 +79,21 @@ where
             }
         }
     }
+    // An L3 link is created and served through [`crate::gateway`], but inspected, listed and
+    // ended like any other link (§13.8).
+    let l3: rtk_types::CapabilityId = "link.l3"
+        .parse()
+        .map_err(|_| BrokerError::Failed("link capability"))?;
+    for op in [
+        endpoint::GET,
+        endpoint::LIST,
+        endpoint::REVOKE,
+        endpoint::INVALIDATE,
+    ] {
+        if router.route(&l3, op).is_none() {
+            router.register(l3.clone(), op, handler.clone())?;
+        }
+    }
     // A handle is created without an attempt to journal (§13.5): only under `link.l0`.
     let l0: rtk_types::CapabilityId = "link.l0"
         .parse()
@@ -573,6 +588,7 @@ fn level_of(capability: &str) -> BrokerResult<LinkLevel> {
         "link.l0" => LinkLevel::L0,
         "link.l1" => LinkLevel::L1,
         "link.l2" => LinkLevel::L2,
+        "link.l3" => LinkLevel::L3,
         _ => return Err(BrokerError::refused(Outcome::CapabilityAbsent)),
     })
 }

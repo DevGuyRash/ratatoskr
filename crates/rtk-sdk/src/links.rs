@@ -1781,7 +1781,7 @@ impl BrokerClient {
             return Ok(saved.draft.level);
         }
         // A link of someone else's: each level answers only for its own links.
-        for level in [LinkLevel::L1, LinkLevel::L2, LinkLevel::L0] {
+        for level in [LinkLevel::L1, LinkLevel::L2, LinkLevel::L3, LinkLevel::L0] {
             let found = self
                 .domain_request(
                     capability(level)?,
