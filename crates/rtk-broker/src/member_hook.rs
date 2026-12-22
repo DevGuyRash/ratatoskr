@@ -26,6 +26,7 @@ pub(crate) struct Service {
     network: std::sync::OnceLock<rtk_net::Network>,
     workers: Workers,
     active: Mutex<BTreeSet<(SpaceId, DeviceId)>>,
+    pinging: Mutex<BTreeSet<(SpaceId, rtk_types::RegistrationId)>>,
     visits: tokio::sync::Semaphore,
 }
 
@@ -50,11 +51,32 @@ impl Service {
             network: network.map(Into::into).unwrap_or_default(),
             workers,
             active: Default::default(),
+            pinging: Default::default(),
             visits: tokio::sync::Semaphore::new(limits.pool_workers),
         })
     }
 
-    fn network(&self, clock: Arc<dyn rtk_env::Clock>) -> BrokerResult<&rtk_net::Network> {
+    pub(crate) fn workers(&self) -> &Workers {
+        &self.workers
+    }
+    /// Take the one worker slot of a ping registration; `false` when it is taken.
+    pub(crate) fn begin_ping(&self, space: SpaceId, id: rtk_types::RegistrationId) -> bool {
+        self.pinging
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((space, id))
+    }
+    pub(crate) fn end_ping(&self, space: SpaceId, id: rtk_types::RegistrationId) {
+        self.pinging
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(space, id));
+    }
+
+    pub(crate) fn network(
+        &self,
+        clock: Arc<dyn rtk_env::Clock>,
+    ) -> BrokerResult<&rtk_net::Network> {
         if let Some(net) = self.network.get() {
             return Ok(net);
         }
@@ -64,10 +86,10 @@ impl Service {
     }
 }
 
-fn mapped(e: rtk_webhooks::Error) -> BrokerError {
+pub(crate) fn mapped(e: rtk_webhooks::Error) -> BrokerError {
     BrokerError::from_outcome(&e)
 }
-fn denied() -> BrokerError {
+pub(crate) fn denied() -> BrokerError {
     BrokerError::refused(Outcome::PolicyDenied)
 }
 
@@ -114,12 +136,21 @@ pub(crate) enum Operation {
         declaration: Option<(rtk_types::RegistrationId, rtk_types::PrincipalId)>,
     },
     Cursor(Vec<MessageRef>),
+    /// A ping registration's state, indexed while it is live.
+    Ping {
+        id: rtk_types::RegistrationId,
+        registrant: rtk_types::PrincipalId,
+        prior: Option<Vec<u8>>,
+        updated: Vec<u8>,
+        live_until: Option<rtk_types::Timestamp>,
+        declare: bool,
+    },
 }
 
 type Index = std::collections::BTreeMap<DeviceId, rtk_types::Timestamp>;
 
 impl Operation {
-    async fn submit<P, J>(
+    pub(crate) async fn submit<P, J>(
         self,
         shared: &Arc<Shared<P, J>>,
         space: SpaceId,
@@ -154,6 +185,20 @@ impl Operation {
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
+        if let Self::Ping {
+            id,
+            registrant,
+            declare: true,
+            ..
+        } = self
+        {
+            return Ok(Some(rtk_proto::AuthorityEvent::RegistrationDeclared {
+                space,
+                registration: *id,
+                registrant: *registrant,
+                kind: RegistrationKind::Webhook,
+            }));
+        }
         let Self::Save {
             prior,
             declaration: Some((registration, registrant)),
@@ -215,6 +260,49 @@ impl Operation {
                 tx.put(StateTable::Registers, index(), wire::encode(&devices)?)
                     .await?;
                 tx.put(StateTable::Registers, key(device), updated).await?;
+                tx.commit().await?;
+                Ok(rtk_types::Seq(0))
+            }
+            Self::Ping {
+                id,
+                registrant,
+                prior,
+                updated,
+                live_until,
+                ..
+            } => {
+                use crate::ping_hook;
+                if tx.get(StateTable::Registers, ping_hook::key(id)).await? != prior {
+                    return Err(BrokerError::refused(Outcome::CasConflict));
+                }
+                let mut live: ping_hook::Index = tx
+                    .get(StateTable::Registers, ping_hook::index())
+                    .await?
+                    .as_deref()
+                    .map(wire::decode)
+                    .transpose()?
+                    .unwrap_or_default();
+                live.retain(|held, (_, expires)| *expires > now && *held != id);
+                if let Some(until) = live_until {
+                    if live.len() >= limit
+                        || live
+                            .values()
+                            .filter(|(owner, _)| *owner == registrant)
+                            .count()
+                            >= ping_hook::PER_REGISTRANT
+                    {
+                        return Err(BrokerError::refused(Outcome::Overloaded));
+                    }
+                    live.insert(id, (registrant, until));
+                }
+                tx.put(
+                    StateTable::Registers,
+                    ping_hook::index(),
+                    wire::encode(&live)?,
+                )
+                .await?;
+                tx.put(StateTable::Registers, ping_hook::key(id), updated)
+                    .await?;
                 tx.commit().await?;
                 Ok(rtk_types::Seq(0))
             }

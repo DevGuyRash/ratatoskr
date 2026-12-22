@@ -84,6 +84,7 @@ pub mod mls;
 mod peer_trust;
 #[cfg(feature = "postgres")]
 pub mod pg;
+mod ping_hook;
 pub mod policy;
 mod pool;
 mod push;

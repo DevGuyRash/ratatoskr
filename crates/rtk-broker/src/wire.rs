@@ -112,6 +112,10 @@ pub mod ops {
     pub const NOTIFY_DECLARE: &str = "authority.notify-declare";
     pub const MEMBER_HOOK: &str = "authority.member-hook";
     pub const MEMBER_HOOK_STATUS: &str = "authority.member-hook-status";
+    pub const PING_HOOK: &str = "authority.ping-hook";
+    pub const PING_HOOK_STATUS: &str = "authority.ping-hook-status";
+    pub const WEBHOOK_DECLARE: &str = "authority.webhook-declare";
+    pub const WEBHOOK_GET: &str = "authority.webhook-get";
     pub const WEBHOOK_REMOVE: &str = "authority.webhook-remove";
     pub const WEBHOOK_REMOVED: &str = "authority.webhook-removed";
     pub const NOTIFY_REMOVE: &str = "authority.notify-remove";
@@ -845,6 +849,65 @@ pub struct OriginChallenge {
 }
 frame_body!(MemberHook, AUTHORITY_CAP, ops::MEMBER_HOOK);
 frame_body!(MemberHookStatus, AUTHORITY_CAP, ops::MEMBER_HOOK_STATUS);
+
+/// §17.3. A ping registration, which the broker itself delivers for and so holds the sink of.
+/// Only its registrant can act on it.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PingHook {
+    pub space: SpaceId,
+    pub action: PingHookAction,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub enum PingHookAction {
+    /// Needs `webhook:register:ping`. The registrant's endpoint chose the ID, which its sealed
+    /// `webhook-declared` control already names to every member.
+    Declare {
+        registration: rtk_types::RegistrationId,
+        sink_url: String,
+        expires: Timestamp,
+    },
+    Inspect(rtk_types::RegistrationId),
+    /// Fetch the origin's proof, or issue a new challenge when one is due.
+    Verify(rtk_types::RegistrationId),
+    /// Sign with a new key beside the current one, and challenge the origin again.
+    Rotate(rtk_types::RegistrationId),
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PingHookStatus {
+    pub registration: rtk_types::RegistrationId,
+    pub sink_url: String,
+    pub generation: rtk_types::Generation,
+    pub expires: Timestamp,
+    pub state: rtk_webhooks::registration::State,
+    pub internal_exception: Option<String>,
+    pub challenge: Option<OriginChallenge>,
+    /// The Ed25519 keys the sink pins: the one in force first, then those being retired.
+    pub keys: Vec<[u8; 32]>,
+    /// Failed attempts of the ping now waiting.
+    pub retrying: u32,
+    /// Pings given up after the retry horizon, newest last.
+    pub dead: Vec<rtk_webhooks::records::DeadLettered>,
+}
+frame_body!(PingHook, AUTHORITY_CAP, ops::PING_HOOK);
+frame_body!(PingHookStatus, AUTHORITY_CAP, ops::PING_HOOK_STATUS);
+
+/// §17.3. Record an egress or ingest registration, which its member's own endpoint serves, in the
+/// authority journal. The broker learns that it exists and whose it is, never a sink URL.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebhookDeclare {
+    pub space: SpaceId,
+    pub registration: rtk_types::RegistrationId,
+    /// Which right the registrant must hold.
+    pub ingest: bool,
+}
+frame_body!(WebhookDeclare, AUTHORITY_CAP, ops::WEBHOOK_DECLARE);
+/// The registrant's read of its registration's journaled state, answered as [`NotifyStatus`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebhookGet {
+    pub space: SpaceId,
+    pub registration: rtk_types::RegistrationId,
+}
+frame_body!(WebhookGet, AUTHORITY_CAP, ops::WEBHOOK_GET);
 
 /// §17.3. Only the principal recorded in the authority journal can remove its webhook.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -35,6 +35,7 @@ pub struct BrokerKeys {
     member_journal: Zeroizing<[u8; 32]>,
     kt_vrf: Zeroizing<[u8; 32]>,
     kt_log: TransparencySigningKey,
+    webhook: Zeroizing<[u8; 32]>,
 }
 
 impl BrokerKeys {
@@ -60,6 +61,7 @@ impl BrokerKeys {
             member_journal: derive(seed, b"member-journal-anchor")?,
             kt_vrf,
             kt_log,
+            webhook: derive(seed, b"webhook")?,
         })
     }
 
@@ -112,6 +114,24 @@ impl BrokerKeys {
     /// The key-transparency VRF key (a fresh handle on the same secret).
     pub(crate) fn kt_vrf(&self) -> VrfKey {
         VrfKey::from_secret(&self.kt_vrf)
+    }
+
+    /// The key a ping registration's sink pins at `generation` (§17.3). It is derived, so
+    /// rotating is a new generation and no signing key is ever written to the database.
+    pub(crate) fn webhook_signer(
+        &self,
+        registration: rtk_types::RegistrationId,
+        generation: rtk_types::Generation,
+    ) -> BrokerResult<rtk_webhooks::WebhookSigner> {
+        let mut info = b"ratatoskr.broker.webhook.".to_vec();
+        info.extend_from_slice(registration.as_bytes());
+        info.extend_from_slice(&generation.0.to_be_bytes());
+        let mut seed = Zeroizing::new([0u8; 32]);
+        hkdf_sha256(SALT, self.webhook.as_slice(), &info, seed.as_mut())
+            .map_err(|e| BrokerError::from_outcome(&e))?;
+        Ok(rtk_webhooks::WebhookSigner::Ed25519(
+            rtk_webhooks::Ed25519SigningKey::generate(&mut SeededRng::from_seed(*seed)),
+        ))
     }
 
     pub(crate) fn kt_log(&self) -> &TransparencySigningKey {
