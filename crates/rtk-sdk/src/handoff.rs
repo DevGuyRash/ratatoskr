@@ -132,15 +132,17 @@ impl Endpoint {
         .await
     }
     /// Configure the narrow input seam from a provider-verifying service. Registration needs
-    /// current authority and space administration; a host-confidential space refuses a
-    /// host-operated verifier. Production webhook registration is owned by rtk-webhooks.
+    /// current authority and `webhook:register:ingest` (PRD §17.3) or space administration; a
+    /// host-confidential space refuses a host-operated verifier.
     pub async fn register_ingest_route(&self, route: IngestRoute) -> Result<()> {
         self.run(move |ctx| {
             crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
             crate::recovery_evidence::require_ready(ctx)?;
             let record = crate::space::load(ctx.tx, route.space)?;
             crate::space::require_sendable(&record)?;
-            if !record.policy.holds(ctx.principal()?, "space:admin")
+            let me = ctx.principal()?;
+            if !(record.policy.holds(me, "webhook:register:ingest")
+                || record.policy.holds(me, "space:admin"))
                 || route.source.is_empty()
                 || route.source.len() > 256
             {

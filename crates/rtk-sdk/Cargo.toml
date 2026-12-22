@@ -9,10 +9,11 @@ repository.workspace = true
 publish.workspace = true
 
 [features]
-default = ["openpgp"]
+default = ["openpgp", "smime"]
 acme = ["rtk-net/acme"]
 ohttp = ["rtk-net/ohttp", "dep:rustls"]
 openpgp = ["rtk-identity/openpgp"]
+smime = ["rtk-identity/smime"]
 # B2: optional public service surfaces used by the separately built gateway.
 gateway = ["dep:rtk-api", "dep:rtk-ipc", "dep:rtk-custodian", "dep:rtk-webhooks", "dep:serde_json", "dep:rtk-secrets"]
 
