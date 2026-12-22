@@ -85,6 +85,9 @@ impl HasOutcome for KeyStoreError {
     /// - whatever the cryptographic error maps to, for a wrapped [`CryptoError`].
     fn outcome(&self) -> Outcome {
         match self {
+            KeyStoreError::Io(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                Outcome::PolicyDenied
+            }
             KeyStoreError::MachineBindingMismatch | KeyStoreError::InsecurePermissions { .. } => {
                 Outcome::PolicyDenied
             }

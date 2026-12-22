@@ -88,6 +88,33 @@ where
     Ok(handler)
 }
 
+/// Caller-supplied bytes alone cannot establish write-before-effect. The signed
+/// creation request binds the link to this exact attempt and is verified by LinkStore.
+pub(crate) async fn creation_ledger(
+    evidence: &impl JournalStore,
+    request: &rtk_links::wire::CreateRequest,
+) -> BrokerResult<rtk_labels::DisclosureLedger> {
+    let declaration = request.record.declaration();
+    let event = rtk_proto::EvidenceEvent::Attempt(Box::new(request.attempt.clone()));
+    let committed = evidence
+        .find_dedup(Scope::Space(declaration.space), event.dedup_key()?)
+        .await?
+        .ok_or(BrokerError::refused(Outcome::JournalUnavailable))?;
+    if committed.body() != event.to_body()? {
+        return Err(BrokerError::refused(Outcome::JournalUnavailable));
+    }
+    let mut ledger = rtk_labels::DisclosureLedger::new(declaration.space);
+    ledger
+        .replay_for_exported_object(
+            request.attempt.clone(),
+            rtk_labels::ledger::ExportedObjectId::Link(declaration.link),
+            rtk_types::Seq(committed.position()),
+            &mut rtk_labels::LabelHistory::new(),
+        )
+        .map_err(|e| BrokerError::from_outcome(&e))?;
+    Ok(ledger)
+}
+
 /// The deployment-scope index entry mapping a link to its space.
 fn index_key(link: LinkId) -> BrokerResult<DedupKey> {
     Ok(DedupKey(rtk_proto::tagged_digest(
@@ -249,24 +276,9 @@ where
                 ) {
                     return Err(BrokerError::refused(Outcome::Overloaded));
                 }
-                // Only an actually journaled attempt supplies the creation ledger: the
-                // client's copy of the attempt alone never satisfies write-before-effect.
-                let mut ledger = rtk_labels::DisclosureLedger::new(space);
-                let mut history = rtk_labels::LabelHistory::new();
-                let event =
-                    rtk_proto::EvidenceEvent::Attempt(Box::new(signed.statement.attempt.clone()));
-                let committed = shared
-                    .journals
-                    .evidence
-                    .find_dedup(Scope::Space(space), event.dedup_key()?)
-                    .await?
-                    .ok_or(BrokerError::refused(Outcome::JournalUnavailable))?;
-                if committed.body() != event.to_body()? {
-                    return Err(BrokerError::refused(Outcome::JournalUnavailable));
-                }
-                ledger
-                    .replay(event, rtk_types::Seq(committed.position()), &mut history)
-                    .map_err(|e| BrokerError::from_outcome(&e))?;
+                let ledger =
+                    crate::links::creation_ledger(&shared.journals.evidence, &signed.statement)
+                        .await?;
                 let store = self.store(&shared, space, &restore)?;
                 store
                     .create_request(
@@ -311,7 +323,9 @@ where
                     return Err(BrokerError::refused(Outcome::Overloaded));
                 }
                 // A handle exists only while its space is Unlisted or Listed (§13.9).
-                if !handle_visible(&shared, space).await? {
+                if declaration.admission_key.is_none()
+                    || declaration.admission_key != handle_key(&shared, space).await?
+                {
                     return Err(BrokerError::refused(Outcome::PolicyDenied));
                 }
                 let store = self.store(&shared, space, &restore)?;
@@ -570,8 +584,12 @@ where
     Ok(signed.verify(&request.caller.key)?.clone())
 }
 
-/// Whether the space's visibility lets an L0 handle exist (§13.9): Unlisted or Listed.
-async fn handle_visible<P, J>(shared: &Shared<P, J>, space: SpaceId) -> BrokerResult<bool>
+/// A handle follows the current sequenced admission key (§13.9), including
+/// withdrawal during rotation and when the space returns to Private.
+async fn handle_key<P, J>(
+    shared: &Shared<P, J>,
+    space: SpaceId,
+) -> BrokerResult<Option<rtk_crypto::X25519Public>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -584,7 +602,10 @@ where
             .await?
             .ok_or_else(BrokerError::not_found)?,
     )?;
-    Ok(policy.visibility != rtk_types::Discoverability::Private)
+    if policy.visibility == rtk_types::Discoverability::Private {
+        return Ok(None);
+    }
+    Ok(policy.card.and_then(|card| card.statement.admission_key))
 }
 
 /// Current action-time facts for `d` (§13.8) from the broker's own authority state. Facts only
@@ -622,17 +643,16 @@ where
                 .is_some();
         }
     }
-    // An L0 handle exists only while the space is Unlisted or Listed (§13.9): stepping back
-    // to Private invalidates it for the future.
-    let visible = if d.level == LinkLevel::L0 {
-        handle_visible(shared, d.space).await?
+    let admission_key = if d.level == LinkLevel::L0 {
+        handle_key(shared, d.space).await?
     } else {
-        true
+        None
     };
     Ok(ActionFacts {
         creator_authorized: creator && !revoked && !ended,
         revoked_capabilities: BTreeSet::new(),
-        visible,
+        visible: d.level != LinkLevel::L0 || admission_key.is_some(),
+        admission_key,
         rate_allowed: true,
         burned,
         author_allows: true,

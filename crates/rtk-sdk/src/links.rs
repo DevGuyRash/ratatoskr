@@ -44,6 +44,7 @@ pub use shortener::{
 };
 
 const RECORD: &str = "link-record";
+const IMPORTED: &str = "link-import-ledger";
 const REFERENCE: &str = "link-reference";
 const SECRET: &str = "link-credential";
 const PASSPHRASE: &str = "link-passphrase";
@@ -771,6 +772,26 @@ pub(crate) struct LedgerLinks {
     pub ended: Vec<(LinkId, Timestamp)>,
 }
 
+/// The L3 operator holds no creator-side Saved record. Bind the broker-confirmed
+/// declaration in the same transaction as the disclosure and signature checks.
+#[cfg(feature = "gateway")]
+pub(crate) fn bind_import(tx: &crate::store::Tx<'_>, d: &Declaration) -> Result<()> {
+    if let Some(previous) = ledger_links(tx, d.space)?.bindings.get(&d.ledger) {
+        return if *previous == d.link {
+            Ok(())
+        } else {
+            Err(Outcome::Fenced.into())
+        };
+    }
+    let key = [
+        d.space.as_bytes().as_slice(),
+        d.ledger.as_bytes().as_slice(),
+    ]
+    .concat();
+    let binding = (d.ledger, d.link);
+    tx.put(IMPORTED, &key, &binding)
+}
+
 pub(crate) fn ledger_links(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<LedgerLinks> {
     let mut links = LedgerLinks::default();
     for (_, saved) in tx.scan::<Saved>(RECORD, &[])? {
@@ -784,6 +805,17 @@ pub(crate) fn ledger_links(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<
         }
         if let Some(at) = saved.ended_at {
             links.ended.push((saved.link, at));
+        }
+    }
+    for (_, (ledger, link)) in
+        tx.scan::<(rtk_proto::LedgerId, LinkId)>(IMPORTED, space.as_bytes())?
+    {
+        if links
+            .bindings
+            .insert(ledger, link)
+            .is_some_and(|old| old != link)
+        {
+            return Err(Outcome::Fenced.into());
         }
     }
     Ok(links)
@@ -1143,8 +1175,9 @@ impl CreationSystem<'_> {
                 }
                 let mut ledger = rtk_labels::DisclosureLedger::new(state.input.space);
                 ledger
-                    .replay(
-                        rtk_proto::EvidenceEvent::Attempt(Box::new(event.clone())),
+                    .replay_for_exported_object(
+                        event.clone(),
+                        rtk_labels::ledger::ExportedObjectId::Link(link),
                         position,
                         &mut rtk_labels::LabelHistory::new(),
                     )
@@ -1349,15 +1382,17 @@ impl BrokerClient {
     pub async fn ensure_admission_key(&self, space: SpaceId) -> Result<()> {
         self.endpoint.require_visible_space(space).await?;
         match self.endpoint.admission_public_key(space).await {
-            Ok(_) => return Ok(()),
-            Err(error) if error.outcome() == Outcome::PolicyInputStale => {}
+            Ok(_) => {}
+            Err(error) if error.outcome() == Outcome::PolicyInputStale => {
+                let receiver = self.endpoint.publish_admission_receiver(space).await?;
+                self.wait_accepted(receiver, WAIT).await?;
+                let rotation = self.endpoint.rotate_admission_key(space).await?;
+                self.wait_accepted(rotation, WAIT).await?;
+                self.endpoint.admission_public_key(space).await?;
+            }
             Err(error) => return Err(error),
         }
-        let receiver = self.endpoint.publish_admission_receiver(space).await?;
-        self.wait_accepted(receiver, WAIT).await?;
-        let rotation = self.endpoint.rotate_admission_key(space).await?;
-        self.wait_accepted(rotation, WAIT).await?;
-        self.endpoint.admission_public_key(space).await.map(|_| ())
+        self.endpoint.maintain_admission_key(self, space).await
     }
 
     /// Create a prepared link: wait for its typed request to be accepted, claim and run it
@@ -1450,11 +1485,8 @@ impl BrokerClient {
         match claim {
             Some(claim)
                 if claim.device == self.endpoint.device()
-                    && claim.at.saturating_add(crate::effect::CLAIM_LEASE)
-                        > self.endpoint.now() => {}
-            Some(claim)
-                if claim.at.saturating_add(crate::effect::CLAIM_LEASE) > self.endpoint.now() =>
-            {
+                    && claim.expires() > self.endpoint.now() => {}
+            Some(claim) if claim.expires() > self.endpoint.now() => {
                 return Err(Outcome::Fenced.into());
             }
             Some(claim) => {
@@ -1711,25 +1743,28 @@ impl BrokerClient {
         Ok(committed)
     }
 
+    async fn live_links(&self) -> Result<Vec<Declaration>> {
+        self.endpoint
+            .run(|ctx| {
+                Ok(ctx
+                    .tx
+                    .scan::<Saved>(RECORD, &[])?
+                    .into_iter()
+                    .filter(|(_, saved)| {
+                        saved.committed && saved.ended.is_none() && saved.draft.expiry > ctx.now
+                    })
+                    .map(|(_, saved)| saved.draft)
+                    .collect())
+            })
+            .await
+    }
+
     /// One sweep of the action-time checks of every live link this endpoint created (§13.8):
     /// serving ends, by a signed invalidation the broker journals, for a burn of an included
     /// message, a tightening by an included author, or the loss of the creator's own
     /// authority. A gap in what this endpoint knows ends nothing. Returns the links ended.
     pub async fn enforce_links(&self) -> Result<Vec<LinkId>> {
-        let candidates = self
-            .endpoint
-            .run(|ctx| {
-                let entries: Vec<(Vec<u8>, Saved)> = ctx.tx.scan(RECORD, &[])?;
-                Ok(entries
-                    .into_iter()
-                    .map(|(_, saved)| saved)
-                    .filter(|saved| {
-                        saved.committed && saved.ended.is_none() && saved.draft.expiry > ctx.now
-                    })
-                    .map(|saved| saved.draft)
-                    .collect::<Vec<_>>())
-            })
-            .await?;
+        let candidates = self.live_links().await?;
         let mut ended = Vec::new();
         for d in candidates {
             let checked = {
@@ -1818,52 +1853,6 @@ fn summary(info: rtk_links::endpoint::LinkInfo, origin: &str) -> Result<LinkSumm
         redemptions: info.redemptions,
         ip_classes: info.ip_classes,
     })
-}
-
-/// Owned, bounded enforcement of the action-time checks. It wakes on every change to the
-/// endpoint's state and at least every few seconds, and a fault in one sweep never stops the
-/// next.
-pub struct LinkDriver {
-    stop: tokio::sync::watch::Sender<bool>,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl LinkDriver {
-    pub fn start(endpoint: Endpoint, client: std::sync::Arc<BrokerClient>) -> Self {
-        let (stop, mut receiver) = tokio::sync::watch::channel(false);
-        let mut changes = endpoint.inner.changes.subscribe();
-        let task = tokio::spawn(async move {
-            let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = receiver.changed() => break,
-                    _ = tick.tick() => {}
-                    _ = changes.changed() => {}
-                }
-                if *receiver.borrow() {
-                    break;
-                }
-                if let Err(error) = client.enforce_links().await {
-                    tracing::debug!(outcome = %error.outcome(), "link enforcement deferred");
-                }
-                if let Err(error) = client.drive_deposits().await {
-                    tracing::debug!(outcome = %error.outcome(), "drop box duties deferred");
-                }
-            }
-        });
-        Self { stop, task }
-    }
-
-    pub fn is_finished(&self) -> bool {
-        self.task.is_finished()
-    }
-
-    pub async fn close(self) {
-        self.stop.send_replace(true);
-        let _ = self.task.await;
-    }
 }
 
 // The paste flow (§13.10): the content is a message in a transient note-to-self space of the

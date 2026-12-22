@@ -734,6 +734,20 @@ impl EffectMachine {
         }
         Ok(())
     }
+    /// §18.4. The driver supplies the journal position on the discarded branch
+    /// and the quorum-verified anchor for the same space. Withhold new
+    /// call permits on the successor until reconciliation.
+    pub fn reconcile_succession(
+        &mut self,
+        position: Seq,
+        anchor: crate::Anchor,
+        key: &EffectKey,
+    ) -> Option<RecoveryAction> {
+        if position <= anchor.seq {
+            return None;
+        }
+        Some(self.mark_evidence_gap(key))
+    }
     /// Restore with no usable attempt record still marks the request, never executes it.
     pub fn mark_evidence_gap(&mut self, key: &EffectKey) -> RecoveryAction {
         self.evidence_gap = true;

@@ -1,120 +1,47 @@
 # Follow-ups
 
-Minor items left open after opposite-family verification; each names its crate and source review file.
+This register separates resolved review findings from remaining implementation and deployment work.
 
-## rtk-cli
+## Resolved findings
 
-Source review: `.git/verify-final-fs-cli.md`.
+- **CLI R3**. The operator supplies an independently authenticated public bundle to `rtk install --kt-trust`. `rtk-cli/tests/open.rs` installs the pins before exercising direct and OHTTP opens. `rtk-kt/tests/kt.rs` checks witness independence, duplicate keys and names.
+- **Identity N24 and retention V4/V6**. `rtk-identity/tests/bindings.rs` covers all four refused renewal variants. `rtk-retention/tests/derivatives.rs` pins the digit-bearing principal ID, backslash and four Hangul filler escapes.
+- **Secrets n6, N06, N07, N39 and N50**. `lifecycle.rs` checks that the current lineage appears last even when it has the smallest version ID. `accounting.rs`, `use_paths.rs` and `epochs.rs` check state after refused reservations, grants and anchored commits.
+- **Secrets N3–N6**. The signed carry basis and refusal hold are documented in `rtk-secrets/README.md`. `use_paths.rs` exercises separate custodian states, discarded spend, later generations of transferred slices and restored slices.
+- **Store N9–N12**. The immutable dedup index bounds orphan traversal. Independent object journals require conditional head write access even for readers because retry and restore inspect the retained head before any append. An unverified lock must be repaired under the current ETag and verified before returning the head. A concurrent writer may be fenced once. Local-only writes need no response ETag. Tests compare 4 and 4,000 entries and cover two consecutive no-tag writes.
+- **Testkit N1–N3**. `rtk-testkit/tests/canary.rs` checks unique matches across buffers, streams and directory scans, and distinguishes unreadable entries from readable mode-zero files. The scanner documentation states the minimum size for embedded base64 at all alignments.
+- **Daemon keeper cleanup**. `rtkd-core/src/sandbox.rs` retains the parent directory and removes the mountpoint by relative name. `sandbox_lifetime_follows_the_process` checks a private temporary directory after reaping the keeper.
+- **Network N1**. HTTP/2 uses private transport progress for connection setup. The caller sees the request acceptance and response status through its own progress object. `rtk-net/tests/http2.rs` checks both sides of request acceptance, including cancellation and deadlines.
+- **Link disclosure receipts**. The creator, broker and importing L3 gateway bind the link ID when they replay the disclosure. The serving transaction enforces one link per ledger ID. `rtk-links/tests/roundtrip.rs` records a real redemption observation on the live and restored ledgers and checks that the broker observation leaves the endpoint state unchanged.
 
-- **M1 daemon handoff** (`rtkd-core`, secret ingestion): produce the authenticated `SecretIngestPlan` and assemble the durable secret-message handoff after the custodian seals it. `rtk-api` currently exposes only a metadata plan; its completion does not represent message publication. The CLI's direct custodian outcome and socket/UID guards are exercised through the real binary against conforming handoff fixtures; when the daemon path lands, carry the sealed payload and policy into its finalization operation instead of discarding them.
-- **m1 token persistence** (`rtkd-core`): persist and revoke per-client local API credentials through daemon-owned lifecycle operations; CLI/MCP signal cleanup now independently reaps their owned daemon leases.
-- **N7** (`command.rs`, `dm --from-bridged`): the CLI form is named by spec 04 §6.11, but `rtk-api::dto::DmRequest` still requires a `target`; the catalogue owner must make that field optional (or add the bridged-target DTO) before the surface can forward the form. The CLI keeps this as an API dependency rather than returning a silent capability gate.
-- **R3 KT trust provisioning** (source review `.git/verify-final-fs-cli-r2.md`; `rtkd-core` installer/operator handoff, consumed by `rtk-cli`): no shipped workspace path writes `<state-dir>/kt-trust.rce`. Provision the public log origin/key, VRF key and independently declared witness policy through the installation trust channel before native link opening can succeed (PRD §7.6; spec 05 E-7.6-5). Until that handoff exists, an operator must supply the canonical file described in `crates/rtk-cli/README.md` or select it with `RTK_KT_TRUST`; a fresh installation fails closed with `policy-input-stale`, as the native binary regression verifies. Fetching these pins from the link server would not supply independent trust.
-- **R5 non-message locator results** (source review `.git/verify-final-fs-cli-r2.md`; `rtk-api` catalogue and `rtkd-core` dispatch, consumed by `rtk-cli`): native and web message locators now reach `locator.resolve` through the SDK's existing parser. The SDK also resolves thread and space targets, but `LocatorResolve` returns only `MessageView`, and the daemon maps these other resolved variants to `target-mismatch`. Extend the result DTO and daemon mapping to preserve those locations (PRD §6.12; **DM-6.12-LOCATOR-RESOLVE**), then add binary tests for those targets. The CLI cannot manufacture the endpoint's membership or target state, and a second locator decoder would duplicate the SDK owner.
+## Integration and evidence
 
-## rtk-labels
-
-Source review: `.git/verify-final-c-labels.md`. The completeness branch resolved the previous D8, D9 and D10 entries.
-
-- **R1** (`ledger.rs`, link receipts): add a link-bound entry and assert that a `WebhookDelivered` receipt with `ReceiptSubject::Link` returns `not-found`; this pins the surviving link-kind guard in `broker_observations_require_matching_kind_and_path`.
-- **N1** (`tests/results.rs`, manifest mutation property): draw the byte index across the entire encoded manifest, including its signature and bound list, and construct it with `EvidenceManifest::from_results` containing a result record so that record decoding is exercised.
-- **N2** (`labels.rs`, host-ingest generation fence): extend `host_ingest_is_gated_by_the_label_without_the_exports_policy_flag` with a stale generation expecting `fenced` and an empty history expecting `policy-input-stale`.
-- **N3** (`ledger.rs`, replay after object revocation): initialize a replayed entry's `revoked_at` from `revoked_objects`, and test replay after revocation so the inventory, entry view and link retention all preserve historical status; keep or remove the now-redundant object-level guards with that case covered.
+- [RUSTSEC-2026-0387](https://rustsec.org/advisories/RUSTSEC-2026-0387.html) blocks release. RustSec recommends `crypto-bigint` 0.7.9 or later. Both `cx448` 0.1.1 and `elliptic-curve` 0.13.8 require the 0.5 series. The published `pgp` 0.22.1 still requires both parents and `opaque-ke` 4.0.1 still needs the old elliptic-curve series. Recheck with `cargo tree --locked --workspace --all-features -i crypto-bigint@0.5.5` after upstream updates.
+- [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html) also blocks the version check. The pinned stable compiler follows RustSec’s workaround for `curve25519-dalek` 4.1.3 on x86-64. Keep the stable pin and the advisory gate. A patched graph needs 5.1.0 or later throughout, including the paths through OpenPGP, OPAQUE and the MLS provider. Check with `cargo tree --locked --workspace --all-features -i curve25519-dalek@4.1.3`. Integration requires a passing `cargo xtask ci`.
+- The [harness](../crates/rtk-harness/README.md) separates joint observations from implementation evidence. Rehearsals alone cannot establish native isolation, external provider delivery, the full PostgreSQL fault matrix or production capacity.
+- On Windows 11 x64, the pinned Rust 1.98.1 MSVC workspace check passed at `b1e60640`. The CLI, MCP and plugin tests exercised a shared daemon and the standalone gateway ran on SQLite and PostgreSQL. The workspace run at that revision failed checks for PostgreSQL restart, broker shutdown and coverage stack size. The PostgreSQL restart fixture now handles Windows port conflicts. The affected discovery test passed on both stores at `e59febdd`. An aggregate Windows pass remains unverified.
+- For a native rerun, use a disposable checkout and an ordinary account. In x64 Developer PowerShell set `$env:AWS_LC_SYS_PREBUILT_NASM = '1'` and point `$env:RTK_PG_BIN` at the PostgreSQL 18 server binaries. Use a Git checkout with history. Run `cargo fetch --locked` and install `cargo-deny`. Put `age.exe`, `age-keygen.exe`, `openssl.exe`, `sleep.exe` and a TLS 1.3 capable `curl.exe` on the test path. Set `$env:TAR` to the full path of GNU tar, for example `"$env:ProgramFiles\Git\usr\bin\tar.exe"` with Git for Windows. The `b1e60640` deposit test executable also passed a separate run with curl 8.24.0 (LibreSSL) and age 1.4.0. Run `cargo check --workspace --all-targets --locked` and `cargo test --workspace --locked --no-fail-fast`. Check for aborted executables and count only tests that ran. Several Unix-only suites report zero tests on Windows, including the Linux process workloads and MCP lifecycle tests.
+- The [process suite](../crates/rtk-e2e/README.md#capacity-workloads) lists each W1–W8 command and the hardware requirements. A release build on a shared machine can expose problems but cannot certify the reference host.
+- The [CLI](../crates/rtk-cli/README.md#receive-encrypted-member-deliveries) supports verified encrypted member delivery. Daemon dispatch still needs services for other webhook registrations, rotation and redrive. Email registration and isolated transport tests leave the credential-bound daemon sender and real destination delivery unverified.
 
 ## rtk-identity
 
 - **PRD question (recovery signer)**: the PRD's principal key was ruled to be the recovery signer (rotation needs the old signer and one active device, §4.5). The PRD gives no mechanism for replacing a *lost* recovery signer while devices remain; the existing recovery-event machinery has no replacement-signer payload. Decide whether a device-signed replacement with an objection window (vetoable by any other device) is intended before building one.
 
-Source review: `.git/verify-final-w1-rtk-identity.md` (final verification of wave1/rtk-identity, merged as a minor carry-over).
-
-- **N24** (`rtk-identity`, `handles.rs` `ExternalRoleBinding::renew`, `tests/bindings.rs`): four renewal guards survive mutation because no test exercises them (`attestation.principal != self.principal`, `attestation.key != self.key`, `validity_start != attestation.validity_start`, `validity_start >= self.expiry`); extend `renewal_requires_exact_signed_interval_and_a_still_live_binding` with one renewal per guard (another principal, another external key expecting `PolicyDenied` with the binding unchanged, a `validity_start` equal to the old `expiry`, a `validity_start` that differs from the attestation's).
-
-## rtk-adapters
-
-Source review: `.git/verify-final-w2-rtk-adapters.md` (final verification of wave2/rtk-adapters, merged as a minor carry-over).
-
-- **N8** (`rtk-adapters`, `hooks.rs` `is_unrestricted_group`, `tests/hooks.rs`): only the restricted side of the matcher predicate that install and uninstall share is tested, so narrowing it to an absent `matcher` keeps every hooks test green while install would refuse an existing match-all group (`"matcher": "*"` or `""`) as a conflict and uninstall would leave this build's `rtk inbox` handler registered in it; add a test that, for both the Claude and the Codex file, installs over and uninstalls from `"*"` and `""` groups holding that handler (install unchanged, uninstall empties both groups' `hooks`).
-
-## rtk-delivery
-
-Source review: `.git/verify-final-c-delivery.md`.
-
-- **V1** (`handling.rs`, first DLQ timestamp): add the verifier's `a_requarantine_after_redrive_keeps_the_first_dlq_time` case to `tests/handling.rs`; DLQ, manual redrive, re-quarantine and another DLQ must retain the first DLQ time and refuse redrive at the original seven-day boundary.
-- **V2** (`control.rs`, cleanup boundary): add `(t(10), true)` to `late_cleanup_is_recorded_without_claiming_timely_completion`, so a step completed exactly at its deadline still prevents `CleanedUp` when every other step has completed.
-- **V3** (`handling.rs`, deferral backoff): extend `deferral_requires_a_future_time_inside_the_existing_deadlines` with a `RetryPending` row and `until = next_at - 1`, expecting `malformed` without shortening the retry backoff.
-- **V5** (`outbound.rs`, quarantine clock guard): assert that `dead_letter_quarantine` before the quarantine time returns `malformed` with an unchanged snapshot, or remove the redundant guard.
-
-## rtk-retention
-
-Source review: `.git/verify-final-c-delivery.md`.
-
-- **V4** (`derivatives.rs`, citation escaping): assert the exact citation for `PrincipalId::from_bytes([0xff; 16])`, whose encoded ID contains digits, and assert the generated escape for a backslash; this pins digit pass-through and backslash encoding.
-- **V6** (`derivatives.rs`, citation handle contract): document that the identity layer supplies a PRECIS-validated handle, or explicitly escape the invisible Hangul fillers U+115F, U+1160, U+3164 and U+FFA0 that `is_alphanumeric()` currently passes through.
-
-## rtk-harness
-
-Source review: `.git/verify-final-c-labels.md`.
-
-- **N4** (`tests/coverage.rs`, evidence derivation): assert that every observed capability has `EvidenceStatus::Rehearsed` and that `manifest.validate()` fails only because the manifest is not signed, pinning the result kind and outcome as well as pair coverage.
-
-## rtk-net
-
-Source review: `.git/verify-final-c-ipc-net.md` (joint rtk-ipc/rtk-net verification).
-
-- **N1** (`http2.rs`, excluding preface bytes from application progress): removing `suppress_application_writes()` survives the suite. No production fix is required; retain this as an accepted coverage gap, or simplify by removing `track_writes`, `suppress_application_writes` and the corresponding README claim while retaining `mark_application_write`. Do not introduce a racy reset-after-TLS test.
-
-## rtk-explain
-
-Source review: `.git/verify-final-w3-rtk-explain.md`.
-
-- **R2-1** (`consent.rs`, standing-allowance history): make `list` return a `Result` and reject history for another principal, versions not strictly increasing, or versions at or above the current manifest with `malformed`; add a test for each rejection so an incorrectly ordered history cannot silently understate allowance age.
-- **R2-2 — HIGH PRIORITY** (`preflight.rs`, approval composition): dropping `!requirement.human_required` from the early return at the review's line 677 still passes the suite and would allow a ceremony-only operation. Register an operation with `approval_required=false`, `ceremony_required=true` and no approval input, and assert `Refused(CeremonyRequired)`. Also change the supplied approval context's `op` and `args` after signing and assert that the action's binding still governs, and pin `Unknown` against `Deferred` in the decision-lattice test.
-
-## rtk-api
-
-Source review: `.git/verify-final-w3-rtk-api.md`. I1 was addressed during integration with parsed JSON comparisons and recursively key-sorted digests.
-
-- **R1** (`README.md`, decoder/schema contract): document that the decoder accepts a superset of the published schemas and that the schemas define the contract; the remaining positional-struct, unit-variant-object and omitted-retention-ceiling encodings predate the fix round. If strict equality is later required, use a cached generated-schema validator before typed decoding while preserving exact bound outcomes.
-- **T1** (`tests/secret_policy.rs`, request envelope): add an unknown envelope member and a duplicate `operation` to `dispatch_envelopes_require_objects_and_operation_strings`, asserting refusal through both `Request::from_json` and ordinary serde decoding.
-- **T2** (`tests/dtos.rs`, preflight decoder): loop over all ten supported operations from the request corpus, asserting the expected variant through decode/re-encode equality, and refuse an eleventh operation.
-- **T3** (`tests/schemas.rs`, integer bounds): walk OpenAPI, every MCP input schema and every standalone request/response schema, asserting that every integer node has both `minimum` and `maximum` so a future unsupported integer width cannot become unbounded silently.
-- **N6** (`registry.rs` and `dto/intent.rs`, object-only decoding): explain the mirror enum and reparse on the first use, and share the small `object_json(deserializer)` object check so repeated variants and field attributes do not drift unnoticed.
-
-## rtk-secrets
-
-Source review: `.git/verify-final-w3-rtk-secrets.md` (r3), with the surviving-mutant definitions in `.git/verify-final-w3-rtk-secrets-mutants.py` and explanations in `.git/verify-final-w3-rtk-secrets-r1.md`.
-
-- **n6** (`registry.rs` / `labels.rs`, Appendix G recovery-bound wording): emit the current version's term last instead of ordering all terms by `VersionId`, and pin the sentence when the newest version has the smaller ID.
-- **N06** (`budget.rs`, register recipient guard): test a non-recipient custodian's reservation and require refusal with unchanged register state, so it cannot burn slots it cannot use.
-- **N07** (`budget.rs`, register sequence guard): test an equal and a lower sequence with the correct expected head and require refusal with unchanged register state.
-- **N39** (`machine.rs`, high-value write grant): exercise recording the residual label with a grant that does not permit the high-value write, and assert that the label remains conservative.
-- **N50** (`epoch.rs`, anchored commit): pass a release authorization to `AnchorGuard::commit` and assert refusal without redeeming it or advancing the anchor.
-- **N3** (`README.md` / `tests/use_paths.rs`, independent custodian counts): qualify the total clamp as covering only spend recorded in the same state; for separate custodian states the creator must ensure `count >= sum(max(spend_i, size_i))` and never size a carried slice below its uses plus relayed allowance. Add the verifier's two-state example so the test does not claim a global clamp.
-- **N4** (`machine.rs`, carry/reset authority): document that drivers obtain `carry_counts` only from the creator-signed rotation and default to reset, or bind the decision into the signed budget policy and read it there.
-- **N5** (`README.md`, refused rotation): state that a refused rotation makes the handle unusable until a corrected signed policy or authorized reset is applied; a driver holding a newer generation must not continue admitting uses under the older one.
-- **N6** (`tests/use_paths.rs`, later carried rotations): extend relay-transfer and restored-state tests with another carried rotation that raises the count; assert that transferred allowance stays debited, restored/exported slices stay zero, and the shared-state total still includes discarded slices' recorded spend (surviving mutants R09, R10 and R21).
-
-## rtk-store and rtk-store-pg
-
-Source review: `.git/verify-final-c-store.md` (r2). These are the accepted N9–N12 follow-ups, not integration blockers.
-
-- **N9** (`rtk-store/src/object_journal.rs`, orphan dedup lookup): pass the dedup index's recorded position into `committed_dedup` as a traversal floor, so an orphan at the head of a long journal does not scan to genesis twice; add a request-counting orphan retry test that demonstrates constant cost.
-- **N10** (`rtk-store/src/object_journal.rs`, head repair): `load_head` can conditionally PUT a repaired head from read paths and fence an in-flight holder once. Restrict repair to holder operations (`advance_generation`, `append_cas`) or document that readers require head-object write access.
-- **N11** (`rtk-store/src/object_journal.rs`, head ETag): return an optional ETag from `save_head` and require it only where repair needs it; a successful LocalOnly PUT whose caller discards the tag currently reports `CommitUnknown` when the response omits it.
-- **N12** (`rtk-store/tests/object_journal.rs`, `rtk-store/tests/dedup_lookup.rs`, `rtk-store-pg/tests/dedup_lookup.rs`): compare fresh-append request counts at two journal lengths instead of asserting the literal total 15. The 4,000 durable SQLite/PostgreSQL appends can remain; their fsync cost under saturated storage is environmental and does not justify changing testkit defaults.
-
-## rtk-links
-
-Source reviews: `.git/review-c-labels.md` and `.git/review-c-ipc-net.md`, “Wave-3 adaptations at merge”.
-
-- **Disclosure receipts** (`machine.rs`, `serving.rs` and the creation driver): carry the `LinkId` alongside each disclosure intent, bind authorization with `AuthorizedIntent::for_exported_object(ExportedObjectId::Link(link))`, and restore it with `replay_for_exported_object`; otherwise `DisclosureLedger::observe` cannot record the emitted `LinkRedeemed` receipt and returns `not-found`.
-- **HTTPS origins** (`machine.rs`): check `Protocol::Https` wherever an HTTPS-only origin is intended. `Destination::parse` and `Origin::parse` also accept `smtp://` and `imap://` (as well as the previously accepted non-HTTPS schemes).
-
 ## rtk-authority
 
-Source review: `.git/review-c-ipc-net.md`, “Wave-3 adaptations at merge”.
+Source reviews: `.git/review1-gpt-w2-authority.md` (round 1; F1 and F2 were left open by decision, their owners named below), `.git/review2-gpt-w2-authority.md` (round 2) and `.git/review3-gpt-w2-authority.md` (round 3).
 
-- **HTTPS monitor sources** (`monitor.rs`): explicitly check `Protocol::Https` for HTTPS-only status sources now that `Destination::parse` also accepts `smtp://` and `imap://`.
+The daemon role serves tickets, device codes, org-managed and first-human enrollment, the status monitor and OPAQUE through the local API (`POST /v1/authority`).
+
+- **F1, headless enrollment and installation**. The [native enrollment path](../crates/rtkd-core/README.md#headless-enrollment) uses a separately supervised broker, a signed human decision on a different device and an authenticated device poll. The [authority process test](../crates/rtk-e2e/tests/authority.rs) drives the CLI and a broker session with separate state directories. Physical channel separation and independent ceremony usability review still need external evidence. The [directory test](../crates/rtk-sdk/tests/links.rs) reads the admitting organization from a signed card, and the [membership test](../crates/rtk-sdk/tests/label_runtime.rs) checks the label after a managed agent joins.
+- **F1, cross-principal first admission**. The authority now signs a confirmation of the approving key and exact signed first certificate for device-code and parent-ticket enrollments. It journals that confirmation with the agent’s KT entry. The SDK checks the pinned log, principal lookup and authority signature when installing the device. The broker verifies the approval without adding the human to the agent’s device set. [Authority process tests](../crates/rtk-e2e/tests/authority.rs) exercise installation, a handle change, restart and an authenticated SDK session. Older entries lacking the confirmation cannot bootstrap a sponsored session. This protocol still needs independent review under §22.4.
+- **F1, cards and explain**. The key list and key explanation now read the supervised monitor when its authority certificate matches the endpoint. An unavailable or differently configured role cannot provide these observations. Journaled revocations take precedence over a live poll, and fresh witnessed KT evidence is still required separately. The process test checks the monitor read, stale state and a mismatched certificate.
+- **F2, OPAQUE bridge sessions (ID-4.11-OPAQUE, partial)**. The [Unix bridge](../crates/rtkd-core/README.md#bridge-web-sessions) now consumes the human web credential and checks the current session with the authority on each request. The [process test](../crates/rtk-e2e/tests/authority.rs) checks sign-in, session lookup, isolated sign-out, backup and gateway separation, registration replacement and authority restart. The daemon checks the signed-in principal against the saved notification owner and returns only the settings for that registration and platform. The test registers and removes notices through the endpoint API before the bridge reads the preferences. Live platform actions remain unproven. The gateway remains a separate component.
+- **Supervised authority operations**. Signed handle changes and lookups, re-identification and vetoes, manifest review and co-signing, and the verifier calls now use the [authority role](../crates/rtkd-core/README.md#authority-service). The daemon process tests cover retirement, a replacement enrollment with an objection, approval with a separate confirmation, and an operator-run verifier through restart. Multi-party verifier handover is exercised in the authority library. A distributed deployment remains unproven.
+- **Legacy status watches** (`monitor.rs`): a watch registered by a build without the polling index is not enumerated by `monitor_page` until its binding is renewed, and a watch registered without its OpenPGP certificate (`monitor_binding` rather than `register_monitor`) accepts a certificate-carrying revocation but not a standalone signature. No shipped build stored either, because the role did not exist; renew any such binding with `register_monitor`.
+- **Private frame and derivation buffers**. The workspace enables the `zeroize` features of `hmac` and `sha2` for the SHA-256 states used in enrollment. The daemon wipes private frames it owns exclusively. Transport buffers shared with hyper, HKDF temporaries and compiler-generated stack copies remain outside that guarantee.
+- **Backups past one frame** (`rtk-authority` `MAX_ENCRYPTED_BACKUP`, `rtkd-core`): a backup crosses the 1 MiB IPC frame in one piece each way, so the limit is 960 KiB. A larger limit needs a chunked upload and retrieval protocol with its own authenticated read handle; the PRD sets no backup size.
 
 ## rtk-broker
 
@@ -127,18 +54,15 @@ Source reviews: `.git/verify-final-w3-rtk-broker.md` and `.git/verify-final-w3-r
 
 Source reviews: `.git/verify-final-w3-rtk-sdk.md` and `.git/verify-final-w3-rtk-sdk-r7.md`. Round 7 resolved N1–N2, M1–M3 and the W1 feature-map documentation advisory; the accepted declines leave the following future obligations.
 
-- **Pre-distribution record-version boundary** (source review `.git/verify-w1-labels-r2.md`, §3/N5; ARCHITECTURE §4.2): earlier development/test stores containing `space`, `join`, `airlock`, `gateway-inventory` or `admission-data` records without the `sdk-record-version` marker are refused with `capability-absent` before MLS or partial space state is loaded. No migration is provided: identity keys remain in the key store, but the old space store is unusable until it is deliberately discarded. Revisit this decision before any build is distributed; subsequent incompatible layout changes then need a real data migration, which the single global `RECORD_VERSION` marker does not provide.
-- **Historical device-key rotation** (`facts.rs`, `evidence.rs`): `PrincipalFacts` currently carries no device-key rotation record, so reachable devices retain their certificate keys. When rotation is added, make `evidence::historical_key` select the key in force at the signature time and test replay across rotation; do not assume the current key authenticates historical evidence.
+- **Pre-distribution record-version boundary** (source review `.git/verify-w1-labels-r2.md`, §3/N5; ARCHITECTURE §4.2): earlier development/test stores containing `space`, `join`, `airlock`, `gateway-inventory` or `admission-data` records without the `sdk-record-version` marker are refused with `capability-absent` before MLS or partial space state is loaded. No migration is provided: identity keys remain in the key store, but the old space store is unusable until it is deliberately discarded. Revisit this decision before any build is distributed; subsequent incompatible layout changes then need a real data migration, which the single global `RECORD_VERSION` marker does not provide. The signed `RoleBinding` record and its KT attribute gained the role `mail-encryption` (`BindingRole::MailEncryption`, PRD §4.11, §17.6): a build without it refuses a binding or KT entry that names it, so builds must agree on it before distribution. The sealed bridge attachment announcement's `Approved` record gained `relay_certificate` (the attacher's armored OpenPGP certificate for relay-sealed mail; never in the public declaration), and `bridge.attach` (contract 3) takes it as `relay_certificate`: a bridge of an earlier build cannot decode a newer announcement.
 - **W1 fleet certification** (`rtk-e2e`, `docs/feature-map-b.md`): the SDK's WSS session test proves wake delivery, message content and all three receipts under a hang watchdog. PRD §15.3 W1 requires fleet p99 with 300 active and 5,000 dormant agents, 200 spaces and 20 messages/s on published reference hardware with the build and configuration named. The feature map now assigns that measurement to the fleet benchmark; no per-message debug timing result certifies W1.
-- **W2 recipient capacity** (source review `.git/verify-w1-labels-r3.md`, §3/R3-5; `facts.rs::principal_of`, `receive.rs::follow_chain`): ordinary received items still scan recorded principals to resolve the sender's device, so `PrincipalFacts` decode counts grow with roster size even when only two members declare destinations. Index that lookup in the identity/receive owner and measure complete recipient processing in release builds at PRD §15.3 W2's 300 members and 50 messages/s before making a capacity claim. The labels regression establishes removal of the quadratic declaration lookup; it does not certify W2 throughput.
+- **W2 recipient capacity**. The SDK indexes recorded device owners on a cold lookup and invalidates the index on peer changes. A hit still reads and checks the selected principal. Release measurements at 300 members and 50 messages/s are outstanding.
 
-## rtkd-core
+## rtk-secrets
 
-Source review: `.git/verify-final-w4-rtkd-core.md` (round 2, minors 1 and 2 and the accepted install gate).
+- **Operator-created bridge credential**. PRD §17.3 and §17.5 give a bridge its platform credential as a handle used through its custodian's bound adapters, created by the operator. This assembly cannot do that: `secret.put` seals only to the importer's own custodian (other recipients are refused `not-admitted`), `secret.relay` is `capability-absent` because recipient custodian keys are neither published to nor read from KT, and every use path needs the creator's local policy record. Until recipient custodian keys are in KT and a recipient-side use path exists, the operator administers the provisioning space and grants the bridge only `secret:create` and `secret:use` by an ordinary role grant (§12.1), and the bridge imports the value and holds the handle.
 
-- **Minor 1** (`sandbox.rs`, keeper cleanup after supervisor death): the keeper shares init's mount namespace, so `pivot_root` makes the absolute host `plan.root` path unresolvable and leaves an empty `rtkd-cell-*` directory after the supervisor is killed. The verifier confirmed the smallest fix: before spawning init, set the keeper's current directory to `plan.root.parent()` and retain `plan.root.file_name()`, then remove that relative name in the supervisor-death branch. Extend `sandbox_lifetime_follows_the_process` with a private `TMPDIR` for the `sandbox-parent` child and assert that it contains no `rtkd-cell-*` after `waitpid(keeper)`. The graceful `SandboxChild::drop` path already removes the directory.
-- **Minor 2** (`platform.rs`, class reports): `ClassReport` and `PlatformReport` lack the `construction_id` required by spec 14 §17.5. Add a stable construction identifier from the classifier table (for example `linux-userns-landlock-seccomp`, `linux-system-service-identity`, `remote-use-api` or `none`) to the serialized report and pin it in the existing serialization test; prose labels and `basis` alone do not identify the construction.
-- **Owned installation gap** (`service.rs`, **DMN-17.5-INSTALL-SYSTEM** and the install half of **DMN-17.5-LINUX-SYSTEM**): `SystemInstall::apply` and `uninstall` deliberately return `capability-absent` without mutation, including for root. Building the dedicated users, units and directories and their uninstall lifecycle remains owned by `rtkd-core`, with `rtk-cli` as caller. Until that implementation lands, a package or operator must provision the generated sysusers/tmpfiles/unit text, and Linux system SC-2 is earned only from observed authenticated service identity and 0700 store ownership, never from generated install artifacts.
+- **Bridge and notify workers through a deployable custodian**. A user install's custodian earns SC-3 and refuses every S2 use (PRD §17.5, §7.11), and every platform credential is S2; the SC-1 remote custodian keeps ingest on its own host, while the workers' credential use (`notify_worker::SecretUse`) needs the creator's local policy record from a local import. The worker journeys therefore have no deployable path yet, and the bridge milestones cite library and daemon evidence only. Connect the workers to a remote custodian's handles (or to a system install's SC-2 custodian once it exists) and prove them end to end.
 
 ## rtk-custodian
 
@@ -146,19 +70,41 @@ Source reviews: `.git/review-rtk-custodian-fixes-claude.md` n3, `.git/verify-fin
 
 - **PRD reading note (declined n3, twin issuer identity/scope evidence)**: PRD §7.11 MRA-2 defines a twin as the same principal with identical issuer-enforced scope and requires fallback to MRA-3 when no distinct independent twin exists. An authenticated token reply without subject or scope evidence does not prove those conditions; omitted OAuth fields must not be inferred from the request to label the pair twin-gated. Keep the safe MRA-3 fallback unless authenticated equality is established. The claimed recipient-availability defect was also disproved: `issuer-scope/` records are global within a shared deployment (`keys.rs::global_record`), not confined to the exchanging member. Commit `fd0736c` covers absent subject, absent scope and mismatched scope; this is a documented PRD reading, not an outstanding implementation defect.
 
+## Sealed secrets: external dependencies (w2-secrets)
+
+Source review: `.git/review1-gpt-w2-secrets.md` R4 and its blocked-claim table. Each item below waits on an interface another lane owns; the w2-secrets lane built everything on its own side and keeps the feature partial until the interface lands.
+
+- **V-set transitions** (PRD §7.11 "Changing the V set", E-INV; owner: the authority lane, `rtk-authority` and `rtkd`'s `verifier` role). `rtk-authority/src/verifier.rs` implements `propose_verifier_transition`, `verifier_transition_vote`, `begin_verifier_transition`, `anchored_verifier_transition`, `accept_verifier_transition` and `adopt_verifier_transition` as service methods, but no protocol serves them, and `rtkd verifier` refuses without deployment configuration. The custodian's V client (`rtk-custodian/src/verifier.rs`) speaks only `AuthorizeRequest`/`AuthorizeVote`. Missing interface: a served transition protocol the custodian's V client can call: freeze with one `transition-begin` naming the successor config-id and digest, the custodian-signed state digest, and adoption under the successor config with the witness-anchored head that proves exactly one `transition-begin`. Until then a custodian keeps its configured V set.
+- **Relay and import from another device** (PRD §7.11 `secret.relay`, "Import from another device", the S1/S2 sequence; owner: the identity lane, `rtk-identity`, `rtk-sdk/src/identity_*.rs` and `rtk-sdk/src/recovery_handoff.rs`, merging on its own branch). The endpoint's expected KT entry carries `custodian_keys: Vec::new()` (`rtk-sdk/src/transparency.rs`, `expected_entry`): no device-certified custodian key, with its custodian class, is published to KT or resolved from it, and no recipient's consent to receive secrets reaches a relayer. Missing interfaces: (1) KT publication and authenticated lookup of a principal's custodian key and class; (2) the receive path that hands a received `secret` message to this daemon's custodian, calling `Endpoint::secret_for_custodian` and then `GateCall::Accept` with `AcceptFacts` built from KT (creator root, relay signers, the creator's activation for `ImportFromDevice`). Until then `secret.relay` returns `capability-absent` after its authority checks. The custodian side, `Custodian::relay` and `ImportFromDevice` acceptance, is built and tested, and `secret.forward` (S1 carry) already forwards sealed envelopes unchanged.
+- **Secret drop boxes** (Appendix F S6, §7.11 "A human can create one from a bridge only through a sealed drop box", §13.5; owner: the links lane, `rtk-links` and the broker link service). `rtkd-core/src/ops/link.rs` refuses the native link create/post family because the broker link service is not connected. Missing interface: an authenticated drop-box deposit transport that delivers a sealed deposit to the native or local-decryptor path that opened the box; that path then imports through the custodian's ingest API. APX-F-SECRET-CREATE stays partial for this path.
+- **Custody restore and T-CELL availability limits** (PRD §7.9, §7.11 "Backups" and T-CELL; owner: the secrets lane, `rtkd-core/src/custody.rs` and `rtk-custodian`). `secret.restore` replaces only a daemon's own SQLite custodian store: with a PostgreSQL store it returns `capability-absent`, and a shared-deployment member (`Custodian::open_restored` with deployment keys) adopts no backup. A T-CELL run is destroyed at a fixed 15-second budget (`rtk-custodian/src/hypervisor.rs`, `RUN_BUDGET_MS`) that covers image preparation, boot and delivery. Every E cell is kept off the cells' physical core. An E cell, by PRD §7.11 "Routing a credential-bearing tool" and spec 06 ("E cell: runs an unchanged credential-bearing tool; env var holds a per-run placeholder; only route out is the sidecar"), exists here only as an `rtk run` sandbox, and the launcher excludes the cells' cores for each one. An agent an activation adapter launches (`rtk-adapters` `activation.rs`) is given secret handles only, never a placeholder or a sidecar route, so it is not an E cell; its secret uses run through `rtk run`'s E cells. It and every other host process may still share the cells' core, which is contention the PRD names T-SIDE (§7.11), not an E/L placement. Affinity reserves no CPU time, so on a loaded host a valid veiled use can spend its charged symbol on the error answer. The budget has not been validated against a deployment's admitted cell work.
+
+## Open PRD deviations (owner-deferred, w2-secrets)
+
+- **Backup key (PRD §7.9, §4.2, §4.11; owner decision 2026-12-18: defer).**
+  - *What the PRD requires:* "A backup is encrypted under the user's backup key, which is wrapped by the recovery key and, where available, by PRF (§4.2)." §4.2 gives the human's PRF-capable authenticator the job of wrapping "the backup key", or, without PRF, the recovery key alone. §4.11 lists the recovery code's role as recovery-signer derivation, and allows FIDO2 keys, OpenPGP keys and cards, smartcards and HSMs as the recovery signer.
+  - *What the code does now:* both backups seal to an X25519 key the caller supplies. The custody backup (`secret.backup` `recovery_key`, `rtk-custodian` `backup_custody`) and the endpoint backup (`rtk-sdk` `BackupPlan.recovery`, with an optional PRF wrap) both do this. Nothing binds that key to the principal's recovery signer or a user backup key, so a holder of the owner token can seal every held secret to any key. The recovery code (`rtk-identity` `RecoveryCode`) derives only the Ed25519 recovery signer, and nothing derives or records a recovery encryption key.
+  - *Options considered:*
+    - (a) A dedicated X25519 recovery key derived from the recovery code under its own HKDF label. The endpoint records its public half when it generates or hands off the code. Signing and encryption keys stay separate. Principals enrolled before this change need the recovery code entered once.
+    - (b) The recovery signer itself, converted from Ed25519 to X25519 by the standard birational map. This works for existing code-derived signers, but reuses a signing key for encryption.
+    - Either way: one long-lived user backup key, wrapped by the recovery key and PRF and re-wrapped when §4.6 recovery rotates the signer, or a data key per backup. Also to settle is what happens to older backups after that rotation.
+  - *Owner's decision for the eventual implementation:* where the recovery signer is an OpenPGP card or an HSM, so that no recovery wrap key can be derived, a backup is **refused** with a typed refusal once the backup key exists.
+  - *References:* `.git/review-claude-w2-secrets.md` first review, finding F4; `.git/lane-secrets-report.md` Session 4 "F4: stopped".
+- **Reconciler for an outcome-unknown exchange (PRD §10.6, exchange row; owner decision 2026-12-18: defer).**
+  - *What the PRD requires:* "Secret creation by `exchange` ... If the outcome is ambiguous: `outcome-unknown`; the reconciler checks the issuer and revokes any orphaned credential."
+  - *What the code does now:* an exchange whose redemption may have reached the issuer answers `outcome-unknown` and is never redeemed again (`rtk-custodian` `ingest.rs` `exchange_inner`). No reconciler exists, and no adapter manifest declares an issuer listing or revocation for exchanged credentials. The AF5 `[authority]` listing enumerates an account's authenticators for detection only.
+  - *Options considered:*
+    - An exchange adapter declares a listing of credentials issued to our OAuth client (id, client, creation time) and a revoke-by-id operation. An issuer without them makes `exchange` capability-absent.
+    - An orphan is a credential listed for our client, created within the attempt's window, and held by no custodian. The risk is revoking the user's other sessions under the same client.
+    - The reconciler runs after each `outcome-unknown` and/or on the AF5 cadence.
+    - OAuth itself offers no standard listing, and RFC 7009 revocation needs the token, which the custodian never received.
+  - *References:* `.git/review-claude-w2-secrets.md` first review, finding F8; `.git/lane-secrets-report.md` Session 4 "F8: stopped".
+
 ## rtk-calls
 
 Source review: `.git/review-c-calls-audio.md`, with fix dispositions in `.git/worktrees/c-calls-audio/fix-report.md`. The fix round resolved M1, m1–m4 and n1–n3; the orchestrator verified the timing regression (mutant fails 3/3, real implementation passes 3/3). Wave-4a integration corrected n4's stale codec note and process-test timing references. The remaining evidence limitation from m1 is non-blocking.
 
 - **m1 allocation-guard evidence** (`src/signaling.rs`, `check_size`): the new ingress tests pin context binding and the SDP bounds, but do not independently prove the frame-size check's pre-decode allocation effect because the SDP bound rejects the same oversized inputs. Retain this as an accepted coverage gap; any future allocation probe must distinguish pre-decode rejection from the later SDP refusal.
-
-## rtk-testkit
-
-Source review: `.git/verify-final-c-testkit-fakes.md`. The first review's major, minor and nit findings are resolved or accepted as documented scope; N1–N3 below are the final verification's non-blocking findings.
-
-- **N1** (`src/canary.rs`, duplicate leak reports): overlapping padded, unpadded and interior base64 patterns can emit identical `Leak` entries for one occurrence. Include the encoding in each sort key and deduplicate the sorted results, including directory-scan tuples; a non-empty result already signals a leak correctly, but callers must not assume one entry per occurrence until this is fixed.
-- **N2** (`README.md`, `src/lib.rs`, scanner scope): qualify embedded base64 detection at any byte alignment as applying to values of at least seven bytes, matching the eight-character interior-pattern guard, and include directories in the module's list of supported scan sources.
-- **N3** (`tests/canary.rs`, unreadable-directory test): mode `0o000` does not deny reads to root. After setting permissions, skip only the unreadable-entry half if `File::open` still succeeds, while preserving the symlink refusal check; the current suite assumes an unprivileged test user.
 
 ## Remaining test timing budgets
 
@@ -200,4 +146,4 @@ Source review: `.git/verify-final-d-svc.md`. The service-operation, transfer, di
 
 - **S1 residual interpretation (declined):** `introduction.send` takes a named source space and introduces one known principal to a recipient who is a member of that space. Its no-shared-space direct-message flow is the existing `open_direct` invitation and airlock path (§6.11 and §12.9), so adding a second broker mailbox to this operation would change the DTO's named-space semantics and duplicate that flow.
 
-- **Bridge gate disposition:** `bridge.*` remains `capability-absent` until the evidence manifest contains the §25 E3 `IngestMirror` milestone. Notify egress is independently assembled and does not wait for that milestone.
+- **Bridge gate disposition:** `bridge.*` remains `capability-absent` until the evidence manifest contains the §25 E3 `IngestMirror` milestone. Email notification registration has a separate milestone. The daemon still needs a sender that resolves the recipient’s delivery destination and uses the provider credential through the custodian.

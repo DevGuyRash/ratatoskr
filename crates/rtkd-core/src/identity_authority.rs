@@ -107,7 +107,7 @@ async fn open_local(
             file.as_file().sync_all()?;
             file.persist_noclobber(&config_path)
                 .map_err(|error| error.error)?;
-            std::fs::File::open(&directory)?.sync_all()?;
+            rtk_crypto::private_fs::sync_directory(&directory)?;
             config
         }
         Err(error) => return Err(error.into()),

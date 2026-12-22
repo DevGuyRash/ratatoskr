@@ -2,7 +2,49 @@
   {
     "platform": "email",
     "stage": "NotifyEgress",
-    "test_record": "Email registration: rtkd-core tests/ops_d_notify.rs. Slack library egress: rtk-bridges tests/pipeline.rs notify_through_effect_runner_tls_and_{sqlite,postgres}. No email egress test; daemon notice sender unassembled.",
+    "test_record": "rtk-bridges tests/sender.rs (closed schema, ledger before send, crash resume); rtkd-core ops_d_notify.rs; email grammar: rtk-custodian tests/platform.rs. NotifyWorker through a deployable custodian: not yet proven.",
     "at": 1791716400000
+  },
+  {
+    "platform": "slack",
+    "stage": "NotifyEgress",
+    "test_record": "rtk-bridges tests/sender.rs (closed schema, ledger before send, crash resume); rtkd-core ops_d_notify.rs; slack grammar: rtk-custodian tests/platform.rs. NotifyWorker through a deployable custodian: not yet proven.",
+    "at": 1791716460000
+  },
+  {
+    "platform": "github",
+    "stage": "NotifyEgress",
+    "test_record": "rtk-bridges tests/sender.rs (closed schema, ledger before send, crash resume); rtkd-core ops_d_notify.rs; github grammar: rtk-custodian tests/platform.rs. NotifyWorker through a deployable custodian: not yet proven.",
+    "at": 1791716520000
+  },
+  {
+    "platform": "discord",
+    "stage": "NotifyEgress",
+    "test_record": "rtk-bridges tests/sender.rs (closed schema, ledger before send, crash resume); rtkd-core ops_d_notify.rs; discord grammar: rtk-custodian tests/platform.rs. NotifyWorker through a deployable custodian: not yet proven.",
+    "at": 1791716580000
+  },
+  {
+    "platform": "sms",
+    "stage": "NotifyEgress",
+    "test_record": "rtk-bridges tests/sender.rs (closed schema, ledger before send, crash resume); rtkd-core ops_d_notify.rs; sms grammar: rtk-custodian tests/platform.rs. NotifyWorker through a deployable custodian: not yet proven.",
+    "at": 1791716640000
+  },
+  {
+    "platform": "teams",
+    "stage": "NotifyEgress",
+    "test_record": "rtk-bridges tests/sender.rs (closed schema, ledger before send, crash resume); rtkd-core ops_d_notify.rs; teams grammar: rtk-custodian tests/platform.rs. NotifyWorker through a deployable custodian: not yet proven.",
+    "at": 1791716700000
+  },
+  {
+    "platform": "email",
+    "stage": "IngestMirror",
+    "test_record": "Mirror: rtk-bridges mail_bridge.rs, mirror.rs, approval.rs; rtkd-core ops_d_bridge.rs. Relay-sealed: mail_bridge.rs, KT lookup injected; binding read from witnessed KT: rtk-e2e journal_witness.rs. Bridge process via deployable custodian: unproven.",
+    "at": 1791716760000
+  },
+  {
+    "platform": "slack",
+    "stage": "IngestMirror",
+    "test_record": "rtk-bridges tests/{mirror,inbound,identity,pair,start,approval,service}.rs; rtkd-core ops_d_bridge.rs; Socket Mode read: rtk-custodian tests/platform.rs. Bridge process through a deployable custodian: not yet proven.",
+    "at": 1791716820000
   }
 ]

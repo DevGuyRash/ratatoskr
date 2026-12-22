@@ -18,7 +18,7 @@ pub struct InvocationScope {
     pub request: RequestId,
     pub operation: ExtensionKind,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EffectContext {
     pub instance: RegistrationId,
     pub generation: Generation,
@@ -27,7 +27,7 @@ pub struct EffectContext {
     pub stance: E3Stance,
 }
 /// Guest-supplied request. No arbitrary headers, methods, redirects, proxy settings
-/// or credentials. The gate commits an attempt before the first request byte.
+/// or credentials. The supervisor commits an attempt before the first request byte.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct NetworkRequest {
     pub destination: String,
@@ -61,12 +61,25 @@ pub struct JournaledAttempt {
     pub record: AttemptRecord,
     pub ext_key: ExtKey,
 }
+/// What a gateway that executes the whole external effect reports back: the journaled attempt
+/// (kept for the swap report while its outcome is unknown) and the bounded, scrubbed response.
+/// It carries no idempotency key, credential or journal acknowledgment of its own.
+#[derive(Serialize, Deserialize)]
+pub struct GatewayExecution {
+    pub attempt: AttemptRecord,
+    pub status: OutcomeStatus,
+    pub outcome: Option<rtk_types::Outcome>,
+    #[serde(with = "crate::ipc::erased_bytes")]
+    pub output: Zeroizing<Vec<u8>>,
+}
 pub type HostFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 
 /// The assembly seam to `rtk_sdk::EffectRunner` and the custodian gate. Implementers
 /// must authorize against the ORIGINAL request, durably journal before returning
 /// from `begin`, preserve cancelled/unknown attempts for reconciliation, and obey
 /// the response cap in `use_secret`. Dropped futures must cancel their local I/O.
+/// This process makes no network connection of its own: a network effect is performed by
+/// the gateway's `execute`, in the process that holds the request's authority.
 /// A durable write whose `begin` receipt is lost to cancellation is visible ONLY
 /// to the independent journal reconciler, not the local SwapReport. The reconciler
 /// must discover such records without relying on this host to name their IDs.
@@ -76,14 +89,18 @@ pub enum EffectRequest<'a> {
     Secret(&'a SecretRequest),
 }
 pub trait HostGateway: Send + Sync {
-    /// Pure, bounded interpretation under the registered external operation's
-    /// contract. An HTTP acknowledgment alone must not establish effect completion.
-    fn http_outcome(
-        &self,
-        context: &EffectContext,
-        request: &NetworkRequest,
-        response: &rtk_net::HttpResponse,
-    ) -> OutcomeStatus;
+    /// A gateway in another process that owns the original request's authority runs the whole
+    /// external effect: authorization, acknowledged journal admission, the one external call and
+    /// the durable outcome, so the sandboxed extension process needs no network and no journal
+    /// key. A gateway that returns `None` performs no network effect: the guest's call is
+    /// refused `capability-absent`. (`begin`/`finish` serve credential use.)
+    fn execute<'a>(
+        &'a self,
+        _context: &'a EffectContext,
+        _request: EffectRequest<'a>,
+    ) -> Option<HostFuture<'a, GatewayExecution>> {
+        None
+    }
     fn begin<'a>(
         &'a self,
         context: &'a EffectContext,
@@ -107,7 +124,6 @@ pub trait HostGateway: Send + Sync {
 #[derive(Clone)]
 pub struct HostServices {
     pub clock: Arc<dyn Clock>,
-    pub network: Option<rtk_net::Network>,
     pub gateway: Option<Arc<dyn HostGateway>>,
     /// Needed only for async host calls. Invoke on a blocking worker, not an I/O task.
     pub async_runtime: Option<tokio::runtime::Handle>,
@@ -116,7 +132,6 @@ impl Default for HostServices {
     fn default() -> Self {
         Self {
             clock: Arc::new(SystemClock),
-            network: None,
             gateway: None,
             async_runtime: None,
         }

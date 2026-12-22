@@ -19,6 +19,7 @@ pub struct FakeStore {
     pub ignore_cas: Arc<std::sync::atomic::AtomicBool>,
     pub ignore_absence: Arc<std::sync::atomic::AtomicBool>,
     pub ignore_retention: Arc<std::sync::atomic::AtomicBool>,
+    pub omit_head_put_tag: Arc<std::sync::atomic::AtomicBool>,
     pub lose_head_ack: Arc<std::sync::atomic::AtomicBool>,
     pub retention_override: Arc<Mutex<Option<String>>>,
     retention: Arc<Mutex<RetentionRecords>>,
@@ -230,7 +231,7 @@ pub async fn fake_s3() -> (
                     "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n",
                     response_body.len()
                 );
-                if let Some(tag) = tag {
+                if let Some(tag) = tag.filter(|_| !(method == "PUT" && path.ends_with("/head") && state.omit_head_put_tag.load(std::sync::atomic::Ordering::SeqCst))) {
                     response.push_str(&format!("ETag: {tag}\r\n"));
                 }
                 if let Some((mode,until,version)) = state.retention.lock().unwrap().get(&path) {

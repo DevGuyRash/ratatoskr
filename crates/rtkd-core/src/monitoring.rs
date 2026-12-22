@@ -45,6 +45,9 @@ pub(crate) fn load(directory: &Path) -> Result<Option<MonitoringConfiguration>> 
 pub(crate) struct Monitor {
     stop: watch::Sender<bool>,
     tasks: JoinSet<()>,
+    /// The provisioned network and broker that the monitor reads key transparency through; other
+    /// readers of a peer's lookup use the same (§7.6).
+    kt: rtk_sdk::KtSource,
 }
 impl Monitor {
     pub(crate) fn start(
@@ -76,6 +79,10 @@ impl Monitor {
             Arc::new(rtk_env::SystemClock),
         )
         .map_err(domain)?;
+        let kt = rtk_sdk::KtSource {
+            network: network.clone(),
+            broker: config.broker.trim_end_matches('/').to_owned(),
+        };
         let (stop, mut stopped) = watch::channel(false);
         let mut tasks = JoinSet::new();
         tasks.spawn(async move {
@@ -98,7 +105,10 @@ impl Monitor {
                     .await;
             }
         });
-        Ok(Self { stop, tasks })
+        Ok(Self { stop, tasks, kt })
+    }
+    pub(crate) fn kt_source(&self) -> rtk_sdk::KtSource {
+        self.kt.clone()
     }
     pub(crate) async fn shutdown(mut self) {
         self.stop.send_replace(true);

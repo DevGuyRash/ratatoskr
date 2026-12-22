@@ -172,7 +172,8 @@ pub enum ClientStatus {
     /// [`MAX_APPLY_ATTEMPTS`] sessions, or found a record the step needs corrupt, and the client
     /// stopped reconnecting. Nothing is lost, denied or failed: the receipts and denials queued
     /// for the broker, the queued messages and the cursors are as they were. A client started
-    /// again takes the step again.
+    /// again takes the step again. A broker-confirmed duplicate instead holds device
+    /// startup immediately and persists that refusal across restarts (§4.4).
     SessionHeld {
         /// The step that could not be taken.
         step: SessionStep,
@@ -402,8 +403,13 @@ impl BrokerClient {
         let mut status = self.status.clone();
         tokio::time::timeout(timeout, async {
             loop {
-                if matches!(*status.borrow_and_update(), ClientStatus::Connected { .. }) {
-                    return Ok(());
+                match &*status.borrow_and_update() {
+                    ClientStatus::Connected { .. } => return Ok(()),
+                    ClientStatus::SessionHeld {
+                        outcome: Outcome::DeviceDuplicate,
+                        ..
+                    } => return Err(Outcome::DeviceDuplicate.into()),
+                    _ => {}
                 }
                 status
                     .changed()
@@ -609,6 +615,22 @@ impl BrokerClient {
             .run(move |ctx| {
                 let identity = ctx.identity()?;
                 let principal = identity.credential.statement.principal_id;
+                // A linked device still publishes the enrollment of the principal's first device.
+                let facts = crate::facts::load(ctx.tx, principal)?
+                    .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+                let first = facts
+                    .chain
+                    .first()
+                    .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+                let description = match first.certificate.statement.admitted_by {
+                    by @ rtk_proto::Admitter::OrgEnrollment(_) => {
+                        format!(
+                            "Ratatoskr native endpoint, {}",
+                            rtk_labels::labels::enrollment_disclosure(by)
+                        )
+                    }
+                    _ => "Ratatoskr native endpoint".into(),
+                };
                 let previous: Option<Signed<Card>> =
                     ctx.tx.get(kind::SINGLETON, b"principal-card")?;
                 if let Some(previous) = &previous {
@@ -622,6 +644,7 @@ impl BrokerClient {
                 }
                 if let Some(previous) = &previous
                     && previous.statement.name == display_name
+                    && previous.statement.description == description
                 {
                     return Ok(previous.clone());
                 }
@@ -634,7 +657,7 @@ impl BrokerClient {
                     subject: rtk_proto::CardSubject::Principal(principal),
                     version,
                     name: display_name,
-                    description: "Ratatoskr native endpoint".into(),
+                    description,
                     capabilities: Vec::new(),
                     accepted_operations: Vec::new(),
                     join_mode: None,
@@ -684,6 +707,7 @@ impl BrokerClient {
 }
 
 enum SessionEnd {
+    Duplicate,
     Closed,
     Lost(Option<Outcome>),
     /// An item cannot be applied; the client stops with the cursor before it.
@@ -907,7 +931,15 @@ async fn drive<C: Connector>(
     // Whether the broker just refused a session authenticated with a journaled rotation's new
     // key: KT does not list it yet, so the next session uses the current key.
     let mut rotated_refused = false;
+    let duplicate = ClientStatus::SessionHeld {
+        step: SessionStep::Start,
+        outcome: Outcome::DeviceDuplicate,
+    };
     loop {
+        if matches!(endpoint.duplicate_held().await, Ok(true)) {
+            status.send_replace(duplicate);
+            return;
+        }
         if !matches!(*status.borrow(), ClientStatus::BrokerRegressed { .. }) {
             status.send_replace(ClientStatus::Connecting);
         }
@@ -935,6 +967,12 @@ async fn drive<C: Connector>(
                 rotated_refused = false;
                 match end {
                     Ok(end) => end,
+                    Err(SdkError::Outcome(Outcome::DeviceDuplicate))
+                        if matches!(endpoint.duplicate_held().await, Ok(true)) =>
+                    {
+                        status.send_replace(duplicate);
+                        return;
+                    }
                     Err(error) => {
                         rotated_refused = rotated && error.outcome() == Outcome::NotAdmitted;
                         steps.ended(error)
@@ -944,6 +982,13 @@ async fn drive<C: Connector>(
             Err(error) => SessionEnd::Lost(Some(error.outcome())),
         };
         match end {
+            SessionEnd::Duplicate => {
+                if let Err(error) = endpoint.hold_duplicate().await {
+                    tracing::error!(target:"rtk_sdk", outcome=%error.outcome(), "device held but duplicate record could not be persisted");
+                }
+                status.send_replace(duplicate);
+                return;
+            }
             SessionEnd::Closed => {
                 status.send_replace(ClientStatus::Closed);
                 return;
@@ -1064,7 +1109,7 @@ async fn handshake<T: FrameTransport>(
     mut transport: T,
     exporter: Option<[u8; 32]>,
     rotated: bool,
-) -> Result<Session<T>> {
+) -> Result<Option<Session<T>>> {
     let (identity, keys) = if rotated {
         endpoint.rotated_identity().await?
     } else {
@@ -1108,19 +1153,22 @@ async fn handshake<T: FrameTransport>(
             },
         )?)
         .await?;
-    let ready: SessionReady = recv_within(&mut transport, HANDSHAKE_DEADLINE)
-        .await?
-        .open()?;
+    // Only the authenticated broker's response to our device proof may
+    // quarantine a new connection. An earlier refusal cannot retire a key.
+    let ready: SessionReady = match recv_within(&mut transport, HANDSHAKE_DEADLINE).await {
+        Err(SdkError::Outcome(Outcome::DeviceDuplicate)) => return Ok(None),
+        response => response?.open()?,
+    };
     if ready.session != statement.session {
         return Err(SdkError::Outcome(Outcome::SignatureInvalid));
     }
-    Ok(Session {
+    Ok(Some(Session {
         transport,
         key,
         session: statement.session,
         batch: 0,
         corr: 0,
-    })
+    }))
 }
 
 #[derive(Default)]
@@ -1177,7 +1225,7 @@ async fn run_session<T: FrameTransport>(
         steps,
         rotated,
     } = mode;
-    let (initial_spaces, mut session) = steps
+    let (initial_spaces, session) = steps
         .take(SessionStep::Start, async {
             let spaces: BTreeSet<SpaceId> = endpoint.spaces().await?.into_iter().collect();
             Ok((
@@ -1186,6 +1234,9 @@ async fn run_session<T: FrameTransport>(
             ))
         })
         .await?;
+    let Some(mut session) = session else {
+        return Ok(SessionEnd::Duplicate);
+    };
     if rotated {
         endpoint.switch_device_key().await?;
     }
@@ -1643,27 +1694,27 @@ async fn handle_frame(
                 }
             }
         }
-    } else if frame.is::<Refused>() {
-        let refused: Refused = frame.open()?;
+    } else if frame.is::<Refused>() || frame.is::<Overloaded>() {
+        let outcome = if frame.is::<Overloaded>() {
+            Outcome::Overloaded
+        } else {
+            frame.open::<Refused>()?.outcome
+        };
         if let Some(id) = inflight.sends.remove(&frame.corr) {
-            match refuse(endpoint, inflight, id, refused.outcome).await {
-                Ok(true) => sends.settled(id),
-                // The message goes again and nothing was recorded: the failures to record an
-                // earlier refusal of it still count.
-                Ok(false) => {}
+            match refuse(endpoint, id, outcome).await {
+                Ok(true) => {
+                    inflight.ids.remove(&id);
+                    sends.settled(id);
+                }
+                // Keep the ID reserved until maintenance consumes the retry. Otherwise
+                // that tick can release a new transmission still awaiting its reply.
+                Ok(false) => {
+                    inflight.retry.insert(id);
+                }
                 Err(error) => return sends.unsettled(id, error),
             }
         } else if let Some(reply) = inflight.evidence.remove(&frame.corr) {
-            let _ = reply.send(Err(SdkError::Outcome(refused.outcome)));
-        }
-    } else if frame.is::<Overloaded>() {
-        if let Some(id) = inflight.sends.remove(&frame.corr) {
-            endpoint
-                .run(move |ctx| crate::transmission::definite_refusal(ctx, id))
-                .await?;
-            inflight.retry.insert(id);
-        } else if let Some(reply) = inflight.evidence.remove(&frame.corr) {
-            let _ = reply.send(Err(SdkError::Outcome(Outcome::Overloaded)));
+            let _ = reply.send(Err(SdkError::Outcome(outcome)));
         }
     } else if frame.is::<AttemptAck>() {
         let ack: AttemptAck = frame.open()?;
@@ -1723,20 +1774,17 @@ async fn handle_frame(
             .await?;
     } else if frame.is::<SessionClose>() {
         let close: SessionClose = frame.open()?;
-        return Ok(Some(SessionEnd::Lost(close.reason)));
+        return Ok(Some(match close.reason {
+            Some(Outcome::DeviceDuplicate) => SessionEnd::Duplicate,
+            reason => SessionEnd::Lost(reason),
+        }));
     }
     Ok(None)
 }
 
 /// Act on the broker's refusal of a message. Whether the refusal was recorded: the message is
 /// failed, or gone, and will not be sent again. A message that goes again was not settled.
-async fn refuse(
-    endpoint: &Endpoint,
-    inflight: &mut Inflight,
-    id: OutboxId,
-    outcome: Outcome,
-) -> Result<bool> {
-    inflight.ids.remove(&id);
+async fn refuse(endpoint: &Endpoint, id: OutboxId, outcome: Outcome) -> Result<bool> {
     match outcome {
         Outcome::Overloaded | Outcome::OutcomeUnknown { reason: None } => {
             if outcome == Outcome::Overloaded {
@@ -1746,19 +1794,20 @@ async fn refuse(
             }
             // The broker may already have sequenced it. Preserve its signed header, MLS bytes
             // and idempotency key so the retry resolves the original send or pending commit.
-            inflight.retry.insert(id);
             Ok(false)
         }
         Outcome::EpochStale => {
             endpoint
                 .run(move |ctx| crate::transmission::definite_refusal(ctx, id))
                 .await?;
-            // Catch up on the missing commit first; the same header is re-sealed and retried.
-            let commit = endpoint
+            endpoint
                 .run_changed(move |ctx| {
                     let Some(entry) = outbox::load(ctx.tx, id)? else {
                         return Ok(false);
                     };
+                    if !matches!(entry.state, EntryState::Prepared { .. }) {
+                        return Ok(true);
+                    }
                     if matches!(entry.kind, outbox::EntryKind::Commit(_)) {
                         outbox::unlink_refused(ctx, &entry)?;
                         space::commit_refused(ctx, &entry)?;
@@ -1767,24 +1816,9 @@ async fn refuse(
                         outbox::store(ctx.tx, &entry)?;
                         return Ok(true);
                     }
-                    if let Err(error) = outbox::reseal(ctx, id) {
-                        if error.outcome() != Outcome::TargetBurned {
-                            return Err(error);
-                        }
-                        outbox::unlink_refused(ctx, &entry)?;
-                        let mut entry = entry;
-                        entry.state = EntryState::Failed(Outcome::BurnedBeforeDelivery);
-                        outbox::store(ctx.tx, &entry)?;
-                        return Ok(true);
-                    }
-                    Ok(false)
+                    outbox::mark_stale(ctx, entry)
                 })
-                .await?;
-            if !commit {
-                inflight.ids.insert(id);
-                inflight.retry.insert(id);
-            }
-            Ok(commit)
+                .await
         }
         other => {
             // The broker proved this send was refused. Its network attempt is settled even

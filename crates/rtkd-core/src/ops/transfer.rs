@@ -178,101 +178,123 @@ async fn read_range(path: &Path, offset: u64, length: u32) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// The complete contents of a transfer the caller staged, at most `max` bytes, in a buffer that
-/// is erased when dropped. Used for private factors (a passphrase, a link's holder credential)
-/// that must not travel as JSON fields.
+// A transfer's data, metadata and namespace quota change together across API connections.
+static TRANSFERS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn prepare_namespace(context: &DispatchContext) -> Result<()> {
+    let owner = namespace(context)?;
+    let directory = context.state_dir.join("transfers");
+    rtk_ipc::ensure_secure_socket_dir(&directory)?;
+    sweep(&directory, created_at()).await?;
+    rtk_ipc::ensure_secure_socket_dir(&owner)?;
+    Ok(())
+}
+
+/// Stream new content to the SDK. Existing messages must go through managed copying.
+pub(super) async fn reader(
+    context: &DispatchContext,
+    source: rtk_api::dto::AttachmentSource,
+    max: u64,
+) -> Result<Box<dyn std::io::Read + Send>> {
+    use rtk_api::dto::AttachmentSource;
+    match source {
+        AttachmentSource::Inline { data } => {
+            if data.len() as u64 > max {
+                return Err(Error::refused(Outcome::Overloaded, "attachment size bound"));
+            }
+            Ok(Box::new(std::io::Cursor::new(zeroize::Zeroizing::new(
+                data,
+            ))))
+        }
+        AttachmentSource::Staged { upload } => {
+            let (file, size) = open_completed(context, upload, max).await?;
+            Ok(Box::new(std::io::Read::take(file.into_std().await, size)))
+        }
+        AttachmentSource::Stored { .. } => Err(Error::refused(
+            Outcome::PolicyDenied,
+            "stored attachment requires managed copying",
+        )),
+    }
+}
+
+/// Open a caller-owned upload only after its last chunk has committed.
+async fn open_completed(
+    context: &DispatchContext,
+    id: TransferId,
+    max: u64,
+) -> Result<(tokio::fs::File, u64)> {
+    let _operation = TRANSFERS.lock().await;
+    let meta = load_meta(context, id)
+        .await?
+        .ok_or_else(|| Error::refused(Outcome::NotFound, "transfer"))?;
+    if !meta.complete {
+        return Err(Error::refused(Outcome::PolicyDenied, "incomplete transfer"));
+    }
+    if meta.size > max {
+        return Err(Error::refused(Outcome::Overloaded, "transfer size bound"));
+    }
+    let (data, _) = paths(context, id)?;
+    let file = tokio::fs::File::open(data).await?;
+    if file.metadata().await?.len() != meta.size {
+        return Err(Error::malformed("transfer size"));
+    }
+    Ok((file, meta.size))
+}
+
+/// Load small, private link factors directly into a zeroizing buffer.
 pub(super) async fn read_completed(
     context: &DispatchContext,
     id: TransferId,
     max: u64,
 ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
-    let Some(meta) = load_meta(context, id).await? else {
-        return Err(Error::refused(Outcome::NotFound, "transfer"));
-    };
-    if !meta.complete {
-        return Err(Error::refused(Outcome::PolicyDenied, "incomplete transfer"));
-    }
-    if meta.size > max {
-        return Err(Error::refused(
-            Outcome::Overloaded,
-            "private transfer bound",
-        ));
-    }
-    let (data, _) = paths(context, id)?;
-    let bytes = tokio::fs::read(&data).await?;
-    if bytes.len() as u64 != meta.size {
-        return Err(Error::malformed("transfer size"));
-    }
-    Ok(zeroize::Zeroizing::new(bytes))
+    use tokio::io::AsyncReadExt;
+    let (mut file, size) = open_completed(context, id, max).await?;
+    let mut bytes = zeroize::Zeroizing::new(vec![0; size as usize]);
+    file.read_exact(&mut bytes).await?;
+    Ok(bytes)
 }
 
-/// A completed transfer opened for streaming, so a large staged file is never held in memory.
-pub(super) async fn open_completed(
-    context: &DispatchContext,
-    id: TransferId,
-) -> Result<tokio::fs::File> {
-    let Some(meta) = load_meta(context, id).await? else {
-        return Err(Error::refused(Outcome::NotFound, "transfer"));
-    };
-    if !meta.complete {
-        return Err(Error::refused(Outcome::PolicyDenied, "incomplete transfer"));
-    }
-    let (data, _) = paths(context, id)?;
-    Ok(tokio::fs::File::open(data).await?)
-}
-
-/// Stage `bytes` as a completed transfer in the caller's own namespace, for the caller to read
-/// once and remove. Nothing else can address it: the namespace is the authenticated caller's.
 pub(super) async fn stage_bytes(context: &DispatchContext, bytes: &[u8]) -> Result<TransferId> {
+    let _operation = TRANSFERS.lock().await;
+    prepare_namespace(context).await?;
     let mut id = [0_u8; 16];
     rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut id);
     let id = TransferId(id);
-    let owner = namespace(context)?;
-    tokio::fs::create_dir_all(&owner).await?;
-    {
-        use std::os::unix::fs::PermissionsExt;
-        tokio::fs::set_permissions(&owner, std::fs::Permissions::from_mode(0o700)).await?;
-    }
-    quota(context, 1, bytes.len() as u64).await?;
+    stage(context, id, bytes).await?;
+    Ok(id)
+}
+
+async fn stage(context: &DispatchContext, id: TransferId, bytes: &[u8]) -> Result<()> {
     let (data, _) = paths(context, id)?;
+    let size = bytes.len() as u64;
+    let current = load_meta(context, id).await?;
+    quota(context, usize::from(current.is_none()), size).await?;
     let dir = data
         .parent()
         .ok_or_else(|| Error::malformed("transfer path"))?;
     tokio::fs::create_dir_all(dir).await?;
-    tokio::fs::write(&data, bytes).await?;
+    let temp = data.with_extension("partial");
+    tokio::fs::write(&temp, bytes).await?;
+    tokio::fs::rename(temp, data).await?;
     write_meta(
         context,
         id,
         &TransferMeta {
-            size: bytes.len() as u64,
+            size,
             complete: true,
             created_at: created_at(),
         },
     )
-    .await?;
-    Ok(id)
+    .await
 }
 
-pub async fn dispatch(
+pub(super) async fn dispatch(
     operation: OperationId,
     request: Request,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
-    if request.operation() != operation {
-        return Err(Error::malformed("transfer operation mismatch"));
-    }
-    // Contiguous offsets and the data/metadata commit form one operation. In particular,
-    // concurrent API connections must not both append at the same committed offset.
-    static TRANSFERS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _operation = TRANSFERS.lock().await;
-    let owner = namespace(&context)?;
-    let directory = context.state_dir.join("transfers");
-    tokio::fs::create_dir_all(&directory).await?;
-    use std::os::unix::fs::PermissionsExt;
-    tokio::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).await?;
-    sweep(&directory, created_at()).await?;
-    tokio::fs::create_dir_all(&owner).await?;
-    tokio::fs::set_permissions(&owner, std::fs::Permissions::from_mode(0o700)).await?;
+    prepare_namespace(&context).await?;
     match (operation, request) {
         (OperationId::BlobWrite, Request::BlobWrite(input)) => {
             write(operation, input, &context).await
@@ -486,28 +508,7 @@ async fn export(
                     .try_into()
                     .map_err(|_| Error::malformed("transfer id"))?,
             );
-            let (data, _) = paths(context, id)?;
-            quota(
-                context,
-                usize::from(load_meta(context, id).await?.is_none()),
-                bytes.len() as u64,
-            )
-            .await?;
-            let dir = data
-                .parent()
-                .ok_or_else(|| Error::malformed("transfer path"))?;
-            tokio::fs::create_dir_all(dir).await?;
-            tokio::fs::write(&data, &bytes).await?;
-            write_meta(
-                context,
-                id,
-                &TransferMeta {
-                    size: bytes.len() as u64,
-                    complete: true,
-                    created_at: created_at(),
-                },
-            )
-            .await?;
+            stage(context, id, &bytes).await?;
             completed.push(CompletedTransfer {
                 upload: id,
                 size: bytes.len() as u64,
@@ -557,7 +558,7 @@ async fn import(
         }
         let (data, _) = paths(context, *upload)?;
         let bytes = tokio::fs::read(data).await?;
-        match endpoint.endpoint().import_bundle(bytes.clone()).await {
+        match import_bytes(&endpoint, bytes.clone()).await {
             Ok(report) => merge_import(&mut result, report),
             Err(error) if error.outcome() == Outcome::Malformed => {
                 let part = match rtk_proto::QrPart::decode(&bytes) {
@@ -592,7 +593,7 @@ async fn import(
                 match assembly.add(&part, now) {
                     Ok(Some(bundle)) => {
                         qr = None;
-                        match endpoint.endpoint().import_bundle(bundle).await {
+                        match import_bytes(&endpoint, bundle).await {
                             Ok(report) => merge_import(&mut result, report),
                             Err(error) => {
                                 result.rejected += 1;
@@ -640,6 +641,16 @@ async fn import(
         }
     }
     crate::api::completed(operation, result)
+}
+
+async fn import_bytes(
+    endpoint: &crate::endpoint::EndpointRuntime,
+    bytes: Vec<u8>,
+) -> std::result::Result<rtk_sdk::BundleImport, rtk_sdk::SdkError> {
+    match endpoint.sequencer().await {
+        Ok(client) => client.import_bundle(bytes).await,
+        Err(_) => endpoint.endpoint().import_bundle(bytes).await,
+    }
 }
 
 fn merge_import(result: &mut rtk_api::dto::BundleResult, report: rtk_sdk::BundleImport) {

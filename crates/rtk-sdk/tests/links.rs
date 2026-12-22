@@ -25,6 +25,7 @@ use rtk_testkit::TestCa;
 use rtk_types::{DurationMs, HasOutcome, LinkLevel, MessageRef, Outcome, SpaceId};
 
 struct World {
+    primary: SqlitePrimaryStore,
     pki: common::Pki,
     alice: Member,
     client: BrokerClient,
@@ -54,6 +55,16 @@ impl World {
 }
 
 async fn world() -> World {
+    broker_world(PrincipalKind::Human, rtk_types::KeyCustody::PrincipalHeld).await
+}
+
+async fn broker_world(kind: PrincipalKind, custody: rtk_types::KeyCustody) -> World {
+    let pki = broker_pki();
+    let alice = Member::enroll_with_custody(&pki, 311, kind, pki.feeds(1), custody).await;
+    connect_world(pki, alice).await
+}
+
+fn broker_pki() -> common::Pki {
     let mut pki = common::system_pki();
     // The endpoint pins the broker's key: derive both from one seed.
     let mut seed = [0u8; 32];
@@ -65,13 +76,17 @@ async fn world() -> World {
     )
     .unwrap();
     pki.broker = SigningKey::generate(&mut SeededRng::from_seed(seed), KeyClass::Broker);
-    let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
+    pki
+}
+
+async fn connect_world(pki: common::Pki, alice: Member) -> World {
     let dir = tempfile::tempdir().unwrap();
     let ca = TestCa::new();
     let keys = BrokerKeys::from_seed(&[31; 32], "sdk-links-test").unwrap();
     let leases = Leases::single(keys.broker_id());
+    let primary = SqlitePrimaryStore::open(dir.path().join("primary.db")).unwrap();
     let broker = BrokerBuilder::new(
-        SqlitePrimaryStore::open(dir.path().join("primary.db")).unwrap(),
+        primary.clone(),
         SqliteJournalStore::open(dir.path().join("authority.db")).unwrap(),
         SqliteJournalStore::open(dir.path().join("evidence.db")).unwrap(),
         keys,
@@ -138,6 +153,7 @@ async fn world() -> World {
     client.connected(WAIT).await.unwrap();
     client.register_endpoint_state().await.unwrap();
     World {
+        primary,
         pki,
         alice,
         client,
@@ -146,6 +162,114 @@ async fn world() -> World {
         port,
         _dir: dir,
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deposed_sequencer_cannot_authorize_a_grant() {
+    use rtk_store::PrimaryStore;
+    let world = world().await;
+    let space = bare_space(&world).await;
+    let endpoint = &world.alice.endpoint;
+    common::eventually(endpoint, || async {
+        endpoint.space_info(space).await.unwrap().cursor.0 > 0
+    })
+    .await;
+    let rights = || [rtk_policy::Right::new("send").unwrap()].into();
+    let expiry = endpoint.now().saturating_add(DurationMs::from_mins(5));
+    let grant = || {
+        world.client.issue_grant(
+            space,
+            world.alice.principal,
+            endpoint.device_key(),
+            rights(),
+            expiry,
+            None,
+            None,
+        )
+    };
+    grant().await.unwrap();
+    let before = endpoint.grant_records(space).await.unwrap();
+    assert_eq!(before.len(), 1);
+    let stale = world
+        .client
+        .request::<_, rtk_broker::wire::Accepted>(
+            &rtk_broker::wire::GrantFence {
+                space,
+                applied: rtk_types::Seq(0),
+            },
+            WAIT,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(stale.outcome(), Outcome::PolicyInputStale);
+    // An unrelated post sequenced after the issuer took its snapshot must not
+    // prevent issuance. A subsequent control must invalidate the same snapshot.
+    let info = endpoint.space_info(space).await.unwrap();
+    let fence = rtk_broker::wire::GrantFence {
+        space,
+        applied: info.cursor,
+    };
+    let post = endpoint
+        .send(rtk_sdk::Compose::new(
+            space,
+            info.main_thread,
+            rtk_proto::Payload::Text(rtk_proto::TextPayload {
+                text: "ordinary traffic".into(),
+                supersedes: None,
+            }),
+        ))
+        .await
+        .unwrap();
+    let seq = world.client.wait_accepted(post, WAIT).await.unwrap();
+    assert!(seq > info.cursor);
+    let ack: rtk_broker::wire::Accepted = world.client.request(&fence, WAIT).await.unwrap();
+    assert_eq!(ack.seq, Some(info.cursor));
+    let update = endpoint
+        .publish_authority(space, world.alice.principal, Default::default())
+        .await
+        .unwrap();
+    let seq = world.client.wait_accepted(update, WAIT).await.unwrap();
+    assert_eq!(
+        world
+            .client
+            .request::<_, rtk_broker::wire::Accepted>(&fence, WAIT)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+    common::eventually(endpoint, || async {
+        endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    world
+        .primary
+        .advance_generation(
+            space,
+            rtk_types::Generation(42),
+            rtk_proto::BrokerId([42; 32]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(grant().await.unwrap_err().outcome(), Outcome::Fenced);
+    assert_eq!(
+        endpoint
+            .issue_grant(
+                space,
+                world.alice.principal,
+                endpoint.device_key(),
+                rights(),
+                expiry,
+                None,
+                None
+            )
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::Fenced
+    );
+    assert_eq!(endpoint.grant_records(space).await.unwrap(), before);
+    shutdown(world).await;
 }
 
 async fn space_with_message(world: &World, text: &str) -> (SpaceId, MessageRef) {
@@ -869,6 +993,35 @@ impl World {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_active_box_is_polled_even_after_thirty_two_unrelated_spaces() {
+    let world = world().await;
+    // Leave the other spaces local. Only the room with a box needs a broker.
+    let endpoint = &world.alice.endpoint;
+    for _ in 0..33 {
+        endpoint
+            .create_space(world.pki.template(SpaceTemplate::Team), SpaceKind::Group)
+            .await
+            .unwrap();
+    }
+    let spaces = endpoint.spaces().await.unwrap();
+    assert_eq!(spaces.len(), 33);
+    let last = spaces.into_iter().max().unwrap();
+    endpoint.publish_space(&world.client, last).await.unwrap();
+    world.client.register_endpoint_state().await.unwrap();
+    world.client.flush();
+    let boxed = made_drop(&world, drop_input(last, LinkLevel::L1, 1, &world), None).await;
+    let descriptor = world.descriptor(&boxed).await;
+    let bearer = descriptor.credential.expose_for_redemption();
+    let deposit = descriptor.seal_external(b"last room").unwrap();
+    let reply = world
+        .deposit(boxed.link, Some(bearer.as_str()), deposit.ciphertext)
+        .await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(world.externals(last).await, 1);
+    shutdown(world).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_plain_drop_box_screens_a_strangers_deposit_into_the_room_as_external() {
     let world = world().await;
     let space = bare_space(&world).await;
@@ -1219,6 +1372,227 @@ impl World {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn broker_accepts_a_private_platform_only_pair_without_a_native_user_leaf() {
+    let world = broker_world(
+        PrincipalKind::Service,
+        rtk_types::KeyCustody::OperatedBy("bridge-operator".parse().unwrap()),
+    )
+    .await;
+    check_bridged_pair(world, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn managed_bridge_discloses_its_org_alongside_the_platform() {
+    let pki = broker_pki();
+    let bridge = Member::enroll_mode(
+        &pki,
+        314,
+        PrincipalKind::Service,
+        pki.feeds(1),
+        rtk_types::KeyCustody::OperatedBy("bridge-operator".parse().unwrap()),
+        true,
+    )
+    .await;
+    check_bridged_pair(connect_world(pki, bridge).await, true).await;
+}
+
+async fn check_bridged_pair(world: World, managed: bool) {
+    let endpoint = &world.alice.endpoint;
+    let counterpart = rtk_types::PrincipalId::from_bytes([42; 16]);
+    let kind = SpaceKind::BridgedPair {
+        bridge: world.alice.principal,
+        platform: "Example Chat".into(),
+        platform_user: "team/user".into(),
+        linked_principal: None,
+        counterpart,
+    };
+    let template = |t| world.pki.template(t);
+    assert_eq!(
+        endpoint
+            .create_space(template(SpaceTemplate::Community), kind.clone())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let space = endpoint
+        .create_space(template(SpaceTemplate::Team), kind.clone())
+        .await
+        .unwrap();
+    endpoint.publish_space(&world.client, space).await.unwrap();
+    world.client.register_endpoint_state().await.unwrap();
+    world.client.flush();
+    let info = endpoint.space_info(space).await.unwrap();
+    assert_eq!(
+        info.label_text
+            .contains(&format!("admitted by {} enrollment", world.pki.org)),
+        managed
+    );
+    assert_eq!(info.kind, kind);
+    assert_eq!(info.discoverability, rtk_types::Discoverability::Private);
+    assert!(
+        info.label_text
+            .contains("The bridge operator and Example Chat read everything here.")
+    );
+    assert_eq!(
+        endpoint
+            .invite(space, counterpart)
+            .await
+            .unwrap()
+            .statement
+            .invitee,
+        counterpart
+    );
+    assert_eq!(
+        endpoint
+            .invite(space, rtk_types::PrincipalId::from_bytes([43; 16]))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    shutdown(world).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn published_cards_disclose_org_enrollment_only_for_managed_agents() {
+    for managed in [false, true] {
+        let pki = broker_pki();
+        let member = if managed {
+            Member::enroll_org_managed(&pki, 312).await
+        } else {
+            Member::enroll(&pki, 313, PrincipalKind::Agent).await
+        };
+        let world = connect_world(pki, member).await;
+        for (version, name) in [(1, "Worker"), (1, "Worker"), (2, "Worker renamed")] {
+            let ack = world
+                .client
+                .publish_display_name(name.into())
+                .await
+                .unwrap();
+            assert_eq!(ack.version, version);
+            let response = world
+                .plain(&format!("{}/v1/directory?q=Worker", world.origin()), false)
+                .await;
+            assert_eq!(response.status, 200);
+            let cards: Vec<rtk_proto::Signed<rtk_proto::Card>> =
+                rtk_codec::from_slice(&response.body).unwrap();
+            assert_eq!(cards.len(), 1);
+            let card = cards[0].verify(&world.alice.endpoint.device_key()).unwrap();
+            assert_eq!(card.owner, world.alice.principal);
+            assert_eq!(card.name, name);
+            if managed {
+                assert!(
+                    card.description
+                        .contains(&format!("admitted by {} enrollment", world.pki.org))
+                );
+            } else {
+                assert_eq!(card.description, "Ratatoskr native endpoint");
+            }
+        }
+        shutdown(world).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn community_only_lists_after_the_signed_join_key_is_available() {
+    let world = world().await;
+    let endpoint = &world.alice.endpoint;
+    let space = bare_space_of(&world, SpaceTemplate::Community).await;
+    let info = endpoint.space_info(space).await.unwrap();
+    assert_eq!(info.discoverability, rtk_types::Discoverability::Listed);
+    assert_eq!(info.confidentiality, rtk_types::Confidentiality::Sealed);
+    let url = format!("{}/v1/directory?q=community", world.origin());
+    let search = || async {
+        let response = world.plain(&url, false).await;
+        assert_eq!(response.status, 200);
+        rtk_codec::from_slice::<Vec<rtk_proto::Signed<rtk_proto::Card>>>(&response.body).unwrap()
+    };
+    assert!(search().await.is_empty());
+    common::eventually(endpoint, || async {
+        endpoint
+            .maintain_admission_keys(&world.client)
+            .await
+            .unwrap();
+        endpoint.admission_public_key(space).await.is_ok()
+    })
+    .await;
+    endpoint
+        .maintain_admission_keys(&world.client)
+        .await
+        .unwrap();
+    let key = endpoint.admission_public_key(space).await.unwrap();
+    let reader = Member::enroll(&world.pki, 7385, PrincipalKind::Human).await;
+    let listings = search().await;
+    assert_eq!(
+        reader
+            .endpoint
+            .verify_directory_cards(listings.clone())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::TargetUnavailable
+    );
+    common::introduce(&world.alice, &reader).await;
+    // Browsing a different publisher first cannot pin the owner or suppress a lower version.
+    use rtk_crypto::KeyStore;
+    let mut switched = listings[0].statement.clone();
+    switched.version += 1;
+    switched.owner = reader.principal;
+    switched.issued_at = world.pki.now();
+    let signer = reader
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let switched = rtk_proto::Signed::sign(switched, &signer).unwrap();
+    assert_eq!(
+        reader
+            .endpoint
+            .verify_directory_cards(vec![switched.clone()])
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let cards = reader
+        .endpoint
+        .verify_directory_cards(listings.clone())
+        .await
+        .unwrap();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].subject, rtk_proto::CardSubject::Space(space));
+    assert_eq!(cards[0].join_mode, Some(rtk_proto::JoinMode::RequestToJoin));
+    assert_eq!(cards[0].admission_key, Some(key.public));
+    assert_eq!(
+        world
+            .client
+            .space_join_key(&reader.endpoint, space)
+            .await
+            .unwrap(),
+        key
+    );
+    // Once selected, the join key binds the invitation to that publisher.
+    assert!(
+        reader
+            .endpoint
+            .verify_directory_cards(vec![switched])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        reader
+            .endpoint
+            .verify_directory_cards(listings)
+            .await
+            .unwrap(),
+        cards
+    );
+    shutdown(world).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_l0_handle_serves_instructions_and_the_admission_key_to_every_reader_and_never_a_box() {
     let world = world().await;
     // A handle exists only while its space is unlisted or listed (§13.9).
@@ -1252,6 +1626,20 @@ async fn an_l0_handle_serves_instructions_and_the_admission_key_to_every_reader_
         );
         assert!(!page.body.starts_with(b"age-encryption.org"));
     }
+    // An existing handle tracks the new admission key without reissuing the URL.
+    let rotation = endpoint.rotate_admission_key(space).await.unwrap();
+    world.client.wait_accepted(rotation, WAIT).await.unwrap();
+    let current = endpoint.admission_public_key(space).await.unwrap();
+    assert_ne!(key.public, current.public);
+    endpoint
+        .maintain_admission_keys(&world.client)
+        .await
+        .unwrap();
+    let page = world.plain(&created.summary.public_url, false).await;
+    assert_eq!(page.status, 200);
+    let text = String::from_utf8(page.body.to_vec()).unwrap();
+    assert!(!text.contains(&advertised));
+    assert!(text.contains(&data_encoding::BASE64URL_NOPAD.encode(&current.public.to_bytes())));
     // Stepping the space back to Private invalidates the handle for the future (§13.9) and no
     // new one is made, but the creator can still end the one it has.
     let policy = endpoint.managed_policy(space).await.unwrap();
@@ -1663,6 +2051,62 @@ mod shortener {
                 .await
                 .map(|bytes| bytes.to_vec())
         }
+    }
+
+    /// §23.3 NG-06. A browser may keep the final URL even after the shortener removes its alias.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_cached_shortener_destination_cannot_serve_a_burned_snapshot() {
+        let shop = Shop::start().await;
+        let alice = &shop.world.alice.endpoint;
+        let created = shop.created(shop.input(LinkLevel::L1)).await;
+        let link = created.summary.declaration.link;
+        let custody = shop.custody(false, false);
+        let short = shop
+            .world
+            .client
+            .shorten_link(link, &custody)
+            .await
+            .unwrap();
+        let credential = LinkCredential::parse(&created.credential.unwrap()).unwrap();
+        let share = rtk_sdk::links::short_share_url(&short, &credential).unwrap();
+        assert!(
+            shop.open(&share)
+                .await
+                .unwrap()
+                .starts_with(b"age-encryption.org")
+        );
+        let row = shop.row(&custody, short.as_str()).await;
+        let cached = row["longUrl"].as_str().unwrap();
+        assert_eq!(cached, created.summary.public_url);
+        assert_eq!(shop.world.plain(cached, false).await.status, 200);
+
+        let burn = alice.request_burn(shop.message).await.unwrap();
+        shop.world.client.burn(burn).await.unwrap();
+        common::eventually(alice, || async {
+            shop.world.plain(cached, false).await.status == 404
+        })
+        .await;
+        // The alias still resolves, so the broker must independently refuse its destination.
+        assert_eq!(shop.row(&custody, short.as_str()).await["longUrl"], cached);
+        assert_eq!(
+            shop.open(&share).await.unwrap_err().outcome(),
+            Outcome::NotFound
+        );
+        common::eventually(alice, || async {
+            shop.world.client.synchronize_burns().await.unwrap();
+            shop.world.client.enforce_links().await.unwrap();
+            alice.links_to_unshorten().await.unwrap() == [link]
+        })
+        .await;
+        shop.world
+            .client
+            .unshorten_link(link, &custody)
+            .await
+            .unwrap();
+        assert!(alice.link_short_url(link).await.unwrap().is_none());
+        assert_eq!(shop.world.plain(cached, false).await.status, 404);
+        assert_eq!(*custody.deletes.lock().unwrap(), 1);
+        shutdown(shop.world).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

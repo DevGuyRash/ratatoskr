@@ -119,12 +119,15 @@ pub struct Fixture {
 }
 impl Fixture {
     pub async fn new() -> Self {
+        Self::at(space(), device()).await
+    }
+    pub async fn at(target: SpaceId, recipient: DeviceId) -> Self {
         let ca = rtk_testkit::TestCa::new();
         let clock = Arc::new(rtk_env::ManualClock::new(super::now()));
         let origin = network::Origin::start(&ca, clock.clone()).await;
         let net = network::network(&ca, &[&origin.url], clock.clone());
         let pool = compute();
-        let host = TestHost::new(pool.clone()).await;
+        let host = TestHost::at(pool.clone(), target, recipient).await;
         let trace = Arc::new(rtk_env::MemorySink::new());
         Self {
             ca,
@@ -137,7 +140,10 @@ impl Fixture {
                 compute: pool,
                 trace: trace.clone(),
             },
-            executor: executor(),
+            executor: Executor {
+                device: recipient,
+                ..executor()
+            },
             host,
             trace,
         }
@@ -203,6 +209,8 @@ use rtk_env::Clock;
 /// Test assembler uses two real SQLite journals and the production commit/apply protocol.
 /// SQLite is a local durability fixture; it is never relabeled as a production independent C3 store.
 pub struct TestHost {
+    space: SpaceId,
+    device: DeviceId,
     pub primary: SqlitePrimaryStore,
     pub outbox: SqlitePrimaryStore,
     pub declarations: Mutex<Vec<rtk_proto::ControlPayload>>,
@@ -233,31 +241,36 @@ pub struct TestHost {
 }
 impl TestHost {
     pub async fn new(compute: Arc<rtk_crypto::ComputePool>) -> Self {
+        Self::at(compute, space(), device()).await
+    }
+    async fn at(compute: Arc<rtk_crypto::ComputePool>, space: SpaceId, device: DeviceId) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let primary = SqlitePrimaryStore::open(dir.path().join("primary.db")).unwrap();
         let outbox = SqlitePrimaryStore::open(dir.path().join("endpoint.db")).unwrap();
         let evidence = SqliteJournalStore::open(dir.path().join("evidence.db")).unwrap();
         let authority = SqliteJournalStore::open(dir.path().join("authority.db")).unwrap();
         let lease = SequencerLease::new(Generation(1), BrokerId([1; 32]));
-        primary.ensure_space(space()).await.unwrap();
-        outbox.ensure_space(space()).await.unwrap();
+        primary.ensure_space(space).await.unwrap();
+        outbox.ensure_space(space).await.unwrap();
         outbox
-            .advance_generation(space(), lease.generation, lease.holder)
+            .advance_generation(space, lease.generation, lease.holder)
             .await
             .unwrap();
         primary
-            .advance_generation(space(), lease.generation, lease.holder)
+            .advance_generation(space, lease.generation, lease.holder)
             .await
             .unwrap();
         evidence
-            .advance_generation(Scope::Space(space()), lease.generation, lease.holder)
+            .advance_generation(Scope::Space(space), lease.generation, lease.holder)
             .await
             .unwrap();
         authority
-            .advance_generation(Scope::Space(space()), lease.generation, lease.holder)
+            .advance_generation(Scope::Space(space), lease.generation, lease.holder)
             .await
             .unwrap();
         Self {
+            space,
+            device,
             primary,
             outbox,
             declarations: Mutex::new(Vec::new()),
@@ -292,7 +305,7 @@ impl TestHost {
             .primary
             .begin_apply(
                 JournalKind::Evidence,
-                Scope::Space(space()),
+                Scope::Space(self.space),
                 Some(self.lease),
             )
             .await
@@ -300,7 +313,7 @@ impl TestHost {
         tx.put_claim(SeqClaim {
             request: job.request(),
             generation: Generation(1),
-            executor: device(),
+            executor: self.device,
             executor_key: executor.signer.verifying_key(),
             effect_class: job.machine().effect().classification().class(),
             claimable_at: super::now(),
@@ -309,7 +322,7 @@ impl TestHost {
         .await
         .unwrap();
         tx.put(
-            device_key_id(device()),
+            device_key_id(self.device),
             executor.signer.verifying_key().to_bytes().to_vec(),
         )
         .await
@@ -330,7 +343,11 @@ impl TestHost {
     }
     pub async fn observation(&self, seq: Seq) -> Observation {
         use std::io::Read;
-        let rows = self.primary.read_space_from(space(), seq, 1).await.unwrap();
+        let rows = self
+            .primary
+            .read_space_from(self.space, seq, 1)
+            .await
+            .unwrap();
         assert_eq!(rows[0].seq, seq);
         let decryptor = age::Decryptor::new(rows[0].ciphertext.as_slice()).unwrap();
         let mut stream = decryptor
@@ -342,7 +359,7 @@ impl TestHost {
     }
     pub async fn record_count(&self) -> u64 {
         self.evidence
-            .head(Scope::Space(space()))
+            .head(Scope::Space(self.space))
             .await
             .unwrap()
             .position
@@ -364,7 +381,7 @@ impl RegistrationJournal for TestHost {
         }
         let mut tx = self
             .primary
-            .sequenced(space(), self.lease)
+            .sequenced(self.space, self.lease)
             .await
             .map_err(store_error)?;
         tx.put(
@@ -430,7 +447,7 @@ impl Host for TestHost {
                 budget: Ok(()),
                 burn,
                 consent,
-                current_holder: device(),
+                current_holder: self.device,
                 claim_generation: Generation(1),
                 lease_expires: *self.lease_expires.lock().unwrap(),
                 deadline: if self.expired_deadline.load(Ordering::SeqCst) {
@@ -457,7 +474,7 @@ impl Host for TestHost {
         if let Some(job) = job {
             let payload = job.event();
             let key = DedupKey(rtk_crypto::sha256(payload.id().as_str().as_bytes()));
-            let mut tx = self.outbox.sequenced(space(), self.lease).await.unwrap();
+            let mut tx = self.outbox.sequenced(self.space, self.lease).await.unwrap();
             let bytes = rtk_codec::to_vec(&(payload.digest(), payload.bytes())).unwrap();
             if let Some(prior) = tx.get(StateTable::LedgerSlices, key).await.unwrap() {
                 assert_eq!(prior, bytes);
@@ -468,7 +485,7 @@ impl Host for TestHost {
         let result = commit_evidence_event(
             &self.primary,
             &self.evidence,
-            space(),
+            self.space,
             self.lease,
             event,
             self.compute.clone(),
@@ -505,7 +522,7 @@ impl Host for TestHost {
         );
         let mut tx = self
             .primary
-            .sequenced(space(), self.lease)
+            .sequenced(self.space, self.lease)
             .await
             .map_err(store_error)?;
         // Sealing is deliberately non-idempotent: the Host contract allows a fresh message
@@ -543,7 +560,7 @@ impl Host for TestHost {
         }
         let mut tx = self
             .outbox
-            .sequenced(space(), self.lease)
+            .sequenced(self.space, self.lease)
             .await
             .map_err(store_error)?;
         tx.put(

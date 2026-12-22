@@ -15,6 +15,7 @@ use rtk_proto::{BurnRequest, Cursor, Frame, SendAccepted, SessionResume, Signed}
 use rtk_types::{DurationMs, MessageRef, Outcome, Seq};
 
 on_both! {
+    member_transport_recovers_the_cursor_and_preserves_burn_and_epoch_order => member_transport;
     legacy_burn_pages_redact_delivery_history_without_rewriting_the_journal => legacy_burn_page;
     legal_holds_supersede_old_ceilings_and_replay_before_expiry => hold_before_automatic_expiry;
     automatic_time_triggers_retain_checkable_proofs => automatic_time_burn;
@@ -429,13 +430,114 @@ async fn burn_retention_floor(env: Env) {
     broker.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn burn_rechecks_a_handoff_committed_by_a_second_holder_before_journaling() {
+    for legacy in [false, true] {
+        race_handoff(legacy).await;
+    }
+}
+
+async fn race_handoff(legacy: bool) {
+    use rtk_retention::copy::CopyState;
+    use rtk_store::{PrimaryStore, SequencedTxn};
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (broker, primary, _) = counting::start(&env, Start::default()).await;
+    let owner = env.org.identity();
+    let guest = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &owner).await;
+    let space = create_space(&mut alice).await;
+    add_members(&mut alice, space, 0, &[&guest]).await;
+    let sent = send_text(&mut alice, space, 1, b"concurrent delivery").await;
+    let target = sent.annotation.statement.message_ref();
+    // The upgraded holder delivers to Alice before taking the burn snapshot.
+    resume(&mut alice, space, 0).await;
+    let delivered = items_through(&mut alice, target.seq.0, WAIT).await;
+    assert_eq!(
+        delivered.last().unwrap().body().unwrap(),
+        b"concurrent delivery"
+    );
+    let burn = burn_of(&owner, space, &sent);
+    let (waiting, release) = primary.hold_next_authority_append(space);
+    let handoff = async {
+        let lease = tokio::time::timeout(WAIT, waiting).await.unwrap().unwrap();
+        let mut tx = primary.sequenced(space, lease).await.unwrap();
+        // Exercise both on-disk formats across the two transactions.
+        let mut id = target.seq.0.to_be_bytes().to_vec();
+        let label = if legacy {
+            id.extend_from_slice(guest.device.as_bytes());
+            "delivered-recipient"
+        } else {
+            "delivery-history"
+        };
+        let mut key = Vec::new();
+        rtk_codec::write_bytes(&mut key, label.as_bytes());
+        rtk_codec::write_bytes(&mut key, &id);
+        let key = rtk_proto::DedupKey(rtk_crypto::sha256(&key));
+        let table = rtk_store::StateTable::Registers;
+        let value = if legacy {
+            rtk_codec::to_vec(&target).unwrap()
+        } else {
+            #[derive(serde::Serialize, serde::Deserialize)]
+            struct History {
+                target: rtk_types::MessageRef,
+                delivered: std::collections::BTreeSet<rtk_types::DeviceId>,
+                burned: bool,
+            }
+            let prior = tx.get(table, key).await.unwrap().unwrap();
+            let mut history: History = rtk_codec::from_slice(&prior).unwrap();
+            assert_eq!(history.target, target);
+            assert!(!history.burned);
+            assert!(history.delivered.contains(&owner.device));
+            assert!(history.delivered.insert(guest.device));
+            rtk_codec::to_vec(&history).unwrap()
+        };
+        tx.put(table, key, value).await.unwrap();
+        tx.commit().await.unwrap();
+        release.send(()).unwrap();
+    };
+    let (reply, ()) = tokio::join!(alice.call(&burn), handoff);
+    assert_eq!(refused(&reply), Outcome::CasConflict);
+    for device in [owner.device, guest.device] {
+        assert_eq!(
+            broker.running.delivery_outcome(target, device).await,
+            Some(CopyState::Delivered)
+        );
+    }
+    open_or_refusal::<AuthorityAck>(&alice.call(&burn).await).unwrap();
+    for device in [owner.device, guest.device] {
+        assert_eq!(
+            broker.running.delivery_outcome(target, device).await,
+            Some(CopyState::Burned)
+        );
+    }
+    alice.close().await;
+    broker.stop().await;
+    let mut restored = Stores::main(&env);
+    restored.primary = Stores::named(&env, "before-handoff").await.primary;
+    let broker = env
+        .start_with(&restored, env.seed, Start::default(), None)
+        .await;
+    for device in [owner.device, guest.device] {
+        assert_eq!(
+            broker.running.delivery_outcome(target, device).await,
+            Some(CopyState::Burned)
+        );
+    }
+    broker.stop().await;
+}
+
 /// Nothing is delivered after its burn is decided (§8.5, SEC-8.5-SEQUENCER-BURN): a recipient
 /// whose session holds messages it has not fetched yet (an HTTPS session between polls) never
 /// gets the ciphertext of one burned in the meantime, only the burn notice, whether the burn is
 /// among the space's recent burns or so many burns came after it that the broker checks the
 /// store; the messages not burned arrive.
 async fn burn_after_queueing(env: Env) {
-    let broker = env.start(Start::default()).await;
+    let (broker, counter) = if let Backend::Sqlite = env.backend {
+        let (broker, primary, _) = counting::start(&env, Start::default()).await;
+        (broker, Some(primary))
+    } else {
+        (env.start(Start::default()).await, None)
+    };
     let alice_id = env.org.identity();
     let bob_id = env.org.identity();
     let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
@@ -490,9 +592,12 @@ async fn burn_after_queueing(env: Env) {
         )
         .await,
         register_rows - 72,
-        "each burn replaces its candidate list and delivered-recipient row with one durable history"
+        "each burn removes its candidate list and retains the journaled history"
     );
 
+    if let Some(primary) = &counter {
+        primary.take_reads();
+    }
     let mut bodies = Vec::new();
     let mut notices = 0;
     let deadline = tokio::time::Instant::now() + WAIT;
@@ -540,6 +645,20 @@ async fn burn_after_queueing(env: Env) {
         vec![b"kept".to_vec()],
         "no burned ciphertext was delivered after its burn"
     );
+    if let Some(primary) = counter {
+        let range = kept.annotation.statement.seq.0..=last.annotation.statement.seq.0;
+        let reads = primary
+            .take_reads()
+            .into_iter()
+            .filter(|(scope, from)| {
+                *scope == rtk_proto::Scope::Space(space) && range.contains(from)
+            })
+            .count();
+        assert!(
+            reads <= 2,
+            "a burned run should not rescan later notices: {reads}"
+        );
+    }
     use rtk_retention::copy::CopyState;
     let target = |sent: &SendAccepted| sent.annotation.statement.message_ref();
     assert_eq!(
@@ -2877,5 +2996,125 @@ async fn retention_ticks_do_not_extend_an_unwatched_actors_idle_deadline() {
     let sent = send_text(&mut owner, space, 0, b"after idle stop").await;
     assert!(sent.annotation.statement.generation > rtk_types::Generation(1));
     owner.close().await;
+    broker.stop().await;
+}
+
+async fn member_transport(env: Env) {
+    use rtk_broker::wire::{
+        MemberHook, MemberHookAction as Action, MemberHookStatus, WebhookRemove, WebhookRemoved,
+    };
+    use rtk_proto::{Issuer, Receipt, ReceiptKind, ReceiptSubject, Receipts};
+    use rtk_webhooks::registration::State;
+    let sink = rtk_testkit::WebhookSink::start(&env.ca).await;
+    let network = rtk_net::Network::https(
+        &[sink.url()],
+        &[env.ca.cert_der().to_vec()],
+        &[(
+            sink.url().trim_end_matches("/hook").to_owned(),
+            vec!["127.0.0.1".parse().unwrap()],
+        )],
+        std::sync::Arc::new(rtk_env::SystemClock),
+    )
+    .unwrap();
+    let options = || Start {
+        member_network: Some(network.clone()),
+        ..Start::default()
+    };
+    let owner = env.org.identity();
+    let member = env.org.identity();
+    let broker = env.start(options()).await;
+    let mut alice = Client::connect(broker.addr, &env.ca, &owner).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &member).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let read = send_text(&mut alice, space, 1, b"acknowledged").await;
+    let prior = read.annotation.statement.seq;
+    items_through(&mut bob, prior.0, WAIT).await;
+    let receipt = Receipt::new(
+        ReceiptKind::DeliveredToEndpoint,
+        ReceiptSubject::Message(read.annotation.statement.message_ref()),
+        Issuer::Device(member.device),
+        now(),
+    )
+    .unwrap();
+    open_or_refusal::<Accepted>(
+        &bob.call(&Receipts {
+            receipts: vec![Signed::sign(receipt, &member.key).unwrap()],
+        })
+        .await,
+    )
+    .unwrap();
+    let request = |action| MemberHook { space, action };
+    let status = open_or_refusal::<MemberHookStatus>(
+        &bob.call(&request(Action::Declare {
+            sink_url: sink.url(),
+            expires: now().saturating_add(DurationMs::from_hours(1)),
+        }))
+        .await,
+    )
+    .unwrap();
+    let id = status.registration;
+    let proof = status.challenge.unwrap();
+    sink.install_challenge(format!("/.well-known/ratatoskr-sink/{id}"), proof.token);
+    let verified =
+        open_or_refusal::<MemberHookStatus>(&bob.call(&request(Action::Verify(id))).await).unwrap();
+    assert_eq!(verified.state, State::Verified);
+    let burned = send_text(&mut alice, space, 1, b"must not reach transport").await;
+    open_or_refusal::<AuthorityAck>(&alice.call(&burn_of(&owner, space, &burned)).await).unwrap();
+    let change = add_members(&mut alice, space, 1, &[&env.org.identity()]).await;
+    let latest = send_text(&mut alice, space, 2, b"after membership change").await;
+    broker.stop().await;
+    alice.abort();
+    bob.abort();
+    let broker = env.start(options()).await;
+    let mut seen = Vec::new();
+    tokio::time::timeout(WAIT, async {
+        let mut count = 1;
+        loop {
+            let deliveries = sink.wait_for(count, WAIT).await;
+            let batch: rtk_proto::FrameBatch =
+                rtk_codec::from_slice(&deliveries[count - 1].body).unwrap();
+            for frame in batch.frames {
+                let item = Item::from_frame(&frame).unwrap();
+                assert!(item.seq() > prior.0);
+                assert_ne!(item.seq(), burned.annotation.statement.seq.0);
+                if let Item::Notice(ref note) = item
+                    && matches!(note.notice, rtk_broker::wire::Notice::Burn(_))
+                {
+                    seen.push("burn");
+                }
+                if item.seq() == change {
+                    seen.push("commit");
+                }
+                if item.seq() == latest.annotation.statement.seq.0 {
+                    assert_eq!(item.body().unwrap(), b"after membership change");
+                    return;
+                }
+            }
+            count += 1;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(seen, ["burn", "commit"]);
+    let mut bob = Client::connect(broker.addr, &env.ca, &member).await;
+    open_or_refusal::<WebhookRemoved>(
+        &bob.call(&WebhookRemove {
+            space,
+            registration: id,
+        })
+        .await,
+    )
+    .unwrap();
+    assert_eq!(
+        open_or_refusal::<MemberHookStatus>(&bob.call(&request(Action::Inspect)).await)
+            .unwrap()
+            .state,
+        State::Removed
+    );
+    assert_eq!(
+        refused(&bob.call(&request(Action::Verify(id))).await),
+        Outcome::PolicyDenied
+    );
+    bob.close().await;
     broker.stop().await;
 }

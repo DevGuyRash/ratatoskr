@@ -41,53 +41,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{BrokerError, BrokerResult};
 use crate::policy::SpacePolicy;
 
-/// Encodings that gained a field after records and frames without it were written
-/// (architecture §4.2, §19). The newer field is written only when it holds a value, so a record
-/// or frame without one keeps the shape written before the field existed (both shapes read back
-/// byte for byte, and earlier readers still read it); a signature over the earlier shape still
-/// verifies. RCE's strict struct decoder needs the exact field count, so these are read as a
-/// map of their fields, which keeps its canonical key order, unique keys and limits; a newer
-/// field written with its default value is not canonical and is refused.
-pub mod compat {
-    use serde::{Deserialize, Deserializer, de::Error as _};
-
-    /// `T`, the derived shape of a versioned encoding (its newer fields [`Newer`], defaulted),
-    /// read from its fields.
-    pub fn fields<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
-        deserializer: D,
-    ) -> Result<T, D::Error> {
-        struct Fields<T>(std::marker::PhantomData<T>);
-        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Fields<T> {
-            type Value = T;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("the fields of a versioned encoding")
-            }
-            fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<T, M::Error> {
-                T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
-            }
-        }
-        deserializer.deserialize_map(Fields(std::marker::PhantomData))
-    }
-
-    /// A newer field as read: absent (its default), or present with any other value.
-    #[derive(Default)]
-    pub struct Newer<T>(pub T);
-
-    impl<'de, T: Deserialize<'de> + Default + PartialEq> Deserialize<'de> for Newer<T> {
-        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            let value = T::deserialize(deserializer)?;
-            if value == T::default() {
-                return Err(D::Error::custom("a newer field written with its default"));
-            }
-            Ok(Newer(value))
-        }
-    }
-
-    /// Whether a newer counter holds its default.
-    pub fn is_zero(value: &u64) -> bool {
-        *value == 0
-    }
-}
+pub use rtk_proto::compat;
 
 /// The broker's operation names.
 pub mod ops {
@@ -99,16 +53,22 @@ pub mod ops {
     pub const COMMIT: &str = "space.commit";
     /// Upgrade an existing admitted leaf with audience-bound journal permission.
     pub const IDENTITY_MEMBERSHIP: &str = "identity.membership";
-    /// [`WelcomeDeliver`](super::WelcomeDeliver).
-    pub const WELCOME: &str = "space.welcome";
     /// [`NoticeDeliver`](super::NoticeDeliver).
-    pub const NOTICE: &str = "space.notice";
+    pub use rtk_proto::ops::NOTICE;
+    /// [`WelcomeDeliver`](super::WelcomeDeliver).
+    pub use rtk_proto::ops::WELCOME;
     /// [`PolicyChange`](super::PolicyChange).
     pub const POLICY: &str = "space.policy";
     /// [`JoinRequestSubmit`](super::JoinRequestSubmit).
     pub const JOIN_REQUEST: &str = "space.join-request";
     /// [`JoinCardRead`](super::JoinCardRead).
     pub const JOIN_CARD: &str = "space.join-card";
+    /// [`BridgeHandoffSubmit`](super::BridgeHandoffSubmit).
+    pub const BRIDGE_HANDOFF: &str = "space.bridge-handoff";
+    /// [`BridgeHandoffRead`](super::BridgeHandoffRead).
+    pub const BRIDGE_HANDOFF_READ: &str = "space.bridge-handoff-read";
+    /// [`BridgeHandoffs`](super::BridgeHandoffs).
+    pub const BRIDGE_HANDOFFS: &str = "space.bridge-handoffs";
     /// [`Accepted`](super::Accepted).
     pub const ACCEPTED: &str = "accepted";
     /// [`BurnSubmit`](super::BurnSubmit).
@@ -119,6 +79,8 @@ pub mod ops {
     pub const PRINCIPAL_STATUS: &str = "authority.principal-status";
     /// [`ConsentFilterSubmit`](super::ConsentFilterSubmit).
     pub const CONSENT_FILTER: &str = "authority.consent-filter";
+    /// [`GrantFence`](super::GrantFence).
+    pub const GRANT_FENCE: &str = "authority.grant-fence";
     /// [`AuthorityAck`](super::AuthorityAck).
     pub const AUTHORITY_ACK: &str = "authority.ack";
     /// [`PushRegister`](super::PushRegister).
@@ -131,6 +93,8 @@ pub mod ops {
     pub const CARD_ACK: &str = "authority.card-ack";
     /// [`ChildSend`](super::ChildSend).
     pub const SEND_CHILD: &str = "send.child";
+    /// [`RelayedSend`](super::RelayedSend).
+    pub const SEND_RELAYED: &str = "send.relayed";
     /// [`TransparentPost`](super::TransparentPost).
     pub const POST: &str = "space.post";
     /// [`PostDeliver`](super::PostDeliver).
@@ -146,10 +110,19 @@ pub mod ops {
     /// [`BlobDelete`](crate::blob::BlobDelete).
     pub const BLOB_DELETE: &str = "blob.delete";
     pub const NOTIFY_DECLARE: &str = "authority.notify-declare";
+    pub const MEMBER_HOOK: &str = "authority.member-hook";
+    pub const MEMBER_HOOK_STATUS: &str = "authority.member-hook-status";
+    pub const WEBHOOK_REMOVE: &str = "authority.webhook-remove";
+    pub const WEBHOOK_REMOVED: &str = "authority.webhook-removed";
     pub const NOTIFY_REMOVE: &str = "authority.notify-remove";
     pub const NOTIFY_GET: &str = "authority.notify-get";
     pub const NOTIFY_STATUS: &str = "authority.notify-status";
     pub const NOTIFY_REMOVED: &str = "authority.notify-removed";
+    pub const BRIDGE_DECLARE: &str = "authority.bridge-declare";
+    pub const BRIDGE_REMOVE: &str = "authority.bridge-remove";
+    pub const BRIDGE_GET: &str = "authority.bridge-get";
+    pub const BRIDGE_STATUS: &str = "authority.bridge-status";
+    pub const BRIDGE_REMOVED: &str = "authority.bridge-removed";
     pub const APPROVAL_CONSUMPTION: &str = "approval.consumption";
     pub const APPROVAL_CONSUMPTION_STATUS: &str = "approval.consumption-status";
     pub const AUTHORITY_HEADS: &str = "authority.heads";
@@ -568,6 +541,21 @@ pub struct ChildSend {
     pub parent: ParentProof,
 }
 
+/// A send another member wrote while offline and put in a bundle addressed to the sequencer
+/// (§5.1), submitted by whoever carries the bundle. It carries the sender's send signed whole by
+/// the sender's device (header, ciphertext and device generation), with the sender's certificate
+/// and credential; the carrier can change none of it and gains nothing by it, and the send is
+/// checked and deduplicated exactly as if its sender had sent it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayedSend {
+    /// The sender's send, as it wrote and signed it.
+    pub message: Signed<rtk_proto::SendMessage>,
+    /// The sender device's certificate.
+    pub certificate: Signed<rtk_proto::DeviceCertificate>,
+    /// The sender principal's credential.
+    pub credential: Signed<rtk_proto::PrincipalCredential>,
+}
+
 /// A post into a transparent space (§6.2: broker-readable): the sender-signed header with the
 /// text in the clear and the franking key that opens the header's content commitment over it
 /// (§9.4), so the broker can check that the text is what the sender committed to. Sequenced like
@@ -760,11 +748,117 @@ frame_body!(
     ops::JOIN_REQUEST
 );
 frame_body!(Accepted, caps::SIGNATURE_BINDING, ops::ACCEPTED);
+/// The admission handoff of a bridge attachment (PRD §17.6, §4.3). The bridge endpoint is not
+/// yet a member, so the signed invitation and the bridge's signed offer cross the broker as
+/// opaque bytes: the registrant writes the invitation for the bridge it declared, the bridge
+/// writes its offer, and neither can read the other's slot except as the addressee.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeHandoffSubmit {
+    pub space: SpaceId,
+    pub registration: rtk_types::RegistrationId,
+    /// The registrant's invitation; `recipient` names the bridge principal.
+    #[serde(default, with = "serde_bytes")]
+    pub invitation: Option<Vec<u8>>,
+    /// The bridge's offer in answer to the invitation.
+    #[serde(default, with = "serde_bytes")]
+    pub offer: Option<Vec<u8>>,
+    /// The registrant's Welcome for the admitted bridge device.
+    #[serde(default, with = "serde_bytes")]
+    pub welcome: Option<Vec<u8>>,
+    #[serde(default)]
+    pub recipient: Option<PrincipalId>,
+}
+/// Read the handoffs addressed to the caller in one space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeHandoffRead {
+    pub space: SpaceId,
+}
+/// Invitations and Welcomes awaiting the caller as the bridge, and offers awaiting the caller
+/// as the registrant.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeHandoffs {
+    pub invitations: Vec<(rtk_types::RegistrationId, serde_bytes::ByteBuf)>,
+    pub offers: Vec<(rtk_types::RegistrationId, serde_bytes::ByteBuf)>,
+    pub welcomes: Vec<(rtk_types::RegistrationId, serde_bytes::ByteBuf)>,
+}
+frame_body!(
+    BridgeHandoffSubmit,
+    caps::SIGNATURE_BINDING,
+    ops::BRIDGE_HANDOFF
+);
+frame_body!(
+    BridgeHandoffRead,
+    caps::SIGNATURE_BINDING,
+    ops::BRIDGE_HANDOFF_READ
+);
+frame_body!(
+    BridgeHandoffs,
+    caps::SIGNATURE_BINDING,
+    ops::BRIDGE_HANDOFFS
+);
 frame_body!(JoinCardRead, caps::SIGNATURE_BINDING, ops::JOIN_CARD);
 frame_body!(TransparentPost, caps::SIGNATURE_BINDING, ops::POST);
 frame_body!(ChildSend, caps::SIGNATURE_BINDING, ops::SEND_CHILD);
+frame_body!(RelayedSend, caps::SIGNATURE_BINDING, ops::SEND_RELAYED);
 frame_body!(PostDeliver, caps::SIGNATURE_BINDING, ops::POST_DELIVER);
 frame_body!(PushRegister, caps::SIGNATURE_BINDING, ops::PUSH_REGISTER);
+/// Check the issuer's applied position under the current writable space lease (§18.4).
+/// The issuer alone holds the grant payload, recipient and signing material.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantFence {
+    pub space: SpaceId,
+    pub applied: Seq,
+}
+frame_body!(GrantFence, AUTHORITY_CAP, ops::GRANT_FENCE);
+
+/// §17.3. Only the authenticated device can access its transport.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct MemberHook {
+    pub space: SpaceId,
+    pub action: MemberHookAction,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub enum MemberHookAction {
+    Declare {
+        sink_url: String,
+        expires: Timestamp,
+    },
+    Inspect,
+    Verify(rtk_types::RegistrationId),
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct MemberHookStatus {
+    pub registration: rtk_types::RegistrationId,
+    pub sink_url: String,
+    pub expires: Timestamp,
+    pub state: rtk_webhooks::registration::State,
+    pub internal_exception: Option<String>,
+    pub challenge: Option<OriginChallenge>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct OriginChallenge {
+    pub url: String,
+    pub token: String,
+}
+frame_body!(MemberHook, AUTHORITY_CAP, ops::MEMBER_HOOK);
+frame_body!(MemberHookStatus, AUTHORITY_CAP, ops::MEMBER_HOOK_STATUS);
+
+/// §17.3. Only the principal recorded in the authority journal can remove its webhook.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebhookRemove {
+    pub space: SpaceId,
+    pub registration: rtk_types::RegistrationId,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebhookRemoved {
+    pub head: rtk_proto::JournalHead,
+}
+frame_body!(WebhookRemove, AUTHORITY_CAP, ops::WEBHOOK_REMOVE);
+frame_body!(WebhookRemoved, AUTHORITY_CAP, ops::WEBHOOK_REMOVED);
+
 /// Bind the authenticated recipient to its notify registration before publication.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotifyDeclare {
@@ -795,6 +889,39 @@ pub struct NotifyRemoved {
     pub head: rtk_proto::JournalHead,
 }
 frame_body!(NotifyRemoved, AUTHORITY_CAP, ops::NOTIFY_REMOVED);
+/// Record a mirror or relay-sealed bridge attachment in the authority journal (PRD §17.6, §19).
+/// Only a holder of `bridge:attach` declares one; the broker never sees the attachment's content.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeDeclare {
+    pub space: SpaceId,
+    pub registration: rtk_types::RegistrationId,
+}
+/// Detach: an authority event committed before any further post may be made.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeRemove {
+    pub space: SpaceId,
+    pub registration: rtk_types::RegistrationId,
+}
+/// A member's read of an attachment's journaled state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeGet {
+    pub space: SpaceId,
+    pub registration: rtk_types::RegistrationId,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeStatus {
+    pub registrant: PrincipalId,
+    pub removed: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeRemoved {
+    pub head: rtk_proto::JournalHead,
+}
+frame_body!(BridgeDeclare, AUTHORITY_CAP, ops::BRIDGE_DECLARE);
+frame_body!(BridgeRemove, AUTHORITY_CAP, ops::BRIDGE_REMOVE);
+frame_body!(BridgeGet, AUTHORITY_CAP, ops::BRIDGE_GET);
+frame_body!(BridgeStatus, AUTHORITY_CAP, ops::BRIDGE_STATUS);
+frame_body!(BridgeRemoved, AUTHORITY_CAP, ops::BRIDGE_REMOVED);
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthorityHeadsRead {
     pub space: SpaceId,

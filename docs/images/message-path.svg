@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 324" width="960" height="324" role="img" aria-labelledby="title desc">
+  <title id="title">Sending a message in a sealed Ratatoskr space</title>
+  <desc id="desc">A local client asks its daemon to encrypt a message. The broker sequences and forwards ciphertext. The recipient daemon checks permissions and decrypts locally. Acknowledgment is a separate operation.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0 7 3.5 0 7Z" fill="#81dfc9"/></marker>
+    <symbol id="parcel" viewBox="0 0 44 36">
+      <rect x="1" y="3" width="42" height="30" rx="6" fill="#163e46" stroke="#81dfc9" stroke-width="2"/>
+      <path d="m4 7 18 13L40 7" fill="none" stroke="#81dfc9" stroke-width="2.2"/>
+      <circle cx="22" cy="20" r="4.5" fill="#81dfc9"/>
+    </symbol>
+  </defs>
+  <rect width="960" height="324" rx="22" fill="#102537"/>
+  <g font-family="DejaVu Sans,Arial,sans-serif">
+    <g font-size="14" font-weight="bold" letter-spacing="2" fill="#8fe6d0">
+      <text x="32" y="38">SEALED SPACE</text>
+      <text x="927" y="38" text-anchor="end" fill="#b8c8d6" letter-spacing="1">MESSAGE DELIVERY</text>
+    </g>
+    <g fill="#193448" stroke="#365267">
+      <rect x="30" y="62" width="241" height="191" rx="15"/>
+      <rect x="360" y="62" width="240" height="191" rx="15" fill="#173444" stroke="#438478"/>
+      <rect x="689" y="62" width="241" height="191" rx="15"/>
+    </g>
+    <g stroke="#81dfc9" stroke-width="2.5" marker-end="url(#arrow)">
+      <path d="M271 151h80"/><path d="M600 151h80"/>
+    </g>
+    <use href="#parcel" x="293" y="133" width="44" height="36"/>
+    <use href="#parcel" x="622" y="133" width="44" height="36"/>
+    <g fill="none" stroke="#ffc085" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="50" y="84" width="48" height="36" rx="6"/>
+      <path d="m60 96 7 6-7 6m14 0h12"/>
+      <path d="M715 84h35q5 0 5 5v20q0 5-5 5h-19l-12 9v-9h-4q-5 0-5-5V89q0-5 5-5Z"/>
+      <path d="M721 95h22m-22 8h13"/>
+      <path d="M382 84h42m-42 16h42m-42 16h42" stroke="#81dfc9"/>
+      <path d="M390 80v8m24 8v8m-18 8v8" stroke="#81dfc9" stroke-width="6"/>
+    </g>
+    <g font-weight="bold" font-size="20" fill="#f6f8fc">
+      <text x="50" y="158">Your device</text>
+      <text x="380" y="158">Broker</text>
+      <text x="709" y="158">Recipient device</text>
+    </g>
+    <g fill="#d0deea" font-size="16">
+      <text x="50" y="191">CLI, MCP or local API</text>
+      <text x="50" y="218">Daemon encrypts</text>
+      <text x="380" y="191">Orders ciphertext</text>
+      <text x="380" y="218">Queues offline delivery</text>
+      <text x="709" y="191">Checks the message</text>
+      <text x="709" y="218">Decrypts locally</text>
+    </g>
+    <circle cx="40" cy="288" r="5" fill="#ffc085"/>
+    <text x="57" y="294" fill="#f3f6fb" font-size="16">The broker can see routing metadata. Recipient acknowledgment is a separate step.</text>
+  </g>
+</svg>

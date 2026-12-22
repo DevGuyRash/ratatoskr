@@ -5,199 +5,18 @@
 #![cfg(all(feature = "gateway-links", feature = "postgres"))]
 mod common;
 use common::*;
+#[path = "support/live_links.rs"]
+mod live_links;
+use live_links::{call, make, url};
 use rtk_links::{
-    LinkLevel, LinkVerb, RetrievalMode,
+    LinkLevel, RetrievalMode,
     endpoint::{self, LinkInfo, LinkListQuery, LinkQuery, LinkRevoked},
-    linkbox,
-    machine::*,
-    urls::Fragment,
+    machine::{IpClass, State},
     wire::InvalidateLink,
 };
-use rtk_proto::{EvidenceEvent, Frame, LedgerId, Refused, Scope, Signed};
-use rtk_store::{JournalApplier, JournalStore, PrimaryStore, SequencerLease};
-use rtk_types::{DurationMs, Generation, LinkId, Outcome, Seq};
-use std::collections::BTreeSet;
-
-struct Made {
-    declaration: Declaration,
-    creation: Signed<rtk_links::wire::CreateRequest>,
-    ciphertext: Vec<u8>,
-}
-
-/// A creator-signed link of `level` with `mode`, whose attempt is appended to the space's
-/// evidence journal exactly as the endpoint's EffectRunner would.
-#[allow(clippy::too_many_arguments)]
-async fn make<P, J>(
-    primary: &P,
-    evidence: &J,
-    space: rtk_types::SpaceId,
-    id: &Identity,
-    broker: &TestBroker,
-    level: LinkLevel,
-    mode: RetrievalMode,
-    journal: bool,
-) -> Made
-where
-    P: PrimaryStore + JournalApplier,
-    J: JournalStore,
-{
-    let _ = primary;
-    let now = common::now();
-    let spec = CreateSpec {
-        id: LinkId::from_bytes(random16()),
-        creator: id.principal,
-        device: id.device,
-        space,
-        ledger: LedgerId::from_bytes(random16()),
-        level,
-        verb: LinkVerb::View,
-        mode: Some(mode),
-        expiry: Some(now.saturating_add(DurationMs::from_mins(5))),
-        uses: None,
-        sources: vec![SnapshotSource {
-            message: rtk_types::MessageRef {
-                space,
-                seq: Seq(1),
-                header_digest: rtk_types::HeaderDigest::from_bytes([3; 32]),
-            },
-            kind: rtk_types::Kind::Text,
-            derivative_allowed: true,
-            per_principal_burn: false,
-            burn_at: None,
-            ceiling_at: None,
-        }],
-        gateway: None,
-        shortener: None,
-        approve_on_redeem: false,
-        join_target: None,
-        guest_threads: BTreeSet::new(),
-        enrollment_org: None,
-        receiver: None,
-        reader: rtk_types::ReachClass::R2,
-        admission_key: None,
-    };
-    let rights = [format!("link:create:{level:?}"), "declassify".into()]
-        .into_iter()
-        .map(|r| rtk_policy::Right::new(r).unwrap())
-        .collect();
-    let plan = prepare(
-        spec,
-        &CreationAuthority {
-            rights,
-            level_enabled: true,
-            creator_active: true,
-            creator_revocation_ids: vec![vec![1]],
-            source_label: rtk_types::ConfidentialityLabel::Sealed,
-            ceiling_at: None,
-            locked: false,
-            gateway_accepted: false,
-            approval_required: false,
-            approved_scope: None,
-            confirmed_scope: None,
-        },
-        now,
-        &rtk_policy::OperationRegistry::core(),
-    )
-    .unwrap();
-    let declaration = plan.declaration().clone();
-    let key = rtk_crypto::EffectKey::generate(&mut rtk_crypto::OsRng);
-    let attempt = rtk_proto::AttemptRecord {
-        attempt_id: rtk_types::AttemptId::from_bytes(random16()),
-        effect_id: rtk_types::EffectId::from_bytes(rtk_crypto::sha256(&random16())),
-        request_id: rtk_types::RequestId::from_bytes(random16()),
-        claim_generation: Generation(1),
-        effect_class: rtk_types::EffectClass::E2,
-        executor: id.device,
-        time: now,
-        disclosure_ref: None,
-        args_commitment: rtk_proto::ArgsCommitment([0; 32]),
-    };
-    let event = plan.disclosure_event(attempt, &key, &id.key).unwrap();
-    let journal_event = EvidenceEvent::Attempt(Box::new(event.clone()));
-    let scope = Scope::Space(space);
-    let head = evidence.head(scope).await.unwrap();
-    let position = if journal {
-        evidence
-            .append_cas(
-                scope,
-                head.position + 1,
-                SequencerLease::new(Generation(1), broker.id),
-                head.hash,
-                journal_event.dedup_key().unwrap(),
-                journal_event.to_body().unwrap(),
-            )
-            .await
-            .unwrap();
-        head.position + 1
-    } else {
-        head.position + 1
-    };
-    let mut ledger = rtk_labels::DisclosureLedger::new(space);
-    ledger
-        .replay(
-            journal_event,
-            Seq(position),
-            &mut rtk_labels::LabelHistory::new(),
-        )
-        .unwrap();
-    let fragment = Fragment::generate(rtk_net::Origin::parse("https://localhost").unwrap());
-    let ciphertext = linkbox::seal(
-        &fragment,
-        None,
-        linkbox::Provenance {
-            link: declaration.link,
-            creator: id.principal,
-            device: id.device,
-            created_at: now,
-            source_label: rtk_types::ConfidentialityLabel::Sealed,
-            level,
-            content_digest: [0; 32],
-        },
-        b"a snapshot",
-        &id.key,
-        &mut rtk_crypto::OsRng,
-    )
-    .unwrap();
-    let row = NewLink::new(
-        plan.activate(&ledger, &key, now).unwrap(),
-        Some(ciphertext.clone()),
-        None,
-    )
-    .unwrap();
-    let creation = row.into_request(vec![1, 2, 3], event, &id.key).unwrap();
-    Made {
-        declaration,
-        creation,
-        ciphertext,
-    }
-}
-
-fn frame(client: &mut Client, level: LinkLevel, op: &str, body: Vec<u8>) -> Frame {
-    client.corr_frame(Frame {
-        cap: endpoint::capability(level).parse().unwrap(),
-        op: op.into(),
-        corr: 0,
-        body,
-    })
-}
-
-async fn call<T: serde::de::DeserializeOwned + serde::Serialize>(
-    client: &mut Client,
-    level: LinkLevel,
-    op: &str,
-    body: Vec<u8>,
-) -> Result<T, Outcome> {
-    let request = frame(client, level, op, body);
-    let reply = client.call_frame(request).await;
-    if reply.is::<Refused>() {
-        return Err(reply.open::<Refused>().unwrap().outcome);
-    }
-    Ok(rtk_codec::from_slice(&reply.body).unwrap())
-}
-
-fn url(link: LinkId) -> String {
-    format!("/l/{}", data_encoding::BASE32_NOPAD.encode(link.as_bytes()))
-}
+use rtk_proto::{Scope, Signed};
+use rtk_store::JournalStore;
+use rtk_types::{Generation, LinkId, Outcome};
 
 async fn lifecycle(env: Env) {
     let broker = env.start(Start::default()).await;
@@ -209,40 +28,36 @@ async fn lifecycle(env: Env) {
     let stores = Stores::main(&env);
     let (repeatable, once, unjournaled) = match env.backend {
         Backend::Sqlite => {
-            let primary = rtk_store::SqlitePrimaryStore::open(env.path(&stores.primary)).unwrap();
             let evidence = rtk_store::SqliteJournalStore::open(env.path(&stores.evidence)).unwrap();
             evidence
                 .advance_generation(Scope::Space(space), Generation(1), broker.id)
                 .await
                 .unwrap();
             let a = make(
-                &primary,
                 &evidence,
                 space,
                 &identity,
-                &broker,
+                broker.id,
                 LinkLevel::L1,
                 RetrievalMode::Repeatable,
                 true,
             )
             .await;
             let b = make(
-                &primary,
                 &evidence,
                 space,
                 &identity,
-                &broker,
+                broker.id,
                 LinkLevel::L1,
                 RetrievalMode::Once,
                 true,
             )
             .await;
             let c = make(
-                &primary,
                 &evidence,
                 space,
                 &identity,
-                &broker,
+                broker.id,
                 LinkLevel::L1,
                 RetrievalMode::Repeatable,
                 false,
@@ -267,33 +82,30 @@ async fn lifecycle(env: Env) {
                 .await
                 .unwrap();
             let a = make(
-                &primary,
                 &evidence,
                 space,
                 &identity,
-                &broker,
+                broker.id,
                 LinkLevel::L1,
                 RetrievalMode::Repeatable,
                 true,
             )
             .await;
             let b = make(
-                &primary,
                 &evidence,
                 space,
                 &identity,
-                &broker,
+                broker.id,
                 LinkLevel::L1,
                 RetrievalMode::Once,
                 true,
             )
             .await;
             let c = make(
-                &primary,
                 &evidence,
                 space,
                 &identity,
-                &broker,
+                broker.id,
                 LinkLevel::L1,
                 RetrievalMode::Repeatable,
                 false,
@@ -553,16 +365,13 @@ async fn lifecycle(env: Env) {
         let stores = Stores::main(&env);
         match env.backend {
             Backend::Sqlite => {
-                let primary =
-                    rtk_store::SqlitePrimaryStore::open(env.path(&stores.primary)).unwrap();
                 let evidence =
                     rtk_store::SqliteJournalStore::open(env.path(&stores.evidence)).unwrap();
                 make(
-                    &primary,
                     &evidence,
                     space,
                     &identity,
-                    &broker,
+                    broker.id,
                     LinkLevel::L1,
                     RetrievalMode::Repeatable,
                     true,
@@ -582,11 +391,10 @@ async fn lifecycle(env: Env) {
                 .await
                 .unwrap();
                 make(
-                    &primary,
                     &evidence,
                     space,
                     &identity,
-                    &broker,
+                    broker.id,
                     LinkLevel::L1,
                     RetrievalMode::Repeatable,
                     true,
@@ -641,16 +449,13 @@ async fn lifecycle(env: Env) {
         let stores = Stores::main(&env);
         match env.backend {
             Backend::Sqlite => {
-                let primary =
-                    rtk_store::SqlitePrimaryStore::open(env.path(&stores.primary)).unwrap();
                 let evidence =
                     rtk_store::SqliteJournalStore::open(env.path(&stores.evidence)).unwrap();
                 make(
-                    &primary,
                     &evidence,
                     space,
                     &identity,
-                    &broker,
+                    broker.id,
                     LinkLevel::L1,
                     RetrievalMode::Repeatable,
                     true,
@@ -670,11 +475,10 @@ async fn lifecycle(env: Env) {
                 .await
                 .unwrap();
                 make(
-                    &primary,
                     &evidence,
                     space,
                     &identity,
-                    &broker,
+                    broker.id,
                     LinkLevel::L1,
                     RetrievalMode::Repeatable,
                     true,

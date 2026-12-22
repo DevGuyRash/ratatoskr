@@ -23,6 +23,13 @@ impl Canary {
         }
         Ok(Self { value })
     }
+    /// Validate every captured sink, including diagnostics rendered after recovery.
+    pub fn captures_clean(&self, captures: &[crate::Capture]) -> bool {
+        captures
+            .iter()
+            .all(|capture| self.scan(&capture.bytes).is_ok())
+    }
+
     /// Scan raw, base64, base64url, hex and percent-encoded occurrences without returning them.
     pub fn scan(&self, bytes: &[u8]) -> Result<(), Error> {
         let mut encodings = vec![

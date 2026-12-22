@@ -12,6 +12,20 @@ use rtk_store::{JournalApplier, JournalStore};
 use rtk_types::{DurationMs, Outcome, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize};
 
+/// Bind an exact §13.9 lookup and its rate-limit identity to an active device.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandleLookup {
+    pub org: rtk_types::OrgId,
+    pub device: rtk_types::DeviceId,
+    pub handle: String,
+    pub expiry: Timestamp,
+}
+impl Statement for HandleLookup {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.authority.handle-lookup", KeyClass::Device)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HandleAction {
     Reserve {
@@ -413,6 +427,25 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         .await?;
         self.commit_kt(tx).await
     }
+
+    pub async fn lookup_handle(&self, request: Signed<HandleLookup>) -> Result<Resolution> {
+        self.db.sync().await?;
+        let query = request.verify(&self.active_device(request.statement.device).await?)?;
+        let now = self.clock.now();
+        if query.org != self.config.org
+            || query.expiry <= now
+            || query.expiry.saturating_since(now) > DurationMs::from_secs(60)
+        {
+            return Err(denied());
+        }
+        let principal = self
+            .db
+            .read(key("device", &query.device)?)
+            .await?
+            .ok_or_else(missing)?;
+        self.resolve_handle(principal, &query.handle).await
+    }
+
     /// Bounded process-local quotas never append to the authority journal.
     pub async fn resolve_handle(&self, caller: PrincipalId, raw: &str) -> Result<Resolution> {
         self.db.sync().await?;

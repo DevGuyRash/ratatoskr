@@ -1,0 +1,56 @@
+# CI runners, GitHub Actions first (§25 E1 queue 7): dispatch a creator-pinned workflow on a
+# ref, read one workflow run, and request a run's cancellation, through the GitHub REST API.
+id = "github-actions"
+domain = "ci"
+kind = "protocol"
+feature = "adapter-ci"
+review = "unreviewed"
+queue = 7
+placement = { kind = "header", name = "authorization", prefix = "Bearer " }
+reflection = "The GitHub Actions REST API, as documented, returns neither the token nor any function of it in a workflow-run resource; a dispatch and a cancellation answer only with their status. The workflow itself runs with the repository's own secrets, never this token."
+leaks = "Whether a dispatch or a cancellation was accepted, a run's status, conclusion, number, triggering event and head commit, and timing."
+max_response_bytes = 262144
+
+[[operations]]
+name = "dispatch"
+effect = "E3"
+class = "MRA-3"
+safe_idempotent = false
+params = [
+    { name = "owner", type = "text", max = 100, charset = "id", fixed = true },
+    { name = "repo", type = "text", max = 100, charset = "id", fixed = true },
+    { name = "workflow", type = "text", max = 255, charset = "id", fixed = true },
+    { name = "ref", type = "text", max = 255, charset = "printable" },
+]
+projection = [{ name = "outcome", type = "enum", values = ["dispatched"], rule = "compared" }]
+
+[[operations]]
+name = "get_run"
+effect = "E1"
+class = "MRA-2"
+safe_idempotent = true
+params = [
+    { name = "owner", type = "text", max = 100, charset = "id", fixed = true },
+    { name = "repo", type = "text", max = 100, charset = "id", fixed = true },
+    { name = "run_id", type = "integer", min = 1, max = 9007199254740991 },
+]
+projection = [
+    { name = "id", type = "integer", min = 1, max = 9007199254740991, rule = "compared" },
+    { name = "status", type = "enum", values = ["queued", "in_progress", "completed", "waiting", "requested", "pending"], rule = "compared" },
+    { name = "conclusion", type = "enum", values = ["none", "success", "failure", "neutral", "cancelled", "skipped", "timed_out", "action_required", "stale", "startup_failure"], rule = "compared" },
+    { name = "run_number", type = "integer", min = 0, max = 9007199254740991, rule = "compared" },
+    { name = "event", type = "text", max = 64, rule = "compared" },
+    { name = "head_sha", type = "text", max = 64, rule = "compared" },
+]
+
+[[operations]]
+name = "cancel_run"
+effect = "E3"
+class = "MRA-3"
+safe_idempotent = false
+params = [
+    { name = "owner", type = "text", max = 100, charset = "id", fixed = true },
+    { name = "repo", type = "text", max = 100, charset = "id", fixed = true },
+    { name = "run_id", type = "integer", min = 1, max = 9007199254740991 },
+]
+projection = [{ name = "outcome", type = "enum", values = ["cancel-requested"], rule = "compared" }]

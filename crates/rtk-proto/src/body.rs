@@ -353,15 +353,41 @@ pub enum ResultStatus {
 }
 
 /// `result`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ResultPayload {
     /// The request.
     pub request: RequestId,
     /// How it ended.
     pub status: ResultStatus,
+    /// Retries that may have repeated an earlier effect (§10.2). Omitted at zero
+    /// to preserve the original sealed result encoding.
+    #[serde(skip_serializing_if = "crate::compat::is_zero")]
+    pub possible_duplicates: u64,
     /// The output, RCE-encoded per the operation.
     #[serde(with = "serde_bytes")]
     pub output: Vec<u8>,
+}
+
+impl<'de> Deserialize<'de> for ResultPayload {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            request: RequestId,
+            status: ResultStatus,
+            #[serde(default)]
+            possible_duplicates: crate::compat::Newer<u64>,
+            #[serde(with = "serde_bytes")]
+            output: Vec<u8>,
+        }
+        let fields: Fields = crate::compat::fields(deserializer)?;
+        Ok(Self {
+            request: fields.request,
+            status: fields.status,
+            possible_duplicates: fields.possible_duplicates.0,
+            output: fields.output,
+        })
+    }
 }
 
 /// `progress` (§6.9).

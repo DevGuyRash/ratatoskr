@@ -20,6 +20,7 @@ pub mod guarantees;
 pub mod inventory;
 pub mod labels;
 pub mod ledger;
+pub mod platform;
 pub mod ux;
 
 pub use catalog::{

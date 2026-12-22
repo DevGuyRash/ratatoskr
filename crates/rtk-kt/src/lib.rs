@@ -49,8 +49,8 @@ pub use log::{
 };
 pub use monitor::{
     MonitorAlert, WitnessedJournalHead, check_journal_mirror, compare_epoch_authenticators,
-    encode_journal_head, monitor_principal, require_custodian_inclusion_at_fresh_head,
-    require_inclusion_at_fresh_head,
+    encode_journal_head, monitor_principal, principal_entry_at_fresh_head,
+    require_custodian_inclusion_at_fresh_head, require_inclusion_at_fresh_head,
 };
 pub use operator::{
     GatewayKeyConfig, GatewayKeyConfigCache, OperatorRole, OperatorStatement,

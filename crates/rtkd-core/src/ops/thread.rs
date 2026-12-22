@@ -1,13 +1,10 @@
 use super::*;
 
-pub async fn dispatch(
+pub(super) async fn dispatch(
     operation: OperationId,
     request: Request,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
-    if request.operation() != operation {
-        return Err(Error::malformed("thread operation mismatch"));
-    }
     let endpoint = context.endpoint()?;
     match (operation, request) {
         (OperationId::ThreadCreate, Request::ThreadCreate(input)) => {
@@ -47,18 +44,9 @@ pub async fn dispatch(
         | (OperationId::ThreadUnfollow, Request::ThreadUnfollow(input)) => {
             // Resolve only the addressed thread. Subscription policy belongs to the SDK;
             // following does not require enumerating the entire readable title catalogue.
-            let info = endpoint
-                .endpoint()
-                .space_info(input.space)
-                .await
-                .map_err(domain)?;
-            if input.thread != info.main_thread
-                && endpoint
-                    .endpoint()
-                    .thread_title(input.space, input.thread)
-                    .await
-                    .map_err(domain)?
-                    .is_none()
+            if view(endpoint.endpoint(), input.space, input.thread)
+                .await?
+                .is_none()
             {
                 return Err(Error::refused(Outcome::NotFound, "thread"));
             }
@@ -79,6 +67,25 @@ pub async fn dispatch(
         }
         _ => Err(Error::malformed("thread operation mismatch")),
     }
+}
+
+/// Only a readable announcement supplies a title for a non-main thread (§6.12).
+pub(super) async fn view(
+    endpoint: &rtk_sdk::Endpoint,
+    space: rtk_types::SpaceId,
+    thread: rtk_types::ThreadId,
+) -> Result<Option<rtk_api::dto::ThreadView>> {
+    let info = endpoint.space_info(space).await.map_err(domain)?;
+    let title = if thread == info.main_thread {
+        Some("main".to_owned())
+    } else {
+        endpoint.thread_title(space, thread).await.map_err(domain)?
+    };
+    Ok(title.map(|title| rtk_api::dto::ThreadView {
+        space,
+        thread,
+        title,
+    }))
 }
 
 /// Offset cursors are presentation positions, never an authorization input. Reject malformed

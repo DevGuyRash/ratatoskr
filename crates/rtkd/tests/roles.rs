@@ -115,7 +115,15 @@ async fn local_api_reference_groups_round_trip_after_up_and_broker_dies_with_par
                             break;
                         }
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                    // A broker reaped between opening and reading stat yields ESRCH.
+                    Err(error)
+                        if matches!(
+                            error.raw_os_error(),
+                            Some(nix::libc::ENOENT | nix::libc::ESRCH)
+                        ) =>
+                    {
+                        break;
+                    }
                     Err(error) => panic!("broker process state: {error}"),
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -171,7 +179,7 @@ async fn real_custodian_has_private_state_distinct_creator_credentials_and_fails
         panic!("custodian did not run")
     };
     assert_ne!(pid, std::process::id());
-    let peer = CustodianPeer(handle.clone());
+    let peer = CustodianPeer::Local(handle.clone());
     let info = peer.describe().await.unwrap();
     assert_eq!(
         info.conformance.statement.earned,
@@ -732,7 +740,7 @@ fn http_ingest_supervisor_fixture() {
         let RoleState::Running { pid, .. } = role.wait_running().await.unwrap() else {
             panic!("custodian readiness")
         };
-        let peer = CustodianPeer(role);
+        let peer = CustodianPeer::Local(role);
         let info = peer.describe().await.unwrap();
         let lease = peer
             .http_creator(rtk_types::PrincipalId::from_bytes([17; 16]))

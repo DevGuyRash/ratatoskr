@@ -21,6 +21,29 @@ impl Account {
         check_id(&self.workspace)?;
         check_id(&self.user)
     }
+    /// §17.6. Use the enrolled bridge identity, never the platform user's
+    /// account identifier, for the MLS leaf and keep the conversation labeled.
+    pub fn pair_kind(
+        &self,
+        certificate: &rtk_proto::DeviceCertificate,
+        linked_principal: Option<PrincipalId>,
+        counterpart: PrincipalId,
+    ) -> Result<rtk_sdk::SpaceKind> {
+        self.validate()?;
+        if !matches!(
+            certificate.key_custody,
+            rtk_types::KeyCustody::OperatedBy(_)
+        ) {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        Ok(rtk_sdk::SpaceKind::BridgedPair {
+            bridge: certificate.principal,
+            platform: self.platform.name().into(),
+            platform_user: format!("{}/{}", self.workspace, self.user),
+            linked_principal,
+            counterpart,
+        })
+    }
     pub fn asserted_name(&self) -> String {
         format!(
             "bridge-asserted: {}:{}/{}",
@@ -71,7 +94,7 @@ impl Identities {
         account: Account,
         principal: PrincipalId,
         now: Timestamp,
-        rng: &mut dyn Rng,
+        rng: &mut (dyn Rng + Send),
     ) -> Result<(Proposal, LinkCode)> {
         account.validate()?;
         let mut bytes = [0; 16];
@@ -209,7 +232,7 @@ pub fn render(proposal: &Proposal) -> Result<String> {
         _ => Err(Outcome::PolicyDenied.into()),
     }
 }
-fn confirm(
+pub(crate) fn confirm(
     proposal: &Proposal,
     confirmation: Option<&Signed<CeremonyConfirmation>>,
     device: &EnrolledDevice,
@@ -266,6 +289,12 @@ pub struct ConfirmedOperation {
     operation: Operation,
 }
 impl ConfirmedOperation {
+    pub(crate) fn new(principal: PrincipalId, operation: Operation) -> Self {
+        Self {
+            principal,
+            operation,
+        }
+    }
     pub fn principal(&self) -> PrincipalId {
         self.principal
     }
@@ -303,7 +332,7 @@ impl Identities {
         principal: Option<PrincipalId>,
         operation: Operation,
         now: Timestamp,
-        rng: &mut dyn Rng,
+        rng: &mut (dyn Rng + Send),
     ) -> Result<Proposal> {
         operation.validate()?;
         let principal = principal.ok_or(Error(Outcome::CeremonyRequired))?;
@@ -360,6 +389,7 @@ impl Identities {
     }
 }
 pub const BRIDGED_OFFER: &str = "A bridged pair space will be created; the bridge operator and the platform read everything here.";
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StartOffer {
     BridgedOnly,
     NativeOrBridged { principal: PrincipalId },
@@ -381,26 +411,10 @@ pub async fn start_bridged(
     counterpart: PrincipalId,
     template: rtk_policy::TemplateDocument,
 ) -> Result<(rtk_types::SpaceId, Signed<rtk_sdk::Invitation>)> {
-    account.validate()?;
     let identity = endpoint.identity().await.map_err(mapped)?;
-    if !matches!(
-        identity.certificate.statement.key_custody,
-        rtk_types::KeyCustody::OperatedBy(_)
-    ) {
-        return Err(Outcome::PolicyDenied.into());
-    }
-    let bridge = identity.certificate.statement.principal;
+    let kind = account.pair_kind(&identity.certificate.statement, linked, counterpart)?;
     let space = endpoint
-        .create_space(
-            template,
-            rtk_sdk::SpaceKind::BridgedPair {
-                bridge,
-                platform: account.platform.name().into(),
-                platform_user: format!("{}/{}", account.workspace, account.user),
-                linked_principal: linked,
-                counterpart,
-            },
-        )
+        .create_space(template, kind)
         .await
         .map_err(mapped)?;
     let invitation = endpoint.invite(space, counterpart).await.map_err(mapped)?;

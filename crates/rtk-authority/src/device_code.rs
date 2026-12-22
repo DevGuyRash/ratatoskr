@@ -55,6 +55,15 @@ pub struct DeviceCodeDecision {
     pub certificate: DeviceCertificate,
 }
 impl DeviceCodeDecision {
+    /// The approving device checks that its public ticket names this exact decision.
+    pub fn proposal_id(&self, ticket: EnrollmentTicketId) -> Result<ProposalId> {
+        let digest =
+            rtk_proto::tagged_digest("ratatoskr.authority.device-code-proposal", &(ticket, self))?;
+        let mut bytes = [0; 16];
+        bytes.copy_from_slice(&digest[..16]);
+        Ok(ProposalId::from_bytes(bytes))
+    }
+
     pub fn render(&self) -> Result<String> {
         Ok(format!(
             "Enroll this agent. The following typed fields become its credential and device certificate. The controller and recovery keys must be held outside the agent's control. The approving human signs this certificate.\n{}",
@@ -190,7 +199,15 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         .await?;
         let plan = &selection.statement.plan;
         self.validate_plan(plan)?;
-        if plan.kind != PrincipalKind::Agent {
+        // Check this after authenticated selection to avoid a public principal lookup.
+        // record_enrollment repeats the uniqueness check under the writer fence.
+        if plan.kind != PrincipalKind::Agent
+            || self
+                .db
+                .raw(key("principal", &plan.principal)?)
+                .await?
+                .is_some()
+        {
             return Err(denied());
         }
         let mut entries = self.pending_devices.lock().await;
@@ -228,12 +245,8 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 issued_at: now,
             },
         };
-        let digest =
-            rtk_proto::tagged_digest("ratatoskr.authority.device-code-proposal", &(id, &decision))?;
-        let mut id_bytes = [0; 16];
-        id_bytes.copy_from_slice(&digest[..16]);
         let proposal = Proposal {
-            id: ProposalId::from_bytes(id_bytes),
+            id: decision.proposal_id(id)?,
             class: CeremonyClass::ApproveOnRedeem,
             principal,
             decision: encode(&decision)?,

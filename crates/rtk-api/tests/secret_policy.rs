@@ -114,8 +114,7 @@ fn tagged_policy_variants_require_objects_and_string_tags_on_every_decode_path()
     }
     for form in [json!({"kind":2}), json!([2]), json!(["stdin"])] {
         let mut policy = policy();
-        policy["veiled_uses"] =
-            json!([{"form":form,"executable_digest":"01".repeat(32),"arguments":[]}]);
+        policy["veiled_uses"] = json!([{"form":form,"executable_digest":"01".repeat(32),"arguments":[],"alphabet_bits":2}]);
         check_policy(policy, false);
     }
 }
@@ -146,8 +145,7 @@ fn fieldless_policy_variants_refuse_unknown_members() {
         check_policy(policy, false);
     }
     let mut policy = policy();
-    policy["veiled_uses"] =
-        json!([{"form":{"kind":"stdin"},"executable_digest":"01".repeat(32),"arguments":[]}]);
+    policy["veiled_uses"] = json!([{"form":{"kind":"stdin"},"executable_digest":"01".repeat(32),"arguments":[],"alphabet_bits":2}]);
     check_policy(policy.clone(), true);
     policy["veiled_uses"][0]["form"]["unexpected"] = json!(true);
     check_policy(policy, false);
@@ -176,7 +174,12 @@ fn dispatch_preserves_duplicate_field_rejection_and_accepts_either_envelope_orde
 #[test]
 fn dispatch_envelopes_require_objects_and_operation_strings() {
     let (_, args) = inputs(policy()).remove(0);
+    let duplicate =
+        format!(r#"{{"operation":"secret.put","operation":"secret.put","arguments":{args}}}"#);
+    assert!(Request::from_json(duplicate.as_bytes()).is_err());
+    assert!(serde_json::from_str::<Request>(&duplicate).is_err());
     for envelope in [
+        json!({"operation":"secret.put","arguments":args,"extra":true}),
         json!(["secret.put", args]),
         json!({"operation":{"secret.put":null},"arguments":args}),
         json!({"operation":0,"arguments":args}),
@@ -445,7 +448,7 @@ fn process_use_clauses_pin_exact_argument_vectors() {
         policy["contained_uses"] = json!([{"form":{"kind":"stdin"},"destination":{"kind":"executable","digest":"01".repeat(32),"arguments":arguments},"rate":{"uses":1,"per":60000}}]);
         check_policy(policy.clone(), valid);
         policy["contained_uses"] = json!([]);
-        policy["veiled_uses"] = json!([{"form":{"kind":"stdin"},"executable_digest":"01".repeat(32),"arguments":arguments}]);
+        policy["veiled_uses"] = json!([{"form":{"kind":"stdin"},"executable_digest":"01".repeat(32),"arguments":arguments,"alphabet_bits":2}]);
         check_policy(policy, valid);
     }
 }

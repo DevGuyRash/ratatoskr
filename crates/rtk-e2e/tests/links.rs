@@ -10,6 +10,19 @@ use rtk_types::Outcome;
 use std::sync::Arc;
 use support::{Daemon, completed};
 
+async fn bootstrap() -> (Daemon, UpResult) {
+    // Finish both builds before starting a daemon that re-execs itself as the broker.
+    support::binary("rtk-cli", "rtk").await;
+    let daemon = Daemon::start().await;
+    let (status, reply) = daemon.cli(&["up"], None).await;
+    assert!(
+        status.success(),
+        "rtk up: {status}, {}",
+        reply["reply"]["outcome"]
+    );
+    (daemon, completed(serde_json::from_value(reply).unwrap()))
+}
+
 /// A holder's network: only the broker's own pinned certificate is trusted.
 fn holder(state: &std::path::Path, origin: &str) -> Network {
     let destination = Destination::parse(origin).unwrap();
@@ -77,9 +90,7 @@ async fn open(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rtk_paste_prints_a_url_that_opens_once_and_a_passphrase_makes_it_l2() {
-    let daemon = Daemon::start().await;
-    let (status, _) = daemon.cli(&["up"], None).await;
-    assert!(status.success(), "rtk up must complete");
+    let (daemon, _) = bootstrap().await;
 
     // `rtk paste --once < file`: the URL carries the key only in its fragment.
     let content = b"burn after reading \xff\x00 bytes";
@@ -216,13 +227,9 @@ async fn deposit(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rtk_link_create_makes_a_drop_box_whose_deposits_the_daemon_screens() {
-    let daemon = Daemon::start().await;
-    let (status, up) = daemon.cli(&["up"], None).await;
-    assert!(status.success(), "rtk up must complete");
-    let space: rtk_types::SpaceId =
-        serde_json::from_value(up["reply"]["result"]["solo"]["space"].clone()).unwrap();
-    let principal: rtk_types::PrincipalId =
-        serde_json::from_value(up["reply"]["result"]["principal"].clone()).unwrap();
+    let (daemon, up) = bootstrap().await;
+    let space = up.solo.space;
+    let principal = up.principal;
     let request = LinkCreateRequest {
         passphrase_transfer: None,
         uses: Some(2),

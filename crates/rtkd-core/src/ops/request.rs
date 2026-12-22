@@ -10,14 +10,11 @@ const BROKER_WAIT: Duration = Duration::from_secs(30);
 /// Dispatch the request lifecycle through the endpoint's typed request machine. The daemon owns
 /// only DTO translation and waits for the broker acknowledgment; claim fencing, ancestry and
 /// result validation stay in `rtk-sdk`/`rtk-broker`.
-pub async fn dispatch(
+pub(super) async fn dispatch(
     operation: OperationId,
     request: Request,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
-    if request.operation() != operation {
-        return Err(Error::malformed("request operation mismatch"));
-    }
     let endpoint = context.endpoint()?;
     match (operation, request) {
         (OperationId::RequestSubmit, Request::RequestSubmit(input)) => {
@@ -190,9 +187,6 @@ pub async fn dispatch(
         }
         (OperationId::Claim, Request::Claim(input))
         | (OperationId::ClaimRenew, Request::ClaimRenew(input)) => {
-            if input.lease != rtk_sdk::CLAIM_LEASE {
-                return unavailable(operation, "custom claim lease is not supported by the SDK");
-            }
             let snapshot = endpoint
                 .endpoint()
                 .request_snapshot(input.space, input.request)
@@ -212,18 +206,19 @@ pub async fn dispatch(
             let client = endpoint.sequencer().await?;
             if operation == OperationId::Claim {
                 EffectRunner::new(endpoint.endpoint().clone())
-                    .claim(&client, input.space, input.request, generation)
+                    .claim_for(&client, input.space, input.request, generation, input.lease)
                     .await
                     .map_err(domain)?;
             } else {
                 let outbox = endpoint
                     .endpoint()
-                    .progress(
+                    .renew_for(
                         input.space,
                         snapshot.thread,
                         input.request,
                         "renewed".into(),
                         generation,
+                        input.lease,
                     )
                     .await
                     .map_err(domain)?;
@@ -237,8 +232,12 @@ pub async fn dispatch(
                 .request_snapshot(input.space, input.request)
                 .await
                 .map_err(domain)?
-                .and_then(|request| request.claim)
-                .filter(|claim| claim.0 == endpoint.device() && claim.1 == generation)
+                .filter(|request| {
+                    request
+                        .claim
+                        .is_some_and(|claim| claim.0 == endpoint.device() && claim.1 == generation)
+                })
+                .and_then(|request| request.claim_expires_at)
                 .ok_or_else(|| Error::refused(Outcome::Fenced, "claim projection"))?;
             crate::api::completed(
                 operation,
@@ -246,7 +245,7 @@ pub async fn dispatch(
                     request: input.request,
                     executor: endpoint.principal(),
                     generation,
-                    expires: current.2.saturating_add(rtk_sdk::CLAIM_LEASE),
+                    expires: current,
                 },
             )
         }
@@ -831,7 +830,7 @@ pub async fn dispatch(
     }
 }
 
-fn view(snapshot: RequestSnapshot) -> rtk_api::dto::RequestView {
+pub(super) fn view(snapshot: RequestSnapshot) -> rtk_api::dto::RequestView {
     let state = snapshot.state.into();
     let accepted = snapshot.accepted;
     let result = snapshot.result.map(|(_, message)| message);

@@ -136,7 +136,7 @@ pub(crate) fn authorize(
             claim.principal != sender
                 || claim.device != device
                 || claim.generation != *generation
-                || claim.at.saturating_add(crate::CLAIM_LEASE) <= at
+                || claim.expires() <= at
         }) {
             return Err(Outcome::Fenced.into());
         }

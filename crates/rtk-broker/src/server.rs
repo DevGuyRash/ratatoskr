@@ -409,9 +409,22 @@ async fn read_body<P, J>(
     body: Incoming,
     limit: usize,
 ) -> Result<Bytes, BodyRefused> {
+    let mut collected = bytes::BytesMut::new();
+    read_parts(shared, body, limit, |data| {
+        collected.extend_from_slice(&data)
+    })
+    .await?;
+    Ok(collected.freeze())
+}
+
+async fn read_parts<P, J>(
+    shared: &Shared<P, J>,
+    body: Incoming,
+    limit: usize,
+    mut append: impl FnMut(Bytes),
+) -> Result<(), BodyRefused> {
     let idle = Duration::from_millis(shared.limits.idle_timeout_ms);
     let mut body = Limited::new(body, limit);
-    let mut collected = bytes::BytesMut::new();
     loop {
         let frame = tokio::select! {
             frame = tokio::time::timeout(idle, body.frame()) => {
@@ -420,10 +433,10 @@ async fn read_body<P, J>(
             () = shared.cancel.cancelled() => return Err(BodyRefused::Stalled),
         };
         match frame {
-            None => return Ok(collected.freeze()),
+            None => return Ok(()),
             Some(Ok(frame)) => {
                 if let Ok(data) = frame.into_data() {
-                    collected.extend_from_slice(&data);
+                    append(data);
                 }
             }
             Some(Err(_)) => return Err(BodyRefused::TooLarge),
@@ -472,6 +485,9 @@ where
     #[cfg(feature = "ohttp")]
     if method == Method::POST && path == "/v1/ohttp" {
         return oblivious(server, request, conn).await;
+    }
+    if path == "/v1/enrollment/device-code" {
+        return device_code(&server, request, ip).await;
     }
     if !session_path {
         return public_read(server, request, ip, false).await;
@@ -1134,6 +1150,123 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+fn enrollment_failure(error: BrokerError) -> Response<Body> {
+    match error {
+        BrokerError::Overloaded { retry_after } => {
+            overloaded(StatusCode::TOO_MANY_REQUESTS, retry_after)
+        }
+        BrokerError::Refused(Outcome::CasConflict) => respond(
+            StatusCode::CONFLICT,
+            "text/plain",
+            Bytes::from_static(b"cas-conflict"),
+        ),
+        _ => respond(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "text/plain",
+            Bytes::from_static(b"target-unavailable"),
+        ),
+    }
+}
+
+async fn device_code<P, J>(
+    server: &Server<P, J>,
+    request: Request<Incoming>,
+    ip: IpAddr,
+) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let shared = &server.shared;
+    let Some(service) = &shared.enrollment else {
+        return closing(not_found());
+    };
+    if server.behind_proxy
+        || request.method() != Method::POST
+        || request.uri().query().is_some()
+        || request.headers().contains_key(header::ORIGIN)
+        || request
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_none_or(|v| v != "application/octet-stream")
+        || shared.journals.mode() != crate::ServingMode::Serving
+    {
+        return closing(not_found());
+    }
+    if !shared.limiter.allow(
+        "device-code",
+        &[(Subject::Address(ip), shared.rates.lookups)],
+        shared.now(),
+    ) {
+        return closing(overloaded(
+            StatusCode::TOO_MANY_REQUESTS,
+            rtk_types::DurationMs::from_millis(shared.rates.lookups.per_ms),
+        ));
+    }
+    // The proof carries a one-use bearer. Allocate once and wipe on every exit.
+    let limit = shared.limits.max_body_bytes.min(8192);
+    let mut body = zeroize::Zeroizing::new(Vec::with_capacity(limit));
+    if let Err(error) = read_parts(shared, request.into_body(), limit, |data| {
+        use zeroize::Zeroize;
+        body.extend_from_slice(&data);
+        if let Ok(mut exclusive) = data.try_into_mut() {
+            exclusive.as_mut().zeroize();
+        }
+    })
+    .await
+    {
+        return error.response();
+    }
+    let reply = tokio::select! {
+        () = shared.cancel.cancelled() => return closing(not_found()),
+        reply = service.exchange(ip, Bytes::from_owner(body)) => match reply {
+            Ok(reply) => reply,
+            Err(error) => return enrollment_failure(error),
+        },
+    };
+    if let Some((authority, device, entry)) = reply.admission {
+        let org = authority.org;
+        if !shared.anchor(org).is_some_and(|anchor| {
+            anchor.authorities.contains(&authority)
+                && authority
+                    .verify(&rtk_identity::OrgRoot::new(org, anchor.root), shared.now())
+                    .is_ok()
+        }) || shared
+            .is_revoked(entry.principal, device)
+            .await
+            .unwrap_or(true)
+            || shared.journals.mode() != crate::ServingMode::Serving
+        {
+            return not_found();
+        }
+        let kt = shared.kt.clone();
+        let now = shared.now();
+        let publication = crate::space::run_compute(shared, move || {
+            // None requires absence under the KT lock. A racing retry may have
+            // published the very same admission before this attempt.
+            let principal = entry.principal;
+            match kt.publish(org, None, entry.clone(), now) {
+                Ok(_) => Ok(()),
+                Err(BrokerError::Refused(Outcome::CasConflict))
+                    if kt.entry(principal).as_ref() == Some(&entry) =>
+                {
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            }
+        })
+        .await;
+        if let Err(error) = publication {
+            return enrollment_failure(error);
+        }
+    }
+    respond(
+        StatusCode::OK,
+        "application/octet-stream",
+        Bytes::from_owner(reply.body),
+    )
+}
+
 async fn kt_lookup<P, J>(
     server: Arc<Server<P, J>>,
     request: Request<Incoming>,
@@ -1471,6 +1604,7 @@ where
         };
         let limits = server.shared.limits;
         let config = WebSocketConfig::default()
+            .read_buffer_size(rtk_net::WEBSOCKET_READ_BUFFER_BYTES)
             .max_message_size(Some(limits.max_frame_bytes))
             .max_frame_size(Some(limits.max_frame_bytes));
         let ws =
@@ -1616,25 +1750,15 @@ where
         if session.ended(shared.now()).is_some() {
             return Ok(());
         }
-        // Deliver what is ready, including at most one catch-up page.
+        delivery_changed.borrow_and_update();
         let frames = session.ready_frames(&shared, limits.catch_up_page).await?;
-        for frame in &frames {
-            ws_send(ws, frame, write_timeout).await?;
+        let empty = frames.is_empty();
+        for frame in frames {
+            ws_send(ws, &frame, write_timeout).await?;
         }
-        if frames.is_empty() && session.catching_up().await {
-            tokio::time::sleep(crate::session::DELIVERY_RETRY).await;
-        }
-        if !frames.is_empty() || session.catching_up().await {
-            // Keep catching up, but stay responsive to the client and to probes.
-            if let Ok(probe) = probe_rx.try_recv() {
-                ping(ws, &mut probes, probe, write_timeout).await?;
-            }
-            if let Some(Some(message)) = futures::FutureExt::now_or_never(ws.next()) {
-                last_heard = tokio::time::Instant::now();
-                handle_message(server, ws, session, message, &mut probes).await?;
-            }
-            continue;
-        }
+        // Drain buffered pages before accepting more live items. When
+        // standing is unavailable the retry must still respect idle expiry.
+        let pending = session.delivery_pending().await;
         let expires_in =
             Duration::from_millis(session.expires.saturating_since(shared.now()).as_millis());
         tokio::select! {
@@ -1644,7 +1768,12 @@ where
                 handle_message(server, ws, session, message, &mut probes).await?;
             }
             _ = delivery_changed.changed() => {}
-            live = session.next_live() => {
+            () = async {
+                if empty {
+                    tokio::time::sleep(crate::session::DELIVERY_RETRY).await;
+                }
+            }, if pending => {}
+            live = session.next_live(), if !pending => {
                 match live {
                     Some(live) => session.absorb(live).await,
                     None => return Ok(()),

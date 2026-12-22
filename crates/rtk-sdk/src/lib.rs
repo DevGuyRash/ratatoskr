@@ -85,9 +85,13 @@ mod archive;
 mod attachment;
 mod authority;
 mod backup;
+mod bridge_approval;
+mod bridge_support;
 mod budget;
 mod bundle;
 mod burn;
+pub use bridge_approval::{BridgeAsk, BridgeAttachment, OP as BRIDGE_ATTACH_OP, StandingApproval};
+pub use bridge_support::{BridgeCandidate, BridgeMessage, ControlRecord, MessageFacts};
 mod burn_sync;
 mod ceremony;
 mod chain;
@@ -108,10 +112,11 @@ mod egress;
 mod endpoint;
 mod error;
 mod evidence;
+mod extension;
 pub use egress::{EgressGrowth, StandingPath};
 mod facts;
 mod transparency;
-pub use transparency::{MonitorState, OperatorObservation, TransparencyStatus};
+pub use transparency::{KtSource, MonitorState, OperatorObservation, TransparencyStatus};
 mod gateway_inventory;
 mod governance;
 pub mod identity_ops;
@@ -126,6 +131,7 @@ mod identity_bindings;
 mod identity_confirm;
 mod identity_journal;
 mod identity_kt;
+pub use identity_kt::MailEncryptionBinding;
 mod identity_link;
 mod identity_recovery;
 mod identity_ticket;
@@ -146,6 +152,8 @@ mod native_broker;
 mod operational;
 mod operator_labels;
 mod ops;
+mod reminder;
+pub use reminder::{Reminder, ReminderId};
 mod outbound;
 mod outbox;
 mod posture;
@@ -169,6 +177,7 @@ mod search;
 mod summary;
 mod transmission;
 pub use summary::{CONTROL as SUMMARY_CONTROL, SummaryContent};
+mod secret_carry;
 pub mod secret_gate;
 mod space;
 pub mod space_management;
@@ -194,7 +203,8 @@ pub use bundle::{BundleImport, ImportedItem};
 pub use ceremony::{
     AddedDevice, AirlockDecision, CeremonyLabel, ContradictionDecision, EvidenceGapDecision,
     GrowthDecision, HumanApprovalDecision, IntroductionDecision, RecoverySetupDecision,
-    RenderedProposal, TypedDecision,
+    RenderedProposal, Separation, TypedDecision, complete as verify_confirmation,
+    proposal as make_proposal, render as render_proposal,
 };
 pub use client::{
     BrokerClient, ClientStatus, Connector, MAX_APPLY_ATTEMPTS, SESSION_BATCH_OP, SessionBatch,
@@ -214,6 +224,7 @@ pub use effect::{
 pub use endpoint::{Endpoint, EndpointConfig, Identity, TrustAnchors};
 pub use error::{Result, SdkError};
 pub use evidence::EvidenceHead;
+pub use extension::VerifiedRequest;
 pub use facts::{
     AuthorityFeeds, BurnFeedEntry, ChainEntry, DeviceRemoval, KeyRotationRecord, KtProof, KtTrust,
     PrincipalFacts, RecoveryBinding, RecoveryChange,
@@ -232,8 +243,8 @@ pub use join_flow::{JoinDriver, JoinProgress, JoinStatus};
 pub use keys::{DEVICE_KEY, SealedLocal, WRAP_KEY};
 pub use mention::{ALL_MEMBERS_ROLE, RoleMembership};
 pub use ops::{
-    ApprovalRequest, LocatorResolution, MentionResult, NoticeView, Quoted, RegisterValue, Reminder,
-    ReminderId, ReplyMeta, ReplyState, RequestSnapshot, RequestSpec, native_locator, parse_locator,
+    ApprovalRequest, LocatorResolution, MentionResult, NoticeView, Quoted, RegisterValue,
+    ReplyMeta, ReplyState, RequestSnapshot, RequestSpec, native_locator, parse_locator,
     web_locator,
 };
 pub use outbound::OutboundEvent;
@@ -259,7 +270,8 @@ pub use reputation::{
 pub use rtk_identity::{BindingEvidence, BindingRevocationProof};
 pub use space::{
     AirlockItem, DirectSpace, Invitation, JoinDecision, JoinOffer, MembershipChanges,
-    PendingAdmission, PolicyStatement, SpaceInfo, SpaceKind, SpacePolicy, SpaceState, Welcome,
+    PendingAdmission, PolicyStatement, SpaceInfo, SpaceKind, SpacePolicy, SpacePosition,
+    SpaceState, Welcome,
 };
 pub use trust::OrgRootStatement;
 pub use wss::{EXPORTER_LABEL, WssConnector, WssTransport};

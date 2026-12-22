@@ -64,6 +64,7 @@ mod opaque;
 mod openpgp;
 mod passphrase;
 mod pool;
+pub mod private_fs;
 mod rng;
 mod sign;
 #[cfg(feature = "sshsig")]

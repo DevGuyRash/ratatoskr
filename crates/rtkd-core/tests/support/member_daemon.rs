@@ -1,0 +1,167 @@
+//! A member's daemon as `rtkd run` serves it: its endpoint behind the real operation
+//! dispatcher and the local API, over a real broker, optionally with a real custodian beside it.
+#![allow(dead_code)]
+use super::{sdk, world::Base};
+use rtk_api::{
+    Operation, Request,
+    dto::{ClassBasis, ClassReport, DaemonRole, Response},
+};
+use rtkd_core::{
+    api::{ApiCaller, ApiExecutor, LocalApi},
+    custody::CustodianPeer,
+    ops::DispatchContext,
+};
+use std::{sync::Arc, time::Duration};
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+
+pub struct Executor(pub Arc<DispatchContext>);
+impl ApiExecutor for Executor {
+    async fn execute(
+        &self,
+        _: ApiCaller,
+        request: Request,
+    ) -> rtkd_core::Result<serde_json::Value> {
+        rtkd_core::ops::dispatch(request.operation(), request, self.0.clone()).await
+    }
+    fn changes(&self) -> watch::Receiver<u64> {
+        self.0.changes.subscribe()
+    }
+}
+
+/// The member's daemon: its endpoint behind the local API.
+pub struct Daemon {
+    pub client: rtk_api::LocalClient,
+    pub context: Arc<DispatchContext>,
+    cancel: CancellationToken,
+    task: tokio::task::JoinHandle<rtkd_core::Result<()>>,
+    _directory: Option<tempfile::TempDir>,
+}
+impl Daemon {
+    pub async fn start(base: &Base) -> Self {
+        Self::start_for(base, &base.alice, base.a.clone()).await
+    }
+    /// The daemon of `member`, whose messages reach the broker through `client`.
+    pub async fn start_for(
+        base: &Base,
+        member: &sdk::Member,
+        client: Arc<rtk_sdk::BrokerClient>,
+    ) -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let state = directory.path().to_owned();
+        let mut daemon = Self::start_in(base, member, client, state, None, None).await;
+        daemon._directory = Some(directory);
+        daemon
+    }
+    /// The daemon of `member` in `state`, with `custodian` as its managed custodian role and
+    /// `keys` as the key store its bridge signer lives in, when it has them.
+    pub async fn start_in(
+        base: &Base,
+        member: &sdk::Member,
+        client: Arc<rtk_sdk::BrokerClient>,
+        state: std::path::PathBuf,
+        custodian: Option<CustodianPeer>,
+        keys: Option<Arc<rtk_crypto::FileKeyStore>>,
+    ) -> Self {
+        let path = state.join("api.sock");
+        let pki = &base.world.pki;
+        let tokens = rtk_ipc::TokenRegistry::new();
+        let token = tokens.mint(&mut rand_core::OsRng).unwrap();
+        let (changes, _) = watch::channel(0);
+        let mut runtime = rtkd_core::endpoint::EndpointRuntime::from_endpoint(
+            member.endpoint.clone(),
+            pki.release.clone(),
+            pki.root.verifying_key(),
+            state.clone(),
+            Some(client),
+        )
+        .await
+        .unwrap();
+        if let Some(keys) = keys {
+            runtime = runtime.with_key_store(keys);
+        }
+        let mut running = vec![DaemonRole::Endpoint];
+        if custodian.is_some() {
+            running.push(DaemonRole::Custodian);
+        }
+        let context = Arc::new(DispatchContext {
+            endpoint: Some(Arc::new(runtime)),
+            config: rtkd_core::config::ConfigStore::open(
+                state.join("daemon.toml"),
+                Default::default(),
+                pki.pool.clone(),
+            )
+            .unwrap(),
+            // A daemon with a custodian role stands for a system install under separate service
+            // identities (PRD §17.5): the custodian is SC-2 and the daemon's own paths are
+            // confined. One without is the user install the other tests use.
+            classes: ClassReport {
+                construction_id: None,
+                enforcement: if custodian.is_some() {
+                    rtk_types::EnforcementClass::X2
+                } else {
+                    rtk_types::EnforcementClass::X0
+                },
+                custodian: if custodian.is_some() {
+                    rtk_types::CustodianClass::Sc2
+                } else {
+                    rtk_types::CustodianClass::Sc3
+                },
+                controller: rtk_types::ControllerSeparation::Cc3,
+                delegate: rtk_types::DelegateClass::D2,
+                basis: ClassBasis::Declared,
+                unavailable: vec![],
+                s2_guidance: None,
+            },
+            running,
+            peers: vec![],
+            custodian,
+            state_dir: state,
+            embedded_broker: false,
+            gateway: Default::default(),
+            join_driver: Default::default(),
+            changes,
+            tokens: tokens.clone(),
+            agents: Default::default(),
+            caller: None,
+            lifecycle: Default::default(),
+        });
+        let api = LocalApi::bind(
+            &path,
+            nix::unistd::geteuid().as_raw(),
+            tokens,
+            Arc::new(Executor(context.clone())),
+            &rtkd_core::config::LoopbackConfig::default(),
+        )
+        .await
+        .unwrap();
+        let cancel = CancellationToken::new();
+        let stop = cancel.clone();
+        let task = tokio::spawn(async move { api.run(stop.cancelled()).await });
+        let mut client = rtk_api::LocalClient::new(path, nix::unistd::geteuid().as_raw());
+        client.set_token(token.authorization_header());
+        Self {
+            client,
+            context,
+            cancel,
+            task,
+            _directory: None,
+        }
+    }
+    pub async fn call<O: Operation>(&self, input: &O::Request) -> Response<O::Result> {
+        self.client
+            .call::<O>(input, Duration::from_secs(90))
+            .await
+            .unwrap()
+    }
+    /// One pass of the daemon's bridge worker, which `rtkd run` repeats every few seconds.
+    pub async fn worker_pass(&self) {
+        rtkd_core::bridge_worker::pass(&self.context, &CancellationToken::new())
+            .await
+            .unwrap();
+    }
+    pub async fn close(self) {
+        self.cancel.cancel();
+        self.task.await.unwrap().unwrap();
+    }
+}

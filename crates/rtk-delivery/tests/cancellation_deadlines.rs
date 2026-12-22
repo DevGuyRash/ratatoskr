@@ -81,7 +81,7 @@ fn timely_cleanup_can_finish_later_without_retiming_completed_steps() {
 
 #[test]
 fn late_cleanup_is_recorded_without_claiming_timely_completion() {
-    for (completed_at, finish_other) in [(t(10), false), (t(11), true)] {
+    for (completed_at, finish_other) in [(t(10), false), (t(10), true), (t(11), true)] {
         let mut cancellation = stopped();
         cancellation.record_unknown_attempt(a(1)).unwrap();
         assert_eq!(

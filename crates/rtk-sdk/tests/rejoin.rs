@@ -123,7 +123,7 @@ async fn startup_comparison_and_a_queued_normal_write_use_one_local_snapshot() {
 
 #[tokio::test]
 async fn startup_process_child() {
-    let Some(dir) = std::env::var_os("RTK_SDK_STARTUP_PROBE") else {
+    let Some(dir) = std::env::var_os("RTK_SDK_PROCESS_FIXTURE") else {
         return;
     };
     let dir = std::path::PathBuf::from(dir);
@@ -139,7 +139,7 @@ async fn startup_process_child() {
     let mut config = pki.config(std::sync::Arc::new(rtk_crypto::MemoryKeyStore::new()), 3972);
     config.keystore = std::sync::Arc::new(keys);
     let endpoint = rtk_sdk::Endpoint::open(
-        rtk_store::EndpointStore::open(dir.join("restored.db")).unwrap(),
+        rtk_store::EndpointStore::open(dir.join("endpoint.db")).unwrap(),
         config,
     )
     .await
@@ -191,7 +191,6 @@ async fn startup_process_child() {
 
 #[tokio::test]
 async fn a_new_process_rejects_a_whole_machine_snapshot_before_using_its_ratchet() {
-    use rtk_crypto::KeyStore;
     let pki = common::system_pki();
     let member = Member::enroll(&pki, 3971, PrincipalKind::Human).await;
     member
@@ -202,48 +201,8 @@ async fn a_new_process_rejects_a_whole_machine_snapshot_before_using_its_ratchet
         )
         .await
         .unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let unlock = rtk_crypto::MachineKey::load_or_create(&dir.path().join("machine-key")).unwrap();
-    {
-        let keys = rtk_crypto::FileKeyStore::create(
-            &dir.path().join("keys"),
-            rtk_crypto::Unlock::MachineKey(&unlock),
-            rtk_crypto::Argon2Params::default(),
-            &rtk_crypto::MachineId::detect().unwrap(),
-        )
-        .unwrap();
-        keys.put_signing_key(
-            rtk_sdk::DEVICE_KEY,
-            &member
-                .keystore
-                .signing_key(rtk_sdk::DEVICE_KEY)
-                .unwrap()
-                .unwrap(),
-        )
-        .unwrap();
-        keys.put_agreement_key(
-            rtk_sdk::WRAP_KEY,
-            &member
-                .keystore
-                .agreement_key(rtk_sdk::WRAP_KEY)
-                .unwrap()
-                .unwrap(),
-        )
-        .unwrap();
-        while keys.state_counter() < member.keystore.state_counter() {
-            keys.advance_state_counter().unwrap();
-        }
-    }
-    std::fs::write(dir.path().join("restored.db"), member.snapshot()).unwrap();
-    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
-    child
-        .args(["--exact", "startup_process_child", "--nocapture"])
-        .env("RTK_SDK_STARTUP_PROBE", dir.path())
-        .kill_on_drop(true);
-    let output = tokio::time::timeout(WAIT, child.output())
-        .await
-        .unwrap()
-        .unwrap();
+    let dir = common::process::snapshot(&member, pki.now());
+    let output = common::process::child("startup_process_child", dir.path(), "none").await;
     assert!(
         output.status.success(),
         "child process failed: {}",

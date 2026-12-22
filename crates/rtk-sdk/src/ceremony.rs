@@ -243,7 +243,7 @@ pub enum CeremonyLabel {
 
 /// Whether a decision accepts a confirmation without a separated channel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Separation {
+pub enum Separation {
     /// CC-1 or CC-2 required: a shell confirmation is refused (`separation-required`).
     Required,
     /// A shell confirmation completes, labeled "without a separated confirmation".
@@ -455,7 +455,7 @@ pub(crate) fn decision(proposal: &Proposal) -> Result<TypedDecision> {
 }
 
 /// The rendering of a proposal: only its typed fields, with the class's wording.
-pub(crate) fn render(proposal: &Proposal) -> Result<RenderedProposal> {
+pub fn render(proposal: &Proposal) -> Result<RenderedProposal> {
     let decision = decision(proposal)?;
     let text = render_decision(proposal, &decision)?;
     let digest = rtk_proto::rendered_digest(proposal, &text)?;
@@ -468,7 +468,7 @@ pub(crate) fn render(proposal: &Proposal) -> Result<RenderedProposal> {
 
 /// A proposal for `decision`, made by `principal`'s endpoint now and lapsing at `expiry`. Its ID
 /// is fixed by the class and the decision, so every rendering of the same decision agrees.
-pub(crate) fn proposal(
+pub fn proposal(
     principal: PrincipalId,
     decision: &TypedDecision,
     created_at: Timestamp,
@@ -536,7 +536,7 @@ pub(crate) fn require(
 
 /// Check the four completion conditions (INV-CER-8) for a confirmation of `proposal` signed by a
 /// device of the proposal's principal.
-pub(crate) fn complete(
+pub fn complete(
     proposal: &Proposal,
     confirmation: &Signed<CeremonyConfirmation>,
     devices: &DeviceSet,
@@ -678,6 +678,10 @@ fn render_arguments(value: &HumanApprovalDecision) -> Result<String> {
                 plan.projection
             ))
         }
+        crate::bridge_approval::OP => Ok(rtk_codec::from_slice::<crate::BridgeAttachment>(
+            &value.args,
+        )?
+        .render(value.approval.space_id)),
         "declassify" => {
             let plan: crate::ArchivePlan = rtk_codec::from_slice(&value.args)
                 .map_err(|_| SdkError::Outcome(Outcome::CapabilityAbsent))?;

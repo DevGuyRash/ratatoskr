@@ -1,13 +1,10 @@
 use super::*;
 
-pub async fn dispatch(
+pub(super) async fn dispatch(
     operation: OperationId,
     request: Request,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
-    if request.operation() != operation {
-        return Err(Error::malformed("link operation mismatch"));
-    }
     let endpoint = context.endpoint()?;
     match (operation, request) {
         (OperationId::Locate, Request::Locate(input)) => {
@@ -60,66 +57,57 @@ pub async fn dispatch(
                 .resolve_locator_artifact(locator)
                 .await
                 .map_err(domain)?;
-            let message = match resolution {
-                rtk_sdk::LocatorResolution::Resolved(message)
-                | rtk_sdk::LocatorResolution::Superseded {
-                    latest: message, ..
-                } => message,
-                rtk_sdk::LocatorResolution::Thread { .. }
-                | rtk_sdk::LocatorResolution::Space(_) => {
-                    return crate::api::reported(
+            use rtk_api::dto::LocatorView;
+            use rtk_sdk::LocatorResolution;
+            // The encrypted locator names no plaintext space for the router to check.
+            if let Some(caller) = context.caller.and_then(|caller| caller.frontend) {
+                let space = match &resolution {
+                    LocatorResolution::Resolved(message)
+                    | LocatorResolution::Superseded {
+                        latest: message, ..
+                    } => message.space,
+                    LocatorResolution::Thread { space, .. } | LocatorResolution::Space(space) => {
+                        *space
+                    }
+                };
+                caller.require_space(
+                    endpoint
+                        .endpoint()
+                        .space_info(space)
+                        .await
+                        .map_err(domain)?
+                        .label,
+                )?;
+            }
+            let (message, edited) = match resolution {
+                LocatorResolution::Resolved(message) => (message, None),
+                LocatorResolution::Superseded { original, latest } => (latest, Some(original)),
+                LocatorResolution::Thread { space, thread } => {
+                    let thread = super::thread::view(endpoint.endpoint(), space, thread)
+                        .await?
+                        .ok_or_else(|| Error::refused(Outcome::NotVisible, "located thread"))?;
+                    return crate::api::completed(operation, LocatorView::Thread { thread });
+                }
+                LocatorResolution::Space(space) => {
+                    let info = endpoint
+                        .endpoint()
+                        .space_info(space)
+                        .await
+                        .map_err(domain)?;
+                    return crate::api::completed(
                         operation,
-                        Outcome::TargetMismatch,
-                        None,
-                        Some("locator does not name a message"),
+                        LocatorView::Space {
+                            space: space_view(&info),
+                        },
                     );
                 }
             };
-            let visible = endpoint
-                .endpoint()
-                .visible_message(message)
-                .await
-                .map_err(domain)?;
-            let text = match &visible.payload {
-                rtk_proto::Payload::Text(payload) => Some(payload.text.clone()),
-                _ => None,
-            };
-            let secret = match &visible.payload {
-                rtk_proto::Payload::Secret(payload) => Some(
-                    rtk_api::dto::Rce::new(&payload.handle)
-                        .map_err(|_| Error::malformed("secret handle"))?,
-                ),
-                _ => None,
-            };
-            let refs = visible
-                .refs
-                .iter()
-                .map(|locator| {
-                    rtk_api::dto::Rce::new(locator).map_err(|_| Error::malformed("message locator"))
-                })
-                .collect::<Result<Vec<_>>>()?;
+            let message = super::message::read(&endpoint, message).await?;
             crate::api::completed(
                 operation,
-                rtk_api::dto::MessageView {
-                    message: visible.message,
-                    author: visible.author,
-                    thread: visible.thread,
-                    kind: visible.kind,
-                    text,
-                    secret,
-                    reply_to: visible.reply_to,
-                    refs,
-                    attachments: visible
-                        .attachments
-                        .into_iter()
-                        .map(|(index, attachment)| rtk_api::dto::AttachmentInfo {
-                            index,
-                            name: attachment.name,
-                            media_type: attachment.media_type,
-                            size: attachment.size,
-                        })
-                        .collect(),
-                    at: visible.at,
+                LocatorView::Message {
+                    message: Box::new(message),
+                    edited,
                 },
             )
         }
@@ -128,7 +116,7 @@ pub async fn dispatch(
         }
         (OperationId::LinkGet, Request::LinkGet(input)) => {
             let client = endpoint.sequencer().await?;
-            let space = link_scope(&endpoint, input.link).await?;
+            let space = link_scope(&endpoint, &context, input.link).await?;
             let summary = client
                 .link_get(space, input.link, broker_origin(&endpoint, &context).await?)
                 .await
@@ -195,7 +183,7 @@ pub async fn dispatch(
         }
         (OperationId::LinkRevoke, Request::LinkRevoke(input)) => {
             let client = endpoint.sequencer().await?;
-            let space = link_scope(&endpoint, input.link).await?;
+            let space = link_scope(&endpoint, &context, input.link).await?;
             let committed = client
                 .revoke_link(space, input.link)
                 .await
@@ -253,14 +241,26 @@ fn frontend(context: &DispatchContext, label: rtk_types::ConfidentialityLabel) -
 /// The space of a link this endpoint created.
 async fn link_scope(
     endpoint: &EndpointRuntime,
+    context: &DispatchContext,
     link: rtk_types::LinkId,
 ) -> Result<rtk_types::SpaceId> {
-    endpoint
+    let space = endpoint
         .endpoint()
         .link_scope(link)
         .await
         .map_err(domain)?
-        .ok_or_else(|| Error::refused(Outcome::NotFound, "link"))
+        .ok_or_else(|| Error::refused(Outcome::NotFound, "link"))?;
+    if let Some(caller) = context.caller.and_then(|caller| caller.frontend) {
+        caller.require_space(
+            endpoint
+                .endpoint()
+                .space_info(space)
+                .await
+                .map_err(domain)?
+                .label,
+        )?;
+    }
+    Ok(space)
 }
 
 fn link_view(
@@ -366,10 +366,7 @@ async fn create(
             ));
         }
     };
-    let pass = match input.passphrase_transfer {
-        Some(transfer) => Some(super::transfer::read_completed(context, transfer, 4096).await?),
-        None => None,
-    };
+    let pass = passphrase_of(context, input.passphrase_transfer).await?;
     create_native(
         operation,
         rtk_sdk::links::LinkCreate {
@@ -473,10 +470,7 @@ async fn paste(
         &(endpoint.device(), &input),
     )
     .map_err(domain)?;
-    let pass = match input.passphrase_transfer {
-        Some(transfer) => Some(super::transfer::read_completed(context, transfer, 4096).await?),
-        None => None,
-    };
+    let pass = passphrase_of(context, input.passphrase_transfer).await?;
     let template = endpoint.release_template(rtk_policy::SpaceTemplate::Solo)?;
     let space = endpoint
         .endpoint()
@@ -503,27 +497,7 @@ async fn paste(
         // A retry: the first attempt queued the note, whose attachment is not prepared again.
         Some(outbox) => outbox,
         None => {
-            let reader: Box<dyn std::io::Read + Send> = match input.content.source {
-                rtk_api::dto::AttachmentSource::Inline { data } => {
-                    if data.len() as u64 > LIMIT {
-                        return Err(Error::refused(Outcome::Overloaded, "paste size bound"));
-                    }
-                    Box::new(std::io::Cursor::new(zeroize::Zeroizing::new(data)))
-                }
-                rtk_api::dto::AttachmentSource::Staged { upload } => {
-                    let file = super::transfer::open_completed(context, upload).await?;
-                    if file.metadata().await?.len() > LIMIT {
-                        return Err(Error::refused(Outcome::Overloaded, "paste size bound"));
-                    }
-                    Box::new(file.into_std().await)
-                }
-                rtk_api::dto::AttachmentSource::Stored { .. } => {
-                    return Err(Error::refused(
-                        Outcome::PolicyDenied,
-                        "a paste is new content, not a stored attachment",
-                    ));
-                }
-            };
+            let reader = super::transfer::reader(context, input.content.source, LIMIT).await?;
             let attachment = endpoint
                 .endpoint()
                 .prepare_attachment(
@@ -591,12 +565,15 @@ async fn holder_url(
 ) -> Result<zeroize::Zeroizing<String>> {
     let bytes = match transfer {
         Some(id) => super::transfer::read_completed(context, id, 4096).await?,
-        None => endpoint
-            .endpoint()
-            .link_credential(link)
-            .await
-            .map_err(domain)?
-            .ok_or_else(|| Error::refused(Outcome::NotFound, "link credential"))?,
+        None => {
+            link_scope(endpoint, context, link).await?;
+            endpoint
+                .endpoint()
+                .link_credential(link)
+                .await
+                .map_err(domain)?
+                .ok_or_else(|| Error::refused(Outcome::NotFound, "link credential"))?
+        }
     };
     // Either the creator's private export or a URL as it was shared.
     let url = if bytes.starts_with(b"rtk-link-credential/1") {

@@ -322,9 +322,7 @@ impl UseState {
     ) -> Result<()> {
         self.live(policy, now, now)?;
         let clause = policy.clause(use_name)?;
-        if matches!(clause.form, UseForm::Veiled { .. })
-            || clause.class != UseClass::Mediated(MraClass::Mra4)
-        {
+        if clause.form.is_veiled() || clause.class != UseClass::Mediated(MraClass::Mra4) {
             return Err(Error::denied(
                 "value comparison outside a reveal-equivalent use",
             ));
@@ -677,7 +675,7 @@ impl UseState {
                     return Err(Outcome::CeremonyRequired.into());
                 }
             }
-            UseForm::Veiled { .. } => {
+            UseForm::Veiled { .. } | UseForm::VeiledAt { .. } => {
                 if !context.veiled_cell_available {
                     return Err(Outcome::CapabilityAbsent.into());
                 }

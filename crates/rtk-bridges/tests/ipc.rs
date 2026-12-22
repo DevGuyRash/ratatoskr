@@ -1,4 +1,5 @@
-#![cfg(all(unix, feature = "slack"))]
+#![cfg(all(any(unix, windows), feature = "slack"))]
+#[cfg(feature = "openpgp")]
 use rtk_bridges::Platform;
 use rtk_crypto::{KeyClass, SeededRng, SigningKey};
 use rtk_custodian::protocol::{GateAnswer, GateCall, GateFacts, UseAnswer, UseCall};
@@ -62,14 +63,14 @@ async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gat
     use rtk_bridges::transport::CustodianPlatform;
     use rtk_custodian::adapter::platform::Profile;
     for platform in ["matrix", "matrix-encrypted", "telegram", "slack"] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = rtk_testkit::private_tempdir().unwrap();
         let socket = dir.path().join("custodian.sock");
         let mut rng = SeededRng::from_u64(301);
         let registry = rtk_ipc::TokenRegistry::new();
         let token = Arc::new(registry.mint(&mut rng).unwrap());
         let signer = SigningKey::generate(&mut rng, KeyClass::Session);
         let public = signer.verifying_key();
-        let listener = rtk_ipc::UnixIpcListener::bind(
+        let listener = rtk_ipc::IpcListener::bind(
             &socket,
             rtk_ipc::PeerAuthorization::for_current_user(registry),
         )
@@ -158,6 +159,7 @@ async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gat
                     },
                     ledger: None,
                     reserve: None,
+                    before_call: false,
                 });
                 stream
                     .send(&rtk_codec::to_vec(&answer).unwrap())
@@ -244,6 +246,27 @@ async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gat
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
 mod sdk;
 
+/// The evidence an email bridge ships on: the whole first wave's notify stream first, then the
+/// email ingest/mirror record (PRD §25 E3).
+#[cfg(feature = "openpgp")]
+fn mail_milestones(at: Timestamp, record: &str) -> rtk_bridges::platform::Milestones {
+    let mut milestones = rtk_bridges::platform::Milestones::default();
+    let mut ship = |platform, stage| {
+        milestones
+            .record(rtk_bridges::platform::Milestone {
+                platform,
+                stage,
+                test_record: record.into(),
+                at,
+            })
+            .unwrap()
+    };
+    for platform in Platform::FIRST_WAVE {
+        ship(platform, rtk_bridges::platform::Stage::NotifyEgress);
+    }
+    ship(Platform::Email, rtk_bridges::platform::Stage::IngestMirror);
+    milestones
+}
 #[cfg(feature = "openpgp")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn signed_mail_replayed_under_a_new_uid_has_one_sdk_receipt() {
@@ -267,7 +290,7 @@ async fn signed_mail_replayed_under_a_new_uid_has_one_sdk_receipt() {
         )
         .await
         .unwrap();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = rtk_testkit::private_tempdir().unwrap();
     let store = BridgeStore::new(
         rtk_store::EndpointStore::open(dir.path().join("bridge.db")).unwrap(),
         pki.pool.clone(),
@@ -291,24 +314,7 @@ async fn signed_mail_replayed_under_a_new_uid_has_one_sdk_receipt() {
         placement: rtk_labels::inventory::Placement::EndpointLocal,
         expires: pki.now().saturating_add(DurationMs::from_hours(1)),
     };
-    let mut milestones = rtk_bridges::platform::Milestones::default();
-    milestones
-        .record(rtk_bridges::platform::Milestone {
-            platform: Platform::Email,
-            stage: rtk_bridges::platform::Stage::NotifyEgress,
-            test_record: "mail notify prerequisite".into(),
-            at: pki.now(),
-        })
-        .unwrap();
-
-    milestones
-        .record(rtk_bridges::platform::Milestone {
-            platform: Platform::Email,
-            stage: rtk_bridges::platform::Stage::IngestMirror,
-            test_record: "mail pipeline".into(),
-            at: pki.now(),
-        })
-        .unwrap();
+    let milestones = mail_milestones(pki.now(), "mail pipeline");
     let checks = RegistrationChecks {
         caller: member.principal,
         authority: Ok(()),
@@ -374,7 +380,7 @@ async fn signed_mail_replayed_under_a_new_uid_has_one_sdk_receipt() {
     let socket = dir.path().join("custodian.sock");
     let registry = rtk_ipc::TokenRegistry::new();
     let token = Arc::new(registry.mint(&mut rng).unwrap());
-    let listener = rtk_ipc::UnixIpcListener::bind(
+    let listener = rtk_ipc::IpcListener::bind(
         &socket,
         rtk_ipc::PeerAuthorization::for_current_user(registry),
     )
@@ -429,6 +435,7 @@ async fn signed_mail_replayed_under_a_new_uid_has_one_sdk_receipt() {
                         },
                         ledger: None,
                         reserve: None,
+                        before_call: false,
                     }))
                     .unwrap(),
                 )
@@ -537,7 +544,7 @@ async fn mail_blob_failure_seals_the_text_and_an_attachment_refusal() {
         )
         .await
         .unwrap();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = rtk_testkit::private_tempdir().unwrap();
     let store = BridgeStore::new(
         rtk_store::EndpointStore::open(dir.path().join("bridge.db")).unwrap(),
         pki.pool.clone(),
@@ -559,20 +566,7 @@ async fn mail_blob_failure_seals_the_text_and_an_attachment_refusal() {
         placement: rtk_labels::inventory::Placement::EndpointLocal,
         expires: pki.now().saturating_add(DurationMs::from_hours(1)),
     };
-    let mut evidence = rtk_bridges::platform::Milestones::default();
-    for stage in [
-        rtk_bridges::platform::Stage::NotifyEgress,
-        rtk_bridges::platform::Stage::IngestMirror,
-    ] {
-        evidence
-            .record(rtk_bridges::platform::Milestone {
-                platform: Platform::Email,
-                stage,
-                test_record: "mail native attachment fixture".into(),
-                at: pki.now(),
-            })
-            .unwrap();
-    }
+    let evidence = mail_milestones(pki.now(), "mail native attachment fixture");
     let checks = RegistrationChecks {
         caller: member.principal,
         authority: Ok(()),
@@ -791,12 +785,12 @@ async fn bound_fixture(
     rtk_bridges::transport::CustodianPlatform<Gate>,
     tokio::task::JoinHandle<()>,
 ) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = rtk_testkit::private_tempdir().unwrap();
     let socket = dir.path().join("custodian.sock");
     let mut rng = SeededRng::from_u64(401);
     let registry = rtk_ipc::TokenRegistry::new();
     let token = Arc::new(registry.mint(&mut rng).unwrap());
-    let listener = rtk_ipc::UnixIpcListener::bind(
+    let listener = rtk_ipc::IpcListener::bind(
         &socket,
         rtk_ipc::PeerAuthorization::for_current_user(registry),
     )
@@ -857,6 +851,7 @@ async fn bound_fixture(
                         },
                         ledger: None,
                         reserve: None,
+                        before_call: false,
                     }))
                     .unwrap(),
                 )

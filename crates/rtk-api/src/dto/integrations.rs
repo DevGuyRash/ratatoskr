@@ -125,11 +125,94 @@ pub struct PasteRequest {
     pub passphrase_proposal: Option<ProposalId>,
 }
 
+/// Where the creator read an imported value. No file name or content travels on this API.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum SecretInputSource {
+    #[default]
+    Stdin,
+    Terminal,
+    File,
+}
+
+impl SecretInputSource {
+    fn is_stdin(&self) -> bool {
+        *self == Self::Stdin
+    }
+}
+
 /// Prepare direct custodian ingestion using the canonical metadata; the API cannot carry a value.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SecretPutRequest {
+    #[serde(default, skip_serializing_if = "SecretInputSource::is_stdin")]
+    pub source: SecretInputSource,
     pub metadata: SecretMetadataInput,
+    /// With `origin: generate`, what the custodian creates; nothing but its public part ever
+    /// leaves it (§7.11 "generate"). No value is uploaded, so `value_len` is 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generate: Option<SecretGenerateInput>,
+    /// With `origin: exchange`, the issuer the custodian redeems an authorization code at
+    /// (§7.11 "exchange", §10.6). The code itself, followed by a line feed and the PKCE code
+    /// verifier when the authorization used one, is the value the CLI streams to the custodian:
+    /// it never passes through the endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exchange: Option<SecretExchangeInput>,
+    /// Rotate this handle (§7.11 "rotate"): the new value takes the same handle ID under the
+    /// next policy generation, and custodians use the newest generation they hold. Use counts
+    /// start afresh; an imported value keeps the lineage and its spent bits, a generated one
+    /// starts an independent lineage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<SecretHandleId>>")]
+    pub rotates: Option<SecretHandleId>,
+}
+
+/// The OAuth 2.0 authorization-code redemption an `exchange` performs (RFC 6749 §4.1.3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretExchangeInput {
+    /// The issuer's token endpoint: an exact HTTPS URL the custodian's network policy admits.
+    pub token_url: String,
+    /// The OAuth client identifier.
+    pub client_id: String,
+    /// The redirect URI the code was issued for.
+    pub redirect_uri: String,
+}
+
+/// What `generate` creates inside the custodian (§7.11 "generate").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum SecretGenerateInput {
+    /// An Ed25519 signing key (kind `signing-key` or `ssh-key`); its public key is exported.
+    Ed25519SigningKey {},
+    /// A random token of `bytes` random bytes (16 to 64), hex-encoded inside the custodian
+    /// (kind `token`, `password` or `opaque`).
+    Token { bytes: u8 },
+    /// A random 32-byte MAC key (kind `mac-key`).
+    MacKey {},
+}
+
+impl<'de> Deserialize<'de> for SecretGenerateInput {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(
+            remote = "SecretGenerateInput",
+            tag = "kind",
+            rename_all = "kebab-case",
+            deny_unknown_fields
+        )]
+        enum Fields {
+            Ed25519SigningKey {},
+            Token { bytes: u8 },
+            MacKey {},
+        }
+        let json = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+        if !json.get().trim_start().starts_with('{') {
+            return Err(serde::de::Error::custom("expected a tagged object"));
+        }
+        Fields::deserialize(&mut serde_json::Deserializer::from_str(json.get()))
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 /// Custodian handoff only. Completed means the plan exists, not that the value has been ingested.
@@ -142,6 +225,85 @@ pub struct SecretIngestPlan {
     pub proposal: Option<ProposalId>,
 }
 
+/// What `secret.put` produced: the custodian handoff for a value the CLI streams, or a secret
+/// the custodian already created (§7.11 "generate", when its policy needs no ceremony).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum SecretPutResult {
+    /// The custodian handoff: completed means the plan exists, not that a value was ingested.
+    Handoff(SecretIngestPlan),
+    /// A generated secret, sealed in custody and published to its space.
+    Created(SecretCreated),
+}
+
+/// A secret the custodian generated at `secret.put`: only its handle and public part leave
+/// custody, and its `secret` message is sequenced in the space.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretCreated {
+    pub secret: SecretView,
+    #[schemars(with = "Via<Generation>")]
+    pub generation: Generation,
+    /// The secret's `secret` message, as sequenced in its space.
+    #[schemars(with = "Via<MessageRef>")]
+    pub message: MessageRef,
+}
+
+/// Forward a `secret` message unchanged (§7.11 S1 carry): its envelopes, sealed to the final
+/// recipients' custodian keys, and the creator-signed policy go into another space as they are.
+/// The carrier opens nothing; it needs `secret:share` where the message is.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretForwardRequest {
+    #[schemars(with = "Via<MessageRef>")]
+    pub message: MessageRef,
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    /// The thread to forward into; the space's main thread when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<ThreadId>>")]
+    pub thread: Option<ThreadId>,
+}
+
+/// The forwarded `secret` message, as sequenced in the target space.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretForwardResult {
+    #[schemars(with = "Via<MessageRef>")]
+    pub message: MessageRef,
+}
+
+/// Back up this daemon's custodian keys and the secrets it holds (§7.9 "Endpoint backups",
+/// §7.11 "Backups"): only on the user's opt-in with the custodian's exact declaration, and only
+/// sealed to the user's recovery key. No secret with a partitioned budget slice is included.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretBackupRequest {
+    /// The recovery key both parts are sealed to: an X25519 public key, 64 hexadecimal digits.
+    pub recovery_key: String,
+    /// The opt-in declaration, word for word.
+    pub declaration: String,
+}
+
+/// A custody backup: only ciphertext sealed to the recovery key, and the secrets in it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SecretBackupView {
+    #[schemars(description = "Canonical RCE artifact: CustodyBackup, sealed to the recovery key.")]
+    pub backup: Rce<rtk_proto::CustodyBackup>,
+    #[schemars(with = "Vec<Via<SecretHandleId>>")]
+    pub secrets: Vec<SecretHandleId>,
+}
+
+/// Restore a custody backup into this daemon's custodian, which must hold no secret yet (§7.9,
+/// §7.11 "Backups"). The API carries only the sealed backup; the recovery key goes from the CLI
+/// straight to the custodian through the handoff this returns.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretRestoreRequest {
+    #[schemars(description = "Canonical RCE artifact: CustodyBackup, sealed to the recovery key.")]
+    pub backup: Rce<rtk_proto::CustodyBackup>,
+}
+
 /// The canonical non-secret handle, never its envelope or value.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SecretView {
@@ -149,6 +311,10 @@ pub struct SecretView {
         description = "Canonical RCE artifact: SecretHandle. Signatures and authority are verified by the executor."
     )]
     pub handle: Rce<SecretHandle>,
+    /// For a generated key, its public part as lowercase hex: the only part of a generated
+    /// value that leaves the custodian (§7.11 "generate").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
 }
 
 /// Invoke one named adapter operation by handle; policy refuses raw cryptographic oracles.
@@ -283,8 +449,21 @@ pub struct WebhookView {
     #[schemars(with = "Via<Generation>")]
     pub generation: Generation,
     pub state: WebhookState,
+    /// Only the device that registered the transport receives the origin proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub challenge: Option<WebhookChallenge>,
+    /// Operator-approved private origin, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internal_exception: Option<String>,
     pub scope: ExternalEffectScope,
     pub stance: WebhookStance,
+}
+
+/// Serve the signed token verbatim at the HTTPS well-known URL (§17.3).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WebhookChallenge {
+    pub url: String,
+    pub token: String,
 }
 
 /// Deliberate redrive rechecks authority and burn; never an automatic retry.
@@ -337,6 +516,11 @@ pub struct BridgeAttachRequest {
     pub stance: E3Stance,
     #[schemars(with = "Option<Via<ProposalId>>")]
     pub approval: Option<ProposalId>,
+    /// For relay-sealed mail, the caller's armored OpenPGP certificate. The bridge encrypts only
+    /// to the key the caller's live mail-encryption binding names in it (PRD §4.11, §17.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = 1048576))]
+    pub relay_certificate: Option<String>,
 }
 
 /// A declared bridge attachment and its operator exposure.
@@ -364,6 +548,17 @@ pub struct BridgeLinkRequest {
     #[schemars(with = "Via<PrincipalId>")]
     pub principal: PrincipalId,
     pub platform_account: String,
+    /// Second phase: the proposal the first phase returned. Absent in the first phase, which
+    /// asks the bridge to post a one-time code to the platform account.
+    #[schemars(with = "Option<Via<ProposalId>>")]
+    pub proposal: Option<ProposalId>,
+    /// Second phase: the one-time code the platform account received.
+    pub code: Option<String>,
+    /// Second phase: the confirmation an enrolled device signed over the rendered proposal.
+    #[schemars(
+        description = "Canonical RCE artifact: Signed<CeremonyConfirmation>. Verified against the principal's enrolled devices."
+    )]
+    pub confirmation: Option<Rce<rtk_proto::Signed<rtk_proto::CeremonyConfirmation>>>,
 }
 
 /// Register the caller's own fixed-schema notices; mention/reply are explicit opt-ins.
@@ -379,6 +574,11 @@ pub struct NotifyAddRequest {
     pub cadence: DigestCadence,
     #[schemars(with = "Option<Via<SecretHandleId>>")]
     pub credential: Option<SecretHandleId>,
+    /// Where the platform delivers the caller's notices: a mailbox address, a channel or user
+    /// ID, an issue number or a phone number, in the platform's own syntax. The caller's own
+    /// choice; never taken from a message.
+    #[schemars(length(min = 1, max = 256))]
+    pub target: String,
 }
 
 /// A recipient-chosen local alias; never another principal's display name.

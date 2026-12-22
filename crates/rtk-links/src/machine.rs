@@ -390,7 +390,7 @@ pub fn prepare_with_defaults(
         if !authority.gateway_accepted {
             return Err(Error::denied());
         }
-        rtk_net::Origin::parse(&gateway.origin)?;
+        crate::urls::require_https(&rtk_net::Origin::parse(&gateway.origin)?)?;
     } else if spec.gateway.is_some() {
         return Err(Error::denied());
     }
@@ -398,7 +398,7 @@ pub fn prepare_with_defaults(
         if ticket {
             return Err(Error::denied());
         }
-        rtk_net::Origin::parse(shortener)?;
+        crate::urls::require_https(&rtk_net::Origin::parse(shortener)?)?;
     }
     let (parameter, default) = lifetime(spec.level, ticket, settings);
     let requested = spec
@@ -554,7 +554,8 @@ pub(crate) fn check_ledger(
         .entry(declaration.ledger)
         .ok_or_else(|| Error::new(Outcome::JournalUnavailable, "missing disclosure intent"))?;
     let intent = entry.intent();
-    if entry.state() != DisclosureState::Possible
+    if entry.exported_object() != Some(rtk_labels::ledger::ExportedObjectId::Link(declaration.link))
+        || entry.state() != DisclosureState::Possible
         || !entry.live(now)
         || intent.space != declaration.space
         || intent.actor != declaration.device
@@ -863,6 +864,8 @@ impl ServingGate {
 /// Computed by the serving assembler from current authenticated policy/burn projections.
 #[derive(Clone, Debug)]
 pub struct ActionFacts {
+    /// The current public key from the sequenced policy, for L0 instructions only.
+    pub admission_key: Option<rtk_crypto::X25519Public>,
     pub creator_authorized: bool,
     pub revoked_capabilities: BTreeSet<Vec<u8>>,
     pub visible: bool,

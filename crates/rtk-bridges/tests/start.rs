@@ -1,0 +1,447 @@
+#![cfg(all(feature = "email", feature = "slack", feature = "github"))]
+//! A platform user starts talking by messaging the bridge's own account (PRD §17.6 "Start talking",
+//! §6.11): the running bridge service takes the authenticated command, says what it would create
+//! before it creates anything, and asks the counterpart through the space; the counterpart's own
+//! consent decides, and its endpoint answers, joins and is joined, all through the processes'
+//! rounds and not through the helpers they call.
+#[path = "support/deployment.rs"]
+mod deployment;
+#[path = "support/enrollment.rs"]
+mod enrollment;
+#[path = "support/platform.rs"]
+mod platform;
+#[path = "../../rtk-sdk/tests/common/mod.rs"]
+mod sdk;
+#[path = "support/world.rs"]
+mod world;
+use rtk_bridges::{
+    Platform,
+    dialogue::NATIVE_OFFER,
+    inbound::{Inbound, InboundSource},
+    outbound::operation_descriptors,
+    principal,
+    registration::Registration,
+    service::{Round, Service},
+    start::{PAIRING_UNAVAILABLE, UNREACHABLE},
+    store::BridgeStore,
+};
+use rtk_proto::{ConsentAction, ConsentDecision, ConsentRule, ConsentScope, ConsentSubject};
+use rtk_types::{ConfidentialityLabel, DurationMs, Outcome, SpaceId};
+use std::sync::{Arc, Mutex};
+use world::{BOB_HANDLE, CAROL_HANDLE, NoFiles, SERIAL, Scenario, until};
+
+/// Hands over the events it is given, once.
+#[derive(Default)]
+struct Events(Mutex<Vec<rtk_bridges::ingest::VerifiedEvent>>);
+struct Connection(Arc<Events>);
+impl InboundSource for Connection {
+    type Ack = ();
+    async fn next(
+        &self,
+        _: &Registration,
+    ) -> rtk_bridges::Result<Vec<(rtk_bridges::Result<Inbound>, ())>> {
+        Ok(std::mem::take(&mut *self.0.0.lock().unwrap())
+            .into_iter()
+            .map(|event| (Ok(Inbound::Event(event)), ()))
+            .collect())
+    }
+    async fn commit(&self, _: &Registration, _: Vec<()>) -> rtk_bridges::Result<()> {
+        Ok(())
+    }
+}
+
+/// The bridge process as it runs, over an attached bridge, with a counterpart's daemon store.
+struct Journey {
+    s: Box<Scenario>,
+    service: Service<platform::FakeTransport, Connection, NoFiles>,
+    events: Arc<Events>,
+    store: BridgeStore,
+    _dir: tempfile::TempDir,
+}
+impl Journey {
+    async fn new() -> Self {
+        let s = Scenario::new().await;
+        s.adopted().await;
+        let events = Arc::new(Events::default());
+        let service = Service {
+            bridge: s.bridge.clone(),
+            source: Connection(events.clone()),
+            files: NoFiles,
+            spaces: vec![s.space],
+            pair_template: s.world.pki.template(rtk_policy::SpaceTemplate::Team),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = BridgeStore::new(
+            rtk_store::EndpointStore::open(dir.path().join("member.db")).unwrap(),
+            s.world.pki.pool.clone(),
+        );
+        Self {
+            s,
+            service,
+            events,
+            store,
+            _dir: dir,
+        }
+    }
+    /// The platform user `user` sends the bridge's account `talk <text>`; one round of the
+    /// bridge process follows.
+    async fn talks(&self, user: &str, text: &str) -> Round {
+        let event = self.s.slack_command(user, "/talk", text).await;
+        self.events.0.lock().unwrap().push(event);
+        self.service.round().await
+    }
+    /// What the bridge has told `user`, in order.
+    fn told(&self, user: &str) -> Vec<String> {
+        self.s
+            .fake
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|seen| seen.path == "/api/chat.postMessage")
+            .filter_map(|seen| serde_json::from_slice::<serde_json::Value>(&seen.body).ok())
+            .filter(|body| body["channel"] == user)
+            .map(|body| body["text"].as_str().unwrap().to_owned())
+            .collect()
+    }
+    /// A round of the counterpart's daemon: the invitations it holds, its consent's answers and
+    /// the Welcomes it was left.
+    async fn counterpart(&self, who: &sdk::Member) -> principal::PairReport {
+        let client = if who.principal == self.s.bob.principal {
+            &self.s.b
+        } else {
+            &self.s.c
+        };
+        principal::serve_pairs(
+            &who.endpoint,
+            client,
+            &self.store,
+            self.s.space,
+            self.s.member.principal,
+        )
+        .await
+        .unwrap()
+    }
+    /// Rounds of the bridge and the counterpart until the counterpart has joined a pair.
+    async fn joined(&self, who: &sdk::Member) -> SpaceId {
+        until(&who.endpoint, || async {
+            self.service.round().await;
+            self.counterpart(who).await.joined.pop()
+        })
+        .await
+    }
+}
+
+/// `member` narrows the manifest it holds by one more rule.
+async fn also(member: &sdk::Member, rule: ConsentRule) {
+    let held = member
+        .endpoint
+        .consent_manifest(member.principal)
+        .await
+        .unwrap()
+        .unwrap()
+        .statement;
+    let mut rules = held.rules.clone();
+    rules.push(rule);
+    let narrowed = rtk_proto::ConsentManifest {
+        version: held.version + 1,
+        base_version: Some(held.version),
+        rules,
+        ..held
+    };
+    member.endpoint.narrow_consent(narrowed).await.unwrap();
+}
+
+fn contact(subject: ConsentSubject, decision: ConsentDecision, pki: &sdk::Pki) -> ConsentRule {
+    ConsentRule::new(
+        subject,
+        ConsentAction::Contact,
+        decision,
+        None,
+        ConsentScope::Global,
+        Some(pki.now().saturating_add(DurationMs::from_days(29))),
+        false,
+        None,
+        None,
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_platform_user_who_messages_the_bridge_gets_a_bridged_pair_with_the_counterpart() {
+    world::on_large_stack(
+        a_platform_user_who_messages_the_bridge_gets_a_bridged_pair_with_the_counterpart_world,
+    );
+}
+async fn a_platform_user_who_messages_the_bridge_gets_a_bridged_pair_with_the_counterpart_world() {
+    let _serial = SERIAL.lock().await;
+    let j = Journey::new().await;
+    let bridge = j.s.member.principal;
+    let round = j.talks("U-dan", BOB_HANDLE).await;
+    let starts = round.attachments[0].starts.as_ref().unwrap();
+    assert_eq!((starts.handled, starts.refused.len()), (1, 0), "{starts:?}");
+    // The user is told what the bridge made, in words that never say "direct".
+    let told = j.told("U-dan");
+    assert_eq!(
+        told,
+        [format!(
+            "Bridged conversation with U-dan through {bridge} on Slack. The bridge operator and Slack read everything here."
+        )]
+    );
+    // Nothing the user typed entered the space as a message.
+    assert!(j.s.bridged_messages().await.is_empty());
+    // Bob's daemon judges the invitation by his own consent and answers it; the bridge admits
+    // him; his daemon joins.
+    let report = until(&j.s.bob.endpoint, || async {
+        let report = j.counterpart(&j.s.bob).await;
+        (!report.offered.is_empty()).then_some(report)
+    })
+    .await;
+    assert_eq!(report.offered.len(), 1);
+    let pair = j.joined(&j.s.bob).await;
+    let info = j.s.bob.endpoint.space_info(pair).await.unwrap();
+    assert!(matches!(
+        info.kind,
+        rtk_sdk::SpaceKind::BridgedPair { bridge: b, linked_principal: None, counterpart, .. }
+            if b == bridge && counterpart == j.s.bob.principal
+    ));
+    assert_eq!(info.label, ConfidentialityLabel::Sealed);
+    // A second pass finds nothing more to do, and the platform delivering the same event again
+    // changes nothing.
+    assert_eq!(j.counterpart(&j.s.bob).await, Default::default());
+    j.talks("U-dan", BOB_HANDLE).await;
+    assert_eq!(j.told("U-dan").len(), 1, "told once, nothing else created");
+    assert_eq!(j.counterpart(&j.s.bob).await, Default::default());
+}
+
+#[test]
+fn a_pairing_code_or_a_handle_that_cannot_be_reached_is_told_so_and_creates_nothing() {
+    world::on_large_stack(
+        a_pairing_code_or_a_handle_that_cannot_be_reached_is_told_so_and_creates_nothing_world,
+    );
+}
+async fn a_pairing_code_or_a_handle_that_cannot_be_reached_is_told_so_and_creates_nothing_world() {
+    let _serial = SERIAL.lock().await;
+    let j = Journey::new().await;
+    // Pairing needs a key exchange this build does not have: its exact refusal.
+    let round = j.talks("U-dan", "orbit-piano-lantern").await;
+    let starts = round.attachments[0].starts.as_ref().unwrap();
+    assert_eq!(starts.refused, [Outcome::CapabilityAbsent]);
+    assert_eq!(j.told("U-dan"), [PAIRING_UNAVAILABLE]);
+    // Someone the bridge knows by handle who is not a member of this space can be reached
+    // through it no more than a handle nobody holds: all three read the same to the user.
+    let dave =
+        j.s.world
+            .member(
+                9205,
+                rtk_proto::PrincipalKind::Human,
+                rtk_types::KeyCustody::PrincipalHeld,
+            )
+            .await;
+    let mut facts = dave.facts.clone();
+    facts.kt.push(
+        j.s.world.pki.kt_handle(
+            dave.endpoint
+                .identity()
+                .await
+                .unwrap()
+                .certificate
+                .statement,
+            "dave@test.example",
+        ),
+    );
+    j.s.member.endpoint.record_principal(facts).await.unwrap();
+    for (index, handle) in [
+        "nobody@test.example",
+        "bob@elsewhere.example",
+        "dave@test.example",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let round = j.talks("U-dan", handle).await;
+        let starts = round.attachments[0].starts.as_ref().unwrap();
+        assert_eq!(starts.refused, [Outcome::NotFound], "{handle}");
+        assert_eq!(j.told("U-dan").len(), 2 + index);
+        assert_eq!(j.told("U-dan").last().unwrap(), UNREACHABLE);
+    }
+    // No invitation reached anyone.
+    assert_eq!(j.counterpart(&j.s.bob).await, Default::default());
+    assert_eq!(j.counterpart(&j.s.carol).await, Default::default());
+}
+
+#[test]
+fn a_user_with_an_enrolled_device_is_offered_a_direct_space_and_chooses_the_platform() {
+    world::on_large_stack(
+        a_user_with_an_enrolled_device_is_offered_a_direct_space_and_chooses_the_platform_world,
+    );
+}
+async fn a_user_with_an_enrolled_device_is_offered_a_direct_space_and_chooses_the_platform_world() {
+    let _serial = SERIAL.lock().await;
+    let j = Journey::new().await;
+    world::link_bob(&j.s).await;
+    // The link code was the first thing the bridge said to him.
+    let said = j.told("U-bob").len();
+    // Bob, linked, asks to talk to Carol: nothing is created until he chooses.
+    let round = j.talks("U-bob", CAROL_HANDLE).await;
+    assert_eq!(
+        round.attachments[0].starts.as_ref().unwrap().handled,
+        1,
+        "{round:?}"
+    );
+    let told = j.told("U-bob");
+    assert_eq!(told.len(), said + 1);
+    assert!(told[said].starts_with(NATIVE_OFFER), "{}", told[said]);
+    assert_eq!(j.counterpart(&j.s.carol).await, Default::default());
+    // Keeping to the platform makes the pair that names the linked principal.
+    j.talks("U-bob", &format!("{CAROL_HANDLE} here")).await;
+    let told = j.told("U-bob");
+    assert_eq!(told.len(), said + 2);
+    assert!(told[said + 1].starts_with("Bridged conversation with U-bob"));
+    let pair = j.joined(&j.s.carol).await;
+    let info = j.s.carol.endpoint.space_info(pair).await.unwrap();
+    assert!(matches!(
+        info.kind,
+        rtk_sdk::SpaceKind::BridgedPair { linked_principal: Some(p), .. } if p == j.s.bob.principal
+    ));
+}
+
+#[test]
+fn a_counterpart_who_asks_decides_in_the_airlock_and_a_deny_reaches_the_user_as_unreachable() {
+    world::on_large_stack(
+        a_counterpart_who_asks_decides_in_the_airlock_and_a_deny_reaches_the_user_as_unreachable_world,
+    );
+}
+async fn a_counterpart_who_asks_decides_in_the_airlock_and_a_deny_reaches_the_user_as_unreachable_world()
+ {
+    let _serial = SERIAL.lock().await;
+    let j = Journey::new().await;
+    let pki = &j.s.world.pki;
+    // Carol asks about contact, from a bridge or otherwise; Bob denies contact through a bridge.
+    // A manifest only ever narrows: her allowance becomes an ask, and his gains a deny.
+    j.s.carol
+        .narrow_consent(
+            pki,
+            vec![contact(ConsentSubject::Anyone, ConsentDecision::Ask, pki)],
+            &[
+                ConsentAction::Admission,
+                ConsentAction::Dispatch,
+                ConsentAction::Wake,
+            ],
+        )
+        .await;
+    also(
+        &j.s.bob,
+        contact(ConsentSubject::ViaBridge, ConsentDecision::Deny, pki),
+    )
+    .await;
+    j.talks("U-dan", CAROL_HANDLE).await;
+    j.talks("U-eve", BOB_HANDLE).await;
+    // Bob's consent declines; the bridge tells Eve only that he cannot be reached.
+    let report = until(&j.s.bob.endpoint, || async {
+        let report = j.counterpart(&j.s.bob).await;
+        (!report.declined.is_empty()).then_some(report)
+    })
+    .await;
+    assert_eq!(report.declined.len(), 1);
+    until(&j.s.member.endpoint, || async {
+        j.service.round().await;
+        j.told("U-eve")
+            .contains(&UNREACHABLE.to_owned())
+            .then_some(())
+    })
+    .await;
+    // Carol's consent holds the invitation in her airlock; nothing is offered until she decides.
+    let held = until(&j.s.carol.endpoint, || async {
+        let report = j.counterpart(&j.s.carol).await;
+        (!report.held.is_empty()).then_some(report)
+    })
+    .await;
+    assert_eq!(held.held.len(), 1);
+    assert_eq!(j.counterpart(&j.s.carol).await, Default::default());
+    let pair = j.s.carol.endpoint.airlock().await.unwrap().remove(0).space;
+    sdk::accept_from_airlock(&j.s.carol, pair).await;
+    // Her accepted consent is sent to the bridge by her daemon's next pass, and she joins.
+    assert_eq!(j.joined(&j.s.carol).await, pair);
+}
+
+#[test]
+fn the_bridge_says_what_it_would_create_before_it_creates_anything() {
+    world::on_large_stack(says_first_world);
+}
+
+async fn says_first_world() {
+    let _serial = SERIAL.lock().await;
+    let j = Journey::new().await;
+    // The bridge stops once it has told the user and before it creates the pair.
+    rtk_env::failpoints::set("bridge.start.said", rtk_env::failpoints::Action::Error);
+    let round = j.talks("U-dan", BOB_HANDLE).await;
+    rtk_env::failpoints::remove("bridge.start.said");
+    let starts = round.attachments[0].starts.as_ref().unwrap();
+    assert_eq!(starts.deferred, Some(Outcome::JournalUnavailable));
+    assert_eq!(j.told("U-dan").len(), 1, "the user has been told");
+    assert_eq!(
+        j.counterpart(&j.s.bob).await,
+        Default::default(),
+        "and nothing has been created: no one was asked"
+    );
+    // The next round finishes the request without telling the user again.
+    j.service.round().await;
+    assert_eq!(j.told("U-dan").len(), 1);
+    let report = until(&j.s.bob.endpoint, || async {
+        let report = j.counterpart(&j.s.bob).await;
+        (!report.offered.is_empty()).then_some(report)
+    })
+    .await;
+    assert_eq!(report.offered.len(), 1);
+}
+
+#[test]
+fn only_the_counterpart_can_decline_a_pair_made_for_it() {
+    world::on_large_stack(only_the_counterpart_world);
+}
+
+async fn only_the_counterpart_world() {
+    let _serial = SERIAL.lock().await;
+    let j = Journey::new().await;
+    let bridge = j.s.member.principal;
+    j.talks("U-dan", BOB_HANDLE).await;
+    let (registration, pair, _) = until(&j.s.carol.endpoint, || async {
+        principal::pair_invitations(&j.s.bob.endpoint, j.s.space, bridge)
+            .await
+            .unwrap()
+            .pop()
+    })
+    .await;
+    // Carol, who is not the counterpart, says Bob declined.
+    rtk_bridges::dialogue::send(
+        &j.s.carol.endpoint,
+        &j.s.c,
+        j.s.space,
+        &rtk_bridges::dialogue::Dialogue::PairDeclined {
+            registration,
+            space: pair,
+        },
+    )
+    .await
+    .unwrap();
+    let round = until(&j.s.member.endpoint, || async {
+        let round = j.service.round().await;
+        (!round.attachments[0]
+            .dialogue
+            .as_ref()
+            .unwrap()
+            .refused
+            .is_empty())
+        .then_some(round)
+    })
+    .await;
+    assert_eq!(
+        round.attachments[0].dialogue.as_ref().unwrap().refused,
+        [Outcome::PolicyDenied]
+    );
+    assert!(
+        !j.told("U-dan").contains(&UNREACHABLE.to_owned()),
+        "a stranger's word does not tell the user anything"
+    );
+}

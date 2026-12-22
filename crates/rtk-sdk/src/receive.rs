@@ -989,6 +989,18 @@ pub(crate) fn take(ctx: &mut Ctx<'_>, item: Sequenced) -> Result<Taken> {
         {
             equivocation(ctx, &held.annotation, item.annotation())?;
         }
+        // The broker's acceptance of this device's own entry at a position already applied: the
+        // entry is settled now if the item applied there was not, so that nothing an earlier
+        // pass could not settle stays pending and holds up the space's later sends.
+        if let Sequenced::Accepted { id, annotation } = &item
+            && let Some(entry) = outbox::load(ctx.tx, *id)?
+            && matches!(entry.state, EntryState::Prepared { .. })
+            && message(ctx.tx, statement.space, statement.seq)?.is_some_and(|held| {
+                held.annotation.statement.header_digest == statement.header_digest
+            })
+        {
+            settle_own(ctx, entry, annotation.clone())?;
+        }
         if let Sequenced::BrokerNotice(notice) = item
             && ctx.tx.exists(
                 "native-broker-notice",
@@ -1212,7 +1224,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
         }
         Sequenced::Accepted { id, annotation } => {
             if let Some(entry) = outbox::load(ctx.tx, id)? {
-                accept_entry(ctx, entry, annotation)?;
+                settle_own(ctx, entry, annotation)?;
             }
         }
     }
@@ -1278,12 +1290,20 @@ fn follow_chain(
     crate::chain::append(ctx, annotation.statement.seq, header)
 }
 
-/// A bundle item's freshness decides how its inbox entry is held (§5.1).
+impl crate::dispatch::InboxState {
+    /// A bundle item's freshness decides how its inbox entry is held (§5.1).
+    pub fn bundle_hold(freshness: Option<&Outcome>) -> Option<Self> {
+        match freshness {
+            Some(Outcome::BundleStale) => Some(Self::HistoryOnly),
+            Some(Outcome::OfflineStale) => Some(Self::Held(Outcome::OfflineStale)),
+            _ => None,
+        }
+    }
+}
+
 fn hold_as(ctx: &Ctx<'_>, message: MessageRef, freshness: Option<&Outcome>) -> Result<()> {
-    let state = match freshness {
-        Some(Outcome::BundleStale) => crate::dispatch::InboxState::HistoryOnly,
-        Some(Outcome::OfflineStale) => crate::dispatch::InboxState::Held(Outcome::OfflineStale),
-        _ => return Ok(()),
+    let Some(state) = crate::dispatch::InboxState::bundle_hold(freshness) else {
+        return Ok(());
     };
     if let Some(mut entry) = crate::dispatch::inbox_entry(ctx.tx, message)? {
         entry.state = state;
@@ -1417,7 +1437,7 @@ fn own_delivery(
     let id = outbox::OutboxId(header.statement.idempotency_key.0);
     match outbox::load(ctx.tx, id)? {
         Some(entry) if record.state != SpaceState::Rejoining => {
-            accept_entry(ctx, entry, annotation.clone())?;
+            settle_own(ctx, entry, annotation.clone())?;
         }
         Some(_) => {}
         None if record.state != SpaceState::Rejoining => {
@@ -1453,6 +1473,91 @@ pub(crate) fn observe_generation(
             .map_err(|e| SdkError::Outcome(e.outcome()))?;
     }
     facts::put_sequencer_generation(tx, space, high.map_or(generation, |g| g.max(generation)))
+}
+
+/// Settle this device's own entry once the broker has sequenced it. A sequenced entry never
+/// goes back to the queue: when settling it is refused here, it fails with that outcome by the
+/// same rule as a refused local effect ([`refuse_own`]), instead of staying pending and holding
+/// up every later send in its space. A header that is not the entry's is not this entry's
+/// acceptance, and is still an error.
+fn settle_own(
+    ctx: &mut Ctx<'_>,
+    entry: outbox::OutboxEntry,
+    annotation: SignedAnnotation,
+) -> Result<()> {
+    let seq = annotation.verify(&ctx.inner.trust.broker)?.seq;
+    ctx.tx.raw().execute_batch("SAVEPOINT rtk_settle")?;
+    let refused = entry.clone();
+    let sequenced = annotation.clone();
+    match verdict(accept_entry(ctx, entry, annotation)) {
+        Ok(Ok(())) => {
+            ctx.tx.raw().execute_batch("RELEASE rtk_settle")?;
+            Ok(())
+        }
+        Ok(Err(outcome)) if outcome != Outcome::HeaderMismatch => {
+            ctx.tx
+                .raw()
+                .execute_batch("ROLLBACK TO rtk_settle; RELEASE rtk_settle")?;
+            let EntryState::Prepared { header, mls, .. } = refused.state.clone() else {
+                return Err(SdkError::Outcome(outcome));
+            };
+            tracing::warn!(target: "rtk_sdk", %outcome, "a sequenced entry of this device was refused here");
+            // The history keeps the position as every other member's does: a denied row, so
+            // nothing else can later be accepted there.
+            let message = sequenced.statement.message_ref();
+            let key = seq_key(message.space, message.seq);
+            if ctx.tx.get::<MessageRecord>(kind::MESSAGE, &key)?.is_none() {
+                let identity = ctx.identity()?;
+                ctx.tx.put(
+                    kind::MESSAGE,
+                    &key,
+                    &MessageRecord {
+                        annotation: sequenced,
+                        header: header.clone(),
+                        mls,
+                        sender: identity.certificate.statement.principal,
+                        sender_certificate: Some(identity.certificate.statement),
+                        status: MessageStatus::Denied(outcome.clone()),
+                        received_at: ctx.now,
+                        superseded_by: None,
+                        refused_at: None,
+                    },
+                )?;
+            }
+            refuse_own(ctx, refused, seq, &header, outcome)
+        }
+        Ok(Err(outcome)) => {
+            ctx.tx
+                .raw()
+                .execute_batch("ROLLBACK TO rtk_settle; RELEASE rtk_settle")?;
+            Err(SdkError::Outcome(outcome))
+        }
+        Err(error) => {
+            ctx.tx
+                .raw()
+                .execute_batch("ROLLBACK TO rtk_settle; RELEASE rtk_settle")?;
+            Err(error)
+        }
+    }
+}
+
+/// This device's own entry was sequenced, and its local effect is refused here as at every other
+/// member. Every member took the item, so it stays in this device's sender chain (§8.6, §9.1):
+/// the chain is appended, never stepped back, the entry fails with the refusal, and the cursor
+/// moves past it.
+fn refuse_own(
+    ctx: &mut Ctx<'_>,
+    mut entry: outbox::OutboxEntry,
+    seq: rtk_types::Seq,
+    header: &SignedHeader,
+    outcome: Outcome,
+) -> Result<()> {
+    crate::chain::append(ctx, seq, header)?;
+    entry.state = EntryState::Failed(outcome);
+    outbox::store(ctx.tx, &entry)?;
+    let mut record = space::load(ctx.tx, entry.space)?;
+    record.cursor = record.cursor.max(seq);
+    space::store(ctx.tx, &record)
 }
 
 /// Record the broker's acceptance of an outbox entry: the message joins the history, a commit
@@ -1541,13 +1646,7 @@ pub(crate) fn accept_entry(
                     false,
                 )?;
                 if let Some(outcome) = outcome {
-                    crate::chain::append(ctx, statement.seq, &header)?;
-                    entry.state = EntryState::Failed(outcome);
-                    outbox::store(ctx.tx, &entry)?;
-                    let mut record = space::load(ctx.tx, entry.space)?;
-                    record.cursor = record.cursor.max(statement.seq);
-                    space::store(ctx.tx, &record)?;
-                    return Ok(());
+                    return refuse_own(ctx, entry, statement.seq, &header, outcome);
                 }
             }
         }

@@ -9,6 +9,15 @@ use std::collections::BTreeSet;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_request_can_be_approved_with_admit_without_invite() {
+    exercise_request(SpaceTemplate::Team).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn community_requires_admit_even_when_the_approver_can_invite() {
+    exercise_request(SpaceTemplate::Community).await;
+}
+
+async fn exercise_request(template: SpaceTemplate) {
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
     let alice = Member::enroll(&pki, 9151, PrincipalKind::Human).await;
@@ -25,7 +34,7 @@ async fn a_request_can_be_approved_with_admit_without_invite() {
     c.connected(WAIT).await.unwrap();
     let space = alice
         .endpoint
-        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .create_space(pki.template(template), SpaceKind::Group)
         .await
         .unwrap();
     join(&pki, &alice, &a, &bob, space).await;
@@ -35,34 +44,52 @@ async fn a_request_can_be_approved_with_admit_without_invite() {
         .await
         .unwrap()
         .rights;
-    rights.remove(&Right::new("invite").unwrap());
-    assert!(rights.contains(&Right::new("admit").unwrap()));
-    let id = alice
-        .endpoint
-        .publish_authority(
-            space,
-            alice.principal,
-            rtk_sdk::AuthorityRules {
-                rights: Some(rights),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let seq = a.wait_accepted(id, WAIT).await.unwrap();
-    eventually(&bob.endpoint, || async {
-        bob.endpoint.space_info(space).await.unwrap().cursor >= seq
-    })
-    .await;
-    assert_eq!(
-        alice
+    let owner_rights = rights.clone();
+    let publish = |rights| async {
+        let id = alice
             .endpoint
-            .invite(space, carol.principal)
+            .publish_authority(
+                space,
+                alice.principal,
+                rtk_sdk::AuthorityRules {
+                    rights: Some(rights),
+                    ..Default::default()
+                },
+            )
             .await
-            .unwrap_err()
-            .outcome(),
-        rtk_types::Outcome::PolicyDenied
-    );
+            .unwrap();
+        let seq = a.wait_accepted(id, WAIT).await.unwrap();
+        eventually(&bob.endpoint, || async {
+            bob.endpoint.space_info(space).await.unwrap().cursor >= seq
+        })
+        .await;
+    };
+    if template == SpaceTemplate::Community {
+        assert!(
+            bob.endpoint
+                .authority_view(space, bob.principal)
+                .await
+                .unwrap()
+                .rights
+                .contains(&Right::new("report").unwrap())
+        );
+        assert!(rights.remove(&Right::new("admit").unwrap()));
+        assert!(rights.contains(&Right::new("invite").unwrap()));
+        publish(rights).await;
+    } else {
+        assert!(rights.remove(&Right::new("invite").unwrap()));
+        assert!(rights.contains(&Right::new("admit").unwrap()));
+        publish(rights).await;
+        assert_eq!(
+            alice
+                .endpoint
+                .invite(space, carol.principal)
+                .await
+                .unwrap_err()
+                .outcome(),
+            rtk_types::Outcome::PolicyDenied
+        );
+    }
     let id = alice
         .endpoint
         .publish_admission_receiver(space)
@@ -83,6 +110,28 @@ async fn a_request_can_be_approved_with_admit_without_invite() {
         .await
         .unwrap();
     alice.endpoint.receive_join_request(bytes).await.unwrap();
+    if template == SpaceTemplate::Community {
+        assert_eq!(
+            alice
+                .endpoint
+                .queue_join_decision(request, true)
+                .await
+                .unwrap_err()
+                .outcome(),
+            rtk_types::Outcome::PolicyDenied
+        );
+        assert_eq!(
+            alice
+                .endpoint
+                .approve_join_request(request)
+                .await
+                .err()
+                .unwrap()
+                .outcome(),
+            rtk_types::Outcome::PolicyDenied
+        );
+        publish(owner_rights).await;
+    }
     let rtk_sdk::JoinHandoff::Invitation(invitation) =
         alice.endpoint.approve_join_request(request).await.unwrap()
     else {
@@ -112,6 +161,15 @@ async fn a_request_can_be_approved_with_admit_without_invite() {
             .members
             .contains(&carol.principal)
     );
+    eventually(&bob.endpoint, || async {
+        bob.endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .members
+            .contains(&carol.principal)
+    })
+    .await;
     a.close().await;
     b.close().await;
     c.close().await;

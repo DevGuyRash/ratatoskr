@@ -201,7 +201,8 @@ impl Endpoint {
         .await
     }
 
-    /// Mint a holder-bound Biscuit grant after checking the issuer's grant right and scope.
+    /// Local issuance for a space without a native broker. Published spaces use
+    /// [crate::BrokerClient::issue_grant] so the current sequencer can fence the operation.
     #[allow(clippy::too_many_arguments)]
     pub async fn issue_grant(
         &self,
@@ -213,10 +214,42 @@ impl Endpoint {
         thread: Option<rtk_types::ThreadId>,
         request: Option<rtk_types::RequestId>,
     ) -> Result<CapabilityRef> {
+        self.mint_grant(
+            space, principal, holder, rights, expiry, thread, request, None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn mint_grant(
+        &self,
+        space: SpaceId,
+        principal: PrincipalId,
+        holder: VerifyingKey,
+        rights: BTreeSet<Right>,
+        expiry: Timestamp,
+        thread: Option<rtk_types::ThreadId>,
+        request: Option<rtk_types::RequestId>,
+        fence: Option<(rtk_types::Seq, Generation, u64)>,
+    ) -> Result<CapabilityRef> {
         self.run(move |ctx| {
             let record = space::load(ctx.tx, space)?;
             let issuer = ctx.principal()?;
             require_right(&record, issuer, "grant:issue")?;
+            space::require_sendable(&record)?;
+            match fence {
+                Some((applied, policy, membership))
+                    if record.cursor < applied
+                        || record.policy.generation != policy
+                        || record.membership_generation != membership =>
+                {
+                    return Err(Outcome::PolicyInputStale.into());
+                }
+                None if space::broker_generation(ctx.tx, space)?.is_some() => {
+                    return Err(Outcome::Fenced.into());
+                }
+                _ => {}
+            }
             if expiry <= ctx.now
                 || expiry.saturating_since(ctx.now) > rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME
             {
@@ -955,4 +988,55 @@ pub(crate) fn derivative_narrowing_gate(
         }
     }
     Ok(())
+}
+
+impl crate::BrokerClient {
+    /// Fence issuance against the current sequencer, then recheck the issuer's
+    /// rights and authority generations in the transaction that records the grant (§12.1, §18.4).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn issue_grant(
+        &self,
+        space: SpaceId,
+        principal: PrincipalId,
+        holder: VerifyingKey,
+        rights: BTreeSet<Right>,
+        expiry: Timestamp,
+        thread: Option<rtk_types::ThreadId>,
+        request: Option<rtk_types::RequestId>,
+    ) -> Result<CapabilityRef> {
+        let (applied, policy, membership) = self
+            .endpoint
+            .run(move |ctx| {
+                let record = space::load(ctx.tx, space)?;
+                require_right(&record, ctx.principal()?, "grant:issue")?;
+                space::require_sendable(&record)?;
+                Ok((
+                    record.cursor,
+                    record.policy.generation,
+                    record.membership_generation,
+                ))
+            })
+            .await?;
+        let ack: rtk_broker::wire::Accepted = self
+            .request(
+                &rtk_broker::wire::GrantFence { space, applied },
+                std::time::Duration::from_secs(10),
+            )
+            .await?;
+        if ack.seq != Some(applied) {
+            return Err(Outcome::Fenced.into());
+        }
+        self.endpoint
+            .mint_grant(
+                space,
+                principal,
+                holder,
+                rights,
+                expiry,
+                thread,
+                request,
+                Some((applied, policy, membership)),
+            )
+            .await
+    }
 }

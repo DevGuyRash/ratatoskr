@@ -17,6 +17,7 @@ pub mod gateway;
 pub mod linkbox;
 pub mod locator;
 pub mod machine;
+pub mod notify;
 pub mod pages;
 pub mod paste;
 pub mod serving;

@@ -138,7 +138,18 @@ impl ProxyConnection {
     pub async fn authorize(&self, call: UseCall) -> Result<UseAnswer> {
         let mut stream = self.stream.lock().await;
         write(&mut stream, &Decision::Permit(Box::new(call))).await?;
-        read(&mut stream).await
+        // A lost or unreadable reply after sending the permit cannot prove
+        // whether the custodian performed the use.
+        read(&mut stream).await.map_err(|error| match error {
+            Error::Refused {
+                outcome: Outcome::TimedOut,
+                ..
+            } => error,
+            _ => Error::refused(
+                Outcome::OutcomeUnknown { reason: None },
+                "proxy use completion",
+            ),
+        })
     }
     /// A sequenced use's reserve preflight for the pending request, whose content only the
     /// custodian's session holds: `None` when this use's winner is already held in custody.
@@ -290,16 +301,26 @@ impl ProxyServer {
                             .send(Err(rtk_custodian::Error::from(outcome)));
                     }
                     Ok(call) => {
-                        let _ = pending.authorize.send(Ok(ProxyPermit::Credential(call)));
-                        let answer = tokio::time::timeout(WAIT, pending.completed)
-                            .await
-                            .map_err(|_| Error::refused(Outcome::TimedOut, "proxy use completion"))?
-                            .map_err(|_| {
-                                Error::refused(
-                                    Outcome::OutcomeUnknown { reason: None },
-                                    "proxy use completion",
-                                )
-                            })?;
+                        let refused = |outcome| UseAnswer {
+                            result: rtk_proto::UseResult::Refused(outcome),
+                            ledger: None,
+                            reserve: None,
+                            before_call: false,
+                        };
+                        let answer = if pending
+                            .authorize
+                            .send(Ok(ProxyPermit::Credential(call)))
+                            .is_err()
+                        {
+                            // The tool went away before the handler received permission.
+                            refused(Outcome::TargetUnavailable)
+                        } else {
+                            match tokio::time::timeout(WAIT, pending.completed).await {
+                                Ok(Ok(answer)) => answer,
+                                Ok(Err(_)) => refused(Outcome::OutcomeUnknown { reason: None }),
+                                Err(_) => refused(Outcome::TimedOut),
+                            }
+                        };
                         write(&mut stream, &answer).await?;
                     }
                 }

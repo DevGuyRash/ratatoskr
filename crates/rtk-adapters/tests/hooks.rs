@@ -184,6 +184,42 @@ fn a_restricted_or_asynchronous_inbox_hook_is_a_conflict() {
 }
 
 #[test]
+fn explicit_match_all_groups_are_preserved_on_install_and_emptied_on_removal() {
+    for codex in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let install = || {
+            if codex {
+                install_codex_hooks(home.path())
+            } else {
+                install_claude_hooks(home.path())
+            }
+        };
+        let path = install().unwrap().path;
+        let mut settings = read(&path);
+        for (event, matcher) in [("SessionStart", "*"), ("UserPromptSubmit", "")] {
+            settings["hooks"][event][0]["matcher"] = json!(matcher);
+        }
+        let original = serde_json::to_vec(&settings).unwrap();
+        fs::write(&path, &original).unwrap();
+        assert!(!install().unwrap().changed);
+        assert_eq!(fs::read(&path).unwrap(), original);
+        let removed = if codex {
+            uninstall_codex_hooks(home.path())
+        } else {
+            uninstall_claude_hooks(home.path())
+        };
+        assert!(removed.unwrap().changed);
+        assert_eq!(
+            read(&path),
+            json!({"hooks":{
+                "SessionStart":[{"matcher":"*", "hooks":[]}],
+                "UserPromptSubmit":[{"matcher":"", "hooks":[]}]
+            }})
+        );
+    }
+}
+
+#[test]
 fn removal_only_owns_the_handlers_this_build_installs() {
     let home = tempfile::tempdir().unwrap();
     for codex in [false, true] {

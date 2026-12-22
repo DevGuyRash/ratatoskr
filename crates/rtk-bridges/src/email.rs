@@ -5,6 +5,8 @@ use rtk_types::Outcome;
 
 pub use crate::registration::{RELAY_LABEL, UNPROTECTED_FIELDS};
 pub const OUTER_SUBJECT: &str = "Encrypted message";
+/// The subject of a mirrored message's mail.
+pub const MIRROR_SUBJECT: &str = "Ratatoskr message";
 pub const UNAUTHENTICATED_SENDER: &str = "unauthenticated";
 pub const EVIDENCE: rtk_types::EvidenceStatus = rtk_types::EvidenceStatus::Unreviewed;
 
@@ -165,6 +167,69 @@ impl BoundEncryptionKey {
     }
 }
 #[cfg(feature = "openpgp")]
+impl BoundEncryptionKey {
+    /// The encryption subkey of the certificate a live mail-encryption binding names (PRD §4.11,
+    /// §17.6). The binding names the certificate's signing key with its primary, so the
+    /// certificate is the bound one only when one of its keys, with its primary, is that key; the
+    /// certificate's own verified binding signatures then tie the encryption subkey to it. Where
+    /// the certificate came from therefore does not matter, and nothing outside it is trusted.
+    /// The encryption subkey is the one the certificate currently binds for encryption at `now`
+    /// (never a revoked or expired one), valid until the earlier of its own expiry and the
+    /// binding's.
+    pub fn from_binding(
+        armored: &str,
+        binding: &rtk_sdk::MailEncryptionBinding,
+        now: rtk_types::Timestamp,
+    ) -> Result<Self> {
+        use pgp::{
+            composed::{Deserializable, SignedPublicKey},
+            types::KeyDetails,
+        };
+        if armored.len() > 1024 * 1024 {
+            return Err(Outcome::Malformed.into());
+        }
+        let valid_until = binding.expires_at.ok_or(Error(Outcome::PolicyDenied))?;
+        let (cert, _) = SignedPublicKey::from_string(armored).map_err(malformed)?;
+        cert.verify_bindings()
+            .map_err(|_| Error(Outcome::SignatureInvalid))?;
+        let primary = cert.primary_key.fingerprint().as_bytes().to_vec();
+        let named = |fingerprint: &[u8]| {
+            rtk_proto::KeyMaterial::OpenPgp {
+                fingerprint: fingerprint.to_vec(),
+                primary: primary.clone(),
+            }
+            .id()
+            .is_ok_and(|id| id.0.as_slice() == binding.fingerprint.as_slice())
+        };
+        if !named(&primary)
+            && !cert
+                .public_subkeys
+                .iter()
+                .any(|sub| named(sub.key.fingerprint().as_bytes()))
+        {
+            return Err(Outcome::SignatureInvalid.into());
+        }
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_millis(now.as_millis());
+        let (encryption, expires) = rtk_crypto::OpenPgpCert::from_armored(armored)
+            .map_err(crate::error::mapped)?
+            .encryption_subkey(at)
+            .map_err(|_| Error(Outcome::PolicyDenied))?;
+        let valid_until = match expires {
+            Some(expires) => {
+                let millis = expires
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(malformed)?
+                    .as_millis();
+                valid_until.min(rtk_types::Timestamp::from_millis(
+                    u64::try_from(millis).map_err(malformed)?,
+                ))
+            }
+            None => valid_until,
+        };
+        Self::parse(armored, &encryption, binding.principal, valid_until)
+    }
+}
+#[cfg(feature = "openpgp")]
 pub struct ProtectedMail {
     bytes: Vec<u8>,
     thread: MailThread,
@@ -193,6 +258,56 @@ impl ProtectedMail {
     }
 }
 #[cfg(feature = "openpgp")]
+fn encoded_subject(mut text: &str) -> String {
+    // Fold between RFC 2047 encoded words. Each word contains whole UTF-8 characters.
+    let mut header = String::new();
+    while !text.is_empty() {
+        let at = text.floor_char_boundary(39);
+        if !header.is_empty() {
+            header.push_str("\r\n ");
+        }
+        header.push_str("=?UTF-8?B?");
+        header.push_str(&data_encoding::BASE64.encode(&text.as_bytes()[..at]));
+        header.push_str("?=");
+        text = &text[at..];
+    }
+    header
+}
+
+fn mime_parts(
+    message: &mut String,
+    boundary: &str,
+    text: &str,
+    files: &[crate::outbound::File],
+    max_file: usize,
+) -> Result<()> {
+    if text.len() > 32 * 1024 || files.len() > 16 {
+        return Err(Outcome::Malformed.into());
+    }
+    message.push_str(&format!("--{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n"));
+    let encode = |out: &mut String, body: &[u8]| {
+        if body.is_empty() {
+            out.push_str("\r\n");
+        } else {
+            out.push_str(&data_encoding::BASE64_MIME.encode(body));
+        }
+    };
+    encode(message, text.as_bytes());
+    for file in files {
+        if file.name.len() > 255
+            || file.name.chars().any(char::is_control)
+            || file.bytes.len() > max_file
+        {
+            return Err(Outcome::Malformed.into());
+        }
+        message.push_str(&format!("--{boundary}\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename*=UTF-8''{}\r\nContent-Transfer-Encoding: base64\r\n\r\n",filename_parameter(&file.name)));
+        encode(message, &file.bytes);
+    }
+    message.push_str(&format!("--{boundary}--\r\n"));
+    Ok(())
+}
+
+#[cfg(feature = "openpgp")]
 #[allow(clippy::too_many_arguments)]
 pub fn protect(
     from: &str,
@@ -211,42 +326,18 @@ pub fn protect(
     if now >= key.valid_until {
         return Err(Outcome::PolicyInputStale.into());
     }
-    if date.len() > 78
+    if date.is_empty()
+        || !date.is_ascii()
+        || date.len() > 78
         || date.chars().any(char::is_control)
         || subject.len() > 998
         || subject.chars().any(char::is_control)
-        || files.len() > 16
-        || text.len() > 32 * 1024
     {
         return Err(Outcome::Malformed.into());
     }
     let mut nonce = [0; 16];
     rng.fill_bytes(&mut nonce);
     let boundary = data_encoding::HEXLOWER.encode(&nonce);
-    let mut inner = zeroize::Zeroizing::new(format!(
-        "From: {from}\r\nTo: {to}\r\nDate: {date}\r\nSubject: =?UTF-8?B?{}?=\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; protected-headers=\"v1\"; boundary=\"{boundary}\"\r\n\r\n--{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",
-        data_encoding::BASE64.encode(subject.as_bytes()),
-        data_encoding::BASE64.encode(text.as_bytes())
-    ));
-    for file in files {
-        if file.name.len() > 255
-            || file.name.chars().any(char::is_control)
-            || file.bytes.len() > 16 * 1024 * 1024
-        {
-            return Err(Outcome::Malformed.into());
-        }
-        inner.push_str(&format!("--{boundary}\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename*=UTF-8''{}\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",filename_parameter(&file.name),data_encoding::BASE64.encode(&file.bytes)));
-    }
-    inner.push_str(&format!("--{boundary}--\r\n"));
-    let mut rng = rng;
-    let mut builder = pgp::composed::MessageBuilder::from_bytes("", inner.as_bytes().to_vec())
-        .seipd_v1(&mut rng, pgp::crypto::sym::SymmetricKeyAlgorithm::AES256);
-    builder
-        .encrypt_to_key(&mut rng, &key.key)
-        .map_err(malformed)?;
-    let encrypted = builder
-        .to_armored_string(&mut rng, Default::default())
-        .map_err(malformed)?;
     rng.fill_bytes(&mut nonce);
     let id = data_encoding::HEXLOWER.encode(&nonce);
     let ancestors = parent
@@ -261,24 +352,57 @@ pub fn protect(
     if ancestors.len() > 32 {
         return Err(Outcome::Malformed.into());
     }
-    let threading = parent
-        .map(|p| {
-            format!(
-                "In-Reply-To: <{}@ratatoskr.invalid>\r\nReferences: {}\r\n",
-                p.id,
-                ancestors
-                    .iter()
-                    .map(|id| format!("<{id}@ratatoskr.invalid>"))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            )
-        })
-        .unwrap_or_default();
+    // RFC 9788 §5.2.1: render non-structural fields once, recording every
+    // visible value in the encrypted payload, including the obscured subject.
+    let mut fields = vec![
+        ("From", from.to_owned()),
+        ("To", to.to_owned()),
+        ("Date", date.to_owned()),
+        ("Subject", OUTER_SUBJECT.to_owned()),
+        ("Message-ID", format!("<{id}@ratatoskr.invalid>")),
+    ];
+    if let Some(parent) = parent {
+        fields.push(("In-Reply-To", format!("<{}@ratatoskr.invalid>", parent.id)));
+        fields.push((
+            "References",
+            ancestors
+                .iter()
+                .map(|id| format!("<{id}@ratatoskr.invalid>"))
+                .collect::<Vec<_>>()
+                .join("\r\n "),
+        ));
+    }
+    let mut public = String::new();
+    let mut inner = zeroize::Zeroizing::new(String::new());
+    for (name, value) in &fields {
+        public.push_str(&format!("{name}: {value}\r\n"));
+        let actual = if *name == "Subject" {
+            encoded_subject(subject)
+        } else {
+            value.clone()
+        };
+        inner.push_str(&format!(
+            "{name}: {actual}\r\nHP-Outer: {name}: {value}\r\n"
+        ));
+    }
+    inner.push_str(&format!(
+        "Content-Type: multipart/mixed; hp=\"cipher\"; boundary=\"{boundary}\"\r\n\r\n"
+    ));
+    mime_parts(&mut inner, &boundary, text, files, 16 * 1024 * 1024)?;
+    let mut rng = rng;
+    let mut builder = pgp::composed::MessageBuilder::from_bytes("", inner.as_bytes().to_vec())
+        .seipd_v1(&mut rng, pgp::crypto::sym::SymmetricKeyAlgorithm::AES256);
+    builder
+        .encrypt_to_key(&mut rng, &key.key)
+        .map_err(malformed)?;
+    let encrypted = builder
+        .to_armored_string(&mut rng, Default::default())
+        .map_err(malformed)?;
     rng.fill_bytes(&mut nonce);
     let outer = data_encoding::HEXLOWER.encode(&nonce);
     // PGP/MIME's control part carries only its version; the sole content-bearing part is encrypted.
     let wire = format!(
-        "From: {from}\r\nTo: {to}\r\nDate: {date}\r\nSubject: {OUTER_SUBJECT}\r\nMessage-ID: <{id}@ratatoskr.invalid>\r\n{threading}MIME-Version: 1.0\r\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"{outer}\"\r\n\r\n--{outer}\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--{outer}\r\nContent-Type: application/octet-stream\r\n\r\n{encrypted}\r\n--{outer}--\r\n"
+        "{public}MIME-Version: 1.0\r\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"{outer}\"\r\n\r\n--{outer}\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--{outer}\r\nContent-Type: application/octet-stream\r\n\r\n{encrypted}\r\n--{outer}--\r\n"
     );
     Ok(ProtectedMail {
         bytes: wire.into_bytes(),
@@ -297,22 +421,15 @@ pub fn mirror_mail(
     address(to)?;
     let boundary = "ratatoskr-mirror-part";
     let mut message = format!(
-        "From: {from}\r\nTo: {to}\r\nSubject: Ratatoskr message\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n--{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",
-        data_encoding::BASE64.encode(text.as_bytes())
+        "From: {from}\r\nTo: {to}\r\nSubject: {MIRROR_SUBJECT}\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n"
     );
-    if text.len() > 32768 || files.len() > 16 {
-        return Err(Outcome::Malformed.into());
-    }
-    for file in files {
-        if file.name.len() > 255
-            || file.name.chars().any(char::is_control)
-            || file.bytes.len() > rtk_custodian::adapter::platform::MAX_FILE
-        {
-            return Err(Outcome::Malformed.into());
-        }
-        message.push_str(&format!("--{boundary}\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename*=UTF-8''{}\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",filename_parameter(&file.name),data_encoding::BASE64.encode(&file.bytes)));
-    }
-    message.push_str(&format!("--{boundary}--\r\n"));
+    mime_parts(
+        &mut message,
+        boundary,
+        text,
+        files,
+        rtk_custodian::adapter::platform::MAX_FILE,
+    )?;
     Ok(message.into_bytes())
 }
 
@@ -456,4 +573,48 @@ fn collect_mail(
         result.text.push_str(&text);
     }
     Ok(())
+}
+
+/// `now` as an RFC 5322 date in UTC, as a mail's `Date` header carries it.
+#[cfg(feature = "openpgp")]
+pub(crate) fn date(now: rtk_types::Timestamp) -> String {
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let seconds = now.as_millis() / 1000;
+    let days = seconds / 86_400;
+    let (hour, minute, second) = (seconds / 3600 % 24, seconds / 60 % 60, seconds % 60);
+    // Civil date from days since 1970-01-01 (H. Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    format!(
+        "{}, {day} {} {year} {hour:02}:{minute:02}:{second:02} +0000",
+        DAYS[usize::try_from(days % 7).unwrap_or(0)],
+        MONTHS[usize::try_from(month - 1).unwrap_or(0)],
+    )
+}
+
+#[cfg(all(test, feature = "openpgp"))]
+mod date_tests {
+    #[test]
+    fn dates_are_rfc_5322_in_utc() {
+        let at = rtk_types::Timestamp::from_millis;
+        assert_eq!(super::date(at(1_000)), "Thu, 1 Jan 1970 00:00:01 +0000");
+        assert_eq!(
+            super::date(at(1_709_164_800_000)),
+            "Thu, 29 Feb 2024 00:00:00 +0000"
+        );
+        assert_eq!(
+            super::date(at(1_798_761_599_000)),
+            "Thu, 31 Dec 2026 23:59:59 +0000"
+        );
+    }
 }

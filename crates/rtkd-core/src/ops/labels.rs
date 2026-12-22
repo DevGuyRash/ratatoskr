@@ -1,6 +1,6 @@
 //! Thin local API assembly for PRD §3.5, §7.5, and §7.10; the SDK owns every decision.
 use super::*;
-pub async fn dispatch(
+pub(super) async fn dispatch(
     operation: OperationId,
     request: Request,
     context: Arc<DispatchContext>,

@@ -91,6 +91,8 @@ pub struct DelegateRequestInfo {
     pub thread: ThreadId,
     pub deadline: rtk_types::Timestamp,
     pub claim: Option<(Generation, rtk_types::Timestamp)>,
+    /// Current deadline after all observed renewals.
+    pub claim_expires_at: Option<rtk_types::Timestamp>,
     pub result: Option<(rtk_proto::ResultStatus, MessageRef)>,
 }
 impl Endpoint {
@@ -170,6 +172,7 @@ impl DelegatedEndpoint {
                     thread: held.header.statement.thread,
                     deadline: held.deadline,
                     claim: held.claim.map(|c| (c.generation, c.at)),
+                    claim_expires_at: held.claim.map(|c| c.expires()),
                     result: held.result,
                 })
             })
@@ -208,6 +211,19 @@ impl DelegatedEndpoint {
         request: RequestId,
         generation: Generation,
     ) -> Result<OutboxId> {
+        self.claim_for(space, thread, request, generation, crate::CLAIM_LEASE)
+            .await
+    }
+
+    /// Delegate the same lease the gateway was asked to claim.
+    pub async fn claim_for(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        request: RequestId,
+        generation: Generation,
+        lease: rtk_types::DurationMs,
+    ) -> Result<OutboxId> {
         self.authorize(OperationRequest {
             space: Some(space),
             thread: Some(thread),
@@ -224,7 +240,7 @@ impl DelegatedEndpoint {
             })
             .await?;
         self.endpoint
-            .claim(space, thread, request, generation)
+            .claim_for(space, thread, request, generation, lease)
             .await
     }
     pub async fn result(
@@ -324,7 +340,7 @@ fn operation(compose: &Compose) -> Result<OperationRequest> {
             if compose
                 .state_change
                 .as_ref()
-                .is_some_and(|(change, _)| *change == rtk_proto::StateChange::Claim) =>
+                .is_some_and(|(change, _)| change.is_claim()) =>
         {
             "claim"
         }
@@ -397,7 +413,7 @@ pub(crate) fn before(ctx: &Ctx<'_>, compose: &Compose) -> Result<Option<OutboxId
     if compose
         .state_change
         .as_ref()
-        .is_some_and(|(change, _)| *change == rtk_proto::StateChange::Claim)
+        .is_some_and(|(change, _)| change.is_claim())
     {
         let request = compose
             .request
@@ -466,24 +482,13 @@ pub(crate) fn record(
         // removes its private proof without changing authority. The sealed transport form
         // has a different registry hash, so recipients cannot use it as HTTPS identity.
         // Authority decisions here and at receipt remain owned by rtk-policy.
-        let bytes = zeroize::Zeroizing::new(delegate.token.to_bytes());
         let root = crate::space::load(ctx.tx, compose.space)?
             .policy
             .capability_root;
-        let key = biscuit_auth::PublicKey::from_bytes(
-            root.as_bytes(),
-            biscuit_auth::builder::Algorithm::Ed25519,
-        )
-        .map_err(|_| SdkError::from(Outcome::PolicyDenied))?;
-        let biscuit = biscuit_auth::Biscuit::from(&bytes, key)
+        let sealed = delegate
+            .token
+            .sealed_bytes(root)
             .map_err(|_| SdkError::from(Outcome::PolicyDenied))?;
-        let sealed = biscuit
-            .seal()
-            .and_then(|b| b.to_vec())
-            .map_err(|_| SdkError::from(Outcome::PolicyDenied))?;
-        if sealed.as_slice() == bytes.as_slice() {
-            return Err(Outcome::PolicyDenied.into());
-        }
         CapabilityRef(sealed)
     } else {
         delegate.capability()
@@ -491,7 +496,7 @@ pub(crate) fn record(
     if compose
         .state_change
         .as_ref()
-        .is_some_and(|(change, _)| *change == rtk_proto::StateChange::Claim)
+        .is_some_and(|(change, _)| change.is_claim())
     {
         let request = compose
             .request
@@ -640,7 +645,9 @@ pub(crate) fn check_received(
         Payload::Text(_) => "send",
         Payload::Request(request) => &request.op,
         Payload::Progress(_)
-            if header.claimed_state_change == Some(rtk_proto::StateChange::Claim) =>
+            if header
+                .claimed_state_change
+                .is_some_and(rtk_proto::StateChange::is_claim) =>
         {
             "claim"
         }

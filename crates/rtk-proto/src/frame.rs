@@ -133,6 +133,10 @@ pub mod ops {
     pub const SEND_ACCEPTED: &str = "send.accepted";
     /// [`Deliver`](crate::Deliver).
     pub const DELIVER: &str = "deliver";
+    /// A signed broker notice in the member delivery stream (§17.3).
+    pub const NOTICE: &str = "space.notice";
+    /// An HPKE-protected Welcome in the member delivery stream (§17.3).
+    pub const WELCOME: &str = "space.welcome";
     /// [`Receipts`](crate::Receipts).
     pub const RECEIPTS: &str = "receipts";
     /// [`Denial`](crate::Denial).

@@ -28,10 +28,10 @@ fn runtime() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn c_abi_bootstraps_a_standalone_endpoint_from_a_state_directory() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = rtk_testkit::private_tempdir().unwrap();
     let path = dir.path().to_str().unwrap().as_bytes().to_vec();
     // SAFETY: `path` is initialized, immutable and live for the synchronous call.
     let configuration = success(unsafe { rtk_endpoint_open(path.as_ptr(), path.len()) });
@@ -73,7 +73,7 @@ fn c_abi_bootstraps_a_standalone_endpoint_from_a_state_directory() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn c_abi_refuses_invalid_wss_provisioning() {
     let ca = rtk_testkit::TestCa::new();
@@ -492,7 +492,7 @@ fn concurrent_client_calls_report_overloaded_while_one_operation_is_admitted() {
 #[test]
 fn fresh_device_enrolls_through_handles_and_reopens_its_real_sqlite_store() {
     let pki = common::system_pki();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = rtk_testkit::private_tempdir().unwrap();
     let path = dir.path().join("endpoint.db");
     let keys = Arc::new(MemoryKeyStore::new());
     let config = prepare(

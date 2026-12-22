@@ -69,22 +69,22 @@ pub enum RoleState {
     Stopped,
 }
 
-#[cfg(unix)]
-pub(crate) use unix::token_from_entropy;
-#[cfg(unix)]
-pub use unix::{
+#[cfg(any(unix, windows))]
+pub(crate) use local::token_from_entropy;
+#[cfg(any(unix, windows))]
+pub use local::{
     ChildBootstrap, RoleContext, RoleHandle, Supervisor, read_child_bootstrap, run_child,
 };
 
-#[cfg(unix)]
-mod unix {
+#[cfg(any(unix, windows))]
+mod local {
     use super::*;
     use crate::{Error, Result};
     use rand_core::{CryptoRng, RngCore};
     use rtk_env::Clock;
     use rtk_ipc::{
-        AuthenticatedUnixStream, ClientToken, PeerAuthorization, PeerRequired, TokenRegistry,
-        UnixIpcListener,
+        AuthenticatedStream, ClientToken, IpcListener, PeerAuthorization, PeerRequired,
+        TokenRegistry,
     };
     use serde::{Deserialize, Serialize};
     use std::sync::Arc;
@@ -214,7 +214,7 @@ mod unix {
         pub role: ProcessRole,
         /// Application traffic has its own authenticated stream so the lifetime monitor can keep
         /// recv pending while a role body waits for work or performs an operation.
-        pub channel: AuthenticatedUnixStream,
+        pub channel: AuthenticatedStream,
         /// This incarnation's private supervisor registry, usable by rtk-wasm's host loop. Never
         /// replace it with an agent-facing registry or expose it to guest code.
         pub tokens: TokenRegistry,
@@ -250,7 +250,7 @@ mod unix {
             id: token.id(),
         };
         let connect = || {
-            rtk_ipc::connect_unix_with_server_uid(
+            rtk_ipc::connect_with_server_uid(
                 &bootstrap.metadata.socket,
                 &token,
                 bootstrap.metadata.supervisor_uid,
@@ -297,7 +297,7 @@ mod unix {
 
     struct Call {
         payload: Zeroizing<Vec<u8>>,
-        reply: oneshot::Sender<Result<Vec<u8>>>,
+        reply: oneshot::Sender<Result<Zeroizing<Vec<u8>>>>,
     }
     #[derive(Clone)]
     pub struct RoleHandle {
@@ -377,7 +377,16 @@ mod unix {
         /// A lost reply after admission is `outcome-unknown`; requests are never resent on restart.
         pub async fn call(&self, payload: Vec<u8>) -> Result<Vec<u8>> {
             // A call frame can carry a credential seed; it is zeroized on every path.
-            let payload = Zeroizing::new(payload);
+            let mut reply = self.call_private(Zeroizing::new(payload)).await?;
+            Ok(std::mem::take(&mut *reply))
+        }
+        /// [`Self::call`] for frames that carry secrets in either direction: the request and the
+        /// reply stay in zeroizing allocations from the caller to the role and back. The kernel's
+        /// socket buffers between the two processes are not this code's to wipe.
+        pub async fn call_private(
+            &self,
+            payload: Zeroizing<Vec<u8>>,
+        ) -> Result<Zeroizing<Vec<u8>>> {
             self.check()?;
             if payload.len() > rtk_ipc::MAX_FRAME_SIZE {
                 return Err(Error::malformed("role frame size"));
@@ -423,7 +432,7 @@ mod unix {
             clock: Arc<dyn Clock>,
             state_directory: Option<PathBuf>,
         ) -> Result<Self> {
-            if !cfg!(any(target_os = "linux", target_os = "macos")) {
+            if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
                 return Err(Error::absent("authenticated role IPC construction"));
             }
             if !plan.executable.is_absolute()
@@ -450,9 +459,18 @@ mod unix {
                 return Err(Error::malformed("duplicate or recursive child role"));
             }
             let cancel = CancellationToken::new();
-            let mut handles = BTreeMap::new();
+            let mut handles: BTreeMap<ProcessRole, (bool, RoleHandle)> = BTreeMap::new();
             let mut tasks = JoinSet::new();
-            for spec in plan.children {
+            let mut children = plan.children;
+            children.sort_by_key(|spec| spec.role == ProcessRole::Broker);
+            for spec in children {
+                let authority = if spec.role == ProcessRole::Broker && state_directory.is_some() {
+                    handles
+                        .get(&ProcessRole::Authority)
+                        .map(|(_, role)| role.clone())
+                } else {
+                    None
+                };
                 let (enabled, desired) = watch::channel(true);
                 let (publish, state) = watch::channel(RoleState::Starting);
                 let (calls, receiver) = mpsc::channel(8);
@@ -480,6 +498,7 @@ mod unix {
                     receiver,
                     state_directory.clone(),
                     desired,
+                    authority,
                 ));
             }
             Ok(Self {
@@ -522,9 +541,10 @@ mod unix {
         }
     }
 
-    struct OwnedChild(Child, Option<i32>);
+    struct OwnedChild(Child, #[cfg(unix)] Option<i32>);
     impl OwnedChild {
         async fn stop(&mut self) -> Result<()> {
+            #[cfg(unix)]
             let group_result = self.kill_group();
             let direct_result = if self.0.id().is_some() {
                 self.0.start_kill()
@@ -532,12 +552,17 @@ mod unix {
                 Ok(())
             };
             let waited = self.0.wait().await;
+            #[cfg(unix)]
             group_result?;
             direct_result?;
             waited?;
-            self.1 = None;
+            #[cfg(unix)]
+            {
+                self.1 = None;
+            }
             Ok(())
         }
+        #[cfg(unix)]
         fn kill_group(&self) -> Result<()> {
             let Some(pid) = self.1 else {
                 return Ok(());
@@ -553,14 +578,15 @@ mod unix {
     }
     impl Drop for OwnedChild {
         fn drop(&mut self) {
+            #[cfg(unix)]
             let _ = self.kill_group();
             let _ = self.0.start_kill();
         }
     }
     struct Incarnation {
         child: OwnedChild,
-        monitor: AuthenticatedUnixStream,
-        application: AuthenticatedUnixStream,
+        monitor: AuthenticatedStream,
+        application: AuthenticatedStream,
         tokens: TokenRegistry,
         token: ClientToken,
         _directory: tempfile::TempDir,
@@ -577,8 +603,11 @@ mod unix {
         deadline: Duration,
         cancel: &CancellationToken,
         state_directory: Option<&std::path::Path>,
+        enrollment: bool,
     ) -> Result<Incarnation> {
         let directory = tempfile::Builder::new().prefix("rtkd-role-").tempdir()?;
+        #[cfg(windows)]
+        rtk_crypto::private_fs::restrict_empty_directory(directory.path())?;
         let socket = directory.path().join("peer.sock");
         let mut entropy = Zeroizing::new([0; 32]);
         rand_core::OsRng
@@ -586,29 +615,36 @@ mod unix {
             .map_err(|_| Error::refused(Outcome::Failed, "role token entropy"))?;
         let (tokens, token) = token_from_entropy(entropy.clone())?;
         let listener =
-            UnixIpcListener::bind(&socket, PeerAuthorization::for_current_user(tokens.clone()))
-                .await?;
+            IpcListener::bind(&socket, PeerAuthorization::for_current_user(tokens.clone())).await?;
         let mut command = Command::new(executable);
         command
             .args(role.argv())
             .env_clear()
+            .envs(crate::process::child_environment())
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .process_group(0);
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        command.process_group(0);
+        #[cfg(windows)]
+        command.creation_flags(0x200); // CREATE_NEW_PROCESS_GROUP
+        if enrollment {
+            command.arg("--enrollment-child");
+        }
         let spawned = command.spawn()?;
         let pid = spawned
             .id()
             .ok_or_else(|| Error::refused(Outcome::Failed, "child PID"))?;
         let mut child = OwnedChild(
             spawned,
+            #[cfg(unix)]
             Some(i32::try_from(pid).map_err(|_| Error::malformed("child PID"))?),
         );
         let metadata = BootstrapMetadata {
             socket,
             role,
-            supervisor_uid: nix::unistd::geteuid().as_raw(),
+            supervisor_uid: rtk_ipc::current_user_id(),
             supervisor_pid: std::process::id(),
             state_directory: state_directory.map(std::path::Path::to_path_buf),
         };
@@ -659,10 +695,10 @@ mod unix {
         }
     }
     async fn accept_child(
-        listener: &UnixIpcListener,
+        listener: &IpcListener,
         pid: u32,
         kind: &[u8],
-    ) -> Result<AuthenticatedUnixStream> {
+    ) -> Result<AuthenticatedStream> {
         // The total start deadline bounds rogue handshakes; only this child's kernel PID can hold
         // the required-peer lease. An agent with another token/UID/PID never establishes readiness.
         loop {
@@ -687,6 +723,7 @@ mod unix {
         mut calls: mpsc::Receiver<Call>,
         state_directory: Option<PathBuf>,
         mut enabled: watch::Receiver<bool>,
+        authority: Option<RoleHandle>,
     ) -> Result<()> {
         let mut attempt = 0;
         let mut generation: u32 = 0;
@@ -708,6 +745,7 @@ mod unix {
                 restart.start_timeout,
                 &cancel,
                 state_directory.as_deref(),
+                authority.is_some(),
             )
             .await
             {
@@ -726,22 +764,39 @@ mod unix {
                 // a child exit, timeout or shutdown are discarded together with their stream.
                 let monitor = session.monitor.recv();
                 tokio::pin!(monitor);
-                loop {
-                    tokio::select! {biased;
-                        _=cancel.cancelled()=>break,
-                        changed = enabled.changed() => { if changed.is_err() || !*enabled.borrow() { break; } },
-                        _=session.child.0.wait()=>break,
-                        _=&mut monitor=>break,
-                        call=calls.recv()=>{
-                            let Some(call)=call else {break};
-                            let request=async {
-                                let exchange=async {session.application.send(&call.payload).await?;session.application.recv().await};
-                                exchange.await.map_err(|_|Error::refused(Outcome::OutcomeUnknown {reason:None},"role request lost its reply"))
-                            };
-                            let result=tokio::select! {biased;_=cancel.cancelled()=>Err(Error::refused(Outcome::OutcomeUnknown {reason:None},"role stopped during request")),_= &mut monitor=>Err(Error::refused(Outcome::OutcomeUnknown {reason:None},"role monitor lost during request")),r=tokio::time::timeout(restart.call_timeout,request)=>r.unwrap_or_else(|_|Err(Error::refused(Outcome::TimedOut,"role call deadline")))};
-                            if let Err(error) = &result { last_outcome = rtk_types::HasOutcome::outcome(error); }
-                            let failed=result.is_err();if failed {publish.send_replace(RoleState::Backoff {attempt,at:clock.now()});}
-                            let _=call.reply.send(result);if failed {break}
+                if let Some(authority) = &authority {
+                    // The enrollment broker initiates requests on its authenticated
+                    // stream. Only the two private enrollment messages may cross it.
+                    tokio::select! {
+                        _ = cancel.cancelled() => {},
+                        _ = enabled.wait_for(|on| !*on) => {},
+                        _ = async {
+                            while let Some(call) = calls.recv().await {
+                                let _ = call.reply.send(Err(Error::absent("broker initiates the enrollment channel")));
+                            }
+                        } => {},
+                        _ = session.child.0.wait() => {},
+                        _ = &mut monitor => {},
+                        _ = crate::roles::enrollment::relay(authority, &mut session.application) => {},
+                    }
+                } else {
+                    loop {
+                        tokio::select! {biased;
+                            _=cancel.cancelled()=>break,
+                            changed = enabled.changed() => { if changed.is_err() || !*enabled.borrow() { break; } },
+                            _=session.child.0.wait()=>break,
+                            _=&mut monitor=>break,
+                            call=calls.recv()=>{
+                                let Some(call)=call else {break};
+                                let request=async {
+                                    let exchange=async {session.application.send(&call.payload).await?;session.application.recv_secret(rtk_ipc::MAX_FRAME_SIZE).await};
+                                    exchange.await.map_err(|_|Error::refused(Outcome::OutcomeUnknown {reason:None},"role request lost its reply"))
+                                };
+                                let result=tokio::select! {biased;_=cancel.cancelled()=>Err(Error::refused(Outcome::OutcomeUnknown {reason:None},"role stopped during request")),_= &mut monitor=>Err(Error::refused(Outcome::OutcomeUnknown {reason:None},"role monitor lost during request")),r=tokio::time::timeout(restart.call_timeout,request)=>r.unwrap_or_else(|_|Err(Error::refused(Outcome::TimedOut,"role call deadline")))};
+                                if let Err(error) = &result { last_outcome = rtk_types::HasOutcome::outcome(error); }
+                                let failed=result.is_err();if failed {publish.send_replace(RoleState::Backoff {attempt,at:clock.now()});}
+                                let _=call.reply.send(result);if failed {break}
+                            }
                         }
                     }
                 }

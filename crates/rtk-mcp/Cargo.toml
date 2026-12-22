@@ -14,6 +14,14 @@ path = "src/bin/rtk-mcp.rs"
 
 [dependencies]
 rtk-api.workspace = true
+rtk-crypto.workspace = true
+rtk-env.workspace = true
+rtk-net.workspace = true
+data-encoding.workspace = true
+futures = { workspace = true, features = ["std", "async-await"] }
+tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
+url.workspace = true
 rtk-cli = { workspace = true, default-features = false }
 rtk-types.workspace = true
 clap.workspace = true
@@ -30,9 +38,10 @@ zeroize.workspace = true
 workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 hyper = { workspace = true, features = ["client", "http1"] }
 rand_core.workspace = true
-nix = { workspace = true, features = ["user"] }
+rtk-ipc.workspace = true
 rtkd-core.workspace = true
 rtk-testkit.workspace = true
 tempfile.workspace = true

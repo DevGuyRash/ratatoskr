@@ -37,7 +37,7 @@ fn statement_matches(operation: OperationId, body: &rtk_proto::ControllerStateme
     )
 }
 
-pub async fn dispatch(
+pub(super) async fn dispatch(
     operation: OperationId,
     request: Request,
     context: Arc<DispatchContext>,
@@ -168,13 +168,15 @@ pub async fn dispatch(
             let confirmation = confirmation
                 .decode()
                 .map_err(|_| Error::malformed("ceremony confirmation"))?;
-            let pending = endpoint
+            // The space the decision is about, to say where it stands once the approval is
+            // sequenced.
+            let held = endpoint
                 .endpoint()
                 .proposal(input.proposal)
                 .await
                 .map_err(domain)?;
             if let rtk_sdk::TypedDecision::Identity(_) =
-                rtk_codec::from_slice(&pending.proposal.decision).map_err(domain)?
+                rtk_codec::from_slice(&held.proposal.decision).map_err(domain)?
             {
                 let answer =
                     crate::identity::confirm(&endpoint, input.proposal, confirmation).await;
@@ -183,7 +185,12 @@ pub async fn dispatch(
                     .send_modify(|value| *value = value.wrapping_add(1));
                 return answer;
             }
-            endpoint
+            let space = match rtk_codec::from_slice(&held.proposal.decision).map_err(domain)? {
+                rtk_sdk::TypedDecision::HumanApproval(decision) => Some(decision.approval.space_id),
+                rtk_sdk::TypedDecision::EgressExpansion { space, .. } => Some(space),
+                _ => None,
+            };
+            let queued = endpoint
                 .endpoint()
                 .approve_with_ceremony(input.proposal, confirmation)
                 .await
@@ -191,7 +198,29 @@ pub async fn dispatch(
             context
                 .changes
                 .send_modify(|value| *value = value.wrapping_add(1));
-            crate::api::reported(operation, Outcome::DurablyQueued, None, None)
+            let Some(space) = space else {
+                return crate::api::reported(operation, Outcome::DurablyQueued, None, None);
+            };
+            // The decision is durable in the outbox; the answer is where the space stands once
+            // the broker has sequenced it.
+            let seq = endpoint
+                .sequencer()
+                .await?
+                .wait_accepted(queued, std::time::Duration::from_secs(30))
+                .await
+                .map_err(domain)?;
+            let info = endpoint
+                .endpoint()
+                .space_info(space)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::Committed {
+                    generation: info.policy_generation,
+                    seq,
+                },
+            )
         }
         (OperationId::RoleList, Request::RoleList(input)) => {
             let spaces = match input.space {
@@ -230,7 +259,8 @@ pub async fn dispatch(
                     .map_err(domain)?
             };
             let capability = endpoint
-                .endpoint()
+                .sequencer()
+                .await?
                 .issue_grant(
                     input.space,
                     input.principal,

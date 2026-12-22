@@ -349,7 +349,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         if (request.method == Method::Get && row.declaration.mode == RetrievalMode::Once)
             || row.declaration.level == LinkLevel::L0
         {
-            return Ok(instructions(&row));
+            return Ok(instructions(&row, facts));
         }
         let ticket_acquisition =
             matches!(row.declaration.verb, LinkVerb::JoinGuest | LinkVerb::Enroll)
@@ -358,7 +358,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             && matches!(row.declaration.level, LinkLevel::L1 | LinkLevel::L2);
         let descriptor_acquisition = ticket_acquisition || deposit_descriptor;
         if row.declaration.verb != LinkVerb::View && !descriptor_acquisition {
-            return Ok(instructions(&row));
+            return Ok(instructions(&row, facts));
         }
         let ciphertext = tx
             .get(box_key(request.link))
@@ -1141,12 +1141,15 @@ impl GatewayRead {
         )?)
     }
 }
-pub(crate) fn instructions(row: &LinkRecord) -> http::Response<Zeroizing<Vec<u8>>> {
+pub(crate) fn instructions(
+    row: &LinkRecord,
+    facts: &ActionFacts,
+) -> http::Response<Zeroizing<Vec<u8>>> {
     pages::Instructions {
         level: row.declaration.level,
         verb: row.declaration.verb,
         mode: row.declaration.mode,
-        admission_key: row.declaration.admission_key,
+        admission_key: facts.admission_key,
     }
     .render()
 }

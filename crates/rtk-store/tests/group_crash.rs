@@ -66,9 +66,9 @@ async fn crash_mid_group_keeps_every_acknowledged_write_and_retries_once() {
         .unwrap();
     tx.commit().await.unwrap();
     drop(store);
-    let child = tokio::process::Command::new("sh")
-        .args(["-c", "ulimit -c 0; exec \"$@\"", "rtk-group-crash"])
-        .arg(std::env::current_exe().unwrap())
+    let binary = std::env::current_exe().unwrap();
+    let mut command = tokio::process::Command::from(rtk_testkit::crash_command(binary));
+    let child = command
         .args(["--exact", "group_crash_child", "--nocapture"])
         .env("RTK_GROUP_CRASH_DB", &path)
         .kill_on_drop(true)

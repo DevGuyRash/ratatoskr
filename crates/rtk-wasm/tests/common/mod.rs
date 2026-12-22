@@ -21,6 +21,7 @@ pub fn manifest(caps: impl IntoIterator<Item = Capability>) -> Manifest {
             external_retention: None,
             approval_required: false,
             human_ceremony: false,
+            completion: BTreeSet::new(),
         }],
         state: None,
         reentrant: false,
@@ -132,6 +133,9 @@ pub fn module(imports: &[&str], body: &str) -> String {
 
 pub static ISOLATED: std::sync::OnceLock<IsolatedProcess> = std::sync::OnceLock::new();
 
+/// Re-run the named test in a confined child, once per adopted runtime, and return `false` in
+/// the parent after they pass; in the child, return `true` once it holds its proof. The child
+/// can open no file and make no connection.
 #[cfg(target_os = "linux")]
 pub async fn isolate_test(name: &str) -> bool {
     let tokens = rtk_ipc::TokenRegistry::new();
@@ -209,4 +213,36 @@ pub fn test_runtime_names() -> &'static [&'static str] {
 }
 pub fn network_host() -> Box<dyn ExtensionHost> {
     select_runtime(&std::env::var("RTK_TEST_RUNTIME").unwrap()).unwrap()
+}
+
+/// A message header as a broker sees it, for the given space and request.
+pub fn public_header(space: SpaceId, request: RequestId) -> rtk_proto::PublicHeader {
+    use rtk_proto::*;
+    use rtk_types::*;
+    PublicHeader {
+        space,
+        thread: ThreadId::from_bytes([5; 16]),
+        sender_device: DeviceId::from_bytes([6; 16]),
+        kind: Kind::Text,
+        op_class: OpClass::Inform,
+        request_id: request,
+        parent_request: None,
+        ancestry_digest: AncestryDigest::root(&space, &request),
+        hop_count: 0,
+        claimed_state_change: None,
+        claim_generation: Generation(1),
+        size_bucket: SizeBucket(1024),
+        audience: Audience::ThreadSubscribers,
+        wake_requested: WakeLevel::None,
+        wake_targets: Default::default(),
+        budget_claim: None,
+        burn_class: HeaderBurnClass::default(),
+        retention_class: RetentionClass::default(),
+        effect_class: None,
+        idempotency_key: IdempotencyKey([0; 16]),
+        content_commitment: rtk_crypto::ContentCommitment([0; 32]),
+        policy_generation: Generation(1),
+        capability_ref: None,
+        prev_link: ChainLink::GENESIS,
+    }
 }

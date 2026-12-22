@@ -1611,13 +1611,19 @@ pub fn evaluate_derivative_export_kind(
         DerivativeKind::Project => message_policy.project,
         DerivativeKind::Bridge { .. } => message_policy.cross_post,
     };
-    if stricter_derivative(message_value, projection.value) != DerivativeValue::Allow {
+    // A bridge is its own decision (§12.9): the author's general derivative decision neither
+    // grants nor denies it, and the attachment the author's manifest names is what grants it.
+    // Every other kind answers to the general decision alone.
+    let general = if matches!(kind, DerivativeKind::Bridge { .. }) {
+        message_value
+    } else {
+        stricter_derivative(message_value, projection.value)
+    };
+    if general != DerivativeValue::Allow {
         return Ok(DerivativeExportDecision::Denied);
     }
     if let DerivativeKind::Bridge { platform } = kind
-        && (!projection
-            .bridge_attachments
-            .contains(&attachment.unwrap_or(RegistrationId::from_bytes([0; 16])))
+        && (attachment.is_none_or(|id| !projection.bridge_attachments.contains(&id))
             || !message_policy.bridge_platforms.contains(&platform))
     {
         return Ok(DerivativeExportDecision::Withheld);

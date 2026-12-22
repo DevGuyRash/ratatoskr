@@ -98,6 +98,31 @@ impl Custodian {
     /// settled: committed as `sealed` if it never committed (its reservation stays charged) and
     /// emitted from its stored bytes.
     pub async fn open(config: CustodianConfig) -> Result<Self> {
+        Self::open_with(config, None).await
+    }
+
+    /// Open a custodian that adopts a restored custody backup's identity (§7.9, §7.11
+    /// "Backups") and holds its secrets again. Only a store without state can adopt one.
+    pub async fn open_restored(
+        config: CustodianConfig,
+        restored: &crate::backup::RestoredCustody,
+    ) -> Result<Self> {
+        if config.deployment_keys.is_some() {
+            return Err(Error::new(
+                Outcome::CapabilityAbsent,
+                "a deployment member is not restored from a custody backup",
+            ));
+        }
+        let custodian = Self::open_with(config, Some(restored)).await?;
+        let held = custodian.restore_held(restored).await?;
+        tracing::info!(held, "custodian restored from a custody backup");
+        Ok(custodian)
+    }
+
+    async fn open_with(
+        config: CustodianConfig,
+        restored: Option<&crate::backup::RestoredCustody>,
+    ) -> Result<Self> {
         let CustodianConfig {
             deployment_keys,
             verifier,
@@ -119,6 +144,12 @@ impl Custodian {
         // A concurrent writer may advance the counter after our read snapshot starts.
         let known_counter = counter_store.state_counter();
         let loaded = store.load().await?;
+        if restored.is_some() && (loaded.seeds.is_some() || loaded.head.is_some()) {
+            return Err(Error::new(
+                Outcome::PolicyDenied,
+                "a custody backup is restored only into a custodian without state",
+            ));
+        }
         let keys = match &loaded.seeds {
             Some(wrapped) => {
                 let wrapped = rtk_codec::from_slice(wrapped)?;
@@ -134,10 +165,20 @@ impl Custodian {
                 }
             }
             None if loaded.head.is_none() => {
-                let (keys, wrapped) = CustodianKeys::generate(
-                    deployment_keys.as_deref().unwrap_or(key_store.as_ref()),
-                    rng.as_mut(),
-                )?;
+                let (keys, wrapped) = match restored {
+                    Some(restored) => (
+                        CustodianKeys::unwrap(
+                            restored.wrapped(),
+                            key_store.as_ref(),
+                            rng.as_mut(),
+                        )?,
+                        restored.wrapped().clone(),
+                    ),
+                    None => CustodianKeys::generate(
+                        deployment_keys.as_deref().unwrap_or(key_store.as_ref()),
+                        rng.as_mut(),
+                    )?,
+                };
                 let keys = if deployment_keys.is_some() {
                     keys.member(key_store.as_ref(), rng.as_mut())?
                 } else {
@@ -417,6 +458,18 @@ impl Custodian {
     /// the label its uses carry.
     pub fn adapters(&self) -> Vec<crate::adapter::AdapterEvidence> {
         self.inner.adapters.evidence()
+    }
+
+    /// Whether veiled uses can run here: T-CELL, as this host constructs it (§7.11).
+    pub fn t_cell(&self) -> crate::TCellStatus {
+        self.inner.cells.status()
+    }
+
+    /// The CPUs this custodian's L cells run on, every hardware thread of their physical core:
+    /// the launcher keeps E cells off them (§7.11 T-CELL: "L cells run on cores not shared with
+    /// E cells").
+    pub fn cell_cores(&self) -> Vec<usize> {
+        self.inner.cells.cores()
     }
 
     /// This custodian's signed conformance statement for its build (§25 F2).

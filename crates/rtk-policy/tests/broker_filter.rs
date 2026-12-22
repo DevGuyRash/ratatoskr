@@ -37,14 +37,13 @@ fn issue(
         rules,
         issued_at: Timestamp::UNIX_EPOCH,
     };
-    let holder = biscuit_auth::KeyPair::from(
-        &biscuit_auth::PrivateKey::from_bytes(&[2; 32], biscuit_auth::builder::Algorithm::Ed25519)
-            .unwrap(),
-    )
-    .public()
-    .to_bytes()
-    .try_into()
-    .unwrap();
+    let holder =
+        biscuit_auth::PrivateKey::from_bytes(&[2; 32], biscuit_auth::builder::Algorithm::Ed25519)
+            .unwrap()
+            .public()
+            .to_bytes()
+            .try_into()
+            .unwrap();
     BrokerConsentFilter::issue(
         &manifest,
         &opt_in,
@@ -457,14 +456,12 @@ fn signed_projection(manifest: ConsentManifest) -> rtk_proto::BrokerConsentFilte
     use biscuit_auth::builder::{Algorithm, Term};
     use std::collections::HashMap;
     let private = biscuit_auth::PrivateKey::from_bytes(&[1; 32], Algorithm::Ed25519).unwrap();
-    let pair = biscuit_auth::KeyPair::from(&private);
-    let holder: [u8; 32] = biscuit_auth::KeyPair::from(
-        &biscuit_auth::PrivateKey::from_bytes(&[2; 32], Algorithm::Ed25519).unwrap(),
-    )
-    .public()
-    .to_bytes()
-    .try_into()
-    .unwrap();
+    let holder: [u8; 32] = biscuit_auth::PrivateKey::from_bytes(&[2; 32], Algorithm::Ed25519)
+        .unwrap()
+        .public()
+        .to_bytes()
+        .try_into()
+        .unwrap();
     let params = HashMap::from([
         ("issuer".into(), Term::Str(manifest.principal.to_string())),
         ("holder".into(), Term::Bytes(holder.to_vec())),
@@ -486,10 +483,10 @@ fn signed_projection(manifest: ConsentManifest) -> rtk_proto::BrokerConsentFilte
             HashMap::new(),
         )
         .unwrap()
-        .build_with_rng(
-            &pair,
+        .build_with_key_pair(
+            &private,
             biscuit_auth::datalog::SymbolTable::default(),
-            &mut SeededRng::from_u64(11),
+            &biscuit_auth::PrivateKey::from_bytes(&[11; 32], Algorithm::Ed25519).unwrap(),
         )
         .unwrap()
         .to_vec()
@@ -497,7 +494,7 @@ fn signed_projection(manifest: ConsentManifest) -> rtk_proto::BrokerConsentFilte
     rtk_proto::BrokerConsentFilter {
         manifest,
         token,
-        root: pair.public().to_bytes().try_into().unwrap(),
+        root: private.public().to_bytes().try_into().unwrap(),
         holder,
         audience: "broker".into(),
     }

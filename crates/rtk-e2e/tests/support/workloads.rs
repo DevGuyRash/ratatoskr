@@ -116,20 +116,7 @@ async fn hot_space(backend: Backend) {
             quiet_latencies.push(start.elapsed());
         }
     }
-    let pointers = env
-        .query_count(
-            Db::Primary,
-            "SELECT count(*) FROM queue_pointers WHERE space_id = $1 AND recipient = $2",
-            &[
-                SqlParam::Bytes(space.as_bytes().to_vec()),
-                SqlParam::Bytes(laggard.device.as_bytes().to_vec()),
-            ],
-        )
-        .await;
-    assert!(
-        pointers <= 8,
-        "lag cannot grow queued pointers past the configured bound: {pointers}"
-    );
+    super::scale::check_hot_queues(&env, space, &owner.id, &[laggard], 8).await;
     let mut received = Vec::new();
     tokio::time::timeout(WAIT, async {
         while received.len() < 40 {
@@ -247,10 +234,19 @@ async fn wake_storm(backend: Backend) {
     drop(process);
 }
 
+async fn journal_environment(backend: Backend) -> Env {
+    let mut env = Env::new(backend).await.expect("PostgreSQL is required");
+    if let Some(pg) = &mut env.pg {
+        pg.cluster.stop("primary").await;
+        support::start_durable_node(&mut pg.cluster, "primary").await;
+    }
+    env
+}
+
 /// The broker portion of W5: acknowledged messages and E2/E3 attempt records survive an
 /// actual sequencer kill. External execution and the endpoint PB matrix are separate obligations.
 async fn journal_workload(backend: Backend) {
-    let env = Env::new(backend).await.expect("PostgreSQL is required");
+    let env = journal_environment(backend).await;
     let state = env.path("broker");
     let config = write_config(&env, &state, "");
     let key = rtk_broker::BrokerKeys::load_or_create(&state, "rtk.broker.kt")
@@ -357,3 +353,76 @@ cases!(
     w5_ci_journal_recovery_postgres,
     journal_workload
 );
+
+/// §15.3 W5. Measure the two journal acknowledgments independently of setup,
+/// claim issuance, the external service, and TLS session establishment.
+async fn journal_latency(backend: Backend) {
+    use rtk_broker::wire::{AuthorityAck, RevokeSubmit};
+    use rtk_proto::{AttemptAck, RevocationId, RevocationTarget};
+    use rtk_types::EffectClass;
+
+    let env = journal_environment(backend).await;
+    let config = write_config(&env, &env.path("broker"), "");
+    let (process, address, mode) =
+        support::Process::broker(&config, &env.path("captures"), None, false).await;
+    assert_eq!(mode, "Serving");
+    let owner = env.org.identity();
+    let mut client = Client::connect(address, &env.ca, &owner).await;
+    let mut peer = Client::connect(address, &env.ca, &env.org.identity()).await;
+    let (space, _) = space_with(&mut client, &mut [&mut peer]).await;
+    peer.close().await;
+    let mut attempts = Vec::new();
+    let mut authority = Vec::new();
+    for i in 1..=100 {
+        let class = if i % 2 == 0 {
+            EffectClass::E2
+        } else {
+            EffectClass::E3
+        };
+        let request = request_and_claim(&mut client, space, class).await;
+        let record = attempt(&owner, space, request, Generation(1), class);
+        let started = std::time::Instant::now();
+        let ack: AttemptAck = open_or_refusal(&client.call(&record).await).unwrap();
+        attempts.push(started.elapsed());
+        assert!(!ack.deduplicated);
+        assert_eq!(ack.position, i);
+
+        let device = env.org.device_of(owner.principal);
+        Client::connect(address, &env.ca, &device)
+            .await
+            .close()
+            .await;
+        let revoke = RevokeSubmit {
+            id: RevocationId::from_bytes(random16()),
+            target: RevocationTarget::Device {
+                principal: owner.principal,
+                device: device.device,
+            },
+            compromised_since: None,
+            requested_at: now(),
+        };
+        let started = std::time::Instant::now();
+        let ack: AuthorityAck = open_or_refusal(&client.call(&revoke).await).unwrap();
+        authority.push(started.elapsed());
+        assert!(!ack.deduplicated);
+        assert_eq!(ack.position, i);
+    }
+    // xtask inherits stderr, while libtest captures eprintln! on passing runs.
+    // Write only the timing summaries into the CI log.
+    use std::io::Write;
+    for (name, mut samples) in [("attempt", attempts), ("authority", authority)] {
+        samples.sort_unstable();
+        writeln!(
+            std::io::stderr().lock(),
+            "W5 {backend:?} {name} n=100 p50={:?} p99={:?} max={:?}",
+            samples[49],
+            samples[98],
+            samples[99]
+        )
+        .unwrap();
+    }
+    client.close().await;
+    drop(process);
+}
+
+cases!(w5_latency_sqlite, w5_latency_postgres, journal_latency);

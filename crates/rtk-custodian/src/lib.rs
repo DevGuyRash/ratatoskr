@@ -27,8 +27,16 @@
 //! - Adapters: the [`adapter::BoundAdapter`] trait with [`adapter::CredentialPlacement`],
 //!   schema-generated from `adapters/*.toml` (`build.rs`), feature-gated; the evidence registry
 //!   ([`Custodian::adapters`]) and the reflection-declaration harness ([`adapter::harness`]).
+//! - Custody backup (§7.9, §7.11 "Backups"): [`Custodian::backup_custody`] seals the keys and
+//!   the held secrets, but never a partitioned slice, to the user's recovery key on opt-in;
+//!   [`backup::RestoredCustody`] opens one and [`Custodian::open_restored`] adopts it in a
+//!   custodian that holds nothing yet.
 //! - Keys and evidence: [`keys::CustodianKeys`] (backup only on opt-in), the conformance
 //!   statement ([`conformance`]), and veiled-use availability ([`CellBackend`]).
+//! - AF5 (§7.11): accepting a credential lists the issuer authority its destinations' adapters
+//!   declare enumerable, before any use; [`Custodian::run_authority_monitor`] lists every such
+//!   destination again at least every `orp-monitor-cadence` ([`Custodian::monitor_authority`]
+//!   is one pass) and quarantines authority the gate did not create in the issuance book.
 //! - Routing: [`Custodian::route_tool`] selects the installed adapter or an explicitly granted
 //!   contained use; [`Custodian::record_controller_grant`] records D3/D4 grants before use.
 //! - Provider budgets: [`ModelReservation`] is the stable protocol projection of a durable
@@ -59,6 +67,10 @@
 
 mod accept;
 pub mod adapter;
+mod authority;
+pub mod backup;
+#[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
+pub mod cell_guest;
 pub mod cells;
 mod commit;
 pub mod conformance;
@@ -67,6 +79,8 @@ mod entropy;
 mod envelope;
 mod error;
 mod grant;
+#[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
+mod hypervisor;
 pub mod ingest;
 mod issuer;
 pub mod keys;
