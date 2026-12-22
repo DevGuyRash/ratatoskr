@@ -1181,6 +1181,67 @@ async fn a_deposit_made_while_the_receiver_was_away_is_taken_when_posted_again()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_learns_a_declared_link_and_only_those_who_may_can_revoke_it() {
+    let world = world().await;
+    let space = bare_space(&world).await;
+    let bob = Member::enroll(&world.pki, 312, PrincipalKind::Agent).await;
+    let identity = bob.endpoint.identity().await.unwrap();
+    world
+        .broker
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(bob.principal),
+            rtk_kt::KtEntry {
+                principal: bob.principal,
+                devices: vec![identity.certificate.statement.clone()],
+                custodian_keys: Vec::new(),
+                credentials: vec![identity.credential.statement.clone()],
+                controller_set: identity.credential.statement.controller_set.clone(),
+                attributes: Vec::new(),
+            },
+            world.pki.now(),
+        )
+        .unwrap();
+    let port = world.port;
+    let bob_client = BrokerClient::start(
+        bob.endpoint.clone(),
+        WssConnector::new(
+            loopback_network(&world.ca, world.pki.clock.clone(), &[port]),
+            Destination::parse(&format!("wss://127.0.0.1:{port}/v1/ws")).unwrap(),
+            Limits::default(),
+        ),
+    );
+    bob_client.connected(WAIT).await.unwrap();
+    common::introduce(&world.alice, &bob).await;
+    common::join(&world.pki, &world.alice, &world.client, &bob, space).await;
+
+    let boxed = made_drop(&world, drop_input(space, LinkLevel::L1, 2, &world), None).await;
+    common::eventually(&bob.endpoint, || async {
+        bob.endpoint.link_scope(boxed.link).await.unwrap() == Some(space)
+    })
+    .await;
+    // A member who neither made the link nor holds its right cannot end it.
+    assert_eq!(
+        bob_client
+            .revoke_link(space, boxed.link)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotFound
+    );
+    assert_eq!(
+        world
+            .client
+            .link_get(space, boxed.link, world.origin())
+            .await
+            .unwrap()
+            .state,
+        State::Live
+    );
+    bob_client.stop().await.ok();
+    shutdown(world).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_revoked_drop_box_takes_no_deposit() {
     let world = world().await;
     let space = bare_space(&world).await;
