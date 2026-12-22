@@ -1121,6 +1121,66 @@ async fn a_plain_drop_box_screens_a_strangers_deposit_into_the_room_as_external(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hostile_deposit_is_refused_at_once_and_reserves_nothing() {
+    let world = world().await;
+    let space = bare_space(&world).await;
+    let boxed = made_drop(&world, drop_input(space, LinkLevel::L1, 1, &world), None).await;
+    let descriptor = world.descriptor(&boxed).await;
+    let bearer = descriptor.credential.expose_for_redemption();
+    // Well formed age ciphertext, sealed to somebody else: the receiver cannot open it.
+    let junk = age::encrypt(&age::x25519::Identity::generate().to_public(), b"junk").unwrap();
+    let before = tokio::time::Instant::now();
+    let answer = world.deposit(boxed.link, Some(bearer.as_str()), junk).await;
+    assert_eq!(answer.status, 404);
+    // Refused by the receiver, not waited out.
+    assert!(before.elapsed() < std::time::Duration::from_secs(15));
+    assert_eq!(world.redemptions(&boxed).await, 0);
+    assert_eq!(world.externals(space).await, 0);
+    // The one use of the box is still there for a real deposit.
+    let real = descriptor.seal_external(b"real").unwrap();
+    assert_eq!(
+        world
+            .deposit(boxed.link, Some(bearer.as_str()), real.ciphertext)
+            .await
+            .status,
+        200
+    );
+    assert_eq!(world.externals(space).await, 1);
+    shutdown(world).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deposit_made_while_the_receiver_was_away_is_taken_when_posted_again() {
+    let world = world().await;
+    let space = bare_space(&world).await;
+    let boxed = made_drop(&world, drop_input(space, LinkLevel::L1, 2, &world), None).await;
+    let descriptor = world.descriptor(&boxed).await;
+    let bearer = descriptor.credential.expose_for_redemption();
+    let deposit = descriptor
+        .seal_external(b"left while you were out")
+        .unwrap();
+    assert_eq!(
+        world
+            .post_only(
+                boxed.link,
+                Some(bearer.as_str()),
+                deposit.ciphertext.clone()
+            )
+            .await
+            .status,
+        404
+    );
+    assert_eq!(world.redemptions(&boxed).await, 0);
+    let answer = world
+        .deposit(boxed.link, Some(bearer.as_str()), deposit.ciphertext)
+        .await;
+    assert_eq!(answer.status, 200, "{:?}", answer.body);
+    assert_eq!(world.redemptions(&boxed).await, 1);
+    assert_eq!(world.externals(space).await, 1);
+    shutdown(world).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_revoked_drop_box_takes_no_deposit() {
     let world = world().await;
     let space = bare_space(&world).await;
@@ -1233,6 +1293,35 @@ async fn a_secret_deposit_reaches_the_custodian_hand_off_authenticated_by_its_de
         .await
         .unwrap();
     assert_eq!(visible.kind, rtk_types::Kind::Secret);
+    assert_eq!(world.redemptions(&boxed).await, 1);
+
+    // A custodian that will not import a deposit ends it: the poster learns at once that
+    // nothing was redeemed.
+    let unwanted = age::encrypt(&custodian.to_public(), b"not a secret we take").unwrap();
+    let post = endpoint.post_deposit(
+        boxed.link,
+        unwanted,
+        rtk_types::RequestId::from_bytes([8; 16]),
+        &network,
+    );
+    let refusal = async {
+        loop {
+            let tasks = world.client.poll_secret_deposits(space).await.unwrap();
+            if let Some(task) = tasks.into_iter().next() {
+                world
+                    .client
+                    .reject_deposit(&task, Outcome::PolicyDenied)
+                    .await
+                    .unwrap();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    let refused = tokio::select! {
+        refused = post => refused.unwrap_err(),
+        () = refusal => unreachable!("the custodian keeps refusing"),
+    };
+    assert_eq!(refused.outcome(), Outcome::NotFound);
     assert_eq!(world.redemptions(&boxed).await, 1);
     shutdown(world).await;
 }

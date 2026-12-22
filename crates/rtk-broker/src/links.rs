@@ -37,7 +37,7 @@ use std::sync::{Arc, OnceLock, Weak};
 /// The capabilities ordinary links travel under (§4.1): one per level, so a session that did
 /// not negotiate a level cannot create or manage links of it.
 const CAPABILITIES: [&str; 3] = ["link.l0", "link.l1", "link.l2"];
-const OPS: [&str; 9] = [
+const OPS: [&str; 10] = [
     endpoint::CREATE,
     endpoint::GET,
     endpoint::LIST,
@@ -47,6 +47,7 @@ const OPS: [&str; 9] = [
     rtk_links::deposits::SCREEN,
     rtk_links::deposits::STATUS,
     rtk_links::deposits::LANDED,
+    rtk_links::deposits::REJECT,
 ];
 /// The most links one list reply carries.
 const MAX_PAGE: u16 = 256;
@@ -432,7 +433,8 @@ where
             rtk_links::deposits::POLL
             | rtk_links::deposits::SCREEN
             | rtk_links::deposits::STATUS
-            | rtk_links::deposits::LANDED => {
+            | rtk_links::deposits::LANDED
+            | rtk_links::deposits::REJECT => {
                 // Drop boxes are sealed boxes (L1, L2); an L0 handle takes no deposit.
                 if level == LinkLevel::L0 {
                     return Err(BrokerError::refused(Outcome::CapabilityAbsent));
