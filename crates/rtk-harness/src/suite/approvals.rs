@@ -1,8 +1,8 @@
 //! Immutable approval scopes, principal thresholds and revocation at the commit boundary.
-use super::{Results, check, p, refused, request, space};
+use super::{Results, check, d, p, refused, request, space};
 use crate::Error;
-use rtk_crypto::{KeyClass, SeededRng, SigningKey};
-use rtk_delivery::{ApprovalBook, ApprovalCandidate, ApprovalContext};
+use rtk_crypto::{EffectKey, KeyClass, SeededRng, SigningKey};
+use rtk_delivery::{ApprovalBook, ApprovalCandidate, ApprovalContext, JournalResult};
 use rtk_proto::*;
 use rtk_types::*;
 use std::collections::BTreeSet;
@@ -13,7 +13,7 @@ pub(super) fn run(results: &mut Results, rng: &mut SeededRng, now: Timestamp) ->
     let context = ApprovalContext {
         space: space(),
         policy_generation: Generation(1),
-        op: "rehearsal.export".into(),
+        op: "send".into(),
         args: vec![1],
         scope: ApprovalScope::Resolved(vec![(Seq(1), HeaderDigest::from_bytes([1; 32]))]),
         request: request(),
@@ -97,56 +97,89 @@ pub(super) fn run(results: &mut Results, rng: &mut SeededRng, now: Timestamp) ->
         )],
     );
     let plan = book.evaluate(&context, std::slice::from_ref(&one), now)?;
-    let mut before = book.clone();
-    before.revoke(&one.approval, &one.key, now, DurationMs::ZERO)?;
-    let denied = refused(
-        before.consume_e1(plan.clone(), Ok(()), now, DurationMs::ZERO),
-        Outcome::PolicyDenied,
-    );
-    let mut after = book.clone();
-    after.consume_e1(plan, Ok(()), now, DurationMs::ZERO)?;
-    let committed = after.consumed(one.approval.digest()?);
-    let too_late = refused(
-        after.revoke(&one.approval, &one.key, now, DurationMs::ZERO),
-        Outcome::PolicyDenied,
-    );
+    let digest = one.approval.digest()?;
     let mut stale = one.clone();
     stale.standing_fresh = false;
-    results.insert(
-        "H-APR-3",
-        vec![
-            check(
-                "revocation before commit invalidates evaluated plan",
-                denied,
-            ),
-            check(
-                "committed approval cannot be revoked retroactively",
-                committed && too_late,
-            ),
-            check(
-                "stale approver standing fails closed",
+    let checks = results.entry("H-APR-3").or_default();
+    checks.push(check(
+        "stale approver standing fails closed",
+        refused(
+            book.evaluate(&context, &[stale], now),
+            Outcome::PolicyDenied,
+        ),
+    ));
+    let key = EffectKey::generate(rng);
+    for (n, class) in [
+        (1, EffectClass::E1),
+        (2, EffectClass::E2),
+        (3, EffectClass::E3),
+    ] {
+        let mut before = book.clone();
+        let mut after = book.clone();
+        before.revoke(&one.approval, &one.key, now, DurationMs::ZERO)?;
+        let denied = if class == EffectClass::E1 {
+            after.consume_e1(plan.clone(), Ok(()), now, DurationMs::ZERO)?;
+            before.consume_e1(plan.clone(), Ok(()), now, DurationMs::ZERO)
+        } else {
+            let effect_id = EffectId::from_bytes([n; 32]);
+            let record = Signed::sign(
+                AttemptRecord {
+                    attempt_id: AttemptId::from_bytes([n; 16]),
+                    effect_id,
+                    request_id: context.request,
+                    claim_generation: Generation(1),
+                    effect_class: class,
+                    executor: d(1),
+                    time: now,
+                    disclosure_ref: None,
+                    args_commitment: ArgsCommitment(rtk_crypto::args_commitment(
+                        &key,
+                        &context.op,
+                        &context.args,
+                        &context.space,
+                        &effect_id,
+                    )?),
+                },
+                &a,
+            )?;
+            let event = AttemptEvent::new(record, None, plan.digests().clone())?;
+            let commit = |state: &mut ApprovalBook, ack| {
+                state.consume_attempt(plan.clone(), &event, ack, now, DurationMs::ZERO)
+            };
+            checks.push(check(
+                &format!("{class:?} missing journal acknowledgment consumes nothing"),
                 refused(
-                    book.evaluate(&context, &[stale], now),
+                    commit(&mut after, JournalResult::Unavailable),
+                    Outcome::JournalUnavailable,
+                ) && !after.consumed(digest),
+            ));
+            commit(&mut after, JournalResult::DurableApplied)?;
+            commit(&mut before, JournalResult::DurableApplied)
+        };
+        checks.push(check(
+            &format!("{class:?} revocation before commit stops execution"),
+            refused(denied, Outcome::PolicyDenied) && !before.consumed(digest),
+        ));
+        checks.push(check(
+            &format!("{class:?} committed approval cannot be revoked retroactively"),
+            after.consumed(digest)
+                && refused(
+                    after.revoke(&one.approval, &one.key, now, DurationMs::ZERO),
                     Outcome::PolicyDenied,
                 ),
-            ),
-        ],
-    );
-    let digest = one.approval.digest()?;
-    let mut pure = true;
-    for _ in 0..100 {
-        pure &= book
-            .evaluate(&context, std::slice::from_ref(&one), now)?
-            .digests()
-            .contains(&digest)
-            && !book.consumed(digest);
+        ));
     }
-    results.insert(
-        "H-APR-4",
-        vec![check(
-            "approval preflight uses evaluator and consumes nothing",
-            pure,
-        )],
-    );
-    Ok(())
+    let mut human = context.clone();
+    human.human_required = true;
+    let mut cc3 = one.clone();
+    cc3.ceremony_confirmed = true;
+    cc3.separation = ControllerSeparation::Cc3;
+    results.entry("H-RPL-10").or_default().push(check(
+        "CC-3 cannot satisfy a human-required approval",
+        refused(
+            book.evaluate(&human, &[cc3], now),
+            Outcome::SeparationRequired,
+        ),
+    ));
+    super::preflight::run(results, now, context, one)
 }

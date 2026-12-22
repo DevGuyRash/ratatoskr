@@ -86,3 +86,53 @@ async fn wal_readers_remain_responsive_and_queued_spaces_share_fair_group_commit
     assert_eq!(store.read_space_from(a, Seq(0), 20).await.unwrap().len(), 7);
     assert_eq!(store.read_space_from(b, Seq(0), 20).await.unwrap().len(), 6);
 }
+
+#[test]
+fn wal_reads_progress_when_other_blocking_work_saturates_the_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqlitePrimaryStore::open(dir.path().join("busy.db")).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_time()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let space = SpaceId::from_bytes([31; 16]);
+        let lease = SequencerLease::new(Generation(1), BrokerId::from_bytes([3; 32]));
+        store
+            .advance_generation(space, lease.generation, lease.holder)
+            .await
+            .unwrap();
+        let mut writer = store.sequenced(space, lease).await.unwrap();
+        writer
+            .append_ciphertext(DedupKey([41; 32]), vec![7])
+            .await
+            .unwrap();
+        writer.commit().await.unwrap();
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let worker = tokio::task::spawn_blocking(move || {
+            started.send(()).unwrap();
+            let _ = blocked.recv();
+        });
+        running.await.unwrap();
+        let mut reads = tokio::task::JoinSet::new();
+        for _ in 0..269 {
+            let store = store.clone();
+            reads.spawn(async move {
+                let rows = store.read_space_from(space, Seq(1), 1).await.unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].ciphertext, [7]);
+            });
+        }
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(done) = reads.join_next().await {
+                done.unwrap();
+            }
+        })
+        .await;
+        drop(release);
+        worker.await.unwrap();
+        result.expect("WAL reads must not queue behind unrelated blocking work");
+    });
+}

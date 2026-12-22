@@ -107,7 +107,7 @@ fn scans_nested_tier_one_sources_and_service_machines_with_lines() {
     assert!(
         violations
             .iter()
-            .any(|v| v.contains("src/a/b.rs:2:") && v.contains("std::fs::read")),
+            .any(|v| v.replace('\\', "/").contains("src/a/b.rs:2:") && v.contains("std::fs::read")),
         "{violations:?}"
     );
     package.name = "rtk-net".into();
@@ -131,7 +131,7 @@ fn scans_nested_tier_one_sources_and_service_machines_with_lines() {
         sans_io::check(&[package])
             .unwrap()
             .iter()
-            .any(|v| v.contains("src/machine.rs:1:"))
+            .any(|v| v.replace('\\', "/").contains("src/machine.rs:1:"))
     );
 }
 

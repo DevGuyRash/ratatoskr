@@ -189,6 +189,64 @@ fn fragment_is_client_only_and_origin_pin_rejects_redirects() {
 }
 
 #[test]
+fn every_public_hop_and_the_final_pin_require_https() {
+    let (_, _, _, provenance, fragment) = fixture();
+    let valid = PublicLinkUrl::new(fragment.origin().clone(), provenance.link).unwrap();
+    let wrong = valid.as_str().replacen("https:", "wss:", 1);
+    assert!(PublicLinkUrl::parse(&wrong).is_err());
+    assert!(fragment.share(&wrong).is_err());
+    assert!(OpenUrl::parse(&format!("{wrong}#{}", fragment.expose_fragment().as_str())).is_err());
+    let pin = Origin::parse("wss://broker.example").unwrap();
+    assert!(PublicLinkUrl::new(pin.clone(), provenance.link).is_err());
+    let foreign = Fragment::generate(pin);
+    assert!(foreign.share(valid.as_str()).is_err());
+    assert!(Fragment::parse(&foreign.expose_fragment()).is_err());
+}
+
+#[test]
+fn locators_open_both_earlier_formats_and_authenticate_the_key_id() {
+    use rtk_crypto::{AeadKey, AeadNonce};
+    use zeroize::Zeroizing;
+    let id = locator::LocatorKeyId([0; 16]);
+    let old = locator::LocatorKey::from_sealed_control(id, Zeroizing::new([8; 32]));
+    let target = LocatorTarget {
+        space: SpaceId::from_bytes([5; 16]),
+        kind: LocatorKind::Message,
+        seq: Seq(4),
+        header_digest: HeaderDigest::from_bytes([8; 32]),
+    };
+    let plaintext = rtk_codec::to_vec(&target).unwrap();
+    let cipher = AeadKey::from_bytes(Zeroizing::new([8; 32]));
+    // The two previous writers used different text encodings and associated data.
+    for (length, prefix) in [(22, b"ratatoskr.locator".as_slice()), (26, &[][..])] {
+        let nonce = AeadNonce([length as u8; 12]);
+        let mut sealed = nonce.0.to_vec();
+        let aad = [prefix, &id.0].concat();
+        sealed.extend(cipher.seal(&nonce, &aad, &plaintext).unwrap());
+        let native = format!(
+            "ratatoskr:loc/{}.{}",
+            "A".repeat(length),
+            data_encoding::BASE64URL_NOPAD.encode(&sealed)
+        );
+        let mut parsed = locator::parse(&native).unwrap();
+        assert_eq!(old.open(&parsed).unwrap(), target);
+        parsed.key_id.0[0] = 1;
+        let other =
+            locator::LocatorKey::from_sealed_control(parsed.key_id, Zeroizing::new([8; 32]));
+        assert_eq!(
+            other.open(&parsed).unwrap_err().outcome(),
+            Outcome::NotVisible
+        );
+    }
+    let current = old.seal(&target, &mut SeededRng::from_u64(178)).unwrap();
+    let (nonce, body) = current.sealed.split_at(12);
+    let decoded = cipher
+        .open(&AeadNonce(nonce.try_into().unwrap()), &id.0, body)
+        .unwrap();
+    assert_eq!(decoded.as_slice(), plaintext);
+}
+
+#[test]
 fn locators_resolve_locally_rotate_and_return_exact_outcomes() {
     let mut rng = SeededRng::from_u64(9);
     let mut keys = vec![locator::LocatorKey::generate(&mut rng)];
@@ -200,13 +258,14 @@ fn locators_resolve_locally_rotate_and_return_exact_outcomes() {
     };
     let loc = keys[0].seal(&target, &mut rng).unwrap();
     assert_eq!(locator::parse(&locator::native(&loc)).unwrap(), loc);
+    let web = locator::web(&loc, &Origin::parse("https://broker.example").unwrap()).unwrap();
+    assert_eq!(locator::parse(&web).unwrap(), loc);
+    assert!(locator::web(&loc, &Origin::parse("wss://broker.example").unwrap()).is_err());
     assert_eq!(
-        locator::parse(&locator::web(
-            &loc,
-            &Origin::parse("https://broker.example").unwrap()
-        ))
-        .unwrap(),
-        loc
+        locator::parse(&web.replacen("https:", "wss:", 1))
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotVisible
     );
     let mut state = locator::TargetState {
         target: target.clone(),

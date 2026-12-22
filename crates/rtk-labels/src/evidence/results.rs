@@ -52,7 +52,7 @@ impl EvidenceKind {
             } => {
                 valid_reference(reviewer)
                     && valid_reference(scope)
-                    && (capability.as_str() != "ceremony.cli"
+                    && (!matches!(capability.as_str(), "ceremony.cli" | "identity.device-code")
                         || usability_record
                             .as_ref()
                             .is_some_and(|r| valid_reference(r)))

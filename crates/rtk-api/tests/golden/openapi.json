@@ -544,6 +544,14 @@
           "principal": {
             "$ref": "#/components/schemas/PrincipalId"
           },
+          "relay_certificate": {
+            "description": "For relay-sealed mail, the caller's armored OpenPGP certificate. The bridge encrypts only\nto the key the caller's live mail-encryption binding names in it (PRD §4.11, §17.6).",
+            "maxLength": 1048576,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "space": {
             "$ref": "#/components/schemas/SpaceId"
           },
@@ -566,11 +574,40 @@
         "additionalProperties": false,
         "description": "Prepare the two-sided platform-account-linking ceremony.",
         "properties": {
+          "code": {
+            "description": "Second phase: the one-time code the platform account received.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "confirmation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Rce"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Canonical RCE artifact: Signed<CeremonyConfirmation>. Verified against the principal's enrolled devices."
+          },
           "platform_account": {
             "type": "string"
           },
           "principal": {
             "$ref": "#/components/schemas/PrincipalId"
+          },
+          "proposal": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProposalId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Second phase: the proposal the first phase returned. Absent in the first phase, which\nasks the bridge to post a one-time code to the platform account."
           },
           "registration": {
             "$ref": "#/components/schemas/RegistrationId"
@@ -1237,6 +1274,13 @@
           },
           "enforcement": {
             "$ref": "#/components/schemas/EnforcementClass"
+          },
+          "s2_guidance": {
+            "description": "Platform guidance for a user installation that cannot provide S2 custody.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "unavailable": {
             "items": {
@@ -2408,30 +2452,37 @@
         "type": "object"
       },
       "DmRequest": {
-        "additionalProperties": false,
-        "description": "Open or create a direct space, optionally replacing a bridged conversation without copying history.",
-        "properties": {
-          "from_bridged": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/SpaceId"
+        "anyOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "new": {
+                "default": false,
+                "type": "boolean"
               },
-              {
-                "type": "null"
+              "target": {
+                "$ref": "#/components/schemas/PrincipalTarget"
               }
-            ]
+            },
+            "required": [
+              "target"
+            ],
+            "type": "object"
           },
-          "new": {
-            "default": false,
-            "type": "boolean"
-          },
-          "target": {
-            "$ref": "#/components/schemas/PrincipalTarget"
+          {
+            "additionalProperties": false,
+            "properties": {
+              "from_bridged": {
+                "$ref": "#/components/schemas/SpaceId"
+              }
+            },
+            "required": [
+              "from_bridged"
+            ],
+            "type": "object"
           }
-        },
-        "required": [
-          "target"
         ],
+        "description": "A direct target, or a source whose authenticated pair lock determines the peer (§6.11).",
         "type": "object"
       },
       "DurationMs": {
@@ -2520,8 +2571,40 @@
         "type": "string"
       },
       "EnrollLink": {
-        "description": "One step of an out-of-band device link (§4.3). Each artifact is shown on one device and\ncarried to the other as a QR code or typed text, never through the broker.",
+        "description": "Headless enrollment (§4.2) or a native handoff. Device-link artifacts (§4.3)\nare carried out of band, never through the broker.",
         "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "Prove a fresh device key and show a short code for a human approver.",
+            "properties": {
+              "step": {
+                "const": "device-code",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Retrieve a separate device's approval with the original device signing key.",
+            "properties": {
+              "step": {
+                "const": "poll-device-code",
+                "type": "string"
+              },
+              "ticket": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "ticket"
+            ],
+            "type": "object"
+          },
           {
             "additionalProperties": false,
             "description": "On a device of the principal: the invitation to show the new device.",
@@ -2874,7 +2957,7 @@
                 "type": "null"
               }
             ],
-            "description": "One step of linking a new device over a channel that does not pass through the broker."
+            "description": "An enrollment step, including native device-code requests to the org broker."
           },
           "new_device": {
             "type": "boolean"
@@ -2973,6 +3056,16 @@
               }
             ],
             "description": "Canonical RCE artifact: Signed<LinkOffer>, to carry to the inviting device."
+          },
+          "pending_device_code": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PendingDeviceCode"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "presentation": {
             "anyOf": [
@@ -3927,6 +4020,460 @@
           }
         ]
       },
+      "ExtensionAuthorizeRequest": {
+        "additionalProperties": false,
+        "description": "Sequence a space creator's matching extension rights for a member, keeping the member's\nother authority. Only the rights the operator's modules define can be conferred.",
+        "properties": {
+          "principal": {
+            "$ref": "#/components/schemas/PrincipalId"
+          },
+          "rights": {
+            "items": {
+              "$ref": "#/components/schemas/Right"
+            },
+            "type": "array"
+          },
+          "space": {
+            "$ref": "#/components/schemas/SpaceId"
+          }
+        },
+        "required": [
+          "space",
+          "principal",
+          "rights"
+        ],
+        "type": "object"
+      },
+      "ExtensionCapability": {
+        "description": "A host privilege conferred by one `ext:grant:<capability>` request (PRD §16.4). Secret use\nis not offered: an extension that needs a credential reaches it through the gate (§7.11).",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "capability": {
+                "const": "metadata",
+                "type": "string"
+              }
+            },
+            "required": [
+              "capability"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "capability": {
+                "const": "plaintext",
+                "type": "string"
+              }
+            },
+            "required": [
+              "capability"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "capability": {
+                "const": "output",
+                "type": "string"
+              }
+            },
+            "required": [
+              "capability"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "capability": {
+                "const": "log",
+                "type": "string"
+              }
+            },
+            "required": [
+              "capability"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "capability": {
+                "const": "state",
+                "type": "string"
+              }
+            },
+            "required": [
+              "capability"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "capability": {
+                "const": "resources",
+                "type": "string"
+              }
+            },
+            "required": [
+              "capability"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "capability": {
+                "const": "timer",
+                "type": "string"
+              }
+            },
+            "required": [
+              "capability"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "One exact HTTPS origin; redirects are never followed (§16.2).",
+            "properties": {
+              "capability": {
+                "const": "network",
+                "type": "string"
+              },
+              "origin": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "capability",
+              "origin"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "ExtensionGrantRequest": {
+        "additionalProperties": false,
+        "description": "Send one signed `ext:grant:<capability>` request (PRD §16.4). It binds the capability to an\ninstance generation, a space, the principal who may use it, and one operation.",
+        "properties": {
+          "capability": {
+            "$ref": "#/components/schemas/ExtensionCapability"
+          },
+          "capability_ref": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Rce"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Canonical RCE artifact: CapabilityRef. Signatures and authority are verified by the executor."
+          },
+          "expires_at": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "generation": {
+            "$ref": "#/components/schemas/Generation"
+          },
+          "instance": {
+            "$ref": "#/components/schemas/RegistrationId"
+          },
+          "invocation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RequestId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When present the grant is consumed by that one invocation and by no other."
+          },
+          "operation": {
+            "type": "string"
+          },
+          "principal": {
+            "$ref": "#/components/schemas/PrincipalId"
+          },
+          "request": {
+            "$ref": "#/components/schemas/RequestId",
+            "description": "The grant request's own identity; `ext.invoke` and `ext.swap` name grants by it."
+          },
+          "space": {
+            "$ref": "#/components/schemas/SpaceId"
+          },
+          "thread": {
+            "$ref": "#/components/schemas/ThreadId"
+          }
+        },
+        "required": [
+          "space",
+          "thread",
+          "request",
+          "instance",
+          "generation",
+          "principal",
+          "operation",
+          "capability",
+          "expires_at"
+        ],
+        "type": "object"
+      },
+      "ExtensionInstallRequest": {
+        "additionalProperties": false,
+        "description": "Start the extension of `namespace` for this endpoint in `space` (PRD §16.4). Installation\ngrants no capability.",
+        "properties": {
+          "namespace": {
+            "type": "string"
+          },
+          "space": {
+            "$ref": "#/components/schemas/SpaceId"
+          }
+        },
+        "required": [
+          "space",
+          "namespace"
+        ],
+        "type": "object"
+      },
+      "ExtensionInstallation": {
+        "properties": {
+          "destinations": {
+            "description": "Every destination the extension was declared with before it could receive anything.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "generation": {
+            "$ref": "#/components/schemas/Generation"
+          },
+          "instance": {
+            "$ref": "#/components/schemas/RegistrationId"
+          },
+          "module_hash": {
+            "contentEncoding": "base64",
+            "description": "SHA-256 of the installed module, as base64.",
+            "maxLength": 5592408,
+            "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+            "type": "string"
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "plaintext_recipient": {
+            "description": "Whether the extension receives plaintext, and so is a declared plaintext recipient.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "instance",
+          "generation",
+          "namespace",
+          "module_hash",
+          "plaintext_recipient",
+          "destinations"
+        ],
+        "type": "object"
+      },
+      "ExtensionInvocation": {
+        "properties": {
+          "completion": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MessageRef"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The accepted result message that closed the request."
+          },
+          "output": {
+            "items": {
+              "$ref": "#/components/schemas/ExtensionOutput"
+            },
+            "type": "array"
+          },
+          "request": {
+            "$ref": "#/components/schemas/RequestId"
+          },
+          "value": {
+            "format": "int32",
+            "maximum": 2147483647,
+            "minimum": -2147483648,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "request",
+          "value",
+          "output"
+        ],
+        "type": "object"
+      },
+      "ExtensionInvokeRequest": {
+        "additionalProperties": false,
+        "description": "Execute the held request for an extension operation under the named grants.",
+        "properties": {
+          "grants": {
+            "items": {
+              "$ref": "#/components/schemas/RequestId"
+            },
+            "type": "array"
+          },
+          "request": {
+            "$ref": "#/components/schemas/RequestId"
+          },
+          "space": {
+            "$ref": "#/components/schemas/SpaceId"
+          }
+        },
+        "required": [
+          "space",
+          "request",
+          "grants"
+        ],
+        "type": "object"
+      },
+      "ExtensionOutput": {
+        "properties": {
+          "bytes": {
+            "contentEncoding": "base64",
+            "description": "Untrusted bytes; they carry no authority and are never a secret value.",
+            "maxLength": 5592408,
+            "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+            "type": "string"
+          },
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provenance": {
+            "$ref": "#/components/schemas/ExtensionProvenance"
+          },
+          "trust_floor": {
+            "$ref": "#/components/schemas/ExtensionTrustFloor"
+          }
+        },
+        "required": [
+          "provenance",
+          "trust_floor",
+          "bytes"
+        ],
+        "type": "object"
+      },
+      "ExtensionProvenance": {
+        "properties": {
+          "generation": {
+            "$ref": "#/components/schemas/Generation"
+          },
+          "instance": {
+            "$ref": "#/components/schemas/RegistrationId"
+          },
+          "module_hash": {
+            "contentEncoding": "base64",
+            "maxLength": 5592408,
+            "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+            "type": "string"
+          },
+          "namespace": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "instance",
+          "generation",
+          "namespace",
+          "module_hash"
+        ],
+        "type": "object"
+      },
+      "ExtensionSwap": {
+        "properties": {
+          "cause": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "generation": {
+            "$ref": "#/components/schemas/Generation",
+            "description": "The generation now running: the new module's, or a fresh one after a rollback."
+          },
+          "old_generation": {
+            "$ref": "#/components/schemas/Generation"
+          },
+          "outstanding_effects": {
+            "description": "External effects the old generation started; the swap revokes none of them.",
+            "items": {
+              "$ref": "#/components/schemas/Rce"
+            },
+            "type": "array"
+          },
+          "rolled_back": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "old_generation",
+          "generation",
+          "rolled_back",
+          "outstanding_effects"
+        ],
+        "type": "object"
+      },
+      "ExtensionSwapRequest": {
+        "additionalProperties": false,
+        "description": "Replace the running module of `namespace` with another operator-provisioned module.\n`grants` are the explicit authorizations for the next generation, including any added\ncapability (PRD §16.4–16.5).",
+        "properties": {
+          "grants": {
+            "items": {
+              "$ref": "#/components/schemas/RequestId"
+            },
+            "type": "array"
+          },
+          "module_hash": {
+            "contentEncoding": "base64",
+            "maxLength": 5592408,
+            "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+            "type": "string"
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "space": {
+            "$ref": "#/components/schemas/SpaceId"
+          }
+        },
+        "required": [
+          "space",
+          "namespace",
+          "module_hash",
+          "grants"
+        ],
+        "type": "object"
+      },
+      "ExtensionTrustFloor": {
+        "description": "Extension output keeps its provenance and the lowest trust floor wherever it goes (§16.2c).",
+        "enum": [
+          "external"
+        ],
+        "type": "string"
+      },
       "ExternalEffectScope": {
         "enum": [
           "notify",
@@ -4857,6 +5404,17 @@
           "mode": {
             "$ref": "#/components/schemas/RetrievalMode"
           },
+          "passphrase_transfer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TransferId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Caller-private passphrase handoff for L2: the inner factor of the box, never a URL query\nor a JSON value. It never leaves the caller's staging namespace and this endpoint."
+          },
           "rights": {
             "items": {
               "$ref": "#/components/schemas/Right"
@@ -4875,6 +5433,16 @@
           },
           "space": {
             "$ref": "#/components/schemas/SpaceId"
+          },
+          "uses": {
+            "description": "How many deposits a drop box (`verb = post`) takes: its quota (§13.5).",
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "verb": {
             "$ref": "#/components/schemas/LinkVerb"
@@ -4919,8 +5487,30 @@
             ],
             "description": "Canonical RCE artifact: CapabilityRef. Signatures and authority are verified by the executor."
           },
+          "credential_transfer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TransferId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Caller-private handoff of the link's holder factor (its URL with the key in the\nfragment), for a link this endpoint did not create."
+          },
           "link": {
             "$ref": "#/components/schemas/LinkId"
+          },
+          "passphrase_transfer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TransferId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Caller-private passphrase handoff for an L2 box."
           }
         },
         "required": [
@@ -4938,11 +5528,33 @@
             "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
             "type": "string"
           },
+          "credential_transfer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TransferId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Caller-private handoff of the drop box's URL with its key fragment, for a box this\nendpoint has not opened yet."
+          },
           "idempotency_key": {
             "$ref": "#/components/schemas/RequestId"
           },
           "link": {
             "$ref": "#/components/schemas/LinkId"
+          },
+          "passphrase_transfer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TransferId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Caller-private passphrase handoff for an L2 drop box."
           }
         },
         "required": [
@@ -4985,6 +5597,27 @@
                 "type": "null"
               }
             ]
+          },
+          "credential_size": {
+            "description": "The exact size in bytes of that handoff, which a transfer read must be given.",
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "credential_transfer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TransferId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The creator's private handoff of the shareable URL with its key fragment, available\nonly in the caller's own staging namespace and only in the reply to the creation."
           },
           "expiry": {
             "$ref": "#/components/schemas/Timestamp"
@@ -5608,6 +6241,12 @@
           },
           "sender_alias": {
             "type": "boolean"
+          },
+          "target": {
+            "description": "Where the platform delivers the caller's notices: a mailbox address, a channel or user\nID, an issue number or a phone number, in the platform's own syntax. The caller's own\nchoice; never taken from a message.",
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
           }
         },
         "required": [
@@ -5617,7 +6256,8 @@
           "replies",
           "sender_alias",
           "choice",
-          "cadence"
+          "cadence",
+          "target"
         ],
         "type": "object"
       },
@@ -6360,12 +7000,39 @@
                 "type": "null"
               }
             ]
+          },
+          "passphrase_transfer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TransferId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Caller-private passphrase handoff: with it the paste is an L2 link."
           }
         },
         "required": [
           "content",
           "once",
           "expiry"
+        ],
+        "type": "object"
+      },
+      "PendingDeviceCode": {
+        "description": "Public reference to a pending headless enrollment. Polling requires the device key.",
+        "properties": {
+          "principal": {
+            "$ref": "#/components/schemas/PrincipalId"
+          },
+          "ticket": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "principal",
+          "ticket"
         ],
         "type": "object"
       },
@@ -9150,6 +9817,225 @@
           }
         ]
       },
+      "Reply_ExtensionInstallation": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/ExtensionInstallation"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ExtensionInstallation"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Reply_ExtensionInvocation": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/ExtensionInvocation"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ExtensionInvocation"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Reply_ExtensionSwap": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/ExtensionSwap"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ExtensionSwap"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "Reply_GatewayView": {
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
@@ -11632,6 +12518,152 @@
           }
         ]
       },
+      "Reply_SecretBackupView": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/SecretBackupView"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SecretBackupView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Reply_SecretForwardResult": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/SecretForwardResult"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SecretForwardResult"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "Reply_SecretIngestPlan": {
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
@@ -11676,6 +12708,79 @@
                 "anyOf": [
                   {
                     "$ref": "#/components/schemas/SecretIngestPlan"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Reply_SecretPutResult": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/SecretPutResult"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SecretPutResult"
                   },
                   {
                     "type": "null"
@@ -13307,6 +14412,66 @@
         ],
         "type": "object"
       },
+      "Response_ExtensionInstallation": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_ExtensionInstallation"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
+      "Response_ExtensionInvocation": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_ExtensionInvocation"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
+      "Response_ExtensionSwap": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_ExtensionSwap"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
       "Response_GatewayView": {
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
@@ -13987,6 +15152,46 @@
         ],
         "type": "object"
       },
+      "Response_SecretBackupView": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_SecretBackupView"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
+      "Response_SecretForwardResult": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_SecretForwardResult"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
       "Response_SecretIngestPlan": {
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
@@ -13995,6 +15200,26 @@
           },
           "reply": {
             "$ref": "#/components/schemas/Reply_SecretIngestPlan"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
+      "Response_SecretPutResult": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_SecretPutResult"
           },
           "schema": {
             "$ref": "#/components/schemas/CapabilityId"
@@ -14622,6 +15847,17 @@
         "additionalProperties": false,
         "description": "Launch a scoped agent with per-process handle mounts; never inline credentials.",
         "properties": {
+          "budget": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Rce"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The monetary ledger a provider adapter's calls reserve their defensible maximum\nagainst before the call, and settle on with the provider's usage (§14.3)."
+          },
           "command": {
             "items": {
               "type": "string"
@@ -14812,6 +16048,45 @@
           }
         ]
       },
+      "SecretBackupRequest": {
+        "additionalProperties": false,
+        "description": "Back up this daemon's custodian keys and the secrets it holds (§7.9 \"Endpoint backups\",\n§7.11 \"Backups\"): only on the user's opt-in with the custodian's exact declaration, and only\nsealed to the user's recovery key. No secret with a partitioned budget slice is included.",
+        "properties": {
+          "declaration": {
+            "description": "The opt-in declaration, word for word.",
+            "type": "string"
+          },
+          "recovery_key": {
+            "description": "The recovery key both parts are sealed to: an X25519 public key, 64 hexadecimal digits.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "recovery_key",
+          "declaration"
+        ],
+        "type": "object"
+      },
+      "SecretBackupView": {
+        "description": "A custody backup: only ciphertext sealed to the recovery key, and the secrets in it.",
+        "properties": {
+          "backup": {
+            "$ref": "#/components/schemas/Rce",
+            "description": "Canonical RCE artifact: CustodyBackup, sealed to the recovery key."
+          },
+          "secrets": {
+            "items": {
+              "$ref": "#/components/schemas/SecretHandleId"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "backup",
+          "secrets"
+        ],
+        "type": "object"
+      },
       "SecretBudgetInput": {
         "oneOf": [
           {
@@ -14904,6 +16179,28 @@
         ],
         "type": "object"
       },
+      "SecretCreated": {
+        "additionalProperties": false,
+        "description": "A secret the custodian generated at `secret.put`: only its handle and public part leave\ncustody, and its `secret` message is sequenced in the space.",
+        "properties": {
+          "generation": {
+            "$ref": "#/components/schemas/Generation"
+          },
+          "message": {
+            "$ref": "#/components/schemas/MessageRef",
+            "description": "The secret's `secret` message, as sequenced in its space."
+          },
+          "secret": {
+            "$ref": "#/components/schemas/SecretView"
+          }
+        },
+        "required": [
+          "secret",
+          "generation",
+          "message"
+        ],
+        "type": "object"
+      },
       "SecretDestination": {
         "oneOf": [
           {
@@ -14963,6 +16260,125 @@
           }
         ]
       },
+      "SecretExchangeInput": {
+        "additionalProperties": false,
+        "description": "The OAuth 2.0 authorization-code redemption an `exchange` performs (RFC 6749 §4.1.3).",
+        "properties": {
+          "client_id": {
+            "description": "The OAuth client identifier.",
+            "type": "string"
+          },
+          "redirect_uri": {
+            "description": "The redirect URI the code was issued for.",
+            "type": "string"
+          },
+          "token_url": {
+            "description": "The issuer's token endpoint: an exact HTTPS URL the custodian's network policy admits.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "token_url",
+          "client_id",
+          "redirect_uri"
+        ],
+        "type": "object"
+      },
+      "SecretForwardRequest": {
+        "additionalProperties": false,
+        "description": "Forward a `secret` message unchanged (§7.11 S1 carry): its envelopes, sealed to the final\nrecipients' custodian keys, and the creator-signed policy go into another space as they are.\nThe carrier opens nothing; it needs `secret:share` where the message is.",
+        "properties": {
+          "message": {
+            "$ref": "#/components/schemas/MessageRef"
+          },
+          "space": {
+            "$ref": "#/components/schemas/SpaceId"
+          },
+          "thread": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ThreadId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The thread to forward into; the space's main thread when absent."
+          }
+        },
+        "required": [
+          "message",
+          "space"
+        ],
+        "type": "object"
+      },
+      "SecretForwardResult": {
+        "additionalProperties": false,
+        "description": "The forwarded `secret` message, as sequenced in the target space.",
+        "properties": {
+          "message": {
+            "$ref": "#/components/schemas/MessageRef"
+          }
+        },
+        "required": [
+          "message"
+        ],
+        "type": "object"
+      },
+      "SecretGenerateInput": {
+        "description": "What `generate` creates inside the custodian (§7.11 \"generate\").",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "An Ed25519 signing key (kind `signing-key` or `ssh-key`); its public key is exported.",
+            "properties": {
+              "kind": {
+                "const": "ed25519-signing-key",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A random token of `bytes` random bytes (16 to 64), hex-encoded inside the custodian\n(kind `token`, `password` or `opaque`).",
+            "properties": {
+              "bytes": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "const": "token",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "bytes"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A random 32-byte MAC key (kind `mac-key`).",
+            "properties": {
+              "kind": {
+                "const": "mac-key",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "SecretHandleId": {
         "pattern": "^secret:[a-z2-7]{25}[aeimquy4]$",
         "type": "string"
@@ -14992,6 +16408,15 @@
           "request"
         ],
         "type": "object"
+      },
+      "SecretInputSource": {
+        "description": "Where the creator read an imported value. No file name or content travels on this API.",
+        "enum": [
+          "stdin",
+          "terminal",
+          "file"
+        ],
+        "type": "string"
       },
       "SecretKind": {
         "enum": [
@@ -15344,14 +16769,63 @@
         "additionalProperties": false,
         "description": "Prepare direct custodian ingestion using the canonical metadata; the API cannot carry a value.",
         "properties": {
+          "exchange": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SecretExchangeInput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With `origin: exchange`, the issuer the custodian redeems an authorization code at\n(§7.11 \"exchange\", §10.6). The code itself, followed by a line feed and the PKCE code\nverifier when the authorization used one, is the value the CLI streams to the custodian:\nit never passes through the endpoint."
+          },
+          "generate": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SecretGenerateInput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With `origin: generate`, what the custodian creates; nothing but its public part ever\nleaves it (§7.11 \"generate\"). No value is uploaded, so `value_len` is 0."
+          },
           "metadata": {
             "$ref": "#/components/schemas/SecretMetadataInput"
+          },
+          "rotates": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SecretHandleId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Rotate this handle (§7.11 \"rotate\"): the new value takes the same handle ID under the\nnext policy generation, and custodians use the newest generation they hold. Use counts\nstart afresh; an imported value keeps the lineage and its spent bits, a generated one\nstarts an independent lineage."
+          },
+          "source": {
+            "$ref": "#/components/schemas/SecretInputSource"
           }
         },
         "required": [
           "metadata"
         ],
         "type": "object"
+      },
+      "SecretPutResult": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/SecretIngestPlan",
+            "description": "The custodian handoff: completed means the plan exists, not that a value was ingested."
+          },
+          {
+            "$ref": "#/components/schemas/SecretCreated",
+            "description": "A generated secret, sealed in custody and published to its space."
+          }
+        ],
+        "description": "What `secret.put` produced: the custodian handoff for a value the CLI streams, or a secret\nthe custodian already created (§7.11 \"generate\", when its policy needs no ceremony)."
       },
       "SecretRelayRequest": {
         "additionalProperties": false,
@@ -15388,6 +16862,20 @@
         },
         "required": [
           "reservation"
+        ],
+        "type": "object"
+      },
+      "SecretRestoreRequest": {
+        "additionalProperties": false,
+        "description": "Restore a custody backup into this daemon's custodian, which must hold no secret yet (§7.9,\n§7.11 \"Backups\"). The API carries only the sealed backup; the recovery key goes from the CLI\nstraight to the custodian through the handoff this returns.",
+        "properties": {
+          "backup": {
+            "$ref": "#/components/schemas/Rce",
+            "description": "Canonical RCE artifact: CustodyBackup, sealed to the recovery key."
+          }
+        },
+        "required": [
+          "backup"
         ],
         "type": "object"
       },
@@ -15628,6 +17116,13 @@
           "handle": {
             "$ref": "#/components/schemas/Rce",
             "description": "Canonical RCE artifact: SecretHandle. Signatures and authority are verified by the executor."
+          },
+          "public_key": {
+            "description": "For a generated key, its public part as lowercase hex: the only part of a generated\nvalue that leaves the custodian (§7.11 \"generate\").",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -16751,6 +18246,13 @@
       "VeiledUseInput": {
         "additionalProperties": false,
         "properties": {
+          "alphabet_bits": {
+            "description": "The declared alphabet of each release: 2^bits symbols, of which `sealed` and the error\nsymbol are two; every release is charged this many bits (§7.11 C1, CI-5).",
+            "format": "uint8",
+            "maximum": 16,
+            "minimum": 2,
+            "type": "integer"
+          },
           "arguments": {
             "description": "Exact permitted argument vector, including order.",
             "items": {
@@ -16769,7 +18271,8 @@
         "required": [
           "form",
           "executable_digest",
-          "arguments"
+          "arguments",
+          "alphabet_bits"
         ],
         "type": "object"
       },
@@ -16840,6 +18343,22 @@
         "required": [
           "requested",
           "granted"
+        ],
+        "type": "object"
+      },
+      "WebhookChallenge": {
+        "description": "Serve the signed token verbatim at the HTTPS well-known URL (§17.3).",
+        "properties": {
+          "token": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "url",
+          "token"
         ],
         "type": "object"
       },
@@ -17080,8 +18599,26 @@
       "WebhookView": {
         "description": "Public registration state, without signing secrets.",
         "properties": {
+          "challenge": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WebhookChallenge"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only the device that registered the transport receives the origin proof."
+          },
           "generation": {
             "$ref": "#/components/schemas/Generation"
+          },
+          "internal_exception": {
+            "description": "Operator-approved private origin, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "kind": {
             "$ref": "#/components/schemas/WebhookKind"
@@ -18770,7 +20307,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.bridge.attach/2"
+                          "const": "cli.json.bridge.attach/3"
                         }
                       }
                     }
@@ -18795,7 +20332,7 @@
         },
         "summary": "Attach a declared bridge; this never grants author opt-in.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.bridge.attach/2",
+        "x-rtk-json-capability": "cli.json.bridge.attach/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",
@@ -19220,7 +20757,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.bridge.link/2"
+                          "const": "cli.json.bridge.link/3"
                         }
                       }
                     }
@@ -19245,7 +20782,7 @@
         },
         "summary": "Prepare a two-sided platform-account-linking ceremony.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.bridge.link/2",
+        "x-rtk-json-capability": "cli.json.bridge.link/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -26155,7 +27692,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.device.rotate/3"
+                          "const": "cli.json.device.rotate/4"
                         }
                       }
                     }
@@ -26180,7 +27717,7 @@
         },
         "summary": "Prepare a device-key rotation without exposing private keys.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.device.rotate/3",
+        "x-rtk-json-capability": "cli.json.device.rotate/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -26597,7 +28134,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.dm/3"
+                          "const": "cli.json.dm/4"
                         }
                       }
                     }
@@ -26620,9 +28157,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Open a direct space with contact consent.",
+        "summary": "Open a direct space with contact consent using a target or a linked bridged pair.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.dm/3",
+        "x-rtk-json-capability": "cli.json.dm/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -27345,7 +28882,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.enroll/3"
+                          "const": "cli.json.enroll/4"
                         }
                       }
                     }
@@ -27368,9 +28905,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Prepare enrollment and link a new device out of band, with separated secret-material handling.",
+        "summary": "Prepare enrollment, begin or poll a headless device code, or link a new device out of band.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.enroll/3",
+        "x-rtk-json-capability": "cli.json.enroll/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -27693,6 +29230,826 @@
           "unknown",
           "unsupported-for-reach-class",
           "unsupported-requirement"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
+    "/v1/operations/ext.authorize": {
+      "post": {
+        "operationId": "ext.authorize",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExtensionAuthorizeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_Committed"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "ext.authorize"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.ext.authorize/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Sequence a space creator's extension grant and operation rights for a member, keeping the member's other authority.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.ext.authorize/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "broker-record-regressed",
+          "capability-absent",
+          "capability-withdrawn",
+          "cas-conflict",
+          "ceremony-required",
+          "declined-by-recipient-policy",
+          "device-duplicate",
+          "failed",
+          "fenced",
+          "handle-retired",
+          "handle-unavailable",
+          "journal-unavailable",
+          "leave-pending",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "prohibited-combination",
+          "separation-required",
+          "signature-invalid",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "unsupported-for-reach-class",
+          "unsupported-requirement"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
+    "/v1/operations/ext.grant": {
+      "post": {
+        "operationId": "ext.grant",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExtensionGrantRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_RequestView"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "ext.grant"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.ext.grant/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Send one signed grant of a single extension capability, bound to an instance generation, space, principal and operation.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.ext.grant/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "budget-denied",
+          "budget-unboundable",
+          "burn-conflicts-acceptance-contract",
+          "burn-conflicts-retention-floor",
+          "burned-before-delivery",
+          "capability-absent",
+          "capability-withdrawn",
+          "cas-conflict",
+          "cell-would-seal",
+          "ceremony-required",
+          "declined-by-executor",
+          "declined-by-recipient-policy",
+          "dependency-burned",
+          "dependency-missing",
+          "durably-queued",
+          "epoch-stale",
+          "expired-unacknowledged",
+          "expired-undelivered",
+          "expired-unmet",
+          "extension-budget-exceeded",
+          "failed",
+          "fenced",
+          "fired",
+          "header-mismatch",
+          "imported, pending-activation",
+          "issuance-aborted",
+          "journal-unavailable",
+          "malformed",
+          "mention-unresolved",
+          "no-willing-executor",
+          "not-admitted",
+          "not-found",
+          "not-notified",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "prohibited-combination",
+          "quote-denied-by-author",
+          "quote-hidden",
+          "quote-not-in-target",
+          "quote-weakens-class",
+          "secret-budget-exhausted",
+          "secret-budget-unreachable",
+          "secret-budget-zero-veiled-refused",
+          "secret-use-denied",
+          "separation-required",
+          "signature-invalid",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "twin-not-distinct",
+          "twin-not-independent",
+          "unregistered-target",
+          "unsupported-for-reach-class",
+          "unsupported-for-recipient",
+          "unsupported-requirement",
+          "valid, not delivered",
+          "wake-denied",
+          "wake-downgraded",
+          "withheld"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
+    "/v1/operations/ext.install": {
+      "post": {
+        "operationId": "ext.install",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExtensionInstallRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_ExtensionInstallation"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "ext.install"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.ext.install/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Start an operator-provisioned extension for this endpoint, declared as a plaintext recipient before it can receive anything; installing grants no capability.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.ext.install/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "burned-before-delivery",
+          "capability-absent",
+          "capability-withdrawn",
+          "ceremony-required",
+          "declined-by-recipient-policy",
+          "failed",
+          "fenced",
+          "journal-unavailable",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "prohibited-combination",
+          "separation-required",
+          "signature-invalid",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "unsupported-for-reach-class",
+          "unsupported-for-recipient",
+          "unsupported-requirement",
+          "withheld"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
+    "/v1/operations/ext.invoke": {
+      "post": {
+        "operationId": "ext.invoke",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExtensionInvokeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_ExtensionInvocation"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "ext.invoke"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.ext.invoke/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Execute a held extension request in the isolated extension process under separately verified grants.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.ext.invoke/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "budget-denied",
+          "budget-unboundable",
+          "burn-conflicts-acceptance-contract",
+          "burn-conflicts-retention-floor",
+          "burned-before-delivery",
+          "capability-absent",
+          "capability-withdrawn",
+          "cas-conflict",
+          "cell-would-seal",
+          "ceremony-required",
+          "declined-by-executor",
+          "declined-by-recipient-policy",
+          "dependency-burned",
+          "dependency-missing",
+          "durably-queued",
+          "epoch-stale",
+          "expired-unacknowledged",
+          "expired-undelivered",
+          "expired-unmet",
+          "extension-budget-exceeded",
+          "failed",
+          "fenced",
+          "fired",
+          "header-mismatch",
+          "imported, pending-activation",
+          "issuance-aborted",
+          "journal-unavailable",
+          "malformed",
+          "mention-unresolved",
+          "no-willing-executor",
+          "not-admitted",
+          "not-found",
+          "not-notified",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "prohibited-combination",
+          "quote-denied-by-author",
+          "quote-hidden",
+          "quote-not-in-target",
+          "quote-weakens-class",
+          "secret-budget-exhausted",
+          "secret-budget-unreachable",
+          "secret-budget-zero-veiled-refused",
+          "secret-use-denied",
+          "separation-required",
+          "signature-invalid",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "twin-not-distinct",
+          "twin-not-independent",
+          "unregistered-target",
+          "unsupported-for-reach-class",
+          "unsupported-for-recipient",
+          "unsupported-requirement",
+          "valid, not delivered",
+          "wake-denied",
+          "wake-downgraded",
+          "withheld"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
+    "/v1/operations/ext.swap": {
+      "post": {
+        "operationId": "ext.swap",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExtensionSwapRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_ExtensionSwap"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "ext.swap"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.ext.swap/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Hot-swap an extension to another provisioned module: quiesce, revoke, migrate, then activate or roll back under a fresh generation.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.ext.swap/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "burned-before-delivery",
+          "capability-absent",
+          "capability-withdrawn",
+          "ceremony-required",
+          "declined-by-recipient-policy",
+          "failed",
+          "fenced",
+          "journal-unavailable",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "prohibited-combination",
+          "separation-required",
+          "signature-invalid",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "unsupported-for-reach-class",
+          "unsupported-for-recipient",
+          "unsupported-requirement",
+          "withheld"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -31669,7 +34026,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.link.create/2"
+                          "const": "cli.json.link.create/3"
                         }
                       }
                     }
@@ -31694,7 +34051,7 @@
         },
         "summary": "Create a declared link with an explicit level, verb and expiry.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.link.create/2",
+        "x-rtk-json-capability": "cli.json.link.create/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burn-conflicts-retention-floor",
@@ -31820,7 +34177,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.link.get/2"
+                          "const": "cli.json.link.get/3"
                         }
                       }
                     }
@@ -31845,7 +34202,7 @@
         },
         "summary": "Read public link metadata.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.link.get/2",
+        "x-rtk-json-capability": "cli.json.link.get/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -31964,7 +34321,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.link.list/2"
+                          "const": "cli.json.link.list/3"
                         }
                       }
                     }
@@ -31989,7 +34346,7 @@
         },
         "summary": "List links visible to the caller.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.link.list/2",
+        "x-rtk-json-capability": "cli.json.link.list/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -32108,7 +34465,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.link.open/2"
+                          "const": "cli.json.link.open/3"
                         }
                       }
                     }
@@ -32133,7 +34490,7 @@
         },
         "summary": "Open a link using an existing scoped credential reference.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.link.open/2",
+        "x-rtk-json-capability": "cli.json.link.open/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burn-conflicts-retention-floor",
@@ -32262,7 +34619,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.link.post/2"
+                          "const": "cli.json.link.post/3"
                         }
                       }
                     }
@@ -32287,7 +34644,7 @@
         },
         "summary": "Post ciphertext to a drop box under send idempotency.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.link.post/2",
+        "x-rtk-json-capability": "cli.json.link.post/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burn-conflicts-retention-floor",
@@ -32413,7 +34770,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.link.redeem/2"
+                          "const": "cli.json.link.redeem/3"
                         }
                       }
                     }
@@ -32438,7 +34795,7 @@
         },
         "summary": "Explicitly redeem a once-mode link; GET never consumes it.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.link.redeem/2",
+        "x-rtk-json-capability": "cli.json.link.redeem/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burn-conflicts-retention-floor",
@@ -34455,7 +36812,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.notify.add/2"
+                          "const": "cli.json.notify.add/3"
                         }
                       }
                     }
@@ -34480,7 +36837,7 @@
         },
         "summary": "Register the caller's fixed-schema platform notifications.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.notify.add/2",
+        "x-rtk-json-capability": "cli.json.notify.add/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",
@@ -35164,7 +37521,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.paste/3"
+                          "const": "cli.json.paste/4"
                         }
                       }
                     }
@@ -35189,7 +37546,7 @@
         },
         "summary": "Create an authenticated transient-space paste; anonymous pastes do not exist.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.paste/3",
+        "x-rtk-json-capability": "cli.json.paste/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burn-conflicts-retention-floor",
@@ -35315,7 +37672,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.preflight/13"
+                          "const": "cli.json.preflight/14"
                         }
                       }
                     }
@@ -35340,7 +37697,7 @@
         },
         "summary": "Evaluate a proposed action on a named snapshot without consuming state.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.preflight/13",
+        "x-rtk-json-capability": "cli.json.preflight/14",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -39855,7 +42212,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.run/3"
+                          "const": "cli.json.run/4"
                         }
                       }
                     }
@@ -39880,9 +42237,11 @@
         },
         "summary": "Run a tool confined, with scoped per-process secret mounts; return its exit status and scrubbed output.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.run/3",
+        "x-rtk-json-capability": "cli.json.run/4",
         "x-rtk-outcome-families": [
           "bound-violated",
+          "budget-denied",
+          "budget-unboundable",
           "capability-absent",
           "capability-withdrawn",
           "cas-conflict",
@@ -40249,6 +42608,321 @@
         "x-rtk-peer-credentials-required": true
       }
     },
+    "/v1/operations/secret.backup": {
+      "post": {
+        "operationId": "secret.backup",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SecretBackupRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_SecretBackupView"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "secret.backup"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.secret.backup/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Opt in to back up the custodian keys and held secrets, sealed to the recovery key; partitioned slices are never included.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.secret.backup/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "capability-absent",
+          "capability-withdrawn",
+          "cas-conflict",
+          "cell-would-seal",
+          "ceremony-required",
+          "declined-by-recipient-policy",
+          "failed",
+          "fenced",
+          "imported, pending-activation",
+          "issuance-aborted",
+          "journal-unavailable",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "prohibited-combination",
+          "secret-budget-exhausted",
+          "secret-budget-unreachable",
+          "secret-budget-zero-veiled-refused",
+          "secret-use-denied",
+          "separation-required",
+          "signature-invalid",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "twin-not-distinct",
+          "twin-not-independent",
+          "unsupported-for-reach-class",
+          "unsupported-for-recipient",
+          "unsupported-requirement"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
+    "/v1/operations/secret.forward": {
+      "post": {
+        "operationId": "secret.forward",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SecretForwardRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_SecretForwardResult"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "secret.forward"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.secret.forward/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Forward a sealed secret message unchanged to another space (S1 carry); the carrier opens nothing.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.secret.forward/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "capability-absent",
+          "capability-withdrawn",
+          "cas-conflict",
+          "cell-would-seal",
+          "ceremony-required",
+          "declined-by-recipient-policy",
+          "failed",
+          "fenced",
+          "imported, pending-activation",
+          "issuance-aborted",
+          "journal-unavailable",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "prohibited-combination",
+          "secret-budget-exhausted",
+          "secret-budget-unreachable",
+          "secret-budget-zero-veiled-refused",
+          "secret-use-denied",
+          "separation-required",
+          "signature-invalid",
+          "target-burned",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "twin-not-distinct",
+          "twin-not-independent",
+          "unsupported-for-reach-class",
+          "unsupported-for-recipient",
+          "unsupported-requirement"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
     "/v1/operations/secret.get": {
       "post": {
         "operationId": "secret.get",
@@ -40341,7 +43015,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.secret.get/2"
+                          "const": "cli.json.secret.get/3"
                         }
                       }
                     }
@@ -40366,7 +43040,7 @@
         },
         "summary": "Inspect a handle and its allowed uses, never its value.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.secret.get/2",
+        "x-rtk-json-capability": "cli.json.secret.get/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -40485,7 +43159,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.secret.list/2"
+                          "const": "cli.json.secret.list/3"
                         }
                       }
                     }
@@ -40510,7 +43184,7 @@
         },
         "summary": "List canonical non-secret handles.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.secret.list/2",
+        "x-rtk-json-capability": "cli.json.secret.list/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -40714,7 +43388,7 @@
                 "schema": {
                   "allOf": [
                     {
-                      "$ref": "#/components/schemas/Response_SecretIngestPlan"
+                      "$ref": "#/components/schemas/Response_SecretPutResult"
                     },
                     {
                       "properties": {
@@ -40786,7 +43460,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.secret.put/7"
+                          "const": "cli.json.secret.put/9"
                         }
                       }
                     }
@@ -40809,9 +43483,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Prepare metadata-only ingestion; stream the value directly to the custodian.",
+        "summary": "Prepare metadata-only ingestion and stream the value directly to the custodian, or have the custodian generate it.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.secret.put/7",
+        "x-rtk-json-capability": "cli.json.secret.put/9",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -40943,7 +43617,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.secret.relay/7"
+                          "const": "cli.json.secret.relay/8"
                         }
                       }
                     }
@@ -40968,7 +43642,7 @@
         },
         "summary": "Relay a handle with policy intersection and budget transfer.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.secret.relay/7",
+        "x-rtk-json-capability": "cli.json.secret.relay/8",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -41127,6 +43801,163 @@
         "summary": "Reserve a sequenced secret-budget slice.",
         "x-rtk-build-refusal": null,
         "x-rtk-json-capability": "cli.json.secret.reserve/2",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "capability-absent",
+          "capability-withdrawn",
+          "cas-conflict",
+          "cell-would-seal",
+          "ceremony-required",
+          "declined-by-recipient-policy",
+          "failed",
+          "fenced",
+          "imported, pending-activation",
+          "issuance-aborted",
+          "journal-unavailable",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "prohibited-combination",
+          "secret-budget-exhausted",
+          "secret-budget-unreachable",
+          "secret-budget-zero-veiled-refused",
+          "secret-use-denied",
+          "separation-required",
+          "signature-invalid",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "twin-not-distinct",
+          "twin-not-independent",
+          "unsupported-for-reach-class",
+          "unsupported-for-recipient",
+          "unsupported-requirement"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
+    "/v1/operations/secret.restore": {
+      "post": {
+        "operationId": "secret.restore",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SecretRestoreRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_SecretIngestPlan"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "secret.restore"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.secret.restore/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Restore a custody backup into a custodian that holds no secret; the recovery key goes straight to the custodian.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.secret.restore/1",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -45848,7 +48679,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.webhook.get/2"
+                          "const": "cli.json.webhook.get/3"
                         }
                       }
                     }
@@ -45873,7 +48704,7 @@
         },
         "summary": "Read a webhook declaration and verification state.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.webhook.get/2",
+        "x-rtk-json-capability": "cli.json.webhook.get/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -45992,7 +48823,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.webhook.list/2"
+                          "const": "cli.json.webhook.list/3"
                         }
                       }
                     }
@@ -46017,7 +48848,7 @@
         },
         "summary": "List visible webhook registrations.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.webhook.list/2",
+        "x-rtk-json-capability": "cli.json.webhook.list/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -46285,7 +49116,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.webhook.register/2"
+                          "const": "cli.json.webhook.register/3"
                         }
                       }
                     }
@@ -46310,12 +49141,13 @@
         },
         "summary": "Register a webhook with its origin, effect stance and approval.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.webhook.register/2",
+        "x-rtk-json-capability": "cli.json.webhook.register/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",
           "capability-absent",
           "capability-withdrawn",
+          "cas-conflict",
           "ceremony-required",
           "declined-by-recipient-policy",
           "failed",
@@ -46583,7 +49415,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.webhook.rotate/3"
+                          "const": "cli.json.webhook.rotate/4"
                         }
                       }
                     }
@@ -46608,7 +49440,7 @@
         },
         "summary": "Rotate signing material with queued-event overlap and origin revalidation.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.webhook.rotate/3",
+        "x-rtk-json-capability": "cli.json.webhook.rotate/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",
@@ -46732,7 +49564,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.webhook.verify/2"
+                          "const": "cli.json.webhook.verify/3"
                         }
                       }
                     }
@@ -46757,12 +49589,13 @@
         },
         "summary": "Reverify sink control at its origin under network policy.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.webhook.verify/2",
+        "x-rtk-json-capability": "cli.json.webhook.verify/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",
           "capability-absent",
           "capability-withdrawn",
+          "cas-conflict",
           "ceremony-required",
           "declined-by-recipient-policy",
           "failed",

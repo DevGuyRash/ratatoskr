@@ -242,6 +242,7 @@ impl OperationSpec {
                 result.extend([F::SignatureInvalid, F::DecryptFailed])
             }
             SecretUse | SecretRelay => result.push(F::DecryptFailed),
+            SecretForward => result.push(F::TargetBurned),
             HandleResolve => result.push(F::HandleRetired),
             _ => {}
         }
@@ -275,6 +276,9 @@ impl OperationSpec {
             // A caller retry key may name only one intent in the SDK's durable outbox.
             result.push(F::CasConflict);
         }
+        if matches!(self.id, WebhookRegister | WebhookVerify) {
+            result.push(F::CasConflict);
+        }
         if self.id == MessageEdit {
             result.extend([F::TargetBurned, F::NotVisible]);
         }
@@ -298,6 +302,10 @@ impl OperationSpec {
         }
         if self.id == BudgetApply {
             result.push(F::TargetBurned);
+        }
+        if self.id == Run {
+            // A provider adapter's call reserves its maximum against the run's ledger (§14.3).
+            result.extend([F::BudgetDenied, F::BudgetUnboundable]);
         }
         if self.id == StateWrite {
             result.push(F::EpochStale);
@@ -429,6 +437,18 @@ pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ApiError> {
     bounded(bytes)?;
     serde_json::from_slice(bytes).map_err(|_| ApiError::new(ErrorKind::InvalidInput))
 }
+/// Require a JSON object before invoking the typed decoder. Keep the original bytes so
+/// it can reject duplicate fields that a round trip through a JSON map would discard.
+pub(crate) fn object_json<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Box<serde_json::value::RawValue>, D::Error> {
+    let json = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+    if !json.get().trim_start().starts_with('{') {
+        return Err(serde::de::Error::custom("expected a JSON object"));
+    }
+    Ok(json)
+}
+
 // Keep arguments as JSON so serde's buffered enum decoder cannot admit numeric tags.
 // RawValue also preserves duplicate fields for the operation's decoder to reject.
 #[derive(Deserialize)]
@@ -449,10 +469,7 @@ fn operation_name<'de, D: serde::Deserializer<'de>>(
 
 impl<'de> Deserialize<'de> for RequestEnvelope {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let json = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
-        if !json.get().trim_start().starts_with('{') {
-            return Err(serde::de::Error::custom("expected a request object"));
-        }
+        let json = crate::registry::object_json(deserializer)?;
         Self::deserialize(&mut serde_json::Deserializer::from_str(json.get()))
             .map_err(serde::de::Error::custom)
     }
@@ -577,6 +594,11 @@ pub fn operation_for_tool(name: &str) -> Result<&'static OperationSpec, ApiError
 // Each line is one user-facing operation, including commands that remain build-gated.
 // Adding a row updates dispatch, typed client bindings and both generated documents.
 catalogue! {
+    ExtAuthorize: "ext.authorize", 1, ExtensionAuthorizeRequest => Committed, Identity, false, "Sequence a space creator's extension grant and operation rights for a member, keeping the member's other authority.";
+    ExtInstall: "ext.install", 1, ExtensionInstallRequest => ExtensionInstallation, Registration, false, "Start an operator-provisioned extension for this endpoint, declared as a plaintext recipient before it can receive anything; installing grants no capability.";
+    ExtGrant: "ext.grant", 1, ExtensionGrantRequest => RequestView, Request, false, "Send one signed grant of a single extension capability, bound to an instance generation, space, principal and operation.";
+    ExtInvoke: "ext.invoke", 1, ExtensionInvokeRequest => ExtensionInvocation, Request, false, "Execute a held extension request in the isolated extension process under separately verified grants.";
+    ExtSwap: "ext.swap", 1, ExtensionSwapRequest => ExtensionSwap, Registration, false, "Hot-swap an extension to another provisioned module: quiesce, revoke, migrate, then activate or roll back under a fresh generation.";
     SpaceInventory: "space.inventory", 1, SpaceRequest => SpaceInventoryResult, Read, false, "Read the certified roster, signed plaintext declarations, immutable label history and exported objects.";
     SpaceLabelsSet: "space.labels.set", 1, LabelPolicyRequest => Committed, Identity, false, "Sequence admission and approved-destination policy before it affects labels or admissions.";
     EgressPrepareJoin: "egress.prepare_join", 1, EgressPublishRequest => Empty, Write, false, "Prepare the member declaration carried by a signed join offer, before approved-destination admission.";
@@ -602,7 +624,7 @@ catalogue! {
     DaemonStart: "daemon.start", 4, DaemonRequest => crate::dto::DaemonStatus, Identity, false, "Start a daemon role through the supervisor.";
     DaemonStop: "daemon.stop", 4, DaemonRequest => crate::dto::DaemonStatus, Write, false, "Stop a daemon role with owned-task cleanup.";
     DaemonStatus: "daemon.status", 4, Empty => crate::dto::DaemonStatus, Read, false, "Read daemon roles, earned platform classes and any delivery the broker client holds.";
-    Run: "run", 3, RunRequest => RunResult, Secret, false, "Run a tool confined, with scoped per-process secret mounts; return its exit status and scrubbed output.";
+    Run: "run", 4, RunRequest => RunResult, Secret, false, "Run a tool confined, with scoped per-process secret mounts; return its exit status and scrubbed output.";
     SpaceCreate: "space.create", 4, SpaceCreateRequest => SpaceView, Identity, false, "Create a space from a template and explicit policy.";
     SpaceList: "space.list", 3, PageRequest => Page<SpaceView>, Read, false, "List spaces visible to the caller.";
     SpaceGet: "space.get", 3, SpaceRequest => SpaceView, Read, false, "Read a visible space and its earned label.";
@@ -618,7 +640,7 @@ catalogue! {
     TemplateList: "template.list", 2, PageRequest => Page<TemplateView>, Read, false, "List available space templates.";
     TemplateGet: "template.get", 2, TemplateRequest => TemplateView, Read, false, "Read a capability-identified template.";
     TemplateApply: "template.apply", 4, TemplateApplyRequest => SpaceView, Identity, false, "Instantiate a space template after policy checks.";
-    Dm: "dm", 3, DmRequest => SpaceView, Identity, false, "Open a direct space with contact consent.";
+    Dm: "dm", 4, DmRequest => SpaceView, Identity, false, "Open a direct space with contact consent using a target or a linked bridged pair.";
     Pair: "pair", 2, PairRequest => Empty, Gated, false, "Pairing is unproven in this build; returns capability-absent.";
     Join: "join", 3, JoinRequest => RequestView, Identity, false, "Request admission; the endpoint creates the KeyPackage and signs consent after approval.";
     JoinApprove: "join.approve", 3, JoinDecisionRequest => Committed, Identity, false, "Decide a pending join request through the required ceremony.";
@@ -671,7 +693,7 @@ catalogue! {
     ReactionSend: "reaction.send", 2, ReactionRequest => SendResult, Send, false, "Send an informational reaction with no authority or wake.";
     ProgressSend: "progress.send", 2, ProgressRequest => SendResult, Send, false, "Report sealed progress on a request.";
     Explain: "explain", 5, ExplainRequest => ExplainResult, Read, false, "Explain an authorized item and optionally render Mermaid locally.";
-    Preflight: "preflight", 13, PreflightRequest => PreflightResult, Read, false, "Evaluate a proposed action on a named snapshot without consuming state.";
+    Preflight: "preflight", 14, PreflightRequest => PreflightResult, Read, false, "Evaluate a proposed action on a named snapshot without consuming state.";
     Rehearse: "rehearse", 4, RehearseRequest => RehearseResult, Read, false, "Run deterministic harness scenarios and return replayable evidence.";
     RoleList: "role.list", 2, PageRequest => Page<RoleView>, Read, false, "List visible role documents.";
     RoleGet: "role.get", 2, RoleRequest => RoleView, Read, false, "Read a role and version.";
@@ -694,42 +716,45 @@ catalogue! {
     ControllerVeto: "controller.veto", 3, ControllerStatementRequest => Committed, Identity, false, "Veto a pending controller change with the canonical statement.";
     ControllerRevert: "controller.revert", 3, ControllerStatementRequest => Committed, Identity, false, "Revert a suspect controller range under recovery policy.";
     IdentityVeto: "identity.veto", 1, IdentityVetoRequest => Committed, Identity, false, "Veto a pending controller change or recovery event as a device of the principal, or with its recovery signer's veto signed on a native client.";
-    LinkCreate: "link.create", 2, LinkCreateRequest => LinkView, Link, false, "Create a declared link with an explicit level, verb and expiry.";
-    LinkGet: "link.get", 2, LinkRequest => LinkView, Read, false, "Read public link metadata.";
-    LinkList: "link.list", 2, PageRequest => Page<LinkView>, Read, false, "List links visible to the caller.";
-    LinkOpen: "link.open", 2, LinkOpenRequest => Page<MessageView>, Link, false, "Open a link using an existing scoped credential reference.";
-    LinkRedeem: "link.redeem", 2, LinkOpenRequest => Page<MessageView>, Link, false, "Explicitly redeem a once-mode link; GET never consumes it.";
-    LinkPost: "link.post", 2, LinkPostRequest => Committed, Link, false, "Post ciphertext to a drop box under send idempotency.";
+    LinkCreate: "link.create", 3, LinkCreateRequest => LinkView, Link, false, "Create a declared link with an explicit level, verb and expiry.";
+    LinkGet: "link.get", 3, LinkRequest => LinkView, Read, false, "Read public link metadata.";
+    LinkList: "link.list", 3, PageRequest => Page<LinkView>, Read, false, "List links visible to the caller.";
+    LinkOpen: "link.open", 3, LinkOpenRequest => Page<MessageView>, Link, false, "Open a link using an existing scoped credential reference.";
+    LinkRedeem: "link.redeem", 3, LinkOpenRequest => Page<MessageView>, Link, false, "Explicitly redeem a once-mode link; GET never consumes it.";
+    LinkPost: "link.post", 3, LinkPostRequest => Committed, Link, false, "Post ciphertext to a drop box under send idempotency.";
     LinkRevoke: "link.revoke", 2, LinkRequest => Committed, Link, false, "Revoke future link service without claiming recall.";
-    Paste: "paste", 3, PasteRequest => LinkView, Link, false, "Create an authenticated transient-space paste; anonymous pastes do not exist.";
+    Paste: "paste", 4, PasteRequest => LinkView, Link, false, "Create an authenticated transient-space paste; anonymous pastes do not exist.";
     Locate: "locate", 2, LocateRequest => LocateResult, Read, false, "Create a non-authorizing locator for a visible object.";
     LocatorResolve: "locator.resolve", 3, LocatorResolveRequest => LocatorView, Read, false, "Open the message, thread or space a locator names, with uniform not-visible for private or unknown targets.";
     StateRead: "state.read", 2, StateReadRequest => StateValue, Read, false, "Read a current register value.";
     StateWrite: "state.write", 2, StateWriteRequest => StateValue, State, false, "Write a register with compare-and-set semantics.";
     StateHistory: "state.history", 2, StateReadRequest => Page<StateValue>, Read, false, "Read retained register history.";
     StateWatch: "state.watch", 2, StateReadRequest => StateValue, Read, true, "Stream register updates over SSE.";
-    SecretPut: "secret.put", 7, SecretPutRequest => SecretIngestPlan, Secret, false, "Prepare metadata-only ingestion; stream the value directly to the custodian.";
-    SecretList: "secret.list", 2, PageRequest => Page<SecretView>, Read, false, "List canonical non-secret handles.";
-    SecretGet: "secret.get", 2, SecretRequest => SecretView, Read, false, "Inspect a handle and its allowed uses, never its value.";
+    SecretPut: "secret.put", 9, SecretPutRequest => SecretPutResult, Secret, false, "Prepare metadata-only ingestion and stream the value directly to the custodian, or have the custodian generate it.";
+    SecretList: "secret.list", 3, PageRequest => Page<SecretView>, Read, false, "List canonical non-secret handles.";
+    SecretGet: "secret.get", 3, SecretRequest => SecretView, Read, false, "Inspect a handle and its allowed uses, never its value.";
     SecretUse: "secret.use", 2, SecretUseRequest => SecretUseResult, Secret, false, "Use a handle through an authorized bound or contained adapter.";
-    SecretRelay: "secret.relay", 7, SecretRelayRequest => SecretView, Secret, false, "Relay a handle with policy intersection and budget transfer.";
+    SecretRelay: "secret.relay", 8, SecretRelayRequest => SecretView, Secret, false, "Relay a handle with policy intersection and budget transfer.";
+    SecretForward: "secret.forward", 1, SecretForwardRequest => SecretForwardResult, Secret, false, "Forward a sealed secret message unchanged to another space (S1 carry); the carrier opens nothing.";
     SecretReserve: "secret.reserve", 2, SecretReserveRequest => Committed, Secret, false, "Reserve a sequenced secret-budget slice.";
     SecretPolicy: "secret.policy", 2, SecretPolicyRequest => Committed, Secret, false, "Change secret policy using a signed controller statement.";
     SecretRevoke: "secret.revoke", 2, SecretRequest => Committed, Secret, false, "Revoke future secret use journal-first.";
+    SecretBackup: "secret.backup", 1, SecretBackupRequest => SecretBackupView, Secret, false, "Opt in to back up the custodian keys and held secrets, sealed to the recovery key; partitioned slices are never included.";
+    SecretRestore: "secret.restore", 1, SecretRestoreRequest => SecretIngestPlan, Secret, false, "Restore a custody backup into a custodian that holds no secret; the recovery key goes straight to the custodian.";
     SecretReveal: "secret.reveal", 3, SecretRevealRequest => SecretRevealView, Secret, false, "Propose a separated reveal; after the confirming device's ceremony, return the value sealed to that device's key only.";
-    WebhookRegister: "webhook.register", 2, WebhookRegisterRequest => WebhookView, Registration, false, "Register a webhook with its origin, effect stance and approval.";
-    WebhookGet: "webhook.get", 2, RegistrationRequest => WebhookView, Read, false, "Read a webhook declaration and verification state.";
-    WebhookList: "webhook.list", 2, PageRequest => Page<WebhookView>, Read, false, "List visible webhook registrations.";
+    WebhookRegister: "webhook.register", 3, WebhookRegisterRequest => WebhookView, Registration, false, "Register a webhook with its origin, effect stance and approval.";
+    WebhookGet: "webhook.get", 3, RegistrationRequest => WebhookView, Read, false, "Read a webhook declaration and verification state.";
+    WebhookList: "webhook.list", 3, PageRequest => Page<WebhookView>, Read, false, "List visible webhook registrations.";
     WebhookRemove: "webhook.remove", 2, RegistrationRequest => Committed, Registration, false, "Remove a webhook registration journal-first.";
-    WebhookVerify: "webhook.verify", 2, RegistrationRequest => WebhookView, Registration, false, "Reverify sink control at its origin under network policy.";
-    WebhookRotate: "webhook.rotate", 3, WebhookRotateRequest => WebhookView, Registration, false, "Rotate signing material with queued-event overlap and origin revalidation.";
+    WebhookVerify: "webhook.verify", 3, RegistrationRequest => WebhookView, Registration, false, "Reverify sink control at its origin under network policy.";
+    WebhookRotate: "webhook.rotate", 4, WebhookRotateRequest => WebhookView, Registration, false, "Rotate signing material with queued-event overlap and origin revalidation.";
     WebhookRedrive: "webhook.redrive", 2, WebhookRedriveRequest => Committed, Registration, false, "Deliberately redrive a dead-lettered event after all gates are rechecked.";
-    BridgeAttach: "bridge.attach", 2, BridgeAttachRequest => BridgeView, Registration, false, "Attach a declared bridge; this never grants author opt-in.";
+    BridgeAttach: "bridge.attach", 3, BridgeAttachRequest => BridgeView, Registration, false, "Attach a declared bridge; this never grants author opt-in.";
     BridgeDetach: "bridge.detach", 2, RegistrationRequest => Committed, Registration, false, "Detach a bridge journal-first.";
     BridgeList: "bridge.list", 2, PageRequest => Page<BridgeView>, Read, false, "List visible bridge attachments and plaintext recipients.";
-    BridgeLink: "bridge.link", 2, BridgeLinkRequest => ProposalView, Identity, false, "Prepare a two-sided platform-account-linking ceremony.";
+    BridgeLink: "bridge.link", 3, BridgeLinkRequest => ProposalView, Identity, false, "Prepare a two-sided platform-account-linking ceremony.";
     BridgeConfirm: "bridge.confirm", 3, ConfirmRequest => Committed, Identity, false, "Confirm a bridge-proposed operation on the principal's enrolled device.";
-    NotifyAdd: "notify.add", 2, NotifyAddRequest => NotifyView, Registration, false, "Register the caller's fixed-schema platform notifications.";
+    NotifyAdd: "notify.add", 3, NotifyAddRequest => NotifyView, Registration, false, "Register the caller's fixed-schema platform notifications.";
     NotifyRemove: "notify.remove", 2, RegistrationRequest => Committed, Registration, false, "Remove a notification registration journal-first.";
     NotifyList: "notify.list", 2, PageRequest => Page<NotifyView>, Read, false, "List the caller's notification registrations.";
     GatewayStart: "gateway.start", 3, GatewayRequest => GatewayView, Registration, false, "Start the gateway with an explicit operator and infrastructure declaration.";
@@ -756,11 +781,11 @@ catalogue! {
     Interrupt: "interrupt", 2, InterruptRequest => Committed, Send, false, "Request a cooperative interrupt with its deadline.";
     Burn: "burn", 2, BurnRequest => Committed, Send, false, "Request an authorized burn without asserting third-party deletion.";
     Checkpoint: "checkpoint", 2, CheckpointRequest => CheckpointResult, Write, false, "Create a signed chain checkpoint.";
-    Enroll: "enroll", 3, EnrollRequest => EnrollmentResult, Identity, false, "Prepare enrollment and link a new device out of band, with separated secret-material handling.";
+    Enroll: "enroll", 4, EnrollRequest => EnrollmentResult, Identity, false, "Prepare enrollment, begin or poll a headless device code, or link a new device out of band.";
     DeviceList: "device.list", 2, PrincipalPageRequest => Page<DeviceView>, Read, false, "List canonical signed device certificates.";
     DeviceGet: "device.get", 2, DeviceRequest => DeviceView, Read, false, "Read a signed device certificate.";
     DeviceRevoke: "device.revoke", 2, DeviceRequest => Committed, Identity, false, "Revoke a device journal-first.";
-    DeviceRotate: "device.rotate", 3, DeviceRequest => EnrollmentResult, Identity, false, "Prepare a device-key rotation without exposing private keys.";
+    DeviceRotate: "device.rotate", 4, DeviceRequest => EnrollmentResult, Identity, false, "Prepare a device-key rotation without exposing private keys.";
     KeyList: "key.list", 2, PrincipalPageRequest => Page<KeyView>, Read, false, "List public key material and role bindings.";
     KeyBind: "key.bind", 3, KeyBindRequest => Committed, Identity, false, "Bind an external key to a role with its two-way attestation through the required ceremony.";
     KeyRevoke: "key.revoke", 3, KeyRequest => Committed, Identity, false, "Revoke an external key's role binding in its exact authority scope.";

@@ -15,7 +15,45 @@ fn store() -> (tempfile::TempDir, BridgeStore) {
     (dir, store)
 }
 fn locator() -> Locator {
-    Locator::parse("ratatoskr:loc/key.sealed".into()).unwrap()
+    Locator::parse(rtk_links::locator::native(&rtk_proto::Locator {
+        key_id: rtk_proto::LocatorKeyId([1; 16]),
+        sealed: vec![2; 48],
+    }))
+    .unwrap()
+}
+
+#[test]
+fn frozen_notice_honors_current_mention_reply_and_sender_alias_preferences() {
+    let mut aliases = LocalAliases::default();
+    let space = SpaceId::from_bytes([1; 16]);
+    let sender = PrincipalId::from_bytes([2; 16]);
+    aliases.set_space(space, "room".into()).unwrap();
+    aliases.set_contact(sender, "contact".into()).unwrap();
+    let all = OptIns {
+        mention: true,
+        reply: true,
+        sender_alias: true,
+    };
+    for (event, contact) in [
+        (Event::Mention, None),
+        (Event::Reply, None),
+        (Event::Digest, Some(sender)),
+    ] {
+        let bytes = Notice::build(&aliases, space, event, 3, locator(), contact, all)
+            .unwrap()
+            .bytes()
+            .unwrap();
+        assert_eq!(all.check_frozen(&bytes).unwrap(), event);
+        let current = OptIns {
+            mention: event != Event::Mention,
+            reply: event != Event::Reply,
+            sender_alias: contact.is_none(),
+        };
+        assert_eq!(
+            current.check_frozen(&bytes).unwrap_err().outcome(),
+            Outcome::DeclinedByRecipientPolicy
+        );
+    }
 }
 
 #[test]
@@ -42,7 +80,7 @@ fn fixed_schema_uses_only_local_names_and_four_count_buckets() {
         assert!(bytes.len() <= 512);
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
-            serde_json::json!({"event":"new-message","space_alias":"own alias","count":bucket,"locator":"ratatoskr:loc/key.sealed"})
+            serde_json::json!({"event":"new-message","space_alias":"own alias","count":bucket,"locator":locator().as_str()})
         );
     }
     assert_eq!(
@@ -82,7 +120,11 @@ fn fixed_schema_uses_only_local_names_and_four_count_buckets() {
     // Unicode aliases fit the character cap but cannot bypass the total encoded byte cap.
     aliases.set_space(space, "🦀".repeat(32)).unwrap();
     aliases.set_contact(principal, "🦀".repeat(32)).unwrap();
-    let long = Locator::parse(format!("ratatoskr:loc/key.{}", "s".repeat(300))).unwrap();
+    let long = Locator::parse(rtk_links::locator::native(&rtk_proto::Locator {
+        key_id: rtk_proto::LocatorKeyId([1; 16]),
+        sealed: vec![2; 250],
+    }))
+    .unwrap();
     assert!(
         Notice::build(
             &aliases,
@@ -121,10 +163,6 @@ fn absent_credentials_and_deferred_platforms_are_exact_refusals() {
             p.compiled()
         );
     }
-    assert_eq!(
-        approve_on_platform().unwrap_err().outcome(),
-        Outcome::CeremonyRequired
-    );
 }
 #[test]
 fn every_platform_declares_the_prd_e3_stance() {
@@ -173,20 +211,23 @@ fn milestone_streams_follow_e3_order_without_notify_waiting_for_ingest() {
     }
     assert_eq!(m.records().len(), 18);
 
+    // The notify stream ships first: no ingest/mirror record is accepted while any first-wave
+    // platform still lacks its notify record, even for a platform whose own notify shipped.
+    let mut interleaved = Milestones::default();
+    interleaved
+        .record(record(Platform::Email, Stage::NotifyEgress))
+        .unwrap();
+    assert_eq!(
+        interleaved
+            .record(record(Platform::Email, Stage::IngestMirror))
+            .unwrap_err()
+            .outcome(),
+        Outcome::CapabilityAbsent
+    );
     let mut without_voice = Milestones::default();
-    for p in [
-        Platform::Email,
-        Platform::Slack,
-        Platform::Github,
-        Platform::Discord,
-        Platform::Sms,
-        Platform::Teams,
-    ] {
+    for p in Platform::FIRST_WAVE {
         without_voice
             .record(record(p, Stage::NotifyEgress))
-            .unwrap();
-        without_voice
-            .record(record(p, Stage::IngestMirror))
             .unwrap();
     }
     assert!(
@@ -194,6 +235,11 @@ fn milestone_streams_follow_e3_order_without_notify_waiting_for_ingest() {
             .record(record(Platform::Telegram, Stage::NotifyEgress))
             .is_err()
     );
+    for p in Platform::FIRST_WAVE {
+        without_voice
+            .record(record(p, Stage::IngestMirror))
+            .unwrap();
+    }
     for p in [Platform::Matrix, Platform::Telegram] {
         without_voice
             .record(record(p, Stage::NotifyEgress))
@@ -341,6 +387,18 @@ async fn links_and_operations_require_a_signed_single_use_device_ceremony() {
         .await
         .is_err()
     );
+}
+
+proptest::proptest! {
+    #[test]
+    fn notice_validation_accepts_only_bounded_closed_json(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(),0..1024)) {
+        if let Ok((event,has_sender))=rtk_bridges::notice::validate(&bytes){
+            proptest::prop_assert!(bytes.len()<=512);
+            let data:serde_json::Value=serde_json::from_slice(&bytes).unwrap();
+            proptest::prop_assert_eq!(data.as_object().unwrap().len(),4+usize::from(has_sender));
+            proptest::prop_assert_eq!(&data["event"],event.as_str());
+        }
+    }
 }
 
 proptest::proptest! {

@@ -8,8 +8,9 @@
 
 use std::collections::BTreeSet;
 
-use rtk_crypto::{AeadKey, AeadNonce, EffectKey};
+use rtk_crypto::EffectKey;
 use rtk_delivery::Register;
+use rtk_links::locator::{self, LocatorKey};
 use rtk_policy::AgentConsentPolicy;
 use rtk_proto::{
     Approval, ApprovalDecision, ApprovalRequestPayload, ApprovalScope, Audience, BurnRequest,
@@ -33,7 +34,7 @@ use crate::space::{self, SpaceRecord};
 use crate::store::{Tx, kind, seq_key};
 
 const CONSENT: &[u8] = b"consent-manifest";
-const AGENT_POLICY: &[u8] = b"agent-consent-policy";
+pub(crate) const AGENT_POLICY: &[u8] = b"agent-consent-policy";
 
 /// Queue a fenced result inside the caller's transaction (PRD §6.5, §10.4).
 pub(crate) fn queue_result(
@@ -43,6 +44,7 @@ pub(crate) fn queue_result(
     request: RequestId,
     status: ResultStatus,
     output: Vec<u8>,
+    possible_duplicates: u64,
 ) -> Result<OutboxId> {
     let held = crate::request::require(ctx.tx, space, request)?;
     let claim = held
@@ -53,6 +55,7 @@ pub(crate) fn queue_result(
         space,
         thread,
         Payload::Result(ResultPayload {
+            possible_duplicates,
             request,
             status,
             output,
@@ -154,6 +157,8 @@ pub struct RequestSnapshot {
     pub outcome: Option<Outcome>,
     pub result: Option<(ResultStatus, MessageRef)>,
     pub claim: Option<(DeviceId, Generation, Timestamp)>,
+    /// Sequencer deadline, including earlier renewals that extended it further.
+    pub claim_expires_at: Option<Timestamp>,
 }
 
 /// A request for approval of a typed operation (§6.9).
@@ -222,31 +227,7 @@ pub struct RegisterValue {
     pub value: Vec<u8>,
 }
 
-/// What a mention resolves to for the mentioner (§6.8, Appendix C). Every failure cause
-/// (not in the roster, out of scope, the target's consent, a flood limit) is the one uniform
-/// `mention-unresolved`; a roster member who does not follow the thread is `valid, not
-/// delivered`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum MentionResult {
-    /// Valid: the target is in the roster at this epoch and its endpoint reported nothing else.
-    Valid,
-    /// `valid, not delivered`: a roster member not subscribed to the thread; the mentioner may
-    /// offer it a subscription request.
-    ValidNotDelivered,
-    /// `mention-unresolved`: plain text that never notifies and never admits.
-    Unresolved,
-}
-
-impl MentionResult {
-    /// The typed outcome the mentioner is shown, if any.
-    pub fn outcome(self) -> Option<Outcome> {
-        match self {
-            MentionResult::Valid => None,
-            MentionResult::ValidNotDelivered => Some(Outcome::ValidNotDelivered),
-            MentionResult::Unresolved => Some(Outcome::MentionUnresolved),
-        }
-    }
-}
+pub use rtk_wake::MentionResult;
 
 pub(crate) const MENTION_RESULT_CONTROL: &str = "rtk-sdk.mention-result";
 /// A member's thread subscription changed: `(thread, subscribed)`. Every member holds every
@@ -266,11 +247,10 @@ pub(crate) fn report_mention(
     message: MessageRef,
     status: rtk_wake::MentionStatus,
 ) -> Result<()> {
-    let result = match status {
-        rtk_wake::MentionStatus::Notified => return Ok(()),
-        rtk_wake::MentionStatus::ValidNotDelivered => MentionResult::ValidNotDelivered,
-        rtk_wake::MentionStatus::NotNotified => MentionResult::Unresolved,
-    };
+    let result = MentionResult::from(status);
+    if result == MentionResult::Valid {
+        return Ok(());
+    }
     let mut compose = Compose::new(
         record.space,
         record.main_thread,
@@ -504,7 +484,28 @@ pub(crate) fn apply_sequenced(
                 )?;
             }
             crate::derivation::CONSENT_CONTROL if !history_only => {
-                crate::derivation::apply_consent(ctx, record.space, sender, bytes)?;
+                // A projection that is not newer than the one held is refused alike at every
+                // member, the author's own devices included: a void effect, not a fault. Another
+                // projection of the author's took this generation first. A tightening is carried
+                // to the next generation by this device, its author, and its decision stands
+                // (§12.9); a loosening fails with `cas-conflict`, as a lost conditional register
+                // write does.
+                match crate::derivation::apply_consent(ctx, record.space, sender, bytes) {
+                    Ok(()) => {}
+                    Err(SdkError::Policy(rtk_policy::PolicyError::ProjectionRegressed)) => {
+                        if own
+                            && crate::derivation::carry_lost_tightening(
+                                ctx,
+                                header.statement.thread,
+                                bytes,
+                            )?
+                        {
+                            return Ok(None);
+                        }
+                        return Ok(Some(Outcome::CasConflict));
+                    }
+                    Err(error) => return Ok(Some(void(error)?)),
+                }
             }
             crate::admission_key::RECEIVER_CONTROL | crate::admission_key::KEY_CONTROL
                 if !history_only =>
@@ -839,6 +840,9 @@ pub(crate) fn apply_sequenced(
                 annotation.statement.delivered_at,
             )?;
         }
+        Payload::ApprovalRequest(ask) if !history_only => {
+            crate::bridge_approval::record_ask(ctx.tx, record.space, message, sender, ask)?;
+        }
         Payload::Approval(approval) if !history_only => {
             crate::approval::record(
                 ctx.tx,
@@ -1038,31 +1042,20 @@ pub(crate) fn reply_meta(tx: &Tx<'_>, reply: MessageRef, body: &SealedBody) -> R
     let cross_thread = receive::message(tx, target.space, target.seq)?
         .filter(|held| held.reference() == target)
         .is_some_and(|held| Some(held.header.statement.thread) != thread);
-    let derived = derived_depth(tx, target)?;
+    let derived = derived_depth(tx, body.reply_depth, Some(target))?;
     Ok(ReplyMeta {
         cross_thread,
-        depth: match derived {
-            Some(derived) => body
-                .reply_depth
-                .max(u32::try_from(derived).unwrap_or(u32::MAX)),
-            None => body.reply_depth,
-        },
-        depth_verified: derived.is_some_and(|depth| depth <= MAX_REPLY_ANCESTORS),
+        depth: derived.depth,
+        depth_verified: derived.verified,
     })
 }
 
-const MAX_REPLY_ANCESTORS: u64 = 64;
-
-/// At the traversal limit, return a lower bound for automatic-reply refusal, not a verified
-/// exact depth. Missing ancestors yield no bound (§6.7).
-fn derived_depth(tx: &Tx<'_>, start: MessageRef) -> Result<Option<u64>> {
-    let mut depth = 0u64;
-    let mut current = Some(start);
-    while let Some(target) = current {
-        depth = depth.saturating_add(1);
-        if depth > MAX_REPLY_ANCESTORS {
-            return Ok(Some(depth));
-        }
+fn derived_depth(
+    tx: &Tx<'_>,
+    claimed: u32,
+    parent: Option<MessageRef>,
+) -> Result<rtk_wake::ReplyDepth> {
+    rtk_wake::reply_depth(claimed, parent, |target| {
         let Some(held) = receive::message(tx, target.space, target.seq)? else {
             return Ok(None);
         };
@@ -1072,9 +1065,11 @@ fn derived_depth(tx: &Tx<'_>, start: MessageRef) -> Result<Option<u64>> {
         let Some(plaintext) = receive::message_body(tx, target.space, target.seq)? else {
             return Ok(None);
         };
-        current = crate::store::stored_body(&plaintext)?.reply_to;
-    }
-    Ok(Some(depth))
+        Ok(Some((
+            held.reference(),
+            crate::store::stored_body(&plaintext)?.reply_to,
+        )))
+    })
 }
 
 /// Prepare a managed quote through the same checks for every composition surface
@@ -1134,15 +1129,8 @@ pub(crate) fn prepare_quote(ctx: &mut Ctx<'_>, compose: &mut Compose) -> Result<
         compose.retention.unwrap_or(retention),
         retention,
     )?);
-    compose.reply_depth = u32::try_from(derived_depth(ctx.tx, target)?.unwrap_or(1))
-        .map_err(|_| SdkError::Outcome(Outcome::PolicyDenied))?;
+    compose.reply_depth = derived_depth(ctx.tx, 1, Some(target))?.depth;
     Ok(())
-}
-
-fn locator_aad(id: &LocatorKeyId) -> Vec<u8> {
-    let mut aad = b"ratatoskr.locator".to_vec();
-    aad.extend_from_slice(&id.0);
-    aad
 }
 
 impl Endpoint {
@@ -1214,7 +1202,7 @@ impl Endpoint {
             {
                 return Ok(Err(outcome));
             }
-            let depth = derived_depth(ctx.tx, target)?.unwrap_or(1);
+            let depth = derived_depth(ctx.tx, 1, Some(target))?.depth;
             let mut compose = Compose::new(
                 target.space,
                 thread,
@@ -1224,7 +1212,7 @@ impl Endpoint {
                 }),
             );
             compose.reply_to = Some(target);
-            compose.reply_depth = u32::try_from(depth).unwrap_or(u32::MAX);
+            compose.reply_depth = depth;
             if let Some(excerpt) = excerpt {
                 let body = receive::held_body(ctx.tx, &held)?;
                 let excerpt = match &body.payload {
@@ -1257,16 +1245,17 @@ impl Endpoint {
             .run(move |ctx| {
                 let held = receive::message(ctx.tx, target.space, target.seq)?
                     .ok_or(SdkError::Outcome(Outcome::DependencyMissing))?;
-                // The chain's depth at the target: its claimed depth, and where every ancestor
-                // is held the derived one (the chain of held messages less the root).
-                let claimed = u64::from(receive::held_body(ctx.tx, &held)?.reply_depth);
-                let derived = derived_depth(ctx.tx, target)?;
+                if held.reference() != target {
+                    return Err(Outcome::TargetMismatch.into());
+                }
+                let body = receive::held_body(ctx.tx, &held)?;
+                let derived = derived_depth(ctx.tx, body.reply_depth, body.reply_to)?;
                 rtk_wake::check_auto_reply_depth(
-                    claimed,
-                    derived.map(|d| d.saturating_sub(1)),
+                    u64::from(body.reply_depth),
+                    Some(u64::from(derived.depth)),
                     ctx.operational()?.max_auto_reply_depth,
                 )?;
-                if derived.is_none() {
+                if !derived.verified {
                     let mut key = target.space.as_bytes().to_vec();
                     key.extend_from_slice(held.sender.as_bytes());
                     key.extend_from_slice(thread.as_bytes());
@@ -1689,7 +1678,7 @@ impl Endpoint {
         status: ResultStatus,
         output: Vec<u8>,
     ) -> Result<OutboxId> {
-        self.run_changed(move |ctx| queue_result(ctx, space, thread, request, status, output))
+        self.run_changed(move |ctx| queue_result(ctx, space, thread, request, status, output, 0))
             .await
     }
 
@@ -1728,6 +1717,7 @@ impl Endpoint {
                 accepted: lifecycle.accepted(),
                 outcome: lifecycle.outcome_at(ctx.now),
                 result: record.result,
+                claim_expires_at: record.claim.map(|claim| claim.expires()),
                 claim: record
                     .claim
                     .map(|claim| (claim.device, claim.generation, claim.at)),
@@ -2113,15 +2103,26 @@ impl Endpoint {
         request: RequestId,
         generation: Generation,
     ) -> Result<OutboxId> {
-        self.progress_change(
-            space,
-            thread,
-            request,
-            "claimed".into(),
-            StateChange::Claim,
-            generation,
-        )
-        .await
+        self.claim_for(space, thread, request, generation, crate::CLAIM_LEASE)
+            .await
+    }
+
+    /// Claim a request for a bounded interval from sequencing (§14.2).
+    pub async fn claim_for(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        request: RequestId,
+        generation: Generation,
+        lease: rtk_types::DurationMs,
+    ) -> Result<OutboxId> {
+        let change = if lease == crate::CLAIM_LEASE {
+            StateChange::Claim
+        } else {
+            StateChange::ClaimFor(lease)
+        };
+        self.progress_change(space, thread, request, "claimed".into(), change, generation)
+            .await
     }
 
     /// Release a claim by an authenticated, fenced decline (§6.6, §14.2).
@@ -2152,7 +2153,26 @@ impl Endpoint {
         note: String,
         generation: Generation,
     ) -> Result<OutboxId> {
-        self.progress_change(space, thread, request, note, StateChange::Renew, generation)
+        self.renew_for(space, thread, request, note, generation, crate::CLAIM_LEASE)
+            .await
+    }
+
+    /// Renew without shortening a lease that is already valid further into the future.
+    pub async fn renew_for(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        request: RequestId,
+        note: String,
+        generation: Generation,
+        lease: rtk_types::DurationMs,
+    ) -> Result<OutboxId> {
+        let change = if lease == crate::CLAIM_LEASE {
+            StateChange::Renew
+        } else {
+            StateChange::RenewFor(lease)
+        };
+        self.progress_change(space, thread, request, note, change, generation)
             .await
     }
 
@@ -2191,17 +2211,22 @@ impl Endpoint {
                 return Err(SdkError::Outcome(Outcome::BundleStale));
             }
             let andon = crate::andon::in_force(ctx.tx, space, ctx.principal()?)?;
-            if (change == StateChange::Claim && andon.engaged())
-                || (change == StateChange::Renew && andon.stop_execution)
+            if change.lease().is_some_and(|lease| {
+                lease == rtk_types::DurationMs::ZERO || ctx.now.checked_add(lease).is_none()
+            }) {
+                return Err(Outcome::Malformed.into());
+            }
+            if (change.is_claim() && andon.engaged())
+                || (change.is_renewal() && andon.stop_execution)
             {
                 return Err(Outcome::PolicyDenied.into());
             }
-            if change == StateChange::Renew {
+            if change.is_renewal() {
                 let claim = held.claim.ok_or(SdkError::Outcome(Outcome::Fenced))?;
                 if claim.device != ctx.inner.device
                     || claim.principal != ctx.principal()?
                     || claim.generation != generation
-                    || claim.at.saturating_add(crate::effect::CLAIM_LEASE) <= ctx.now
+                    || claim.expires() <= ctx.now
                     || held.deadline <= ctx.now
                     || held.result.is_some()
                 {
@@ -2216,7 +2241,7 @@ impl Endpoint {
             }
             // A claim is the first step toward executing: never on a request whose content
             // is burned, or whose trigger elapsed (it burns here first).
-            if change == StateChange::Claim
+            if change.is_claim()
                 && let Err(outcome) = crate::dispatch::retention_gate(ctx, held.message())?
             {
                 return Ok(Err(outcome));
@@ -2560,170 +2585,6 @@ impl Endpoint {
         compose.wake_targets = BTreeSet::from([owner]);
         self.send(compose).await
     }
-
-    /// Set an endpoint-local reminder (§6.10): stored and fired on this endpoint only, never
-    /// failed over to another device, and gone with this device.
-    pub async fn set_reminder(&self, at: Timestamp, note: String) -> Result<ReminderId> {
-        if note.len() > MAX_REMINDER_NOTE {
-            return Err(Outcome::Malformed.into());
-        }
-        self.run_changed(move |ctx| {
-            let pending = ctx
-                .tx
-                .scan::<ReminderRecord>(kind::REMINDER, &[])?
-                .into_iter()
-                .filter(|(_, record)| record.fired_at.is_none())
-                .count();
-            if pending >= MAX_PENDING_REMINDERS {
-                return Err(Outcome::Overloaded.into());
-            }
-            let id = ReminderId(ctx.random());
-            ctx.tx.put(
-                kind::REMINDER,
-                &id.0,
-                &ReminderRecord {
-                    at,
-                    note,
-                    fired_at: None,
-                },
-            )?;
-            Ok(id)
-        })
-        .await
-    }
-
-    /// Fire every reminder that is due. One that came due while the endpoint was not running
-    /// fires at the next check after it starts, marked `late`, as does one fired more than a
-    /// minute after it was due. A fired reminder is kept, with when it fired, for a week.
-    pub async fn due_reminders(&self) -> Result<Vec<Reminder>> {
-        let opened_at = self.inner.opened_at;
-        let due = self
-            .run(move |ctx| {
-                let all: Vec<(Vec<u8>, ReminderRecord)> = ctx.tx.scan(kind::REMINDER, &[])?;
-                let mut due = Vec::new();
-                for (key, mut record) in all {
-                    if let Some(fired_at) = record.fired_at {
-                        if ctx.now.saturating_since(fired_at) > FIRED_REMINDER_RETENTION {
-                            ctx.tx.delete(kind::REMINDER, &key)?;
-                            ctx.tx.delete(REMINDER_FIRED, &key)?;
-                        }
-                        continue;
-                    }
-                    if record.at > ctx.now {
-                        continue;
-                    }
-                    let late = record.at < opened_at
-                        || ctx.now.saturating_since(record.at) > REMINDER_LATE;
-                    record.fired_at = Some(ctx.now);
-                    ctx.tx.put(kind::REMINDER, &key, &record)?;
-                    ctx.tx.put(REMINDER_FIRED, &key, &late)?;
-                    let id: [u8; 16] = crate::store::exact(&key, "reminder key")?;
-                    due.push(Reminder {
-                        id: ReminderId(id),
-                        at: record.at,
-                        late,
-                        note: record.note,
-                    });
-                }
-                Ok(due)
-            })
-            .await?;
-        if !due.is_empty() {
-            self.notify();
-        }
-        Ok(due)
-    }
-
-    /// This endpoint's reminders in due order, each with when it fired, if it has.
-    pub async fn reminders(&self) -> Result<Vec<ReminderStatus>> {
-        self.run(|ctx| {
-            let mut all = Vec::new();
-            for (key, record) in ctx.tx.scan::<ReminderRecord>(kind::REMINDER, &[])? {
-                let id = ReminderId(crate::store::exact(&key, "reminder key")?);
-                let late = match record.fired_at {
-                    Some(fired_at) => ctx
-                        .tx
-                        .get::<bool>(REMINDER_FIRED, &key)?
-                        .unwrap_or_else(|| fired_at.saturating_since(record.at) > REMINDER_LATE),
-                    None => false,
-                };
-                all.push(ReminderStatus {
-                    id,
-                    at: record.at,
-                    note: record.note,
-                    fired_at: record.fired_at,
-                    late,
-                });
-            }
-            all.sort_by_key(|reminder| (reminder.at, reminder.id));
-            Ok(all)
-        })
-        .await
-    }
-
-    /// When the next unfired reminder is due.
-    pub async fn next_reminder(&self) -> Result<Option<Timestamp>> {
-        self.run(|ctx| {
-            Ok(ctx
-                .tx
-                .scan::<ReminderRecord>(kind::REMINDER, &[])?
-                .into_iter()
-                .filter(|(_, record)| record.fired_at.is_none())
-                .map(|(_, record)| record.at)
-                .min())
-        })
-        .await
-    }
-}
-
-/// How late a reminder may fire and still be on time.
-const REMINDER_LATE: rtk_types::DurationMs = rtk_types::DurationMs::from_secs(60);
-/// How long a fired reminder stays listed.
-const FIRED_REMINDER_RETENTION: rtk_types::DurationMs = rtk_types::DurationMs::from_days(7);
-/// The longest reminder note.
-const MAX_REMINDER_NOTE: usize = 4096;
-/// The most reminders one endpoint holds unfired.
-const MAX_PENDING_REMINDERS: usize = 1024;
-/// Whether a fired reminder fired late, recorded when it fired.
-const REMINDER_FIRED: &str = "reminder-fired";
-
-/// An endpoint-local reminder's ID.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct ReminderId(pub [u8; 16]);
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct ReminderRecord {
-    at: Timestamp,
-    note: String,
-    fired_at: Option<Timestamp>,
-}
-
-/// A reminder that fired.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Reminder {
-    /// Its ID.
-    pub id: ReminderId,
-    /// When it was due.
-    pub at: Timestamp,
-    /// What it says.
-    pub note: String,
-    /// Whether it fired late (the endpoint was not running when it came due).
-    pub late: bool,
-}
-
-/// A reminder as this endpoint holds it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReminderStatus {
-    /// Its ID.
-    pub id: ReminderId,
-    /// When it is due.
-    pub at: Timestamp,
-    /// What it says.
-    pub note: String,
-    /// When it fired, once it has.
-    pub fired_at: Option<Timestamp>,
-    /// Whether it fired late.
-    pub late: bool,
 }
 
 /// A notice as members hold it.
@@ -2852,113 +2713,45 @@ fn seal_locator(
     seq: Seq,
     header_digest: HeaderDigest,
 ) -> Result<String> {
-    Ok(format!(
-        "{LOCATOR_NATIVE}{}",
-        encode_locator(&seal_locator_artifact(
-            ctx,
-            LocatorTarget {
-                space,
-                kind,
-                seq,
-                header_digest,
-            },
-        )?)
-    ))
+    Ok(native_locator(&seal_locator_artifact(
+        ctx,
+        LocatorTarget {
+            space,
+            kind,
+            seq,
+            header_digest,
+        },
+    )?))
 }
 
 fn seal_locator_artifact(ctx: &mut Ctx<'_>, target: LocatorTarget) -> Result<Locator> {
     let (id, key) = current_locator_key(ctx.tx, target.space)?
         .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
-    let key: [u8; 32] = crate::store::exact(&key, "locator key")?;
-    let nonce = AeadNonce::random(&mut *ctx.rng);
-    let sealed = AeadKey::from_bytes(Zeroizing::new(key)).seal(
-        &nonce,
-        &locator_aad(&id),
-        &rtk_codec::to_vec(&target)?,
-    )?;
-    let mut bytes = nonce.0.to_vec();
-    bytes.extend_from_slice(&sealed);
-    Ok(Locator {
-        key_id: id,
-        sealed: bytes,
-    })
-}
-
-/// The native form's prefix (§6.12).
-const LOCATOR_NATIVE: &str = "ratatoskr:loc/";
-/// The web form's path; the locator rides in the fragment.
-const LOCATOR_WEB_PATH: &str = "/r#";
-/// Longest locator text parsed.
-const MAX_LOCATOR_LEN: usize = 4096;
-
-/// `<key-id>.<sealed>`, each base64url without padding.
-fn encode_locator(locator: &Locator) -> String {
-    format!(
-        "{}.{}",
-        data_encoding::BASE64URL_NOPAD.encode(&locator.key_id.0),
-        data_encoding::BASE64URL_NOPAD.encode(&locator.sealed)
-    )
-}
-
-/// A locator in its native form `ratatoskr:loc/<key-id>.<sealed>` or its web form
-/// `https://<home-broker>/r#<key-id>.<sealed>`.
-fn decode_locator(text: &str) -> Option<Locator> {
-    if text.len() > MAX_LOCATOR_LEN {
-        return None;
-    }
-    let body = match text.strip_prefix(LOCATOR_NATIVE) {
-        Some(body) => body,
-        None => {
-            let rest = text.strip_prefix("https://")?;
-            let (host, body) = rest.split_once(LOCATOR_WEB_PATH)?;
-            if host.is_empty() || host.contains(['/', '?', '#']) {
-                return None;
-            }
-            body
-        }
-    };
-    let (id, sealed) = body.split_once('.')?;
-    let id: [u8; 16] = data_encoding::BASE64URL_NOPAD
-        .decode(id.as_bytes())
-        .ok()?
-        .try_into()
-        .ok()?;
-    let sealed = data_encoding::BASE64URL_NOPAD
-        .decode(sealed.as_bytes())
-        .ok()?;
-    Some(Locator {
-        key_id: LocatorKeyId(id),
-        sealed,
-    })
+    let key = Zeroizing::new(crate::store::exact(&key, "locator key")?);
+    LocatorKey::from_sealed_control(id, key)
+        .seal(&target, ctx.rng)
+        .map_err(|error| SdkError::Outcome(error.outcome()))
 }
 
 /// Encode a canonical locator in its native, fragment-safe form.
-pub fn native_locator(locator: &Locator) -> String {
-    format!("{LOCATOR_NATIVE}{}", encode_locator(locator))
-}
+pub use rtk_links::locator::native as native_locator;
 
-/// Parse a native or web locator using the SDK's bounded locator grammar.
+/// Parse a native or web locator without attempting local resolution.
 pub fn parse_locator(text: &str) -> Result<Locator> {
-    decode_locator(text).ok_or(SdkError::Outcome(Outcome::Malformed))
+    locator::parse(text).map_err(|_| SdkError::Outcome(Outcome::Malformed))
 }
 
-/// The web form of a locator for a home broker's origin (`https://host[:port]`): the whole
-/// locator rides in the fragment, which never reaches the server (§6.12, §13.4).
-pub fn web_locator(locator: &str, home_broker: &str) -> Result<String> {
-    let parsed = decode_locator(locator).ok_or(SdkError::Outcome(Outcome::Malformed))?;
-    let host = home_broker
-        .strip_prefix("https://")
-        .filter(|host| !host.is_empty() && !host.contains(['/', '?', '#']))
-        .ok_or(SdkError::Outcome(Outcome::Malformed))?;
-    Ok(format!(
-        "https://{host}{LOCATOR_WEB_PATH}{}",
-        encode_locator(&parsed)
-    ))
+/// The whole locator rides in the fragment, which never reaches the server (§6.12, §13.4).
+pub fn web_locator(text: &str, home_broker: &str) -> Result<String> {
+    let locator = parse_locator(text)?;
+    let origin =
+        rtk_net::Origin::parse(home_broker).map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
+    locator::web(&locator, &origin).map_err(|_| SdkError::Outcome(Outcome::Malformed))
 }
 
 fn resolve_locator(ctx: &Ctx<'_>, text: &str) -> Result<LocatorResolution> {
     let not_visible = || SdkError::Outcome(Outcome::NotVisible);
-    let locator = decode_locator(text).ok_or_else(not_visible)?;
+    let locator = locator::parse(text).map_err(|_| not_visible())?;
     // Find the key by ID in any space this endpoint is a member of.
     let keys: Vec<(Vec<u8>, LocatorKeyId)> = ctx.tx.scan(kind::LOCATOR_KEY, &[])?;
     let (storage_key, _) = keys
@@ -2969,17 +2762,10 @@ fn resolve_locator(ctx: &Ctx<'_>, text: &str) -> Result<LocatorResolution> {
         .tx
         .get_secret(kind::LOCATOR_KEY, &storage_key)?
         .ok_or_else(not_visible)?;
-    let key: [u8; 32] = key.as_slice().try_into().map_err(|_| not_visible())?;
-    let nonce_len = rtk_crypto::AEAD_NONCE_LEN;
-    let (nonce, sealed) = locator
-        .sealed
-        .split_at_checked(nonce_len)
-        .ok_or_else(not_visible)?;
-    let nonce: [u8; rtk_crypto::AEAD_NONCE_LEN] = nonce.try_into().map_err(|_| not_visible())?;
-    let plaintext = AeadKey::from_bytes(Zeroizing::new(key))
-        .open(&AeadNonce(nonce), &locator_aad(&locator.key_id), sealed)
+    let key = Zeroizing::new(key.as_slice().try_into().map_err(|_| not_visible())?);
+    let target = LocatorKey::from_sealed_control(locator.key_id, key)
+        .open(&locator)
         .map_err(|_| not_visible())?;
-    let target: LocatorTarget = rtk_codec::from_slice(&plaintext).map_err(|_| not_visible())?;
     // A member who received the target: the space is held, and not left.
     let record = space::find(ctx.tx, target.space)?
         .filter(|record| record.state != space::SpaceState::Removed)
@@ -3178,7 +2964,7 @@ pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState
     })
 }
 
-fn queue_request(
+pub(crate) fn queue_request(
     ctx: &mut Ctx<'_>,
     spec: RequestSpec,
     budget: Option<rtk_proto::BudgetClaim>,

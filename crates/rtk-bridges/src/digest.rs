@@ -5,7 +5,7 @@ use crate::error::mapped;
 use crate::notice::{Event, LocalAliases, Locator, Notice};
 use crate::registration::{DigestChoice, Mode, Registration};
 use crate::store::{get, key, put};
-use rtk_types::{MessageRef, Outcome, PrincipalId, Timestamp};
+use rtk_types::{MessageRef, Outcome, PrincipalId, RequestId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -26,6 +26,35 @@ pub struct Batch {
     pub notice: Notice,
     pub source: MessageRef,
     ids: BTreeSet<MessageRef>,
+}
+impl Batch {
+    /// The activity this notice reports, for the durable in-flight record.
+    pub fn ids(&self) -> &BTreeSet<MessageRef> {
+        &self.ids
+    }
+}
+/// The one notice whose delivery is in progress. It is written before the request is
+/// submitted, so a crash at any later point resumes the same notice instead of building a
+/// second one; the pending activity is released only when delivery is acknowledged.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Flight {
+    pub request: RequestId,
+    pub source: MessageRef,
+    ids: BTreeSet<MessageRef>,
+    pub started: Timestamp,
+}
+impl Flight {
+    pub fn ids(&self) -> &BTreeSet<MessageRef> {
+        &self.ids
+    }
+}
+/// Backoff after a definite refusal. The pending activity is kept; the next notice is built
+/// from whatever is pending when the delay ends.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Retry {
+    pub failures: u32,
+    pub until: Timestamp,
+    pub last: Option<rtk_types::Outcome>,
 }
 impl Registration {
     pub async fn accumulate(
@@ -135,7 +164,8 @@ impl Registration {
                 None
             },
             opt_ins,
-        )?;
+        )
+        .map_err(crate::error::mapped)?;
         Ok(Some(Batch {
             notice,
             source: last.message,
@@ -151,6 +181,99 @@ impl Registration {
                 p.since = (!p.items.is_empty()).then_some(now);
                 put(tx, &k, &p)
             })
+            .await
+    }
+}
+
+impl Registration {
+    /// Activity not yet reported, oldest first.
+    pub async fn pending(&self) -> Result<Vec<MessageRef>> {
+        let k = key("digest", &self.config.id)?;
+        let p: Pending = self.store.get(k).await?.unwrap_or_default();
+        Ok(p.items.iter().map(|a| a.message).collect())
+    }
+    pub async fn flight(&self) -> Result<Option<Flight>> {
+        Ok(self
+            .store
+            .get::<Option<Flight>>(key("notify-flight", &self.config.id)?)
+            .await?
+            .flatten())
+    }
+    /// Record the notice about to be submitted. Refuses a second concurrent flight.
+    pub async fn begin_flight(
+        &self,
+        batch: &Batch,
+        request: RequestId,
+        now: Timestamp,
+    ) -> Result<()> {
+        let k = key("notify-flight", &self.config.id)?;
+        let flight = Flight {
+            request,
+            source: batch.source,
+            ids: batch.ids.clone(),
+            started: now,
+        };
+        self.store
+            .transaction(move |tx| {
+                if get::<Option<Flight>>(tx, &k)?.flatten().is_some() {
+                    return Err(Outcome::CasConflict.into());
+                }
+                put(tx, &k, &Some(flight))
+            })
+            .await
+    }
+    /// End the in-flight notice. `delivered` releases exactly the activity it reported;
+    /// otherwise everything stays pending.
+    pub async fn finish_flight(&self, delivered: bool, now: Timestamp) -> Result<()> {
+        let flight_key = key("notify-flight", &self.config.id)?;
+        let digest_key = key("digest", &self.config.id)?;
+        self.store
+            .transaction(move |tx| {
+                let Some(flight) = get::<Option<Flight>>(tx, &flight_key)?.flatten() else {
+                    return Ok(());
+                };
+                if delivered {
+                    let mut p: Pending = get(tx, &digest_key)?.unwrap_or_default();
+                    p.items.retain(|a| !flight.ids.contains(&a.message));
+                    p.since = (!p.items.is_empty()).then_some(now);
+                    put(tx, &digest_key, &p)?;
+                }
+                put(tx, &flight_key, &None::<Flight>)
+            })
+            .await
+    }
+    pub async fn retry(&self) -> Result<Retry> {
+        Ok(self
+            .store
+            .get(key("notify-retry", &self.config.id)?)
+            .await?
+            .unwrap_or_default())
+    }
+    pub async fn set_retry(&self, retry: Retry) -> Result<()> {
+        self.store
+            .put(key("notify-retry", &self.config.id)?, retry)
+            .await
+    }
+    /// The highest message sequence already considered for this registration.
+    pub async fn cursor(&self) -> Result<rtk_types::Seq> {
+        Ok(self
+            .store
+            .get(key("notify-cursor", &self.config.id)?)
+            .await?
+            .unwrap_or(rtk_types::Seq(0)))
+    }
+    pub async fn set_cursor(&self, seq: rtk_types::Seq) -> Result<()> {
+        self.store
+            .put(key("notify-cursor", &self.config.id)?, seq)
+            .await
+    }
+    /// Principals last seen in the space; growth is a `new-member` event.
+    pub async fn roster(&self) -> Result<Option<BTreeSet<PrincipalId>>> {
+        self.store.get(key("notify-roster", &self.config.id)?).await
+    }
+    pub async fn set_roster(&self, members: BTreeSet<PrincipalId>) -> Result<()> {
+        self.store
+            .put(key("notify-roster", &self.config.id)?, members)
             .await
     }
 }

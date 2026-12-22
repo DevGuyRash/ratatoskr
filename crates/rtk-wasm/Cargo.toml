@@ -27,7 +27,6 @@ thiserror.workspace = true
 zeroize.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
-http.workspace = true
 wasmi.workspace = true
 wasmi_core.workspace = true
 wasmparser.workspace = true
@@ -41,9 +40,6 @@ nix.workspace = true
 wat.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
-rcgen.workspace = true
-tokio-rustls.workspace = true
-rustls.workspace = true
 nix.workspace = true
 
 [lints]

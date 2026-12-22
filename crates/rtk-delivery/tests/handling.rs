@@ -176,6 +176,31 @@ fn deferral_requires_a_future_time_inside_the_existing_deadlines() {
         );
         assert_eq!(queue.entry(m(1)), Some(&before));
     }
+
+    let item = delivery(EffectClass::E1, None, m(2));
+    let mut queue = DeliveryQueue::new(RetryPolicy::webhook(5, 2).unwrap(), 1).unwrap();
+    queue.enqueue(item.clone(), t(1)).unwrap();
+    queue.begin(m(2), &allowed(&item), t(1)).unwrap();
+    let RetryDecision::RetryAt(next) = queue
+        .failed(
+            m(2),
+            Outcome::TargetUnavailable,
+            t(2),
+            &mut SeededRng::from_u64(9),
+        )
+        .unwrap()
+    else {
+        panic!("expected a scheduled retry");
+    };
+    let early = t(next.as_millis() - 1);
+    assert!(early > t(2));
+    let before = queue.entry(m(2)).unwrap().clone();
+    assert_eq!(
+        queue.defer(m(2), early, t(2)).unwrap_err().outcome(),
+        Outcome::Malformed
+    );
+    assert_eq!(queue.entry(m(2)), Some(&before));
+    queue.defer(m(2), next, t(2)).unwrap();
 }
 
 #[test]
@@ -816,4 +841,45 @@ fn quarantined_message_redrive_expires_seven_days_after_quarantine() {
             assert_eq!(result.unwrap_err().outcome(), Outcome::TimedOut);
         }
     }
+}
+
+#[test]
+fn a_requarantine_after_redrive_keeps_the_first_dlq_time() {
+    let mut item = delivery(EffectClass::E1, None, m(1));
+    item.deadline = t(u64::MAX);
+    let mut queue = DeliveryQueue::new(RetryPolicy::webhook(5, 1).unwrap(), 1).unwrap();
+    queue.enqueue(item.clone(), t(1)).unwrap();
+    let first = t(2);
+    queue
+        .dead_letter(m(1), Outcome::TargetUnavailable, first)
+        .unwrap();
+    queue
+        .redrive(m(1), RedriveMode::Manual, &allowed(&item), t(3))
+        .unwrap();
+    queue.begin(m(1), &allowed(&item), t(3)).unwrap();
+    assert_eq!(
+        queue
+            .failed(
+                m(1),
+                Outcome::TargetUnavailable,
+                t(4),
+                &mut SeededRng::from_u64(1)
+            )
+            .unwrap(),
+        RetryDecision::Quarantine
+    );
+    queue
+        .dead_letter(m(1), Outcome::TargetUnavailable, t(5))
+        .unwrap();
+    let held = queue.entry(m(1)).unwrap().clone();
+    assert_eq!(held.dead_letter().unwrap().dead_lettered_at, first);
+    let end = first.saturating_add(DurationMs::from_days(7));
+    assert_eq!(
+        queue
+            .redrive(m(1), RedriveMode::Manual, &allowed(&item), end)
+            .unwrap_err()
+            .outcome(),
+        Outcome::TimedOut
+    );
+    assert_eq!(queue.entry(m(1)), Some(&held));
 }

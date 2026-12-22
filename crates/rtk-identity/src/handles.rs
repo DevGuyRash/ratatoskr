@@ -767,6 +767,9 @@ fn validate_role_binding(
         return Err(IdentityError::PolicyDenied);
     };
     if matches!(binding.key, KeyMaterial::Ed25519(_))
+        // Mail is encrypted only to an OpenPGP key (§4.11, §17.6).
+        || (binding.role == BindingRole::MailEncryption
+            && !matches!(binding.key, KeyMaterial::OpenPgp { .. }))
         || binding.key != attestation.key
         || binding.validity_start != attestation.validity_start
         || binding.expiry != attestation.expiry

@@ -70,8 +70,11 @@
     "registration": "registration:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
   "bridge.link": {
+    "code": null,
+    "confirmation": null,
     "platform_account": "",
     "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "proposal": null,
     "registration": "registration:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
   "bridge.list": {
@@ -265,7 +268,6 @@
     "query": ""
   },
   "dm": {
-    "from_bridged": null,
     "new": false,
     "target": {
       "kind": "id",
@@ -506,7 +508,8 @@
     "mentions": false,
     "platform": "email",
     "replies": false,
-    "sender_alias": false
+    "sender_alias": false,
+    "target": "owner@example.test"
   },
   "notify.list": {
     "cursor": null,
@@ -690,6 +693,14 @@
     "command": [],
     "enforcement": "X0",
     "secrets": []
+  },
+  "secret.forward": {
+    "message": {
+      "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "seq": 0,
+      "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
   "secret.get": {
     "handle": "secret:aaaaaaaaaaaaaaaaaaaaaaaaaa"

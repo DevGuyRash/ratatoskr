@@ -115,6 +115,15 @@ pub(crate) fn record_conflict(
     Ok(status)
 }
 
+/// Where this endpoint reads key-transparency lookups: the broker's public KT surface through
+/// the monitoring network the release channel or org provisioned (§7.6), never a broker response.
+#[derive(Clone)]
+pub struct KtSource {
+    pub network: rtk_net::Network,
+    /// The broker's `https` base URL, without a trailing `/`.
+    pub broker: String,
+}
+
 impl Endpoint {
     /// One bounded monitoring cycle. The driver owns scheduling; every witness connection
     /// goes directly through rtk-net, independently of the authenticated broker session.
@@ -144,20 +153,7 @@ impl Endpoint {
                 }
                 _ => Vec::new(),
             };
-            let lookup = fetch(
-                network,
-                &format!("{broker}/v1/kt/lookup"),
-                rtk_codec::to_vec(&rtk_kt::LookupIdentifier::Principal(expected.principal))?,
-            )
-            .await?;
-            let lookup = rtk_codec::from_slice_with_limits(
-                &lookup,
-                rtk_codec::Limits {
-                    max_size: rtk_proto::MAX_FRAME_LEN,
-                    max_depth: 32,
-                    max_seq_len: 65536,
-                },
-            )?;
+            let lookup = fetch_lookup(network, broker, expected.principal).await?;
             let hash = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(trust.origin.as_bytes()));
             use futures::{StreamExt, stream};
             let direct = stream::iter(trust.witnesses.witnesses.iter().cloned())
@@ -260,6 +256,43 @@ impl Endpoint {
             .await?;
         }
         Ok(status)
+    }
+    /// Fetch `principal`'s current lookup from the broker together with the checkpoint it was
+    /// answered at, and record it beside the principal's facts after the pinned log-signature,
+    /// VRF, principal and fork checks `facts::record` makes (§7.6). A reader that needs a fresh
+    /// view of a peer's key-transparency entry, such as the email bridge's relay-sealed key
+    /// (§4.11, §17.6), calls this when the lookup it holds is stale or lacks what it needs.
+    /// Freshness itself is judged by the reader, on the proof it reads.
+    pub async fn refresh_principal_kt(
+        &self,
+        source: &KtSource,
+        principal: rtk_types::PrincipalId,
+    ) -> Result<()> {
+        let (network, broker) = (&source.network, source.broker.as_str());
+        // The log can grow between the two reads; the pair is retried once before giving up.
+        let mut attempt = 0;
+        let proof = loop {
+            let lookup = fetch_lookup(network, broker, principal).await?;
+            let checkpoint = CheckpointNote::from_note(
+                fetch(network, &format!("{broker}/v1/kt/checkpoint"), Vec::new()).await?,
+            )?;
+            if checkpoint.head() == &lookup.head {
+                break crate::KtProof { checkpoint, lookup };
+            }
+            attempt += 1;
+            if attempt == 2 {
+                return Err(Outcome::PolicyInputStale.into());
+            }
+        };
+        let mut facts = self
+            .run(move |ctx| crate::facts::load(ctx.tx, principal))
+            .await?
+            .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+        if facts.kt.contains(&proof) {
+            return Ok(());
+        }
+        facts.kt.push(proof);
+        self.record_principal(facts).await
     }
     /// The owner explicitly approves an expected self entry; remote observations never replace
     /// this baseline. A newly observed device or controller therefore remains an alert.
@@ -534,6 +567,28 @@ impl Endpoint {
         })
         .await
     }
+}
+
+/// `principal`'s exact-match lookup as the broker answers it; every caller verifies it.
+async fn fetch_lookup(
+    network: &rtk_net::Network,
+    broker: &str,
+    principal: rtk_types::PrincipalId,
+) -> Result<rtk_kt::LookupResponse> {
+    let lookup = fetch(
+        network,
+        &format!("{broker}/v1/kt/lookup"),
+        rtk_codec::to_vec(&rtk_kt::LookupIdentifier::Principal(principal))?,
+    )
+    .await?;
+    Ok(rtk_codec::from_slice_with_limits(
+        &lookup,
+        rtk_codec::Limits {
+            max_size: rtk_proto::MAX_FRAME_LEN,
+            max_depth: 32,
+            max_seq_len: 65536,
+        },
+    )?)
 }
 
 async fn fetch(network: &rtk_net::Network, url: &str, body: Vec<u8>) -> Result<Vec<u8>> {

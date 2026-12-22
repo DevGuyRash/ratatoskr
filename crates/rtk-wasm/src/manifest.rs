@@ -53,6 +53,11 @@ pub struct OperationDescriptor {
     pub external_retention: Option<DurationMs>,
     pub approval_required: bool,
     pub human_ceremony: bool,
+    /// The operation's completion contract (§10.2, §16.4, §17.3): the 2xx statuses of its
+    /// external effect's response that mean the effect was done. Any other 2xx says only that
+    /// the sink accepted the request, so the effect's outcome stays unknown for its reconciler.
+    /// Empty: no response establishes completion.
+    pub completion: BTreeSet<u16>,
 }
 impl OperationDescriptor {
     /// §10.2's conservative default for undeclared external operations.
@@ -157,6 +162,15 @@ impl Manifest {
                 || (op.e3_stance == E3Stance::AtLeastOnce && !op.duplicate_tolerant)
                 || (op.effect_class == Some(EffectClass::E2)
                     && op.external_retention.is_none_or(|v| v == DurationMs::ZERO))
+                || op.completion.len() > 16
+                || op
+                    .completion
+                    .iter()
+                    .any(|status| !(200..300).contains(status))
+                // An at-least-once operation retries an ambiguous outcome automatically (§10.2).
+                // Without a contract every accepted response is ambiguous, and each success
+                // would be sent again.
+                || (op.e3_stance == E3Stance::AtLeastOnce && op.completion.is_empty())
             {
                 return Err(Error::Invalid(Invalid::Manifest));
             }
@@ -312,7 +326,8 @@ pub struct Declaration {
     pub destinations: BTreeSet<String>,
 }
 impl Declaration {
-    pub(crate) fn for_module(
+    /// The inventory entry for `manifest` at `generation`; the assembler commits exactly this.
+    pub fn for_module(
         instance: RegistrationId,
         generation: Generation,
         manifest: &Manifest,

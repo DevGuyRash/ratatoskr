@@ -1,0 +1,1275 @@
+//! The shared mirror-bridge world: a real in-process broker, three humans, one bridge member and
+//! an HTTPS platform fake. Alice owns the space and attaches the bridge; Bob has opted in to it.
+#![allow(dead_code)]
+use super::{deployment, enrollment, platform, sdk};
+use platform::{FakeTransport, HttpsFake};
+use rtk_bridges::{
+    Platform,
+    attach::{self, AttachPlan},
+    bridge::{Adoption, Bridge, Provision},
+    platform::{Milestone, Milestones, Stage},
+    registration::{Local, Registration},
+    store::BridgeStore,
+};
+use rtk_bridges::{
+    identity::{Account, render},
+    principal,
+};
+use rtk_env::Clock as _;
+use rtk_proto::{
+    BridgeMode, BridgeTarget, ConsentAction, ConsentDecision, ConsentRule, ConsentScope,
+    ConsentSubject, DerivativePolicy, DerivativeValue, PrincipalKind,
+};
+use rtk_proto::{CeremonyChannel, CeremonyConfirmation, CeremonyDecision, Proposal, Signed};
+use rtk_sdk::{BridgeCandidate, BrokerClient};
+use rtk_types::Outcome;
+use rtk_types::{
+    DurationMs, KeyCustody, MessageRef, RegistrationId, SecretHandleId, SpaceId, Timestamp,
+};
+use rtk_webhooks::workers::{WorkerLimits, Workers};
+use std::{collections::BTreeSet, sync::Arc};
+
+pub static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub const OPERATOR: &str = "Acme Bridges";
+pub const BOB_HANDLE: &str = "bob@test.example";
+pub const CAROL_HANDLE: &str = "carol@test.example";
+
+pub fn milestones() -> Milestones {
+    let mut milestones = Milestones::default();
+    for stage in [Stage::NotifyEgress, Stage::IngestMirror] {
+        for platform in Platform::ORDER {
+            milestones
+                .record(Milestone {
+                    platform,
+                    stage,
+                    test_record: "test fixture: public-interface conformance".into(),
+                    at: Timestamp::from_millis(0),
+                })
+                .unwrap();
+        }
+    }
+    milestones
+}
+pub fn workers() -> Workers {
+    Workers::new(WorkerLimits {
+        total: 8,
+        per_sink: 1,
+        per_registrant: 2,
+        max_sinks: 8,
+        requests_per_minute: 100,
+        breaker_failures: 2,
+        breaker_cooldown: DurationMs::from_secs(10),
+    })
+    .unwrap()
+}
+pub fn opt_in() -> ConsentRule {
+    opt_in_for(Platform::Slack)
+}
+/// The rule an author's own manifest carries to opt in to `platform`'s bridge by this operator.
+pub fn opt_in_for(platform: Platform) -> ConsentRule {
+    ConsentRule::new(
+        ConsentSubject::ViaBridge,
+        ConsentAction::Derivatives,
+        ConsentDecision::Allow,
+        None,
+        ConsentScope::Global,
+        Some(Timestamp::from_millis(
+            rtk_env::SystemClock.now().as_millis() + DurationMs::from_days(20).as_millis(),
+        )),
+        false,
+        Some(BridgeTarget::Platform {
+            platform: platform.name().into(),
+            operator: OPERATOR.into(),
+        }),
+        None,
+    )
+    .unwrap()
+}
+
+/// The member's confirmation that the space now includes `added`, as the human sees it.
+pub async fn acknowledge_growth(
+    member: &sdk::Member,
+    space: SpaceId,
+    added: rtk_types::PrincipalId,
+) {
+    sdk::eventually(&member.endpoint, || async {
+        member
+            .endpoint
+            .membership_changes(space)
+            .await
+            .is_ok_and(|changes| {
+                changes
+                    .added
+                    .iter()
+                    .any(|certificate| certificate.principal == added)
+            })
+    })
+    .await;
+    acknowledge_pending(member, space).await;
+}
+/// The member's confirmation that the space is as it now is, when their endpoint asks for one
+/// before it will send (PRD §4.3).
+pub async fn acknowledge_pending(member: &sdk::Member, space: SpaceId) {
+    let changes = member.endpoint.membership_changes(space).await.unwrap();
+    let Some(proposal) = changes.proposal else {
+        return;
+    };
+    let key = rtk_crypto::KeyStore::signing_key(&*member.keystore, rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let confirmation = rtk_proto::Signed::sign(
+        rtk_proto::CeremonyConfirmation {
+            proposal: proposal.id,
+            class: rtk_proto::CeremonyClass::DestinationGrowth,
+            decision: rtk_proto::CeremonyDecision::Confirm,
+            rendered: rtk_proto::rendered_digest(&proposal, &changes.rendered).unwrap(),
+            channel: rtk_proto::CeremonyChannel::SeparateDevice,
+            device: member.device,
+            confirmed_at: member.endpoint.now(),
+        },
+        &key,
+    )
+    .unwrap();
+    member
+        .endpoint
+        .acknowledge_membership(space, Some(confirmation))
+        .await
+        .unwrap();
+}
+
+/// The world before anything is attached: the broker, four members, the space Alice owns and
+/// grants `bridge:attach` in, and the bridge as a member endpoint with its platform fake.
+pub struct Base {
+    pub world: deployment::Deployment,
+    pub alice: sdk::Member,
+    pub bob: sdk::Member,
+    pub carol: sdk::Member,
+    pub member: sdk::Member,
+    pub a: Arc<BrokerClient>,
+    pub b: Arc<BrokerClient>,
+    pub c: Arc<BrokerClient>,
+    pub m: Arc<BrokerClient>,
+    pub space: SpaceId,
+    /// The bridge's own ledger space, where its post requests and attempts are journaled.
+    pub carrier: SpaceId,
+    pub platform: Platform,
+    pub fake: HttpsFake,
+    pub bridge: Arc<Bridge<FakeTransport>>,
+    pub store: BridgeStore,
+    pub _dir: tempfile::TempDir,
+}
+/// What the space approves for an attachment: how many of its humans must approve, how many
+/// messages the attachment may carry and for how many hours.
+#[derive(Clone)]
+pub struct Terms {
+    pub threshold: usize,
+    pub reach_bound: u64,
+    pub hours: u64,
+    /// Relay-sealed: Alice's armored certificate and the KT identifier of the key her live
+    /// mail-encryption binding names.
+    pub relay: Option<(String, Vec<u8>)>,
+}
+impl Default for Terms {
+    fn default() -> Self {
+        Self {
+            threshold: 1,
+            reach_bound: attach::DEFAULT_REACH,
+            hours: 4,
+            relay: None,
+        }
+    }
+}
+pub struct Scenario {
+    pub base: Base,
+    pub id: RegistrationId,
+    pub attacher: Registration,
+    pub attacher_store: BridgeStore,
+    pub _dirs: Vec<tempfile::TempDir>,
+}
+impl std::ops::Deref for Scenario {
+    type Target = Base;
+    fn deref(&self) -> &Base {
+        &self.base
+    }
+}
+impl Base {
+    /// The client that carries one of the three humans' messages to the broker.
+    pub fn client_of(&self, member: &sdk::Member) -> &Arc<BrokerClient> {
+        [
+            (&self.alice, &self.a),
+            (&self.bob, &self.b),
+            (&self.carol, &self.c),
+        ]
+        .into_iter()
+        .find(|(human, _)| human.principal == member.principal)
+        .map(|(_, client)| client)
+        .expect("one of the world's humans")
+    }
+    /// Time passes for every endpoint, the broker and the bridge alike, and the authority feeds
+    /// every endpoint depends on are delivered afresh, as a live deployment's would be.
+    pub async fn pass_time(&self, clock: &OffsetClock, by: DurationMs) {
+        static FEEDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(2);
+        clock.advance(by);
+        let position = FEEDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        for member in [&self.alice, &self.bob, &self.carol, &self.member] {
+            member
+                .endpoint
+                .apply_feeds(self.world.pki.feeds(position))
+                .await
+                .unwrap();
+        }
+    }
+    /// A change of the space's policy, published and held by every member.
+    pub async fn change_policy(&self, change: rtk_sdk::space_management::PolicyChange) {
+        let info = self.alice.endpoint.space_info(self.space).await.unwrap();
+        let (outbox, generation) = self
+            .alice
+            .endpoint
+            .change_space_policy(self.space, info.policy_generation, change)
+            .await
+            .unwrap();
+        self.a.wait_accepted(outbox, sdk::WAIT).await.unwrap();
+        self.alice
+            .endpoint
+            .publish_managed_policy(&self.a, self.space)
+            .await
+            .unwrap();
+        for peer in [&self.bob, &self.carol] {
+            sdk::eventually(&peer.endpoint, || async {
+                peer.endpoint
+                    .space_info(self.space)
+                    .await
+                    .is_ok_and(|info| info.policy_generation >= generation)
+            })
+            .await;
+        }
+    }
+    /// Alice changes the rights `member` holds in the space, published and held by every human.
+    pub async fn grant(
+        &self,
+        member: &sdk::Member,
+        change: impl FnOnce(&mut BTreeSet<rtk_policy::Right>),
+    ) {
+        let mut rights = self
+            .alice
+            .endpoint
+            .authority_view(self.space, member.principal)
+            .await
+            .unwrap()
+            .rights;
+        change(&mut rights);
+        let granted = self
+            .alice
+            .endpoint
+            .publish_authority(
+                self.space,
+                member.principal,
+                rtk_sdk::AuthorityRules {
+                    rights: Some(rights.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        self.a.wait_accepted(granted, sdk::WAIT).await.unwrap();
+        self.alice
+            .endpoint
+            .publish_managed_policy(&self.a, self.space)
+            .await
+            .unwrap();
+        for peer in [&self.alice, &self.bob, &self.carol] {
+            sdk::eventually(&peer.endpoint, || async {
+                peer.endpoint
+                    .authority_view(self.space, member.principal)
+                    .await
+                    .is_ok_and(|view| view.rights == rights)
+            })
+            .await;
+        }
+    }
+    /// The space now requires `threshold` distinct approvers (PRD §6.9).
+    pub async fn set_threshold(&self, threshold: usize) {
+        self.change_policy(rtk_sdk::space_management::PolicyChange {
+            approval_threshold: Some(threshold),
+            ..Default::default()
+        })
+        .await;
+    }
+    /// What Alice asks to attach: this world's bridge on its platform, for `hours`.
+    pub fn plan(&self, registration: RegistrationId, hours: u64) -> AttachPlan {
+        AttachPlan {
+            registration,
+            space: self.space,
+            bridge: self.member.principal,
+            platform: self.platform,
+            mode: BridgeMode::Mirror,
+            operator: OPERATOR.into(),
+            infrastructure: "Acme Cloud".into(),
+            stance: self.platform.outbound_kind().default_stance(),
+            reach_bound: attach::DEFAULT_REACH,
+            expires: self
+                .world
+                .pki
+                .now()
+                .saturating_add(DurationMs::from_hours(hours)),
+            relay_certificate: None,
+        }
+    }
+    /// Alice asks the space to approve `plan`, as the daemon does: the request reaches every member.
+    pub async fn ask(&self, plan: &AttachPlan) -> rtk_sdk::BridgeAttachment {
+        let attachment = plan
+            .attachment(self.alice.principal, self.alice.device)
+            .unwrap();
+        let request = self
+            .alice
+            .endpoint
+            .bridge_attach_request(plan.space, &attachment)
+            .await
+            .unwrap();
+        let ask = self.alice.endpoint.request_approval(request).await.unwrap();
+        self.a.wait_accepted(ask, sdk::WAIT).await.unwrap();
+        attachment
+    }
+    /// One approver's endpoint renders the typed operation and holds it for their human.
+    pub async fn propose(
+        &self,
+        approver: &sdk::Member,
+        attachment: &rtk_sdk::BridgeAttachment,
+    ) -> (rtk_types::ProposalId, rtk_sdk::RenderedProposal) {
+        let space = self.space;
+        sdk::eventually(&approver.endpoint, || async {
+            approver
+                .endpoint
+                .bridge_attach_asks(space)
+                .await
+                .is_ok_and(|asks| asks.iter().any(|ask| ask.attachment == *attachment))
+        })
+        .await;
+        let ask = approver
+            .endpoint
+            .bridge_attach_asks(space)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|ask| ask.attachment == *attachment)
+            .unwrap();
+        let expiry = approver
+            .endpoint
+            .now()
+            .saturating_add(DurationMs::from_mins(10));
+        let rtk_sdk::SdkError::CeremonyRequired(proposal) = approver
+            .endpoint
+            .approve(ask.request, rtk_proto::ApprovalDecision::Approve, expiry)
+            .await
+            .unwrap_err()
+        else {
+            panic!("an attachment is a human decision");
+        };
+        let rendered = approver.endpoint.proposal(proposal).await.unwrap();
+        (proposal, rendered)
+    }
+    /// The approver's human confirms what was rendered, on `channel`, and the signed approval is
+    /// sequenced. Returns the approval's message.
+    pub async fn confirm(
+        &self,
+        approver: &sdk::Member,
+        proposal: rtk_types::ProposalId,
+        rendered: &rtk_sdk::RenderedProposal,
+        channel: CeremonyChannel,
+    ) -> Result<MessageRef, rtk_sdk::SdkError> {
+        // A member who has not yet sent since the space grew confirms its membership first.
+        acknowledge_pending(approver, self.space).await;
+        approver
+            .endpoint
+            .verify_client_release(
+                sdk::release::trust(),
+                sdk::release::update(3, approver.endpoint.now(), &[1, 2]),
+                0,
+            )
+            .await
+            .unwrap();
+        let confirmed = approver
+            .endpoint
+            .confirm_proposal(
+                rendered.proposal.clone(),
+                CeremonyDecision::Confirm,
+                channel,
+            )
+            .await?;
+        let sent = approver
+            .endpoint
+            .approve_with_ceremony(proposal, confirmed)
+            .await?;
+        self.client_of(approver)
+            .wait_accepted(sent, sdk::WAIT)
+            .await
+            .unwrap();
+        Ok(approver.endpoint.sent_ref(sent).await.unwrap())
+    }
+    /// One approver decides, in a ceremony on a separated device. Returns what the ceremony
+    /// showed and the approval's message.
+    pub async fn decide(
+        &self,
+        approver: &sdk::Member,
+        attachment: &rtk_sdk::BridgeAttachment,
+    ) -> (String, MessageRef) {
+        let (proposal, rendered) = self.propose(approver, attachment).await;
+        let message = self
+            .confirm(
+                approver,
+                proposal,
+                &rendered,
+                CeremonyChannel::SeparateDevice,
+            )
+            .await
+            .unwrap();
+        (rendered.text, message)
+    }
+    /// The approvals reach Alice's endpoint, which judges them at the commit point.
+    pub async fn approved(&self, plan: &AttachPlan) {
+        sdk::eventually(&self.alice.endpoint, || async {
+            attach::approval(&self.alice.endpoint, plan).await.is_ok()
+        })
+        .await;
+    }
+    /// The space approves `plan` the way its approvers give approval.
+    pub async fn approve_attachment(&self, plan: &AttachPlan, approvers: &[&sdk::Member]) {
+        let attachment = self.ask(plan).await;
+        for approver in approvers {
+            self.decide(approver, &attachment).await;
+        }
+        self.approved(plan).await;
+    }
+    pub async fn build(clock: Arc<dyn rtk_env::Clock>) -> Box<Self> {
+        Self::build_for(clock, Platform::Slack).await
+    }
+    /// The world for a bridge serving `platform`.
+    pub async fn build_for(clock: Arc<dyn rtk_env::Clock>, platform: Platform) -> Box<Self> {
+        let world = deployment::Deployment::start_on(clock.clone()).await;
+        let pki = &world.pki;
+        let alice = {
+            let member = enrollment::enroll_with(
+                pki,
+                9201,
+                PrincipalKind::Human,
+                KeyCustody::PrincipalHeld,
+                vec![opt_in_for(platform)],
+            )
+            .await;
+            world.register(&member).await;
+            member
+        };
+        let mut bob = {
+            let member = enrollment::enroll_with(
+                pki,
+                9202,
+                PrincipalKind::Human,
+                KeyCustody::PrincipalHeld,
+                vec![opt_in_for(platform)],
+            )
+            .await;
+            world.register(&member).await;
+            member
+        };
+        let mut carol = world
+            .member(9203, PrincipalKind::Human, KeyCustody::PrincipalHeld)
+            .await;
+        // Bob and Carol can be reached by handle: what a peer holds of them proves it.
+        for (member, handle) in [(&mut bob, BOB_HANDLE), (&mut carol, CAROL_HANDLE)] {
+            let device = member
+                .endpoint
+                .identity()
+                .await
+                .unwrap()
+                .certificate
+                .statement;
+            member.facts.kt.push(pki.kt_handle(device, handle));
+        }
+        let member = world
+            .member(
+                9204,
+                PrincipalKind::Service,
+                KeyCustody::OperatedBy(OPERATOR.parse().unwrap()),
+            )
+            .await;
+        for (x, y) in [
+            (&alice, &bob),
+            (&alice, &carol),
+            (&alice, &member),
+            (&bob, &carol),
+            (&bob, &member),
+            (&carol, &member),
+        ] {
+            sdk::introduce(x, y).await;
+        }
+        let a = world.client(&alice).await;
+        let b = world.client(&bob).await;
+        let c = world.client(&carol).await;
+        let m = world.client(&member).await;
+        let space = alice
+            .endpoint
+            .create_space(
+                pki.template(rtk_policy::SpaceTemplate::Team),
+                rtk_sdk::SpaceKind::Group,
+            )
+            .await
+            .unwrap();
+        world.publish(&alice, &a, space).await;
+        for (client, joiner) in [(&b, &bob), (&c, &carol)] {
+            client.flush();
+            world.join(&alice, &a, joiner, space).await;
+        }
+        // The bridge's own ledger space carries its post requests and attempts.
+        let carrier = member
+            .endpoint
+            .create_space(
+                pki.template(rtk_policy::SpaceTemplate::Team),
+                rtk_sdk::SpaceKind::Group,
+            )
+            .await
+            .unwrap();
+        world.publish(&member, &m, carrier).await;
+        let transport_ca = rtk_testkit::TestCa::new();
+        let fake = HttpsFake::start(&transport_ca).await;
+        // The workspace or mailbox the credential serves, and the conversation it mirrors.
+        let (namespace, target) = match platform {
+            Platform::Email => ("bridge@example.test", "human@example.test"),
+            _ => ("team", "channel"),
+        };
+        let bridge_dir = tempfile::tempdir().unwrap();
+        let store = BridgeStore::new(
+            rtk_store::EndpointStore::open(bridge_dir.path().join("bridge.db")).unwrap(),
+            pki.pool.clone(),
+        );
+        let bridge = Arc::new(Bridge::new(
+            member.endpoint.clone(),
+            m.clone(),
+            store.clone(),
+            carrier,
+            Provision {
+                platform,
+                local: Local {
+                    credential: SecretHandleId::from_bytes([8; 16]),
+                    namespace: namespace.into(),
+                    target: target.into(),
+                },
+                private_repository: false,
+            },
+            FakeTransport::new(&transport_ca, &fake, pki, member.endpoint.clone()),
+            workers(),
+            clock,
+            Arc::new(rtk_crypto::SigningKey::generate(
+                &mut rtk_crypto::SeededRng::from_u64(77),
+                rtk_crypto::KeyClass::Device,
+            )),
+            milestones(),
+        ));
+        // Attaching is a floor right the template does not hand out; the policy issuer grants it.
+        let mut rights = alice
+            .endpoint
+            .authority_view(space, alice.principal)
+            .await
+            .unwrap()
+            .rights;
+        rights.insert(rtk_policy::Right::new("bridge:attach").unwrap());
+        let granted = alice
+            .endpoint
+            .publish_authority(
+                space,
+                alice.principal,
+                rtk_sdk::AuthorityRules {
+                    rights: Some(rights),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        a.wait_accepted(granted, sdk::WAIT).await.unwrap();
+        alice
+            .endpoint
+            .publish_managed_policy(&a, space)
+            .await
+            .unwrap();
+        let generation = alice
+            .endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .policy_generation;
+        for peer in [&bob, &carol] {
+            sdk::eventually(&peer.endpoint, || async {
+                peer.endpoint
+                    .space_info(space)
+                    .await
+                    .is_ok_and(|info| info.policy_generation == generation)
+            })
+            .await;
+        }
+        Box::new(Self {
+            world,
+            alice,
+            bob,
+            carol,
+            member,
+            a,
+            b,
+            c,
+            m,
+            space,
+            carrier,
+            platform,
+            fake,
+            bridge,
+            store,
+            _dir: bridge_dir,
+        })
+    }
+}
+impl Scenario {
+    /// Alice (owner) attaches the bridge; Bob has opted in; Carol has not.
+    pub async fn new() -> Box<Self> {
+        Self::with_clock(Arc::new(rtk_env::SystemClock)).await
+    }
+    /// As [`Self::new`], with the clock the bridge itself reads.
+    ///
+    /// The world is large and so are the futures that build it; both live on the heap so a
+    /// test thread's stack holds neither.
+    pub async fn with_clock(clock: Arc<dyn rtk_env::Clock>) -> Box<Self> {
+        Self::on(clock, Platform::Slack).await
+    }
+    /// As [`Self::with_clock`], for a bridge serving `platform`.
+    pub async fn on(clock: Arc<dyn rtk_env::Clock>, platform: Platform) -> Box<Self> {
+        Self::with_terms(clock, platform, Terms::default()).await
+    }
+    /// As [`Self::on`], with the terms the space approved.
+    pub async fn with_terms(
+        clock: Arc<dyn rtk_env::Clock>,
+        platform: Platform,
+        terms: Terms,
+    ) -> Box<Self> {
+        let s = Box::pin(Self::build(clock, platform, terms)).await;
+        Box::pin(s.admitted()).await;
+        s
+    }
+    /// The attachment declared and the bridge invited, with nothing yet done on the bridge's
+    /// side: a bridge process's own rounds take it from here.
+    pub async fn invited(clock: Arc<dyn rtk_env::Clock>) -> Box<Self> {
+        Box::pin(Self::build(clock, Platform::Slack, Terms::default())).await
+    }
+    async fn build(clock: Arc<dyn rtk_env::Clock>, platform: Platform, terms: Terms) -> Box<Self> {
+        let mut base = Box::pin(Base::build_for(clock, platform)).await;
+        if let Some((_, key)) = &terms.relay {
+            // Alice's identity authority publishes her mail-encryption binding; her endpoint and
+            // the bridge's read it from KT.
+            let pki = &base.world.pki;
+            let certificate = base
+                .alice
+                .endpoint
+                .identity()
+                .await
+                .unwrap()
+                .certificate
+                .statement;
+            let next = base.alice.facts.kt.last().unwrap().lookup.head.size + 1;
+            let proof = pki.kt_with_attributes(
+                certificate,
+                vec![rtk_kt::KtAttribute::ExternalKeyRole(
+                    rtk_kt::ExternalKeyRoleBinding {
+                        key_fingerprint: key.clone(),
+                        role: rtk_proto::BindingRole::MailEncryption.kt_name().into(),
+                        kt_position: next,
+                        valid_from: pki.now(),
+                        expires_at: Some(pki.now().saturating_add(DurationMs::from_days(1))),
+                        revoked_at: None,
+                        compromised_since: None,
+                    },
+                )],
+            );
+            base.alice.facts.kt.push(proof);
+            for endpoint in [&base.alice.endpoint, &base.member.endpoint] {
+                endpoint
+                    .record_principal(base.alice.facts.clone())
+                    .await
+                    .unwrap();
+            }
+        }
+        if terms.threshold > 1 {
+            base.set_threshold(terms.threshold).await;
+        }
+        let (pki, alice, a) = (&base.world.pki, &base.alice, &base.a);
+        let attacher_dir = tempfile::tempdir().unwrap();
+        let attacher_store = BridgeStore::new(
+            rtk_store::EndpointStore::open(attacher_dir.path().join("attacher.db")).unwrap(),
+            pki.pool.clone(),
+        );
+        let id = RegistrationId::from_bytes([31; 16]);
+        let plan = AttachPlan {
+            reach_bound: terms.reach_bound,
+            mode: if terms.relay.is_some() {
+                BridgeMode::RelaySealed
+            } else {
+                BridgeMode::Mirror
+            },
+            relay_certificate: terms
+                .relay
+                .as_ref()
+                .map(|(certificate, _)| certificate.clone()),
+            ..base.plan(id, terms.hours)
+        };
+        // The space approves the attachment before anything is declared: as many of its humans as
+        // its policy names each decide, in a ceremony on a separated device. Alice is attaching,
+        // so her own approval would not count (PRD §6.9, §17.6).
+        let approvers = [&base.bob, &base.carol];
+        base.approve_attachment(&plan, &approvers[..terms.threshold])
+            .await;
+        let attacher = attach::begin(
+            &alice.endpoint,
+            a,
+            attacher_store.clone(),
+            &milestones(),
+            &plan,
+            None,
+            pki.now(),
+        )
+        .await
+        .unwrap();
+        // The invitation and the bridge's consent cross the broker; the bridge is not yet a
+        // member and the operator names the space it serves.
+        attach::invite(&alice.endpoint, a, &attacher).await.unwrap();
+        Box::new(Self {
+            base: *base,
+            id,
+            attacher,
+            attacher_store,
+            _dirs: vec![attacher_dir],
+        })
+    }
+    /// The bridge reads the declaration from the space and takes the attachment.
+    /// The remaining steps of admission, driven by hand: the bridge answers, the attacher
+    /// admits, the bridge joins, the humans acknowledge the growth, the attachment is announced.
+    pub async fn admitted(&self) {
+        let (space, id) = (self.space, self.id);
+        assert_eq!(
+            self.bridge.serve_handoffs(space).await.unwrap().answered,
+            [id]
+        );
+        assert_eq!(
+            attach::admit_offers(&self.alice.endpoint, &self.a, &self.attacher_store, space)
+                .await
+                .unwrap(),
+            [id]
+        );
+        assert!(self.bridge.serve_handoffs(space).await.unwrap().joined);
+        self.settled().await;
+    }
+    /// The humans acknowledge the growth and the attachment is announced.
+    pub async fn settled(&self) {
+        // The pre-send rule: each human confirms, on a separate device, that what they send
+        // now also reaches a bridge operated by a third party (PRD §4.3, §20.1).
+        for human in [&self.bob, &self.carol] {
+            acknowledge_growth(human, self.space, self.member.principal).await;
+        }
+        attach::publish(&self.alice.endpoint, &self.a, &self.attacher)
+            .await
+            .unwrap();
+    }
+    pub fn bridge_carrier(&self) -> SpaceId {
+        self.carrier
+    }
+    pub async fn adopted(&self) -> Registration {
+        if let Ok(held) = self.bridge.registration(self.id).await {
+            return held;
+        }
+        let verdicts = std::sync::Mutex::new(Vec::new());
+        let member = &self.member;
+        sdk::eventually(&member.endpoint, || async {
+            let found = self.bridge.adopt().await.unwrap();
+            let mut all = verdicts.lock().unwrap();
+            all.extend(found);
+            !all.is_empty()
+        })
+        .await;
+        let verdicts = verdicts.into_inner().unwrap();
+        assert_eq!(verdicts, [Adoption::Adopted(self.id)]);
+        self.bridge.registration(self.id).await.unwrap()
+    }
+    pub fn candidate(&self) -> BridgeCandidate {
+        BridgeCandidate {
+            registration: self.id,
+            platform: self.platform.name().into(),
+            operator: OPERATOR.into(),
+        }
+    }
+    /// The author's endpoint publishes the projection that carries their bridge opt-in (the
+    /// daemon's bridge worker does this on every pass), and the bridge holds it.
+    pub async fn opts_in(&self, author: &sdk::Member, client: &BrokerClient) {
+        self.sync(author, client).await;
+        let (who, id) = (author.principal, self.id);
+        sdk::eventually(&self.member.endpoint, || async {
+            self.member
+                .endpoint
+                .consent_projections(self.space, [who].into())
+                .await
+                .is_ok_and(|projections| {
+                    projections
+                        .fresh(
+                            who,
+                            self.space,
+                            self.world.pki.now(),
+                            rtk_types::defaults::CONSENT_FRESHNESS,
+                        )
+                        .is_some_and(|p| p.bridge_attachments.contains(&id))
+                })
+        })
+        .await;
+    }
+    /// One pass of the author's consent synchronization, accepted by the broker.
+    pub async fn sync(&self, author: &sdk::Member, client: &BrokerClient) -> bool {
+        match author
+            .endpoint
+            .sync_bridge_consent(self.space, vec![self.candidate()])
+            .await
+            .unwrap()
+        {
+            Some(outbox) => {
+                client.wait_accepted(outbox, sdk::WAIT).await.unwrap();
+                true
+            }
+            None => false,
+        }
+    }
+    /// The author withdraws every bridge opt-in from their manifest: a monotone narrowing that
+    /// turns each into a denial of the same bridge.
+    pub async fn withdraw_opt_ins(&self, author: &sdk::Member) {
+        let held = author
+            .endpoint
+            .consent_manifest(author.principal)
+            .await
+            .unwrap()
+            .unwrap()
+            .statement;
+        let denied = |rule: &ConsentRule| {
+            ConsentRule::new(
+                rule.subject().clone(),
+                rule.action(),
+                ConsentDecision::Deny,
+                rule.ceiling(),
+                rule.scope(),
+                rule.expiry(),
+                false,
+                rule.bridge().cloned(),
+                None,
+            )
+            .unwrap()
+        };
+        let narrowed = rtk_proto::ConsentManifest {
+            version: held.version + 1,
+            base_version: Some(held.version),
+            rules: held
+                .rules
+                .iter()
+                .map(|rule| {
+                    if rule.bridge().is_some() {
+                        denied(rule)
+                    } else {
+                        rule.clone()
+                    }
+                })
+                .collect(),
+            ..held
+        };
+        author.endpoint.narrow_consent(narrowed).await.unwrap();
+    }
+    pub async fn bob_opts_in(&self) {
+        self.opts_in(&self.bob, &self.b).await;
+    }
+}
+
+impl Base {
+    pub async fn says(&self, who: &sdk::Member, client: &BrokerClient, text: &str) -> MessageRef {
+        let thread = who
+            .endpoint
+            .space_info(self.space)
+            .await
+            .unwrap()
+            .main_thread;
+        let mut compose = rtk_sdk::Compose::new(
+            self.space,
+            thread,
+            rtk_proto::Payload::Text(rtk_proto::TextPayload {
+                text: text.into(),
+                supersedes: None,
+            }),
+        );
+        compose.derivative_policy = DerivativePolicy {
+            cross_post: DerivativeValue::Allow,
+            bridge_platforms: BTreeSet::from([self.platform.name().to_owned()]),
+            ..Default::default()
+        };
+        let id = who.endpoint.send(compose).await.unwrap();
+        client.wait_accepted(id, sdk::WAIT).await.unwrap();
+        let reference = who.endpoint.sent_ref(id).await.unwrap();
+        sdk::eventually(&self.member.endpoint, || async {
+            self.member.endpoint.message_facts(reference).await.is_ok()
+        })
+        .await;
+        reference
+    }
+    pub fn texts(&self) -> Vec<String> {
+        self.fake
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|seen| seen.path == "/api/chat.postMessage")
+            .map(|seen| {
+                let json: serde_json::Value = serde_json::from_slice(&seen.body).unwrap();
+                json["text"].as_str().unwrap().to_owned()
+            })
+            .collect()
+    }
+}
+
+/// Verifies exactly the Slack request signature the fixture's `slack_headers` produce.
+pub struct ProviderMac;
+impl rtk_webhooks::signing::MacAdapter for ProviderMac {
+    async fn sign_webhook(
+        &self,
+        _: SecretHandleId,
+        _: &str,
+        _: &str,
+        _: &[u8],
+        _: rtk_delivery::CallPermit,
+    ) -> rtk_webhooks::Result<[u8; 32]> {
+        Err(rtk_webhooks::Error::new(
+            rtk_types::Outcome::CapabilityAbsent,
+            "verification only",
+        ))
+    }
+    async fn verify(
+        &self,
+        _: SecretHandleId,
+        input: rtk_webhooks::signing::MacInput<'_>,
+        tag: &[u8],
+    ) -> rtk_webhooks::Result<bool> {
+        Ok(rtk_crypto::verify_hmac_sha256(&[9; 32], &input.signed_bytes()?, tag).is_ok())
+    }
+}
+pub fn slack_headers(body: &[u8], now: Timestamp) -> http::HeaderMap {
+    let ts = (now.as_millis() / 1000).to_string();
+    let bytes = [format!("v0:{ts}:").as_bytes(), body].concat();
+    let mut headers = http::HeaderMap::new();
+    headers.insert("x-slack-request-timestamp", ts.parse().unwrap());
+    headers.insert(
+        "x-slack-signature",
+        format!(
+            "v0={}",
+            data_encoding::HEXLOWER.encode(&rtk_crypto::hmac_sha256(&[9; 32], &bytes))
+        )
+        .parse()
+        .unwrap(),
+    );
+    headers
+}
+/// The attachment source of a platform whose files are never reachable.
+pub struct NoFiles;
+impl rtk_bridges::ingest::AttachmentSource for NoFiles {
+    async fn fetch(
+        &self,
+        _: &rtk_bridges::ingest::IncomingFile,
+    ) -> rtk_bridges::Result<zeroize::Zeroizing<Vec<u8>>> {
+        Err(rtk_types::Outcome::NotFound.into())
+    }
+}
+
+impl Base {
+    /// A Slack message event for the mirrored channel, authenticated as the platform signs it.
+    pub async fn slack_event(
+        &self,
+        event_id: &str,
+        user: &str,
+        channel: &str,
+        ts: &str,
+        text: &str,
+    ) -> rtk_bridges::ingest::VerifiedEvent {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "event_id": event_id,
+            "team_id": "team",
+            "event": {"user": user, "channel": channel, "ts": ts, "text": text},
+        }))
+        .unwrap();
+        let now = self.world.pki.now();
+        rtk_bridges::ingest::Verifier::Slack {
+            signing_secret: SecretHandleId::from_bytes([21; 16]),
+        }
+        .verify(
+            "slack/team",
+            &slack_headers(&body, now),
+            zeroize::Zeroizing::new(body.clone()),
+            now,
+            &ProviderMac,
+            &self.world.pki.pool,
+        )
+        .await
+        .unwrap()
+    }
+    /// As [`Self::bridged_messages`], once alice holds at least `count`.
+    pub async fn bridged_messages_count(&self, count: usize) -> Vec<serde_json::Value> {
+        until(&self.alice.endpoint, || async {
+            let held = self.bridged_messages().await;
+            (held.len() >= count).then_some(held)
+        })
+        .await
+    }
+    /// What alice holds of the platform-originated messages, as the JSON the bridge sealed.
+    pub async fn bridged_messages(&self) -> Vec<serde_json::Value> {
+        let mut out = Vec::new();
+        for row in self.alice.endpoint.history(self.space).await.unwrap() {
+            if row.kind != rtk_types::Kind::External {
+                continue;
+            }
+            let Ok(view) = self.alice.endpoint.bridge_message(row.message).await else {
+                continue;
+            };
+            if let rtk_proto::Payload::External(external) = view.payload {
+                out.push(serde_json::from_slice(&external.content).unwrap());
+            }
+        }
+        out
+    }
+}
+
+/// Wait until `step` yields a value, retrying as the endpoint's state changes.
+pub async fn until<T, F, Fut>(endpoint: &rtk_sdk::Endpoint, mut step: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Option<T>>,
+{
+    let slot = std::sync::Mutex::new(None);
+    sdk::eventually(endpoint, || {
+        let attempt = step();
+        let slot = &slot;
+        async move {
+            let value = attempt.await;
+            let found = value.is_some();
+            if found {
+                *slot.lock().unwrap() = value;
+            }
+            found
+        }
+    })
+    .await;
+    slot.into_inner().unwrap().unwrap()
+}
+
+/// The system clock plus an offset the test can move forward: time passes as it does for the
+/// other endpoints, and a test can add more.
+#[derive(Clone, Default)]
+pub struct OffsetClock(Arc<std::sync::atomic::AtomicU64>);
+impl OffsetClock {
+    pub fn advance(&self, by: DurationMs) {
+        self.0
+            .fetch_add(by.as_millis(), std::sync::atomic::Ordering::SeqCst);
+    }
+}
+impl rtk_env::Clock for OffsetClock {
+    fn now(&self) -> Timestamp {
+        rtk_env::SystemClock
+            .now()
+            .saturating_add(DurationMs::from_millis(
+                self.0.load(std::sync::atomic::Ordering::SeqCst),
+            ))
+    }
+}
+
+impl Base {
+    /// A Slack button press (an interaction payload), signed as the platform signs it.
+    pub async fn slack_button(
+        &self,
+        user: &str,
+        action: &str,
+        value: &str,
+    ) -> rtk_bridges::ingest::VerifiedEvent {
+        let payload = serde_json::json!({
+            "type": "block_actions",
+            "team": {"id": "team"},
+            "user": {"id": user},
+            "channel": {"id": "channel"},
+            "actions": [{"action_id": action, "value": value}],
+        });
+        let body: String = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("payload", &payload.to_string())
+            .finish();
+        let now = self.world.pki.now();
+        rtk_bridges::ingest::Verifier::Slack {
+            signing_secret: SecretHandleId::from_bytes([21; 16]),
+        }
+        .verify(
+            "slack/team",
+            &slack_headers(body.as_bytes(), now),
+            zeroize::Zeroizing::new(body.clone().into_bytes()),
+            now,
+            &ProviderMac,
+            &self.world.pki.pool,
+        )
+        .await
+        .unwrap()
+    }
+    /// A Slack slash command from `user` in the mirrored channel, signed as the platform signs it.
+    pub async fn slack_command(
+        &self,
+        user: &str,
+        command: &str,
+        text: &str,
+    ) -> rtk_bridges::ingest::VerifiedEvent {
+        let body: String = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("command", command)
+            .append_pair("text", text)
+            .append_pair("team_id", "team")
+            .append_pair("user_id", user)
+            .append_pair("channel_id", "channel")
+            .finish();
+        let now = self.world.pki.now();
+        rtk_bridges::ingest::Verifier::Slack {
+            signing_secret: SecretHandleId::from_bytes([21; 16]),
+        }
+        .verify(
+            "slack/team",
+            &slack_headers(body.as_bytes(), now),
+            zeroize::Zeroizing::new(body.clone().into_bytes()),
+            now,
+            &ProviderMac,
+            &self.world.pki.pool,
+        )
+        .await
+        .unwrap()
+    }
+}
+
+pub fn account() -> Account {
+    account_of("U-bob")
+}
+pub fn account_of(user: &str) -> Account {
+    Account {
+        platform: Platform::Slack,
+        workspace: "team".into(),
+        user: user.into(),
+    }
+}
+/// What Bob's enrolled device signs after the proposal is rendered to him.
+pub fn confirmation(
+    s: &Scenario,
+    proposal: &Proposal,
+    channel: CeremonyChannel,
+) -> Signed<CeremonyConfirmation> {
+    let key = rtk_crypto::KeyStore::signing_key(&*s.bob.keystore, rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    Signed::sign(
+        CeremonyConfirmation {
+            proposal: proposal.id,
+            class: proposal.class,
+            decision: CeremonyDecision::Confirm,
+            rendered: rtk_proto::rendered_digest(proposal, &render(proposal).unwrap()).unwrap(),
+            channel,
+            device: s.bob.device,
+            confirmed_at: s.bob.endpoint.now(),
+        },
+        &key,
+    )
+    .unwrap()
+}
+/// The code the bridge posted to Bob's platform account.
+pub fn code_sent_to_bob(s: &Scenario) -> String {
+    s.code_sent_to("U-bob")
+}
+impl Base {
+    /// The code the bridge posted to the platform account of `user`.
+    pub fn code_sent_to(&self, user: &str) -> String {
+        let seen = self.fake.seen.lock().unwrap();
+        let text = seen
+            .iter()
+            .filter_map(|seen| serde_json::from_slice::<serde_json::Value>(&seen.body).ok())
+            .find(|body| body["channel"] == user)
+            .expect("the code goes to the platform account")["text"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        text.split_whitespace()
+            .skip_while(|word| *word != "is")
+            .nth(1)
+            .unwrap()
+            .trim_end_matches('.')
+            .to_owned()
+    }
+}
+pub async fn challenged(s: &Scenario) -> (MessageRef, Proposal) {
+    let bridge = s.member.principal;
+    s.adopted().await;
+    let registration = s.bridge.registration(s.id).await.unwrap();
+    let request = principal::request_link(&s.bob.endpoint, &s.b, s.space, s.id, account())
+        .await
+        .unwrap();
+    // The bridge reads the member's request only once it holds it.
+    until(&s.member.endpoint, || async {
+        let report = s.bridge.serve_dialogue(&registration).await.unwrap();
+        (report.handled > 0).then_some(())
+    })
+    .await;
+    // The bridge serves its dialogue in passes, so a busy space takes more than one.
+    let proposal = until(&s.bob.endpoint, || async {
+        s.bridge.serve_dialogue(&registration).await.unwrap();
+        principal::challenge(&s.bob.endpoint, s.space, bridge, request)
+            .await
+            .unwrap()
+    })
+    .await;
+    (request, proposal)
+}
+pub async fn verdict(s: &Scenario, confirmation: MessageRef) -> Option<Outcome> {
+    let registration = s.bridge.registration(s.id).await.unwrap();
+    until(&s.bob.endpoint, || async {
+        s.bridge.serve_dialogue(&registration).await.unwrap();
+        principal::link_result(&s.bob.endpoint, s.space, s.member.principal, confirmation)
+            .await
+            .unwrap()
+    })
+    .await
+}
+
+/// Bob links his platform account, as the ceremony requires.
+pub async fn link_bob(s: &Scenario) {
+    let (_, proposal) = challenged(s).await;
+    let confirm = principal::confirm_link(
+        &s.bob.endpoint,
+        &s.b,
+        s.space,
+        s.id,
+        proposal.id,
+        code_sent_to_bob(s),
+        confirmation(s, &proposal, CeremonyChannel::SeparateDevice),
+    )
+    .await
+    .unwrap();
+    assert_eq!(verdict(s, confirm).await, None);
+}
+
+/// Run a whole journey on an 8 MiB thread. Its debug-build futures nest deeper than a test
+/// thread's 2 MiB stack allows, as the repository's other process-scale tests found
+/// (rtk-links tests/serving.rs, rtkd-core tests/ops_identity_native_members.rs).
+#[allow(dead_code)]
+pub fn on_large_stack<F: std::future::Future<Output = ()> + 'static>(journey: fn() -> F) {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(journey())
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}

@@ -13,6 +13,7 @@
 
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 use rtk_crypto::{
     BrokerFrankingKey, KeyClass, OsRng, SeededRng, SigningKey, VerifyingKey, hkdf_sha256,
@@ -29,7 +30,7 @@ const SALT: &[u8] = b"ratatoskr.broker.keys/1";
 
 /// The broker's keys.
 pub struct BrokerKeys {
-    signing: SigningKey,
+    signing: Arc<SigningKey>,
     franking: BrokerFrankingKey,
     member_journal: Zeroizing<[u8; 32]>,
     kt_vrf: Zeroizing<[u8; 32]>,
@@ -54,7 +55,7 @@ impl BrokerKeys {
         let kt_log =
             TransparencySigningKey::from_seed(log_name, NoteRole::Log, &*derive(seed, b"kt-log")?)?;
         Ok(Self {
-            signing,
+            signing: Arc::new(signing),
             franking,
             member_journal: derive(seed, b"member-journal-anchor")?,
             kt_vrf,
@@ -76,7 +77,7 @@ impl BrokerKeys {
         self.kt_log.public_key()
     }
 
-    pub(crate) fn signing(&self) -> &SigningKey {
+    pub(crate) fn signing(&self) -> &Arc<SigningKey> {
         &self.signing
     }
 
@@ -128,33 +129,12 @@ fn derive(seed: &[u8; 32], label: &[u8]) -> BrokerResult<Zeroizing<[u8; 32]>> {
 
 fn load_or_create_seed(path: &Path) -> BrokerResult<Zeroizing<[u8; 32]>> {
     let config = |what: &str| BrokerError::Config(format!("{what}: {}", path.display()));
-    match std::fs::File::open(path) {
-        Ok(mut file) => {
-            check_private(&file).map_err(|_| config("broker seed is readable by others"))?;
-            let mut seed = Zeroizing::new([0u8; 32]);
-            file.read_exact(seed.as_mut())
-                .map_err(|_| config("broker seed is not 32 bytes"))?;
-            if file
-                .read(&mut [0u8; 1])
-                .map_err(|_| config("cannot read broker seed"))?
-                != 0
-            {
-                return Err(config("broker seed is not 32 bytes"));
-            }
-            Ok(seed)
-        }
+    match read_seed(path) {
+        Ok(seed) => Ok(seed),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let mut seed = Zeroizing::new([0u8; 32]);
             rtk_crypto::rand_core::RngCore::fill_bytes(&mut OsRng, seed.as_mut());
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options
-                .open(path)
+            let mut file = rtk_crypto::private_fs::create(path)
                 .map_err(|_| config("cannot create broker seed"))?;
             file.write_all(seed.as_ref())
                 .and_then(|()| file.sync_all())
@@ -165,19 +145,16 @@ fn load_or_create_seed(path: &Path) -> BrokerResult<Zeroizing<[u8; 32]>> {
     }
 }
 
-#[cfg(unix)]
-fn check_private(file: &std::fs::File) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let mode = file.metadata()?.permissions().mode();
-    if mode & 0o077 != 0 {
-        return Err(std::io::Error::other("permissions too open"));
+pub(crate) fn read_seed(path: &Path) -> std::io::Result<Zeroizing<[u8; 32]>> {
+    let mut file = rtk_crypto::private_fs::open(path)?;
+    let mut seed = Zeroizing::new([0u8; 32]);
+    file.read_exact(seed.as_mut())?;
+    let mut extra = Zeroizing::new([0u8; 1]);
+    if file.read(extra.as_mut())? != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "expected a 32-byte seed",
+        ));
     }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn check_private(_: &std::fs::File) -> std::io::Result<()> {
-    Err(std::io::Error::other(
-        "no private-file construction on this platform",
-    ))
+    Ok(seed)
 }

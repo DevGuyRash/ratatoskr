@@ -287,7 +287,7 @@ pub struct Limits {
     pub retry_after_ms: u64,
     /// The largest request hop count accepted (§6.4).
     pub max_hops: u32,
-    /// Claim lease length (§14.2).
+    /// Maximum claim lease length (§14.2). Longer requests are refused, never silently shortened.
     pub claim_lease_ms: u64,
     /// A long-poll waits at most this long.
     pub long_poll_ms: u64,
@@ -332,7 +332,7 @@ impl Default for Limits {
             catch_up_page: 128,
             retry_after_ms: 1_000,
             max_hops: 8,
-            claim_lease_ms: 300_000,
+            claim_lease_ms: rtk_proto::CLAIM_LEASE.as_millis(),
             long_poll_ms: 25_000,
             compute_threads: 0,
             compute_queue: 1_024,
@@ -428,6 +428,8 @@ pub struct RateLimits {
     pub pings: Rate,
     /// Link fetches, per address.
     pub link_fetches: Rate,
+    /// Link and paste creations, per identity and per org (§13.3).
+    pub link_creations: Rate,
     /// OHTTP envelopes per address before decapsulation, scaled for aggregated relay traffic.
     pub oblivious_requests: Rate,
     /// Each limit is divided by this for probationary identities.
@@ -447,6 +449,7 @@ impl Default for RateLimits {
             sessions: Rate::new(30, 60_000),
             pings: Rate::new(30, 60_000),
             link_fetches: Rate::new(120, 60_000),
+            link_creations: Rate::new(60, 3_600_000),
             oblivious_requests: Rate::new(120, 60_000),
             probationary_divisor: 4,
             org_multiplier: 50,

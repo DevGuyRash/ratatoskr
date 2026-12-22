@@ -33,6 +33,45 @@ pub struct BundleImport {
     pub items: Vec<ImportedItem>,
 }
 
+impl BundleImport {
+    /// Classify an authenticated manifest against the endpoint's durable marks (§5.1).
+    pub fn freshness(stamp: &FreshnessStamp, marks: &HighWaterMarks) -> Result<Option<Outcome>> {
+        if !stamp.contradicted(marks).is_empty() {
+            tracing::warn!(target: "rtk_sdk", "bundle stamp contradicts this endpoint's feeds");
+            return Err(SdkError::Outcome(Outcome::PolicyDenied));
+        }
+        let freshness = if !stamp.rolled_back(marks).is_empty() {
+            Some(Outcome::BundleStale)
+        } else if !FreshnessStamp::missing(marks).is_empty() {
+            Some(Outcome::OfflineStale)
+        } else {
+            None
+        };
+        Ok(freshness)
+    }
+
+    /// Reject a file before decoding and recheck the signed item count before any write.
+    pub fn check_limits(
+        settings: &rtk_types::OperationalDefaults,
+        bytes: u64,
+        items: u64,
+    ) -> Result<()> {
+        if bytes > settings.bundle_max_size {
+            return Err(Outcome::BoundViolated {
+                parameter: rtk_types::Param::BundleMaxSize,
+            }
+            .into());
+        }
+        if items > settings.bundle_max_items {
+            return Err(Outcome::BoundViolated {
+                parameter: rtk_types::Param::BundleMaxItems,
+            }
+            .into());
+        }
+        Ok(())
+    }
+}
+
 /// One item's result.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImportedItem {
@@ -152,21 +191,16 @@ fn export(
         Vec::new()
     };
     for entry in outbound {
-        if let EntryState::Prepared {
-            header,
-            mls,
-            generation,
-        } = entry.state
-        {
-            items.push(BundleItem::SignedOutbound(rtk_proto::Signed::sign(
-                rtk_proto::SendMessage {
-                    header,
-                    mls,
-                    device_generation: generation,
-                },
-                ctx.inner.keys().signing(),
-            )?));
+        if !matches!(entry.state, EntryState::Prepared { .. }) {
+            continue;
         }
+        let Some(message) = outbox::for_release(ctx, entry)? else {
+            break;
+        };
+        items.push(BundleItem::SignedOutbound(rtk_proto::Signed::sign(
+            message,
+            ctx.inner.keys().signing(),
+        )?));
     }
     let settings = ctx.operational()?;
     let groups = split_export(
@@ -228,17 +262,7 @@ fn open(ctx: &Ctx<'_>, bytes: &[u8]) -> Result<(Bundle, [u8; 32], Option<Outcome
     let id = rtk_proto::tagged_digest("rtk-sdk.bundle", bundle.manifest())?;
     let marks = high_water(ctx, bundle.manifest().space)?;
     let stamp = bundle.manifest().stamp;
-    if !stamp.contradicted(&marks).is_empty() {
-        tracing::warn!(target: "rtk_sdk", "bundle stamp contradicts this endpoint's feeds");
-        return Err(SdkError::Outcome(Outcome::PolicyDenied));
-    }
-    let freshness = if !stamp.rolled_back(&marks).is_empty() {
-        Some(Outcome::BundleStale)
-    } else if !FreshnessStamp::missing(&marks).is_empty() {
-        Some(Outcome::OfflineStale)
-    } else {
-        None
-    };
+    let freshness = BundleImport::freshness(&stamp, &marks)?;
     Ok((bundle, id, freshness))
 }
 
@@ -284,9 +308,8 @@ fn apply_item(
             return Ok(None);
         }
         // These are carried for the sequencer and confer no authority at an endpoint.
-        BundleItem::Outbound(_) | BundleItem::SignedOutbound(_) => {
-            return Ok(Some(Outcome::CapabilityAbsent));
-        }
+        BundleItem::Outbound(_) => return Ok(Some(Outcome::SignatureInvalid)),
+        BundleItem::SignedOutbound(_) => return Ok(Some(Outcome::CapabilityAbsent)),
     };
     let annotation = deliver.annotation.verify(&ctx.inner.trust.broker)?.clone();
     let message = annotation.message_ref();
@@ -320,7 +343,8 @@ fn apply_item(
 
 impl Endpoint {
     /// Export a space's held history after `after`, and this device's unsent outbox, as signed
-    /// bundles carrying the six-field freshness stamp, split into numbered bundles of at most
+    /// bundles carrying the six-field freshness stamp. Outbound items stop at the first
+    /// held or unlinked send. The numbered bundles each contain at most
     /// `max_len` bytes and `max_items` items (§5.1, C1: ≤ 256 MiB, ≤ 100,000 items).
     pub async fn export_bundle(
         &self,
@@ -366,6 +390,15 @@ impl Endpoint {
         bytes: Vec<u8>,
         welcomes: Vec<crate::Welcome>,
     ) -> Result<BundleImport> {
+        self.import_via(bytes, welcomes, None).await
+    }
+
+    async fn import_via(
+        &self,
+        bytes: Vec<u8>,
+        welcomes: Vec<crate::Welcome>,
+        client: Option<&crate::BrokerClient>,
+    ) -> Result<BundleImport> {
         if welcomes.len() > 64
             || welcomes
                 .iter()
@@ -373,32 +406,36 @@ impl Endpoint {
         {
             return Err(Outcome::Overloaded.into());
         }
-        let (items, id, freshness, bundle_space) = self
+        let (items, id, freshness, bundle_space, exporter) = self
             .run(move |ctx| {
                 let settings = ctx.operational()?;
-                if bytes.len() as u64 > settings.bundle_max_size {
-                    return Err(Outcome::BoundViolated {
-                        parameter: rtk_types::Param::BundleMaxSize,
-                    }
-                    .into());
-                }
+                BundleImport::check_limits(&settings, bytes.len() as u64, 0)?;
                 let (bundle, id, freshness) = open(ctx, &bytes)?;
-                if bundle.items().len() as u64 > settings.bundle_max_items {
-                    return Err(Outcome::BoundViolated {
-                        parameter: rtk_types::Param::BundleMaxItems,
-                    }
-                    .into());
-                }
-                Ok((
-                    bundle.items().to_vec(),
-                    id,
-                    freshness,
-                    bundle.manifest().space,
-                ))
+                BundleImport::check_limits(
+                    &settings,
+                    bytes.len() as u64,
+                    bundle.items().len() as u64,
+                )?;
+                let (space, exporter) = (bundle.manifest().space, bundle.manifest().exporter);
+                Ok((bundle.into_items(), id, freshness, space, exporter))
             })
             .await?;
         let mut report = Vec::with_capacity(items.len());
+        let welcomes = std::sync::Arc::new(welcomes);
         for (index, item) in items.into_iter().enumerate() {
+            if let Some(client) = client
+                && let BundleItem::SignedOutbound(message) = item
+            {
+                let key = progress_key(&id, index);
+                let outcome = client
+                    .relay_send(key, bundle_space, exporter, message)
+                    .await
+                    .err()
+                    .map(|e| e.outcome());
+                report.push(ImportedItem { index, outcome });
+                rtk_env::failpoint!("import.after_item")?;
+                continue;
+            }
             let freshness = freshness.clone();
             let welcomes = welcomes.clone();
             let outcome = self
@@ -537,79 +574,73 @@ impl Endpoint {
 }
 
 impl crate::BrokerClient {
-    /// Carry a bundle's outbound sends to the sequencer (§5.1): a member that was offline wrote
-    /// them into its bundle, addressed to the sequencer, and whoever imports the bundle while
-    /// connected submits them. Only the exporter's own sends travel, each signed whole by the
-    /// exporter's device and carried with its certificate and credential as this endpoint holds
-    /// them, and the sequencer checks and deduplicates each exactly as if its sender had sent it;
-    /// the carrier can change none of it and gains nothing by it. An outbound item without its
-    /// sender's signature is not carried (`signature-invalid`). Each outbound item's result is
-    /// returned by its index: `None` when sequenced (or already sequenced), otherwise the typed
-    /// refusal. One item's refusal never stops the others.
-    pub async fn relay_bundle(&self, bytes: Vec<u8>) -> Result<Vec<ImportedItem>> {
-        let outbound = self
+    /// Import locally and carry the exporter's signed sends to the sequencer (§5.1).
+    pub async fn import_bundle(&self, bytes: Vec<u8>) -> Result<BundleImport> {
+        self.endpoint
+            .import_via(bytes, Vec::new(), Some(self))
+            .await
+    }
+
+    async fn relay_send(
+        &self,
+        key: Vec<u8>,
+        space: SpaceId,
+        exporter: rtk_types::DeviceId,
+        message: rtk_proto::Signed<rtk_proto::SendMessage>,
+    ) -> Result<()> {
+        let header = &message.statement.header;
+        if header.statement.sender_device != exporter || header.statement.space != space {
+            return Err(Outcome::HeaderMismatch.into());
+        }
+        let digest = header.digest()?;
+        let progress = key.clone();
+        let relayed = self
             .endpoint
             .run(move |ctx| {
-                let (bundle, _, _) = open(ctx, &bytes)?;
-                let exporter = bundle.manifest().exporter;
-                let space = bundle.manifest().space;
-                let mut relayed = Vec::new();
-                for (index, item) in bundle.items().iter().enumerate() {
-                    let message = match item {
-                        BundleItem::SignedOutbound(message) => message,
-                        BundleItem::Outbound(_) => {
-                            relayed.push((index, Err(Outcome::SignatureInvalid)));
-                            continue;
-                        }
-                        _ => continue,
-                    };
-                    let header = &message.statement.header.statement;
-                    if header.sender_device != exporter || header.space != space {
-                        relayed.push((index, Err(Outcome::HeaderMismatch)));
-                        continue;
-                    }
-                    let principal = facts::principal_of(ctx.tx, exporter)?
-                        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-                    let facts = facts::load(ctx.tx, principal)?
-                        .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
-                    let certificate = facts
-                        .entry(exporter)
-                        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
-                        .certificate
-                        .clone();
-                    relayed.push((
-                        index,
-                        Ok(rtk_broker::wire::RelayedSend {
-                            message: message.clone(),
-                            certificate,
-                            credential: facts.credential.clone(),
-                        }),
-                    ));
+                if ctx
+                    .tx
+                    .get::<Progress>(kind::IMPORT_PROGRESS, &progress)?
+                    .is_some_and(|p| p.outcome.is_none())
+                {
+                    return Ok(None);
                 }
-                Ok(relayed)
+                let principal =
+                    facts::principal_of(ctx.tx, exporter)?.ok_or(Outcome::NotAdmitted)?;
+                let facts = facts::load(ctx.tx, principal)?.ok_or(Outcome::PolicyInputStale)?;
+                let certificate = facts
+                    .entry(exporter)
+                    .ok_or(Outcome::NotAdmitted)?
+                    .certificate
+                    .clone();
+                Ok(Some(rtk_broker::wire::RelayedSend {
+                    message,
+                    certificate,
+                    credential: facts.credential,
+                }))
             })
             .await?;
-        let mut results = Vec::with_capacity(outbound.len());
-        for (index, relayed) in outbound {
-            let outcome = match relayed {
-                Err(outcome) => Some(outcome),
-                Ok(relayed) => match self
-                    .request::<_, rtk_proto::SendAccepted>(
-                        &relayed,
-                        std::time::Duration::from_secs(10),
-                    )
-                    .await
-                {
-                    Ok(accepted) => accepted
-                        .receipt
-                        .verify(&self.endpoint.inner.trust.broker)
-                        .err()
-                        .map(|_| Outcome::SignatureInvalid),
-                    Err(error) => Some(error.outcome()),
-                },
-            };
-            results.push(ImportedItem { index, outcome });
+        let Some(relayed) = relayed else {
+            return Ok(());
+        };
+        let accepted: rtk_proto::SendAccepted = self
+            .request(&relayed, std::time::Duration::from_secs(10))
+            .await?;
+        let broker = &self.endpoint.inner.trust.broker;
+        let reference = accepted.annotation.verify(broker)?.message_ref();
+        let receipt = accepted.receipt.verify(broker)?;
+        if reference.space != space
+            || reference.header_digest != digest
+            || receipt.kind() != rtk_proto::ReceiptKind::AcceptedByBroker
+            || receipt.subject() != &rtk_proto::ReceiptSubject::Message(reference)
+        {
+            return Err(Outcome::HeaderMismatch.into());
         }
-        Ok(results)
+        // A crash before this write is covered by the sequencer's sender-scoped deduplication.
+        self.endpoint
+            .run_changed(move |ctx| {
+                ctx.tx
+                    .put(kind::IMPORT_PROGRESS, &key, &Progress { outcome: None })
+            })
+            .await
     }
 }

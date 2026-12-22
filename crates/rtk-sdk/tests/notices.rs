@@ -108,6 +108,20 @@ fn notice(pki: &common::Pki, space: SpaceId, seq: u64, notice: Notice) -> Frame 
     Frame::wrap(0, &NoticeDeliver::new(annotation, notice, None)).unwrap()
 }
 
+/// The creator of a space may disclose links of it (§13.5), so the policy an endpoint publishes
+/// for its own space names those rights for the owner.
+fn grant_link_rights(policy: &mut rtk_broker::SpacePolicy) {
+    policy.roles.get_mut("owner").unwrap().extend(
+        [
+            "declassify",
+            "link:create:L0",
+            "link:create:L1",
+            "link:create:L2",
+        ]
+        .map(|right| rtk_policy::Right::new(right).unwrap()),
+    );
+}
+
 #[tokio::test]
 async fn notices_authenticate_initial_policy_epoch_and_sequencer_generation() {
     let pki = common::system_pki();
@@ -122,6 +136,7 @@ async fn notices_authenticate_initial_policy_epoch_and_sequencer_generation() {
         .unwrap();
     let info = member.endpoint.space_info(space).await.unwrap();
     let mut policy = rtk_broker::SpacePolicy::new_private(member.principal);
+    grant_link_rights(&mut policy);
     policy.confidentiality = info.confidentiality;
     policy.visibility = info.discoverability;
     let mut initial: NoticeDeliver = notice(&pki, space, 1, Notice::Policy(Box::new(policy)))
@@ -301,6 +316,7 @@ async fn ordinary_sessions_apply_notices_in_order_and_skip_bad_join_payloads() {
         .unwrap();
     assert_eq!(client.wait_accepted(id, WAIT).await.unwrap(), Seq(1));
     let mut policy = rtk_broker::SpacePolicy::new_private(member.principal);
+    grant_link_rights(&mut policy);
     policy.generation = Generation(2);
     let later = notice(&pki, space, 4, Notice::Policy(Box::new(policy)));
     // A notice past a gap cannot acknowledge missing deliveries.
@@ -1393,6 +1409,7 @@ async fn ordinary_sessions_refuse_initial_policy_epoch_and_lower_generations() {
         );
         client.connected(WAIT).await.unwrap();
         let mut policy = rtk_broker::SpacePolicy::new_private(member.principal);
+        grant_link_rights(&mut policy);
         policy.visibility = info.discoverability;
         policy.confidentiality = info.confidentiality;
         if outcome == Outcome::PolicyDenied {

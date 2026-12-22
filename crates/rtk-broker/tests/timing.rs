@@ -97,11 +97,13 @@ async fn measure(env: Env) {
     let mut prober = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
 
     let mut wss = [Vec::new(), Vec::new()];
-    for _ in 0..SAMPLES {
-        for (class, space) in [private, SpaceId::from_bytes(random16())]
-            .into_iter()
-            .enumerate()
-        {
+    for sample in 0..SAMPLES {
+        // Each class goes first in half the pairs. Keep its sample index fixed.
+        let mut requests = [(0, private), (1, SpaceId::from_bytes(random16()))];
+        if sample % 2 == 1 {
+            requests.reverse();
+        }
+        for (class, space) in requests {
             let read = CursorRead {
                 space,
                 after: Seq(0),
@@ -115,7 +117,7 @@ async fn measure(env: Env) {
             assert_eq!(refused(&reply), Outcome::NotFound);
         }
     }
-    inseparable("a cursor read", &wss[0], &wss[1]);
+    inseparable(&format!("{:?} cursor read", env.backend), &wss[0], &wss[1]);
 
     let https = Https::new(broker.addr, &env.ca);
     rtk_testkit::with_paused_time(async {

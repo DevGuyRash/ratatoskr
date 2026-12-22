@@ -22,7 +22,6 @@ use std::{
 };
 use tokio::{
     io::AsyncWriteExt,
-    net::UnixStream,
     process::{Child, Command},
 };
 use zeroize::Zeroizing;
@@ -81,7 +80,9 @@ pub(crate) struct NativeOpen {
 }
 
 pub mod command;
+mod link;
 mod ticket;
+mod transfer;
 pub mod workspace;
 
 /// Errors at the surface transport boundary. A response received from the daemon is never
@@ -102,6 +103,8 @@ pub enum SurfaceError {
     OutcomeUnknown,
     #[error("local API deadline elapsed")]
     TimedOut,
+    #[error("use a new private state directory owned only by your user in a non-elevated session")]
+    PrivateState,
     #[error("local API startup failed")]
     Startup,
 }
@@ -115,7 +118,7 @@ impl HasOutcome for SurfaceError {
                 parameter: *parameter,
             },
             Self::TargetUnavailable | Self::Startup => Outcome::TargetUnavailable,
-            Self::Authentication => Outcome::PolicyDenied,
+            Self::Authentication | Self::PrivateState => Outcome::PolicyDenied,
             Self::OutcomeUnknown => Outcome::OutcomeUnknown { reason: None },
             Self::TimedOut => Outcome::TimedOut,
         }
@@ -129,6 +132,7 @@ pub struct SurfaceClient {
     socket: PathBuf,
     expected_uid: u32,
     authorization: Zeroizing<String>,
+    mcp_expiry: Option<rtk_types::Timestamp>,
 }
 
 impl SurfaceClient {
@@ -142,12 +146,64 @@ impl SurfaceClient {
             socket: socket.as_ref().to_owned(),
             expected_uid,
             authorization: Zeroizing::new(authorization.into()),
+            mcp_expiry: None,
         }
     }
 
     /// The configured socket path, used only for trusted local setup and never diagnostics.
     pub fn socket(&self) -> &Path {
         &self.socket
+    }
+
+    /// Network MCP may exchange this client's identity for one scoped call.
+    /// A daemon that does not implement the exchange must never see a fallback call.
+    pub fn for_mcp(&self, expires: rtk_types::Timestamp) -> Self {
+        let mut scoped = self.clone();
+        scoped.mcp_expiry = Some(expires);
+        scoped
+    }
+
+    async fn exchange(
+        sender: &mut http1::SendRequest<Full<Bytes>>,
+        authorization: HeaderValue,
+        spec: &'static OperationSpec,
+        arguments: &[u8],
+        expires: rtk_types::Timestamp,
+    ) -> Result<HeaderValue, SurfaceError> {
+        use rtkd_core::api::mcp::{Holder, MAX_HEADER, PREFIX};
+        let (holder, payload) = Holder::prepare(arguments, expires);
+        let request = HttpRequest::post(format!("{PREFIX}/{}", spec.id.as_str()))
+            .header(header::HOST, "localhost")
+            .header(header::AUTHORIZATION, authorization)
+            .body(Full::new(Bytes::from(payload)))
+            .map_err(|_| SurfaceError::Malformed)?;
+        let response = sender
+            .send_request(request)
+            .await
+            .map_err(|_| SurfaceError::TargetUnavailable)?;
+        match response.status() {
+            http::StatusCode::OK => {}
+            http::StatusCode::UNAUTHORIZED | http::StatusCode::FORBIDDEN => {
+                return Err(SurfaceError::Authentication);
+            }
+            http::StatusCode::NOT_FOUND | http::StatusCode::METHOD_NOT_ALLOWED => {
+                return Err(SurfaceError::CapabilityAbsent);
+            }
+            _ => return Err(SurfaceError::TargetUnavailable),
+        }
+        let mut body = response.into_body();
+        let mut bytes = Zeroizing::new(Vec::new());
+        while let Some(frame) = body.frame().await {
+            let data = frame
+                .map_err(|_| SurfaceError::Authentication)?
+                .into_data()
+                .map_err(|_| SurfaceError::Authentication)?;
+            if bytes.len() + data.len() > MAX_HEADER {
+                return Err(SurfaceError::Authentication);
+            }
+            bytes.extend_from_slice(&data);
+        }
+        holder.present(bytes).ok_or(SurfaceError::Authentication)
     }
 
     async fn request_sender(
@@ -163,18 +219,30 @@ impl SurfaceClient {
         ),
         SurfaceError,
     > {
-        let socket = UnixStream::connect(&self.socket)
+        let socket = rtk_ipc::connect_stream(&self.socket)
             .await
             .map_err(|_| SurfaceError::TargetUnavailable)?;
         let peer = rtk_ipc::peer_credentials(&socket).map_err(|_| SurfaceError::Authentication)?;
         if peer.uid != self.expected_uid {
             return Err(SurfaceError::Authentication);
         }
-        let (sender, driver) = http1::handshake(TokioIo::new(socket))
+        let (mut sender, driver) = http1::handshake(TokioIo::new(socket))
             .await
             .map_err(|_| SurfaceError::OutcomeUnknown)?;
-        let authorization =
+        let driver_task = DriverTask(Some(tokio::spawn(async move {
+            let _ = driver.await;
+        })));
+        let mut authorization =
             HeaderValue::from_str(&self.authorization).map_err(|_| SurfaceError::Authentication)?;
+        authorization.set_sensitive(true);
+        if let Some(expires) = self.mcp_expiry {
+            authorization =
+                Self::exchange(&mut sender, authorization, spec, arguments, expires).await?;
+            sender
+                .ready()
+                .await
+                .map_err(|_| SurfaceError::TargetUnavailable)?;
+        }
         let request = HttpRequest::builder()
             .method("POST")
             .uri(spec.path())
@@ -184,9 +252,6 @@ impl SurfaceClient {
             .header(header::AUTHORIZATION, authorization)
             .body(Full::new(Bytes::copy_from_slice(arguments)))
             .map_err(|_| SurfaceError::Malformed)?;
-        let driver_task = DriverTask(Some(tokio::spawn(async move {
-            let _ = driver.await;
-        })));
         Ok((sender, driver_task, request))
     }
 
@@ -284,6 +349,23 @@ impl SurfaceClient {
             let body = self.call(spec, arguments, deadline).await?;
             return on_response(&body).await;
         }
+        let mut stream = self.open_stream(spec, arguments, deadline).await?;
+        while let Some(body) = stream.next_response().await? {
+            on_response(&body).await?;
+        }
+        Ok(())
+    }
+
+    /// A pull-based view of the same validated stream for transports that apply backpressure.
+    pub async fn open_stream(
+        &self,
+        spec: &'static OperationSpec,
+        arguments: &[u8],
+        deadline: Duration,
+    ) -> Result<SurfaceStream, SurfaceError> {
+        if !spec.streaming || spec.build_refusal().is_some() {
+            return Err(SurfaceError::Malformed);
+        }
         spec.decode_request(arguments)
             .map_err(|error| match error.outcome() {
                 Outcome::BoundViolated { parameter } => SurfaceError::BoundViolated(parameter),
@@ -316,40 +398,61 @@ impl SurfaceClient {
         })
         .await
         .map_err(|_| SurfaceError::TimedOut)??;
-        let mut decoder = SseDecoder::new();
-        let mut incoming = response.into_body();
-        let driver_task = driver_task;
-        loop {
-            let frame = tokio::time::timeout(deadline, incoming.frame())
+        Ok(SurfaceStream {
+            _driver: driver_task,
+            body: response.into_body(),
+            decoder: SseDecoder::new(),
+            pending: Vec::new().into_iter(),
+            spec,
+            deadline,
+            done: false,
+        })
+    }
+}
+
+/// Owns the private connection until its end event or cancellation by the caller.
+pub struct SurfaceStream {
+    _driver: DriverTask,
+    body: hyper::body::Incoming,
+    decoder: SseDecoder,
+    pending: std::vec::IntoIter<rtk_api::SseEvent>,
+    spec: &'static OperationSpec,
+    deadline: Duration,
+    done: bool,
+}
+
+impl SurfaceStream {
+    pub async fn next_response(&mut self) -> Result<Option<Vec<u8>>, SurfaceError> {
+        while !self.done {
+            if let Some(event) = self.pending.next() {
+                match event.event.as_str() {
+                    "response" => {
+                        self.spec
+                            .validate_response(event.data.as_bytes())
+                            .map_err(|_| SurfaceError::OutcomeUnknown)?;
+                        return Ok(Some(event.data.into_bytes()));
+                    }
+                    "end" if event.data.trim() == "{}" && self.pending.len() == 0 => {
+                        self.done = true;
+                        return Ok(None);
+                    }
+                    _ => return Err(SurfaceError::OutcomeUnknown),
+                }
+            }
+            let frame = tokio::time::timeout(self.deadline, self.body.frame())
                 .await
                 .map_err(|_| SurfaceError::TimedOut)?
                 .ok_or(SurfaceError::OutcomeUnknown)?
                 .map_err(|_| SurfaceError::OutcomeUnknown)?;
             if let Ok(data) = frame.into_data() {
-                let mut saw_end = false;
-                for event in decoder
+                self.pending = self
+                    .decoder
                     .push(&data)
                     .map_err(|_| SurfaceError::OutcomeUnknown)?
-                {
-                    if saw_end {
-                        return Err(SurfaceError::OutcomeUnknown);
-                    }
-                    match event.event.as_str() {
-                        "response" => {
-                            spec.validate_response(event.data.as_bytes())
-                                .map_err(|_| SurfaceError::OutcomeUnknown)?;
-                            on_response(event.data.as_bytes()).await?;
-                        }
-                        "end" if event.data.trim() == "{}" => saw_end = true,
-                        _ => return Err(SurfaceError::OutcomeUnknown),
-                    }
-                }
-                if saw_end {
-                    drop(driver_task);
-                    return Ok(());
-                }
+                    .into_iter();
             }
         }
+        Ok(None)
     }
 }
 
@@ -395,6 +498,10 @@ pub fn expected_uid_from_environment() -> u32 {
 }
 
 pub(crate) fn default_state_dir() -> PathBuf {
+    #[cfg(windows)]
+    if let Some(root) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(root).join("Ratatoskr");
+    }
     if let Some(path) = std::env::var_os("XDG_STATE_HOME") {
         return PathBuf::from(path).join("ratatoskr");
     }
@@ -455,13 +562,24 @@ impl DaemonLease {
         state_dir: impl AsRef<Path>,
         binary: impl AsRef<Path>,
     ) -> Result<Self, SurfaceError> {
+        #[cfg(unix)]
         let mut interrupt =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
                 .map_err(|_| SurfaceError::Startup)?;
+        #[cfg(unix)]
         let mut terminate =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
                 .map_err(|_| SurfaceError::Startup)?;
         let state_dir = state_dir.as_ref().to_owned();
+        #[cfg(windows)]
+        rtk_crypto::private_fs::directory(&state_dir).map_err(|error| {
+            if error.kind() == io::ErrorKind::PermissionDenied {
+                SurfaceError::PrivateState
+            } else {
+                SurfaceError::Startup
+            }
+        })?;
+        #[cfg(unix)]
         std::fs::create_dir_all(&state_dir).map_err(|_| SurfaceError::Startup)?;
         let mut seed = Zeroizing::new([0_u8; 32]);
         rand_core::RngCore::try_fill_bytes(&mut rand_core::OsRng, &mut *seed)
@@ -470,9 +588,11 @@ impl DaemonLease {
             rtkd_core::api::bootstrap_token(seed.clone()).map_err(|_| SurfaceError::Startup)?;
         let authorization = token.authorization_header().as_str().to_owned();
         let mut child = Command::new(binary.as_ref())
+            .env_remove("RTK_MCP_OAUTH_TOKEN")
+            .env_remove("RTK_MCP_INTROSPECTION_AUTHORIZATION")
             .args(["run", "--state-dir"])
             .arg(&state_dir)
-            .arg("--token-stdin")
+            .args(["--token-stdin", "--resume-embedded"])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::inherit())
@@ -488,7 +608,7 @@ impl DaemonLease {
             return Err(SurfaceError::Startup);
         }
         let socket = state_dir.join("api").join("rtkd.sock");
-        let client = SurfaceClient::new(&socket, nix::unistd::geteuid().as_raw(), authorization);
+        let client = SurfaceClient::new(&socket, rtk_ipc::current_user_id(), authorization);
         let deadline = tokio::time::Instant::now() + DAEMON_START_TIMEOUT;
         let startup = async {
             loop {
@@ -515,6 +635,12 @@ impl DaemonLease {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         };
+        #[cfg(windows)]
+        let ready = tokio::select! {
+            ready = startup => ready,
+            _ = tokio::signal::ctrl_c() => Err(SurfaceError::Startup),
+        };
+        #[cfg(unix)]
         let ready = tokio::select! {
             ready = startup => ready,
             _ = interrupt.recv() => Err(SurfaceError::Startup),
@@ -533,8 +659,23 @@ impl DaemonLease {
     }
 
     pub async fn shutdown(mut self) {
-        let _ = self.child.kill().await;
-        let _ = self.child.wait().await;
+        let grace = Duration::from_secs(5);
+        let stopped = tokio::time::timeout(grace, async {
+            let _ = self
+                .client
+                .call(
+                    rtk_api::ops::DaemonStop::spec(),
+                    br#"{"role":"endpoint"}"#,
+                    grace,
+                )
+                .await;
+            self.child.wait().await
+        })
+        .await;
+        if !matches!(stopped, Ok(Ok(_))) {
+            let _ = self.child.kill().await;
+            let _ = self.child.wait().await;
+        }
     }
 }
 
@@ -565,9 +706,13 @@ pub struct Invocation {
     pub arguments: Vec<u8>,
     pub secret_value: Option<Zeroizing<Vec<u8>>>,
     pub generated_idempotency_key: Option<rtk_types::RequestId>,
+    pub(crate) trust_bundle: Option<PathBuf>,
     pub(crate) native_open: Option<NativeOpen>,
     pub(crate) native_public_open: Option<rtk_net::Destination>,
     pub(crate) ticket: Option<ticket::Pending>,
+    pub(crate) uploads: Vec<transfer::Upload>,
+    pub(crate) passphrase: Option<rtk_crypto::Passphrase>,
+    pub(crate) bundle_output: Option<PathBuf>,
 }
 
 impl Invocation {
@@ -577,9 +722,13 @@ impl Invocation {
             arguments,
             secret_value: None,
             generated_idempotency_key: None,
+            trust_bundle: None,
             native_open: None,
             native_public_open: None,
             ticket: None,
+            uploads: Vec::new(),
+            passphrase: None,
+            bundle_output: None,
         }
     }
 }
@@ -710,12 +859,12 @@ pub(crate) fn read_secret_value_with_capacity(
         let mut input = std::fs::File::open(file).map_err(|_| SurfaceError::Malformed)?;
         read_bounded_value(&mut input, capacity)
     } else {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let mut input = stdin_file()?;
             read_bounded_value(&mut input, capacity)
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             Err(SurfaceError::Malformed)
         }
@@ -731,16 +880,31 @@ fn stdin_file() -> Result<std::fs::File, SurfaceError> {
         .map_err(|_| SurfaceError::Malformed)
 }
 
+#[cfg(windows)]
+fn stdin_file() -> Result<std::fs::File, SurfaceError> {
+    use std::os::windows::io::AsHandle;
+    let input = io::stdin();
+    if input.is_terminal() {
+        return Err(SurfaceError::Malformed);
+    }
+    input
+        .as_handle()
+        .try_clone_to_owned()
+        .map(std::fs::File::from)
+        .map_err(|_| SurfaceError::Malformed)
+}
+
 pub(crate) fn read_stdin_line(capacity: usize) -> Result<Zeroizing<Vec<u8>>, SurfaceError> {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
+        #[cfg(unix)]
         let _echo = io::stdin()
             .is_terminal()
             .then(TerminalEchoGuard::disable)
             .transpose()?;
         read_terminal_value(&mut stdin_file()?, Some(capacity))
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = capacity;
         Err(SurfaceError::Malformed)
@@ -768,7 +932,7 @@ fn read_bounded_value<R: io::Read>(
     Ok(value)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn read_terminal_value<R: io::Read>(
     reader: &mut R,
     capacity: Option<usize>,

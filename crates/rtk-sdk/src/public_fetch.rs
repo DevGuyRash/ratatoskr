@@ -354,9 +354,7 @@ fn prepare(state: &Path, broker: &Origin, now: Timestamp) -> crate::Result<Optio
         .map_err(file_error)?;
     file.as_file().sync_all().map_err(file_error)?;
     file.persist(&path).map_err(|e| file_error(e.error))?;
-    std::fs::File::open(state)
-        .and_then(|file| file.sync_all())
-        .map_err(file_error)?;
+    rtk_crypto::private_fs::sync_directory(state).map_err(file_error)?;
     let mut sources = Vec::new();
     if !proof.release_relays.is_empty() {
         sources.push(kt::RelaySource::ReleaseChannel {

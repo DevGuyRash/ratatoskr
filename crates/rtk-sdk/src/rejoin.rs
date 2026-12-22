@@ -147,8 +147,10 @@ pub(crate) fn rejoin_state(tx: &Tx<'_>) -> Result<RejoinState> {
 /// evidence must be resynchronized after that before the hold on E2/E3 work ends (§4.6 step 5).
 const READMITTED: &[u8] = b"rejoin-readmitted-at";
 
-/// Record that a rejoining space was readmitted now.
-pub(crate) fn readmitted(tx: &Tx<'_>, now: Timestamp) -> Result<()> {
+/// Record, with the Welcome's acceptance, that a rejoining space was readmitted now. Its request
+/// is spent: a later restore asks again with a fresh KeyPackage.
+pub(crate) fn readmitted(tx: &Tx<'_>, space: SpaceId, now: Timestamp) -> Result<()> {
+    tx.delete(FLOW, space.as_bytes())?;
     tx.put(kind::SINGLETON, READMITTED, &now)
 }
 
@@ -172,6 +174,9 @@ pub(crate) fn startup(
     trust: &TrustAnchors,
     now: Timestamp,
 ) -> Result<StartupState> {
+    if tx.get::<bool>(kind::SINGLETON, crate::endpoint::DUPLICATE)? == Some(true) {
+        return Err(Outcome::DeviceDuplicate.into());
+    }
     let mut local: LocalDevice = tx.require(kind::SINGLETON, LOCAL, "device record")?;
     let Some(identity) = tx.get::<Identity>(kind::SINGLETON, IDENTITY)? else {
         return Ok(StartupState::NotEnrolled);
@@ -725,6 +730,23 @@ impl Endpoint {
         failure.map_or(Ok(()), Err)
     }
 
+    /// Leave a space that still waits for its readmission (§12.4): this device has no leaf to
+    /// sign a leave with, so it gives up the readmission, and the space no longer holds E2/E3
+    /// work in the others. It is the way out of a space that nobody is left to readmit it to.
+    pub async fn abandon_rejoin(&self, space: SpaceId) -> Result<()> {
+        self.run_changed(move |ctx| {
+            let mut record = space::load(ctx.tx, space)?;
+            if record.state != SpaceState::Rejoining {
+                return Err(SdkError::Outcome(Outcome::CasConflict));
+            }
+            crate::outbox::cancel_space_sends(ctx, space)?;
+            record.state = SpaceState::Removed;
+            space::store(ctx.tx, &record)?;
+            ctx.tx.delete(FLOW, space.as_bytes())
+        })
+        .await
+    }
+
     async fn rejoin_space(&self, client: &crate::BrokerClient, space: SpaceId) -> Result<()> {
         // A request that lapsed unanswered names the readmitter that did not answer: the next
         // request asks the next holder.
@@ -782,8 +804,7 @@ impl Endpoint {
         };
         let welcome: crate::space::Welcome = rtk_codec::from_slice(&welcome)?;
         self.accept_welcome(welcome).await?;
-        self.run_changed(move |ctx| ctx.tx.delete(FLOW, space.as_bytes()))
-            .await
+        Ok(())
     }
 
     /// Perform the readmissions this device was asked for (§4.6 step 4): commit the removal of

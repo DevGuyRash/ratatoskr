@@ -4,8 +4,16 @@ use rtk_sdk::services::{
     api,
     types::{HasOutcome, Outcome},
 };
-#[tokio::main]
-async fn main() {
+fn main() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("gateway runtime");
+    runtime.block_on(run());
+    // An inherited Windows control pipe can remain open during shutdown.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+}
+async fn run() {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     let result = match args.first().and_then(|a| a.to_str()) {
         Some("--help") => {

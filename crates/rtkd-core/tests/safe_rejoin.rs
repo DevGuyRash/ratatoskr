@@ -14,7 +14,6 @@ mod restore;
 use restore::eventually;
 use rtk_sdk::SpaceState;
 use rtk_types::{HasOutcome, Outcome};
-use tokio_util::sync::CancellationToken;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restored_member_is_readmitted_with_a_fresh_leaf_by_the_upkeep_tasks() {
@@ -99,12 +98,8 @@ async fn a_restored_member_is_readmitted_with_a_fresh_leaf_by_the_upkeep_tasks()
 
     let owner = api::Api::start(dirs[0].path(), members[0].clone()).await;
     let restored = api::Api::start(&bob_dir, bob.clone()).await;
-    let stop = CancellationToken::new();
-    let owner_upkeep = tokio::spawn(rtkd_core::maintenance::run(owner.context(), stop.clone()));
-    let restored_upkeep = tokio::spawn(rtkd_core::maintenance::run(
-        restored.context(),
-        stop.clone(),
-    ));
+    let owner_upkeep = tokio::spawn(owner.context().run_readmission());
+    let restored_upkeep = tokio::spawn(restored.context().run_readmission());
 
     // Bob's daemon asks, Alice's daemon readmits, and Bob joins with a fresh leaf.
     eventually(async || {
@@ -143,7 +138,8 @@ async fn a_restored_member_is_readmitted_with_a_fresh_leaf_by_the_upkeep_tasks()
             .count(),
         1
     );
-    stop.cancel();
+    owner.context().lifecycle.shutdown.cancel();
+    restored.context().lifecycle.shutdown.cancel();
     owner_upkeep.await.unwrap();
     restored_upkeep.await.unwrap();
     rtk_env::failpoints::remove("readmission.after_step");

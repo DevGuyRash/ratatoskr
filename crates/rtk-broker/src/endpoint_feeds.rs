@@ -8,7 +8,7 @@ use rtk_crypto::{KeyClass, StatementClass};
 use rtk_proto::{
     AuthorityEvent, BurnNotice, EntryHash, FeedHead, Frame, KtTreeHead, Scope, Signed, Statement,
 };
-use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore, StateTable};
+use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
 use rtk_types::{DeviceId, Outcome, SecretHandleId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -82,6 +82,31 @@ impl Statement for FeedSnapshot {
     }
 }
 
+/// After settlement, cap both feeds before observing the roster. A removal
+/// racing this read must never expose entries committed after the device left.
+pub(crate) async fn member_head<P, J>(
+    shared: &Shared<P, J>,
+    space: SpaceId,
+    device: DeviceId,
+) -> BrokerResult<rtk_store::JournalHead>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let head = shared.journals.authority.head(Scope::Space(space)).await?;
+    let bytes = shared
+        .journals
+        .primary
+        .read_register(space, crate::space::roster_key())
+        .await?
+        .ok_or_else(BrokerError::not_found)?;
+    let roster: crate::wire::Roster = crate::wire::decode(&bytes)?;
+    if !roster.members.contains_key(&device) {
+        return Err(BrokerError::not_found());
+    }
+    Ok(head)
+}
+
 pub(crate) async fn handle<P, J>(
     shared: &Arc<Shared<P, J>>,
     caller: &crate::Caller,
@@ -106,32 +131,21 @@ where
     // The timestamp precedes all observations: later concurrent commits remain within the
     // PRD freshness bound, and cannot be mislabeled as having preceded this snapshot.
     let at = shared.now();
-    let mut scopes = BTreeSet::from([
-        Scope::Principal(caller.principal),
-        Scope::Org(caller.org),
-        Scope::Deployment,
+    let mut scopes = BTreeMap::from([
+        (Scope::Principal(caller.principal), None),
+        (Scope::Org(caller.org), None),
+        (Scope::Deployment, None),
     ]);
     for space in &query.spaces {
-        shared.journals.settle(Scope::Space(*space)).await?;
-        let mut tx = shared
-            .journals
-            .primary
-            .begin_apply(JournalKind::Authority, Scope::Space(*space), None)
-            .await?;
-        let bytes = tx
-            .get_sequenced(StateTable::Registers, crate::space::roster_key())
-            .await?
-            .ok_or_else(BrokerError::not_found)?;
-        let roster: crate::wire::Roster = crate::wire::decode(&bytes)?;
-        if !roster.members.contains_key(&caller.device) {
-            return Err(BrokerError::not_found());
-        }
-        scopes.insert(Scope::Space(*space));
+        let scope = Scope::Space(*space);
+        shared.journals.settle(scope).await?;
+        let head = member_head(shared, *space, caller.device).await?;
+        scopes.insert(scope, Some(head));
     }
     let mut after = BTreeMap::new();
     for cursor in &query.cursors {
         if cursor.position == 0
-            || !scopes.contains(&cursor.scope)
+            || !scopes.contains_key(&cursor.scope)
             || after.insert(cursor.scope, *cursor).is_some()
         {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
@@ -144,8 +158,11 @@ where
     let mut cursors = Vec::new();
     let mut revoked_secrets = BTreeSet::new();
     let mut burns = Vec::new();
-    for scope in scopes {
-        let head = shared.journals.authority.head(scope).await?;
+    for (scope, observed) in scopes {
+        let head = match observed {
+            Some(head) => head,
+            None => shared.journals.authority.head(scope).await?,
+        };
         position = position
             .checked_add(head.position)
             .ok_or_else(|| BrokerError::refused(Outcome::JournalUnavailable))?;

@@ -196,25 +196,11 @@ pub(crate) fn apply(
     )
 }
 fn current(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<AdmissionPublicKey> {
-    let value: Signed<Distribution> = ctx
-        .tx
-        .get(KEY, space.as_bytes())?
-        .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
-    value
-        .verify(
-            &crate::receive::verdict(crate::evidence::historical_signer(
-                ctx,
-                value.statement.issuer,
-                &value,
-            ))?
-            .map_err(|_| crate::store::corrupt("admission key signer"))?,
-        )
-        .map_err(|_| crate::store::corrupt("admission key"))?;
-    if value.statement.holders != holder_digest(ctx, space)? {
-        ctx.tx.clear_secret(KEY, space.as_bytes())?;
-        return Err(Outcome::PolicyInputStale.into());
+    if let Some(key) = current_key(ctx, space)? {
+        return Ok(key);
     }
-    Ok(value.statement.public)
+    ctx.tx.clear_secret(KEY, space.as_bytes())?;
+    Err(Outcome::PolicyInputStale.into())
 }
 /// Queue this device's receiving key for a space it holds `admit` or `invite` in.
 fn publish_receiver(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<OutboxId> {
@@ -355,7 +341,7 @@ pub(crate) fn current_key(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<Ad
     Ok((value.statement.holders == holder_digest(ctx, space)?).then_some(value.statement.public))
 }
 
-/// The admission-key step a holder's endpoint takes next for one space (§13.9).
+/// The next admission-key step for one space (§13.9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
     /// Nothing to do, or waiting for another holder or a queued control.
@@ -370,18 +356,27 @@ enum Step {
 
 fn step(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Step> {
     let record = crate::space::load(ctx.tx, space)?;
-    let me = ctx.principal()?;
-    if record.state != crate::SpaceState::Active || !holds(&record, me) {
+    if record.state != crate::SpaceState::Active {
         return Ok(Step::Idle);
     }
-    let discoverability = record.policy.policy.discoverability;
-    let broker = ctx
+    let me = ctx.principal()?;
+    let visibility = record.policy.policy.discoverability;
+    let Some(broker) = ctx
         .tx
-        .get::<rtk_broker::SpacePolicy>(crate::join::BROKER_POLICY, space.as_bytes())?;
-    let listed_at_broker = broker
-        .as_ref()
-        .is_some_and(|policy| policy.visibility == rtk_types::Discoverability::Listed);
-    if discoverability == rtk_types::Discoverability::Private && !listed_at_broker {
+        .get::<rtk_broker::SpacePolicy>(crate::join::BROKER_POLICY, space.as_bytes())?
+    else {
+        return Ok(Step::Idle);
+    };
+    let publisher = crate::join::may_publish(&broker, visibility, me);
+    if visibility == rtk_types::Discoverability::Private {
+        return Ok(if publisher && broker.card.is_some() {
+            Step::Card
+        } else {
+            Step::Idle
+        });
+    }
+    let holder = holds(&record, me);
+    if !holder && !publisher {
         return Ok(Step::Idle);
     }
     // One control at a time: the next step is decided on the state that control produces, once
@@ -395,31 +390,32 @@ fn step(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Step> {
     {
         return Ok(Step::Idle);
     }
-    if discoverability != rtk_types::Discoverability::Private {
+    if let Some(key) = current_key(ctx, space)? {
+        if publisher
+            && (broker.visibility != visibility
+                || !broker
+                    .card
+                    .as_ref()
+                    .is_some_and(|card| crate::join::card_current(card, &record, &key)))
+        {
+            return Ok(Step::Card);
+        }
+    } else if publisher && broker.card.is_some() {
+        // Withdraw the old key even if this publisher lost the last admission right.
+        return Ok(Step::Card);
+    } else if holder {
         if !ctx
             .tx
             .exists(RECEIVER, &receiver_key(space, ctx.inner.device))?
         {
             return Ok(Step::Receiver);
         }
-        if current_key(ctx, space)?.is_none() {
-            let owners = holders(ctx, space)?;
-            let mut ready = true;
-            for device in owners.keys() {
-                ready &= ctx.tx.exists(RECEIVER, &receiver_key(space, *device))?;
+        for device in holders(ctx, space)?.keys() {
+            if !ctx.tx.exists(RECEIVER, &receiver_key(space, *device))? {
+                return Ok(Step::Idle);
             }
-            // A listed card for a key the current holders do not share is withdrawn first, so
-            // no requester seals to a key a removed holder still has.
-            if listed_at_broker && crate::join::may_list(broker.as_ref(), me) {
-                return Ok(Step::Card);
-            }
-            return Ok(if ready { Step::Rotate } else { Step::Idle });
         }
-    }
-    if crate::join::may_list(broker.as_ref(), me)
-        && crate::join::card_stale(ctx, &record, broker.as_ref())?
-    {
-        return Ok(Step::Card);
+        return Ok(Step::Rotate);
     }
     Ok(Step::Idle)
 }
@@ -446,7 +442,7 @@ impl Endpoint {
         failure.map_or(Ok(()), Err)
     }
 
-    async fn maintain_admission_key(
+    pub(crate) async fn maintain_admission_key(
         &self,
         client: &crate::BrokerClient,
         space: SpaceId,

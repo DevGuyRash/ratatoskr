@@ -16,6 +16,27 @@ use std::{
 
 pub const WAIT: Duration = Duration::from_secs(60);
 
+/// W5 and W7 require durable acknowledgments. The default disposable cluster
+/// tests process crashes with disk flushes disabled.
+/// The node must be stopped and already configured for TLS.
+pub async fn start_durable_node(cluster: &mut rtk_testkit::PgCluster, name: &str) {
+    OpenOptions::new()
+        .append(true)
+        .open(cluster.node(name).data_dir().join("postgresql.conf"))
+        .unwrap()
+        .write_all(b"\nfsync=on\nfull_page_writes=on\nsynchronous_commit=on\n")
+        .unwrap();
+    cluster.restart(name).await;
+    let connection = cluster.node(name).connect("postgres").await;
+    for setting in ["fsync", "full_page_writes", "synchronous_commit", "ssl"] {
+        let row = connection
+            .query_one(&format!("SHOW {setting}"), &[])
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, String>(0), "on", "{name}: {setting}");
+    }
+}
+
 pub async fn binary(package: &'static str, name: &'static str) -> PathBuf {
     tokio::task::spawn_blocking(move || rtk_testkit::bin_path(package, name))
         .await
@@ -80,11 +101,7 @@ impl Process {
         restore: bool,
     ) -> (Self, std::net::SocketAddr, String) {
         let executable = binary("rtk-broker", "rtk-broker").await;
-        // A real failpoint abort must not leave a core dump containing test credentials.
-        let mut command = Command::new("/bin/sh");
-        command
-            .args(["-c", "ulimit -c 0; exec \"$0\" \"$@\""])
-            .arg(executable);
+        let mut command = rtk_testkit::crash_command(executable);
         if restore {
             command.arg("--restore");
         }
@@ -139,6 +156,10 @@ pub struct Daemon {
 impl Daemon {
     pub async fn start() -> Self {
         Self::resume(tempfile::tempdir().unwrap()).await
+    }
+    /// The `rtkd` executable this daemon runs.
+    pub fn executable(&self) -> &std::path::Path {
+        &self.executable
     }
     /// PRD §15.4: inject failures into the real daemon, including before readiness.
     pub async fn start_with_failpoints(spec: &str) -> Self {
@@ -446,4 +467,17 @@ impl Daemon {
             .expect("record incomplete process case");
         evidence
     }
+}
+
+/// Nearest-rank p50 and p99 for a non-empty workload sample.
+pub fn measure(name: &str, latencies: &mut [Duration]) -> Duration {
+    latencies.sort_unstable();
+    let n = latencies.len();
+    let p99 = latencies[(n * 99).div_ceil(100) - 1];
+    eprintln!(
+        "{name} n={n} p50={:?} p99={p99:?} max={:?}",
+        latencies[n.div_ceil(2) - 1],
+        latencies[n - 1]
+    );
+    p99
 }

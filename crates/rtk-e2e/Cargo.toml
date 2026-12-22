@@ -8,25 +8,36 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[dependencies]
+reqwest = { workspace = true, features = ["blocking"] }
+
 [dev-dependencies]
+rtk-wasm.workspace = true
+wat.workspace = true
+tokio.workspace = true
+rtk-authority = { workspace = true, features = ["opaque"] }
 h2.workspace = true
 sha2.workspace = true
 syn.workspace = true
 proc-macro2.workspace = true
 rtk-api.workspace = true
 rtk-ipc.workspace = true
-rtkd-core.workspace = true
+rtkd-core = { workspace = true, features = ["notify"] }
 rtk-gateway.workspace = true
 rtk-calls.workspace = true
 rtk-custodian.workspace = true
 rtk-webhooks.workspace = true
+rtk-bridges = { workspace = true, features = ["slack"] }
+hmac.workspace = true
+age.workspace = true
 rtk-testkit.workspace = true
 rtk-sdk = { workspace = true, features = ["gateway", "ohttp"] }
 rtk-broker = { workspace = true, features = ["postgres"] }
 rtk-types.workspace = true
 rtk-codec.workspace = true
 rtk-env.workspace = true
-rtk-crypto.workspace = true
+rtk-crypto = { workspace = true, features = ["opaque", "openpgp"] }
+pgp.workspace = true
 ed25519-dalek.workspace = true
 rtk-proto.workspace = true
 rtk-identity.workspace = true
@@ -48,8 +59,8 @@ zeroize.workspace = true
 tempfile.workspace = true
 rand_core.workspace = true
 rand_chacha.workspace = true
-tokio.workspace = true
 tokio-util.workspace = true
+tracing-subscriber.workspace = true
 nix = { workspace = true, features = ["signal", "process"] }
 futures = { workspace = true, features = ["std", "async-await"] }
 bytes.workspace = true
@@ -60,13 +71,17 @@ hyper-util = { workspace = true, features = ["tokio"] }
 rustls.workspace = true
 tokio-rustls.workspace = true
 tokio-tungstenite.workspace = true
-reqwest.workspace = true
 rusqlite.workspace = true
 deadpool-postgres.workspace = true
 tokio-postgres.workspace = true
 data-encoding.workspace = true
 rcgen = { workspace = true, features = ["x509-parser"] }
 ct-merkle.workspace = true
+
+[[test]]
+name = "hostile_host"
+path = "tests/hostile_host.rs"
+harness = false
 
 [lints]
 workspace = true

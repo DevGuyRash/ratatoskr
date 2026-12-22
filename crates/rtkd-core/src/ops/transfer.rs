@@ -178,53 +178,123 @@ async fn read_range(path: &Path, offset: u64, length: u32) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// The caller's completed staged upload, opened for reading. Only the authenticated caller's
-/// own namespace is searched; an incomplete or expired transfer is not available.
-pub(super) async fn staged(
+// A transfer's data, metadata and namespace quota change together across API connections.
+static TRANSFERS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn prepare_namespace(context: &DispatchContext) -> Result<()> {
+    let owner = namespace(context)?;
+    let directory = context.state_dir.join("transfers");
+    rtk_ipc::ensure_secure_socket_dir(&directory)?;
+    sweep(&directory, created_at()).await?;
+    rtk_ipc::ensure_secure_socket_dir(&owner)?;
+    Ok(())
+}
+
+/// Stream new content to the SDK. Existing messages must go through managed copying.
+pub(super) async fn reader(
     context: &DispatchContext,
-    upload: TransferId,
-) -> Result<std::io::Take<std::fs::File>> {
-    let Some(meta) = load_meta(context, upload).await? else {
-        return Err(Error::refused(Outcome::NotFound, "transfer"));
-    };
+    source: rtk_api::dto::AttachmentSource,
+    max: u64,
+) -> Result<Box<dyn std::io::Read + Send>> {
+    use rtk_api::dto::AttachmentSource;
+    match source {
+        AttachmentSource::Inline { data } => {
+            if data.len() as u64 > max {
+                return Err(Error::refused(Outcome::Overloaded, "attachment size bound"));
+            }
+            Ok(Box::new(std::io::Cursor::new(zeroize::Zeroizing::new(
+                data,
+            ))))
+        }
+        AttachmentSource::Staged { upload } => {
+            let (file, size) = open_completed(context, upload, max).await?;
+            Ok(Box::new(std::io::Read::take(file.into_std().await, size)))
+        }
+        AttachmentSource::Stored { .. } => Err(Error::refused(
+            Outcome::PolicyDenied,
+            "stored attachment requires managed copying",
+        )),
+    }
+}
+
+/// Open a caller-owned upload only after its last chunk has committed.
+async fn open_completed(
+    context: &DispatchContext,
+    id: TransferId,
+    max: u64,
+) -> Result<(tokio::fs::File, u64)> {
+    let _operation = TRANSFERS.lock().await;
+    let meta = load_meta(context, id)
+        .await?
+        .ok_or_else(|| Error::refused(Outcome::NotFound, "transfer"))?;
     if !meta.complete {
         return Err(Error::refused(Outcome::PolicyDenied, "incomplete transfer"));
     }
-    let (data, _) = paths(context, upload)?;
-    let file = tokio::fs::File::open(&data).await.map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            Error::refused(Outcome::NotFound, "transfer")
-        } else {
-            Error::from(error)
-        }
-    })?;
-    if file.metadata().await?.len() < meta.size {
-        return Err(Error::refused(Outcome::NotFound, "transfer"));
+    if meta.size > max {
+        return Err(Error::refused(Outcome::Overloaded, "transfer size bound"));
     }
-    // A crash may leave an uncommitted suffix; the committed size bounds what is read.
-    Ok(std::io::Read::take(file.into_std().await, meta.size))
+    let (data, _) = paths(context, id)?;
+    let file = tokio::fs::File::open(data).await?;
+    if file.metadata().await?.len() != meta.size {
+        return Err(Error::malformed("transfer size"));
+    }
+    Ok((file, meta.size))
 }
 
-pub async fn dispatch(
+/// Load small, private link factors directly into a zeroizing buffer.
+pub(super) async fn read_completed(
+    context: &DispatchContext,
+    id: TransferId,
+    max: u64,
+) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    use tokio::io::AsyncReadExt;
+    let (mut file, size) = open_completed(context, id, max).await?;
+    let mut bytes = zeroize::Zeroizing::new(vec![0; size as usize]);
+    file.read_exact(&mut bytes).await?;
+    Ok(bytes)
+}
+
+pub(super) async fn stage_bytes(context: &DispatchContext, bytes: &[u8]) -> Result<TransferId> {
+    let _operation = TRANSFERS.lock().await;
+    prepare_namespace(context).await?;
+    let mut id = [0_u8; 16];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut id);
+    let id = TransferId(id);
+    stage(context, id, bytes).await?;
+    Ok(id)
+}
+
+async fn stage(context: &DispatchContext, id: TransferId, bytes: &[u8]) -> Result<()> {
+    let (data, _) = paths(context, id)?;
+    let size = bytes.len() as u64;
+    let current = load_meta(context, id).await?;
+    quota(context, usize::from(current.is_none()), size).await?;
+    let dir = data
+        .parent()
+        .ok_or_else(|| Error::malformed("transfer path"))?;
+    tokio::fs::create_dir_all(dir).await?;
+    let temp = data.with_extension("partial");
+    tokio::fs::write(&temp, bytes).await?;
+    tokio::fs::rename(temp, data).await?;
+    write_meta(
+        context,
+        id,
+        &TransferMeta {
+            size,
+            complete: true,
+            created_at: created_at(),
+        },
+    )
+    .await
+}
+
+pub(super) async fn dispatch(
     operation: OperationId,
     request: Request,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
-    if request.operation() != operation {
-        return Err(Error::malformed("transfer operation mismatch"));
-    }
-    // Contiguous offsets and the data/metadata commit form one operation. In particular,
-    // concurrent API connections must not both append at the same committed offset.
-    static TRANSFERS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _operation = TRANSFERS.lock().await;
-    let owner = namespace(&context)?;
-    let directory = context.state_dir.join("transfers");
-    tokio::fs::create_dir_all(&directory).await?;
-    use std::os::unix::fs::PermissionsExt;
-    tokio::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).await?;
-    sweep(&directory, created_at()).await?;
-    tokio::fs::create_dir_all(&owner).await?;
-    tokio::fs::set_permissions(&owner, std::fs::Permissions::from_mode(0o700)).await?;
+    prepare_namespace(&context).await?;
     match (operation, request) {
         (OperationId::BlobWrite, Request::BlobWrite(input)) => {
             write(operation, input, &context).await
@@ -438,28 +508,7 @@ async fn export(
                     .try_into()
                     .map_err(|_| Error::malformed("transfer id"))?,
             );
-            let (data, _) = paths(context, id)?;
-            quota(
-                context,
-                usize::from(load_meta(context, id).await?.is_none()),
-                bytes.len() as u64,
-            )
-            .await?;
-            let dir = data
-                .parent()
-                .ok_or_else(|| Error::malformed("transfer path"))?;
-            tokio::fs::create_dir_all(dir).await?;
-            tokio::fs::write(&data, &bytes).await?;
-            write_meta(
-                context,
-                id,
-                &TransferMeta {
-                    size: bytes.len() as u64,
-                    complete: true,
-                    created_at: created_at(),
-                },
-            )
-            .await?;
+            stage(context, id, &bytes).await?;
             completed.push(CompletedTransfer {
                 upload: id,
                 size: bytes.len() as u64,
@@ -509,8 +558,8 @@ async fn import(
         }
         let (data, _) = paths(context, *upload)?;
         let bytes = tokio::fs::read(data).await?;
-        match endpoint.endpoint().import_bundle(bytes.clone()).await {
-            Ok(report) => merge_import(&mut result, relay(&endpoint, bytes, report).await),
+        match import_bytes(&endpoint, bytes.clone()).await {
+            Ok(report) => merge_import(&mut result, report),
             Err(error) if error.outcome() == Outcome::Malformed => {
                 let part = match rtk_proto::QrPart::decode(&bytes) {
                     Ok(part) => part,
@@ -544,10 +593,8 @@ async fn import(
                 match assembly.add(&part, now) {
                     Ok(Some(bundle)) => {
                         qr = None;
-                        match endpoint.endpoint().import_bundle(bundle.clone()).await {
-                            Ok(report) => {
-                                merge_import(&mut result, relay(&endpoint, bundle, report).await)
-                            }
+                        match import_bytes(&endpoint, bundle).await {
+                            Ok(report) => merge_import(&mut result, report),
                             Err(error) => {
                                 result.rejected += 1;
                                 result.outcomes.push(error.outcome());
@@ -596,41 +643,14 @@ async fn import(
     crate::api::completed(operation, result)
 }
 
-/// Submit the bundle's outbound sends to the sequencer when this daemon is attached to one
-/// (§5.1): an endpoint applies none of them, and the sequencer sequences each exactly once.
-/// Without a sequencer they stay `capability-absent` here; the bundle can be imported again.
-async fn relay(
+async fn import_bytes(
     endpoint: &crate::endpoint::EndpointRuntime,
     bytes: Vec<u8>,
-    mut report: rtk_sdk::BundleImport,
-) -> rtk_sdk::BundleImport {
-    if !report
-        .items
-        .iter()
-        .any(|item| item.outcome == Some(Outcome::CapabilityAbsent))
-    {
-        return report;
+) -> std::result::Result<rtk_sdk::BundleImport, rtk_sdk::SdkError> {
+    match endpoint.sequencer().await {
+        Ok(client) => client.import_bundle(bytes).await,
+        Err(_) => endpoint.endpoint().import_bundle(bytes).await,
     }
-    let Ok(client) = endpoint.sequencer().await else {
-        return report;
-    };
-    match client.relay_bundle(bytes).await {
-        Ok(relayed) => {
-            for item in relayed {
-                if let Some(slot) = report
-                    .items
-                    .iter_mut()
-                    .find(|slot| slot.index == item.index)
-                {
-                    slot.outcome = item.outcome;
-                }
-            }
-        }
-        Err(error) => {
-            tracing::warn!(outcome = %error.outcome(), "bundle outbound sends not relayed");
-        }
-    }
-    report
 }
 
 fn merge_import(result: &mut rtk_api::dto::BundleResult, report: rtk_sdk::BundleImport) {

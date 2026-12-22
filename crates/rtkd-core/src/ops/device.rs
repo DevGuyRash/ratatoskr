@@ -1,14 +1,11 @@
 use super::*;
 use rtk_sdk::identity_ops::IdentityDecision;
 
-pub async fn dispatch(
+pub(super) async fn dispatch(
     operation: OperationId,
     request: Request,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
-    if request.operation() != operation {
-        return Err(Error::malformed("device operation mismatch"));
-    }
     let runtime = context.endpoint()?;
     let endpoint = runtime.endpoint();
     match (operation, request) {
@@ -79,6 +76,7 @@ pub async fn dispatch(
             crate::api::completed(
                 operation,
                 rtk_api::dto::EnrollmentResult {
+                    pending_device_code: None,
                     proposal: Some(proposal),
                     device: runtime.device(),
                     credential: Some(

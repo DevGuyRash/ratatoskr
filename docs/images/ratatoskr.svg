@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="512" height="512" role="img" aria-labelledby="title">
+  <title id="title">Ratatoskr squirrel carrying a sealed letter</title>
+  <rect width="256" height="256" rx="58" fill="#112638"/>
+  <path fill="#ff9559" d="M112 211C56 212 16 183 19 135c2-31 19-48 46-66 14-10 21-20 15-40 32 10 42 42 25 71-9 15-31 27-26 48 4 16 23 11 30 0 9-16 8-37 23-52l15 17z"/>
+  <path fill="#112638" d="M87 192c-42-8-61-52-26-85 8-8 16-12 23-21-4 17-20 28-22 44-4 29 14 39 36 44z"/>
+  <path fill="#ffc280" d="M155 222H89c-1-54 29-74 38-104-7-14-5-34 4-46l3-36 23 23c30-5 45 9 52 27l17 12-8 14-30 9-7 28z"/>
+  <path d="m182 74 7-36-24 22z" fill="#ff9559"/>
+  <circle cx="186" cy="88" r="5.5" fill="#112638"/>
+  <g transform="rotate(-10 174 178)" stroke="#112638" stroke-width="8" stroke-linejoin="round">
+    <rect x="125" y="141" width="106" height="73" rx="11" fill="#85e2cb"/>
+    <path fill="none" d="m130 149 48 36 48-36"/>
+    <circle cx="178" cy="181" r="8" fill="#112638"/>
+  </g>
+</svg>

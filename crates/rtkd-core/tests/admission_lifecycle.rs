@@ -1,6 +1,6 @@
-//! The daemon's admission-key upkeep (PRD §13.9): the key a Listed space's card publishes is
+//! The daemon's admission-key upkeep (PRD §13.9): the key a Listed or Unlisted space publishes is
 //! shared with exactly the current `admit`/`invite` holders, rotated whenever that set changes,
-//! and listed only once every current holder has it.
+//! and published only once every current holder has it.
 #![cfg(unix)]
 #[path = "support/ops_l_api.rs"]
 mod api;
@@ -10,9 +10,8 @@ mod governance;
 use rtk_api::{dto::*, ops};
 use rtk_policy::Right;
 use rtk_sdk::AuthorityRules;
-use rtk_types::{HasOutcome, Outcome};
+use rtk_types::{Discoverability, HasOutcome, Outcome};
 use std::time::Duration;
-use tokio_util::sync::CancellationToken;
 
 /// The value `probe` yields once it yields one, within the fixture's wait.
 async fn eventually<T>(mut probe: impl AsyncFnMut() -> Option<T>) -> T {
@@ -37,7 +36,16 @@ fn rights(invite: bool) -> std::collections::BTreeSet<Right> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_daemon_lists_only_a_key_every_current_holder_shares() {
+async fn listed_admission() {
+    lifecycle(Discoverability::Listed).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unlisted_admission_by_space_id() {
+    lifecycle(Discoverability::Unlisted).await;
+}
+
+async fn lifecycle(visibility: Discoverability) {
     let fixture = governance::Fixture::new().await;
     let space = fixture.space;
     let (alice, bob, carol) = (
@@ -48,8 +56,7 @@ async fn the_daemon_lists_only_a_key_every_current_holder_shares() {
     let owner = api::Api::start(fixture.dirs[0].path(), alice.clone()).await;
     let member = api::Api::start(fixture.dirs[1].path(), bob.clone()).await;
     let requester = api::Api::start(fixture.dirs[2].path(), carol.clone()).await;
-    let stop = CancellationToken::new();
-    let alice_upkeep = tokio::spawn(rtkd_core::maintenance::run(owner.context(), stop.clone()));
+    let alice_upkeep = tokio::spawn(owner.context().run_admission());
     let a = alice.sequencer().await.unwrap();
     let c = carol.sequencer().await.unwrap();
     let card = async || c.space_join_key(carol.endpoint(), space).await;
@@ -57,7 +64,7 @@ async fn the_daemon_lists_only_a_key_every_current_holder_shares() {
     // A sequenced policy change lists the space for requests to join.
     let info = alice.endpoint().space_info(space).await.unwrap();
     let mut policy = alice.endpoint().managed_policy(space).await.unwrap().policy;
-    policy.discoverability = rtk_types::Discoverability::Listed;
+    policy.discoverability = visibility;
     policy.join_mode = rtk_proto::JoinMode::RequestToJoin;
     api::completed(
         owner
@@ -89,7 +96,7 @@ async fn the_daemon_lists_only_a_key_every_current_holder_shares() {
         requester
             .call::<ops::Join>(&JoinRequest {
                 space,
-                note: "sealed to the listed key".into(),
+                note: "sealed to the advertised key".into(),
                 introduction: None,
             })
             .await,
@@ -140,12 +147,12 @@ async fn the_daemon_lists_only_a_key_every_current_holder_shares() {
             .outcome(),
         Outcome::NotAdmitted
     );
-    tokio::time::sleep(rtkd_core::maintenance::INTERVAL * 2).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
     assert_eq!(card().await.unwrap_err().outcome(), Outcome::NotFound);
 
     // Once Bob's daemon publishes its receiving key, a new key reaches both holders and the
     // card lists it.
-    let bob_upkeep = tokio::spawn(rtkd_core::maintenance::run(member.context(), stop.clone()));
+    let bob_upkeep = tokio::spawn(member.context().run_admission());
     let second = eventually(async || {
         card()
             .await
@@ -238,7 +245,25 @@ async fn the_daemon_lists_only_a_key_every_current_holder_shares() {
             .note,
         "a former holder cannot open this"
     );
-    stop.cancel();
+    let mut publisher = rights(false);
+    publisher.extend(["list", "space:admin"].map(|name| Right::new(name).unwrap()));
+    let id = alice
+        .endpoint()
+        .publish_authority(
+            space,
+            alice.principal(),
+            AuthorityRules {
+                rights: Some(publisher),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    a.wait_accepted(id, governance::WAIT).await.unwrap();
+    eventually(async || (card().await.err()?.outcome() == Outcome::NotFound).then_some(())).await;
+    assert!(alice.endpoint().admission_public_key(space).await.is_err());
+    owner.context().lifecycle.shutdown.cancel();
+    member.context().lifecycle.shutdown.cancel();
     alice_upkeep.await.unwrap();
     bob_upkeep.await.unwrap();
     owner.close().await;

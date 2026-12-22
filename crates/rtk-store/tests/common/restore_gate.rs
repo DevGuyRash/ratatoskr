@@ -100,12 +100,9 @@ pub async fn gate<P: RestoreStore + JournalApplier, J: JournalStore>(primary: &P
                 .append_ciphertext(DedupKey([8; 32]), vec![8])
                 .await
                 .unwrap();
-            tx.queue_pointer(QueuePointer {
-                recipient: fixtures::attempt_record().executor,
-                seq: item.seq,
-            })
-            .await
-            .unwrap();
+            tx.queue_recipients(item.seq, vec![fixtures::attempt_record().executor], 128)
+                .await
+                .unwrap();
             tx.set_cursor(fixtures::attempt_record().executor, item.seq)
                 .await
                 .unwrap();

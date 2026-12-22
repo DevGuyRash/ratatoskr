@@ -797,6 +797,12 @@ fn evaluate_kind(snapshot: &PolicySnapshot, action: &Action) -> KindResult {
             let result = evaluated.map_err(|e| e.outcome());
             let decision = match &result {
                 Ok(v) => match &v.verdict {
+                    // L3 requires a named gateway regardless of the reader's abilities.
+                    rtk_policy::LinkVerdict::NotHostProof
+                        if request.level == rtk_types::LinkLevel::L3 =>
+                    {
+                        Decision::Refused(Outcome::PolicyDenied)
+                    }
                     rtk_policy::LinkVerdict::NotAvailable
                     | rtk_policy::LinkVerdict::NotHostProof => {
                         Decision::Refused(Outcome::UnsupportedForReachClass)
@@ -894,6 +900,17 @@ pub fn evaluate_bounds(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_overrides_a_deferral_in_either_order() {
+        let unknown = Decision::Unknown(NotEvaluatedReason::UnpublishedConsent);
+        let deferred = Decision::Deferred(Outcome::PolicyInputStale);
+        let mut decision = deferred.clone();
+        decision.include(&unknown);
+        assert_eq!(decision, unknown);
+        decision.include(&deferred);
+        assert_eq!(decision, unknown);
+    }
 
     #[test]
     fn pending_decisions_override_placeholders_in_either_order() {

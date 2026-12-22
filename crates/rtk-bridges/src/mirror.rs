@@ -1,0 +1,840 @@
+//! The outbound pass of a mirror bridge (PRD §17.6 "Bridges and the rest of the design",
+//! outbound gates G1–G6, §12.9 per-author opt-in, §7.11 secrets, §8 burn, §10.6 E3, §7.10).
+//!
+//! Each message sequenced in the bridged thread is decided again, in order, at the moment it
+//! would cross: an author with no fresh projection naming this attachment, a secret, a
+//! view-limited message and a burned message never reach the platform as content. A secret
+//! becomes the fixed placeholder and a locator; a withheld message becomes "a message you
+//! cannot see here". Every post is a journaled E3 effect whose disclosure intent is durable
+//! before the first byte, and a burn requests deletion with the platform's own post ID.
+use crate::bridge::{Bridge, transient};
+use crate::error::mapped;
+use crate::notice::Locator;
+use crate::outbound::{
+    BoundaryChecks, Content, Delivery, File, MessageOrigin, MirrorInput, PlatformTransport,
+};
+use crate::registration::{Mode, Registration};
+use crate::store::{key, scan_after};
+use crate::{Error, Result};
+use rtk_delivery::{BridgeAuthorization, OutboundKind};
+use rtk_policy::{DerivativeExportDecision, DerivativeKind, evaluate_derivative_export_kind};
+use rtk_sdk::{BrokerClient, EffectOutcome, EffectRunner, Endpoint, MessageFacts};
+use rtk_types::{
+    HasOutcome, Kind, MessageRef, Outcome, PrincipalId, RegistrationId, RequestId, Seq, Timestamp,
+};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+/// Most message rows one pass reads; the cursor resumes where it stopped.
+const SCAN_LIMIT: usize = 64;
+/// The largest attachment mirrored (PRD §17.6 platform limits).
+const MAX_FILE: u64 = 512 * 1024;
+
+/// What a pass did for one attachment.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MirrorReport {
+    /// Messages posted as content.
+    pub posted: usize,
+    /// Messages posted as a placeholder with a locator: a secret, a view-limited message, or
+    /// an author who has not opted in for this attachment.
+    pub withheld: usize,
+    /// Deletion requests made for burned posts, each with the words the UI shows.
+    pub deletions: Vec<(MessageRef, String)>,
+    /// Why the pass stopped before the end of the thread, for status surfaces.
+    pub deferred: Option<Outcome>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Flight {
+    message: MessageRef,
+    request: RequestId,
+    deletion: bool,
+}
+/// A mirrored message that may still burn: one record each, so the watch is as long as the
+/// deliveries and is read a page at a time. `request` is the carrier request that holds the
+/// bridge's copy of what it posted; it burns with the message (PRD §8).
+#[derive(Clone, Serialize, Deserialize)]
+struct Posted {
+    message: MessageRef,
+    request: RequestId,
+}
+
+/// Watched posts one pass looks at. A pass is bounded; the cursor carries the rest to the next.
+const WATCH_PAGE: usize = 128;
+
+fn watch_prefix(id: RegistrationId) -> Vec<u8> {
+    [b"rtk-bridges:mirror-watch:".as_slice(), id.as_bytes()].concat()
+}
+fn watch_key(id: RegistrationId, message: MessageRef) -> Vec<u8> {
+    [watch_prefix(id), message.seq.0.to_be_bytes().to_vec()].concat()
+}
+
+/// Mirror gates re-evaluated at every attempt, including retries (PRD §17.6 G3–G4): the
+/// author's fresh consent projection and the message's burn state for content; current
+/// authority and the attachment's journaled state for every kind. A burn never prevents its
+/// own deletion request, and a notice has no business at a mirror boundary.
+pub struct MirrorBoundary {
+    pub endpoint: Endpoint,
+    pub client: Arc<BrokerClient>,
+    /// Whether the delivery carries the author's content. A placeholder names only the fact
+    /// of a message and a locator, so it needs no author consent.
+    pub content: bool,
+    /// Whether the delivery is the bridge's own statement to a platform user. It carries no
+    /// author's words, and what it is "about" may be a stand-in for something never sealed.
+    pub statement: bool,
+}
+impl BoundaryChecks for MirrorBoundary {
+    async fn check(
+        &self,
+        registration: &Registration,
+        message: MessageRef,
+        kind: OutboundKind,
+    ) -> Result<()> {
+        if kind == OutboundKind::NotifyNotice {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let config = registration.config();
+        self.endpoint
+            .require_fresh_authority()
+            .await
+            .map_err(mapped)?;
+        if !matches!(
+            self.endpoint
+                .space_info(config.space)
+                .await
+                .map_err(mapped)?
+                .state,
+            rtk_sdk::SpaceState::Active
+        ) {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        if !registration.is_pair().await? {
+            let status: rtk_broker::wire::BridgeStatus = self
+                .client
+                .request(
+                    &rtk_broker::wire::BridgeGet {
+                        space: config.space,
+                        registration: config.id,
+                    },
+                    crate::bridge::WAIT,
+                )
+                .await
+                .map_err(mapped)?;
+            if status.removed {
+                return Err(Outcome::PolicyDenied.into());
+            }
+        }
+        if kind == OutboundKind::BurnDeletion {
+            return Ok(());
+        }
+        if self.statement {
+            return Ok(());
+        }
+        // A burned message is never posted, not even as a placeholder.
+        self.endpoint.message_facts(message).await.map_err(mapped)?;
+        if !self.content {
+            return Ok(());
+        }
+        let message_view = self
+            .endpoint
+            .bridge_message(message)
+            .await
+            .map_err(mapped)?;
+        let projections = self
+            .endpoint
+            .consent_projections(config.space, [message_view.facts.author].into())
+            .await
+            .map_err(mapped)?;
+        match evaluate_derivative_export_kind(
+            self.endpoint.now(),
+            message_view.facts.author,
+            config.space,
+            &message_view.derivative_policy,
+            &projections,
+            DerivativeKind::Bridge {
+                platform: config.platform.name().into(),
+            },
+            Some(config.id),
+            rtk_types::defaults::CONSENT_FRESHNESS,
+        ) {
+            Ok(DerivativeExportDecision::Allowed) => Ok(()),
+            Ok(_) => Err(Outcome::PolicyDenied.into()),
+            Err(error) => Err(Error(error.outcome())),
+        }
+    }
+}
+
+/// The unnamed file that stands for an attachment this pass could not carry; the content
+/// filter turns it into the "open it in a native client" marker with a locator.
+fn uncarried() -> File {
+    File {
+        name: String::new(),
+        media_type: String::new(),
+        bytes: Vec::new(),
+    }
+}
+
+/// The key relay-sealed mail is encrypted to on one pass.
+#[cfg(feature = "openpgp")]
+type RelayKey = crate::email::BoundEncryptionKey;
+#[cfg(not(feature = "openpgp"))]
+type RelayKey = std::convert::Infallible;
+
+impl<T: PlatformTransport> Bridge<T> {
+    /// The key relay-sealed mail goes to on this pass, or `None` in any other mode: the one the
+    /// attacher's mail-encryption binding names, read live at a fresh head now (PRD §4.11), in the
+    /// certificate the attachment's sealed announcement carried.
+    async fn relay_key(&self, registration: &Registration) -> Result<Option<RelayKey>> {
+        let config = registration.config();
+        if !matches!(config.mode, Mode::RelaySealed) {
+            return Ok(None);
+        }
+        #[cfg(not(feature = "openpgp"))]
+        {
+            Err(Outcome::CapabilityAbsent.into())
+        }
+        #[cfg(feature = "openpgp")]
+        {
+            let certificate: String = self
+                .store
+                .get(key("relay-certificate", &config.id)?)
+                .await?
+                .ok_or(Error(Outcome::PolicyDenied))?;
+            let binding = self
+                .endpoint
+                .mail_encryption_binding(config.registrant, self.kt.as_ref())
+                .await
+                .map_err(mapped)?;
+            crate::email::BoundEncryptionKey::from_binding(&certificate, &binding, self.clock.now())
+                .map(Some)
+        }
+    }
+
+    /// A relay-sealed delivery's mail, encrypted to `relay`; any other delivery unchanged.
+    fn sealed(
+        &self,
+        registration: &Registration,
+        delivery: Delivery,
+        relay: Option<&RelayKey>,
+        now: Timestamp,
+    ) -> Result<Delivery> {
+        let Some(key) = relay else {
+            return Ok(delivery);
+        };
+        #[cfg(not(feature = "openpgp"))]
+        {
+            let _ = (registration, now);
+            match *key {}
+        }
+        #[cfg(feature = "openpgp")]
+        {
+            let (delivery, _) = delivery.protect_email(
+                registration,
+                &self.provision.local.namespace,
+                &crate::email::date(now),
+                crate::email::MIRROR_SUBJECT,
+                key,
+                now,
+                &mut rtk_crypto::OsRng,
+                None,
+            )?;
+            Ok(delivery)
+        }
+    }
+
+    /// One outbound pass for one attachment. Errors are for this attachment only.
+    pub async fn mirror_pass(&self, registration: &Registration) -> Result<MirrorReport> {
+        let now = self.clock.now();
+        self.sync(registration).await?;
+        drop(registration.admit(now).await?);
+        let mut report = MirrorReport::default();
+        let id = registration.config().id;
+        if !self.ready(id).await? {
+            return Ok(report);
+        }
+        // Relay-sealed mail is encrypted to the key the attacher's live mail-encryption binding
+        // names (PRD §17.6, §4.11), read again on every pass: a revoked, expired or stale binding
+        // stops it with its typed outcome, and nothing is posted or skipped meanwhile.
+        let relay = match self.relay_key(registration).await {
+            Ok(relay) => relay,
+            Err(error) => {
+                report.deferred = Some(error.0);
+                return Ok(report);
+            }
+        };
+        if let Some(flight) = self.flight(id).await? {
+            match self.resume(registration, flight, &mut report).await {
+                Ok(true) => {}
+                Ok(false) => return Ok(report),
+                Err(error) => {
+                    report.deferred = Some(error.0);
+                    return Ok(report);
+                }
+            }
+        }
+        // The burn feed is applied before anything is decided about a post: a burned message
+        // is never posted, and its earlier post is withdrawn.
+        if let Err(error) = self.client.synchronize_burns().await {
+            report.deferred = Some(rtk_types::HasOutcome::outcome(&error));
+            return Ok(report);
+        }
+        if let Err(error) = self.delete_burned(registration, &mut report).await {
+            report.deferred = Some(error.0);
+            return Ok(report);
+        }
+        let space = registration.config().space;
+        let info = self.endpoint.space_info(space).await.map_err(mapped)?;
+        let me = self
+            .endpoint
+            .identity()
+            .await
+            .map_err(mapped)?
+            .certificate
+            .statement
+            .principal;
+        let cursor = self.cursor(id).await?;
+        let rows = self
+            .endpoint
+            .deliverable_after(space, cursor, SCAN_LIMIT)
+            .await
+            .map_err(mapped)?;
+        for row in rows {
+            let outcome = if self.bridged(&row, me, info.main_thread) {
+                self.deliver(registration, &row, now, relay.as_ref(), &mut report)
+                    .await
+            } else {
+                Ok(())
+            };
+            match outcome {
+                Ok(()) => self.set_cursor(id, row.message.seq).await?,
+                Err(error) => {
+                    // A transient fault, or an effect left unresolved, stops the pass here so
+                    // order is kept; a definite refusal of this message alone moves past it.
+                    report.deferred = Some(error.0.clone());
+                    if !transient(&error.0) && self.flight(id).await?.is_none() {
+                        self.set_cursor(id, row.message.seq).await?;
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    /// Only the bridged thread's content from other members crosses: never what this bridge
+    /// sealed itself (the loop guard on the space side, PRD §11.5), and never protocol rows.
+    fn bridged(&self, row: &MessageFacts, me: PrincipalId, main: rtk_types::ThreadId) -> bool {
+        !row.commit
+            && row.author != me
+            && row.thread == main
+            && matches!(
+                row.kind,
+                Kind::Text | Kind::Secret | Kind::ApprovalRequest | Kind::Request | Kind::External
+            )
+    }
+
+    async fn deliver(
+        &self,
+        registration: &Registration,
+        row: &MessageFacts,
+        now: Timestamp,
+        relay: Option<&RelayKey>,
+        report: &mut MirrorReport,
+    ) -> Result<()> {
+        let config = registration.config();
+        let Some((delivery, placeholder)) = self.plan(registration, row, now).await? else {
+            return Ok(());
+        };
+        let delivery = self.sealed(registration, delivery, relay, now)?;
+        // One message of the approval's reach, however often this one is retried.
+        registration.spend(row.message).await?;
+        let request = fresh_request();
+        self.set_flight(
+            config.id,
+            Some(Flight {
+                message: row.message,
+                request,
+                deletion: false,
+            }),
+        )
+        .await?;
+        // Watched from before its request exists: whether or not it is ever posted, the copy
+        // in the carrier burns when the message does.
+        self.watch(config.id, row.message, request).await?;
+        let executor = self.principal().await?;
+        delivery
+            .submit(
+                &self.endpoint,
+                &self.client,
+                self.carrier,
+                executor,
+                config.platform,
+                request,
+                now,
+            )
+            .await?;
+        let outcome = self.run(registration, &delivery, request).await;
+        self.settle(
+            registration,
+            row.message,
+            false,
+            outcome,
+            report,
+            Some(placeholder),
+        )
+        .await
+    }
+
+    /// Decide what, if anything, this row becomes: `None` when it is not bridged at all
+    /// (a direct space, another bridge's data, an undeclared operator), otherwise the
+    /// delivery and whether it is a placeholder.
+    async fn plan(
+        &self,
+        registration: &Registration,
+        row: &MessageFacts,
+        now: Timestamp,
+    ) -> Result<Option<(Delivery, bool)>> {
+        let config = registration.config();
+        let secret = row.kind == Kind::Secret;
+        let locator = match self.endpoint.create_locator(row.message).await {
+            Ok(text) => Locator::parse(text).map_err(crate::error::mapped)?,
+            // Burned or hidden before it could be reported: nothing crosses.
+            Err(_) => return Ok(None),
+        };
+        let (content, policy) = if secret || row.view_limited {
+            // No envelope, handle, kind, name or policy is read; only the fact of a message.
+            (Content::LocatorOnly, rtk_proto::DerivativePolicy::default())
+        } else {
+            match self.endpoint.bridge_message(row.message).await {
+                Ok(view) => {
+                    let mut content = Content::from_payload(&view.payload);
+                    if let Content::Text { files, .. } = &mut content {
+                        for (index, info) in &view.attachments {
+                            *files = std::mem::take(files);
+                            files.push(self.carry(row.message, *index, info).await);
+                        }
+                    }
+                    (content, view.derivative_policy)
+                }
+                Err(_) => return Ok(None),
+            }
+        };
+        let info = self
+            .endpoint
+            .space_info(config.space)
+            .await
+            .map_err(mapped)?;
+        let origin = if row.kind == Kind::External {
+            // Data another bridge sealed is bridge-asserted: it goes back only to its own
+            // platform, never through this attachment (PRD §17.6).
+            MessageOrigin::BridgeAsserted {
+                registration: RegistrationId::from_bytes([0; 16]),
+            }
+        } else {
+            MessageOrigin::Native
+        };
+        let authorization = BridgeAuthorization {
+            attachment: Ok(()),
+            // The space's standing-scope approval: held, in force, with reach left (PRD §6.9).
+            approval: registration.standing(row.message).await,
+            // The bridge's own plaintext-inventory declaration names who operates it; an
+            // unnamed operator is the host (PRD §17.6), declared as such.
+            operator_declared: matches!(
+                &config.placement,
+                rtk_labels::inventory::Placement::Service { .. }
+            ),
+            // A direct or note-to-self space has no bridge; a bridged pair space is one.
+            direct_space: matches!(
+                info.kind,
+                rtk_sdk::SpaceKind::Direct { .. } | rtk_sdk::SpaceKind::Solo
+            ),
+            secret,
+            per_principal_burn: row.view_limited,
+            consent: Ok(()),
+            burn: self
+                .endpoint
+                .message_facts(row.message)
+                .await
+                .map(|_| ())
+                .map_err(|error| error.outcome()),
+            authority: self
+                .endpoint
+                .require_fresh_authority()
+                .await
+                .map_err(|error| error.outcome()),
+            network: Ok(()),
+            relay_header_protection: matches!(config.mode, Mode::RelaySealed)
+                && cfg!(feature = "openpgp"),
+        };
+        let projections = self
+            .endpoint
+            .consent_projections(config.space, [row.author].into())
+            .await
+            .map_err(mapped)?;
+        match Delivery::mirror(
+            registration,
+            MirrorInput {
+                message: row.message,
+                author: row.author,
+                policy,
+                per_principal_burn: row.view_limited,
+                origin,
+                content,
+                locator,
+            },
+            authorization,
+            &projections,
+            now,
+        ) {
+            Ok(delivery) => {
+                let placeholder = !delivery.carries_content();
+                Ok(Some((delivery.carried_in(self.carrier), placeholder)))
+            }
+            // "Not bridged": nothing about it reaches the platform, not even a placeholder.
+            Err(Error(Outcome::PolicyDenied | Outcome::CapabilityAbsent)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// One attachment's bytes, or the unnamed marker file when it cannot be carried.
+    async fn carry(&self, message: MessageRef, index: u32, info: &rtk_sdk::AttachmentInfo) -> File {
+        if info.size > MAX_FILE {
+            return uncarried();
+        }
+        match self
+            .endpoint
+            .read_attachment(message, index as usize, MAX_FILE, &*self.client)
+            .await
+        {
+            Ok(bytes) => File {
+                name: info.name.clone(),
+                media_type: info.media_type.clone(),
+                bytes: bytes.to_vec(),
+            },
+            Err(_) => uncarried(),
+        }
+    }
+
+    pub(crate) async fn run(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+        request: RequestId,
+    ) -> Result<EffectOutcome> {
+        let runner = EffectRunner::new(self.endpoint.clone());
+        delivery
+            .run(
+                registration,
+                &runner,
+                &self.client,
+                request,
+                &self.transport,
+                &MirrorBoundary {
+                    endpoint: self.endpoint.clone(),
+                    client: self.client.clone(),
+                    content: delivery.carries_content(),
+                    statement: delivery.is_statement(),
+                },
+                &self.workers,
+                self.clock.clone(),
+            )
+            .await
+    }
+
+    /// Apply a finished effect: post bookkeeping on success, nothing on a definite refusal,
+    /// and an unresolved effect keeps its flight (never retried silently).
+    async fn settle(
+        &self,
+        registration: &Registration,
+        message: MessageRef,
+        deletion: bool,
+        outcome: Result<EffectOutcome>,
+        report: &mut MirrorReport,
+        placeholder: Option<bool>,
+    ) -> Result<()> {
+        let id = registration.config().id;
+        match outcome {
+            Ok(EffectOutcome::Done { .. } | EffectOutcome::Recovered { .. }) => {
+                self.set_flight(id, None).await?;
+                if deletion {
+                    self.retire(id, message).await?;
+                    let at = registration
+                        .store
+                        .post_for(id, message)
+                        .await?
+                        .map_or(self.clock.now(), |(_, at)| at);
+                    report.deletions.push((
+                        message,
+                        Delivery::deletion_notice(registration.config().platform, at),
+                    ));
+                } else {
+                    if placeholder == Some(true) {
+                        report.withheld += 1;
+                    } else {
+                        report.posted += 1;
+                    }
+                }
+                Ok(())
+            }
+            Ok(EffectOutcome::FailedDefinite { response, .. }) => {
+                self.set_flight(id, None).await?;
+                let outcome = std::str::from_utf8(&response.body)
+                    .ok()
+                    .and_then(|body| body.parse::<Outcome>().ok())
+                    .unwrap_or(Outcome::Failed);
+                Err(Error(outcome))
+            }
+            Ok(EffectOutcome::Abandoned) => {
+                self.set_flight(id, None).await?;
+                Ok(())
+            }
+            Ok(EffectOutcome::OutcomeUnknown { reason }) => {
+                Err(Error(Outcome::OutcomeUnknown { reason }))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Resume the one delivery in flight: the SDK's attempt log says where it stopped.
+    /// `Ok(true)` means it finished and the pass continues.
+    async fn resume(
+        &self,
+        registration: &Registration,
+        flight: Flight,
+        report: &mut MirrorReport,
+    ) -> Result<bool> {
+        let runner = EffectRunner::new(self.endpoint.clone());
+        let delivery =
+            match Delivery::restore_in(registration, &runner, self.carrier, flight.request).await {
+                Ok(delivery) => delivery,
+                Err(Error(Outcome::NotFound)) => {
+                    // Never reached the sealed store: nothing was sent.
+                    self.set_flight(registration.config().id, None).await?;
+                    return Ok(true);
+                }
+                Err(error) => return Err(error),
+            };
+        let mut outcome = self.run(registration, &delivery, flight.request).await;
+        if matches!(&outcome, Err(Error(Outcome::Fenced))) {
+            runner
+                .claim(
+                    &self.client,
+                    self.carrier,
+                    flight.request,
+                    rtk_types::Generation(1),
+                )
+                .await
+                .map_err(mapped)?;
+            outcome = self.run(registration, &delivery, flight.request).await;
+        }
+        let done = matches!(
+            &outcome,
+            Ok(EffectOutcome::Done { .. } | EffectOutcome::Recovered { .. })
+        );
+        match self
+            .settle(
+                registration,
+                flight.message,
+                flight.deletion,
+                outcome,
+                report,
+                Some(!delivery.carries_content()),
+            )
+            .await
+        {
+            Ok(()) => {
+                if done && !flight.deletion {
+                    self.set_cursor(registration.config().id, flight.message.seq)
+                        .await?;
+                }
+                Ok(true)
+            }
+            Err(error)
+                if !transient(&error.0) && !matches!(error.0, Outcome::OutcomeUnknown { .. }) =>
+            {
+                // A definite refusal of this one delivery: past it.
+                self.set_cursor(registration.config().id, flight.message.seq)
+                    .await?;
+                report.deferred = Some(error.0);
+                Ok(true)
+            }
+            Err(error) => {
+                report.deferred = Some(error.0);
+                Ok(false)
+            }
+        }
+    }
+
+    /// Request deletion of each post whose message has since burned, using the platform's own
+    /// post ID (PRD §17.6 Burn). Advisory: the burn stands whatever the platform does.
+    async fn delete_burned(
+        &self,
+        registration: &Registration,
+        report: &mut MirrorReport,
+    ) -> Result<()> {
+        let id = registration.config().id;
+        let now = self.clock.now();
+        for posted in self.watched(id).await? {
+            let burned = matches!(
+                self.endpoint.message_facts(posted.message).await,
+                Err(rtk_sdk::SdkError::Outcome(Outcome::TargetBurned))
+            );
+            if !burned {
+                continue;
+            }
+            self.burn_carried(&posted).await?;
+            let delivery = match Delivery::burn_delete(registration, posted.message, now).await {
+                Ok(delivery) => delivery.carried_in(self.carrier),
+                // Posted as a placeholder or never recorded by the platform: nothing to delete.
+                Err(Error(Outcome::NotFound)) => {
+                    self.retire(id, posted.message).await?;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let request = fresh_request();
+            self.set_flight(
+                id,
+                Some(Flight {
+                    message: posted.message,
+                    request,
+                    deletion: true,
+                }),
+            )
+            .await?;
+            let executor = self.principal().await?;
+            delivery
+                .submit(
+                    &self.endpoint,
+                    &self.client,
+                    self.carrier,
+                    executor,
+                    registration.config().platform,
+                    request,
+                    now,
+                )
+                .await?;
+            let outcome = self.run(registration, &delivery, request).await;
+            self.settle(registration, posted.message, true, outcome, report, None)
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn principal(&self) -> Result<PrincipalId> {
+        Ok(self
+            .endpoint
+            .identity()
+            .await
+            .map_err(mapped)?
+            .certificate
+            .statement
+            .principal)
+    }
+    async fn cursor(&self, id: RegistrationId) -> Result<Seq> {
+        Ok(self
+            .store
+            .get(key("mirror-cursor", &id)?)
+            .await?
+            .unwrap_or(Seq(0)))
+    }
+    async fn set_cursor(&self, id: RegistrationId, seq: Seq) -> Result<()> {
+        self.store.put(key("mirror-cursor", &id)?, seq).await
+    }
+    async fn flight(&self, id: RegistrationId) -> Result<Option<Flight>> {
+        Ok(self
+            .store
+            .get::<Option<Flight>>(key("mirror-flight", &id)?)
+            .await?
+            .flatten())
+    }
+    async fn set_flight(&self, id: RegistrationId, flight: Option<Flight>) -> Result<()> {
+        self.store.put(key("mirror-flight", &id)?, flight).await
+    }
+    /// The next page of the burn watch: the posts after the cursor, wrapping to the start when
+    /// the end is reached, so every live post is looked at in turn however many there are.
+    async fn watched(&self, id: RegistrationId) -> Result<Vec<Posted>> {
+        let cursor_key = key("mirror-watch-cursor", &id)?;
+        let from = self
+            .store
+            .get::<Option<Vec<u8>>>(cursor_key.clone())
+            .await?
+            .flatten();
+        let prefix = watch_prefix(id);
+        let started_at_start = from.is_none();
+        let (page, next) = self
+            .store
+            .transaction(move |tx| {
+                let mut page = scan_after::<Posted>(tx, &prefix, from.as_deref(), WATCH_PAGE)?;
+                let mut next = page.last().map(|(key, _)| key.clone());
+                if page.len() < WATCH_PAGE {
+                    // The end: the rest of this pass starts again from the first post.
+                    next = None;
+                    if !started_at_start {
+                        let rest = WATCH_PAGE - page.len();
+                        let wrapped = scan_after::<Posted>(tx, &prefix, None, rest)?;
+                        if wrapped.len() == rest {
+                            next = wrapped.last().map(|(key, _)| key.clone());
+                        }
+                        page.extend(wrapped);
+                    }
+                }
+                Ok((page, next))
+            })
+            .await?;
+        self.store.put(cursor_key, next).await?;
+        Ok(page.into_iter().map(|(_, posted)| posted).collect())
+    }
+    async fn watch(
+        &self,
+        id: RegistrationId,
+        message: MessageRef,
+        request: RequestId,
+    ) -> Result<()> {
+        self.store
+            .put(watch_key(id, message), Posted { message, request })
+            .await
+    }
+    /// Burn the carrier request holding this bridge's copy of a burned message (PRD §8). A
+    /// request that was never authored, or is already burned, leaves nothing to burn.
+    async fn burn_carried(&self, posted: &Posted) -> Result<()> {
+        let copy = match self
+            .endpoint
+            .request_message(self.carrier, posted.request)
+            .await
+        {
+            Ok(copy) => copy,
+            Err(rtk_sdk::SdkError::Outcome(Outcome::NotFound)) => return Ok(()),
+            Err(error) => return Err(mapped(error)),
+        };
+        if matches!(
+            self.endpoint.message_facts(copy).await,
+            Err(rtk_sdk::SdkError::Outcome(
+                Outcome::TargetBurned | Outcome::NotVisible
+            ))
+        ) {
+            return Ok(());
+        }
+        // The carrier holds only this bridge's own devices: erasing its copy here, with the
+        // epoch update a sender's burn forces, removes the words everywhere they could be read.
+        self.endpoint.burn_local(copy).await.map_err(mapped)
+    }
+    /// The deletion obligation of this post is met: it leaves the burn watch.
+    async fn retire(&self, id: RegistrationId, message: MessageRef) -> Result<()> {
+        let key = watch_key(id, message);
+        self.store
+            .transaction(move |tx| {
+                tx.execute("DELETE FROM endpoint_kv WHERE key=?1", [key])
+                    .map_err(|_| Error(Outcome::Failed))?;
+                Ok(())
+            })
+            .await
+    }
+}
+
+pub(crate) fn fresh_request() -> RequestId {
+    let mut bytes = [0u8; 16];
+    rtk_crypto::rand_core::RngCore::fill_bytes(&mut rtk_crypto::OsRng, &mut bytes);
+    RequestId::from_bytes(bytes)
+}

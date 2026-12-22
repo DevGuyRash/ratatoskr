@@ -78,7 +78,13 @@ fn pending_server_ports_are_distinct_across_processes() {
         let tempdir = tempfile::tempdir().unwrap();
         let mut child = Probe(
             Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "lease_probe", "--ignored", "--nocapture"])
+                .args([
+                    "--exact",
+                    "lease_probe",
+                    "--ignored",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
                 .env("TMPDIR", tempdir.path())
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -186,7 +192,8 @@ ln -s /tmp/lease-target "/tmp/rtk-testkit-port-leases-$(id -u)"
 fn lease_probe() {
     use std::io::{Read, Write};
     let ports: Vec<_> = (0..256).map(|_| free_port().to_string()).collect();
-    println!("leased:{}", ports.join(","));
+    // Serial libtest leaves the test name on the current line.
+    println!("\nleased:{}", ports.join(","));
     std::io::stdout().flush().unwrap();
     let _ = std::io::stdin().read(&mut [0]);
 }

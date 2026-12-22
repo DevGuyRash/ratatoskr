@@ -1,0 +1,522 @@
+//! Attaching and detaching a mirror or relay-sealed bridge (PRD §17.6 "What a bridge is, by
+//! mode", §6.9 approvals, §4.3 pre-send rule, §19 authority events; spec 14 §3.9–3.10).
+//!
+//! Attaching needs the right `bridge:attach`, a space that is not locked, fresh authority and the
+//! space's own approval (§6.9): a standing-scope approval, decided in a ceremony by as many
+//! distinct named approvers as the policy requires, that names the platform, states what it keeps
+//! and bounds the attachment's reach and lifetime. It declares the plaintext recipient in the
+//! authority journal first, seals the declaration and the approvals it relied on into the space,
+//! and admits the bridge endpoint through the SDK's ordinary admission. It opts no author in.
+//! Detaching is an authority event committed before this returns.
+use crate::error::{malformed, mapped};
+use crate::platform::Milestones;
+use crate::registration::{
+    Approved, Config, Mode, Registration, RegistrationChecks, attachment_of,
+};
+use crate::store::{BridgeStore, key};
+use crate::{Error, Platform, Result};
+use rtk_labels::inventory::Placement;
+use rtk_proto::{AuthorityEvent, BridgeMode, ControlPayload, RegistrationKind};
+use rtk_types::{
+    E3Stance, Generation, OperatingParty, Outcome, PrincipalId, ProposalId, RegistrationId,
+    SpaceId, Timestamp,
+};
+use rtk_webhooks::registration::RegistrationJournal;
+use serde::{Deserialize, Serialize};
+
+/// The most messages an attachment carries under one approval unless its plan says otherwise.
+pub const DEFAULT_REACH: u64 = 100_000;
+
+/// What the attaching human asks the space to approve (PRD §17.6): the platform and mode, who
+/// operates the bridge, and the words "this platform keeps what it receives", with the standing
+/// scope's reach bound and the expiry that ends it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachPlan {
+    pub registration: RegistrationId,
+    pub space: SpaceId,
+    pub bridge: PrincipalId,
+    pub platform: Platform,
+    pub mode: BridgeMode,
+    pub operator: String,
+    pub infrastructure: String,
+    pub stance: E3Stance,
+    /// The upper bound on how many messages the attachment carries.
+    pub reach_bound: u64,
+    pub expires: Timestamp,
+    /// For relay-sealed mail, the attacher's armored OpenPGP certificate. It reaches the bridge
+    /// only in the sealed announcement, never the public declaration, and the bridge trusts it
+    /// only as far as the attacher's live mail-encryption binding names it (PRD §4.11, §17.6).
+    pub relay_certificate: Option<String>,
+}
+impl AttachPlan {
+    /// The attachment's platform configuration as the attacher declares it. The credential,
+    /// workspace and conversation are the bridge operator's local provisioning, so the
+    /// attacher's record names only what the space is told.
+    pub fn config(&self, registrant: PrincipalId, device: rtk_types::DeviceId) -> Result<Config> {
+        let party = |value: &str| -> Result<Option<OperatingParty>> {
+            if value.trim().is_empty() {
+                return Ok(None);
+            }
+            value
+                .parse()
+                .map(Some)
+                .map_err(|_| Error(Outcome::Malformed))
+        };
+        Ok(Config {
+            id: self.registration,
+            generation: Generation(1),
+            space: self.space,
+            registrant,
+            device,
+            platform: self.platform,
+            mode: match self.mode {
+                BridgeMode::Mirror => Mode::Mirror,
+                BridgeMode::RelaySealed => Mode::RelaySealed,
+                BridgeMode::Notify => return Err(Outcome::PolicyDenied.into()),
+            },
+            credential: None,
+            destination_name: self.platform.display_name().into(),
+            // The workspace is the platform's own and unknown to the attacher.
+            namespace: self.platform.name().into(),
+            target: self.bridge.to_string(),
+            // A missing operator or infrastructure makes the bridge host-operated (PRD §17.6).
+            placement: Placement::Service {
+                operator: party(&self.operator)?,
+                infrastructure: party(&self.infrastructure)?,
+            },
+            expires: self.expires,
+        })
+    }
+    /// The typed arguments the space's approvers sign for this plan: what they see rendered, and
+    /// what the approvals the attachment relies on are bound to (PRD §17.6, §6.9).
+    pub fn attachment(
+        &self,
+        registrant: PrincipalId,
+        device: rtk_types::DeviceId,
+    ) -> Result<rtk_sdk::BridgeAttachment> {
+        let declaration = Registration::declaration_of(&self.config(registrant, device)?)?;
+        attachment_of(&declaration, self.bridge, self.reach_bound)
+    }
+}
+
+/// The attacher's authority-journal half. Declaring records the attachment for its
+/// administrator in the authority journal; removal is committed to the independent journal
+/// before this returns (PRD §19). The sealed announcement follows the bridge's admission,
+/// because a member that joins later cannot read what was sealed before it joined.
+pub struct BridgeJournal<'a> {
+    pub endpoint: &'a rtk_sdk::Endpoint,
+    pub client: &'a rtk_sdk::BrokerClient,
+    pub space: SpaceId,
+    pub registration: RegistrationId,
+    removed: std::sync::Mutex<Option<rtk_proto::JournalHead>>,
+}
+impl<'a> BridgeJournal<'a> {
+    pub fn new(
+        endpoint: &'a rtk_sdk::Endpoint,
+        client: &'a rtk_sdk::BrokerClient,
+        space: SpaceId,
+        registration: RegistrationId,
+    ) -> Self {
+        Self {
+            endpoint,
+            client,
+            space,
+            registration,
+            removed: Default::default(),
+        }
+    }
+    /// The authority journal head that recorded the removal, once there is one.
+    pub fn removal(&self) -> Option<rtk_proto::JournalHead> {
+        self.removed.lock().ok().and_then(|held| *held)
+    }
+}
+impl RegistrationJournal for BridgeJournal<'_> {
+    async fn declare(&self, _declaration: &ControlPayload) -> rtk_webhooks::Result<()> {
+        use rtk_types::HasOutcome;
+        let _: rtk_broker::wire::AuthorityAck = self
+            .client
+            .request(
+                &rtk_broker::wire::BridgeDeclare {
+                    space: self.space,
+                    registration: self.registration,
+                },
+                std::time::Duration::from_secs(30),
+            )
+            .await
+            .map_err(|error| rtk_webhooks::Error::new(error.outcome(), "bridge publication"))?;
+        Ok(())
+    }
+    async fn remove(&self, event: &AuthorityEvent) -> rtk_webhooks::Result<()> {
+        use rtk_types::HasOutcome;
+        if event
+            != &(AuthorityEvent::RegistrationRemoved {
+                space: self.space,
+                registration: self.registration,
+                kind: RegistrationKind::Bridge,
+            })
+        {
+            return Err(rtk_webhooks::Error::new(
+                Outcome::PolicyDenied,
+                "bridge removal binding",
+            ));
+        }
+        let removed: rtk_broker::wire::BridgeRemoved = self
+            .client
+            .request(
+                &rtk_broker::wire::BridgeRemove {
+                    space: self.space,
+                    registration: self.registration,
+                },
+                std::time::Duration::from_secs(30),
+            )
+            .await
+            .map_err(|error| rtk_webhooks::Error::new(error.outcome(), "bridge removal journal"))?;
+        if let Ok(mut held) = self.removed.lock() {
+            *held = Some(removed.head);
+        }
+        Ok(())
+    }
+}
+
+/// The guards of an attachment, decided now from the endpoint's own facts, so a stale answer
+/// from an earlier call cannot attach (PRD §5.1: stale authority may not attach a bridge).
+async fn guards(
+    endpoint: &rtk_sdk::Endpoint,
+    plan: &AttachPlan,
+    kt: Option<&rtk_sdk::KtSource>,
+) -> Result<(Config, RegistrationChecks)> {
+    // The stance is the platform's declared E3 class, not a choice (PRD §17.6).
+    if plan.stance != plan.platform.outbound_kind().default_stance() {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    if plan.mode == BridgeMode::RelaySealed
+        && !crate::registration::relay_sealed_built(plan.platform)
+    {
+        return Err(Outcome::CapabilityAbsent.into());
+    }
+    // Relay-sealed mail goes to the attacher's own bound key: the certificate must be the one
+    // the attacher's live mail-encryption binding names, now (PRD §4.11, §17.6).
+    #[cfg(feature = "openpgp")]
+    if plan.mode == BridgeMode::RelaySealed {
+        let certificate = plan
+            .relay_certificate
+            .as_deref()
+            .ok_or(Error(Outcome::Malformed))?;
+        let me = endpoint
+            .identity()
+            .await
+            .map_err(mapped)?
+            .certificate
+            .statement
+            .principal;
+        let binding = endpoint
+            .mail_encryption_binding(me, kt)
+            .await
+            .map_err(mapped)?;
+        crate::email::BoundEncryptionKey::from_binding(certificate, &binding, endpoint.now())?;
+    }
+    let identity = endpoint.identity().await.map_err(mapped)?;
+    let me = identity.certificate.statement.principal;
+    let info = endpoint.space_info(plan.space).await.map_err(mapped)?;
+    let rights = endpoint
+        .authority_view(plan.space, me)
+        .await
+        .map_err(mapped)?
+        .rights;
+    let holds = rights.iter().any(|right| right.as_str() == "bridge:attach");
+    let config = plan.config(me, endpoint.device())?;
+    let locked = !matches!(info.kind, rtk_sdk::SpaceKind::Group);
+    let checks = RegistrationChecks {
+        caller: me,
+        authority: endpoint
+            .require_fresh_authority()
+            .await
+            .map_err(|error| rtk_types::HasOutcome::outcome(&error)),
+        // `bridge:attach` does not exist in a direct, solo or bridged-pair space.
+        space_policy: if holds && !locked {
+            Ok(())
+        } else {
+            Err(Outcome::PolicyDenied)
+        },
+        // The space's approval is judged at the commit point, in `begin`.
+        approval: Ok(()),
+        approved_text: Some(config.approval_text()),
+        locked,
+        private_repository: false,
+    };
+    checks.authority.clone().map_err(Error)?;
+    checks.space_policy.clone().map_err(Error)?;
+    Ok((config, checks))
+}
+
+/// Whether `plan` could be attached now. It changes nothing, so a ceremony is not offered for an
+/// attachment the guards would refuse. `kt` is where a fresh key-transparency lookup is read
+/// when the one held cannot decide a relay-sealed attachment (§4.11).
+pub async fn check(
+    endpoint: &rtk_sdk::Endpoint,
+    plan: &AttachPlan,
+    kt: Option<&rtk_sdk::KtSource>,
+) -> Result<()> {
+    guards(endpoint, plan, kt).await.map(drop)
+}
+
+/// The space's approval of `plan` as the commit point judges it now, without consuming it: the
+/// typed arguments approvers sign, and the approvals that count. Fails with the typed refusal §6.9
+/// gives (`ceremony-required`, `separation-required`, `policy-denied`).
+pub async fn approval(
+    endpoint: &rtk_sdk::Endpoint,
+    plan: &AttachPlan,
+) -> Result<(rtk_sdk::BridgeAttachment, rtk_sdk::StandingApproval)> {
+    let identity = endpoint.identity().await.map_err(mapped)?;
+    let attachment =
+        plan.attachment(identity.certificate.statement.principal, endpoint.device())?;
+    let standing = endpoint
+        .bridge_approval(plan.space, &attachment)
+        .await
+        .map_err(mapped)?;
+    Ok((attachment, standing))
+}
+
+/// Remember the plan an approval was asked for, under the proposal that asks the approver, until
+/// the attachment is made. Nothing about the approval itself is kept here.
+pub async fn keep(store: &BridgeStore, proposal: ProposalId, plan: &AttachPlan) -> Result<()> {
+    store
+        .put(key("attach-plan", &proposal)?, plan.clone())
+        .await
+}
+
+/// The plan an approval was asked for under `proposal`.
+pub async fn kept(store: &BridgeStore, proposal: ProposalId) -> Result<Option<AttachPlan>> {
+    store.get(key("attach-plan", &proposal)?).await
+}
+
+/// The attachment is made, or abandoned: the plan is not asked about again.
+pub async fn forget(store: &BridgeStore, proposal: ProposalId) -> Result<()> {
+    store.delete(key("attach-plan", &proposal)?).await
+}
+
+/// The first step of an attachment: the guards are decided, the space's approval is judged at the
+/// commit point, and the attachment is recorded in the authority journal. The bridge is not yet a
+/// member and nothing crosses. The approvals are consumed once the attachment is recorded, and a
+/// retry of the same attachment finds them consumed by it.
+pub async fn begin(
+    endpoint: &rtk_sdk::Endpoint,
+    client: &rtk_sdk::BrokerClient,
+    store: BridgeStore,
+    milestones: &Milestones,
+    plan: &AttachPlan,
+    kt: Option<&rtk_sdk::KtSource>,
+    now: Timestamp,
+) -> Result<Registration> {
+    let (config, mut checks) = guards(endpoint, plan, kt).await?;
+    let (attachment, standing) = approval(endpoint, plan).await?;
+    checks.approval = Ok(());
+    // What the announcement will carry is kept before anything is declared, so an attachment that
+    // is recorded can always be announced.
+    store
+        .put(
+            key("attach-approved", &plan.registration)?,
+            Approved {
+                reach_bound: plan.reach_bound,
+                approval: standing.clone(),
+                relay_certificate: plan.relay_certificate.clone(),
+            },
+        )
+        .await?;
+    let registration = match Registration::open(store.clone(), plan.registration).await {
+        // A retry of an attachment that was recorded but whose approvals were not yet consumed.
+        Ok(held) if held.config() == &config => held,
+        Ok(_) => return Err(Outcome::CasConflict.into()),
+        Err(Error(Outcome::NotFound)) => {
+            Registration::attach(
+                config,
+                plan.bridge,
+                checks,
+                milestones,
+                store,
+                &BridgeJournal::new(endpoint, client, plan.space, plan.registration),
+                now,
+            )
+            .await?
+        }
+        Err(error) => return Err(error),
+    };
+    endpoint
+        .consume_bridge_approval(plan.space, &attachment, &standing)
+        .await
+        .map_err(mapped)?;
+    Ok(registration)
+}
+
+/// Invite the bridge endpoint and leave the invitation for it at the broker. The bridge
+/// answers with a signed offer of its own consent; nothing is admitted by this call.
+pub async fn invite(
+    endpoint: &rtk_sdk::Endpoint,
+    client: &rtk_sdk::BrokerClient,
+    registration: &Registration,
+) -> Result<()> {
+    let config = registration.config();
+    let bridge = registration
+        .bridge()
+        .await?
+        .ok_or(Error(Outcome::NotFound))?;
+    let invitation = endpoint
+        .invite(config.space, bridge)
+        .await
+        .map_err(mapped)?;
+    let _: rtk_broker::wire::Accepted = client
+        .request(
+            &rtk_broker::wire::BridgeHandoffSubmit {
+                space: config.space,
+                registration: config.id,
+                invitation: Some(rtk_codec::to_vec(&invitation).map_err(malformed)?),
+                offer: None,
+                welcome: None,
+                recipient: Some(bridge),
+            },
+            WAIT,
+        )
+        .await
+        .map_err(mapped)?;
+    Ok(())
+}
+
+/// Admit every bridge that has answered an invitation of this endpoint in `space`, through the
+/// SDK's ordinary admission and sequenced membership commit (PRD §17.6, §4.3). The broker
+/// routes each Welcome to the bridge's device. Returns the registrations admitted.
+pub async fn admit_offers(
+    endpoint: &rtk_sdk::Endpoint,
+    client: &rtk_sdk::BrokerClient,
+    store: &BridgeStore,
+    space: SpaceId,
+) -> Result<Vec<RegistrationId>> {
+    let handoffs: rtk_broker::wire::BridgeHandoffs = client
+        .request(&rtk_broker::wire::BridgeHandoffRead { space }, WAIT)
+        .await
+        .map_err(mapped)?;
+    let mut admitted = Vec::new();
+    for (registration, bytes) in handoffs.offers {
+        // Only an attachment this endpoint made, and that is still live, admits anyone.
+        let Ok(held) = Registration::open(store.clone(), registration).await else {
+            continue;
+        };
+        if held.config().space != space || held.admitted().await? {
+            continue;
+        }
+        // One refused or undecodable offer never blocks the offers after it; only a fault
+        // that may clear (the journal or broker unavailable) stops the pass.
+        let welcome = match admit_offer(endpoint, client, &held, &bytes).await {
+            Ok(Some(welcome)) => welcome,
+            Ok(None) => continue,
+            Err(error) if !crate::bridge::transient(&error.0) => {
+                tracing::debug!(outcome = %error.0, "bridge offer refused");
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let _: rtk_broker::wire::Accepted = client
+            .request(
+                &rtk_broker::wire::BridgeHandoffSubmit {
+                    space,
+                    registration,
+                    invitation: None,
+                    offer: None,
+                    welcome: Some(rtk_codec::to_vec(&welcome).map_err(malformed)?),
+                    recipient: None,
+                },
+                WAIT,
+            )
+            .await
+            .map_err(mapped)?;
+        held.mark_admitted().await?;
+        admitted.push(registration);
+    }
+    Ok(admitted)
+}
+
+/// Admit the bridge whose join offer `bytes` answers `held`: its Welcome, or `None` when the
+/// offer is from someone else.
+async fn admit_offer(
+    endpoint: &rtk_sdk::Endpoint,
+    client: &rtk_sdk::BrokerClient,
+    held: &Registration,
+    bytes: &[u8],
+) -> Result<Option<rtk_sdk::Welcome>> {
+    held.admit(endpoint.now()).await?;
+    let offer: rtk_sdk::JoinOffer = rtk_codec::from_slice(bytes).map_err(malformed)?;
+    let bridge = held.bridge().await?.ok_or(Error(Outcome::NotFound))?;
+    if offer.invitation.statement.invitee != bridge {
+        return Ok(None);
+    }
+    admit(endpoint, client, offer).await.map(Some)
+}
+
+/// Seal the attachment's announcement into the space, once the bridge is a member that can
+/// read it. The bridge adopts the attachment from this message and nothing else.
+pub async fn publish(
+    endpoint: &rtk_sdk::Endpoint,
+    client: &rtk_sdk::BrokerClient,
+    registration: &Registration,
+) -> Result<()> {
+    let config = registration.config();
+    let bridge = registration
+        .bridge()
+        .await?
+        .ok_or(Error(Outcome::NotFound))?;
+    let info = endpoint.space_info(config.space).await.map_err(mapped)?;
+    let outbox = endpoint
+        .send(rtk_sdk::Compose::new(
+            config.space,
+            info.main_thread,
+            rtk_proto::Payload::Control(registration.attachment(
+                bridge,
+                Some(registration.approved().await?.ok_or(
+                    // Nothing was approved for this attachment, so there is nothing to announce.
+                    Error(Outcome::CeremonyRequired),
+                )?),
+            )?),
+        ))
+        .await
+        .map_err(mapped)?;
+    client.wait_accepted(outbox, WAIT).await.map_err(mapped)?;
+    Ok(())
+}
+
+/// Detach: journal-first. Once this returns the authority journal records the removal; the
+/// bridge endpoint observes it before its next post, and queued work never reaches the platform.
+pub async fn detach(
+    endpoint: &rtk_sdk::Endpoint,
+    client: &rtk_sdk::BrokerClient,
+    registration: &Registration,
+) -> Result<rtk_proto::JournalHead> {
+    let journal = BridgeJournal::new(
+        endpoint,
+        client,
+        registration.config().space,
+        registration.config().id,
+    );
+    registration.remove(&journal).await?;
+    journal.removal().ok_or(Error(Outcome::JournalUnavailable))
+}
+
+/// Admit the bridge endpoint through the SDK's ordinary admission and sequenced membership
+/// commit (PRD §17.6, §4.3). `offer` is the bridge's signed consent to this exact invitation;
+/// the returned welcome is for the bridge to accept.
+pub async fn admit(
+    endpoint: &rtk_sdk::Endpoint,
+    client: &rtk_sdk::BrokerClient,
+    offer: rtk_sdk::JoinOffer,
+) -> Result<rtk_sdk::Welcome> {
+    let pending = endpoint.admit(offer).await.map_err(mapped)?;
+    endpoint
+        .bind_native_admission(pending)
+        .await
+        .map_err(mapped)?;
+    endpoint
+        .commit_native_change(client, pending.commit)
+        .await
+        .map_err(mapped)?;
+    endpoint.welcome(pending).await.map_err(mapped)
+}
+
+const WAIT: std::time::Duration = std::time::Duration::from_secs(30);

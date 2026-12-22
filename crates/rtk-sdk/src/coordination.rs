@@ -85,7 +85,7 @@ fn claimed(
             request_id: id,
             holder: claim.device,
             claim_generation: claim.generation,
-            lease_expires_at: claim.at.saturating_add(crate::CLAIM_LEASE),
+            lease_expires_at: claim.expires(),
         }),
         BTreeSet::new(),
         BTreeSet::new(),

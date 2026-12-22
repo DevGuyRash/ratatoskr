@@ -341,6 +341,11 @@ impl Bundle {
         &self.items
     }
 
+    /// Consume a verified bundle without duplicating its ciphertext in memory.
+    pub fn into_items(self) -> Vec<BundleItem> {
+        self.items
+    }
+
     /// The bundle file. Refused when it would exceed 256 MiB.
     pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
         let wire = BundleWire {

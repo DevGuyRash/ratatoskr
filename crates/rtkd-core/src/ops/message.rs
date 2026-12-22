@@ -2,24 +2,11 @@ use super::*;
 use rtk_proto::{Payload, TextPayload};
 use rtk_sdk::{Compose, HistoryEntry, SealedBodyView};
 
-pub async fn dispatch(
+pub(super) async fn dispatch(
     operation: OperationId,
     request: Request,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
-    if request.operation() != operation {
-        return Err(Error::malformed("message operation mismatch"));
-    }
-    if matches!(
-        operation,
-        OperationId::NoticePost
-            | OperationId::NoticeList
-            | OperationId::SubscriptionRequest
-            | OperationId::ReputationInspect
-            | OperationId::ReputationRespond
-    ) {
-        return super::notification::dispatch(operation, request, context).await;
-    }
     let endpoint = context.endpoint()?;
     match (operation, request) {
         (OperationId::MessageSend, Request::MessageSend(input)) => {
@@ -55,26 +42,16 @@ pub async fn dispatch(
                 let blobs = endpoint.sequencer().await?;
                 for attachment in input.attachments {
                     let prepared = match attachment.source {
-                        rtk_api::dto::AttachmentSource::Inline { data } => {
+                        source @ (rtk_api::dto::AttachmentSource::Inline { .. }
+                        | rtk_api::dto::AttachmentSource::Staged { .. }) => {
+                            let reader =
+                                super::transfer::reader(&context, source, MAX_ATTACHMENT_BYTES)
+                                    .await?;
                             endpoint
                                 .endpoint()
                                 .prepare_attachment(
                                     input.space,
-                                    std::io::Cursor::new(zeroize::Zeroizing::new(data)),
-                                    attachment.name,
-                                    attachment.media_type,
-                                    MAX_ATTACHMENT_BYTES,
-                                    blobs.as_ref(),
-                                )
-                                .await
-                        }
-                        rtk_api::dto::AttachmentSource::Staged { upload } => {
-                            let file = super::transfer::staged(&context, upload).await?;
-                            endpoint
-                                .endpoint()
-                                .prepare_attachment(
-                                    input.space,
-                                    file,
+                                    reader,
                                     attachment.name,
                                     attachment.media_type,
                                     MAX_ATTACHMENT_BYTES,
@@ -83,16 +60,6 @@ pub async fn dispatch(
                                 .await
                         }
                         rtk_api::dto::AttachmentSource::Stored { message, index } => {
-                            if message.space != input.space {
-                                // Content from another space leaves it only as a managed
-                                // derivative with its own consent and disclosure (§6.6).
-                                return Err(Error::refused(
-                                    Outcome::PolicyDenied,
-                                    "copy another space's attachment with message.cross-post",
-                                ));
-                            }
-                            // The copy inherits its source's burn and retention classes.
-                            compose.derived_from.insert(message);
                             endpoint
                                 .endpoint()
                                 .copy_stored_attachment(
@@ -123,14 +90,42 @@ pub async fn dispatch(
                 triggers: rtk_types::BurnClass::new(triggers),
                 hide_until_floor: false,
             });
-            queued(
-                operation,
-                endpoint
-                    .endpoint()
-                    .send_idempotent(compose, input.idempotency_key, intent)
-                    .await,
-                &context,
-            )
+            let queued_send = endpoint
+                .endpoint()
+                .send_idempotent(compose, input.idempotency_key, intent)
+                .await;
+            // A one-command client shuts its daemon down as soon as we reply. Let the
+            // resumed local sequencer acknowledge the message while it is still running.
+            if context.embedded_broker
+                && let Ok(id) = &queued_send
+                && let Ok(client) = endpoint.sequencer().await
+            {
+                match client
+                    .wait_accepted(*id, std::time::Duration::from_secs(10))
+                    .await
+                {
+                    Ok(_) if input.wake == rtk_types::WakeLevel::None => {
+                        let message = endpoint.endpoint().sent_ref(*id).await.map_err(domain)?;
+                        context
+                            .changes
+                            .send_modify(|value| *value = value.wrapping_add(1));
+                        return crate::api::completed(
+                            operation,
+                            rtk_api::dto::SendResult {
+                                message,
+                                requested: input.wake,
+                                granted: input.wake,
+                                wake_outcome: None,
+                            },
+                        );
+                    }
+                    Err(error) if error.outcome() != Outcome::DurablyQueued => {
+                        return Err(domain(error));
+                    }
+                    _ => {}
+                }
+            }
+            queued(operation, queued_send, &context)
         }
         (OperationId::MessageRead, Request::MessageRead(input)) => {
             crate::api::completed(operation, read(&endpoint, input.message).await?)
@@ -285,7 +280,7 @@ pub async fn dispatch(
 /// The most attachments one message carries.
 const MAX_ATTACHMENTS: usize = 64;
 /// The largest attachment a local API send encrypts.
-const MAX_ATTACHMENT_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_ATTACHMENT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Journal and deliver a franked report only to its declared moderator.
 async fn report_endpoint(

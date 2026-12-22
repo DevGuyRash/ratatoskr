@@ -240,6 +240,24 @@ impl Group {
         )?;
         Ok(handle)
     }
+    /// Routing hint for a single Add (§4.3). Reads only the public KeyPackage reference.
+    /// The caller must still authenticate the consent and Welcome through [Self::join].
+    pub fn welcome_recipient(bytes: &[u8]) -> Result<KeyPackageRef, Error> {
+        let MlsMessageBodyIn::Welcome(welcome) = decode_message(bytes)?.extract() else {
+            return Err(Error::Malformed);
+        };
+        let [recipient] = welcome.secrets() else {
+            return Err(Error::Malformed);
+        };
+        Ok(KeyPackageRef(
+            recipient
+                .new_member()
+                .as_slice()
+                .try_into()
+                .map_err(|_| Error::Malformed)?,
+        ))
+    }
+
     /// Run the invitee's fresh manifest decision before parsing/decrypting the Welcome or
     /// consuming its KeyPackage. A refusal means discard the Welcome and request a Remove.
     pub fn join<K: MlsKv>(

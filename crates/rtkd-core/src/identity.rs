@@ -412,8 +412,9 @@ pub(crate) async fn confirm(
     }
 }
 
-fn result(runtime: &EndpointRuntime) -> EnrollmentResult {
+pub(crate) fn result(runtime: &EndpointRuntime) -> EnrollmentResult {
     EnrollmentResult {
+        pending_device_code: None,
         proposal: None,
         device: runtime.device(),
         credential: None,
@@ -541,6 +542,17 @@ pub(crate) async fn enroll_link(
     let endpoint = runtime.endpoint();
     let operation = OperationId::Enroll;
     match link {
+        EnrollLink::DeviceCode | EnrollLink::PollDeviceCode { .. } => {
+            let ticket = match link {
+                EnrollLink::PollDeviceCode { ticket } => Some(ticket),
+                _ => None,
+            };
+            let mut reply = result(runtime);
+            match crate::roles::enrollment::enroll(runtime, ticket, &mut reply).await {
+                Ok(()) => completed(operation, reply),
+                Err(failure) => crate::roles::enrollment::reported(failure),
+            }
+        }
         EnrollLink::Invite => {
             let invitation = endpoint.link_invitation().await.map_err(domain)?;
             completed(

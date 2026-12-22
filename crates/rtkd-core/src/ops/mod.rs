@@ -1,14 +1,6 @@
-//! Operation dispatch for the local API.
-//!
-//! Each operation family has one module. The router is deliberately boring: it only selects a
-//! family and never makes a domain decision. A family maps its DTO to the SDK (when its slice is
-//! implemented), converts SDK outcomes through the shared daemon error boundary, and otherwise
-//! returns the exact `target-unavailable` seam named in the implementation report. Streaming
-//! operations reuse the API server's change feed; a family performs one authorized read per SSE
-//! wake and never owns an unbounded producer task. Ceremony operations are routed by the same
-//! family module, where proposal creation and confirmation remain separate typed steps.
-//! Join polling assembles the SDK's durable §13.9 exchange with the current §17.5 broker session.
-#![cfg(unix)]
+//! Local API dispatch (§17.5). Validate the operation before applying caller policy or
+//! routing to a domain handler. Streaming reads reuse the API server's change feed.
+#![cfg(any(unix, windows))]
 
 use crate::api::ApiCaller;
 use crate::{Error, Result, config::ConfigStore, endpoint::EndpointRuntime};
@@ -19,11 +11,12 @@ use serde_json::Value;
 use std::{path::PathBuf, sync::Arc};
 use tokio::sync::watch;
 
-pub mod call;
+pub(crate) mod bridge;
 pub mod config;
 pub mod daemon;
 pub mod device;
 pub mod diagnostics;
+pub mod extension;
 pub mod gateway;
 pub mod governance;
 pub mod handle;
@@ -33,7 +26,9 @@ mod labels;
 pub mod link;
 pub mod message;
 pub mod notification;
-mod notify;
+pub(crate) mod notify;
+#[cfg(all(feature = "opaque", feature = "notify"))]
+pub(crate) use notify::saved_preferences;
 mod reminder;
 pub mod request;
 pub mod secret;
@@ -41,6 +36,7 @@ pub mod space;
 pub mod thread;
 pub mod transfer;
 pub mod up;
+mod webhook;
 
 /// Shared state made available to every family module.
 #[derive(Clone)]
@@ -93,8 +89,11 @@ impl DispatchContext {
     }
     pub fn endpoint(&self) -> Result<Arc<EndpointRuntime>> {
         self.lifecycle.require_endpoint()?;
-        for (_, peer) in &self.peers {
-            peer.check()?;
+        // The optional authority and enrollment broker do not gate local endpoint operations.
+        for (role, peer) in &self.peers {
+            if !matches!(role, ProcessRole::Authority | ProcessRole::Broker) {
+                peer.check()?;
+            }
         }
         self.endpoint
             .clone()
@@ -128,6 +127,9 @@ pub async fn dispatch_with_caller(
     request: Request,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
+    if request.operation() != operation {
+        return Err(Error::malformed("operation mismatch"));
+    }
     if let Some(caller) = caller
         && !context.tokens.is_active(caller.token)
     {
@@ -162,6 +164,8 @@ pub async fn dispatch_with_caller(
                 | OperationId::GatewayStop
                 | OperationId::DelegateCreate
                 | OperationId::DelegateRevoke
+                | OperationId::SecretBackup
+                | OperationId::SecretRestore
         ) && !matches!(&request, Request::BudgetApply(input) if matches!(input.command.decode(), Ok(rtk_delivery::BudgetCommand::SelfReport { .. })))
             && context.agents.is_managed().await
             && !context.agents.is_owner(caller.token).await
@@ -316,6 +320,9 @@ pub async fn dispatch_with_caller(
     }
     let joins = context.clone();
     let result = match operation {
+        ExtAuthorize | ExtInstall | ExtGrant | ExtInvoke | ExtSwap => {
+            extension::dispatch(operation, request, context).await
+        }
         SpaceInventory | SpaceLabelsSet | EgressPrepareJoin | EgressPublish | EgressRefresh
         | EgressAcknowledge | AdmissionReattest | DisclosureDetail => {
             labels::dispatch(operation, request, context).await
@@ -349,12 +356,14 @@ pub async fn dispatch_with_caller(
         ThreadCreate | ThreadList | ThreadFollow | ThreadUnfollow => {
             thread::dispatch(operation, request, context).await
         }
-        ReminderSet | ReminderList => reminder::dispatch(operation, request, context).await,
         MessageSend | MessageRead | MessageEdit | MessageCrossPost | MessageSearch
-        | AttachmentRead | Inbox | InboxWatch | Ack | ReactionSend | ProgressSend | NoticePost
-        | NoticeList | IntroductionSend | Report | Burn | Checkpoint | ApprovalRevoke
-        | SubscriptionRequest | ReputationInspect | ReputationRespond => {
+        | AttachmentRead | Inbox | InboxWatch | Ack | ReactionSend | ProgressSend
+        | IntroductionSend | Report | Burn | Checkpoint | ApprovalRevoke => {
             Box::pin(message::dispatch(operation, request, context)).await
+        }
+        ReminderSet | ReminderList => reminder::dispatch(operation, request, context).await,
+        NoticePost | NoticeList | SubscriptionRequest | ReputationInspect | ReputationRespond => {
+            notification::dispatch(operation, request, context).await
         }
         BudgetApply
         | BudgetGet
@@ -390,10 +399,9 @@ pub async fn dispatch_with_caller(
         | Result
         | Accept
         | Reconcile => request::dispatch(operation, request, context).await,
-        SecretPut | SecretList | SecretGet | SecretUse | SecretRelay | SecretReserve
-        | SecretPolicy | SecretRevoke | SecretReveal | Run => {
-            secret::dispatch(operation, request, context).await
-        }
+        SecretPut | SecretList | SecretGet | SecretUse | SecretRelay | SecretForward
+        | SecretReserve | SecretPolicy | SecretRevoke | SecretReveal | SecretBackup
+        | SecretRestore | Run => secret::dispatch(operation, request, context).await,
         RoleList
         | RoleGet
         | RoleCreate
@@ -425,24 +433,29 @@ pub async fn dispatch_with_caller(
         LinkCreate | LinkGet | LinkList | LinkOpen | LinkRedeem | LinkPost | LinkRevoke | Paste
         | Locate | LocatorResolve => link::dispatch(operation, request, context).await,
         GatewayStart | GatewayStatus | GatewayStop | DelegateCreate | DelegateRevoke => {
-            gateway::dispatch(operation, request, context).await
+            gateway::dispatch(request, context).await
         }
         WebhookRegister | WebhookGet | WebhookList | WebhookRemove | WebhookVerify
         | WebhookRotate | WebhookRedrive | BridgeAttach | BridgeDetach | BridgeList
-        | BridgeLink | BridgeConfirm | NotifyAdd | NotifyRemove | NotifyList | DirectorySearch => {
+        | BridgeLink | BridgeConfirm | DirectorySearch => {
             integration::dispatch(operation, request, context).await
         }
+        NotifyAdd | NotifyRemove | NotifyList => {
+            notify::dispatch(operation, request, context).await
+        }
+        // Production media still awaits the independent §22.4 review.
         CallStart | CallJoin | CallLeave | CallEnd | CallMute | CallRecord
-        | CallSetSpeakingMode => call::dispatch(operation, request, context).await,
+        | CallSetSpeakingMode => crate::api::reported(
+            operation,
+            Outcome::CapabilityAbsent,
+            None,
+            Some("unproven in this build"),
+        ),
         BlobWrite | BlobRead | BlobRemove | BundleExport | BundleImport => {
             transfer::dispatch(operation, request, context).await
         }
-        StateRead | StateWrite | StateHistory | StateWatch => {
-            diagnostics::dispatch(operation, request, context).await
-        }
-        Evidence | Explain | Preflight | Rehearse | Pair => {
-            diagnostics::dispatch(operation, request, context).await
-        }
+        StateRead | StateWrite | StateHistory | StateWatch | Evidence | Explain | Preflight
+        | Rehearse | Pair => diagnostics::dispatch(operation, request, context).await,
     };
     joins.resume_joins().await;
     result
@@ -452,7 +465,7 @@ fn referenced_spaces(value: &Value, spaces: &mut std::collections::BTreeSet<rtk_
     match value {
         Value::Object(fields) => {
             for (name, value) in fields {
-                if matches!(name.as_str(), "space" | "space_id")
+                if matches!(name.as_str(), "space" | "space_id" | "from_bridged")
                     && let Ok(space) = serde_json::from_value::<rtk_types::SpaceId>(value.clone())
                 {
                     spaces.insert(space);
@@ -478,6 +491,6 @@ pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
         discoverability: info.discoverability,
         label: info.label,
         policy_generation: info.policy_generation,
-        required_capabilities: Vec::new(),
+        required_capabilities: info.required_capabilities.clone(),
     }
 }

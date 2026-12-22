@@ -1,0 +1,12 @@
+{
+  "name": "ratatoskr",
+  "version": "0.1.0",
+  "description": "Read your Ratatoskr inbox, send messages and acknowledge deliveries through a local encrypted endpoint.",
+  "author": {
+    "name": "Ratatoskr contributors"
+  },
+  "repository": "https://github.com/DevGuyRash/ratatoskr",
+  "license": "Apache-2.0 OR MIT",
+  "mcpServers": "./mcp.json",
+  "icon": "./assets/icon.png"
+}

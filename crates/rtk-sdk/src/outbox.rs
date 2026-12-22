@@ -284,6 +284,9 @@ pub(crate) fn load(tx: &Tx<'_>, id: OutboxId) -> Result<Option<OutboxEntry>> {
 
 pub(crate) fn store(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<()> {
     let key = entry_key(entry.space, entry.order);
+    if !matches!(entry.state, EntryState::Prepared { .. }) {
+        tx.delete(STALE, &entry.id.0)?;
+    }
     tx.put(kind::OUTBOX, &key, entry)?;
     tx.put(kind::OUTBOX_ID, &entry.id.0, &key)?;
     // Open entries are indexed, so sending never reads the accepted history.
@@ -593,9 +596,7 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<OutboxId>
         wake_requested: compose.wake,
         wake_targets: compose.wake_targets,
         budget_claim: compose.budget_claim,
-        burn_class: compose
-            .burn
-            .unwrap_or_else(|| record.policy.default_burn.clone()),
+        burn_class,
         effect_class,
         capability_ref: delegated_capability.or(capability),
     };
@@ -1043,46 +1044,101 @@ fn encrypt(
     with_mls(ctx, |p, v| Ok(group.encrypt(p, signer, header, padded, v)?))
 }
 
-/// Re-encrypt a prepared entry under the current epoch, keeping its header (after
-/// `epoch-stale`).
-pub(crate) fn reseal(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<()> {
-    if ctx.tx.exists(kind::OUTBOX_REDACTED, &id.0)? {
-        return Err(Outcome::TargetBurned.into());
+/// A definite epoch refusal invalidates only the ciphertext. A second commit
+/// can arrive during retry backoff (§10.1), so seal again at transmission or
+/// bundle export. Keep the signed header, chain link and idempotency key.
+pub(crate) const STALE: &str = "outbox-stale-epoch";
+
+pub(crate) fn mark_stale(ctx: &mut Ctx<'_>, mut entry: OutboxEntry) -> Result<bool> {
+    ctx.tx.put(STALE, &entry.id.0, &())?;
+    if let Some(outcome) = burn_refusal(ctx.tx, &entry)? {
+        unlink_refused(ctx, &entry)?;
+        entry.state = EntryState::Failed(outcome);
+        store(ctx.tx, &entry)?;
+        return Ok(true);
     }
-    let mut entry = load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
-    let EntryState::Prepared {
-        header, generation, ..
-    } = entry.state.clone()
-    else {
-        return Ok(());
-    };
-    if matches!(entry.kind, EntryKind::Commit(_)) {
-        return Ok(());
+    Ok(false)
+}
+
+fn burn_refusal(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<Option<Outcome>> {
+    if tx.exists("derived-burn-pending", &entry.id.0)? {
+        tx.delete("derived-burn-pending", &entry.id.0)?;
+        return Ok(Some(Outcome::TargetBurned));
     }
-    if held_by_pre_send(ctx, &entry)? {
+    if tx.exists(kind::OUTBOX_REDACTED, &entry.id.0)? && tx.exists(STALE, &entry.id.0)? {
+        return Ok(Some(Outcome::BurnedBeforeDelivery));
+    }
+    Ok(None)
+}
+
+/// Both transports stop at a held or unlinked send. The suffix may need
+/// new chain links before a later pass can send it.
+pub(crate) fn for_release(
+    ctx: &mut Ctx<'_>,
+    mut entry: OutboxEntry,
+) -> Result<Option<SendMessage>> {
+    let mut refusal = burn_refusal(ctx.tx, &entry)?;
+    if refusal.is_none() && held_by_pre_send(ctx, &entry)? {
         match entry_gate(ctx, &entry)? {
             SendGate::Open => {}
-            SendGate::Paused(id) => return Err(SdkError::CeremonyRequired(id)),
-            SendGate::Refused => return Err(Outcome::PolicyDenied.into()),
+            SendGate::Paused(_) => return Ok(None),
+            SendGate::Refused => refusal = Some(Outcome::PolicyDenied),
         }
     }
-    let record = space::load(ctx.tx, entry.space)?;
-    let plaintext = pending_body(ctx.tx, &entry)?;
-    let body = crate::store::stored_body(&plaintext)?;
-    let (_, mut padded) = body.to_plaintext(&record.policy.buckets)?;
-    let signed_len = usize::try_from(header.statement.size_bucket.0)
-        .map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
-    if padded.len() > signed_len {
-        return Err(Outcome::HeaderMismatch.into());
+    if let Some(outcome) = refusal {
+        unlink_refused(ctx, &entry)?;
+        entry.state = EntryState::Failed(outcome);
+        store(ctx.tx, &entry)?;
+        return Ok(None);
     }
-    padded.resize(signed_len, 0);
-    let mls = encrypt(ctx, entry.space, &header, &padded)?;
-    entry.state = EntryState::Prepared {
+    if ctx.tx.exists(STALE, &entry.id.0)? {
+        refresh_stale(ctx, &mut entry)?;
+    }
+    let EntryState::Prepared {
         header,
         mls,
         generation,
+    } = entry.state
+    else {
+        return Ok(None);
     };
-    store(ctx.tx, &entry)
+    Ok(Some(SendMessage {
+        header,
+        mls,
+        device_generation: generation,
+    }))
+}
+
+fn refresh_stale(ctx: &mut Ctx<'_>, entry: &mut OutboxEntry) -> Result<()> {
+    let EntryState::Prepared { mls, .. } = &entry.state else {
+        return Ok(());
+    };
+    let epoch = with_mls(ctx, |p, v| {
+        Ok(Group::from_space(entry.space).info(p, v)?.epoch)
+    })?;
+    if rtk_mls::Envelope::decode(mls)?.epoch == epoch {
+        return Ok(());
+    }
+    let record = space::load(ctx.tx, entry.space)?;
+    let plaintext = pending_body(ctx.tx, entry)?;
+    let body = crate::store::stored_body(&plaintext)?;
+    let (_, mut padded) = body.to_plaintext(&record.policy.buckets)?;
+    if let EntryState::Prepared {
+        header,
+        mls,
+        generation,
+    } = &mut entry.state
+    {
+        let signed_len = usize::try_from(header.statement.size_bucket.0)
+            .map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
+        if padded.len() > signed_len {
+            return Err(Outcome::HeaderMismatch.into());
+        }
+        padded.resize(signed_len, 0);
+        *mls = encrypt(ctx, entry.space, header, &padded)?;
+        *generation = ctx.next_generation()?;
+    }
+    store(ctx.tx, entry)
 }
 
 /// After a burn, commit a self-update so the epoch whose keys sealed the burned message ends
@@ -1258,50 +1314,18 @@ pub(crate) fn sendable(
         {
             continue;
         }
+        // A screened drop-box deposit waits for the broker's receipt (§13.5).
         if let Some(entry) = &next
-            && ctx.tx.exists("derived-burn-pending", &entry.id.0)?
+            && crate::links::holds_deposit(ctx, entry.id)?
         {
-            unlink_refused(ctx, entry)?;
-            let mut burned = entry.clone();
-            burned.state = EntryState::Failed(Outcome::TargetBurned);
-            store(ctx.tx, &burned)?;
-            ctx.tx.delete("derived-burn-pending", &entry.id.0)?;
             continue;
         }
-        if let Some(entry) = &next
-            && held_by_pre_send(ctx, entry)?
-        {
-            match entry_gate(ctx, entry)? {
-                SendGate::Open => {}
-                SendGate::Paused(_) => continue,
-                SendGate::Refused => {
-                    unlink_refused(ctx, entry)?;
-                    let mut refused = entry.clone();
-                    refused.state = EntryState::Failed(Outcome::PolicyDenied);
-                    store(ctx.tx, &refused)?;
-                    continue;
-                }
-            }
-        }
-        if let Some(OutboxEntry {
-            id,
-            state:
-                EntryState::Prepared {
-                    header,
-                    mls,
-                    generation,
-                },
-            ..
-        }) = next
-        {
-            out.push((
-                id,
-                SendMessage {
-                    header,
-                    mls,
-                    device_generation: generation,
-                },
-            ));
+        if let Some(entry) = next {
+            let id = entry.id;
+            let Some(message) = for_release(ctx, entry)? else {
+                continue;
+            };
+            out.push((id, message));
             if out.len() >= limit {
                 return Ok(out);
             }
@@ -1347,7 +1371,12 @@ pub(crate) fn unlink_refused(ctx: &mut Ctx<'_>, refused: &OutboxEntry) -> Result
     for mut entry in later {
         record.chain_position = record.chain_position.saturating_sub(1);
         match entry.kind {
-            EntryKind::Message => entry.state = EntryState::Queued,
+            EntryKind::Message => {
+                entry.state = match burn_refusal(ctx.tx, &entry)? {
+                    Some(outcome) => EntryState::Failed(outcome),
+                    None => EntryState::Queued,
+                };
+            }
             EntryKind::Commit(_) => {
                 space::store(ctx.tx, &record)?;
                 space::commit_refused(ctx, &entry)?;

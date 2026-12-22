@@ -42,6 +42,16 @@ impl Platform {
         Self::Matrix,
         Self::Telegram,
     ];
+    /// The first wave (PRD §25 E3): the platforms whose notify milestones ship before any
+    /// ingest/mirror milestone. Voice waits for call transport and is not a prerequisite.
+    pub const FIRST_WAVE: [Self; 6] = [
+        Self::Email,
+        Self::Slack,
+        Self::Github,
+        Self::Discord,
+        Self::Sms,
+        Self::Teams,
+    ];
     pub const fn name(self) -> &'static str {
         match self {
             Self::Email => "email",
@@ -136,7 +146,15 @@ impl Milestones {
                 return Err(Outcome::CapabilityAbsent.into());
             }
         }
-        if record.stage == Stage::IngestMirror && !self.has(record.platform, Stage::NotifyEgress) {
+        // Notify milestones ship first and never wait on an ingest/mirror milestone; ingest/mirror
+        // follows in the same order (PRD §25 E3). So no ingest/mirror record is accepted until
+        // the first wave's whole notify stream has shipped.
+        if record.stage == Stage::IngestMirror
+            && (!self.has(record.platform, Stage::NotifyEgress)
+                || Platform::FIRST_WAVE
+                    .iter()
+                    .any(|platform| !self.has(*platform, Stage::NotifyEgress)))
+        {
             return Err(Outcome::CapabilityAbsent.into());
         }
         self.records.push(record);

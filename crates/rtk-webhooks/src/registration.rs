@@ -98,7 +98,7 @@ pub trait RegistrationJournal: Send + Sync {
     ) -> impl Future<Output = Result<()>> + Send;
     fn remove(&self, event: &AuthorityEvent) -> impl Future<Output = Result<()>> + Send;
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum State {
     Proposed,
     PendingChallenge,
@@ -376,6 +376,20 @@ impl Registration {
             }
         ))
     }
+    /// §17.3 member transport is authorized by the device's existing read
+    /// access. It has no space-wide declaration. Only the broker handling
+    /// that device's authenticated session may journal the binding.
+    pub fn bind_member(&mut self, device: DeviceId, now: Timestamp) -> Result<()> {
+        if self.config.kind != Kind::MemberDelivery
+            || self.config.device != device
+            || self.state(now) != State::Proposed
+        {
+            return Err(Error::policy("member delivery binding"));
+        }
+        self.declared = true;
+        Ok(())
+    }
+
     pub async fn publish(
         &mut self,
         journal: &impl RegistrationJournal,
@@ -395,6 +409,16 @@ impl Registration {
         journal.declare(&declaration).await?;
         self.declared = true;
         Ok(declaration)
+    }
+    /// The owner publishes this nonce at the origin. A stale token can
+    /// never satisfy verification, even while its registration remains live.
+    pub fn pending_challenge(&self, now: Timestamp) -> Option<&Challenge> {
+        self.pending.as_ref().filter(|challenge| {
+            let issued = challenge.signed.statement.issued;
+            now >= issued
+                && now.saturating_since(issued) < self.operational.challenge_reverify_lead
+                && self.state(now) != State::Removed
+        })
     }
     pub fn challenge_due(&self, now: Timestamp) -> bool {
         self.state(now) != State::Removed

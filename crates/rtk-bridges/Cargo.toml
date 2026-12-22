@@ -30,6 +30,7 @@ rtk-crypto.workspace = true
 rtk-proto.workspace = true
 rtk-policy.workspace = true
 rtk-delivery.workspace = true
+rtk-links.workspace = true
 rtk-labels.workspace = true
 rtk-net.workspace = true
 rtk-store.workspace = true
@@ -45,6 +46,7 @@ pulldown-cmark = { workspace = true, optional = true }
 time = { workspace = true, optional = true }
 serde_bytes.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 tokio.workspace = true
 http.workspace = true
 url.workspace = true

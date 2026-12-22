@@ -1,0 +1,316 @@
+#![cfg(all(feature = "email", feature = "slack", feature = "github"))]
+//! Bridged identities and typed operations (PRD §17.6): an unlinked platform user is
+//! bridge-asserted; a link needs a one-time code confirmed on an enrolled device; a typed
+//! operation from a linked account is a proposal the principal confirms, once, under its own
+//! authority.
+#[path = "support/deployment.rs"]
+mod deployment;
+#[path = "support/enrollment.rs"]
+mod enrollment;
+#[path = "support/platform.rs"]
+mod platform;
+#[path = "../../rtk-sdk/tests/common/mod.rs"]
+mod sdk;
+#[path = "support/world.rs"]
+mod world;
+use rtk_bridges::{Platform, inbound::Inbound, outbound::operation_descriptors, principal};
+
+use rtk_proto::CeremonyChannel;
+use rtk_types::{DurationMs, Outcome};
+use std::sync::Arc;
+use world::{
+    NoFiles, OffsetClock, SERIAL, Scenario, account, challenged, code_sent_to_bob, confirmation,
+    link_bob, until, verdict,
+};
+
+#[test]
+fn an_unlinked_user_is_bridge_asserted_and_a_linked_one_speaks_via_the_bridge_for_its_principal() {
+    world::on_large_stack(an_unlinked_user_is_bridge_asserted_and_a_linked_one_speaks_via_the_bridge_for_its_principal_journey);
+}
+async fn an_unlinked_user_is_bridge_asserted_and_a_linked_one_speaks_via_the_bridge_for_its_principal_journey()
+ {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    let registration = s.adopted().await;
+    let before = s
+        .slack_event("ev-1", "U-bob", "channel", "ts-1", "before linking")
+        .await;
+    s.bridge
+        .ingest_event(&registration, Inbound::Event(before), &NoFiles, &*s.m)
+        .await
+        .unwrap();
+    let (_, proposal) = challenged(&s).await;
+    let confirm = principal::confirm_link(
+        &s.bob.endpoint,
+        &s.b,
+        s.space,
+        s.id,
+        proposal.id,
+        code_sent_to_bob(&s),
+        confirmation(&s, &proposal, CeremonyChannel::SeparateDevice),
+    )
+    .await
+    .unwrap();
+    assert_eq!(verdict(&s, confirm).await, None, "linked");
+    let after = s
+        .slack_event("ev-2", "U-bob", "channel", "ts-2", "after linking")
+        .await;
+    s.bridge
+        .ingest_event(&registration, Inbound::Event(after), &NoFiles, &*s.m)
+        .await
+        .unwrap();
+    let messages = s.bridged_messages_count(2).await;
+    assert_eq!(messages[0]["trust"], "BridgeAsserted");
+    let linked = &messages[1]["trust"]["Linked"];
+    assert_eq!(linked["principal"], s.bob.principal.to_string());
+    assert_eq!(linked["via"], "bridge");
+    assert_eq!(linked["on_behalf_of"], s.bob.principal.to_string());
+}
+
+#[test]
+fn a_wrong_code_a_lapsed_code_and_a_shared_shell_do_not_link() {
+    world::on_large_stack(a_wrong_code_a_lapsed_code_and_a_shared_shell_do_not_link_journey);
+}
+async fn a_wrong_code_a_lapsed_code_and_a_shared_shell_do_not_link_journey() {
+    let _serial = SERIAL.lock().await;
+    let clock = OffsetClock::default();
+    let s = Scenario::with_clock(Arc::new(clock.clone())).await;
+    let (_, proposal) = challenged(&s).await;
+    let code = code_sent_to_bob(&s);
+    let attempt = |code: String, channel: CeremonyChannel| {
+        let confirmation = confirmation(&s, &proposal, channel);
+        let (s, proposal) = (&s, &proposal);
+        async move {
+            let sent = principal::confirm_link(
+                &s.bob.endpoint,
+                &s.b,
+                s.space,
+                s.id,
+                proposal.id,
+                code,
+                confirmation,
+            )
+            .await
+            .unwrap();
+            verdict(s, sent).await
+        }
+    };
+    assert_eq!(
+        attempt("not-the-code".into(), CeremonyChannel::SeparateDevice).await,
+        Some(Outcome::PolicyDenied),
+        "a wrong code"
+    );
+    assert_eq!(
+        attempt(code.clone(), CeremonyChannel::SharedShell).await,
+        Some(Outcome::SeparationRequired),
+        "a shell on the same host is not a separate device"
+    );
+    assert!(
+        s.bridge
+            .identities()
+            .linked(&account())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // The code lapses after five minutes.
+    clock.advance(DurationMs::from_mins(10));
+    assert_eq!(
+        attempt(code, CeremonyChannel::SeparateDevice).await,
+        Some(Outcome::PolicyDenied),
+        "a lapsed code"
+    );
+    assert!(
+        s.bridge
+            .identities()
+            .linked(&account())
+            .await
+            .unwrap()
+            .is_none(),
+        "nothing linked"
+    );
+}
+
+#[test]
+fn a_typed_operation_from_a_linked_account_runs_only_after_its_principal_confirms_it_once() {
+    world::on_large_stack(a_typed_operation_from_a_linked_account_journey);
+}
+async fn a_typed_operation_from_a_linked_account_journey() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    let registration = s.adopted().await;
+    link_bob(&s).await;
+    let bridge = s.member.principal;
+    let store_dir = tempfile::tempdir().unwrap();
+    let store = rtk_bridges::store::BridgeStore::new(
+        rtk_store::EndpointStore::open(store_dir.path().join("principal.db")).unwrap(),
+        s.world.pki.pool.clone(),
+    );
+    // An account nobody linked has no one to confirm for it: its command lapses.
+    let stranger = s.slack_command("U-eve", "/deploy", "prod").await;
+    s.bridge
+        .ingest_event(&registration, Inbound::Event(stranger), &NoFiles, &*s.m)
+        .await
+        .unwrap();
+    // Bob's linked account sends the same command.
+    let command = s.slack_command("U-bob", "/deploy", "prod").await;
+    s.bridge
+        .ingest_event(&registration, Inbound::Event(command), &NoFiles, &*s.m)
+        .await
+        .unwrap();
+    let proposals = until(&s.bob.endpoint, || async {
+        let held = principal::operation_proposals(&s.bob.endpoint, &store, s.space, bridge)
+            .await
+            .unwrap();
+        (!held.is_empty()).then_some(held)
+    })
+    .await;
+    assert_eq!(proposals.len(), 1, "only the linked account's command");
+    let (proposal, operation) = &proposals[0];
+    assert_eq!(operation.name, "deploy");
+    assert_eq!(operation.args["text"], "prod");
+    // A shell on the same host does not confirm it, and the refusal spends nothing.
+    let refused = principal::confirm_operation(
+        &s.bob.endpoint,
+        &store,
+        s.space,
+        bridge,
+        proposal.id,
+        Some(&confirmation(&s, proposal, CeremonyChannel::SharedShell)),
+        s.bob.endpoint.now(),
+    )
+    .await;
+    assert_eq!(
+        refused.err().map(|e| e.0),
+        Some(Outcome::SeparationRequired)
+    );
+    let confirmed = principal::confirm_operation(
+        &s.bob.endpoint,
+        &store,
+        s.space,
+        bridge,
+        proposal.id,
+        Some(&confirmation(&s, proposal, CeremonyChannel::SeparateDevice)),
+        s.bob.endpoint.now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(confirmed.principal(), s.bob.principal);
+    assert_eq!(confirmed.operation().name, "deploy");
+    // It is Bob's to submit and nobody else's: the bridge's authority is never used.
+    let capability = s
+        .alice
+        .endpoint
+        .grant_capability(
+            s.space,
+            s.alice.endpoint.device_key(),
+            [rtk_policy::Right::new("send").unwrap()].into(),
+            DurationMs::from_mins(10),
+        )
+        .await
+        .unwrap();
+    let thread = s
+        .alice
+        .endpoint
+        .space_info(s.space)
+        .await
+        .unwrap()
+        .main_thread;
+    let spec = rtk_sdk::RequestSpec {
+        space: s.space,
+        thread,
+        op: "ignored".into(),
+        args: Vec::new(),
+        capability,
+        deadline: s
+            .alice
+            .endpoint
+            .now()
+            .saturating_add(DurationMs::from_mins(5)),
+        parent: None,
+        audience: rtk_proto::Audience::ThreadSubscribers,
+        wake: rtk_types::WakeLevel::None,
+        wake_targets: Default::default(),
+    };
+    let elsewhere = confirmed.submit(&s.alice.endpoint, spec).await;
+    assert_eq!(elsewhere.err().map(|e| e.0), Some(Outcome::PolicyDenied));
+    // The proposal is spent.
+    let again = principal::confirm_operation(
+        &s.bob.endpoint,
+        &store,
+        s.space,
+        bridge,
+        proposal.id,
+        Some(&confirmation(&s, proposal, CeremonyChannel::SeparateDevice)),
+        s.bob.endpoint.now(),
+    )
+    .await;
+    assert_eq!(again.err().map(|e| e.0), Some(Outcome::NotFound));
+}
+
+/// More dialogue than any one read returns: records of other attachments, from other members.
+async fn crowd(s: &Scenario) {
+    for n in 0..260u32 {
+        rtk_bridges::dialogue::send(
+            &s.alice.endpoint,
+            &s.a,
+            s.space,
+            &rtk_bridges::dialogue::Dialogue::LinkRequest {
+                registration: rtk_types::RegistrationId::from_bytes([0xEE; 16]),
+                account: rtk_bridges::identity::Account {
+                    platform: Platform::Slack,
+                    workspace: "team".into(),
+                    user: format!("U-{n}"),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    }
+}
+
+#[test]
+fn linking_and_confirming_keep_working_after_more_than_a_page_of_dialogue() {
+    world::on_large_stack(
+        linking_and_confirming_keep_working_after_more_than_a_page_of_dialogue_journey,
+    );
+}
+async fn linking_and_confirming_keep_working_after_more_than_a_page_of_dialogue_journey() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    let registration = s.adopted().await;
+    crowd(&s).await;
+    // The challenge, the verdict and the proposal are all found past the first 256 records.
+    link_bob(&s).await;
+    let store_dir = tempfile::tempdir().unwrap();
+    let store = rtk_bridges::store::BridgeStore::new(
+        rtk_store::EndpointStore::open(store_dir.path().join("principal.db")).unwrap(),
+        s.world.pki.pool.clone(),
+    );
+    let command = s.slack_command("U-bob", "/deploy", "prod").await;
+    s.bridge
+        .ingest_event(&registration, Inbound::Event(command), &NoFiles, &*s.m)
+        .await
+        .unwrap();
+    let proposals = until(&s.bob.endpoint, || async {
+        let held =
+            principal::operation_proposals(&s.bob.endpoint, &store, s.space, s.member.principal)
+                .await
+                .unwrap();
+        (!held.is_empty()).then_some(held)
+    })
+    .await;
+    let (proposal, _) = &proposals[0];
+    let confirmed = principal::confirm_operation(
+        &s.bob.endpoint,
+        &store,
+        s.space,
+        s.member.principal,
+        proposal.id,
+        Some(&confirmation(&s, proposal, CeremonyChannel::SeparateDevice)),
+        s.bob.endpoint.now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(confirmed.operation().name, "deploy");
+}

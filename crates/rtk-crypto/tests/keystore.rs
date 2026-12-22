@@ -1,14 +1,19 @@
 //! Key stores and the §4.4 key file (T-WS-3; ID-4.4 workspace cloning).
 
 use std::fs;
+#[cfg(unix)]
 use std::path::Path;
 
-use rtk_crypto::rand_core::RngCore;
+#[cfg(not(windows))]
+use rtk_crypto::Passphrase;
 use rtk_crypto::{
     Argon2Params, FileKeyStore, KeyClass, KeyStore, KeyStoreError, MachineId, MachineKey,
-    MemoryKeyStore, Passphrase, SeededRng, SigningKey, Unlock, X25519Secret,
+    MemoryKeyStore, SeededRng, SigningKey, Unlock,
 };
+#[cfg(unix)]
+use rtk_crypto::{X25519Secret, rand_core::RngCore};
 use rtk_types::HasOutcome;
+#[cfg(unix)]
 use serde::{Deserialize, Serialize};
 
 /// The cheapest parameters the §3.9 bound allows, to keep tests quick.
@@ -18,6 +23,7 @@ const AT_BOUND: Argon2Params = Argon2Params {
     parallelism: 1,
 };
 
+#[cfg(unix)]
 /// The documented shape of `<file>.params`.
 #[derive(Debug, Serialize, Deserialize)]
 struct RecordedParams {
@@ -29,6 +35,7 @@ fn machine(name: &str) -> MachineId {
     MachineId::from_bytes(name.as_bytes().to_vec())
 }
 
+#[cfg(unix)]
 fn params_path(path: &Path) -> std::path::PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".params");
@@ -41,6 +48,7 @@ fn mode(path: &Path) -> u32 {
     fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
 
+#[cfg(unix)]
 #[test]
 fn a_passphrase_key_file_keeps_keys_and_counter_across_restarts() {
     let dir = tempfile::tempdir().unwrap();
@@ -109,6 +117,7 @@ fn a_passphrase_key_file_keeps_keys_and_counter_across_restarts() {
     assert!(again.agreement_key("custodian").unwrap().is_none());
 }
 
+#[cfg(unix)]
 #[test]
 fn a_copied_key_file_refuses_to_run_on_another_machine() {
     let dir = tempfile::tempdir().unwrap();
@@ -130,6 +139,7 @@ fn a_copied_key_file_refuses_to_run_on_another_machine() {
     assert!(FileKeyStore::open(&path, Unlock::MachineKey(&machine_key), &machine("a")).is_ok());
 }
 
+#[cfg(unix)]
 #[test]
 fn the_machine_key_is_private_and_stable() {
     let dir = tempfile::tempdir().unwrap();
@@ -150,6 +160,7 @@ fn the_machine_key_is_private_and_stable() {
     ));
 }
 
+#[cfg(unix)]
 #[test]
 fn wrong_secrets_tampering_and_open_permissions_are_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -196,10 +207,20 @@ fn wrong_secrets_tampering_and_open_permissions_are_refused() {
             Err(KeyStoreError::InsecurePermissions { mode: 0o644 })
         ));
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let original_path = path.with_extension("original");
+        fs::rename(&path, &original_path).unwrap();
+        std::os::unix::fs::symlink(&original_path, &path).unwrap();
+        assert!(matches!(
+            FileKeyStore::open(&path, Unlock::Passphrase(&passphrase), &here),
+            Err(KeyStoreError::Io(_))
+        ));
+        fs::remove_file(&path).unwrap();
+        fs::rename(original_path, &path).unwrap();
     }
     assert!(FileKeyStore::open(&path, Unlock::Passphrase(&passphrase), &here).is_ok());
 }
 
+#[cfg(unix)]
 #[test]
 fn recorded_parameters_outside_the_bound_are_refused_before_stretching() {
     let dir = tempfile::tempdir().unwrap();
@@ -238,6 +259,7 @@ fn recorded_parameters_outside_the_bound_are_refused_before_stretching() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn only_one_store_holds_a_key_file_at_a_time() {
     // A second store would carry its own copy of the counter and entries and could write back a
@@ -263,6 +285,7 @@ fn only_one_store_holds_a_key_file_at_a_time() {
     assert_eq!(second.state_counter(), 1);
 }
 
+#[cfg(unix)]
 #[test]
 fn the_size_limit_holds_for_writes_as_well_as_reads() {
     let dir = tempfile::tempdir().unwrap();
@@ -304,6 +327,7 @@ fn the_size_limit_holds_for_writes_as_well_as_reads() {
     ));
 }
 
+#[cfg(unix)]
 #[test]
 fn a_machine_key_of_the_wrong_length_is_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -359,6 +383,7 @@ fn a_planted_temporary_file_link_is_never_followed() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_restored_snapshot_shows_its_older_counter() {
     // Safe rejoin (§4.6) compares this counter with the broker's record; a restored file must
@@ -402,4 +427,133 @@ fn the_memory_store_behaves_like_a_key_store() {
     assert_eq!(store.state_counter(), 1);
     assert!(store.remove("session").unwrap());
     assert!(store.signing_key("session").unwrap().is_none());
+}
+
+#[cfg(not(any(unix, windows)))]
+#[test]
+fn unsupported_private_files_refuse_before_creating_or_altering_any_files() {
+    fn absent<T>(result: Result<T, KeyStoreError>) {
+        let Err(error @ KeyStoreError::PlatformUnsupported) = result else {
+            panic!("platform must refuse the Unix-only private key file")
+        };
+        assert_eq!(error.outcome(), rtk_types::Outcome::CapabilityAbsent);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("identity.key");
+    let passphrase = Passphrase::new("key file support check".into());
+    let here = machine("machine-a");
+    for exists in [false, true] {
+        if exists {
+            fs::write(&path, b"existing file").unwrap();
+        }
+        absent(MachineKey::load_or_create(&path));
+        absent(FileKeyStore::create(
+            &path,
+            Unlock::Passphrase(&passphrase),
+            AT_BOUND,
+            &here,
+        ));
+        absent(FileKeyStore::open(
+            &path,
+            Unlock::Passphrase(&passphrase),
+            &here,
+        ));
+        assert_eq!(
+            fs::read_dir(dir.path()).unwrap().count(),
+            usize::from(exists)
+        );
+        if exists {
+            assert_eq!(fs::read(&path).unwrap(), b"existing file");
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_owner_only_directory_keeps_encrypted_keys_bound_to_the_machine() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("private");
+    rtk_crypto::private_fs::directory(&root).unwrap();
+    rtk_crypto::private_fs::directory(&root).unwrap();
+    let key_file = root.join("identity.key");
+    let wrap_file = root.join("machine.key");
+    let machine = machine("first");
+    let wrap = MachineKey::load_or_create(&wrap_file).unwrap();
+    let store =
+        FileKeyStore::create(&key_file, Unlock::MachineKey(&wrap), AT_BOUND, &machine).unwrap();
+    let mut rng = SeededRng::from_u64(91);
+    let key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let expected = key.verifying_key();
+    store.put_signing_key("device", &key).unwrap();
+    drop(store);
+    let wrap = MachineKey::load_or_create(&wrap_file).unwrap();
+    let reopened = FileKeyStore::open(&key_file, Unlock::MachineKey(&wrap), &machine).unwrap();
+    assert_eq!(
+        reopened
+            .signing_key("device")
+            .unwrap()
+            .unwrap()
+            .verifying_key(),
+        expected
+    );
+    drop(reopened);
+    assert!(matches!(
+        FileKeyStore::open(
+            &key_file,
+            Unlock::MachineKey(&wrap),
+            &MachineId::from_bytes(b"second".to_vec())
+        ),
+        Err(KeyStoreError::MachineBindingMismatch)
+    ));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_existing_directory_without_inheritable_owner_permissions_is_refused() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_permissions::{
+        LocalBox, SecurityDescriptor,
+        constants::{SeObjectType, SecurityInformation},
+        utilities::current_process_sid,
+        wrappers::{ConvertSidToStringSid, SetSecurityInfo},
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, READ_CONTROL, WRITE_DAC,
+    };
+    let root = tempfile::tempdir().unwrap();
+    rtk_crypto::private_fs::restrict_empty_directory(root.path()).unwrap();
+    let mut directory = fs::OpenOptions::new()
+        .access_mode(READ_CONTROL | WRITE_DAC)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(root.path())
+        .unwrap();
+    let sid = ConvertSidToStringSid(&current_process_sid().unwrap())
+        .unwrap()
+        .into_string()
+        .unwrap();
+    // This directory is private but deliberately does not pass the ACL to new files.
+    let policy: LocalBox<SecurityDescriptor> = format!("D:P(A;;FA;;;{sid})").parse().unwrap();
+    SetSecurityInfo(
+        &mut directory,
+        SeObjectType::SE_FILE_OBJECT,
+        SecurityInformation::Dacl | SecurityInformation::ProtectedDacl,
+        None,
+        None,
+        policy.dacl(),
+        None,
+    )
+    .unwrap();
+    drop(directory);
+    let file = root.path().join("machine.key");
+    assert_eq!(
+        rtk_crypto::private_fs::directory(root.path())
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    let Err(error) = MachineKey::load_or_create(&file) else {
+        panic!("unprotected file created")
+    };
+    assert_eq!(error.outcome(), rtk_types::Outcome::PolicyDenied);
+    assert!(!file.exists());
 }

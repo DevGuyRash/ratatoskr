@@ -7,6 +7,8 @@ use rtk_types::{
 };
 use rtkd_core::{config::*, forms::*, frontend::*, platform::*, process::*, service::*};
 
+const RUN_DIR: &str = if cfg!(windows) { "C:/run" } else { "/run" };
+
 #[test]
 fn websocket_broker_configuration_accepts_the_shipped_session_path() {
     let config =
@@ -61,14 +63,14 @@ fn real_toml_files_use_canonical_handles_bounds_and_closed_fields() {
     let config = DaemonConfig::load(&path).unwrap();
     assert_eq!(config.credentials()["provider"], handle);
     assert_eq!(config.install(), InstallType::User);
-    let assembled = DaemonConfig::from_toml(
-        "broker_endpoint=\"wss://broker.example/\"\nsocket_directory=\"/run/rtk-endpoint\"\n[agent]\nwake_tier=\"A\"\nwake=\"none\"\n",
-    );
+    let assembled = DaemonConfig::from_toml(&format!(
+        "broker_endpoint=\"wss://broker.example/\"\nsocket_directory=\"{RUN_DIR}/rtk-endpoint\"\n[agent]\nwake_tier=\"A\"\nwake=\"none\"\n",
+    ));
     let assembled = assembled.unwrap();
     assert_eq!(assembled.broker_endpoint(), Some("wss://broker.example/"));
     assert_eq!(
         assembled.socket_directory(),
-        Some(std::path::Path::new("/run/rtk-endpoint"))
+        Some(std::path::Path::new(RUN_DIR).join("rtk-endpoint").as_path())
     );
     assert_eq!(
         assembled.agent_wake(),
@@ -141,7 +143,7 @@ fn real_toml_files_use_canonical_handles_bounds_and_closed_fields() {
 fn secret_formats_refuse_tokens_without_refusing_ordinary_names() {
     let handle = SecretHandleId::from_bytes([7; 16]);
     let input = format!(
-        "broker_endpoint=\"https://disk-broker.example/\"\nsocket_directory=\"/run/user/1000/task-sock\"\n[credentials]\ntask-runner=\"{handle}\"\n"
+        "broker_endpoint=\"https://disk-broker.example/\"\nsocket_directory=\"{RUN_DIR}/user/1000/task-sock\"\n[credentials]\ntask-runner=\"{handle}\"\n"
     );
     let config = DaemonConfig::from_toml(&input).unwrap();
     assert_eq!(config.credentials()["task-runner"], handle);
@@ -151,7 +153,11 @@ fn secret_formats_refuse_tokens_without_refusing_ordinary_names() {
     );
     assert_eq!(
         config.socket_directory(),
-        Some(std::path::Path::new("/run/user/1000/task-sock"))
+        Some(
+            std::path::Path::new(RUN_DIR)
+                .join("user/1000/task-sock")
+                .as_path()
+        )
     );
     DaemonConfig::from_json(&serde_json::to_vec(&config).unwrap()).unwrap();
     for (prefix, minimum, body) in [
@@ -163,7 +169,7 @@ fn secret_formats_refuse_tokens_without_refusing_ordinary_names() {
         (["xo", "xb-"].concat(), 10, 'x'),
     ] {
         let token = format!("{prefix}{}", body.to_string().repeat(minimum));
-        let path = format!("/run/{token}");
+        let path = format!("{RUN_DIR}/{token}");
         let error = DaemonConfig::from_toml(&format!("socket_directory=\"{path}\"")).unwrap_err();
         assert_eq!(error.outcome(), Outcome::PolicyDenied);
         assert!(!error.to_string().contains(&token));
@@ -179,12 +185,12 @@ fn secret_formats_refuse_tokens_without_refusing_ordinary_names() {
             format!("task{token}"),
             format!("{prefix}{}", body.to_string().repeat(minimum - 1)),
         ] {
-            DaemonConfig::from_toml(&format!("socket_directory=\"/run/{ordinary}\"")).unwrap();
+            DaemonConfig::from_toml(&format!("socket_directory=\"{RUN_DIR}/{ordinary}\"")).unwrap();
         }
     }
     let pem = ["-----BEGIN ", "PRIVATE KEY-----"].concat();
     assert_eq!(
-        DaemonConfig::from_toml(&format!("socket_directory=\"/run/{pem}\""))
+        DaemonConfig::from_toml(&format!("socket_directory=\"{RUN_DIR}/{pem}\""))
             .unwrap_err()
             .outcome(),
         Outcome::PolicyDenied
@@ -517,13 +523,19 @@ fn systemd_generation_stages_text_and_installation_requires_root_before_mutation
         install.write(&target).is_err(),
         "never overwrite a generated install"
     );
-    assert!(
-        SystemInstall::generate(&SystemInstallRequest {
-            executable: "/usr/bin/%injected".into(),
-            roles: vec![ProcessRole::Run, ProcessRole::Custodian]
-        })
-        .is_err()
-    );
+    for invalid in [
+        "usr/bin/relative",
+        "/usr/../bin/relative",
+        "/usr/bin/%injected",
+    ] {
+        assert!(
+            SystemInstall::generate(&SystemInstallRequest {
+                executable: invalid.into(),
+                roles: vec![ProcessRole::Run, ProcessRole::Custodian]
+            })
+            .is_err()
+        );
+    }
 }
 
 #[test]
@@ -557,7 +569,7 @@ fn process_form_contracts_leave_the_placeholder_to_the_custodian_and_refuse_name
             handle,
             origin,
             variable,
-            rtkd_core::sandbox::SandboxRequest::new("/usr/bin/true"),
+            rtkd_core::sandbox::SandboxRequest::new(std::env::current_exe().unwrap()),
         )
     };
     let a = plan("https://service.example", "API_KEY").unwrap();

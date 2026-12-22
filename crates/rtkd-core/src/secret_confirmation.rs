@@ -5,7 +5,7 @@
 use crate::{Error, Result};
 use rtk_crypto::{KeyStore, SigningKey};
 use rtk_proto::{CeremonyChannel, CeremonyConfirmation, CeremonyDecision, Signed};
-use rtk_secrets::policy::{ControllerGrant, ControllerGrantKind, Destination, Reveal, UsePolicy};
+use rtk_secrets::policy::{ControllerGrant, ControllerGrantKind, Destination, Reveal};
 use rtk_types::{MraClass, Outcome, UseClass};
 use std::{
     io::{Read, Write},
@@ -19,12 +19,12 @@ const PROTOCOL_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
 /// a peer that keeps the input open and silent cannot hold this device, or the reveal key it
 /// holds, past the deadline. The human's decision waits until the proposal's own expiry and no
 /// shorter (§20.1 condition 4).
-struct DeviceInput {
+pub(crate) struct DeviceInput {
     chunks: tokio::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
     buffered: Vec<u8>,
 }
 impl DeviceInput {
-    fn stdin() -> Self {
+    pub(crate) fn stdin() -> Self {
         let (send, chunks) = tokio::sync::mpsc::channel(16);
         std::thread::spawn(move || {
             let mut input = std::io::stdin();
@@ -84,22 +84,29 @@ impl DeviceInput {
         self.buffered.drain(..4 + size);
         Ok(record)
     }
-    /// The human types back the code this device rendered; anything else declines.
-    async fn confirmed_by_human(
-        &mut self,
-        digest: &str,
-        deadline: tokio::time::Instant,
-    ) -> Result<()> {
-        const WHAT: &str = "confirm the rendered digest on this device";
-        let line = loop {
+    pub(crate) async fn line(&mut self, deadline: tokio::time::Instant) -> Result<Vec<u8>> {
+        const WHAT: &str = "separate device input";
+        loop {
             if let Some(end) = self.buffered.iter().position(|byte| *byte == b'\n') {
-                break self.buffered.drain(..=end).collect::<Vec<_>>();
+                if end >= 128 {
+                    return Err(Error::refused(Outcome::CeremonyRequired, WHAT));
+                }
+                return Ok(self.buffered.drain(..=end).collect());
             }
             if self.buffered.len() >= 128 {
                 return Err(Error::refused(Outcome::CeremonyRequired, WHAT));
             }
             self.fill(self.buffered.len() + 1, deadline, WHAT).await?;
-        };
+        }
+    }
+    /// The human types back the code this device rendered; anything else declines.
+    pub(crate) async fn confirmed_by_human(
+        &mut self,
+        digest: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        const WHAT: &str = "confirm the rendered digest on this device";
+        let line = self.line(deadline).await?;
         if String::from_utf8_lossy(&line).trim_end() != format!("CONFIRM {digest}") {
             return Err(Error::refused(Outcome::CeremonyRequired, WHAT));
         }
@@ -108,7 +115,7 @@ impl DeviceInput {
 }
 
 /// When the human's decision on `proposal` lapses, as a deadline on this device's clock.
-fn decision_deadline(
+pub(crate) fn decision_deadline(
     endpoint: &crate::endpoint::EndpointRuntime,
     proposal: &rtk_proto::Proposal,
 ) -> tokio::time::Instant {
@@ -183,8 +190,7 @@ pub async fn confirm_device(state: &Path, reveal: bool) -> Result<()> {
             "confirming principal or expiry",
         ));
     }
-    let policy: UsePolicy = rtk_codec::from_slice(&proposal.decision)
-        .map_err(|_| Error::malformed("secret confirmation policy"))?;
+    let (policy, _) = crate::ops::secret::activation_decision(&proposal.decision)?;
     // The grants are rendered and covered by the confirmed digest; they leave this device
     // only together with the human's confirmation of exactly this rendering.
     let mut grants = Vec::new();

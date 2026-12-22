@@ -1,4 +1,4 @@
-//! HTTP/1.1 + JSON and SSE over credential-checked Unix IPC (§17.5, §4.9).
+//! HTTP/1.1 + JSON and SSE over credential-checked local IPC (§17.5, §4.9).
 //!
 //! This module owns transport, authentication, bounds and response-contract validation. The
 //! executor owns domain decisions. It receives the registry's exhaustive typed request, never
@@ -22,7 +22,7 @@ use hyper_util::{
     service::TowerToHyperService,
 };
 use rtk_api::{OperationId, dto::MAX_JSON_BYTES};
-use rtk_ipc::{LoopbackHttpGuard, TokenId, TokenRegistry, UnixPeerListener};
+use rtk_ipc::{LoopbackHttpGuard, PeerListener, TokenId, TokenRegistry};
 use rtk_types::{HasOutcome, Outcome};
 use serde_json::Value;
 use std::{
@@ -35,11 +35,13 @@ use std::{
 use tokio::{net::TcpListener, sync::watch, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
+pub mod mcp;
+
 const MAX_CONNECTIONS: usize = 64;
 const REQUEST_DEADLINE: Duration = Duration::from_secs(60);
 const STREAM_HEARTBEAT: Duration = Duration::from_secs(10);
 
-/// Authorized local account and per-client token. Unix peers are kernel-checked; loopback
+/// Authorized local account and per-client token. Local peers are kernel-checked; loopback
 /// requests use the account authorized by the token, without claiming a TCP peer's OS UID.
 /// Token identity scopes caller-owned resources and is never a principal assertion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,6 +101,16 @@ struct AgentState {
         ),
     >,
 }
+// The wire prefix separator cannot appear in a Windows directory name.
+// Keep existing Unix state paths and require the canonical spelling on reopen.
+fn agent_directory_name(id: rtk_types::PrincipalId) -> String {
+    if cfg!(windows) {
+        id.to_string().replacen(':', "-", 1)
+    } else {
+        id.to_string()
+    }
+}
+
 impl AgentDirectory {
     pub fn new(owner: TokenId) -> Self {
         Self(Arc::new(tokio::sync::Mutex::new(AgentState {
@@ -117,9 +129,15 @@ impl AgentDirectory {
             let entry = entry?;
             let name = entry.file_name();
             let id = name.to_str().and_then(|name| {
-                name.parse::<rtk_types::PrincipalId>()
+                let encoded = if cfg!(windows) {
+                    name.replacen('-', ":", 1)
+                } else {
+                    name.to_owned()
+                };
+                encoded
+                    .parse::<rtk_types::PrincipalId>()
                     .ok()
-                    .filter(|id| id.to_string() == name)
+                    .filter(|id| agent_directory_name(*id) == name)
             });
             let Some(_id) = id else {
                 continue;
@@ -153,20 +171,22 @@ impl AgentDirectory {
         drop(state);
         Ok(directory)
     }
+    pub(crate) async fn endpoints(&self) -> Vec<Arc<crate::endpoint::EndpointRuntime>> {
+        self.0
+            .lock()
+            .await
+            .agents
+            .values()
+            .map(|(_, runtime, _)| runtime.clone())
+            .collect()
+    }
     /// PRD C1: all persisted endpoint identities, including revoked clients, keep the same
     /// active deployment settings and participate in detail-key retirement.
     pub async fn configure_operational_defaults(
         &self,
         settings: &rtk_types::OperationalDefaults,
     ) -> Result<()> {
-        let endpoints = self
-            .0
-            .lock()
-            .await
-            .agents
-            .values()
-            .map(|(_, endpoint, _)| endpoint.clone())
-            .collect::<Vec<_>>();
+        let endpoints = self.endpoints().await;
         for endpoint in endpoints {
             endpoint
                 .endpoint()
@@ -177,14 +197,7 @@ impl AgentDirectory {
         Ok(())
     }
     pub async fn maintain_disclosure_details(&self) -> Result<()> {
-        let endpoints = self
-            .0
-            .lock()
-            .await
-            .agents
-            .values()
-            .map(|(_, endpoint, _)| endpoint.clone())
-            .collect::<Vec<_>>();
+        let endpoints = self.endpoints().await;
         let mut failure = None;
         for endpoint in endpoints {
             if let Err(error) = endpoint.endpoint().maintain_disclosure_details().await {
@@ -193,16 +206,6 @@ impl AgentDirectory {
             }
         }
         failure.map_or(Ok(()), Err)
-    }
-    /// Every persisted agent endpoint, including those whose client credential is revoked.
-    pub async fn endpoints(&self) -> Vec<Arc<crate::endpoint::EndpointRuntime>> {
-        self.0
-            .lock()
-            .await
-            .agents
-            .values()
-            .map(|(_, endpoint, _)| endpoint.clone())
-            .collect()
     }
     pub async fn disclosure_retirement_overdue(&self) -> bool {
         self.0
@@ -214,14 +217,7 @@ impl AgentDirectory {
     }
     /// PRD §3.8: every managed endpoint monitors its own authenticated broker connection.
     pub async fn refresh_operator_labels(&self) {
-        let endpoints = self
-            .0
-            .lock()
-            .await
-            .agents
-            .values()
-            .map(|(_, endpoint, _)| endpoint.clone())
-            .collect::<Vec<_>>();
+        let endpoints = self.endpoints().await;
         for endpoint in endpoints {
             if let Err(error) = endpoint.refresh_broker_operator_labels().await {
                 tracing::warn!(outcome = %error.outcome(), "managed endpoint operator statement read failed");
@@ -261,10 +257,9 @@ impl AgentDirectory {
         // The directory name is independent of registry IDs, which restart from one.
         let mut random = [0; 16];
         rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut random);
-        let directory = context
-            .state_dir
-            .join("agents")
-            .join(rtk_types::PrincipalId::from_bytes(random).to_string());
+        let directory = context.state_dir.join("agents").join(agent_directory_name(
+            rtk_types::PrincipalId::from_bytes(random),
+        ));
         let endpoint = Arc::new(crate::endpoint::EndpointRuntime::open(&directory).await?);
         endpoint
             .endpoint()
@@ -446,8 +441,41 @@ async fn local_agent_control(
     path: &str,
     payload: Vec<u8>,
 ) -> Result<Value> {
+    let (status, _, body) = local_post(
+        socket,
+        uid,
+        token,
+        path,
+        "application/json",
+        zeroize::Zeroizing::new(payload),
+        1024,
+    )
+    .await?;
+    if !status.is_success() {
+        return Err(Error::denied("agent token administration"));
+    }
+    serde_json::from_slice(&body).map_err(|_| Error::malformed("agent token response"))
+}
+
+/// One POST over the UID-checked local socket. The request body is the caller's zeroizing buffer
+/// itself and the reply is read into one; the flag says whether the daemon answered with a binary
+/// frame rather than a JSON document.
+///
+/// What this wipes is what it holds the only handle to: its own buffers, and a reply frame hyper
+/// hands over exclusively (see `read_private`). hyper's connection buffers that it keeps, the
+/// request as hyper writes it (it may flatten a small one into its write buffer) and the
+/// kernel's socket buffers are out of reach, so a private frame is not wiped end to end.
+pub(crate) async fn local_post(
+    socket: &FsPath,
+    uid: u32,
+    token: &rtk_ipc::BearerToken,
+    path: &str,
+    content_type: &'static str,
+    payload: zeroize::Zeroizing<Vec<u8>>,
+    limit: usize,
+) -> Result<(StatusCode, bool, zeroize::Zeroizing<Vec<u8>>)> {
     tokio::time::timeout(REQUEST_DEADLINE, async {
-        let socket = tokio::net::UnixStream::connect(socket).await?;
+        let socket = rtk_ipc::connect_stream(socket).await?;
         if rtk_ipc::peer_credentials(&socket)?.uid != uid {
             return Err(Error::denied("local API server uid"));
         }
@@ -459,32 +487,76 @@ async fn local_agent_control(
             .uri(path)
             .header(header::HOST, "localhost")
             .header(header::AUTHORIZATION, token.as_str())
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(payload))
-            .map_err(|_| Error::malformed("agent token request"))?;
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(Bytes::from_owner(payload)))
+            .map_err(|_| Error::malformed("local API request"))?;
         let exchange = async {
             let response = sender.send_request(request).await.map_err(|_| {
-                Error::refused(
-                    Outcome::OutcomeUnknown { reason: None },
-                    "agent token response",
-                )
+                Error::refused(Outcome::OutcomeUnknown { reason: None }, "local API reply")
             })?;
-            if !response.status().is_success() {
-                return Err(Error::denied("agent token administration"));
+            let status = response.status();
+            if !status.is_success() {
+                // A refusal by the transport carries nothing worth reading.
+                return Ok((status, false, zeroize::Zeroizing::new(Vec::new())));
             }
-            let bytes = zeroize::Zeroizing::new(
-                to_bytes(Body::new(response.into_body()), 1024)
-                    .await
-                    .map_err(|_| Error::malformed("agent token response"))?
-                    .to_vec(),
-            );
-            serde_json::from_slice(&bytes).map_err(|_| Error::malformed("agent token response"))
+            let binary = response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .is_some_and(|value| value == "application/octet-stream");
+            let expected = response
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok()?.parse().ok());
+            let body = read_private(Body::new(response.into_body()), limit, expected)
+                .await
+                .ok_or_else(|| Error::malformed("local API reply bounds"))?;
+            Ok((status, binary, body))
         };
         tokio::pin!(exchange, driver);
         tokio::select! { biased; value = &mut exchange => value, _ = &mut driver => exchange.await }
     })
     .await
-    .map_err(|_| Error::refused(Outcome::TimedOut, "agent token deadline"))?
+    .map_err(|_| Error::refused(Outcome::TimedOut, "local API deadline"))?
+}
+
+/// Read a bounded body straight into one zeroizing allocation of the announced length (or of the
+/// limit when none is announced), so no earlier, smaller copy of a private frame is left behind
+/// by growth. `None` when it exceeds `limit` or the transport fails.
+///
+/// Each frame hyper delivers is a `Bytes`. After it is copied out, the frame is wiped when this
+/// code holds the only handle to it, which is the usual case for a small request that arrived
+/// with its headers (an enrollment bearer's frame). A frame that shares hyper's connection read
+/// buffer cannot be made mutable and is only dropped: it stays in that buffer until hyper reuses
+/// or frees it. Frames of a large body, which arrive in several reads, are of this kind.
+pub(crate) async fn read_private(
+    mut body: Body,
+    limit: usize,
+    announced: Option<usize>,
+) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    use http_body_util::BodyExt;
+    if announced.is_some_and(|length| length > limit) {
+        return None;
+    }
+    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(announced.unwrap_or(limit)));
+    while let Some(frame) = body.frame().await {
+        if let Ok(data) = frame.ok()?.into_data() {
+            if bytes.len() + data.len() > limit {
+                wipe(data);
+                return None;
+            }
+            bytes.extend_from_slice(&data);
+            wipe(data);
+        }
+    }
+    Some(bytes)
+}
+
+/// Zero a frame in place if nothing else can see its memory; otherwise leave it alone.
+fn wipe(frame: Bytes) {
+    use zeroize::Zeroize;
+    if let Ok(mut exclusive) = frame.try_into_mut() {
+        exclusive.as_mut().zeroize();
+    }
 }
 
 impl crate::ops::DispatchContext {
@@ -539,6 +611,25 @@ pub type SignedAuthorityFeeds = rtk_proto::Signed<rtk_sdk::AuthorityFeeds>;
 // loosening requires fresh inputs. A protective retention hold can execute without this feed.
 
 pub trait ApiExecutor: Send + Sync + 'static {
+    /// Only the serving daemon knows which endpoint owns the local notification index.
+    fn bridge_state(&self) -> Option<&FsPath> {
+        None
+    }
+
+    /// The identity authority service's private frame (`/v1/authority`). The transport has
+    /// authenticated the caller before the body is read; the frame may carry a bearer secret.
+    fn authority_call(
+        &self,
+        _caller: ApiCaller,
+        _frame: zeroize::Zeroizing<Vec<u8>>,
+    ) -> impl Future<Output = Result<zeroize::Zeroizing<Vec<u8>>>> + Send {
+        async {
+            Err(Error::refused(
+                Outcome::TargetUnavailable,
+                "authority role is not configured",
+            ))
+        }
+    }
     fn apply_authority_feeds(
         &self,
         _caller: ApiCaller,
@@ -571,13 +662,24 @@ pub trait ApiExecutor: Send + Sync + 'static {
     }
 }
 
+#[cfg(feature = "opaque")]
+#[derive(Default)]
+struct BridgeGrants {
+    tokens: TokenRegistry,
+    pending: std::collections::BTreeMap<TokenId, (ApiCaller, [u8; 32], tokio::time::Instant)>,
+}
+
 struct Shared<E> {
+    mcp_pool: std::sync::OnceLock<Option<rtk_crypto::ComputePool>>,
+    #[cfg(feature = "opaque")]
+    bridge: tokio::sync::Mutex<BridgeGrants>,
     executor: Arc<E>,
     tokens: TokenRegistry,
     shutdown: CancellationToken,
     uid: u32,
 }
 struct Connection<E> {
+    mcp: Arc<tokio::sync::Mutex<Option<mcp::Grant>>>,
     shared: Arc<Shared<E>>,
     guard: Option<Arc<LoopbackHttpGuard>>,
 }
@@ -585,6 +687,7 @@ impl<E> Clone for Connection<E> {
     fn clone(&self) -> Self {
         Self {
             shared: self.shared.clone(),
+            mcp: self.mcp.clone(),
             guard: self.guard.clone(),
         }
     }
@@ -593,8 +696,10 @@ impl<E> Clone for Connection<E> {
 /// A bound local service. `run` owns every connection and waits for shutdown completion. The
 /// optional TCP listener is created only when the validated configuration explicitly enables it.
 pub struct LocalApi<E> {
-    local: UnixPeerListener,
+    local: PeerListener,
+    #[cfg(unix)]
     socket: PathBuf,
+    #[cfg(unix)]
     socket_inode: (u64, u64),
     loopback: Option<(TcpListener, Arc<LoopbackHttpGuard>)>,
     loopback_label: &'static str,
@@ -608,6 +713,7 @@ impl<E: ApiExecutor> LocalApi<E> {
         executor: Arc<E>,
         loopback: &LoopbackConfig,
     ) -> Result<Self> {
+        #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         let decision = loopback.decision(tokens.clone())?;
         let loopback_label = decision.label();
@@ -618,15 +724,21 @@ impl<E: ApiExecutor> LocalApi<E> {
             LoopbackDecision::Disabled => None,
         };
         let socket = socket.as_ref().to_path_buf();
-        let local = UnixPeerListener::bind(&socket, expected_uid).await?;
+        let local = PeerListener::bind(&socket, expected_uid).await?;
+        #[cfg(unix)]
         let metadata = std::fs::symlink_metadata(&socket)?;
         Ok(Self {
             local,
+            #[cfg(unix)]
             socket,
+            #[cfg(unix)]
             socket_inode: (metadata.dev(), metadata.ino()),
             loopback: tcp,
             loopback_label,
             shared: Arc::new(Shared {
+                mcp_pool: Default::default(),
+                #[cfg(feature = "opaque")]
+                bridge: Default::default(),
                 executor,
                 tokens,
                 shutdown: CancellationToken::new(),
@@ -661,7 +773,7 @@ impl<E: ApiExecutor> LocalApi<E> {
                 accepted = self.local.accept(), if tasks.len() < MAX_CONNECTIONS => {
                     match accepted {
                         Ok((socket, _peer)) => {
-                            tasks.spawn(connection(socket, Connection { shared: self.shared.clone(), guard: None }));
+                            tasks.spawn(connection(socket, Connection { shared: self.shared.clone(), mcp: Default::default(), guard: None }));
                         }
                         Err(rtk_ipc::IpcError::PeerUidMismatch { .. } | rtk_ipc::IpcError::PeerCredentials(_)) => {},
                         Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
@@ -669,7 +781,7 @@ impl<E: ApiExecutor> LocalApi<E> {
                 },
                 accepted = async { match &self.loopback { Some((listener, guard)) => listener.accept().await.map(|(socket, _)| (socket, guard.clone())), None => std::future::pending().await } }, if tasks.len() < MAX_CONNECTIONS => {
                     match accepted {
-                        Ok((socket, guard)) => { tasks.spawn(connection(socket, Connection { shared: self.shared.clone(), guard: Some(guard) })); },
+                        Ok((socket, guard)) => { tasks.spawn(connection(socket, Connection { shared: self.shared.clone(), mcp: Default::default(), guard: Some(guard) })); },
                         Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
                     }
                 }
@@ -682,9 +794,11 @@ impl<E: ApiExecutor> LocalApi<E> {
 }
 impl<E> Drop for LocalApi<E> {
     fn drop(&mut self) {
+        #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         self.shared.shutdown.cancel();
         // Do not remove a replacement installed at this path after our listener was bound.
+        #[cfg(unix)]
         if std::fs::symlink_metadata(&self.socket)
             .is_ok_and(|m| (m.dev(), m.ino()) == self.socket_inode)
         {
@@ -702,13 +816,22 @@ async fn connection<
 ) {
     let shutdown = state.shared.shutdown.clone();
     let router = Router::new()
+        .route(
+            &format!("{}/{{operation}}", mcp::PREFIX),
+            post(mcp::issue::<E>),
+        )
         .route("/openapi.json", get(document::<E>))
         .route("/v1/agents", post(mint_agent::<E>))
         .route("/v1/agents/{principal}/token", post(issue_agent::<E>))
         .route("/v1/authority-feeds", post(authority_feeds::<E>))
+        .route("/v1/authority", post(authority_call::<E>))
         .route("/v1/agents/{principal}/revoke", post(revoke_agent::<E>))
-        .route("/v1/operations/{operation}", post(operation::<E>))
-        .with_state(state);
+        .route("/v1/operations/{operation}", post(operation::<E>));
+    #[cfg(feature = "opaque")]
+    let router = router
+        .route(crate::roles::bridge::GRANT, post(bridge_grant::<E>))
+        .route(crate::roles::bridge::REDEEM, post(bridge_redeem::<E>));
+    let router = router.with_state(state);
     let mut builder = hyper::server::conn::http1::Builder::new();
     builder
         .timer(TokioTimer::new())
@@ -896,11 +1019,21 @@ pub fn reported(
     proposal: Option<rtk_types::ProposalId>,
     reason: Option<&str>,
 ) -> Result<Value> {
+    reported_with_retry(operation, outcome, proposal, reason, None)
+}
+
+pub(crate) fn reported_with_retry(
+    operation: OperationId,
+    outcome: Outcome,
+    proposal: Option<rtk_types::ProposalId>,
+    reason: Option<&str>,
+    retry: Option<rtk_types::DurationMs>,
+) -> Result<Value> {
     let value = serde_json::json!({
         "operation": operation, "schema": operation.spec().schema_id(),
         "reply": { "status": "reported", "outcome": outcome,
             "result": null, "proposal_id": proposal,
-            "retry_after": if outcome == Outcome::Overloaded { Some(rtk_types::DurationMs::from_millis(100)) } else { None },
+            "retry_after": if outcome == Outcome::Overloaded { Some(retry.unwrap_or(rtk_types::DurationMs::from_millis(100))) } else { None },
             "reason": reason }
     });
     validate(operation, &value)?;
@@ -968,9 +1101,16 @@ async fn operation<E: ApiExecutor>(
     Path(name): Path<String>,
     request: Request,
 ) -> Response {
-    let caller = match authorize(&state, request.headers()) {
-        Ok(caller) => caller,
+    let invocation = match mcp::Invocation::take(&state, request.headers()).await {
+        Ok(value) => value,
         Err(status) => return status.into_response(),
+    };
+    let caller = match &invocation {
+        Some(grant) => grant.caller(),
+        None => match authorize(&state, request.headers()) {
+            Ok(caller) => caller,
+            Err(status) => return status.into_response(),
+        },
     };
     let spec = match rtk_api::operation(&name) {
         Ok(spec) => spec,
@@ -1005,6 +1145,14 @@ async fn operation<E: ApiExecutor>(
         Ok(Err(_)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
         Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
     };
+    let grant_expires = if let Some(grant) = invocation {
+        match grant.verify(&state, name, bytes.clone()).await {
+            Ok(expiry) => Some(expiry),
+            Err(status) => return status.into_response(),
+        }
+    } else {
+        None
+    };
     let request = match spec.decode_request(&bytes) {
         Ok(request) => request,
         Err(error) if matches!(error.outcome(), Outcome::BoundViolated { .. }) => {
@@ -1033,21 +1181,44 @@ async fn operation<E: ApiExecutor>(
             if ended {
                 return None;
             }
-            let value = if let Some(value) = initial {
+            let active = || {
+                state.shared.tokens.is_active(caller.0.token)
+                    && grant_expires
+                        .is_none_or(|end| rtk_env::Clock::now(&rtk_env::SystemClock) < end)
+            };
+            let value = if !active() {
+                Ok(None)
+            } else if let Some(value) = initial {
                 Ok(Some(value))
             } else {
+                let expiry = async {
+                    if let Some(end) = grant_expires {
+                        let left = end.saturating_since(rtk_env::Clock::now(&rtk_env::SystemClock));
+                        tokio::time::sleep(Duration::from_millis(left.as_millis())).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                };
+                tokio::pin!(expiry);
                 tokio::select! {
+                    biased;
                     _ = state.shared.shutdown.cancelled() => Ok(None),
+                    _ = &mut expiry => Ok(None),
                     changed = changes.changed() => {
-                        if changed.is_err() { Ok(None) } else if state.shared.tokens.is_active(caller.0.token) {
-                            match spec.decode_request(&arguments) {
-                                Ok(request) => execute(&state, caller, request).await.map(Some),
-                                Err(_) => Err(Error::malformed("SSE request contract")),
+                        if changed.is_err() || !active() {
+                            Ok(None)
+                        } else if let Ok(request) = spec.decode_request(&arguments) {
+                            tokio::select! {
+                                _ = state.shared.shutdown.cancelled() => Ok(None),
+                                _ = &mut expiry => Ok(None),
+                                result = execute(&state, caller, request) => result.map(|value| active().then_some(value)),
                             }
-                        } else { Ok(None) }
+                        } else {
+                            Err(Error::malformed("SSE request contract"))
+                        }
                     },
                     _ = tokio::time::sleep(STREAM_HEARTBEAT) => {
-                        if state.shared.tokens.is_active(caller.0.token) {
+                        if active() {
                             return Some((Ok::<_, Error>(Bytes::from_static(b": keepalive\n\n")), (state, changes, None, arguments, caller, false)));
                         }
                         Ok(None)
@@ -1135,5 +1306,217 @@ async fn authority_feeds<E: ApiExecutor>(
     {
         Ok(()) => json_response(serde_json::json!({ "status": "completed" })),
         Err(error) => json_response(serde_json::json!({ "outcome": error.outcome() })),
+    }
+}
+
+/// A separate registry makes a bridge grant unusable as a daemon client credential.
+#[cfg(feature = "opaque")]
+async fn bridge_grant<E: ApiExecutor>(
+    State(state): State<Connection<E>>,
+    request: Request,
+) -> Response {
+    let Ok((caller, _)) = authorize(&state, request.headers()) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if state.guard.is_some() || caller.frontend.is_some() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Ok(Some(body)) = tokio::time::timeout(
+        REQUEST_DEADLINE,
+        read_private(request.into_body(), 32, None),
+    )
+    .await
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Ok(digest) = <[u8; 32]>::try_from(body.as_slice()) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let mut grants = state.shared.bridge.lock().await;
+    let BridgeGrants { tokens, pending } = &mut *grants;
+    let now = tokio::time::Instant::now();
+    pending.retain(|id, (_, _, expiry)| {
+        if *expiry > now {
+            return true;
+        }
+        tokens.revoke(*id);
+        false
+    });
+    if pending.len() >= MAX_CONNECTIONS {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    let Ok(token) = tokens.mint(&mut rtk_crypto::OsRng) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    pending.insert(token.id(), (caller, digest, now + REQUEST_DEADLINE));
+    let bytes = zeroize::Zeroizing::new(token.authorization_header().as_str().as_bytes().to_vec());
+    private_response(bytes)
+}
+
+#[cfg(feature = "opaque")]
+async fn bridge_redeem<E: ApiExecutor>(
+    State(state): State<Connection<E>>,
+    request: Request,
+) -> Response {
+    if state.guard.is_some() || request.headers().contains_key(header::ORIGIN) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Ok(Some(value)) = one_header(request.headers(), "authorization") else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let (caller, digest, expires) = {
+        let mut grants = state.shared.bridge.lock().await;
+        let Ok(id) = grants.tokens.verify_authorization(value) else {
+            return StatusCode::UNAUTHORIZED.into_response();
+        };
+        grants.tokens.revoke(id);
+        let Some(grant) = grants.pending.remove(&id) else {
+            return StatusCode::UNAUTHORIZED.into_response();
+        };
+        grant
+    };
+    let Ok(Some(body)) = tokio::time::timeout_at(
+        expires,
+        read_private(request.into_body(), crate::roles::bridge::LIMIT, None),
+    )
+    .await
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if tokio::time::Instant::now() >= expires
+        || !state.shared.tokens.is_active(caller.token)
+        || rtk_crypto::sha256(&body) != digest
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let call = match crate::roles::bridge::authority_frame(&body) {
+        Ok(call) => call,
+        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    let executor = &state.shared.executor;
+    let Ok(wire) = executor.authority_call(caller, call.frame).await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Some((platform, registration)) = call.preferences else {
+        return private_response(wire);
+    };
+    match crate::roles::bridge::preferences_reply(
+        executor.bridge_state(),
+        platform,
+        registration,
+        &wire,
+    )
+    .await
+    {
+        Ok(reply) => private_response(reply),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+pub(crate) fn private_response(reply: zeroize::Zeroizing<Vec<u8>>) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "application/octet-stream"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        Bytes::from_owner(reply),
+    )
+        .into_response()
+}
+
+/// The authority service takes binary frames that can carry enrollment bearers and OPAQUE
+/// messages, so it is served only to the UID-checked socket and never to browser code.
+async fn authority_call<E: ApiExecutor>(
+    State(state): State<Connection<E>>,
+    request: Request,
+) -> Response {
+    let (caller, _) = match authorize(&state, request.headers()) {
+        Ok(caller) => caller,
+        Err(status) => return status.into_response(),
+    };
+    if state.guard.is_some() || caller.frontend.is_some() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    // The frame is read once into its own zeroizing allocation, whose size the sender announces.
+    let announced = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok()?.parse::<usize>().ok());
+    let Some(announced) = announced else {
+        return StatusCode::LENGTH_REQUIRED.into_response();
+    };
+    let frame = match tokio::time::timeout(
+        REQUEST_DEADLINE,
+        read_private(
+            request.into_body(),
+            rtk_ipc::MAX_FRAME_SIZE,
+            Some(announced),
+        ),
+    )
+    .await
+    {
+        Ok(Some(bytes)) => bytes,
+        _ => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    match state.shared.executor.authority_call(caller, frame).await {
+        Ok(reply) => private_response(reply),
+        Err(error) => json_response(serde_json::json!({ "outcome": error.outcome() })),
+    }
+}
+
+#[cfg(test)]
+mod private_body_tests {
+    use super::*;
+    use futures::stream;
+
+    fn chunked(total: usize, chunk: usize) -> Body {
+        let chunks: Vec<std::result::Result<Vec<u8>, std::io::Error>> =
+            (0..total / chunk).map(|_| Ok(vec![7; chunk])).collect();
+        Body::from_stream(stream::iter(chunks))
+    }
+
+    #[tokio::test]
+    async fn a_private_body_is_read_into_one_allocation_of_its_announced_size() {
+        // Growing a buffer would leave each smaller, unwiped copy behind; the read never grows.
+        let bytes = read_private(chunked(100 * 1024, 1024), 1024 * 1024, Some(100 * 1024))
+            .await
+            .unwrap();
+        assert_eq!((bytes.len(), bytes.capacity()), (100 * 1024, 100 * 1024));
+    }
+
+    #[tokio::test]
+    async fn a_private_body_is_read_whole_whether_or_not_its_frames_can_be_wiped() {
+        // An exclusive frame is wiped after it is copied, never before; a frame another handle
+        // can see is copied and left as it is.
+        let seen = Bytes::from(vec![5; 64]);
+        let frames: Vec<std::result::Result<Bytes, std::io::Error>> = vec![
+            Ok(Bytes::from(vec![7; 64])),
+            Ok(seen.clone()),
+            Ok(Bytes::from(vec![9; 64])),
+        ];
+        let body = Body::from_stream(stream::iter(frames));
+        let read = read_private(body, 1024, Some(192)).await.unwrap();
+        let expected: Vec<u8> = [[7; 64], [5; 64], [9; 64]].concat();
+        assert_eq!(*read, expected);
+        assert_eq!(seen[..], [5; 64], "memory another handle sees is untouched");
+    }
+
+    #[tokio::test]
+    async fn a_private_body_over_its_bound_or_its_announcement_is_refused() {
+        assert!(
+            read_private(chunked(4000, 1000), 3999, Some(1))
+                .await
+                .is_none()
+        );
+        assert!(
+            read_private(chunked(4000, 1000), 8000, Some(8001))
+                .await
+                .is_none()
+        );
+        assert!(
+            read_private(chunked(4000, 1000), 4000, None)
+                .await
+                .is_some()
+        );
     }
 }

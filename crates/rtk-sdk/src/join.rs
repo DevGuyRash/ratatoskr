@@ -6,7 +6,7 @@ use crate::store::kind;
 use crate::{Result, SdkError};
 use rtk_mls::KeyPackage;
 use rtk_proto::Signed;
-use rtk_types::{DeviceId, Outcome, PrincipalId, RequestId, SpaceId, Timestamp};
+use rtk_types::{DeviceId, Discoverability, Outcome, PrincipalId, RequestId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 
 /// Requester-signed admission intent. It carries no note or private consent rule.
@@ -231,19 +231,7 @@ impl Endpoint {
     /// Create the signed invitation that a controller sends back to the requester.
     pub async fn approve_join_request(&self, request: RequestId) -> Result<JoinHandoff> {
         self.run(move |ctx| {
-            let pending: PendingJoinRequest = ctx
-                .tx
-                .get(kind::JOIN_REQUEST, request.as_bytes())?
-                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            let record = crate::space::load(ctx.tx, pending.space)?;
-            if !record.policy.holds(ctx.principal()?, "admit")
-                && !record.policy.holds(ctx.principal()?, "invite")
-            {
-                return Err(SdkError::Outcome(Outcome::PolicyDenied));
-            }
-            if pending.expires <= ctx.now {
-                return Err(SdkError::Outcome(Outcome::NotAdmitted));
-            }
+            let pending = pending_request(ctx, request)?;
             let invitation = crate::space::invite_requested(
                 ctx,
                 pending.space,
@@ -376,37 +364,127 @@ impl crate::BrokerClient {
             .await?;
         let card: Signed<rtk_proto::Card> =
             rtk_codec::from_slice(&accepted.data.ok_or(SdkError::Outcome(Outcome::NotFound))?)?;
+        if card.statement.subject != rtk_proto::CardSubject::Space(space)
+            || card.statement.join_mode != Some(rtk_proto::JoinMode::RequestToJoin)
+        {
+            return Err(Outcome::NotAdmitted.into());
+        }
+        let public = card
+            .statement
+            .admission_key
+            .ok_or(Outcome::PolicyInputStale)?;
         endpoint
-            .run(move |ctx| {
-                let value = &card.statement;
-                if value.subject != rtk_proto::CardSubject::Space(space)
-                    || value.version == 0
-                    || value.join_mode == Some(rtk_proto::JoinMode::InviteOnly)
-                {
-                    return Err(Outcome::NotAdmitted.into());
-                }
-                let facts = crate::facts::load(ctx.tx, value.owner)?
-                    .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
-                if !facts
-                    .device_set_with_trust(ctx.now, &ctx.inner.trust)?
-                    .active_device_keys()
-                    .any(|key| card.verify(&key).is_ok())
-                {
-                    return Err(Outcome::SignatureInvalid.into());
-                }
-                Ok(crate::AdmissionPublicKey {
+            .run(move |ctx| match verify_card(ctx, &card, false) {
+                Ok(true) => Ok(crate::AdmissionPublicKey {
                     space,
-                    generation: rtk_types::Generation(value.version),
-                    public: value
-                        .admission_key
-                        .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?,
-                })
+                    generation: rtk_types::Generation(card.statement.version),
+                    public,
+                }),
+                Ok(false) => Err(Outcome::SignatureInvalid.into()),
+                Err(SdkError::Outcome(Outcome::TargetUnavailable)) => {
+                    Err(Outcome::PolicyInputStale.into())
+                }
+                Err(error) => Err(error),
             })
             .await
     }
 }
 
+// Bind the publisher selected at key retrieval to the subsequent invitation.
+// Browsing a directory alone cannot establish who owns a space.
+pub(crate) fn owner_matches(ctx: &Ctx<'_>, space: SpaceId, owner: PrincipalId) -> Result<bool> {
+    Ok(ctx
+        .tx
+        .get::<PrincipalId>("selected-join-owner", space.as_bytes())?
+        .is_none_or(|p| p == owner))
+}
+
+fn verify_card(ctx: &Ctx<'_>, card: &Signed<rtk_proto::Card>, listed: bool) -> Result<bool> {
+    let value = &card.statement;
+    if value.version == 0 || value.issued_at > ctx.now {
+        return Ok(false);
+    }
+    match value.subject {
+        rtk_proto::CardSubject::Principal(principal) if principal != value.owner => {
+            return Ok(false);
+        }
+        rtk_proto::CardSubject::Space(space) => {
+            if let Some(record) = crate::space::find(ctx.tx, space)? {
+                if record.policy.creator != value.owner
+                    || (listed && record.policy.policy.discoverability != Discoverability::Listed)
+                {
+                    return Ok(false);
+                }
+            } else if !owner_matches(ctx, space, value.owner)? {
+                return Ok(false);
+            }
+        }
+        _ => {}
+    }
+    let owner = crate::facts::load(ctx.tx, value.owner)?
+        .ok_or(SdkError::Outcome(Outcome::TargetUnavailable))?;
+    if owner.credential.statement.expiry <= ctx.now {
+        return Ok(false);
+    }
+    let devices = owner.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+    if !owner.chain.iter().any(|entry| {
+        let certificate = &entry.certificate.statement;
+        certificate.issued_at <= value.issued_at
+            && devices
+                .device(certificate.device)
+                .is_some_and(|device| device.is_active())
+            && card.verify(&certificate.device_key).is_ok()
+    }) {
+        return Ok(false);
+    }
+    let key = match value.subject {
+        rtk_proto::CardSubject::Space(_) => rtk_codec::to_vec(&(value.subject, value.owner))?,
+        rtk_proto::CardSubject::Principal(_) => rtk_codec::to_vec(&value.subject)?,
+    };
+    let digest = rtk_crypto::sha256(&rtk_codec::to_vec(value)?);
+    if let Some((version, old)) = ctx
+        .tx
+        .get::<(u64, [u8; 32])>("directory-card-version", &key)?
+        && (value.version < version || (value.version == version && old != digest))
+    {
+        return Ok(false);
+    }
+    ctx.tx
+        .put("directory-card-version", &key, &(value.version, digest))?;
+
+    if !listed && let rtk_proto::CardSubject::Space(space) = value.subject {
+        ctx.tx
+            .put("selected-join-owner", space.as_bytes(), &value.owner)?;
+    }
+    Ok(true)
+}
+
 impl Endpoint {
+    /// Verify listings against authenticated owner/device state before exposing any card.
+    /// Unresolved owners require an authenticated KT/device-set lookup by the transport.
+    pub async fn verify_directory_cards(
+        &self,
+        cards: Vec<Signed<rtk_proto::Card>>,
+    ) -> Result<Vec<rtk_proto::Card>> {
+        self.run(move |ctx| {
+            let mut verified = Vec::new();
+            let mut unresolved = false;
+            for card in cards {
+                match verify_card(ctx, &card, true) {
+                    Ok(true) => verified.push(card.statement),
+                    Ok(false) => {}
+                    Err(SdkError::Outcome(Outcome::TargetUnavailable)) => unresolved = true,
+                    Err(error) => return Err(error),
+                }
+            }
+            if unresolved && verified.is_empty() {
+                return Err(Outcome::TargetUnavailable.into());
+            }
+            Ok(verified)
+        })
+        .await
+    }
+
     /// Build a signed space card with its current public admission key. The directory publisher
     /// submits this artifact through the ordinary sequenced listing path; no private key leaves.
     /// The card version is the admission-key generation used by a requester's HPKE envelope.
@@ -416,7 +494,6 @@ impl Endpoint {
         name: String,
         description: String,
     ) -> Result<Signed<rtk_proto::Card>> {
-        let key = self.admission_public_key(space).await?;
         self.run(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
             if !record.policy.holds(ctx.principal()?, "invite")
@@ -424,70 +501,72 @@ impl Endpoint {
             {
                 return Err(Outcome::PolicyDenied.into());
             }
-            if name.trim().is_empty() || name.len() > 256 || description.len() > 4096 {
-                return Err(Outcome::Malformed.into());
-            }
-            Ok(Signed::sign(
-                rtk_proto::Card {
-                    subject: rtk_proto::CardSubject::Space(space),
-                    version: key.generation.0,
-                    name,
-                    description,
-                    capabilities: Vec::new(),
-                    accepted_operations: Vec::new(),
-                    join_mode: Some(rtk_proto::JoinMode::RequestToJoin),
-                    admission_key: Some(key.public),
-                    label: record.policy.label,
-                    label_history: "admission key publication".into(),
-                    owner: ctx.principal()?,
-                    egress: Default::default(),
-                    availability: None,
-                    gateway: None,
-                    handle: None,
-                    issued_at: ctx.now,
-                },
-                ctx.inner.keys().signing(),
-            )?)
+            let key =
+                crate::admission_key::current_key(ctx, space)?.ok_or(Outcome::PolicyInputStale)?;
+            sign_card(
+                ctx,
+                key,
+                name,
+                description,
+                rtk_proto::JoinMode::RequestToJoin,
+                record.policy.label,
+            )
         })
         .await
     }
 }
 
+fn sign_card(
+    ctx: &Ctx<'_>,
+    key: crate::AdmissionPublicKey,
+    name: String,
+    description: String,
+    join_mode: rtk_proto::JoinMode,
+    label: rtk_types::ConfidentialityLabel,
+) -> Result<Signed<rtk_proto::Card>> {
+    if name.trim().is_empty() || name.len() > 256 || description.len() > 4096 {
+        return Err(Outcome::Malformed.into());
+    }
+    Ok(Signed::sign(
+        rtk_proto::Card {
+            subject: rtk_proto::CardSubject::Space(key.space),
+            version: key.generation.0,
+            name,
+            description,
+            capabilities: Vec::new(),
+            accepted_operations: Vec::new(),
+            join_mode: Some(join_mode),
+            admission_key: Some(key.public),
+            label,
+            label_history: "admission key publication".into(),
+            owner: ctx.principal()?,
+            egress: Default::default(),
+            availability: None,
+            gateway: None,
+            handle: None,
+            issued_at: ctx.now,
+        },
+        ctx.inner.keys().signing(),
+    )?)
+}
+
 /// The broker space policy this endpoint last saw, from the broker's authenticated notices.
 pub(crate) const BROKER_POLICY: &str = "native-broker-policy";
 
-/// Whether the card a requester would read differs from the one the current admission key needs
-/// (§13.9): a Listed space lists a card carrying exactly the key every current holder shares, and
-/// lists nothing while no such key exists.
-pub(crate) fn card_stale(
-    ctx: &mut Ctx<'_>,
-    record: &crate::space::SpaceRecord,
-    stored: Option<&rtk_broker::SpacePolicy>,
-) -> Result<bool> {
-    let listed = stored.is_some_and(|p| p.visibility == rtk_types::Discoverability::Listed);
-    if record.policy.policy.discoverability != rtk_types::Discoverability::Listed {
-        return Ok(listed);
-    }
-    let Some(key) = crate::admission_key::current_key(ctx, record.space)? else {
-        return Ok(listed);
-    };
-    Ok(!stored
-        .and_then(|policy| policy.card.as_ref())
-        .is_some_and(|card| card_current(card, record, &key)))
+/// Changing a listing requires both rights. An Unlisted handle only needs administration.
+pub(crate) fn may_publish(
+    policy: &rtk_broker::SpacePolicy,
+    visibility: Discoverability,
+    principal: PrincipalId,
+) -> bool {
+    use rtk_broker::policy::{holds, rights};
+    let held = policy.rights_of(principal);
+    holds(&held, rights::ADMIN)
+        && ((policy.visibility != Discoverability::Listed && visibility != Discoverability::Listed)
+            || holds(&held, rights::LIST))
 }
 
-/// Whether `principal` may list the space's card: the broker's `list` right, which the broker
-/// checks for every listing step (§13.9).
-pub(crate) fn may_list(stored: Option<&rtk_broker::SpacePolicy>, principal: PrincipalId) -> bool {
-    stored.is_some_and(|policy| {
-        rtk_broker::policy::holds(
-            &policy.rights_of(principal),
-            rtk_broker::policy::rights::LIST,
-        )
-    })
-}
-
-fn card_current(
+pub(crate) fn card_current(
     card: &Signed<rtk_proto::Card>,
     record: &crate::space::SpaceRecord,
     key: &crate::AdmissionPublicKey,
@@ -497,6 +576,7 @@ fn card_current(
         && card.admission_key == Some(key.public)
         && card.version == key.generation.0
         && card.name == record.policy.name
+        && card.label == record.policy.label
         && card.join_mode == Some(record.policy.policy.join_mode)
 }
 
@@ -512,47 +592,36 @@ pub(crate) fn apply_listing(
 ) -> Result<()> {
     policy.join_mode = record.policy.policy.join_mode;
     policy.card = None;
-    if record.policy.policy.discoverability != rtk_types::Discoverability::Listed {
+    let visibility = record.policy.policy.discoverability;
+    if visibility == Discoverability::Private {
         return Ok(());
     }
-    policy.visibility = rtk_types::Discoverability::Unlisted;
+    policy.visibility = Discoverability::Unlisted;
     let Some(key) = crate::admission_key::current_key(ctx, record.space)? else {
         return Ok(());
     };
     if let Some(card) = stored
+        .filter(|policy| policy.visibility == visibility)
         .and_then(|policy| policy.card.as_ref())
         .filter(|card| card_current(card, record, &key))
     {
         policy.card = Some(card.clone());
-    } else if may_list(stored, ctx.principal()?) {
+    } else if may_publish(stored.unwrap_or(policy), visibility, ctx.principal()?) {
         let description = stored
             .and_then(|policy| policy.card.as_ref())
             .map(|card| card.statement.description.clone())
             .unwrap_or_default();
-        policy.card = Some(Signed::sign(
-            rtk_proto::Card {
-                subject: rtk_proto::CardSubject::Space(record.space),
-                version: key.generation.0,
-                name: record.policy.name.clone(),
-                description,
-                capabilities: Vec::new(),
-                accepted_operations: Vec::new(),
-                join_mode: Some(record.policy.policy.join_mode),
-                admission_key: Some(key.public),
-                label: record.policy.label,
-                label_history: "admission key publication".into(),
-                owner: ctx.principal()?,
-                egress: Default::default(),
-                availability: None,
-                gateway: None,
-                handle: None,
-                issued_at: ctx.now,
-            },
-            ctx.inner.keys().signing(),
+        policy.card = Some(sign_card(
+            ctx,
+            key,
+            record.policy.name.clone(),
+            description,
+            record.policy.policy.join_mode,
+            record.policy.label,
         )?);
     }
     if policy.card.is_some() {
-        policy.visibility = rtk_types::Discoverability::Listed;
+        policy.visibility = visibility;
     }
     Ok(())
 }
@@ -572,7 +641,7 @@ impl Endpoint {
                 let record = crate::space::load(ctx.tx, space)?;
                 let mut policy = ctx
                     .tx
-                    .get::<rtk_broker::SpacePolicy>("native-broker-policy", space.as_bytes())?
+                    .get::<rtk_broker::SpacePolicy>(BROKER_POLICY, space.as_bytes())?
                     .unwrap_or(crate::local_broker::initial_policy(&record)?);
                 policy.generation = rtk_types::Generation(
                     policy
@@ -590,10 +659,7 @@ impl Endpoint {
         let _: rtk_broker::wire::AuthorityAck = client
             .request(&change, std::time::Duration::from_secs(10))
             .await?;
-        self.run_changed(move |ctx| {
-            ctx.tx
-                .put("native-broker-policy", space.as_bytes(), &change.policy)
-        })
-        .await
+        self.run_changed(move |ctx| ctx.tx.put(BROKER_POLICY, space.as_bytes(), &change.policy))
+            .await
     }
 }

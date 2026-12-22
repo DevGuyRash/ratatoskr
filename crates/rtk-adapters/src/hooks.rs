@@ -1,6 +1,8 @@
 //! Tier B lifecycle-hook installers for Claude Code and Codex.
 
-use std::fs::{self, File};
+use std::fs;
+#[cfg(unix)]
+use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 

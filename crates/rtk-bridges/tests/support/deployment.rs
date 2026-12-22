@@ -1,0 +1,193 @@
+//! A real in-process broker with test-PKI members, shared by the service tests. The broker is
+//! the production library (`rtk_broker::BrokerBuilder`), so authority-journal registrations,
+//! membership locks and fencing behave as deployed.
+#![allow(dead_code)]
+use super::{enrollment, sdk};
+use rtk_broker::{BrokerBuilder, BrokerKeys, Leases, ProviderPush, TrustAnchor};
+use rtk_crypto::{KeyClass, SeededRng, SigningKey};
+use rtk_proto::PrincipalKind;
+use rtk_sdk::{BrokerClient, WssConnector};
+use rtk_store::{SqliteJournalStore, SqlitePrimaryStore};
+use rtk_testkit::TestCa;
+use rtk_types::KeyCustody;
+use std::sync::Arc;
+
+pub struct Deployment {
+    pub pki: sdk::Pki,
+    pub broker: rtk_broker::Broker<SqlitePrimaryStore, SqliteJournalStore>,
+    pub ca: TestCa,
+    pub port: u16,
+    pub dir: tempfile::TempDir,
+}
+impl Deployment {
+    pub async fn start() -> Self {
+        Self::start_on(Arc::new(rtk_env::SystemClock)).await
+    }
+    /// As [`Self::start`], with every endpoint, the broker and the test PKI reading `clock`.
+    pub async fn start_on(clock: Arc<dyn rtk_env::Clock>) -> Self {
+        let mut pki = sdk::Pki::new(clock);
+        let seed = [61; 32];
+        let keys = BrokerKeys::from_seed(&seed, "bridges-test").unwrap();
+        // The members pin exactly the broker that serves them.
+        let mut signing_seed = zeroize::Zeroizing::new([0; 32]);
+        rtk_crypto::hkdf_sha256(
+            b"ratatoskr.broker.keys/1",
+            &seed,
+            b"ratatoskr.broker.signing",
+            &mut *signing_seed,
+        )
+        .unwrap();
+        pki.broker =
+            SigningKey::generate(&mut SeededRng::from_seed(*signing_seed), KeyClass::Broker);
+        assert_eq!(pki.broker.verifying_key(), keys.verifying_key());
+        let dir = tempfile::tempdir().unwrap();
+        let ca = TestCa::new();
+        let leases = Leases::single(keys.broker_id());
+        let broker = BrokerBuilder::new(
+            SqlitePrimaryStore::open(dir.path().join("primary.db")).unwrap(),
+            SqliteJournalStore::open(dir.path().join("authority.db")).unwrap(),
+            SqliteJournalStore::open(dir.path().join("evidence.db")).unwrap(),
+            keys,
+            leases,
+            pki.clock.clone(),
+            Arc::new(ca.issue_localhost().server_config()),
+            "127.0.0.1:0".parse().unwrap(),
+            rtk_broker::operator_statement(&rtk_broker::config::OperatorConfig {
+                independence: Default::default(),
+                gateway_configs: Vec::new(),
+                operator: "bridge test operator".into(),
+                jurisdiction: "test".into(),
+                client_ip_retention: "test lifetime".into(),
+                session_log_retention: "test lifetime".into(),
+                audit_log_retention: "test lifetime".into(),
+                delivery_record_retention: "test lifetime".into(),
+                link_webhook_log_retention: "test lifetime".into(),
+                join_request_retention: "test lifetime".into(),
+                call_metadata_retention: "test lifetime".into(),
+                at_rest_encryption: "test fixture only".into(),
+                backup_retention_days: None,
+                legal_demand_policy: "test fixture only".into(),
+                transparency_report_cadence: "test fixture only".into(),
+                roles: Vec::new(),
+                inclusion: None,
+            }),
+            Arc::new(ProviderPush::new(None, None)),
+            dir.path().join("state"),
+        )
+        .trust(vec![TrustAnchor {
+            org: pki.org,
+            root: pki.root.verifying_key(),
+            authorities: vec![pki.authority_cert.clone()],
+            namespace: None,
+            probationary: false,
+        }])
+        .start()
+        .await
+        .unwrap();
+        let port = broker.local_addr().port();
+        Self {
+            pki,
+            broker,
+            ca,
+            port,
+            dir,
+        }
+    }
+    /// Enroll a member and publish its identity in the broker's key-transparency log.
+    pub async fn member(&self, seed: u64, kind: PrincipalKind, custody: KeyCustody) -> sdk::Member {
+        let member = enrollment::enroll_custody(&self.pki, seed, kind, custody).await;
+        self.register(&member).await;
+        member
+    }
+    /// Publish an enrolled member's identity in the key-transparency log.
+    pub async fn register(&self, member: &sdk::Member) {
+        let identity = member.endpoint.identity().await.unwrap();
+        self.broker
+            .kt_append(
+                rtk_kt::LookupIdentifier::Principal(member.principal),
+                rtk_kt::KtEntry {
+                    principal: member.principal,
+                    devices: vec![identity.certificate.statement.clone()],
+                    custodian_keys: Vec::new(),
+                    credentials: vec![identity.credential.statement.clone()],
+                    controller_set: identity.credential.statement.controller_set.clone(),
+                    attributes: Vec::new(),
+                },
+                self.pki.now(),
+            )
+            .unwrap();
+    }
+    pub fn connector(&self) -> WssConnector {
+        WssConnector::new(
+            sdk::loopback_network(&self.ca, self.pki.clock.clone(), &[self.port]),
+            rtk_net::Destination::parse(&format!("wss://127.0.0.1:{}/v1/ws", self.port)).unwrap(),
+            rtk_net::Limits {
+                request_bytes: rtk_proto::MAX_FRAME_LEN,
+                response_bytes: rtk_proto::MAX_FRAME_LEN,
+                ..Default::default()
+            },
+        )
+    }
+    pub async fn client(&self, member: &sdk::Member) -> Arc<BrokerClient> {
+        let client = Arc::new(BrokerClient::start_bootstrap(
+            member.endpoint.clone(),
+            self.connector(),
+        ));
+        client.connected(sdk::WAIT).await.unwrap();
+        client
+    }
+}
+
+impl Deployment {
+    /// Admit `joiner` into `space` created by `owner`, over the broker's native membership
+    /// commit path.
+    pub async fn join(
+        &self,
+        owner: &sdk::Member,
+        owner_client: &BrokerClient,
+        joiner: &sdk::Member,
+        space: rtk_types::SpaceId,
+    ) {
+        let invitation = owner
+            .endpoint
+            .invite(space, joiner.principal)
+            .await
+            .unwrap();
+        let offer = match joiner
+            .endpoint
+            .consider_invitation(invitation)
+            .await
+            .unwrap()
+        {
+            rtk_sdk::JoinDecision::Offer(offer) => *offer,
+            rtk_sdk::JoinDecision::Held { .. } => sdk::accept_from_airlock(joiner, space).await,
+            rtk_sdk::JoinDecision::Declined => panic!("the invitee's manifest allows the join"),
+        };
+        let pending = owner.endpoint.admit(offer).await.unwrap();
+        owner.endpoint.bind_native_admission(pending).await.unwrap();
+        owner
+            .endpoint
+            .commit_native_change(owner_client, pending.commit)
+            .await
+            .unwrap();
+        let welcome = owner.endpoint.welcome(pending).await.unwrap();
+        joiner.endpoint.accept_welcome(welcome).await.unwrap();
+        sdk::eventually(&joiner.endpoint, || async {
+            joiner.endpoint.create_space_locator(space).await.is_ok()
+        })
+        .await;
+    }
+}
+
+impl Deployment {
+    /// Publish a newly created space to the broker and let every client pick it up.
+    pub async fn publish(
+        &self,
+        owner: &sdk::Member,
+        client: &BrokerClient,
+        space: rtk_types::SpaceId,
+    ) {
+        owner.endpoint.publish_space(client, space).await.unwrap();
+        client.flush();
+    }
+}

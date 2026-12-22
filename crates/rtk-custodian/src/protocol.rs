@@ -71,6 +71,82 @@ pub enum GenerateSpec {
     MacKey,
 }
 
+impl GenerateSpec {
+    /// Whether this creates a value of `kind`: a signing key for a signing or SSH key, a token
+    /// for a token, password or opaque value, a MAC key for a MAC key.
+    pub fn creates(&self, kind: rtk_types::SecretKind) -> bool {
+        use rtk_types::SecretKind;
+        match self {
+            Self::Ed25519SigningKey => matches!(kind, SecretKind::SigningKey | SecretKind::SshKey),
+            Self::MacKey => kind == SecretKind::MacKey,
+            Self::Token { .. } => matches!(
+                kind,
+                SecretKind::Token | SecretKind::Password | SecretKind::Opaque
+            ),
+        }
+    }
+}
+
+/// Credential text that crosses the creator channel to the custodian, such as an authorization
+/// code or a PKCE verifier: zeroized when dropped, never shown by `Debug`, and serialized only
+/// as a field of an ingest call (see `secret_text`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretText(zeroize::Zeroizing<String>);
+impl SecretText {
+    /// The text, for the one call that sends it.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+impl From<String> for SecretText {
+    fn from(text: String) -> Self {
+        Self(zeroize::Zeroizing::new(text))
+    }
+}
+impl From<&str> for SecretText {
+    fn from(text: &str) -> Self {
+        Self::from(text.to_owned())
+    }
+}
+impl std::fmt::Debug for SecretText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretText(..)")
+    }
+}
+/// The one serialized form of a [`SecretText`]: a field of an ingest call, which crosses only
+/// the creator channel to the custodian, whose receiver holds each frame in zeroizing memory.
+/// The type itself is not `Serialize`, so nothing else can embed it in a serialized value.
+mod secret_text {
+    use super::SecretText;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(text: &SecretText, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(text.expose())
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<SecretText, D::Error> {
+        String::deserialize(deserializer).map(SecretText::from)
+    }
+    pub mod option {
+        use super::SecretText;
+        use serde::{Deserialize, Deserializer, Serializer};
+
+        pub fn serialize<S: Serializer>(
+            text: &Option<SecretText>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            match text {
+                Some(text) => serializer.serialize_some(text.expose()),
+                None => serializer.serialize_none(),
+            }
+        }
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<SecretText>, D::Error> {
+            Option::<String>::deserialize(deserializer).map(|text| text.map(SecretText::from))
+        }
+    }
+}
+
 /// What `exchange` asks an issuer for (§7.11 "exchange": the custodian performs the issuance
 /// itself through the network policy; the value is seen by the issuer and the custodian only).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,11 +156,13 @@ pub struct ExchangeSpec {
     /// The OAuth client identifier.
     pub client_id: String,
     /// An authorization code obtained by the creator's browser (single-use).
-    pub code: String,
+    #[serde(with = "secret_text")]
+    pub code: SecretText,
     /// The redirect URI the code was issued for.
     pub redirect_uri: String,
     /// The PKCE code verifier, if the code was issued with a challenge.
-    pub code_verifier: Option<String>,
+    #[serde(with = "secret_text::option")]
+    pub code_verifier: Option<SecretText>,
     /// For a twin (MRA-2): the twin's own request and a second code from the same account and
     /// scope; the custodian mints both and arms twin gating.
     pub twin: Option<Box<TwinExchange>>,
@@ -100,9 +178,11 @@ pub struct TwinExchange {
     /// The twin secret's metadata and policy.
     pub request: IngestRequest,
     /// The second authorization code.
-    pub code: String,
+    #[serde(with = "secret_text")]
+    pub code: SecretText,
     /// Its PKCE verifier.
-    pub code_verifier: Option<String>,
+    #[serde(with = "secret_text::option")]
+    pub code_verifier: Option<SecretText>,
 }
 
 /// Calls on the ingest socket.
@@ -182,6 +262,12 @@ pub enum IngestAnswer {
     NeedsPolicy {
         /// The lineage the policy must name.
         lineage: LineageId,
+    },
+    /// A custody backup was opened with the recovery key (§7.9): the custodian adopts its
+    /// identity and holds its secrets again when it next starts.
+    Restored {
+        /// The custodian identity restored.
+        custodian: X25519Public,
     },
     /// Refused with a typed outcome.
     Refused(Outcome),
@@ -312,6 +398,12 @@ pub struct UseAnswer {
     /// The use waits for its spend-register winner: reserve (`PrepareReserve`, publish,
     /// `ReplayReserve`), then repeat the call with the same passport.
     pub reserve: Option<ReserveRequest>,
+    /// The custodian refused this use at admission, or deferred it for a reservation, with no
+    /// earlier attempt bound to its key: nothing was sent to the destination for it. Only then
+    /// may a provider reservation be released (spec 12 §4.3); any other refusal, including a
+    /// failure after a call, says nothing about the destination.
+    #[serde(default)]
+    pub before_call: bool,
 }
 
 /// `secret.relay`.

@@ -14,6 +14,9 @@ const RETIRED: &str = "monetary-reservation-retired";
 const STARTED: &str = "monetary-provider-started";
 fn load(ctx: &Ctx<'_>, id: BudgetId) -> Result<BudgetLedger> {
     let mut ledger: BudgetLedger = ctx.tx.get(LEDGER, &id.0)?.ok_or(Outcome::NotFound)?;
+    if ledger.id() != id {
+        return Err(crate::store::corrupt("monetary ledger id"));
+    }
     if ledger.reservations().next().is_some() {
         // Normalize the earlier monolithic row once, retaining every charge and binding.
         store(ctx, &mut ledger)?;
@@ -26,20 +29,6 @@ fn load(ctx: &Ctx<'_>, id: BudgetId) -> Result<BudgetLedger> {
         .map(|(_, row)| row)
         .collect();
     Ok(ledger.restore_reservations(rows)?)
-}
-/// Charge every reservation of one ledger still open at a restart at its maximum (§14.3).
-fn recover_ledger(ctx: &Ctx<'_>, key: &[u8]) -> Result<()> {
-    let header: BudgetLedger = ctx.tx.require(LEDGER, key, "monetary ledger")?;
-    let mut ledger = load(ctx, header.id())?;
-    let reserved: Vec<_> = ledger
-        .reservations()
-        .filter(|r| r.state == rtk_delivery::ReservationState::Reserved)
-        .map(|r| r.id)
-        .collect();
-    for id in reserved {
-        ledger.settle_ambiguous(id)?;
-    }
-    store(ctx, &mut ledger)
 }
 fn reservation_key(id: BudgetId, attempt: AttemptId) -> Vec<u8> {
     [id.0.as_slice(), attempt.as_bytes()].concat()
@@ -430,37 +419,21 @@ impl Endpoint {
         .await
     }
     /// After a proxy crash, reservations remain charged at the maximum until direct usage reports reconcile them (§14.3).
-    /// Each ledger recovers on its own: one this endpoint cannot read stays as stored, is
-    /// reported, and refuses its own operations, while every other ledger recovers and the
-    /// endpoint opens.
     pub async fn recover_monetary_budgets(&self) -> Result<()> {
         self.run_changed(move |ctx| {
-            let ids: Vec<Vec<u8>> = {
-                let mut statement = ctx
-                    .tx
-                    .raw()
-                    .prepare("SELECT key FROM sdk_records WHERE kind=?1 ORDER BY key")?;
-                statement
-                    .query_map([LEDGER], |row| row.get::<_, Vec<u8>>(0))?
-                    .collect::<std::result::Result<_, _>>()?
-            };
-            for key in ids {
-                ctx.tx.raw().execute_batch("SAVEPOINT monetary_recovery")?;
-                match recover_ledger(ctx, &key) {
-                    Ok(()) => ctx.tx.raw().execute_batch("RELEASE monetary_recovery")?,
-                    Err(error) => {
-                        ctx.tx.raw().execute_batch(
-                            "ROLLBACK TO monetary_recovery; RELEASE monetary_recovery",
-                        )?;
-                        tracing::error!(
-                            target: "rtk_sdk",
-                            outcome = %error.outcome(),
-                            "a monetary ledger could not be recovered; it stays as stored"
-                        );
-                    }
+            ctx.recover_records(LEDGER, |ctx, key| {
+                let id = BudgetId(crate::store::exact(key, "monetary ledger key")?);
+                let mut ledger = load(ctx, id)?;
+                let reserved: Vec<_> = ledger
+                    .reservations()
+                    .filter(|r| r.state == rtk_delivery::ReservationState::Reserved)
+                    .map(|r| r.id)
+                    .collect();
+                for id in reserved {
+                    ledger.settle_ambiguous(id)?;
                 }
-            }
-            Ok(())
+                store(ctx, &mut ledger)
+            })
         })
         .await
     }

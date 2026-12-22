@@ -390,40 +390,62 @@ async fn bridge_operations_follow_the_e3_gate_and_notify_uses_real_registration_
     let daemon = Daemon::start().await;
     let up = daemon.up().await;
     let registration = RegistrationId::from_bytes([102; 16]);
+    let attach = |platform| BridgeAttachRequest {
+        space: up.solo.space,
+        principal: up.principal,
+        platform,
+        mode: rtk_proto::BridgeMode::Mirror,
+        operator: "operator".into(),
+        infrastructure: "infrastructure".into(),
+        stance: rtk_types::E3Stance::AtMostOnce,
+        approval: None,
+        relay_certificate: None,
+    };
+    // A platform whose ingest/mirror evidence is not recorded stays unavailable (PRD §25 E3).
     outcome(
         daemon
-            .call::<ops::BridgeAttach>(&BridgeAttachRequest {
-                space: up.solo.space,
-                principal: up.principal,
-                platform: Platform::Email,
-                mode: rtk_proto::BridgeMode::Mirror,
-                operator: "operator".into(),
-                infrastructure: "infrastructure".into(),
-                stance: rtk_types::E3Stance::AtMostOnce,
-                approval: None,
-            })
+            .call::<ops::BridgeAttach>(&attach(Platform::Voice))
             .await,
         Outcome::CapabilityAbsent,
+    );
+    outcome(
+        daemon
+            .call::<ops::BridgeAttach>(&attach(Platform::Matrix))
+            .await,
+        Outcome::CapabilityAbsent,
+    );
+    // The email bridge has its evidence, but a solo space cannot carry a bridge (`bridge:attach`
+    // does not exist there), so no ceremony is offered for it.
+    outcome(
+        daemon
+            .call::<ops::BridgeAttach>(&attach(Platform::Email))
+            .await,
+        Outcome::PolicyDenied,
     );
     outcome(
         daemon
             .call::<ops::BridgeDetach>(&RegistrationRequest { registration })
             .await,
-        Outcome::CapabilityAbsent,
+        Outcome::NotFound,
     );
-    outcome(
-        daemon.call::<ops::BridgeList>(&page(None, 10)).await,
-        Outcome::CapabilityAbsent,
+    assert!(
+        completed(daemon.call::<ops::BridgeList>(&page(None, 10)).await)
+            .items
+            .is_empty(),
+        "an unapproved attachment is not listed"
     );
     outcome(
         daemon
             .call::<ops::BridgeLink>(&BridgeLinkRequest {
                 registration,
                 principal: up.principal,
-                platform_account: "mail account".into(),
+                platform_account: "workspace/user".into(),
+                proposal: None,
+                code: None,
+                confirmation: None,
             })
             .await,
-        Outcome::CapabilityAbsent,
+        Outcome::NotFound,
     );
     outcome(
         daemon
@@ -433,7 +455,7 @@ async fn bridge_operations_follow_the_e3_gate_and_notify_uses_real_registration_
                 confirmation: None,
             })
             .await,
-        Outcome::CapabilityAbsent,
+        Outcome::NotFound,
     );
     outcome(
         daemon
@@ -449,6 +471,7 @@ async fn bridge_operations_follow_the_e3_gate_and_notify_uses_real_registration_
                 choice: DigestChoice::EveryMessage,
                 cadence: DigestCadence::Immediate,
                 credential: None,
+                target: "owner@example.test".into(),
             })
             .await,
         Outcome::PolicyDenied,

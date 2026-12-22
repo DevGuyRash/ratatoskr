@@ -84,9 +84,19 @@ async fn listings_require_the_owners_signature_binding_and_monotone_version() {
             .unwrap()
             .is_empty()
     );
-    let mut unresolved = card;
+    let mut unresolved = card.clone();
     unresolved.subject = CardSubject::Principal(rtk_types::PrincipalId::from_bytes([86; 16]));
     unresolved.owner = rtk_types::PrincipalId::from_bytes([86; 16]);
+    let mut expected_for_batch = card;
+    expected_for_batch.version = 3;
+    let mixed = vec![
+        Signed::sign(unresolved.clone(), &key).unwrap(),
+        Signed::sign(expected_for_batch.clone(), &key).unwrap(),
+    ];
+    assert_eq!(
+        bob.endpoint.verify_directory_cards(mixed).await.unwrap(),
+        vec![expected_for_batch]
+    );
     assert_eq!(
         bob.endpoint
             .verify_directory_cards(vec![Signed::sign(unresolved, &key).unwrap()])
