@@ -287,7 +287,7 @@ impl Registration {
     pub fn operational_defaults(&self) -> &rtk_types::OperationalDefaults {
         &self.operational
     }
-    pub(crate) fn retry_policy(&self) -> rtk_delivery::RetryPolicy {
+    pub fn retry_policy(&self) -> rtk_delivery::RetryPolicy {
         rtk_delivery::RetryPolicy {
             base: self.operational.retry_backoff_base,
             cap: self.operational.retry_backoff_cap,
@@ -385,6 +385,19 @@ impl Registration {
             || self.state(now) != State::Proposed
         {
             return Err(Error::policy("member delivery binding"));
+        }
+        self.declared = true;
+        Ok(())
+    }
+
+    /// A ping goes out from the broker, which journals the registration itself; the registrant's
+    /// endpoint publishes its sealed declaration.
+    pub fn bind_ping(&mut self, device: DeviceId, now: Timestamp) -> Result<()> {
+        if self.config.kind != Kind::Ping
+            || self.config.device != device
+            || self.state(now) != State::Proposed
+        {
+            return Err(Error::policy("ping binding"));
         }
         self.declared = true;
         Ok(())

@@ -177,6 +177,26 @@ impl VerifiedProfile {
             .map_err(|_| Error::signature("sender profile signature"))?;
         Ok(Self(profile.statement))
     }
+    /// Reviewed generic Standard Webhooks sender (§25 E4) with an asymmetric `v1a` key: the event ID
+    /// and attempt time are signed. A sender that publishes no profile of its own fixes no retry
+    /// horizon, so the full deployment retention stays and the registration says so.
+    pub fn standard(source: String) -> Result<Self> {
+        let p = SenderProfile {
+            source,
+            scheme: Scheme::Standard {
+                mode: SigningMode::Ed25519,
+                headers: HeaderSet::Standard,
+            },
+            secret_holder: SecretHolder::Source,
+            event_id: EventIdentity::SignedWebhookId,
+            creation_time: None,
+            freshness: Freshness::SignedAttemptFiveMinutes,
+            retry_and_redrive_horizon: None,
+            max_body: defaults::INGEST_BODY_MAX_SIZE,
+        };
+        p.validate()?;
+        Ok(Self(p))
+    }
     /// Reviewed GitHub convention: HMAC-SHA256 over the raw body; the delivery id is unsigned.
     pub fn github(source: String) -> Result<Self> {
         let p = SenderProfile {

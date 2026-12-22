@@ -72,6 +72,10 @@ pub struct Egress<'a> {
     pub burn: &'a BurnClass,
     pub burn_by: Option<Timestamp>,
 }
+/// The `age` recipient a sink published, which its events are encrypted to.
+pub fn recipient(text: &str) -> Result<age::x25519::Recipient> {
+    text.parse().map_err(|_| Error::malformed("age recipient"))
+}
 /// No mutable bytes accessor, and no Debug implementation for plaintext event data.
 #[derive(Clone)]
 pub struct FrozenEvent {
