@@ -52,6 +52,10 @@ const REVOCATION: &str = "link-revocation";
 const CREATE_INTENT: &str = "link-create-intent";
 const PASTE: &str = "link-paste";
 const PASTE_CONSENT: &str = "link-paste-consent";
+/// What a `link-created` control told this device of a link, its own or another member's.
+const DECLARED: &str = "link-declared";
+/// The sealed control that tells the room a link stopped serving.
+pub(crate) const REVOKED_CONTROL: &str = "link-revoked";
 const WRAP_INFO: &[u8] = b"ratatoskr.sdk.link-credential/1";
 /// The most unexpired links one endpoint keeps state for.
 const MAX_LINKS: usize = 4096;
@@ -160,6 +164,106 @@ pub struct LinkCreated {
 struct Reference {
     space: SpaceId,
     origin: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Declared {
+    space: SpaceId,
+    creator: PrincipalId,
+    level: LinkLevel,
+    ended_at: Option<Timestamp>,
+}
+
+pub(crate) fn note_declared(ctx: &Ctx<'_>, d: &Declaration) -> Result<()> {
+    if ctx
+        .tx
+        .get::<Declared>(DECLARED, d.link.as_bytes())?
+        .is_none()
+    {
+        ctx.tx.put(
+            DECLARED,
+            d.link.as_bytes(),
+            &Declared {
+                space: d.space,
+                creator: d.creator,
+                level: d.level,
+                ended_at: None,
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Record that a link ended: the creator's record forgets its holder factor, and the room's
+/// indicator and label stop counting it.
+fn record_ended(ctx: &mut Ctx<'_>, space: SpaceId, link: LinkId, cause: EndedBy) -> Result<()> {
+    if let Some(mut state) = ctx.tx.get::<Saved>(RECORD, link.as_bytes())? {
+        if state.ended.is_none() {
+            state.ended = Some(cause);
+            state.ended_at = Some(ctx.now);
+            ctx.tx.put(RECORD, link.as_bytes(), &state)?;
+        }
+        ctx.tx.delete(SECRET, link.as_bytes())?;
+        ctx.tx.delete(PASSPHRASE, link.as_bytes())?;
+    }
+    if let Some(mut declared) = ctx.tx.get::<Declared>(DECLARED, link.as_bytes())? {
+        if declared.space != space {
+            return Err(Outcome::TargetMismatch.into());
+        }
+        declared.ended_at.get_or_insert(ctx.now);
+        ctx.tx.put(DECLARED, link.as_bytes(), &declared)?;
+    }
+    crate::egress::end_link_path(ctx, space, link)
+}
+
+/// Queue the room's notice that `link` stopped serving, once.
+fn announce_ended(ctx: &mut Ctx<'_>, space: SpaceId, link: LinkId) -> Result<()> {
+    if ctx
+        .tx
+        .get::<Declared>(DECLARED, link.as_bytes())?
+        .is_some_and(|d| d.ended_at.is_some())
+    {
+        return Ok(());
+    }
+    let record = crate::space::load(ctx.tx, space)?;
+    crate::outbox::queue(
+        ctx,
+        Compose::new(
+            space,
+            record.main_thread,
+            Payload::Control(rtk_proto::ControlPayload::Domain {
+                name: REVOKED_CONTROL.into(),
+                body: rtk_codec::to_vec(&link)?,
+            }),
+        ),
+    )?;
+    Ok(())
+}
+
+/// Another member says a link stopped serving. Only those who may revoke it are believed
+/// (§13.8): its creator, a holder of its level's right, or a space admin.
+pub(crate) fn receive_revocation(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    sender: PrincipalId,
+    bytes: &[u8],
+) -> Result<()> {
+    let link: LinkId = rtk_codec::from_slice(bytes)?;
+    // A device that joined after the declaration never counted the link.
+    let Some(declared) = ctx.tx.get::<Declared>(DECLARED, link.as_bytes())? else {
+        return Ok(());
+    };
+    let record = crate::space::load(ctx.tx, space)?;
+    if declared.space != space
+        || (declared.creator != sender
+            && !record.policy.holds(sender, "space:admin")
+            && !record
+                .policy
+                .holds(sender, &format!("link:create:{:?}", declared.level)))
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    record_ended(ctx, space, link, EndedBy::Revoked)
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -822,13 +926,17 @@ pub(crate) fn ledger_links(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<
 }
 
 impl Endpoint {
-    /// The space a link this endpoint created or imported belongs to.
+    /// The space of a link this endpoint created, imported, or saw declared in a space, so that
+    /// an administrator can inspect and revoke another member's link (§13.8).
     pub async fn link_scope(&self, link: LinkId) -> Result<Option<SpaceId>> {
         self.run(move |ctx| {
+            if let Some(reference) = ctx.tx.get::<Reference>(REFERENCE, link.as_bytes())? {
+                return Ok(Some(reference.space));
+            }
             Ok(ctx
                 .tx
-                .get::<Reference>(REFERENCE, link.as_bytes())?
-                .map(|reference| reference.space))
+                .get::<Declared>(DECLARED, link.as_bytes())?
+                .map(|declared| declared.space))
         })
         .await
     }
@@ -1730,13 +1838,8 @@ impl BrokerClient {
             .run_changed(move |ctx| {
                 ctx.tx
                     .put(REVOCATION, link.as_bytes(), &(space, retained))?;
-                if let Some(mut state) = ctx.tx.get::<Saved>(RECORD, link.as_bytes())? {
-                    state.ended = Some(EndedBy::Revoked);
-                    state.ended_at = Some(ctx.now);
-                    ctx.tx.put(RECORD, link.as_bytes(), &state)?;
-                }
-                ctx.tx.delete(SECRET, link.as_bytes())?;
-                ctx.tx.delete(PASSPHRASE, link.as_bytes())
+                announce_ended(ctx, space, link)?;
+                record_ended(ctx, space, link, EndedBy::Revoked)
             })
             .await
             .map_err(|_| SdkError::from(Outcome::OutcomeUnknown { reason: None }))?;
@@ -1807,31 +1910,21 @@ impl BrokerClient {
                 .await
             {
                 Ok(_) => {
-                    let link = d.link;
+                    let (space, link) = (d.space, d.link);
                     self.endpoint
                         .run_changed(move |ctx| {
-                            if let Some(mut state) = ctx.tx.get::<Saved>(RECORD, link.as_bytes())? {
-                                state.ended = Some(EndedBy::Invalidated);
-                                state.ended_at = Some(ctx.now);
-                                ctx.tx.put(RECORD, link.as_bytes(), &state)?;
-                            }
-                            ctx.tx.delete(SECRET, link.as_bytes())?;
-                            ctx.tx.delete(PASSPHRASE, link.as_bytes())
+                            announce_ended(ctx, space, link)?;
+                            record_ended(ctx, space, link, EndedBy::Invalidated)
                         })
                         .await?;
                     ended.push(d.link);
                 }
                 // Already ended elsewhere (revoked, expired): nothing left to end.
                 Err(error) if error.outcome() == Outcome::NotFound => {
-                    let link = d.link;
+                    let (space, link) = (d.space, d.link);
                     self.endpoint
                         .run_changed(move |ctx| {
-                            if let Some(mut state) = ctx.tx.get::<Saved>(RECORD, link.as_bytes())? {
-                                state.ended = Some(EndedBy::Invalidated);
-                                state.ended_at = Some(ctx.now);
-                                ctx.tx.put(RECORD, link.as_bytes(), &state)?;
-                            }
-                            Ok(())
+                            record_ended(ctx, space, link, EndedBy::Invalidated)
                         })
                         .await?;
                 }

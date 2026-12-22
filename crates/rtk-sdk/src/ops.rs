@@ -450,7 +450,6 @@ pub(crate) fn apply_sequenced(
                     bytes,
                 )?;
             }
-            #[cfg(feature = "gateway")]
             "link-created" if !history_only => {
                 crate::egress::record_link_declaration(
                     ctx,
@@ -459,6 +458,13 @@ pub(crate) fn apply_sequenced(
                     header.statement.sender_device,
                     bytes,
                 )?;
+            }
+            crate::links::REVOKED_CONTROL => {
+                if let Err(error) =
+                    crate::links::receive_revocation(ctx, record.space, sender, bytes)
+                {
+                    return Ok(Some(void(error)?));
+                }
             }
             crate::egress::REATTEST => {
                 crate::egress::apply_reattestation(ctx, record.space, sender, bytes)?;

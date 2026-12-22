@@ -521,7 +521,6 @@ pub(crate) fn check_join_declaration(
 
 /// Consume rtk-links' existing sealed `link-created` control, authenticated by its MLS header.
 /// This records declared standing paths; it never manufactures a link or a journal receipt.
-#[cfg(feature = "gateway")]
 pub(crate) fn record_link_declaration(
     ctx: &Ctx<'_>,
     space: SpaceId,
@@ -615,5 +614,20 @@ pub(crate) fn record_link_declaration(
             Err(Outcome::PolicyDenied.into())
         };
     }
+    crate::links::note_declared(ctx, &declaration)?;
     ctx.tx.put("standing-plaintext-path", &storage, &path)
+}
+
+/// The link no longer serves: its join path and destination stop counting (§13.8).
+pub(crate) fn end_link_path(ctx: &Ctx<'_>, space: SpaceId, link: rtk_types::LinkId) -> Result<()> {
+    let object = rtk_codec::to_vec(&rtk_labels::ledger::ExportedObjectId::Link(link))?;
+    let storage = [space.as_bytes().as_slice(), object.as_slice()].concat();
+    if let Some(mut path) = ctx
+        .tx
+        .get::<StandingPath>("standing-plaintext-path", &storage)?
+    {
+        path.revoked = true;
+        ctx.tx.put("standing-plaintext-path", &storage, &path)?;
+    }
+    Ok(())
 }
