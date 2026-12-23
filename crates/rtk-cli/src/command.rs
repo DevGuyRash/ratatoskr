@@ -3725,6 +3725,7 @@ async fn warn_expiring(client: &SurfaceClient) {
         let what = match item.what {
             rtk_api::dto::ExpiringThing::Credential => "credential",
             rtk_api::dto::ExpiringThing::ConsentReview => "reviewed consent",
+            rtk_api::dto::ExpiringThing::RecoveryObjection => "time to object to a recovery",
         };
         eprintln!("The {what} of {} {when}: {}.", item.principal, item.remedy);
     }

@@ -113,15 +113,17 @@ Until the 72 hours are over, no device of yours has a high-risk right: nobody ca
 
 ### When somebody objects
 
-Every device you had before the recovery can object (`rtk controller object`), and nobody can tell from the record who is honest. So an objection stops the new keys for good, but it takes nothing else away: the new device goes on reading and writing. It can no longer remove or link devices, and no other recovery takes your controllers over until the objection is settled:
+A device that learns of a recovery with your code says so with every `rtk` command and in `rtk daemon status`, with the time until when it can object and the command. Every device you had immediately before can object, also after the recovered one removed it: `rtk controller object` on the daemon's machine, or `rtkd recovery object --state-dir DIR` on your own device, which asks the broker itself. On an installed service that takes root (`sudo /opt/ratatoskr/rtkd device object --service NAME --proposal ID`) or your own device, because an agent there must not be able to stop you. A device that was removed earlier has no voice.
+
+Nobody can tell from the record who is honest. So an objection stops the new keys for good, but it takes nothing else away: the new device goes on reading and writing. It can no longer remove or link devices, and no other recovery takes your controllers over until the objection is settled:
 
 - **Your daemon and your recovery code together** remove any other device, also the one that objected and the one that decided for you: `rtk enroll --remove-with-code <device>` on the daemon's machine, `rtkd recovery settle` on a device of your own with that text and the code, and `rtk enroll --settle <proof>` with what it prints. The next code counts from then on. After that start the replacement again; the 72 hours begin anew. The daemon must not itself have come back through a recovery.
-- **The device that decides for you** removes the one the recovery brought, if the recovery was not yours. The code of that recovery is void then, and no command makes another yet (`docs/FOLLOWUPS.md`).
+- **The device that decides for you** removes the one the recovery brought, if the recovery was not yours: `rtkd recovery object --state-dir DIR --remove`. The code of that recovery is void then, and no command makes another yet (`docs/FOLLOWUPS.md`).
 - **The organization's identity authority** establishes your controllers again.
 
 What somebody else can do with a part of this:
 
-- **Your code** is enough to become you, if no device you had objects within 72 hours. Whoever has it can also read and write as you at once and remove your other devices, and a removed device cannot reach the broker any more to object. Keep the code apart from your devices, and look into it at once when your spaces show a recovery you did not make.
+- **Anyone with your code** can read and write as you at once and disconnect your devices, and becomes you if none of them objects. If you did not start a recovery, object within 72 hours, even from a disconnected device. Keep the code apart from your devices.
 - **The lost device, unlocked,** decides until the 72 hours are over and can object. It cannot object to its removal with your daemon and your code.
 - **An agent on the daemon's machine** can object as well, or keep the texts from you, and so delay a recovery. It cannot finish one, settle one or put its own keys in: that takes the code.
 - **Your code and your daemon's machine together** are enough for everything.

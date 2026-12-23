@@ -1690,6 +1690,40 @@ impl<'de> Deserialize<'de> for IdentityLogRead {
     }
 }
 
+/// What a device may send without a session about a recovery of its principal (§4.6): the one that the
+/// recovered device removed, whose sessions the broker ended, and the person's own device, which
+/// reads no broker. Each proves itself against the devices the principal had immediately before the
+/// recovery was announced.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RecoveryAppeal {
+    /// Read the recoveries it can object to, or whose contest it can settle.
+    Read(Signed<RecoveryRead>),
+    /// Object to one of them.
+    Object(Signed<rtk_identity::DeviceControllerVeto>),
+    /// Remove the device that a contested recovery brought, as a device that holds the controllers
+    /// in force.
+    Remove(Signed<rtk_identity::DeviceSetRemoval>),
+}
+
+/// The read of [`RecoveryAppeal`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryRead {
+    /// The principal.
+    pub principal: PrincipalId,
+    /// When it was signed; it is good for the broker's replay window.
+    pub at: Timestamp,
+}
+
+impl rtk_proto::Statement for RecoveryRead {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new(
+            "ratatoskr.broker.recovery-read",
+            rtk_crypto::KeyClass::Device,
+        )
+    }
+}
+
 /// One journaled identity event with its receipt.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdentityLogEntry {

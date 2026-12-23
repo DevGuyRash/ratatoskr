@@ -61,6 +61,17 @@ enum DeviceStep {
         #[arg(long)]
         device: rtk_types::DeviceId,
     },
+    /// On the daemon's machine, as root: object to a recovery of an installed service's principal,
+    /// within its 72 hours. The person's own device does that with `rtkd recovery object`.
+    #[cfg(target_os = "linux")]
+    Object {
+        /// The installed service: `endpoint` or `bridge-<platform>`.
+        #[arg(long)]
+        service: String,
+        /// The proposal the recovery is shown under.
+        #[arg(long)]
+        proposal: rtk_types::ProposalId,
+    },
     /// Take on the identity the daemon's machine approved.
     Finish {
         #[arg(long)]
@@ -101,6 +112,16 @@ enum RecoveryStep {
     Use {
         #[arg(long)]
         state_dir: Option<PathBuf>,
+    },
+    /// On your own device: show who recovered with your code, and object once you confirmed that. It
+    /// works within 72 hours, also after your daemon was removed.
+    Object {
+        #[arg(long)]
+        state_dir: PathBuf,
+        /// Also remove the device that recovery brought. This device has to be the one that decides
+        /// for you.
+        #[arg(long)]
+        remove: bool,
     },
     /// Agree with the code to the removal of a device: the text of `rtk enroll --remove-with-code`
     /// comes on the input, with the code typed after it. Shows the code that replaces it.
@@ -660,6 +681,10 @@ fn entry() -> Result<()> {
                 DeviceStep::Revoke { service, device } => {
                     second_device::revoke_as_root(Service::parse(&service)?, device).await
                 }
+                #[cfg(target_os = "linux")]
+                DeviceStep::Object { service, proposal } => {
+                    second_device::object_as_root(Service::parse(&service)?, proposal).await
+                }
                 DeviceStep::Finish { state_dir } => second_device::finish(&state_dir).await,
                 DeviceStep::Confirm { state_dir } => {
                     rtkd_core::secret_confirmation::confirm_device(&state_dir, false).await
@@ -678,6 +703,9 @@ fn entry() -> Result<()> {
                 RecoveryStep::Use {
                     state_dir: Some(state_dir),
                 } => rtkd_core::recovery::replace(&state_dir).await,
+                RecoveryStep::Object { state_dir, remove } => {
+                    rtkd_core::appeal::object_here(&state_dir, remove).await
+                }
                 RecoveryStep::Settle => rtkd_core::recovery::settle().await,
                 RecoveryStep::Finish { state_dir } => rtkd_core::recovery::finish(&state_dir).await,
             }

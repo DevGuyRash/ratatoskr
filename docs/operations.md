@@ -237,3 +237,11 @@ Whoever has the root key can certify members in your name. Stop the server and f
 ## What is not there yet
 
 [The follow-up register](FOLLOWUPS.md#setting-up-a-server) lists what this journey still lacks and what to do by hand meanwhile.
+
+## Recovery of a person's devices
+
+A person can lose the device that decides for them, or learn that somebody used their recovery code. The steps are in `crates/rtkd-core/README.md`, "Replacing the device that decides for you". Three things concern whoever runs the installation:
+
+- On an installed service only root, or the person's own device, objects to a recovery and removes the device that decides: `rtkd device object` and `rtkd device revoke`, both with `--service`.
+- A broker behind a proxy has to pass `POST /v1/recovery` on. It is how a device whose sessions were ended still objects.
+- An identity authority that admits a device with `rtk enroll --admit-recovery` announces the recovery. It cannot see who holds the code. Where an objection is not settled, it identifies the person anew and establishes their controllers again with the `reestablish` step of `rtk enroll --args`.

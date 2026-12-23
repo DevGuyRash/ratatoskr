@@ -18,11 +18,21 @@ Only the first valid announcement of a device counts, by its place in the journa
 
 ## What a thief can do
 
-- **With the code alone:** everything, if nobody objects for 72 hours. §4.6 concedes that for a bearer secret. Until then they read and write as this person and can remove the other devices. After an objection they can remove nobody, and starting again brings them no controllers.
+- **With the code alone:** everything, if nobody objects for 72 hours. §4.6 concedes that for a bearer secret. Until then they read and write as this person and can remove the other devices, except one that decides. A removed device can still object: the broker takes that from it without a session, and nothing else. After an objection they can remove nobody, and starting again brings them no controllers.
 - **With the lost phone, unlocked:** they decide until the window ends and can object. The person's daemon and code together remove the phone, so an objection only delays them.
 - **On the daemon's machine (an agent):** it can object or not pass texts on, so it can delay a recovery. It cannot complete or settle one, because that takes the code. The code that the daemon made for itself is destroyed when the person's own device is linked.
 - **With the code and the daemon's machine:** everything, at once in part and after 72 hours whole.
 - **At the broker:** readers take its time as it is. A broker that helps whoever has the code can date the announcement back to the last entry of the journal, or keep it from the other devices (`docs/FOLLOWUPS.md`).
+
+## Without a session
+
+The broker ends the sessions of a removed device at once, and the person's own device never has one. `POST /v1/recovery` (`RecoveryAppeal`) takes three things, each signed with a device key that the principal had immediately before the recovery was announced:
+
+- to read that recovery and what was objected to it;
+- an objection to it, while its window is open;
+- the removal of the device it brought, once somebody objected, from the device that holds the controllers in force.
+
+The broker keeps with each announcement which devices the transparency log named at that moment. A device that was removed before is not among them.
 
 ## Left as it is
 

@@ -50,6 +50,9 @@ use crate::wire::{decode, encode, state_key};
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AuthorityData {
     pub(crate) sequenced_at: Option<Timestamp>,
+    /// With the announcement of a recovery: the principal's devices immediately before it, as the
+    /// transparency log named them. Each may object to it, also once it is removed (§4.6).
+    pub(crate) present: Option<Vec<rtk_proto::DeviceCertificate>>,
     pub(crate) legacy_encoding: bool,
     pub(crate) retention: Option<rtk_types::RetentionClass>,
     pub(crate) card: Option<crate::authority::StoredCard>,
@@ -68,7 +71,10 @@ pub(crate) struct AuthorityData {
 impl Serialize for AuthorityData {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let legacy = self.legacy_encoding && self.burn_proof.is_none() && self.retention.is_none();
+        let legacy = self.legacy_encoding
+            && self.burn_proof.is_none()
+            && self.retention.is_none()
+            && self.present.is_none();
         let mut fields = match legacy {
             true => serializer.serialize_struct(
                 "AuthorityDataV1",
@@ -77,6 +83,7 @@ impl Serialize for AuthorityData {
             false => serializer.serialize_struct(
                 "AuthorityDataV2",
                 4 + usize::from(self.retention.is_some())
+                    + usize::from(self.present.is_some())
                     + usize::from(self.sequenced_at.is_some()),
             )?,
         };
@@ -85,6 +92,9 @@ impl Serialize for AuthorityData {
         fields.serialize_field("delivery", &self.delivery)?;
         if !legacy {
             fields.serialize_field("burn_proof", &self.burn_proof)?;
+        }
+        if self.present.is_some() {
+            fields.serialize_field("present", &self.present)?;
         }
         if self.retention.is_some() {
             fields.serialize_field("retention", &self.retention)?;
@@ -116,9 +126,18 @@ impl<'de> Deserialize<'de> for AuthorityData {
                 let mut burn_proof = None;
                 let mut retention = None;
                 let mut sequenced_at = None;
+                let mut present = None;
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
                         "sequenced_at" => sequenced_at = map.next_value()?,
+                        "present" => {
+                            let value =
+                                map.next_value::<Option<Vec<rtk_proto::DeviceCertificate>>>()?;
+                            if value.is_none() {
+                                return Err(serde::de::Error::custom("empty device extension"));
+                            }
+                            present = value;
+                        }
                         "card" => card = Some(map.next_value()?),
                         "credential" => credential = Some(map.next_value()?),
                         "delivery" => delivery = Some(map.next_value()?),
@@ -138,6 +157,7 @@ impl<'de> Deserialize<'de> for AuthorityData {
                                     "credential",
                                     "delivery",
                                     "burn_proof",
+                                    "present",
                                     "retention",
                                     "sequenced_at",
                                 ],
@@ -147,6 +167,7 @@ impl<'de> Deserialize<'de> for AuthorityData {
                 }
                 Ok(AuthorityData {
                     sequenced_at,
+                    present,
                     legacy_encoding: burn_proof.is_none(),
                     retention,
                     card: card.ok_or_else(|| serde::de::Error::missing_field("card"))?,

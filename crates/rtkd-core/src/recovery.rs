@@ -474,17 +474,15 @@ pub async fn finish(state: &Path) -> Result<()> {
     let runtime = second_device::second_device(state).await?;
     let endpoint = runtime.endpoint();
     let principal = recovered.approval.certificate.statement.principal;
-    let known = endpoint
-        .identity()
-        .await
-        .is_ok_and(|identity| identity.certificate == recovered.approval.certificate);
-    if !known {
-        let identity = endpoint
+    // A run that was cut off after this step finds the identity installed, and goes on.
+    let identity = match endpoint.identity().await {
+        Ok(identity) if identity.certificate == recovered.approval.certificate => identity,
+        _ => endpoint
             .install_link(recovered.approval)
             .await
-            .map_err(domain)?;
-        runtime.save_bootstrap(identity)?;
-    }
+            .map_err(domain)?,
+    };
+    runtime.save_bootstrap(identity)?;
     endpoint
         .take_identity_notices(recovered.journal)
         .await
@@ -496,11 +494,22 @@ pub async fn finish(state: &Path) -> Result<()> {
         .filter(|key| set.keys().contains(&second_device::material(key)))
         .map(|key| Ok(rtk_api::dto::ControllerKeyId::from(second_device::id(key)?)))
         .collect::<Result<Vec<_>>>()?;
+    let until = state.high_risk_withheld_until();
+    let note = if !controllers.is_empty() {
+        "This device decides for you."
+    } else if state.contested_recovery().is_some() {
+        "Somebody objected to a recovery. Until that is settled no recovery makes a device decide for you: see `rtk enroll --remove-with-code` on your daemon."
+    } else if until.is_some() {
+        "This device decides once the time to object is over. Until then no device of yours has a high-risk right."
+    } else {
+        "This device does not decide: your organization manages your controllers, a change of them is contested, or this device was removed before the time was over."
+    };
     print(&serde_json::json!({
         "principal": principal,
         "device": runtime.device(),
         "controllers": controllers,
-        "objection_until": state.high_risk_withheld_until().map(|until| until.rfc3339()),
+        "objection_until": until.map(|until| until.rfc3339()),
+        "note": note,
     }))
 }
 

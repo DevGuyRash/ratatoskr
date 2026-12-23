@@ -149,6 +149,9 @@ pub enum ExpiringThing {
     /// The allowances of the agent's consent manifest, which a person has to review every 90 days
     /// (PRD §25 F3).
     ConsentReview,
+    /// The time in which a device that was there before can object to a recovery of the principal
+    /// with its recovery code (PRD §4.6).
+    RecoveryObjection,
 }
 
 /// What the endpoint's broker client stopped at. Handling it failed in the endpoint's own

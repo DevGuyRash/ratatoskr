@@ -291,7 +291,7 @@ pub(crate) async fn invite(runtime: &EndpointRuntime) -> Result<String> {
     text(&Signed::sign(invitation, &device_key(runtime)?).map_err(domain)?)
 }
 
-fn device_key(runtime: &EndpointRuntime) -> Result<SigningKey> {
+pub(crate) fn device_key(runtime: &EndpointRuntime) -> Result<SigningKey> {
     runtime
         .identity_keys()?
         .signing_key(rtk_sdk::DEVICE_KEY)
@@ -484,6 +484,27 @@ pub async fn revoke_as_root(
     let request = rtk_api::dto::DeviceRequest { device };
     asked_as_root::<rtk_api::ops::DeviceRevoke>(service, &request).await?;
     print(&serde_json::json!({ "removed": device }))
+}
+
+/// As root, object to the recovery of the installed `service`'s principal that is shown under
+/// `proposal` (§4.6). An objection stops whoever recovered from deciding for good, so on a system
+/// install it is root's or the person's own device's, and no agent's.
+#[cfg(target_os = "linux")]
+pub async fn object_as_root(
+    service: crate::service::Service,
+    proposal: rtk_types::ProposalId,
+) -> Result<()> {
+    let request = rtk_api::dto::IdentityVetoRequest {
+        proposal,
+        recovery: None,
+    };
+    match asked_as_root::<rtk_api::ops::IdentityVeto>(service, &request).await {
+        Ok(_) => {}
+        // The journal holds it.
+        Err(error) if error.outcome() == Outcome::DurablyQueued => {}
+        Err(error) => return Err(error),
+    }
+    print(&serde_json::json!({ "objected": proposal }))
 }
 
 /// How the admission of a second device left the principal's controllers.
@@ -898,7 +919,7 @@ async fn carried(input: &mut DeviceInput) -> Result<String> {
         .map_err(|_| Error::malformed("text carried from the other device"))
 }
 
-fn print(value: &serde_json::Value) -> Result<()> {
+pub(crate) fn print(value: &serde_json::Value) -> Result<()> {
     use std::io::Write;
     let mut output = std::io::stdout().lock();
     writeln!(output, "{value}")?;

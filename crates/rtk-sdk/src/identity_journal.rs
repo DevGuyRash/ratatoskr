@@ -1415,27 +1415,30 @@ impl Endpoint {
     /// Veto, as this device of the principal, the pending statement or open recovery event shown
     /// under `proposal` (§4.6, §12.9). A device veto needs no controller key.
     pub async fn veto_as_device(&self, client: &BrokerClient, proposal: ProposalId) -> Result<()> {
-        let (record, target) = self
-            .run(move |ctx| {
-                let state = settle(ctx)?;
-                let target = target_of(&state, proposal)?;
-                let veto = Signed::sign(
-                    DeviceControllerVeto {
-                        principal: ctx.principal()?,
-                        change: target,
-                    },
-                    ctx.inner.keys().signing(),
-                )?;
-                Ok((IdentityRecord::DeviceVeto(veto), target))
-            })
-            .await?;
+        let veto = self.objection(proposal).await?;
+        let target = veto.statement.change;
         self.submit_identity(
             client,
-            IdentityEvent::Record(record),
+            IdentityEvent::Record(IdentityRecord::DeviceVeto(veto)),
             Submission::Veto(target),
         )
         .await?;
         Ok(())
+    }
+
+    /// This device's signed veto of the pending change or open recovery shown under `proposal`.
+    pub async fn objection(&self, proposal: ProposalId) -> Result<Signed<DeviceControllerVeto>> {
+        self.run(move |ctx| {
+            let target = target_of(&settle(ctx)?, proposal)?;
+            Ok(Signed::sign(
+                DeviceControllerVeto {
+                    principal: ctx.principal()?,
+                    change: target,
+                },
+                ctx.inner.keys().signing(),
+            )?)
+        })
+        .await
     }
 
     /// Journal an identity record signed elsewhere: a recovery-signer veto signed by the native

@@ -390,6 +390,30 @@ pub(crate) struct Recoveries {
     contested: std::collections::BTreeSet<rtk_types::DeviceId>,
     /// The devices whose removal a device and the recovery code decided together.
     pub(crate) settled: std::collections::BTreeSet<rtk_types::DeviceId>,
+    /// The first announcement of each recovered device.
+    announced: Vec<Announced>,
+}
+
+/// The announcement of a recovery in a principal's journal.
+struct Announced {
+    device: rtk_types::DeviceId,
+    event: rtk_identity::RecoveryEvent,
+    /// The principal's devices immediately before.
+    present: Vec<rtk_proto::DeviceCertificate>,
+    /// It and what was journaled against it, each with its place and time.
+    entries: Vec<(u64, rtk_types::Timestamp, AuthorityEvent)>,
+}
+
+impl Announced {
+    /// The device among those that were there before with whose key `signed` is signed.
+    fn signer<T: rtk_proto::Statement + serde::Serialize>(
+        &self,
+        signed: &Signed<T>,
+    ) -> Option<&rtk_proto::DeviceCertificate> {
+        self.present
+            .iter()
+            .find(|device| signed.verify(&device.device_key).is_ok())
+    }
 }
 
 impl Recoveries {
@@ -426,7 +450,7 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    use rtk_identity::{DeviceSetChange, IdentityRecord, RecoveryEvent, RecoveryEventKind};
+    use rtk_identity::{DeviceSetChange, IdentityRecord, RecoveryEventKind};
     use std::collections::BTreeMap;
     let window = rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW;
     let listed = shared
@@ -443,7 +467,6 @@ where
         ..Default::default()
     };
     let mut certificates: BTreeMap<_, Vec<Signed<rtk_proto::DeviceCertificate>>> = BTreeMap::new();
-    let mut events: BTreeMap<rtk_types::DeviceId, RecoveryEvent> = BTreeMap::new();
     let mut code: Option<rtk_crypto::VerifyingKey> = None;
     let mut after = 0u64;
     loop {
@@ -460,20 +483,29 @@ where
             return Ok(found);
         };
         for entry in &page {
-            let Some((AuthorityEvent::IdentityRecord { record, .. }, data)) =
-                crate::journal::recorded_event(entry.body())?
-            else {
+            let Some((event, data)) = crate::journal::recorded_event(entry.body())? else {
                 continue;
             };
-            let (Ok(record), Some(at)) = (IdentityRecord::decode(&record), data.sequenced_at)
-            else {
+            let AuthorityEvent::IdentityRecord { record, .. } = &event else {
+                continue;
+            };
+            let (Ok(record), Some(at)) = (IdentityRecord::decode(record), data.sequenced_at) else {
                 continue;
             };
             if let Some(target) = record.target() {
-                let objected = events.iter().filter(|(_, event)| {
-                    at < event.window_ends() && event.digest().is_ok_and(|digest| digest == target)
-                });
-                found.contested.extend(objected.map(|(device, _)| *device));
+                for announced in &mut found.announced {
+                    if at < announced.event.window_ends()
+                        && announced
+                            .event
+                            .digest()
+                            .is_ok_and(|digest| digest == target)
+                    {
+                        found.contested.insert(announced.device);
+                        announced
+                            .entries
+                            .push((entry.position(), at, event.clone()));
+                    }
+                }
                 continue;
             }
             match record {
@@ -491,7 +523,7 @@ where
                 ) =>
                 {
                     let device = certificate.statement.device;
-                    let event = rtk_identity::recovery_event(
+                    let recovery = rtk_identity::recovery_event(
                         principal,
                         RecoveryEventKind::RecoveredWithRecoveryKey,
                         Some(device),
@@ -500,8 +532,15 @@ where
                         at,
                         window,
                     );
-                    if let Ok(event) = event {
-                        events.entry(device).or_insert(event);
+                    if let Ok(recovery) = recovery
+                        && found.announced.iter().all(|held| held.device != device)
+                    {
+                        found.announced.push(Announced {
+                            device,
+                            event: recovery,
+                            present: data.present.unwrap_or_default(),
+                            entries: vec![(entry.position(), at, event.clone())],
+                        });
                     }
                     found
                         .admitters
@@ -558,6 +597,154 @@ where
         }
         after = last;
     }
+}
+
+/// Answer a device that has no session here about a recovery of its principal (§4.6). An objection is
+/// taken from every device the principal had immediately before the recovery, until its window
+/// ends; the removal of a recovered device from one that holds the controllers in force, once
+/// somebody objected. Nothing else is taken, and what is read is only the recovery itself.
+pub(crate) async fn appeal<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    appeal: crate::wire::RecoveryAppeal,
+) -> BrokerResult<Vec<IdentityLogEntry>>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    use crate::wire::RecoveryAppeal;
+    use rtk_identity::{DeviceSetChange, IdentityRecord};
+    shared.journals.require_not_fail_closed()?;
+    let refused = || BrokerError::refused(Outcome::NotAdmitted);
+    let now = shared.now();
+    let principal = match &appeal {
+        RecoveryAppeal::Read(read) => read.statement.principal,
+        RecoveryAppeal::Object(veto) => veto.statement.principal,
+        RecoveryAppeal::Remove(removal) => removal.statement.principal,
+    };
+    let scope = Scope::Principal(principal);
+    let revoked = shared
+        .journals
+        .authority_state(scope, crate::journal::revoked_principal_key())
+        .await?;
+    if revoked.is_some() || !journal_homed_here(shared, principal).await? {
+        return Err(refused());
+    }
+    let recoveries = recoveries(shared, principal).await?;
+    let record = match appeal {
+        RecoveryAppeal::Read(read) => {
+            let window = shared.limits.replay_window_ms;
+            let at = read.statement.at;
+            if at.saturating_since(now).as_millis() > window
+                || now.saturating_since(at).as_millis() > window
+            {
+                return Err(refused());
+            }
+            let mut entries = Vec::new();
+            for announced in recoveries.announced {
+                let live = now < announced.event.window_ends()
+                    || recoveries.contested.contains(&announced.device);
+                if !live || announced.signer(&read).is_none() {
+                    continue;
+                }
+                for (position, at, event) in announced.entries {
+                    entries.push(IdentityLogEntry {
+                        receipt: receipt(shared, principal, position, &event, at)?,
+                        event,
+                    });
+                }
+            }
+            return Ok(entries);
+        }
+        RecoveryAppeal::Object(veto) => {
+            let of = |announced: &&Announced| {
+                now < announced.event.window_ends()
+                    && announced
+                        .event
+                        .digest()
+                        .is_ok_and(|digest| digest == veto.statement.change)
+            };
+            recoveries
+                .announced
+                .iter()
+                .find(of)
+                .and_then(|announced| announced.signer(&veto))
+                .ok_or_else(refused)?;
+            IdentityRecord::DeviceVeto(veto)
+        }
+        RecoveryAppeal::Remove(removal) => {
+            let signer = recoveries
+                .announced
+                .iter()
+                .find(|announced| announced.device == removal.statement.device)
+                .filter(|announced| recoveries.contested.contains(&announced.device))
+                .and_then(|announced| announced.signer(&removal))
+                .cloned()
+                .ok_or_else(refused)?;
+            let set = shared
+                .kt
+                .entry(principal)?
+                .and_then(|entry| entry.controller_set)
+                .ok_or_else(refused)?;
+            let mut records = rtk_identity::CustodyRecords::default();
+            for signed in standings(shared, principal).await? {
+                if signed.statement.device == signer.device
+                    && let Ok(standing) =
+                        rtk_identity::DeviceStanding::verify(&signed, principal, &signer.device_key)
+                {
+                    records.state(standing.clone());
+                }
+            }
+            if !records.holds_controllers(signer.device, &set) {
+                return Err(refused());
+            }
+            IdentityRecord::DeviceSet(DeviceSetChange::Removed {
+                removal,
+                signer: signer.device_key,
+            })
+        }
+    };
+    let event = rtk_identity::IdentityEvent::Record(record)
+        .to_authority()
+        .map_err(|_| BrokerError::refused(Outcome::Malformed))?;
+    let receipt = journal(shared, principal, &event).await?.receipt;
+    Ok(vec![IdentityLogEntry { receipt, event }])
+}
+
+/// The devices of `principal` that the log names and nobody revoked, where `event` announces that a
+/// recovery signer admitted another: they are the ones that may object (§4.6).
+async fn present<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    principal: rtk_types::PrincipalId,
+    event: &AuthorityEvent,
+) -> BrokerResult<Option<Vec<rtk_proto::DeviceCertificate>>>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let AuthorityEvent::IdentityRecord { record, .. } = event else {
+        return Ok(None);
+    };
+    let Ok(rtk_identity::IdentityRecord::Recovery {
+        certificate: Some(certificate),
+        ..
+    }) = rtk_identity::IdentityRecord::decode(record)
+    else {
+        return Ok(None);
+    };
+    let mut present = Vec::new();
+    for device in shared
+        .kt
+        .entry(principal)?
+        .map(|entry| entry.devices)
+        .unwrap_or_default()
+    {
+        if device.device != certificate.statement.device
+            && !shared.is_revoked(principal, device.device).await?
+        {
+            present.push(device);
+        }
+    }
+    Ok(Some(present))
 }
 
 /// Journal one identity event of the caller's own principal, or a record of the identity
@@ -667,6 +854,7 @@ where
     {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
+    let present = present(shared, principal, event).await?;
     let lease = crate::authority::scope_lease(shared, scope).await?;
     let now = stamp(shared, scope).await?;
     let outcome = shared
@@ -677,6 +865,7 @@ where
             event.dedup_key()?,
             crate::journal::AuthorityData {
                 sequenced_at: Some(now),
+                present,
                 ..Default::default()
             },
             |_| Box::pin(async { Ok(()) }),
