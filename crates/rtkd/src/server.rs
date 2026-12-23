@@ -11,6 +11,10 @@ use std::{
 };
 
 #[derive(Subcommand)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a process parses one step from its command line"
+)]
 pub enum Step {
     /// Set up a broker, an organization with its identity authority, and the connection file other
     /// machines join with.

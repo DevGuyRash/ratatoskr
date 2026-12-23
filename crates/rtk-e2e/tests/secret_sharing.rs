@@ -166,8 +166,7 @@ async fn a_credential_goes_to_no_recipient_whose_custody_does_not_allow_it() {
             need_bits: 0,
         })
         .await
-        .err()
-        .expect("no use is prepared there");
+        .expect_err("no use is prepared there");
     assert_eq!(refused.outcome(), Outcome::UnsupportedForRecipient);
     assert!(refused.to_string().contains("another machine"), "{refused}");
     for party in [person, remote, shared] {

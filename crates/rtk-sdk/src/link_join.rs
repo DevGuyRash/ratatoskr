@@ -866,7 +866,7 @@ impl Endpoint {
     /// guest that left and was invited back as a member did not come by the link.
     pub(crate) async fn remove_guests(&self) -> Result<()> {
         let jobs = self
-            .run(|ctx| Ok(ctx.tx.scan::<(SpaceId, LinkId)>(REMOVAL, &[])?))
+            .run(|ctx| ctx.tx.scan::<(SpaceId, LinkId)>(REMOVAL, &[]))
             .await?;
         for (key, (space, link)) in jobs {
             self.run_changed(move |ctx| {

@@ -40,6 +40,12 @@ pub(crate) const AUTHORITY_KEY: &str = "daemon-identity-authority";
 const RELEASE_KEY: &str = "daemon-release-signer";
 const ORG_FILE: &str = "daemon.org";
 
+/// The identity authority a runtime serves, once it has one, with the key that goes with it.
+type AuthorityInUse = Option<(
+    Arc<crate::identity_authority::LocalAuthority>,
+    Option<Arc<SigningKey>>,
+)>;
+
 /// One persistent SDK endpoint owned by the `run` process.
 #[derive(Clone)]
 pub struct EndpointRuntime {
@@ -77,14 +83,7 @@ pub struct EndpointRuntime {
     /// Whether this runtime belongs to an installed service (§17.5): its own, or that of an agent
     /// the service made. Whoever calls it has a credential the operator's agents hold too.
     installed: bool,
-    pub(crate) identity_authority: Arc<
-        Mutex<
-            Option<(
-                Arc<crate::identity_authority::LocalAuthority>,
-                Option<Arc<SigningKey>>,
-            )>,
-        >,
-    >,
+    pub(crate) identity_authority: Arc<Mutex<AuthorityInUse>>,
 }
 
 /// Public, non-secret identity material used to provision a pinned standalone broker.

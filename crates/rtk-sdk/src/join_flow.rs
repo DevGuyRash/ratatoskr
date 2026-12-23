@@ -47,7 +47,7 @@ enum Phase {
     Redeem,
     /// The creator of a join link: free its ticket, then tell the redeemer.
     Refuse {
-        redemption: rtk_links::ticket::Redemption,
+        redemption: Box<rtk_links::ticket::Redemption>,
         next: AfterSend,
     },
     /// The creator of a join link: use its ticket up, then commit the Add this offer allows.
@@ -381,7 +381,7 @@ fn give_up(ctx: &Ctx<'_>, flow: &mut Flow) -> Result<()> {
     let given = permission::Which::Exchange(flow.progress.request);
     permission::end(ctx, flow.progress.space, given)?;
     flow.phase = Phase::Refuse {
-        redemption: crate::link_join::waiting(ctx, link, flow.progress.request)?.0,
+        redemption: Box::new(crate::link_join::waiting(ctx, link, flow.progress.request)?.0),
         next: AfterSend::Declined,
     };
     store(ctx, flow)
@@ -444,6 +444,7 @@ pub(crate) fn refuse(
 ) -> Result<JoinProgress> {
     let (link, redeemer) = (redemption.link, redemption.principal);
     let next = AfterSend::Declined;
+    let redemption = Box::new(redemption);
     let phase = Phase::Refuse { redemption, next };
     let exchange = (link, space, request, expires);
     start(ctx, exchange, redeemer, phase)
@@ -813,10 +814,9 @@ impl Endpoint {
                                 flow.phase = match (flow.link, &flow.phase) {
                                     (Some(link), Phase::Offer { .. } | Phase::Consume { .. }) => {
                                         Phase::Refuse {
-                                            redemption: crate::link_join::waiting(
-                                                ctx, link, request,
-                                            )?
-                                            .0,
+                                            redemption: Box::new(
+                                                crate::link_join::waiting(ctx, link, request)?.0,
+                                            ),
                                             next,
                                         }
                                     }
@@ -900,7 +900,7 @@ impl Endpoint {
                     .run(move |ctx| crate::link_join::waiting(ctx, link, request))
                     .await?;
                 match client
-                    .refuse_ticket(source, level, redemption.clone(), !lapsed)
+                    .refuse_ticket(source, level, (*redemption).clone(), !lapsed)
                     .await
                 {
                     // The link ended, or its ticket was used up: there is nothing to free.

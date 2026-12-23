@@ -54,7 +54,7 @@ impl World {
     }
 
     /// Move both into a team space that Bob makes and Alice joins, or the other way round.
-    async fn into_team(&mut self, bob_creates: bool) {
+    async fn move_into_team(&mut self, bob_creates: bool) {
         let (creator, client, other) = if bob_creates {
             (&self.bob, &self.b, &self.alice)
         } else {
@@ -511,7 +511,7 @@ async fn a_device_key_rotation_is_shown_only_when_the_device_set_holds_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_alarm_is_shown_by_what_it_did_and_not_by_rights_that_changed_since() {
     let mut w = World::new(9501, PrincipalKind::Human).await;
-    w.into_team(true).await;
+    w.move_into_team(true).await;
     let mut rights = w
         .bob
         .endpoint
@@ -780,7 +780,7 @@ async fn an_edit_or_a_cancellation_of_someone_elses_message_names_nothing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_message_with_counted_views_is_not_forked_by_its_reader() {
     let mut w = World::new(9481, PrincipalKind::Human).await;
-    w.into_team(false).await;
+    w.move_into_team(false).await;
     let mut rights = w
         .alice
         .endpoint

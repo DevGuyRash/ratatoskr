@@ -69,6 +69,10 @@ pub enum Admission<'a> {
 
 /// Where a deposit stands.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one is made for each question asked and matched at once"
+)]
 pub enum Standing {
     /// It waits for its receiver.
     Waiting,

@@ -138,7 +138,7 @@ async fn altered_copies(mut env: Env) {
     let copies: Vec<_> = (1..=33)
         .map(|n| {
             let mut copy = genuine.clone();
-            let again = copy.signer_signatures[n % 2].clone();
+            let again = copy.signer_signatures[n % 2];
             copy.signer_signatures.extend(vec![again; n]);
             said(&copy)
         })

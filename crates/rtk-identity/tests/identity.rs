@@ -1346,7 +1346,7 @@ fn a_stolen_root_alone_cannot_rotate_itself() {
     );
     // One signer is below the threshold, and signs once however often it is listed.
     let mut once = org.rotation(&thief, Vec::new(), &[&org.signers[1]]);
-    let repeated = once.signer_signatures[0].clone();
+    let repeated = once.signer_signatures[0];
     once.signer_signatures.push(repeated);
     refused(org.pinned(), once);
     // The old root's signature on something else, and a root pinned without signers.

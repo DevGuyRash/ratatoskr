@@ -907,10 +907,10 @@ async fn drive<C: Connector>(
                     exporter,
                     &mut commands,
                     &status,
-                    &mut sending,
                     SessionMode {
                         explicit_cursor_reads,
                         native,
+                        sending: &mut sending,
                         flush_asked: &flush,
                         attempts: &mut attempts,
                         sends: &mut sends,
@@ -1216,6 +1216,8 @@ impl Inflight {
 struct SessionMode<'a> {
     explicit_cursor_reads: bool,
     native: bool,
+    /// Whether this session sends what the outbox holds.
+    sending: &'a mut bool,
     /// Set when a caller asks the session to send what the outbox holds.
     flush_asked: &'a tokio::sync::Notify,
     attempts: &'a mut ApplyAttempts,
@@ -1232,12 +1234,12 @@ async fn run_session<T: FrameTransport>(
     exporter: Option<[u8; 32]>,
     commands: &mut mpsc::Receiver<Command>,
     status: &watch::Sender<ClientStatus>,
-    sending: &mut bool,
     mode: SessionMode<'_>,
 ) -> Result<SessionEnd> {
     let SessionMode {
         explicit_cursor_reads,
         native,
+        sending,
         flush_asked,
         attempts,
         sends,
