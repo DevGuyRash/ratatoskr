@@ -671,8 +671,7 @@ pub(crate) async fn enroll_agent(
     Ok(())
 }
 
-/// Have the org's identity authority redeem `claim` through the broker `runtime` is provisioned
-/// for.
+/// Have the org's identity authority redeem `claim` (§4.2), asked through the broker.
 pub(crate) async fn redeem_remotely(
     runtime: &EndpointRuntime,
     claim: &rtk_identity::TicketClaim,
@@ -680,7 +679,15 @@ pub(crate) async fn redeem_remotely(
     let step = EnrollLink::RedeemTicket {
         claim: artifact(claim, "ticket claim")?,
     };
-    let answer = ask_authority(runtime, &step).await?;
+    approved_remotely(runtime, &step).await
+}
+
+/// What the org's identity authority approves of `step`, asked through the broker.
+async fn approved_remotely(
+    runtime: &EndpointRuntime,
+    step: &EnrollLink,
+) -> Result<rtk_identity::LinkApproval> {
+    let answer = ask_authority(runtime, step).await?;
     let reply = &answer["reply"];
     if reply["status"] != "completed" {
         let outcome = reply["outcome"]
@@ -689,7 +696,7 @@ pub(crate) async fn redeem_remotely(
             .unwrap_or(Outcome::Failed);
         return Err(Error::refused(
             outcome,
-            "the organization's identity authority did not accept this invitation",
+            "the organization's identity authority did not accept this",
         ));
     }
     serde_json::from_value::<Rce<rtk_identity::LinkApproval>>(reply["result"]["approval"].clone())
@@ -1197,6 +1204,18 @@ pub(crate) async fn enroll_link(
                 crate::roles::enrollment::recover_here(runtime, &admission).await?
             {
                 return take_identity(runtime, shutdown, approval).await;
+            }
+            // The operator's daemon is the authority of a server somebody set up with `rtkd server`.
+            if runtime.enrollment().is_ok() {
+                let step = EnrollLink::AdmitRecovery {
+                    admission: artifact(&admission, "recovery admission")?,
+                };
+                match approved_remotely(runtime, &step).await {
+                    Ok(approval) => return take_identity(runtime, shutdown, approval).await,
+                    // Nobody decided: the person can still carry the admission.
+                    Err(error) if error.outcome() == Outcome::TargetUnavailable => {}
+                    Err(error) => return Err(error),
+                }
             }
             completed(
                 operation,
