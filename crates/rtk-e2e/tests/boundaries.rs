@@ -1443,10 +1443,16 @@ async fn a_webhook_secret_made_with_the_cli_fits_one_sink_and_needs_a_separate_c
         };
         assert_eq!(outcome, expected, "{path}");
     }
-    // The endpoint that asked for all of this holds the secret nowhere.
+    // The endpoint that asked for all of this holds the secret nowhere. Only the command that made it
+    // showed it, and its output is captured beside the daemon's state.
     let scanner = CanaryScanner::new([Canary::new(shown.into_bytes()).unwrap()]).unwrap();
     let mut files = 0;
-    scan_files(&scanner, fixture.daemon.state.path(), &mut files);
+    for entry in std::fs::read_dir(fixture.daemon.state.path()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() && !path.ends_with("captures") {
+            scan_files(&scanner, &path, &mut files);
+        }
+    }
     assert!(files > 0);
     fixture.stop().await;
 }
