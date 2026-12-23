@@ -259,7 +259,12 @@ pub fn provision(state_dir: &Path, manifest: Manifest, wasm: Vec<u8>) -> Result<
         network,
     })?;
     // A module its runtime cannot load is refused here, not when somebody installs it in a space.
-    if let Some(added) = catalog.provision().packages.iter().find(|held| held.pin == pin) {
+    if let Some(added) = catalog
+        .provision()
+        .packages
+        .iter()
+        .find(|held| held.pin == pin)
+    {
         runtime
             .host()
             .and_then(|host| {
@@ -270,7 +275,12 @@ pub fn provision(state_dir: &Path, manifest: Manifest, wasm: Vec<u8>) -> Result<
                     Placement::Endpoint,
                 )
             })
-            .map_err(refused)?;
+            .map_err(|error| {
+                Error::refused(
+                    error.outcome(),
+                    "this build cannot load the extension module",
+                )
+            })?;
     }
     let bytes = rtk_codec::to_vec(catalog.provision())
         .map_err(|_| Error::malformed("extension provision"))?;

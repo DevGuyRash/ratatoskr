@@ -737,8 +737,21 @@ pub enum OperatorFileKind {
     JournalWitnessing,
 }
 
+/// Why an act on this machine's own files was refused.
+struct LocalRefusal(Outcome, Option<&'static str>);
+impl From<Outcome> for LocalRefusal {
+    fn from(outcome: Outcome) -> Self {
+        Self(outcome, None)
+    }
+}
+impl From<rtkd_core::Error> for LocalRefusal {
+    fn from(error: rtkd_core::Error) -> Self {
+        Self(error.outcome(), error.context())
+    }
+}
+
 /// `rtk operator`: an operator's act on this machine's own files, never an API operation.
-fn operator_file(command: &OperatorCommand, state: &Path) -> Result<Value, Outcome> {
+fn operator_file(command: &OperatorCommand, state: &Path) -> Result<Value, LocalRefusal> {
     use rtkd_core::operator_files::OperatorFile;
     let (OperatorCommand::Show(target) | OperatorCommand::Write { target, .. }) = command;
     let file = match target.kind {
@@ -771,9 +784,9 @@ fn operator_file(command: &OperatorCommand, state: &Path) -> Result<Value, Outco
         }
         .map_err(|_| Outcome::TargetUnavailable)?;
         let value = serde_json::from_slice(&text).map_err(|_| Outcome::Malformed)?;
-        file.write(&path, value).map_err(|error| error.outcome())?;
+        file.write(&path, value)?;
     }
-    file.show(&path).map_err(|error| error.outcome())
+    Ok(file.show(&path)?)
 }
 /// A 1 MiB file, all of it bytes, as JSON.
 const MAX_OPERATOR_JSON: u64 = 8 * 1024 * 1024;
@@ -810,18 +823,18 @@ pub enum ExtTemplate {
 }
 
 /// `rtk ext provision`: an operator's act on this machine's own files, never an API operation.
-fn provision_extension(args: &ExtProvisionArgs, state: &Path) -> Result<Value, Outcome> {
+fn provision_extension(args: &ExtProvisionArgs, state: &Path) -> Result<Value, LocalRefusal> {
     let read = |path: &Path| std::fs::read(path).map_err(|_| Outcome::TargetUnavailable);
     let (manifest, wasm) = match (&args.template, &args.module, &args.manifest) {
         (Some(ExtTemplate::ErrorWatcher), None, None) => (
-            rtkd_core::extension::error_watcher().map_err(|error| error.outcome())?,
+            rtkd_core::extension::error_watcher()?,
             rtkd_core::extension::ERROR_WATCHER_MODULE.to_vec(),
         ),
         (None, Some(module), Some(manifest)) => (
             serde_json::from_slice(&read(manifest)?).map_err(|_| Outcome::Malformed)?,
             read(module)?,
         ),
-        _ => return Err(Outcome::Malformed),
+        _ => return Err(Outcome::Malformed.into()),
     };
     let namespace = manifest.namespace.clone();
     let hash = match &args.broker_policy {
@@ -832,8 +845,7 @@ fn provision_extension(args: &ExtProvisionArgs, state: &Path) -> Result<Value, O
             wasm,
             serde_json::from_slice(&read(policy)?).map_err(|_| Outcome::Malformed)?,
         ),
-    }
-    .map_err(|error| error.outcome())?;
+    }?;
     Ok(serde_json::json!({
         "namespace": namespace,
         "module_hash": data_encoding::BASE64.encode(&hash),
@@ -3024,8 +3036,9 @@ where
                 emit_line(format!("{value:#}"));
                 0
             }
-            Err(outcome) => {
-                let value = reported(operation_hint(&cli.command), outcome, Some(reason));
+            Err(LocalRefusal(outcome, why)) => {
+                let reason = Some(why.unwrap_or(reason));
+                let value = reported(operation_hint(&cli.command), outcome, reason);
                 emit_line(render(&value, cli.json));
                 response_exit_code(&value)
             }
