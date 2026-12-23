@@ -244,8 +244,11 @@ where
                     )
                     .await
                     .map_err(|e| BrokerError::from_outcome(&e))?;
-                let posted = Posted::new(&self.posters, space, link, id, false)?;
-                let Some(Standing::Redeemed { redemption, .. }) = posted.screened(&shared).await?
+                // It is in the queue: only its receiver or its link's end makes it a refusal.
+                let unknown = |_| BrokerError::refused(Outcome::OutcomeUnknown { reason: None });
+                let posted = Posted::new(&self.posters, space, link, id, false).map_err(unknown)?;
+                let Some(Standing::Redeemed { redemption, .. }) =
+                    posted.screened(&shared).await.map_err(unknown)?
                 else {
                     return Err(BrokerError::not_found());
                 };
