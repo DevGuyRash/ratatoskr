@@ -177,8 +177,9 @@ pub(crate) fn floor(
     }
     Ok(())
 }
-/// Check and record a posture declaration in the caller's transaction.
-pub(crate) fn record(ctx: &mut Ctx<'_>, signed: Signed<MemberPosture>) -> Result<()> {
+/// Check a posture and keep it: classifier and deployment facts authenticated by the principal's
+/// pinned org root.
+pub(crate) fn keep(ctx: &Ctx<'_>, signed: Signed<MemberPosture>) -> Result<()> {
     let value = &signed.statement;
     let facts = crate::facts::load(ctx.tx, value.principal)?
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
@@ -249,7 +250,11 @@ pub(crate) fn record(ctx: &mut Ctx<'_>, signed: Signed<MemberPosture>) -> Result
     {
         return Err(Outcome::PolicyInputStale.into());
     }
-    ctx.tx.put(POSTURE, value.device.as_bytes(), &signed)?;
+    ctx.tx.put(POSTURE, value.device.as_bytes(), &signed)
+}
+/// [`keep`] a posture declaration, and take up what waited for it.
+pub(crate) fn record(ctx: &mut Ctx<'_>, signed: Signed<MemberPosture>) -> Result<()> {
+    keep(ctx, signed)?;
     ctx.next_generation()?;
     crate::receive::retry_waiting(ctx)
 }

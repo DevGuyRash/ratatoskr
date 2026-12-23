@@ -976,7 +976,7 @@ async fn a_rejected_join_offer_notifies_the_requester() {
     })
     .await
     .unwrap();
-    let rtk_sdk::JoinHandoff::Invitation(invitation) = rtk_codec::from_slice(&bytes).unwrap()
+    let rtk_sdk::JoinHandoff::Invitation(invitation, _) = rtk_codec::from_slice(&bytes).unwrap()
     else {
         panic!("approval invitation")
     };
