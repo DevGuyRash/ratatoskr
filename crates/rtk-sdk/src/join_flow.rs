@@ -2,11 +2,12 @@
 //! The database owns progress;
 //! a service owns polling and supplies its current broker session.
 use crate::endpoint::Ctx;
+use crate::identity_card::HANDOFF;
 use crate::space::{self, PendingAdmission};
 use crate::{BrokerClient, Endpoint, JoinHandoff, Result};
 use rtk_types::{HasOutcome, Outcome, PrincipalId, RequestId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use tokio::{sync::watch, task::JoinSet};
 
 const FLOW: &str = "join-flow";
@@ -59,9 +60,21 @@ enum Phase {
 struct Flow {
     progress: JoinProgress,
     phase: Phase,
+    /// Whom this side introduced to the newcomer already.
+    introduced: BTreeSet<PrincipalId>,
 }
 fn store(ctx: &Ctx<'_>, flow: &Flow) -> Result<()> {
     ctx.tx.put(FLOW, flow.progress.request.as_bytes(), flow)
+}
+/// The handoff of an invitation, and whom it introduces to the newcomer.
+fn invitation_payload(
+    ctx: &mut Ctx<'_>,
+    invitation: rtk_proto::Signed<crate::Invitation>,
+) -> Result<(Vec<u8>, BTreeSet<PrincipalId>)> {
+    let cards = crate::identity_card::for_invitation(ctx, &invitation.statement, HANDOFF)?;
+    let introduced = cards.iter().map(crate::IdentityCard::principal).collect();
+    let payload = rtk_codec::to_vec(&JoinHandoff::Invitation(invitation, cards))?;
+    Ok((payload, introduced))
 }
 fn terminal(ctx: &Ctx<'_>, flow: &mut Flow, status: JoinStatus) -> Result<()> {
     flow.progress.status = status;
@@ -152,6 +165,7 @@ impl Endpoint {
                     status: JoinStatus::Pending,
                 },
                 phase: Phase::Submit(bytes),
+                introduced: BTreeSet::new(),
             };
             store(ctx, &flow)?;
             Ok(flow.progress)
@@ -169,13 +183,13 @@ impl Endpoint {
                     _ => Err(Outcome::NotAdmitted.into()),
                 };
             }
+            let mut introduced = BTreeSet::new();
             let (payload, next) = if approve {
                 let invitation =
                     space::invite_requested(ctx, pending.space, pending.requester, pending.intent)?;
-                (
-                    rtk_codec::to_vec(&JoinHandoff::Invitation(invitation))?,
-                    AfterSend::Offer,
-                )
+                let (payload, cards) = invitation_payload(ctx, invitation)?;
+                introduced = cards;
+                (payload, AfterSend::Offer)
             } else {
                 (DECLINED.to_vec(), AfterSend::Declined)
             };
@@ -198,6 +212,7 @@ impl Endpoint {
                         payload,
                         next,
                     },
+                    introduced,
                 },
             )
         })
@@ -348,10 +363,13 @@ impl Endpoint {
                         }
                         let handoff: JoinHandoff = rtk_codec::from_slice(&bytes)?;
                         match (&flow.phase, handoff) {
-                            (Phase::Invitation, JoinHandoff::Invitation(invitation))
+                            (Phase::Invitation, JoinHandoff::Invitation(invitation, cards))
                                 if invitation.statement.space == space
                                     && invitation.statement.invitee == ctx.principal()? =>
                             {
+                                for card in cards {
+                                    card.take(ctx)?;
+                                }
                                 match space::consider(ctx, invitation.clone())? {
                                     crate::JoinDecision::Offer(offer) => {
                                         flow.phase = Phase::Send {
@@ -405,7 +423,16 @@ impl Endpoint {
                 {
                     return Err(outcome.into());
                 }
-                let welcome = self.welcome(pending).await?;
+                let mut welcome = self.welcome(pending).await?;
+                if !flow.introduced.is_empty() {
+                    let introduced = flow.introduced.clone();
+                    welcome = self
+                        .run(move |ctx| {
+                            space::introduce(ctx, &mut welcome, &introduced, HANDOFF)?;
+                            Ok(welcome)
+                        })
+                        .await?;
+                }
                 flow.phase = Phase::Send {
                     recipient: requester,
                     payload: rtk_codec::to_vec(&JoinHandoff::Welcome(welcome))?,
