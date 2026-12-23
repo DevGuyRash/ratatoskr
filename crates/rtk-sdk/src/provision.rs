@@ -220,10 +220,7 @@ impl Connection {
     pub fn validate(&self) -> Result<()> {
         self.broker.validate()?;
         let anchor = &self.broker.anchor;
-        let mut root = rtk_identity::OrgRoot::new(anchor.org, anchor.root);
-        if let Some(namespace) = &anchor.namespace {
-            root.pin_namespace(namespace)?;
-        }
+        let root = anchor.org_root()?;
         if anchor.authorities.is_empty() || anchor.authorities.len() > 32 {
             return Err(Outcome::Malformed.into());
         }
