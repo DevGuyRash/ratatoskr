@@ -2633,6 +2633,14 @@ where
             .await?;
             Ok(vec![Frame::wrap(0, &wire::KtCurrent { entry, size })?])
         }
+        (AUTHORITY_CAP, wire::ops::ENROLLMENT_EXCHANGE) => {
+            let exchange: wire::EnrollmentExchange = frame.open()?;
+            crate::identity::authority_access(shared, &exchange.access, caller.principal).await?;
+            let requests = shared
+                .enrollment_relay
+                .exchange(exchange.access.authority.org, exchange.answers)?;
+            Ok(vec![Frame::wrap(0, &wire::EnrollmentPage { requests })?])
+        }
         (AUTHORITY_CAP, wire::ops::KT_PUBLISH) => {
             let publish: wire::KtPublish = frame.open()?;
             let published = crate::identity::publish_kt(shared, publish).await?;

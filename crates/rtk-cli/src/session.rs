@@ -11,6 +11,9 @@ pub struct Agent<'a> {
     pub name: &'a str,
     /// Add it to the installation when it has none of this name.
     pub create: bool,
+    /// The invitation it enrolls with, where the installation belongs to an organization somebody
+    /// else runs.
+    pub ticket: Option<&'a str>,
 }
 
 /// A client of the daemon that shares `state` with this account, if one is running.
@@ -102,15 +105,24 @@ async fn act_as(owner: &SurfaceClient, agent: Agent<'_>) -> Result<SurfaceClient
     let token = rtk_ipc::BearerToken::from_authorization(owner.authorization.clone())
         .map_err(|_| SurfaceError::Authentication)?;
     let (path, uid) = owner.socket()?;
-    let credential = rtkd_core::api::named_local_agent(path, uid, &token, agent.name, agent.create)
-        .await
-        .map_err(|error| match error.outcome() {
-            Outcome::NotFound => SurfaceError::NoAgent,
-            Outcome::NotAdmitted => SurfaceError::NotFounder,
-            Outcome::Malformed => SurfaceError::Malformed,
-            Outcome::PolicyDenied => SurfaceError::Authentication,
-            _ => SurfaceError::TargetUnavailable,
-        })?;
+    let credential = rtkd_core::api::named_local_agent(
+        path,
+        uid,
+        &token,
+        agent.name,
+        agent.create,
+        agent.ticket,
+    )
+    .await
+    .map_err(|error| match error.outcome() {
+        Outcome::NotFound => SurfaceError::NoAgent,
+        Outcome::NotAdmitted if agent.ticket.is_some() => SurfaceError::Invitation,
+        Outcome::NotAdmitted => SurfaceError::NotFounder,
+        Outcome::Malformed => SurfaceError::Malformed,
+        Outcome::PolicyDenied => SurfaceError::Authentication,
+        _ if agent.ticket.is_some() => SurfaceError::Unanswered,
+        _ => SurfaceError::TargetUnavailable,
+    })?;
     Ok(SurfaceClient::new(
         path,
         uid,

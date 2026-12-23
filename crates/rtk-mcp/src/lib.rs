@@ -545,6 +545,7 @@ pub async fn configured_server(
         let agent = agent.map(|name| rtk_cli::session::Agent {
             name,
             create: false,
+            ticket: None,
         });
         let (client, lease) = rtk_cli::session::connect(
             &state,

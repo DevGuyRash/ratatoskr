@@ -488,8 +488,16 @@ async fn create(
         Some(enroll) => {
             // Only who keeps the org's identity authority can enroll whoever redeems it.
             crate::identity::org_authority(&endpoint).await?;
+            let (kind, custody) = crate::identity::ticket_principal(enroll.principal.clone())?;
+            // A link names no operator, and a service is enrolled only with one.
+            if custody != rtk_types::KeyCustody::PrincipalHeld {
+                return Err(Error::refused(
+                    Outcome::PolicyDenied,
+                    "a service enrolls by ticket and not by link",
+                ));
+            }
             Some(rtk_sdk::EnrollSpec {
-                kind: crate::identity::kind_of(&enroll.principal),
+                kind,
                 approve_on_redeem: enroll.approve_on_redeem,
             })
         }

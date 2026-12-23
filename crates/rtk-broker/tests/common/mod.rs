@@ -490,6 +490,8 @@ pub struct Start {
     pub limits: Limits,
     pub rates: RateLimits,
     pub restored: bool,
+    /// A server of its own, not one embedded in a member's daemon.
+    pub standalone: bool,
     pub push: Option<Arc<dyn PushDispatcher>>,
     pub trust: Option<Vec<TrustAnchor>>,
     /// The broker's clock (the system clock when `None`).
@@ -524,6 +526,7 @@ impl Default for Start {
             },
             rates: RateLimits::default(),
             restored: false,
+            standalone: false,
             push: None,
             trust: None,
             clock: None,
@@ -895,6 +898,7 @@ impl Env {
         )
         .allowed_origins(vec!["https://app.example".into()])
         .restored(options.restored)
+        .embedded(!options.standalone)
         .postgres(postgres);
         let broker = match options.member_network {
             Some(network) => broker.member_network(network),

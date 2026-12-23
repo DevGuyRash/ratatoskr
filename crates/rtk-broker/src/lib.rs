@@ -62,6 +62,7 @@ mod e1;
 pub mod endpoint_evidence;
 pub mod endpoint_feeds;
 pub mod endpoint_state;
+mod enrollment_relay;
 mod error;
 pub mod federation;
 mod feed;

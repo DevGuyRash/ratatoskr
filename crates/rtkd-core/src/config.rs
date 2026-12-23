@@ -470,6 +470,21 @@ impl DaemonConfig {
     pub fn broker_endpoint(&self) -> Option<&str> {
         self.0.broker_endpoint.as_deref()
     }
+    /// This configuration attaching to `endpoint` instead of a broker of its own.
+    pub fn with_broker_endpoint(mut self, endpoint: &str) -> Result<Self> {
+        self.0.broker_endpoint = Some(endpoint.to_owned());
+        self.validate()?;
+        Ok(self)
+    }
+    /// This configuration verifying passkeys made for `relying_party` at `origin`.
+    pub(crate) fn with_webauthn(mut self, (relying_party, origin): (&str, &str)) -> Result<Self> {
+        self.0.webauthn = Some(WebAuthnConfig {
+            rp_id: relying_party.to_owned(),
+            origin: origin.to_owned(),
+        });
+        self.validate()?;
+        Ok(self)
+    }
     pub fn socket_directory(&self) -> Option<&Path> {
         self.0.socket_directory.as_deref()
     }

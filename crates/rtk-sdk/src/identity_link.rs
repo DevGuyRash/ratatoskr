@@ -303,6 +303,14 @@ impl Endpoint {
                 }
                 crate::facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts)?;
                 ctx.tx.delete_prefix(kind::LINK_ANSWERED, &[])?;
+                for (_, presentation) in ctx
+                    .tx
+                    .scan::<rtk_identity::TicketPresentation>(kind::TICKET_PRESENTED, &[])?
+                {
+                    if presentation.certificate == approval.certificate {
+                        crate::recovery_handoff::enrolled(ctx, &presentation)?;
+                    }
+                }
                 ctx.tx.delete_prefix(kind::TICKET_PRESENTED, &[])?;
                 crate::identity_recovery::installed(ctx, &approval)?;
                 Ok(Identity {

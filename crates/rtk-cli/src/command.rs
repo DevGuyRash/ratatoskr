@@ -79,6 +79,9 @@ pub struct Cli {
 #[derive(Subcommand)]
 pub enum Command {
     Up(UpArgs),
+    /// Join this machine to somebody else's server with the connection file its operator gave
+    /// you. Compare the fingerprint with the operator over another channel first.
+    Connect(ConnectArgs),
     Install(InstallArgs),
     Send(SendArgs),
     Ack(JsonArgs),
@@ -586,10 +589,29 @@ pub struct EnrollArgs {
     /// With `--issue-ticket`: the ticket enrolls a human's first device.
     #[arg(long, requires = "issue_ticket")]
     pub human: bool,
+    /// With `--issue-ticket`: the ticket enrolls a service, such as a gateway, whose device keys
+    /// OPERATOR holds. Every member of its spaces sees that name.
+    #[arg(
+        long,
+        value_name = "OPERATOR",
+        requires = "issue_ticket",
+        conflicts_with = "human"
+    )]
+    pub operated_by: Option<String>,
     /// Present a handed-over enrollment ticket (`@FILE` reads it) as this device's new
     /// identity, and print the claim to carry back to the issuing device.
     #[arg(long, conflicts_with = "new_device")]
     pub ticket: Option<String>,
+    /// Cancel an invitation that nobody used yet (`@FILE` reads it).
+    #[arg(long, value_name = "INVITATION", conflicts_with_all = ["new_device", "issue_ticket", "ticket", "args"])]
+    pub cancel_ticket: Option<String>,
+    /// On the operator's daemon: redeem a claim that was carried here (`@FILE` reads it), and
+    /// print the approval to carry back.
+    #[arg(long, value_name = "CLAIM", conflicts_with_all = ["new_device", "issue_ticket", "ticket", "args"])]
+    pub redeem: Option<String>,
+    /// On the enrolling machine: take on the identity a carried approval grants (`@FILE` reads it).
+    #[arg(long, value_name = "APPROVAL", conflicts_with_all = ["new_device", "issue_ticket", "ticket", "redeem", "args"])]
+    pub accept: Option<String>,
     /// Redeem an enrollment link as this device's new identity (`@FILE` reads the URL). Compare
     /// the code it shows with the link's creator, then run it again to finish.
     #[arg(long, value_name = "URL", conflicts_with_all = ["new_device", "issue_ticket", "ticket", "device_code", "poll_device_code"])]
@@ -600,6 +622,16 @@ pub struct EnrollArgs {
     /// JSON object containing the operation's typed arguments; `@FILE` reads caller-owned data.
     #[arg(long = "args")]
     pub args: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct ConnectArgs {
+    /// The operator's connection file.
+    pub file: PathBuf,
+    /// The fingerprint the operator told you, over a channel that did not carry the file. Without
+    /// it this only shows what the file says.
+    #[arg(long)]
+    pub fingerprint: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -760,6 +792,10 @@ pub struct UpArgs {
     /// Start a new installation as a person; agents are added to it with `--agent NAME`.
     #[arg(long)]
     pub person: bool,
+    /// With `--agent NAME`, in an installation that joined somebody else's organization: the
+    /// invitation its operator made for that agent (`@FILE` reads it).
+    #[arg(long, conflicts_with_all = ["person", "args"])]
+    pub ticket: Option<String>,
     #[arg(long = "args")]
     pub args: Option<String>,
 }
@@ -1366,6 +1402,38 @@ fn consent_step(operation: OperationId, step: rtkd_core::consent::Step) -> Invoc
 /// `rtk enroll`: `--new-device` asks the daemon to enroll this workspace as a new device;
 /// `--issue-ticket` and `--ticket` run the native-client half of enrollment by ticket.
 fn enroll_invocation(args: &EnrollArgs) -> Result<Invocation, SurfaceError> {
+    if let Some(invitation) = &args.cancel_ticket {
+        let ticket = crate::ticket::public(invitation).map_err(|_| SurfaceError::Malformed)?;
+        let request = serde_json::json!({
+            "new_device": false,
+            "display_name": "",
+            "link": { "step": "cancel-ticket", "ticket": ticket },
+        });
+        return Ok(Invocation::new(
+            OperationId::Enroll,
+            request.to_string().into_bytes(),
+        ));
+    }
+    let carried = [
+        (&args.redeem, "redeem-ticket", "claim"),
+        (&args.accept, "install", "approval"),
+    ];
+    for (text, step, field) in carried {
+        let Some(text) = text else { continue };
+        let artifact = match text.strip_prefix('@') {
+            Some(path) => std::fs::read_to_string(path).map_err(|_| SurfaceError::Malformed)?,
+            None => text.clone(),
+        };
+        let request = serde_json::json!({
+            "new_device": false,
+            "display_name": "",
+            "link": { "step": step, field: artifact.trim() },
+        });
+        return Ok(Invocation::new(
+            OperationId::Enroll,
+            request.to_string().into_bytes(),
+        ));
+    }
     let bytes = json_arguments(args.args.as_deref())?;
     if let Some(url) = &args.link {
         // `--args` carries what a human's first device adds: the recipient of its recovery code,
@@ -1428,7 +1496,14 @@ fn enroll_invocation(args: &EnrollArgs) -> Result<Invocation, SurfaceError> {
     let object = value.as_object_mut().ok_or(SurfaceError::Malformed)?;
     let mut pending = None;
     if args.issue_ticket {
-        let (link, ticket) = crate::ticket::issue(args.human, object.remove("lifetime"));
+        let principal = match &args.operated_by {
+            Some(operator) => TicketPrincipal::Service {
+                operator: operator.clone(),
+            },
+            None if args.human => TicketPrincipal::Human,
+            None => TicketPrincipal::Agent,
+        };
+        let (link, ticket) = crate::ticket::issue(&principal, object.remove("lifetime"));
         object.insert("link".into(), link);
         pending = Some(ticket);
     } else if let Some(handoff) = &args.ticket {
@@ -2187,6 +2262,10 @@ fn install_native_kt_trust(state: &Path, source: &Path) -> Result<(), Outcome> {
         Outcome::PolicyInputStale => Outcome::TargetUnavailable,
         other => other,
     })?;
+    // Only a connection file, whose reader is told so, pins a log without independent witnesses.
+    pins.witnesses
+        .validate_pins()
+        .map_err(|_| Outcome::PolicyDenied)?;
     let bytes = rtk_codec::to_vec(&pins).map_err(|_| Outcome::Malformed)?;
     rtk_ipc::ensure_secure_socket_dir(state).map_err(|_| Outcome::Failed)?;
     let path = state.join("kt-trust.rce");
@@ -2240,13 +2319,19 @@ fn native_public_network(
             if provisioned.origin() != pinned.origin() {
                 return Err(Outcome::PolicyDenied);
             }
-            policy
-                .internal_destinations
-                .push(rtk_net::InternalDestination {
-                    origin: pinned.origin().clone(),
-                    addresses: provision.addresses.into_iter().collect(),
-                });
-            rtk_net::tls::TrustRoots::Private(vec![provision.ca.into()])
+            if !provision.addresses.is_empty() {
+                policy
+                    .internal_destinations
+                    .push(rtk_net::InternalDestination {
+                        origin: pinned.origin().clone(),
+                        addresses: provision.addresses.into_iter().collect(),
+                    });
+            }
+            if provision.ca.is_empty() {
+                rtk_net::tls::TrustRoots::Public
+            } else {
+                rtk_net::tls::TrustRoots::Private(vec![provision.ca.into()])
+            }
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => rtk_net::tls::TrustRoots::Public,
         Ok(_) | Err(_) => return Err(Outcome::Malformed),
@@ -2591,6 +2676,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
     let operation = match &command {
         Command::Completion(_)
         | Command::Rehearse(_)
+        | Command::Connect(_)
         | Command::Operator { .. }
         | Command::Ext {
             command: ExtCommand::Provision(_),
@@ -2830,6 +2916,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Run(args) => run_invocation(&args).map(Some),
         Command::Rehearse(_)
         | Command::Completion(_)
+        | Command::Connect(_)
         | Command::Operator { .. }
         | Command::Ext {
             command: ExtCommand::Provision(_),
@@ -2841,7 +2928,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
 fn operation_hint(command: &Command) -> OperationId {
     match command {
         Command::Up(_) => OperationId::Up,
-        Command::Install(_) => OperationId::Install,
+        Command::Connect(_) | Command::Install(_) => OperationId::Install,
         Command::Send(_) => OperationId::MessageSend,
         Command::Ack(_) => OperationId::Ack,
         Command::Claim { command, .. } => command
@@ -3691,6 +3778,15 @@ where
     {
         return run_daemon(&cli).await;
     }
+    if let Command::Connect(args) = &cli.command {
+        let state = cli
+            .state_dir
+            .clone()
+            .unwrap_or_else(crate::default_state_dir);
+        let (text, code) = crate::connect::run(args, &state, cli.json);
+        emit_line(text);
+        return code;
+    }
     let person = matches!(&cli.command, Command::Up(args) if args.person);
     if person && cli.agent.is_some() {
         let value = reported(
@@ -3701,6 +3797,35 @@ where
         emit_line(render(&value, cli.json));
         return response_exit_code(&value);
     }
+    let invitation = match &cli.command {
+        Command::Up(args) => args
+            .ticket
+            .as_deref()
+            .map(|text| match text.strip_prefix('@') {
+                Some(path) => std::fs::read_to_string(path).map(Zeroizing::new),
+                None => Ok(Zeroizing::new(text.to_owned())),
+            }),
+        _ => None,
+    };
+    let invitation = match invitation {
+        Some(Ok(_)) if cli.agent.is_none() => {
+            let value = reported(
+                OperationId::Up,
+                Outcome::Malformed,
+                Some(
+                    "--ticket adds an agent, so name it with --agent NAME; enroll this machine itself with `rtk enroll --ticket`",
+                ),
+            );
+            emit_line(render(&value, cli.json));
+            return response_exit_code(&value);
+        }
+        Some(Err(_)) => {
+            let value = reported(OperationId::Up, Outcome::Malformed, Some("invitation file"));
+            emit_line(render(&value, cli.json));
+            return response_exit_code(&value);
+        }
+        other => other.and_then(Result::ok),
+    };
     let mut registers_service = false;
     if let Command::Install(args) = &cli.command {
         if args.remove {
@@ -3930,6 +4055,7 @@ where
         let agent = cli.agent.as_deref().map(|name| crate::session::Agent {
             name,
             create: operation == OperationId::Up,
+            ticket: invitation.as_ref().map(|text| text.trim()),
         });
         let start =
             (cli.start_daemon || operation == OperationId::Up).then_some(crate::session::Start {
@@ -4197,6 +4323,12 @@ where
         }
         if operation == OperationId::Enroll
             && value["reply"]["status"] == "completed"
+            && value["reply"]["result"]["claim"].is_string()
+        {
+            submit_claim(&client, &mut value).await;
+        }
+        if operation == OperationId::Enroll
+            && value["reply"]["status"] == "completed"
             && value["reply"]["result"]["credential"].is_string()
             && let Some(cwd) = cwd.as_deref()
             && let Ok(device) = serde_json::from_value::<rtk_types::DeviceId>(
@@ -4234,6 +4366,50 @@ where
         lease.shutdown().await;
     }
     exit_code
+}
+
+/// Send a ticket's claim to the organization's identity authority through the broker this machine
+/// is connected to, so that nobody has to carry it. Where that is not possible now, the answer
+/// keeps the claim and says why.
+async fn submit_claim(client: &SurfaceClient, value: &mut Value) {
+    let claim = value["reply"]["result"]["claim"].clone();
+    let request = serde_json::json!({
+        "new_device": false,
+        "display_name": "",
+        "link": { "step": "submit-claim", "claim": claim },
+    });
+    let answer = client
+        .call(
+            OperationId::Enroll.spec(),
+            request.to_string().as_bytes(),
+            Duration::from_secs(60),
+        )
+        .await
+        .ok()
+        .and_then(|body| serde_json::from_slice::<Value>(&body).ok());
+    let carried = match answer {
+        Some(answer) => {
+            // No authority was reached, or this machine is connected to none.
+            let unsent = ["target-unavailable", "policy-input-stale"]
+                .iter()
+                .any(|outcome| answer["reply"]["outcome"] == *outcome);
+            if !unsent {
+                *value = answer;
+                return;
+            }
+            answer["reply"]["reason"].clone()
+        }
+        None => Value::Null,
+    };
+    let result = &mut value["reply"]["result"];
+    result["not_sent"] = if carried.is_null() {
+        Value::String("the daemon did not answer".into())
+    } else {
+        carried
+    };
+    result["next"] = Value::String(
+        "Carry `claim` to the operator, who runs `rtk enroll --redeem CLAIM`, then run `rtk enroll --accept APPROVAL` here with the approval that prints. Or run the same command again when the organization's server is reachable.".into(),
+    );
 }
 
 /// `rtk daemon run`: one daemon for every agent of the installation, in the foreground, until it

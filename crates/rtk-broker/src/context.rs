@@ -45,6 +45,8 @@ pub struct Caller {
 /// Broker-wide state.
 pub(crate) struct Shared<P, J> {
     pub(crate) enrollment: Option<Arc<dyn crate::DeviceCodeService>>,
+    /// Requests of devices without an identity, for their org's authority to take (§4.2).
+    pub(crate) enrollment_relay: crate::enrollment_relay::Relay,
     pub(crate) journals: Journals<P, J>,
     pub(crate) keys: Arc<BrokerKeys>,
     pub(crate) limits: Limits,

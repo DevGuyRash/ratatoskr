@@ -175,6 +175,8 @@ pub fn agent_directory(state_dir: &FsPath, name: &str) -> Option<PathBuf> {
 
 /// The file in an agent's directory that holds the name its user calls it by on this machine.
 const AGENT_NAME: &str = "name";
+/// In the directory of an agent whose organization has not answered its enrollment yet.
+const ENROLLING: &str = "enrolling";
 fn agent_name(directory: &FsPath) -> Option<String> {
     std::fs::read_to_string(directory.join(AGENT_NAME)).ok()
 }
@@ -254,6 +256,10 @@ impl AgentDirectory {
             let Some(_id) = id else {
                 continue;
             };
+            // Its user repeats `rtk up --agent NAME --ticket` to finish it.
+            if entry.path().join(ENROLLING).try_exists()? {
+                continue;
+            }
             // One agent that cannot open leaves the others and the daemon working.
             let opened = if state.agents.len() >= MAX_AGENTS {
                 Err(Error::refused(Outcome::Overloaded, "local agents"))
@@ -286,7 +292,7 @@ impl AgentDirectory {
             return Err(Error::denied("agent identity directory"));
         }
         let endpoint = Arc::new(
-            crate::endpoint::EndpointRuntime::open_agent(&entry.path(), installation).await?,
+            crate::endpoint::EndpointRuntime::open_agent(&entry.path(), installation, None).await?,
         );
         let credential = endpoint
             .endpoint()
@@ -442,6 +448,7 @@ impl AgentDirectory {
         caller: ApiCaller,
         name: String,
         create: bool,
+        ticket: Option<zeroize::Zeroizing<String>>,
     ) -> Result<AgentCredential> {
         if !valid_agent_name(&name) {
             return Err(Error::malformed("agent name"));
@@ -470,7 +477,13 @@ impl AgentDirectory {
                     authorization: rtk_ipc::BearerToken::from_authorization(credential)?,
                 });
             }
-            None if create => Self::add(&mut state, context, Some(&name)).await?,
+            None if create => {
+                let ticket = ticket
+                    .map(|text| rtk_sdk::TicketHandoff::parse(&text))
+                    .transpose()
+                    .map_err(|_| Error::malformed("agent invitation"))?;
+                Self::add(&mut state, context, Some(&name), ticket).await?
+            }
             None => return Err(Error::refused(Outcome::NotFound, "agent name")),
         };
         Ok(AgentCredential {
@@ -489,12 +502,13 @@ impl AgentDirectory {
         if state.owner != Some(caller.token) || !context.tokens.is_active(caller.token) {
             return Err(Error::denied("agent token administration"));
         }
-        Self::add(&mut state, context, name).await
+        Self::add(&mut state, context, name, None).await
     }
     async fn add(
         state: &mut AgentState,
         context: &crate::ops::DispatchContext,
         name: Option<&str>,
+        ticket: Option<rtk_sdk::TicketHandoff>,
     ) -> Result<MintedAgent> {
         if state.agents.len() >= MAX_AGENTS {
             return Err(Error::refused(Outcome::Overloaded, "local agents"));
@@ -503,22 +517,48 @@ impl AgentDirectory {
             .installation
             .clone()
             .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "agent installation"))?;
-        crate::identity::require_founder(&owner).await?;
+        // An invitation is the word of the org's own authority, wherever that is.
+        if ticket.is_none() {
+            crate::identity::require_founder(&owner).await?;
+        }
+        let invited = ticket.is_some();
+        let unfinished = name.filter(|_| invited).and_then(|name| {
+            agent_directory(&context.state_dir, name)
+                .filter(|directory| directory.join(ENROLLING).is_file())
+        });
         // The directory name is independent of registry IDs, which restart from one.
-        let mut random = [0; 16];
-        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut random);
-        let directory = context.state_dir.join("agents").join(agent_directory_name(
-            rtk_types::PrincipalId::from_bytes(random),
-        ));
-        let added = Self::add_in(&directory, &owner, context, name).await;
+        let directory = unfinished.unwrap_or_else(|| {
+            let mut random = [0; 16];
+            rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut random);
+            context.state_dir.join("agents").join(agent_directory_name(
+                rtk_types::PrincipalId::from_bytes(random),
+            ))
+        });
+        if let Some(name) = name.filter(|_| invited) {
+            rtk_ipc::ensure_secure_socket_dir(&directory)?;
+            std::fs::write(directory.join(AGENT_NAME), name)?;
+            std::fs::write(directory.join(ENROLLING), b"")?;
+        }
+        let added = Self::add_in(&directory, &owner, context, name, ticket).await;
         let (endpoint, token) = match added {
             Ok(added) => added,
+            // The organization may have admitted these keys already, and its answer is lost: the
+            // invitation is spent for any others.
+            Err(error)
+                if invited
+                    && !matches!(error.outcome(), Outcome::NotAdmitted | Outcome::Malformed) =>
+            {
+                return Err(error);
+            }
             Err(error) => {
                 // Nobody was told about this agent: leave nothing that looks like one.
                 let _ = std::fs::remove_dir_all(&directory);
                 return Err(error);
             }
         };
+        if invited {
+            std::fs::remove_file(directory.join(ENROLLING))?;
+        }
         let principal = endpoint.principal();
         let device = endpoint.device();
         // Without a broker session the agent works offline until the installation has one.
@@ -542,9 +582,10 @@ impl AgentDirectory {
         owner: &Arc<crate::endpoint::EndpointRuntime>,
         context: &crate::ops::DispatchContext,
         name: Option<&str>,
+        ticket: Option<rtk_sdk::TicketHandoff>,
     ) -> Result<(Arc<crate::endpoint::EndpointRuntime>, rtk_ipc::ClientToken)> {
         let endpoint =
-            Arc::new(crate::endpoint::EndpointRuntime::open_agent(directory, owner).await?);
+            Arc::new(crate::endpoint::EndpointRuntime::open_agent(directory, owner, ticket).await?);
         if let Some(name) = name {
             std::fs::write(directory.join(AGENT_NAME), name)?;
         }
@@ -658,6 +699,7 @@ pub async fn named_local_agent(
     token: &rtk_ipc::BearerToken,
     name: &str,
     create: bool,
+    ticket: Option<&str>,
 ) -> Result<AgentCredential> {
     if !valid_agent_name(name) {
         return Err(Error::malformed("agent name"));
@@ -668,11 +710,10 @@ pub async fn named_local_agent(
         token,
         &format!("/v1/agents/named/{name}"),
         "application/json",
-        zeroize::Zeroizing::new(if create {
-            b"{\"create\":true}".to_vec()
-        } else {
-            b"{}".to_vec()
-        }),
+        zeroize::Zeroizing::new(
+            serde_json::to_vec(&serde_json::json!({ "create": create, "ticket": ticket }))
+                .map_err(|_| Error::malformed("agent request"))?,
+        ),
         1024,
     )
     .await?;
@@ -976,8 +1017,9 @@ impl crate::ops::DispatchContext {
         caller: ApiCaller,
         name: String,
         create: bool,
+        ticket: Option<zeroize::Zeroizing<String>>,
     ) -> Result<AgentCredential> {
-        self.agents.named(self, caller, name, create).await
+        self.agents.named(self, caller, name, create, ticket).await
     }
     pub async fn issue_agent(
         &self,
@@ -1068,6 +1110,7 @@ pub trait ApiExecutor: Send + Sync + 'static {
         _caller: ApiCaller,
         _name: String,
         _create: bool,
+        _ticket: Option<zeroize::Zeroizing<String>>,
     ) -> impl Future<Output = Result<AgentCredential>> + Send {
         async { Err(Error::denied("agent token administration")) }
     }
@@ -1470,8 +1513,10 @@ async fn named_agent<E: ApiExecutor>(
     struct Named {
         #[serde(default)]
         create: bool,
+        #[serde(default)]
+        ticket: Option<String>,
     }
-    let (caller, Named { create }) = match from_shell(&state, request).await {
+    let (caller, Named { create, ticket }) = match from_shell(&state, request).await {
         Ok(input) => input,
         Err(status) => return status.into_response(),
     };
@@ -1479,7 +1524,7 @@ async fn named_agent<E: ApiExecutor>(
         state
             .shared
             .executor
-            .named_agent(caller, name, create)
+            .named_agent(caller, name, create, ticket.map(zeroize::Zeroizing::new))
             .await,
     )
 }
@@ -1493,7 +1538,7 @@ async fn from_shell<E: ApiExecutor, T: serde::de::DeserializeOwned>(
     if state.guard.is_some() || caller.frontend.is_some() {
         return Err(StatusCode::FORBIDDEN);
     }
-    let body = tokio::time::timeout(REQUEST_DEADLINE, to_bytes(request.into_body(), 256)).await;
+    let body = tokio::time::timeout(REQUEST_DEADLINE, to_bytes(request.into_body(), 4096)).await;
     let Ok(Ok(bytes)) = body else {
         return Err(StatusCode::BAD_REQUEST);
     };

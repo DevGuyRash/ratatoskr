@@ -192,6 +192,7 @@ mod mention;
 mod monetary;
 mod native_broker;
 mod newcomer;
+pub mod provision;
 mod state_control;
 #[cfg(feature = "test-support")]
 pub use newcomer::FalseState;
@@ -216,8 +217,8 @@ mod read_claim;
 mod receive;
 mod recovery_evidence;
 mod recovery_handoff;
-pub use identity_ticket::{FirstDeviceDecision, TicketPresented};
-pub use recovery_handoff::RECOVERY_CODE_CONTEXT;
+pub use identity_ticket::{FirstDeviceDecision, TicketBearer, TicketHandoff, TicketPresented};
+pub use recovery_handoff::{RECOVERY_CODE_CONTEXT, ReleasedCode};
 mod broker_consent;
 mod reinitialize;
 mod rejoin;

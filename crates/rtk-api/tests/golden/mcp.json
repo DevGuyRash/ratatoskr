@@ -28021,6 +28021,25 @@
             },
             {
               "additionalProperties": false,
+              "description": "On the enrolling device: send the ticket's claim to the org's identity authority through\nthe broker this device is provisioned for, and take on the identity it approves. When the\nauthority cannot be reached this reports `target-unavailable`, nothing is spent, and the\nclaim can be carried by hand instead.",
+              "properties": {
+                "claim": {
+                  "$ref": "#/$defs/Rce",
+                  "description": "Canonical RCE artifact: TicketClaim. Its bearer token is sealed to the issuing device's claim key."
+                },
+                "step": {
+                  "const": "submit-claim",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "claim"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
               "description": "On the new device: take on the identity the approval admits this device to, from a\nlinking device or from a redeemed enrollment ticket.",
               "properties": {
                 "approval": {
@@ -28395,6 +28414,28 @@
               "const": "human",
               "description": "A human's first device, which also sets up the recovery signer.",
               "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "description": "A service whose device keys `operator` holds, such as a gateway (§4.1, §17.4). Every\nmember of its spaces sees the operator.",
+              "properties": {
+                "service": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "operator": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "operator"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "service"
+              ],
+              "type": "object"
             }
           ]
         }

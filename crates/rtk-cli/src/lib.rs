@@ -82,6 +82,7 @@ pub(crate) struct NativeOpen {
 }
 
 pub mod command;
+mod connect;
 mod delegate;
 mod link;
 pub mod session;
@@ -121,6 +122,14 @@ pub enum SurfaceError {
         "this installation belongs to an organization somebody else runs, so it cannot add agents by itself: ask its operator for an invitation (`rtk enroll --issue-ticket`), then run `rtk up --agent NAME --ticket @INVITATION`"
     )]
     NotFounder,
+    #[error(
+        "the organization did not accept this invitation: it works once and lapses, so ask its operator for a new one"
+    )]
+    Invitation,
+    #[error(
+        "the organization did not answer: repeat the same command here with the same invitation, which stays good for this machine"
+    )]
+    Unanswered,
 }
 
 impl HasOutcome for SurfaceError {
@@ -131,10 +140,12 @@ impl HasOutcome for SurfaceError {
             Self::BoundViolated(parameter) => Outcome::BoundViolated {
                 parameter: *parameter,
             },
-            Self::TargetUnavailable | Self::Startup => Outcome::TargetUnavailable,
+            Self::TargetUnavailable | Self::Startup | Self::Unanswered => {
+                Outcome::TargetUnavailable
+            }
             Self::Authentication | Self::PrivateState | Self::NoDaemon => Outcome::PolicyDenied,
             Self::NoAgent => Outcome::NotFound,
-            Self::NotFounder => Outcome::NotAdmitted,
+            Self::NotFounder | Self::Invitation => Outcome::NotAdmitted,
             Self::OutcomeUnknown => Outcome::OutcomeUnknown { reason: None },
             Self::TimedOut => Outcome::TimedOut,
         }
