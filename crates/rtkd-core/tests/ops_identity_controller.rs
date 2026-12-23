@@ -354,7 +354,7 @@ impl Clocked {
         .unwrap();
         let release_key = release.verifying_key();
         let trust = rtk_sdk::TrustAnchors {
-            kt: rtkd_core::endpoint::local_kt_trust(),
+            kt: support::static_kt::trust(),
             org_roots: vec![rtk_identity::OrgRoot::new(anchor.org, anchor.root)],
             broker: rtk_sdk::local_broker::key(&directory).unwrap(),
             release_signers: vec![release.verifying_key()],
