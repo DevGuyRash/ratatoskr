@@ -187,6 +187,11 @@ impl<T> Bridge<T> {
         {
             return Err(missing());
         }
+        // A bridge that cannot learn what burned serves nothing that may have (PRD §8.5).
+        self.endpoint
+            .require_fresh_authority()
+            .await
+            .map_err(mapped)?;
         self.endpoint
             .message_facts(held.message)
             .await
@@ -194,30 +199,46 @@ impl<T> Bridge<T> {
         self.store.get(place(&address)?).await?.ok_or_else(missing)
     }
 
-    /// Forget every file whose time is over, and those of `burned`.
-    pub(crate) async fn forget_media(&self, burned: Option<MessageRef>) -> Result<()> {
-        if self.media.is_none() {
+    /// Forget every file whose time is over, whose attachment has ended or whose message burned.
+    /// It belongs to no attachment's own pass: a file outlives its attachment, and a pass that
+    /// waits for a provider's answer must not keep one either.
+    pub(crate) async fn sweep_media(&self) -> Result<()> {
+        let all: Vec<Held> = self.store.get(index()?).await?.unwrap_or_default();
+        if all.is_empty() {
             return Ok(());
         }
+        // What is known already is dropped even while the broker cannot say what else burned.
+        let synchronized = self.client.synchronize_burns().await.map_err(mapped);
         let now = self.clock.now();
-        self.store
-            .transaction(move |tx| {
-                let all: Vec<Held> = get(tx, &index()?)?.unwrap_or_default();
-                let (gone, kept): (Vec<_>, Vec<_>) = all
-                    .into_iter()
-                    .partition(|held| now >= held.until || Some(held.message) == burned);
-                if gone.is_empty() {
-                    return Ok(());
-                }
-                for held in gone {
-                    tx.execute(
-                        "DELETE FROM endpoint_kv WHERE key=?1",
-                        [place(&held.address)?],
-                    )
-                    .map_err(|_| Error(Outcome::Failed))?;
-                }
-                put(tx, &index()?, &kept)
-            })
-            .await
+        let mut gone = std::collections::BTreeSet::new();
+        for held in all {
+            let ended = match self.registration(held.registration).await {
+                Ok(registration) => !registration.is_live(now).await,
+                Err(error) => error.0 == Outcome::NotFound,
+            };
+            if ended
+                || now >= held.until
+                || matches!(
+                    self.endpoint.message_facts(held.message).await,
+                    Err(rtk_sdk::SdkError::Outcome(Outcome::TargetBurned))
+                )
+            {
+                gone.insert(held.address);
+            }
+        }
+        if !gone.is_empty() {
+            self.store
+                .transaction(move |tx| {
+                    let mut kept: Vec<Held> = get(tx, &index()?)?.unwrap_or_default();
+                    kept.retain(|held| !gone.contains(&held.address));
+                    for address in &gone {
+                        tx.execute("DELETE FROM endpoint_kv WHERE key=?1", [place(address)?])
+                            .map_err(|_| Error(Outcome::Failed))?;
+                    }
+                    put(tx, &index()?, &kept)
+                })
+                .await?;
+        }
+        synchronized
     }
 }

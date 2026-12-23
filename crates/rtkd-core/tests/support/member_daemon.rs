@@ -33,6 +33,9 @@ impl ApiExecutor for Executor {
 pub struct Daemon {
     pub client: rtk_api::LocalClient,
     pub context: Arc<DispatchContext>,
+    /// Where `rtk` reaches it, and the credential it shows there.
+    pub socket: std::path::PathBuf,
+    pub authorization: rtk_ipc::BearerToken,
     cancel: CancellationToken,
     task: tokio::task::JoinHandle<rtkd_core::Result<()>>,
     _directory: Option<tempfile::TempDir>,
@@ -86,6 +89,27 @@ impl Daemon {
         custodian: Option<CustodianPeer>,
         keys: Option<Arc<rtk_crypto::FileKeyStore>>,
     ) -> Self {
+        Self::start_under(
+            &base.world.pki,
+            member,
+            client,
+            state,
+            separated,
+            custodian,
+            keys,
+        )
+        .await
+    }
+    /// The daemon of a member of `pki`, which need share no world with others.
+    pub async fn start_under(
+        pki: &sdk::Pki,
+        member: &sdk::Member,
+        client: Arc<rtk_sdk::BrokerClient>,
+        state: std::path::PathBuf,
+        separated: bool,
+        custodian: Option<CustodianPeer>,
+        keys: Option<Arc<rtk_crypto::FileKeyStore>>,
+    ) -> Self {
         let installed = custodian.is_some();
         // A failing test shows the daemon's log as `RUST_LOG` selects it.
         let _ = tracing_subscriber::fmt()
@@ -93,7 +117,6 @@ impl Daemon {
             .with_test_writer()
             .try_init();
         let path = state.join("api.sock");
-        let pki = &base.world.pki;
         let tokens = rtk_ipc::TokenRegistry::new();
         let token = tokens.mint(&mut rand_core::OsRng).unwrap();
         let (changes, _) = watch::channel(0);
@@ -154,6 +177,7 @@ impl Daemon {
             state_dir: state,
             embedded_broker: false,
             gateway: Default::default(),
+            delegates: Default::default(),
             join_driver: Default::default(),
             changes,
             tokens: tokens.clone(),
@@ -173,11 +197,13 @@ impl Daemon {
         let cancel = CancellationToken::new();
         let stop = cancel.clone();
         let task = tokio::spawn(async move { api.run(stop.cancelled()).await });
-        let mut client = rtk_api::LocalClient::new(path, rtk_ipc::current_user_id());
+        let mut client = rtk_api::LocalClient::new(path.clone(), rtk_ipc::current_user_id());
         client.set_token(token.authorization_header());
         Self {
             client,
             context,
+            socket: path,
+            authorization: token.authorization_header(),
             cancel,
             task,
             _directory: None,

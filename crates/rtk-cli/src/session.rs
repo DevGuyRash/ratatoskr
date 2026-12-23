@@ -3,7 +3,12 @@
 
 use crate::{DaemonLease, SurfaceClient, SurfaceError};
 use rtk_types::{HasOutcome as _, Outcome};
-use std::path::Path;
+use std::{path::Path, time::Duration};
+
+/// How often a shared daemon is started before its failure stands, and how long the daemon that
+/// may hold the installation is waited for in between.
+const STARTS: usize = 3;
+const HANDOVER: Duration = Duration::from_secs(3);
 
 /// The agent of the installation a caller acts as.
 #[derive(Clone, Copy, Debug)]
@@ -11,6 +16,9 @@ pub struct Agent<'a> {
     pub name: &'a str,
     /// Add it to the installation when it has none of this name.
     pub create: bool,
+    /// The invitation it enrolls with, where the installation belongs to an organization somebody
+    /// else runs.
+    pub ticket: Option<&'a str>,
 }
 
 /// A client of the daemon that shares `state` with this account, if one is running.
@@ -44,6 +52,7 @@ pub async fn connect(
 ) -> Result<(SurfaceClient, Option<DaemonLease>), SurfaceError> {
     let (client, lease) = match (running(state).await, start) {
         (Some(client), _) => (client, None),
+        (None, Some(start)) if start.share => start_shared(state, start).await?,
         (None, Some(start)) => {
             let lease = DaemonLease::start_owned(state, start).await?;
             (lease.client().clone(), Some(lease))
@@ -64,6 +73,36 @@ pub async fn connect(
     }
 }
 
+/// Start a daemon for the whole installation, or join the one another program starts meanwhile.
+/// A daemon also fails to start while the one before it is still stopping.
+async fn start_shared(
+    state: &Path,
+    start: Start,
+) -> Result<(SurfaceClient, Option<DaemonLease>), SurfaceError> {
+    let mut starts = 0;
+    loop {
+        match DaemonLease::start_owned(state, start).await {
+            Ok(lease) => return Ok((lease.client().clone(), Some(lease))),
+            Err(SurfaceError::DaemonEnded) => starts += 1,
+            Err(error) => return Err(error),
+        }
+        let joined = tokio::time::timeout(HANDOVER, async {
+            loop {
+                if let Some(client) = running(state).await {
+                    return client;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        match joined {
+            Ok(client) => return Ok((client, None)),
+            Err(_) if starts < STARTS => {}
+            Err(_) => return Err(SurfaceError::DaemonEnded),
+        }
+    }
+}
+
 /// What a person decided in this shell, or asks to be shown.
 pub(crate) enum Decision {
     /// About a pending proposal (`rtk confirm`).
@@ -72,7 +111,7 @@ pub(crate) enum Decision {
         answer: rtkd_core::ceremony::ShellDecision,
     },
     /// About what the principal accepts (`rtk consent review`, `rtk consent block`).
-    Consent(rtkd_core::consent::Step),
+    Consent(rtkd_core::consent::Request),
 }
 
 /// Show the pending decision, or carry out the answer (§20.1).
@@ -82,13 +121,13 @@ pub(crate) async fn decide(
 ) -> Result<serde_json::Value, SurfaceError> {
     let token = rtk_ipc::BearerToken::from_authorization(client.authorization.clone())
         .map_err(|_| SurfaceError::Authentication)?;
-    let (socket, uid) = (&client.socket, client.expected_uid);
+    let (socket, uid) = client.socket()?;
     match decision {
         Decision::Proposal { proposal, answer } => {
             rtkd_core::api::decide_locally(socket, uid, &token, proposal, &answer).await
         }
-        Decision::Consent(step) => {
-            rtkd_core::api::consent_locally(socket, uid, &token, &step).await
+        Decision::Consent(request) => {
+            rtkd_core::api::consent_locally(socket, uid, &token, &request).await
         }
     }
     .map_err(|error| match error.outcome() {
@@ -101,24 +140,33 @@ pub(crate) async fn decide(
 async fn act_as(owner: &SurfaceClient, agent: Agent<'_>) -> Result<SurfaceClient, SurfaceError> {
     let token = rtk_ipc::BearerToken::from_authorization(owner.authorization.clone())
         .map_err(|_| SurfaceError::Authentication)?;
+    let (path, uid) = owner.socket()?;
     let credential = rtkd_core::api::named_local_agent(
-        &owner.socket,
-        owner.expected_uid,
+        path,
+        uid,
         &token,
         agent.name,
         agent.create,
+        agent.ticket,
     )
     .await
-    .map_err(|error| match error.outcome() {
-        Outcome::NotFound => SurfaceError::NoAgent,
-        Outcome::NotAdmitted => SurfaceError::NotFounder,
-        Outcome::Malformed => SurfaceError::Malformed,
-        Outcome::PolicyDenied => SurfaceError::Authentication,
-        _ => SurfaceError::TargetUnavailable,
+    .map_err(|error| match (error.agents(), error.outcome()) {
+        (Some(reason), _) => SurfaceError::AgentsOff(reason.to_owned()),
+        (None, outcome) => match outcome {
+            Outcome::NotFound => SurfaceError::NoAgent,
+            Outcome::NotAdmitted if agent.ticket.is_some() => SurfaceError::Invitation,
+            Outcome::NotAdmitted => SurfaceError::NotFounder,
+            Outcome::Malformed => SurfaceError::Malformed,
+            Outcome::PolicyDenied => SurfaceError::Authentication,
+            _ if agent.ticket.is_some() => SurfaceError::Unanswered,
+            // It goes on where it stopped when it is asked again.
+            Outcome::TimedOut => SurfaceError::TimedOut,
+            _ => SurfaceError::TargetUnavailable,
+        },
     })?;
     Ok(SurfaceClient::new(
-        &owner.socket,
-        owner.expected_uid,
+        path,
+        uid,
         credential.authorization.as_str(),
     ))
 }

@@ -494,7 +494,7 @@ impl Fixture {
     }
     /// What `rtk secret put` answers for `value` under the fixture's policy, adjusted by
     /// `adjust` before submission.
-    async fn submit(
+    pub async fn submit(
         &self,
         value: &[u8],
         adjust: impl FnOnce(&mut serde_json::Value),
@@ -605,7 +605,7 @@ impl Fixture {
         self.pending(status, response).await
     }
     /// The proposal a put named.
-    async fn proposal(
+    pub async fn proposal(
         &self,
         response: &serde_json::Value,
     ) -> (SecretHandleId, rtk_proto::Proposal) {
@@ -722,7 +722,7 @@ impl Fixture {
             // The test plays the human: it types back the code this device printed. A real
             // human compares the code shown on both sides (§20.1); the digest is checked below.
             stdin
-                .write_all(format!("CONFIRM {}\n", rendered["digest"].as_str().unwrap()).as_bytes())
+                .write_all(format!("CONFIRM {}\n", rendered["code"].as_str().unwrap()).as_bytes())
                 .unwrap();
             drop(stdin);
             assert!(
@@ -1071,7 +1071,7 @@ impl RevealDevice {
         self.send("proposal", proposal);
         let rendered = self.line();
         self.stdin
-            .write_all(format!("CONFIRM {}\n", rendered["digest"].as_str().unwrap()).as_bytes())
+            .write_all(format!("CONFIRM {}\n", rendered["code"].as_str().unwrap()).as_bytes())
             .unwrap();
         self.stdin.flush().unwrap();
         let request = serde_json::from_value(self.line()).unwrap();

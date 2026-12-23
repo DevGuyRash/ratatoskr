@@ -350,6 +350,19 @@ impl PrimaryStore for PostgresPrimaryStore {
             .map_err(pg_error)
     }
 
+    async fn read_cursor(&self, space: SpaceId, recipient: DeviceId) -> StoreResult<Option<Seq>> {
+        self.client()
+            .await?
+            .query_opt(
+                "SELECT cursor FROM cursors WHERE space_id=$1 AND recipient=$2",
+                &[&space_bytes(space), &recipient.as_bytes().as_slice()],
+            )
+            .await
+            .map_err(pg_error)?
+            .map(|row| i64_u64(row.get(0), "cursor").map(Seq))
+            .transpose()
+    }
+
     async fn sequenced(&self, space: SpaceId, lease: SequencerLease) -> StoreResult<Self::Txn> {
         let client = TransactionClient::begin(self.client().await?).await?;
         let row = client.query_opt("SELECT generation, holder_id, next_seq FROM sequencer WHERE space_id=$1 FOR UPDATE", &[&space.as_bytes().as_slice()]).await.map_err(pg_error)?;

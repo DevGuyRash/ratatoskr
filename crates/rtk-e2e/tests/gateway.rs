@@ -1,0 +1,438 @@
+//! An operator brings a gateway into service with the shipped programs alone (PRD §17.4, §25 B2):
+//! it enrolls as a principal of its own, a space admits it after its approver saw what it is, it
+//! keeps its own feeds current, and header-only agents read, reply and take work through it until
+//! they or the gateway are ended. Nothing is copied or written behind a program's back.
+#![cfg(unix)]
+#[path = "support/gateway_service.rs"]
+mod gateway_service;
+#[path = "support/managed_gateway.rs"]
+mod managed_gateway;
+#[path = "support/organization.rs"]
+mod organization;
+#[path = "support/release.rs"]
+mod release;
+mod support;
+
+use gateway_service::{Curl, GatewayService, rand_id, request_id};
+use organization::Organization;
+use rtk_types::{DurationMs, PrincipalId, SpaceId, ThreadId};
+use serde_json::{Value, json};
+use std::time::Duration;
+
+const OPERATOR: &str = "Acme Gateways";
+const INFRASTRUCTURE: &str = "Acme hosting account";
+/// §3.9: how old a revocation or a burn may be before the gateway refuses to act at all.
+const BOUND: Duration = Duration::from_secs(5 * 60);
+
+/// Enroll `gateway` with a ticket of `organization`, as its operator would.
+fn enroll(organization: &Organization, gateway: &GatewayService) -> PrincipalId {
+    let ticket = organization.rtk(&["enroll", "--issue-ticket", "--operated-by", OPERATOR]);
+    let claim = gateway
+        .ask("enroll", &[ticket["handoff"].as_str().unwrap()])
+        .unwrap();
+    let redeemed = organization.rtk(&["enroll", "--redeem", claim["claim"].as_str().unwrap()]);
+    let installed = gateway
+        .ask("install", &[&redeemed["approval"].to_string()])
+        .unwrap();
+    assert_eq!(installed["operator"], OPERATOR);
+    installed["principal"].as_str().unwrap().parse().unwrap()
+}
+
+async fn until(what: &str, mut holds: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    while !holds() {
+        assert!(tokio::time::Instant::now() < deadline, "{what}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Ask to join `space` and have the organization's operator approve what `join list` shows.
+async fn join(organization: &Organization, gateway: &GatewayService, space: SpaceId) -> Value {
+    let asked = gateway
+        .ask("join", &[&space.to_string(), "Serves our build agents"])
+        .unwrap();
+    let request = asked["reply"]["result"]["request"].clone();
+    let mut shown = Value::Null;
+    until("the approver sees the request", || {
+        let page = organization.operation(
+            "join.list",
+            &json!({"space": space, "cursor": null, "limit": 50}),
+        );
+        shown = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["request"] == request)
+            .cloned()
+            .unwrap_or_default();
+        !shown.is_null()
+    })
+    .await;
+    organization.decide_join(&request);
+    until("the gateway is a member", || {
+        let progress =
+            gateway.call("request.get", &json!({"space": space, "request": request}))["status"]
+                .take();
+        assert_eq!(progress["outcome"], Value::Null, "{progress}");
+        progress["accepted"] == true
+    })
+    .await;
+    shown
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_operator_brings_a_gateway_into_service_and_takes_it_out_again() {
+    let ca = rtk_testkit::TestCa::new();
+    let organization = Organization::start().await;
+    let mut gateway = GatewayService::new(&organization.connection(), &ca).await;
+
+    // B2: nothing runs before the operator said who operates it, and nothing before enrollment.
+    let undeclared = gateway.ask("run", &[]).unwrap_err();
+    assert_eq!(undeclared.0, "policy-denied");
+    assert!(undeclared.1.contains("declaration required"));
+    let declared = gateway.ask("declare", &[OPERATOR, INFRASTRUCTURE]).unwrap();
+    assert_eq!(declared["operator"], OPERATOR);
+    assert_eq!(gateway.ask("run", &[]).unwrap_err().0, "not-admitted");
+    // A ticket that names somebody else, or nobody, does not make this gateway anybody's.
+    for operated_by in [Some("Somebody Else"), None] {
+        let mut arguments = vec!["enroll", "--issue-ticket"];
+        arguments.extend(operated_by.iter().flat_map(|name| ["--operated-by", *name]));
+        let ticket = organization.rtk(&arguments);
+        let refused = gateway
+            .ask("enroll", &[ticket["handoff"].as_str().unwrap()])
+            .unwrap_err();
+        assert_eq!(refused.0, "policy-denied", "{operated_by:?}");
+    }
+    let principal = enroll(&organization, &gateway);
+    let ready = gateway.start().await;
+    assert_eq!(ready["principal"], json!(principal));
+
+    // The approver sees what asks before it is admitted; every member sees it afterwards.
+    let space = organization.space("gateway journey");
+    let shown = join(&organization, &gateway, space).await;
+    assert_eq!(shown["requester"], json!(principal));
+    assert_eq!(shown["principal_kind"], "service");
+    assert_eq!(shown["key_custody"], format!("operated-by {OPERATOR}"));
+    let destination = &shown["destinations"][0];
+    assert_eq!(destination["operator"], OPERATOR);
+    assert_eq!(destination["infrastructure"], INFRASTRUCTURE);
+    assert_eq!(destination["host_operated"], false);
+    until("members are told who receives plaintext", || {
+        organization
+            .label_text(space)
+            .contains(&format!("gateway {OPERATOR}"))
+    })
+    .await;
+
+    // One delegate, for one thread.
+    let work = organization.thread(space, "work");
+    let private = organization.thread(space, "not for the agent");
+    let task = organization.send(space, work, "Please summarise the release");
+    let hidden = organization.send(space, private, "Never shown to the agent");
+    let agent = PrincipalId::from_bytes(rand_id());
+    let authorization = gateway.delegate(
+        agent,
+        space,
+        &[work],
+        &["read", "send", "claim"],
+        DurationMs::from_mins(30),
+    );
+    // Its operator named nobody else who reads along, and the members are told that.
+    let unnamed = "which nobody named";
+    until("members are told of the unnamed services", || {
+        organization.declared(space).contains(unnamed)
+    })
+    .await;
+    // A delegate under a member's name would speak as that member.
+    let posing = gateway.delegate_of(
+        organization.principal(),
+        space,
+        &[work],
+        &["send"],
+        DurationMs::from_mins(30),
+        &json!([]),
+    );
+    assert_eq!(posing.unwrap_err().0, "policy-denied");
+    let curl = Curl::new(&gateway, &ca);
+    exercise(
+        &organization,
+        &curl,
+        &authorization,
+        (space, work, private),
+        (&task, &hidden),
+    )
+    .await;
+
+    // A crash and a restart lose neither the membership nor the delegate, and need no help.
+    gateway.kill();
+    gateway.start().await;
+    let after = organization.send(space, work, "Sent after the crash");
+    until("the restarted gateway serves new messages", || {
+        curl.operation("message.read", &authorization, &json!({"message": after}))["result"]["text"]
+            == "Sent after the crash"
+    })
+    .await;
+    gateway.stop().await;
+    gateway.start().await;
+
+    // Burned content is gone for the delegate as for everybody.
+    organization.operation("burn", &json!({"message": after}));
+    until("a burn reaches the delegate", || {
+        curl.operation("message.read", &authorization, &json!({"message": after}))["status"]
+            == "reported"
+    })
+    .await;
+
+    // Ending the delegate ends it at once; ending the gateway ends every delegate it has.
+    let second = PrincipalId::from_bytes(rand_id());
+    let other = gateway
+        .delegate_of(
+            second,
+            space,
+            &[work],
+            &["read"],
+            DurationMs::from_mins(30),
+            &json!([{"name": "Example model API", "operator": "Example AI"}]),
+        )
+        .unwrap();
+    let ended = gateway.call("delegate.revoke", &json!({"principal": agent}));
+    assert_eq!(ended["state"], "revoked", "{ended}");
+    let refused = curl.operation("message.read", &authorization, &json!({"message": task}));
+    assert_eq!(refused["outcome"], "policy-denied", "{refused}");
+    assert_eq!(
+        curl.operation("message.read", &other, &json!({"message": task}))["status"],
+        "completed"
+    );
+    until("members see the service that is left", || {
+        let declared = organization.declared(space);
+        declared.contains("Example model API") && !declared.contains(unnamed)
+    })
+    .await;
+    let elsewhere = organization.space("another space of the same agent");
+    join(&organization, &gateway, elsewhere).await;
+    let errands = organization.thread(elsewhere, "errands");
+    let errand = organization.send(elsewhere, errands, "Still served");
+    let there = gateway.delegate(
+        second,
+        elsewhere,
+        &[errands],
+        &["read"],
+        DurationMs::from_mins(30),
+    );
+    organization.operation(
+        "space.remove",
+        &json!({"space": space, "principal": principal}),
+    );
+    let removed = tokio::time::Instant::now();
+    until("a removed gateway serves nobody", || {
+        curl.operation("message.read", &other, &json!({"message": task}))["status"] != "completed"
+    })
+    .await;
+    assert!(removed.elapsed() < BOUND);
+    assert_ne!(
+        curl.operation(
+            "message.send",
+            &other,
+            &json!({
+                "space": space, "thread": work, "text": "too late", "idempotency_key": request_id(),
+            })
+        )["status"],
+        "completed"
+    );
+    until(
+        "the gateway takes the removed space's credentials away",
+        || {
+            gateway.call("gateway.status", &json!({}))["delegates"] == json!([second])
+                && curl.operation("message.read", &other, &json!({"message": task}))["outcome"]
+                    == "policy-denied"
+        },
+    )
+    .await;
+    until("the agent goes on in its other space", || {
+        curl.operation("message.read", &there, &json!({"message": errand}))["status"] == "completed"
+    })
+    .await;
+
+    // The gateway leaves when its operator says so, and again after it was let in again.
+    leave(&gateway, elsewhere).await;
+    join(&organization, &gateway, elsewhere).await;
+    leave(&gateway, elsewhere).await;
+    gateway.stop().await;
+}
+
+/// Leave `space`: another member has to carry it out, and then it is done.
+async fn leave(gateway: &GatewayService, space: SpaceId) {
+    let input = json!({"space": space}).to_string();
+    let asked = gateway.ask("call", &["space.leave", &input]);
+    assert_eq!(asked.unwrap_err().0, "leave-pending");
+    until("the gateway has left", || {
+        gateway.ask("call", &["space.leave", &input]).is_ok()
+    })
+    .await;
+}
+
+/// What the R1 contract asks of a delegate that can only send a header and a `POST` (§17.4).
+async fn exercise(
+    organization: &Organization,
+    curl: &Curl,
+    authorization: &str,
+    (space, work, private): (SpaceId, ThreadId, ThreadId),
+    (task, hidden): (&Value, &Value),
+) {
+    let (status, page) = curl.get("/");
+    assert_eq!(status, 200);
+    assert!(page.contains(OPERATOR) && page.contains(INFRASTRUCTURE));
+
+    // Read by REST and MCP, and only this thread.
+    until("the delegate reads its thread", || {
+        curl.operation("message.read", authorization, &json!({"message": task}))["status"]
+            == "completed"
+    })
+    .await;
+    let read = curl.tool("message_read", authorization, &json!({"message": task}));
+    assert_eq!(
+        read["result"]["text"], "Please summarise the release",
+        "{read}"
+    );
+    let outside = curl.operation("message.read", authorization, &json!({"message": hidden}));
+    assert_eq!(outside["outcome"], "not-found");
+    let page = json!({"page": {"space": space, "cursor": null, "limit": 50},
+                      "mentioned": false, "replied_to": false, "wait": 0});
+    let inbox = curl.operation("inbox", authorization, &page);
+    let texts: Vec<_> = inbox["result"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|message| message["text"].as_str())
+        .collect();
+    assert!(texts.contains(&"Please summarise the release"), "{inbox}");
+    assert!(!texts.contains(&"Never shown to the agent"));
+
+    // Reply, once however often it is sent; no other thread takes it.
+    let reply = json!({"space": space, "thread": null, "text": "On it", "reply_to": task,
+                       "idempotency_key": request_id()});
+    let first = curl.operation("message.send", authorization, &reply);
+    assert_eq!(first["status"], "completed", "{first}");
+    assert_eq!(curl.operation("message.send", authorization, &reply), first);
+    let astray = json!({"space": space, "thread": private, "text": "On it",
+                        "idempotency_key": request_id()});
+    assert_eq!(
+        curl.operation("message.send", authorization, &astray)["outcome"],
+        "not-found"
+    );
+    until("members read the reply", || {
+        organization
+            .texts(space, work)
+            .iter()
+            .filter(|text| *text == "On it")
+            .count()
+            == 1
+    })
+    .await;
+
+    // A stream delivers what arrives while it is open.
+    let watch = json!({"page": {"space": space, "cursor": null, "limit": 50},
+                       "mentioned": false, "replied_to": false, "wait": 20_000});
+    let (status, events) = curl.post("/v1/operations/inbox.watch", authorization, &watch);
+    assert_eq!(status, 200);
+    assert!(events.contains("event: response") && events.contains("event: end"));
+
+    // Take a request, return its result, and be told what this class cannot do.
+    let request = organization.request(space, work);
+    until("the delegate claims the request", || {
+        let claim = curl.operation(
+            "claim",
+            authorization,
+            &json!({"space": space, "request": request, "generation": null, "lease": 60_000}),
+        );
+        claim["status"] == "completed"
+    })
+    .await;
+    let result = curl.operation(
+        "result",
+        authorization,
+        &json!({"space": space, "generation": 1,
+                "result": {"request": request, "status": "succeeded",
+                           "output": {"summary": "All good"}}}),
+    );
+    assert_eq!(result["status"], "completed", "{result}");
+    until("the requester has the result", || {
+        let read = organization.request_state(space, &request);
+        read["result"]["message"]["content"]["output"]["value"] == json!({"summary": "All good"})
+    })
+    .await;
+    let beyond = curl.operation(
+        "space.list",
+        authorization,
+        &json!({"space": null, "cursor": null, "limit": 5}),
+    );
+    assert_eq!(beyond["outcome"], "unsupported-for-reach-class");
+
+    // A credential in a URL is refused before anything looks at it.
+    let (status, _) = curl.get("/v1/operations/inbox?token=not-a-credential");
+    assert_ne!(status, 200);
+}
+
+/// Ask to join `space` and wait for the end of it; returns whether the gateway was admitted.
+async fn ask_to_join(gateway: &GatewayService, space: SpaceId) -> bool {
+    let asked = gateway.ask("join", &[&space.to_string(), ""]).unwrap();
+    let request = asked["reply"]["result"]["request"].clone();
+    let mut progress = Value::Null;
+    until("the join ends", || {
+        progress =
+            gateway.call("request.get", &json!({"space": space, "request": request}))["status"]
+                .take();
+        progress["accepted"] == true || progress["outcome"] != Value::Null
+    })
+    .await;
+    progress["accepted"] == true
+}
+
+/// §3.4 path 4, §13.6: a gateway on the host's side is kept out of a space whose content the host
+/// must not read. The same gateway is let in from infrastructure of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_host_operated_gateway_is_kept_out_of_a_host_confidential_space() {
+    let ca = rtk_testkit::TestCa::new();
+    let organization = Organization::start().await;
+    let mut gateway = GatewayService::new(&organization.connection(), &ca).await;
+    // The gateway's operator is its own, but it runs on the infrastructure the broker names.
+    gateway
+        .ask("declare", &[OPERATOR, Organization::INFRASTRUCTURE])
+        .unwrap();
+    let principal = enroll(&organization, &gateway);
+    gateway.start().await;
+    let undecided = organization.space("decides later");
+    let asked = gateway.ask("join", &[&undecided.to_string(), ""]).unwrap();
+    let asked = json!({"space": undecided, "request": asked["reply"]["result"]["request"]});
+    // Such a space takes a request by hand only after a comparison of codes, so a rule admits.
+    let space = organization.host_confidential_space("host must not read");
+    organization.admit_members_by_rule(space);
+    assert!(!ask_to_join(&gateway, space).await);
+    let told = organization.label_text(space);
+    assert!(!told.contains(&format!("gateway {OPERATOR}")), "{told}");
+    gateway.stop().await;
+
+    gateway.ask("declare", &[OPERATOR, INFRASTRUCTURE]).unwrap();
+    gateway.start().await;
+    // What the first request said about this gateway is no longer so.
+    let ended = &gateway.call("request.get", &asked)["status"];
+    assert_eq!(ended["outcome"], "not-admitted", "{ended}");
+    assert!(ask_to_join(&gateway, space).await);
+    let member = principal.to_string();
+    until("members see the gateway", || {
+        organization.declared(space).contains(&member)
+    })
+    .await;
+    gateway.stop().await;
+
+    // Its operator moves it to the host's side: it leaves by itself.
+    gateway
+        .ask("declare", &[OPERATOR, Organization::INFRASTRUCTURE])
+        .unwrap();
+    gateway.start().await;
+    until("the moved gateway has left", || {
+        !organization.declared(space).contains(&member)
+    })
+    .await;
+    gateway.stop().await;
+}

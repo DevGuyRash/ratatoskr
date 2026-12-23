@@ -120,6 +120,10 @@ impl RequestLifecycle {
     pub const fn state(&self) -> RequestState {
         self.state
     }
+    /// When the request closed operationally, unless it was redriven since.
+    pub const fn closed_at(&self) -> Option<Timestamp> {
+        self.closed_at
+    }
     pub const fn accepted(&self) -> bool {
         self.acceptance.is_some()
     }

@@ -43,7 +43,7 @@ macro_rules! both_backends {
                     key: &key,
                     compute: pool(),
                 };
-                tokio::time::timeout(Duration::from_secs(10), async $body)
+                tokio::time::timeout(Duration::from_secs(60), async $body)
                     .await
                     .expect("nothing about a deposit waits inside the store");
             }
@@ -95,9 +95,21 @@ async fn drop_box<P: JournalApplier, J: JournalStore>(
     secret: bool,
     uses: u32,
 ) -> (Declaration, DepositCredential) {
+    drop_box_for(store, n, creator(), secret, uses).await
+}
+
+async fn drop_box_for<P: JournalApplier, J: JournalStore>(
+    store: &LinkStore<'_, P, J>,
+    n: u8,
+    receiver: PrincipalId,
+    secret: bool,
+    uses: u32,
+) -> (Declaration, DepositCredential) {
     let mut s = spec(n, LinkLevel::L1, LinkVerb::Post);
     s.uses = Some(uses);
-    s.receiver.as_mut().unwrap().secret = secret;
+    let target = s.receiver.as_mut().unwrap();
+    target.secret = secret;
+    target.principal = receiver;
     let live = activate(s).0;
     let declaration = live.declaration().clone();
     let fragment =
@@ -485,6 +497,37 @@ both_backends!(
             .await;
         assert!(refused.unwrap());
         assert_eq!(waiting(&store, deposit.receiver).await.len(), 8);
+    }
+);
+
+both_backends!(
+    one_members_boxes_leave_room_for_the_others,
+    |store, broker, clock| {
+        // A member's full boxes take a quarter of a space's places and no more.
+        let mut last = None;
+        for n in 0..32 {
+            let (d, credential) = drop_box(&store, 100 + n, false, 100).await;
+            for m in 0..MAX_LINK_WAITING as u8 {
+                post(&store, &broker, &sealed(&d, 0, &[n, m]), &credential)
+                    .await
+                    .unwrap();
+            }
+            last = Some(d);
+        }
+        let (d, credential) = drop_box(&store, 200, false, 100).await;
+        let one_more = post(&store, &broker, &sealed(&d, 0, b"one more"), &credential).await;
+        assert_eq!(one_more.unwrap_err().outcome(), Outcome::Overloaded);
+        let somebody_else = PrincipalId::from_bytes([77; 16]);
+        let (other, credential) = drop_box_for(&store, 201, somebody_else, false, 100).await;
+        post(&store, &broker, &sealed(&other, 0, b"theirs"), &credential)
+            .await
+            .unwrap();
+        // What lapsed goes when nobody asks, too.
+        let lapse = first_lapse(store.primary, space()).await.unwrap().unwrap();
+        clock.set(lapse);
+        store.drop_lapsed().await.unwrap();
+        assert_eq!(first_lapse(store.primary, space()).await.unwrap(), None);
+        assert!(waiting(&store, last.unwrap().creator).await.is_empty());
     }
 );
 

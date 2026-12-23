@@ -17,7 +17,7 @@ adapter-http = []
 egress-proxy = ["adapter-http", "dep:rcgen", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:bytes", "dep:rustls", "dep:tokio-rustls", "dep:url"]
 remote-custodian = ["dep:rustls", "dep:tokio-rustls"]
 adapter-cloud = ["adapter-http", "dep:rustls"]
-adapter-aws = ["adapter-http", "dep:time", "dep:url", "dep:bytes"]
+adapter-aws = ["adapter-http", "dep:url", "rtk-net/sigv4"]
 adapter-llm = ["adapter-http"]
 adapter-git = ["adapter-http", "dep:tempfile"]
 adapter-registry = ["adapter-http"]
@@ -49,6 +49,8 @@ postgres = ["dep:tokio-postgres", "dep:deadpool-postgres"]
 # contract for tests. It is not T-CELL: hosts without a supported hypervisor report veiled use
 # unavailable, and rtkd never enables this.
 cell-test-backend = []
+# What only a test may take for granted of its fixtures. No program is built with it.
+test-support = []
 # T-CELL on Linux KVM hosts: a fresh QEMU/KVM virtual machine per veiled run, with the
 # `rtk-cell-init` guest (§7.11). Hosts without KVM, QEMU or a kernel image report it unavailable.
 cell-hypervisor = ["dep:nix", "dep:tempfile"]
@@ -77,7 +79,6 @@ rusqlite.workspace = true
 http.workspace = true
 data-encoding.workspace = true
 ed25519-dalek.workspace = true
-time = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 rcgen = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
@@ -135,7 +136,19 @@ required-features = ["adapter-reference"]
 
 [[test]]
 name = "crypto"
-required-features = ["adapter-crypto", "adapter-decrypt"]
+required-features = ["adapter-crypto", "adapter-decrypt", "test-support"]
+
+[[test]]
+name = "relay"
+required-features = ["test-support"]
+
+[[test]]
+name = "custody"
+required-features = ["test-support"]
+
+[[test]]
+name = "deployment"
+required-features = ["test-support"]
 
 [[test]]
 name = "ci"

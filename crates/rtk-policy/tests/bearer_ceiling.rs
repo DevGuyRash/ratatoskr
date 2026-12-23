@@ -43,6 +43,10 @@ fn bearer_ceiling_covers_registry_classes_at_mint_and_verification() {
             ("claim", "claim"),
             ("pay", "vendor.deploy"),
         ] {
+            // §17.4 gives a gateway delegate claims by name; a link never grants one.
+            if (class, right) == (BearerClass::Gateway, "claim") {
+                continue;
+            }
             let claims = CapabilityClaims::new(
                 "issuer",
                 "endpoint",
@@ -102,24 +106,40 @@ fn bearer_ceiling_covers_registry_classes_at_mint_and_verification() {
                 "verify {right}"
             );
         }
-        let send = CapabilityClaims::new(
-            "issuer",
-            "endpoint",
-            holder,
-            [Right::new("send").unwrap()],
-            Timestamp::UNIX_EPOCH,
-            Timestamp::UNIX_EPOCH.saturating_add(DurationMs::from_mins(5)),
-        )
-        .with_bearer_class(class);
-        assert!(
-            issuer
+        let allowed: &[&str] = match class {
+            BearerClass::Link => &["send"],
+            BearerClass::Gateway => &["send", "claim"],
+        };
+        for right in allowed {
+            let claims = CapabilityClaims::new(
+                "issuer",
+                "endpoint",
+                holder,
+                [Right::new(*right).unwrap()],
+                Timestamp::UNIX_EPOCH,
+                Timestamp::UNIX_EPOCH.saturating_add(DurationMs::from_mins(5)),
+            )
+            .with_bearer_class(class);
+            let token = issuer
                 .mint(
                     &registry,
                     Timestamp::UNIX_EPOCH,
-                    &send,
-                    &mut SeededRng::from_u64(1)
+                    &claims,
+                    &mut SeededRng::from_u64(1),
                 )
-                .is_ok()
-        );
+                .unwrap();
+            verify_capability(
+                &registry,
+                &token,
+                issuer.root().unwrap(),
+                Timestamp::UNIX_EPOCH,
+                &OperationRequest::new(*right, vec![]),
+                "endpoint",
+                holder,
+                &[],
+                Timestamp::UNIX_EPOCH,
+            )
+            .unwrap_or_else(|error| panic!("{class:?} {right}: {error}"));
+        }
     }
 }

@@ -34,8 +34,14 @@ pub(crate) async fn shown(
 /// The code a person copies to name what they read: eight characters of its digest.
 #[cfg(any(unix, windows))]
 pub(crate) fn short_code(digest: &[u8; 32]) -> String {
+    code(&digest[..5])
+}
+
+/// Bytes as a person copies them.
+#[cfg(any(unix, windows))]
+pub(crate) fn code(bytes: &[u8]) -> String {
     data_encoding::BASE32_NOPAD
-        .encode(&digest[..5])
+        .encode(bytes)
         .to_ascii_lowercase()
 }
 
@@ -51,6 +57,14 @@ pub(crate) async fn confirm_in_shell(
     decline: bool,
 ) -> crate::Result<rtk_proto::Signed<rtk_proto::CeremonyConfirmation>> {
     use rtk_crypto::KeyStore;
+    // Whoever calls an installed service has its operator's credential, which their agents hold
+    // too (§17.5): this shell is nobody's own channel there.
+    if runtime.is_installed() {
+        return Err(crate::Error::refused(
+            Outcome::SeparationRequired,
+            "on a system install the person decides on their own device: use `rtkd device confirm` there",
+        ));
+    }
     let identity = runtime
         .endpoint()
         .identity()

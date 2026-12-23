@@ -58,6 +58,10 @@ pub struct ListingEditRequest {
     #[schemars(with = "Option<Via<PrincipalId>>")]
     pub principal: Option<PrincipalId>,
     pub card: CardEdit,
+    /// For a transparent space that is not listed yet: the caller was told that what is said in it
+    /// from then on is public. Without it the listing is refused and says so.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub goes_public: bool,
 }
 
 /// Who could find it: listed means the card is in the directory exactly as shown here.
@@ -74,7 +78,8 @@ pub struct ListingView {
     pub availability_editable_at: Option<Timestamp>,
 }
 
-/// Whole hours of the day in UTC, from the first up to but not including the second.
+/// Quiet hours as members see them: whole hours of the day in UTC that cover them, from the first
+/// up to but not including the second. Two equal hours are the whole day.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DeclaredQuietHours {
@@ -94,7 +99,9 @@ pub struct AvailabilityRequest {
     pub principal: Option<PrincipalId>,
     /// The principal can be started for a wake: a static capability, never a live state.
     pub dormant_capable: bool,
-    pub quiet_hours: Option<DeclaredQuietHours>,
+    /// Show members the quiet hours set with `wake.set-quiet-hours`, and keep them current.
+    #[serde(default)]
+    pub show_quiet_hours: bool,
 }
 
 /// What a member declares to those it shares a space with.
@@ -103,6 +110,7 @@ pub struct AvailabilityView {
     #[schemars(with = "Via<PrincipalId>")]
     pub principal: PrincipalId,
     pub dormant_capable: bool,
+    /// Left out unless the member chose to show them.
     pub quiet_hours: Option<DeclaredQuietHours>,
     #[schemars(with = "Via<Timestamp>")]
     pub declared_at: Timestamp,

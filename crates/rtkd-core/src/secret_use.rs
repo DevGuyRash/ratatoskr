@@ -21,7 +21,7 @@ use rtk_sdk::{
     CallResult, EffectOutcome, EffectPermit, EffectRunner, ExternalDeclaration, ExternalResponse,
     ExternalSystem, LookupAnswer, RequestSpec,
 };
-use rtk_secrets::policy::{Destination, UseForm};
+use rtk_secrets::policy::{Destination, UseClause, UseForm};
 use rtk_types::{
     AttemptId, CustodianClass, DurationMs, EffectClass, EnforcementClass, Generation, HasOutcome,
     MraClass, Outcome, SecretUseDeniedReason, UseClass,
@@ -57,6 +57,90 @@ fn outside(context: &'static str) -> Error {
     )
 }
 
+/// What a caller asks for, by the secret's own record.
+struct Asked {
+    record: crate::secret_state::Usable,
+    clause: UseClause,
+    manifest: &'static rtk_custodian::adapter::OperationManifest,
+    wanted: BoundUse,
+    /// How the use is journaled; one without an external effect is not.
+    journaled: Option<Call>,
+}
+struct Call {
+    arguments: Vec<u8>,
+    target: String,
+    /// Which call this is: another one may not take its request.
+    intent: [u8; 32],
+}
+impl Asked {
+    fn read(input: SecretUseRequest, context: &DispatchContext) -> Result<Self> {
+        let record = crate::bound_use::usable(context, input.handle)?;
+        if record.space != input.space {
+            return Err(Error::refused(
+                Outcome::NotFound,
+                "the secret is not of this space",
+            ));
+        }
+        let clause = record
+            .policy
+            .uses
+            .iter()
+            .find(|clause| clause.name == input.use_name)
+            .cloned()
+            .ok_or_else(|| outside("the secret's policy has no such use"))?;
+        let UseForm::Bound {
+            adapter, operation, ..
+        } = &clause.form
+        else {
+            return Err(Error::absent(
+                "a contained or veiled use runs a tool: use rtk run",
+            ));
+        };
+        let manifest = rtk_custodian::adapter::built(adapter)
+            .ok_or_else(|| Error::absent("the bound-use adapter is not built"))?
+            .operation(operation)
+            .map_err(domain)?;
+        let arguments: Arguments = serde_json::from_value(input.args)
+            .map_err(|_| Error::malformed("secret use parameters"))?;
+        let parameters =
+            rtk_custodian::adapter::typed_parameters(arguments.parameters).map_err(domain)?;
+        let content = arguments
+            .content_base64
+            .map(|content| data_encoding::BASE64.decode(content.as_bytes()))
+            .transpose()
+            .map_err(|_| Error::malformed("secret use content"))?;
+        if content.is_some() != manifest.content_max.is_some() {
+            return Err(outside("the operation's document"));
+        }
+        let wanted = BoundUse::typed(clause.name.clone(), parameters, content);
+        let journaled = if clause.effect == EffectClass::E1 {
+            None
+        } else {
+            let Destination::Origin { origin, .. } = &clause.destination else {
+                return Err(outside("the use's destination"));
+            };
+            let arguments = rtk_codec::to_vec(&(input.handle, wanted.name(), wanted.parameters()))
+                .map_err(domain)?;
+            Some(Call {
+                intent: rtk_proto::tagged_digest(
+                    "ratatoskr.daemon.secret-use/1",
+                    &(record.space, &arguments),
+                )
+                .map_err(domain)?,
+                arguments,
+                target: origin.clone(),
+            })
+        };
+        Ok(Self {
+            record,
+            clause,
+            manifest,
+            wanted,
+            journaled,
+        })
+    }
+}
+
 pub(crate) async fn use_secret(
     input: SecretUseRequest,
     context: Arc<DispatchContext>,
@@ -66,50 +150,84 @@ pub(crate) async fn use_secret(
         crate::api::reported(
             OperationId::SecretUse,
             Outcome::CeremonyRequired,
-            Some(proposal),
+            proposal,
             Some(reason),
         )
     };
     let classes = context.current_classes().await;
-    if classes.custodian == CustodianClass::Sc3 || classes.enforcement == EnforcementClass::X0 {
-        return Err(Error::refused(
+    let separate =
+        classes.custodian != CustodianClass::Sc3 && classes.enforcement != EnforcementClass::X0;
+    let unsupported = || {
+        Error::refused(
             Outcome::UnsupportedForRecipient,
-            "S2 needs SC-1 or SC-2 custody and X1 or X2 on the path of use",
-        ));
+            context
+                .custodian
+                .as_ref()
+                .and_then(crate::custody::CustodianPeer::withheld)
+                .unwrap_or("S2 needs SC-1 or SC-2 custody and X1 or X2 on the path of use"),
+        )
+    };
+    let request = input.request;
+    let requested_deadline = input.deadline;
+    let Asked {
+        record,
+        clause,
+        manifest,
+        wanted,
+        journaled,
+    } = match Asked::read(input, &context) {
+        Err(_) if !separate => return Err(unsupported()),
+        asked => asked?,
+    };
+    let handle = record.policy.handle;
+    // An agent with an identity of its own here has no custodian of its own (§4.9).
+    let custodian = context.custodian.clone().ok_or_else(|| {
+        Error::absent("this agent has no custodian: the daemon's first identity uses secrets")
+    })?;
+    let reveal_equivalent = clause.class == UseClass::Mediated(MraClass::Mra4);
+    let answer = |output, attempt| {
+        crate::api::completed(
+            OperationId::SecretUse,
+            SecretUseResult {
+                handle,
+                output,
+                use_class: clause.class,
+                attempt,
+                reveal_equivalent,
+            },
+        )
+        .map_err(|_| unknown("the use was performed, and its output does not fit an answer"))
+    };
+    let custody = SecretUse::within(
+        context.clone(),
+        Arc::new(custodian),
+        context.lifecycle.bound_uses.clone(),
+    );
+    let runner = EffectRunner::new(endpoint.endpoint().clone());
+    let mut earlier = None;
+    if let Some(call) = &journaled {
+        earlier = endpoint
+            .endpoint()
+            .request_submission(record.space, request, call.intent)
+            .await
+            .map_err(|error| Error::refused(error.outcome(), "secret effect request"))?;
+        // The same call, once its attempt is in the journal, reads how that ended: nothing that
+        // changed since, its deadline included, can make it one that did not happen.
+        if earlier.is_some()
+            && let Ok(Some(attempt)) = runner.journaled_attempt(record.space, request).await
+        {
+            let use_ = Journaled::new(&custody, handle, wanted, call);
+            let client = endpoint.sequencer().await?;
+            let output = outcome(&runner, &client, record.space, request, &use_, true).await?;
+            return answer(output, Some(attempt.statement.attempt_id));
+        }
     }
-    let custodian = context
-        .custodian
-        .clone()
-        .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "custodian peer"))?;
-    let record = crate::secret_state::load(&context.state_dir, input.handle)?;
-    if record.space != input.space {
-        return Err(Error::refused(
-            Outcome::NotFound,
-            "the secret is not of this space",
-        ));
+    if !separate {
+        return Err(unsupported());
     }
     if record.payload.is_none() {
-        return ceremony(record.proposal.id, "secret activation");
+        return ceremony(record.proposal, "secret activation");
     }
-    let clause = record
-        .policy
-        .uses
-        .iter()
-        .find(|clause| clause.name == input.use_name)
-        .ok_or_else(|| outside("the secret's policy has no such use"))?;
-    let UseForm::Bound {
-        adapter, operation, ..
-    } = &clause.form
-    else {
-        return Err(Error::refused(
-            Outcome::CapabilityAbsent,
-            "a contained or veiled use runs a tool: use rtk run",
-        ));
-    };
-    let manifest = rtk_custodian::adapter::built(adapter)
-        .ok_or_else(|| Error::absent("the bound-use adapter is not built"))?
-        .operation(operation)
-        .map_err(domain)?;
     if manifest
         .params
         .iter()
@@ -119,29 +237,16 @@ pub(crate) async fn use_secret(
             "a provider call reserves against a run's budget ledger: use rtk run",
         ));
     }
-    let reveal_equivalent = clause.class == UseClass::Mediated(MraClass::Mra4);
-    if reveal_equivalent
-        && !record
-            .grants
-            .iter()
-            .any(|grant| grant.grant.statement.use_name == clause.name)
-    {
-        return ceremony(record.proposal.id, "creator pass-through grant");
+    if reveal_equivalent && record.grant(&clause.name).is_none() {
+        return ceremony(record.proposal, "creator pass-through grant");
     }
-    let arguments: Arguments = serde_json::from_value(input.args)
-        .map_err(|_| Error::malformed("secret use parameters"))?;
-    let parameters =
-        rtk_custodian::adapter::typed_parameters(arguments.parameters).map_err(domain)?;
-    let content = arguments
-        .content_base64
-        .map(|content| data_encoding::BASE64.decode(content.as_bytes()))
-        .transpose()
-        .map_err(|_| Error::malformed("secret use content"))?;
-    if content.is_some() != manifest.content_max.is_some() {
-        return Err(outside("the operation's document"));
+    if record.policy.budget.mode == rtk_secrets::budget::BudgetMode::Sequenced {
+        return Err(Error::absent(
+            "a use of a sequenced budget wins its slot in a run: use rtk run",
+        ));
     }
     let now = endpoint.endpoint().now();
-    let deadline = input.deadline.min(record.policy.expires);
+    let deadline = requested_deadline.min(record.policy.expires);
     if deadline <= now {
         return Err(Error::refused(Outcome::TimedOut, "secret use deadline"));
     }
@@ -156,100 +261,49 @@ pub(crate) async fn use_secret(
         .and_then(|state| state.require())
         .map_err(|error| Error::refused(error.outcome(), "secret use authority"))?;
 
-    let custody = SecretUse::new(context.clone(), Arc::new(custodian));
-    let wanted = BoundUse::typed(clause.name.clone(), parameters, content);
-    let (output, attempt) = if clause.effect == EffectClass::E1 {
-        let used = custody.run(input.handle, wanted, None).await;
-        // No worker comes back to a rejected signature's record that is still held here.
-        custody.tell_rejections(true).await?;
-        match used {
-            Used::Done(output) => (output, None),
+    let Some(call) = journaled else {
+        return match custody.run(handle, wanted, None).await {
+            Used::Done(output) => answer(output, None),
             Used::Refused(outcome) => {
-                return Err(Error::refused(outcome, "custodian refused the secret use"));
+                Err(Error::refused(outcome, "custodian refused the secret use"))
             }
-            Used::Unknown => {
-                return Err(Error::refused(
-                    Outcome::OutcomeUnknown { reason: None },
-                    "the custodian's answer was lost",
-                ));
-            }
-        }
-    } else {
-        let use_ = Journaled {
-            custody: &custody,
-            handle: input.handle,
-            arguments: rtk_codec::to_vec(&(input.handle, wanted.name(), wanted.parameters()))
-                .map_err(domain)?,
-            wanted,
-            target: match &clause.destination {
-                Destination::Origin { origin, .. } => origin.clone(),
-                Destination::Executable { .. } => return Err(outside("the use's destination")),
-            },
-            attempt: Mutex::new(None),
+            Used::Unknown => Err(unknown("the custodian's answer was lost")),
         };
-        let spec = RequestSpec {
-            space: record.space,
-            thread: endpoint
-                .endpoint()
-                .space_position(record.space)
-                .await
-                .map_err(domain)?
-                .main_thread,
-            op: OPERATION.into(),
-            args: use_.arguments.clone(),
-            capability: endpoint
-                .endpoint()
-                .request_capability(
-                    record.space,
-                    OPERATION.into(),
-                    deadline
-                        .saturating_since(now)
-                        .min(rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME),
-                )
-                .await
-                .map_err(|error| Error::refused(error.outcome(), "secret effect capability"))?,
-            deadline,
-            parent: None,
-            audience: rtk_proto::Audience::Principals(BTreeSet::from([endpoint.principal()])),
-            wake: rtk_types::WakeLevel::None,
-            wake_targets: BTreeSet::new(),
-        };
-        let output = perform(endpoint.endpoint(), &client, spec, input.request, &use_).await?;
-        let attempt = *use_.attempt.lock().unwrap_or_else(PoisonError::into_inner);
-        (output, attempt)
     };
-    crate::api::completed(
-        OperationId::SecretUse,
-        SecretUseResult {
-            handle: input.handle,
-            output,
-            use_class: clause.class,
-            attempt,
-            reveal_equivalent,
-        },
-    )
-}
-
-/// Journal the use under the caller's `request` and perform it, or read how the same call ended.
-async fn perform(
-    endpoint: &rtk_sdk::Endpoint,
-    client: &rtk_sdk::BrokerClient,
-    spec: RequestSpec,
-    request: rtk_types::RequestId,
-    system: &Journaled<'_>,
-) -> Result<Value> {
-    let space = spec.space;
-    let intent = rtk_proto::tagged_digest("ratatoskr.daemon.secret-use/1", &(space, &spec.args))
-        .map_err(domain)?;
-    let again = endpoint
-        .request_submission(space, request, intent)
-        .await
-        .map_err(|error| Error::refused(error.outcome(), "secret effect request"))?;
-    let outbox = match again {
+    let use_ = Journaled::new(&custody, handle, wanted, &call);
+    let outbox = match earlier {
         Some((outbox, _)) => outbox,
         None => {
+            let spec = RequestSpec {
+                space: record.space,
+                thread: endpoint
+                    .endpoint()
+                    .space_position(record.space)
+                    .await
+                    .map_err(domain)?
+                    .main_thread,
+                op: OPERATION.into(),
+                args: call.arguments.clone(),
+                capability: endpoint
+                    .endpoint()
+                    .request_capability(
+                        record.space,
+                        OPERATION.into(),
+                        deadline
+                            .saturating_since(now)
+                            .min(rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME),
+                    )
+                    .await
+                    .map_err(|error| Error::refused(error.outcome(), "secret effect capability"))?,
+                deadline,
+                parent: None,
+                audience: rtk_proto::Audience::Principals(BTreeSet::from([endpoint.principal()])),
+                wake: rtk_types::WakeLevel::None,
+                wake_targets: BTreeSet::new(),
+            };
             endpoint
-                .request_with_id_idempotent(spec, Some(request), request, intent)
+                .endpoint()
+                .request_with_id_idempotent(spec, Some(request), request, call.intent)
                 .await
                 .map_err(|error| Error::refused(error.outcome(), "secret effect request"))?
                 .0
@@ -259,20 +313,50 @@ async fn perform(
         .wait_accepted(outbox, WAIT)
         .await
         .map_err(|error| Error::refused(error.outcome(), "secret effect request acceptance"))?;
-    let runner = EffectRunner::new(endpoint.clone());
-    // A repeated call normally finds the request claimed already, and its attempt says the rest.
-    let claimed = runner.claim(client, space, request, Generation(1)).await;
-    if let Err(error) = claimed
-        && again.is_none()
+    // An earlier call may have claimed the request and stopped there.
+    if let Err(error) = runner
+        .claim(&client, record.space, request, Generation(1))
+        .await
+        && earlier.is_none()
     {
         return Err(Error::refused(error.outcome(), "secret effect claim"));
     }
-    match Box::pin(runner.run(client, space, request, system))
+    let output = outcome(&runner, &client, record.space, request, &use_, false).await?;
+    let attempt = *use_.attempt.lock().unwrap_or_else(PoisonError::into_inner);
+    answer(output, attempt)
+}
+
+fn unknown(context: &'static str) -> Error {
+    Error::refused(Outcome::OutcomeUnknown { reason: None }, context)
+}
+
+/// Perform the claimed use, or read how its attempt ended. Once an attempt has `begun`, here or in
+/// an earlier call, whatever fails leaves its effect in doubt (§10.2, §10.3).
+async fn outcome(
+    runner: &EffectRunner,
+    client: &rtk_sdk::BrokerClient,
+    space: rtk_types::SpaceId,
+    request: rtk_types::RequestId,
+    system: &Journaled<'_>,
+    begun: bool,
+) -> Result<Value> {
+    let ended = Box::pin(runner.run(client, space, request, system))
         .await
-        .map_err(|error| Error::refused(error.outcome(), "secret effect"))?
-    {
+        .map_err(|error| {
+            let began = system
+                .attempt
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some();
+            if begun || began {
+                unknown("the use began, and its outcome could not be recorded or read")
+            } else {
+                Error::refused(error.outcome(), "secret effect")
+            }
+        })?;
+    match ended {
         EffectOutcome::Done { response, .. } => serde_json::from_slice(&response.body)
-            .map_err(|_| Error::malformed("secret use output")),
+            .map_err(|_| unknown("the use was performed, and its output cannot be read")),
         EffectOutcome::FailedDefinite { response, .. } => Err(Error::refused(
             std::str::from_utf8(&response.body)
                 .ok()
@@ -284,8 +368,7 @@ async fn perform(
             Outcome::OutcomeUnknown { reason },
             "whether the use took effect must be reconciled",
         )),
-        EffectOutcome::Recovered { .. } | EffectOutcome::Abandoned => Err(Error::refused(
-            Outcome::OutcomeUnknown { reason: None },
+        EffectOutcome::Recovered { .. } | EffectOutcome::Abandoned => Err(unknown(
             "the use ended without a result this endpoint holds",
         )),
     }
@@ -301,6 +384,23 @@ struct Journaled<'a> {
     arguments: Vec<u8>,
     target: String,
     attempt: Mutex<Option<AttemptId>>,
+}
+impl<'a> Journaled<'a> {
+    fn new(
+        custody: &'a SecretUse<crate::custody::CustodianPeer>,
+        handle: rtk_types::SecretHandleId,
+        wanted: BoundUse,
+        call: &Call,
+    ) -> Self {
+        Self {
+            custody,
+            handle,
+            wanted,
+            arguments: call.arguments.clone(),
+            target: call.target.clone(),
+            attempt: Mutex::new(None),
+        }
+    }
 }
 impl ExternalSystem for Journaled<'_> {
     fn declaration(&self) -> ExternalDeclaration {
@@ -328,8 +428,8 @@ impl ExternalSystem for Journaled<'_> {
             Used::Done(output) => {
                 CallResult::Done(response(serde_json::to_vec(&output).unwrap_or_default()))
             }
-            // `failed` says nothing about whether the destination was reached.
-            Used::Unknown | Used::Refused(Outcome::Failed) => {
+            // Neither says whether the destination was reached.
+            Used::Unknown | Used::Refused(Outcome::Failed | Outcome::TimedOut) => {
                 CallResult::Ambiguous(response(Vec::new()))
             }
             Used::Refused(outcome) => {

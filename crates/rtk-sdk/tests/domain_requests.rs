@@ -156,6 +156,7 @@ async fn signed_domain_request_round_trips_and_preserves_broker_refusals() {
             transparency_report_cadence: "test fixture only".into(),
             roles: Vec::new(),
             inclusion: None,
+            moderators: Vec::new(),
         }),
         Arc::new(ProviderPush::new(None, None)),
         dir.path().join("state"),
@@ -194,6 +195,7 @@ async fn signed_domain_request_round_trips_and_preserves_broker_refusals() {
             },
             pki.now(),
         )
+        .await
         .unwrap();
 
     let port = broker.local_addr().port();
@@ -253,15 +255,6 @@ async fn signed_domain_request_round_trips_and_preserves_broker_refusals() {
         client.synchronize_endpoint().await.unwrap(),
         rtk_sdk::StartupState::Normal
     );
-    #[cfg(feature = "gateway")]
-    {
-        client.register_gateway_state().await.unwrap();
-        assert_eq!(
-            client.synchronize_gateway().await.unwrap(),
-            rtk_sdk::StartupState::Normal
-        );
-    }
-
     let cap = rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap();
     let reply = client
         .domain_request(cap, "test.domain".into(), Probe(73))

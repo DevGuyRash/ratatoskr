@@ -76,6 +76,10 @@ pub(crate) struct Inner {
     /// Whether the class the conformance facts earn is withheld for now
     /// ([`Custodian::establish_conformance`]).
     conformance_withheld: std::sync::atomic::AtomicBool,
+    /// It is installed apart from its endpoint ([`Custodian::stand_apart`]).
+    apart: std::sync::atomic::AtomicBool,
+    #[cfg(feature = "test-support")]
+    recipients_vouched: std::sync::atomic::AtomicBool,
     pub cells: CellBackend,
     pub adapters: Registry,
     pub gate_minted_lifetime: DurationMs,
@@ -210,6 +214,9 @@ impl Custodian {
                     compute,
                     conformance,
                     conformance_withheld: Default::default(),
+                    apart: Default::default(),
+                    #[cfg(feature = "test-support")]
+                    recipients_vouched: Default::default(),
                     cells,
                     adapters: Registry::with_reviews(reviewed_adapters),
                     gate_minted_lifetime,
@@ -260,6 +267,9 @@ impl Custodian {
             compute,
             conformance,
             conformance_withheld: Default::default(),
+            apart: Default::default(),
+            #[cfg(feature = "test-support")]
+            recipients_vouched: Default::default(),
             cells,
             adapters: Registry::with_reviews(reviewed_adapters),
             gate_minted_lifetime,
@@ -403,6 +413,7 @@ impl Custodian {
                     origin: rtk_proto::IngestOrigin::Exchange,
                     relay_signers: vec![],
                     activation: None,
+                    recipient_root: None,
                 },
             )
             .await?;
@@ -440,6 +451,52 @@ impl Custodian {
         self.inner.conformance.facts.evaluate(self.now())
     }
 
+    /// Whether a value may leave this custodian for a key its endpoint names: another custodian's,
+    /// at the secret's creation or by a relay, or a confirming device's, by a reveal. One that
+    /// stands apart from its endpoint gives none out. The key, and all that is said of whose it
+    /// is, reach it on that endpoint's word, whose breach must not open a value (§7.11 zero-trust
+    /// table), and it holds no key-transparency trust of its own to check them with. One that
+    /// runs as its endpoint's own user (SC-3) keeps nothing from it anyway.
+    ///
+    /// Being apart decides, not the class in force, which others withhold and grant.
+    pub(crate) fn releases_to_named_keys(&self) -> Result<()> {
+        #[cfg(feature = "test-support")]
+        if self
+            .inner
+            .recipients_vouched
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        if self.inner.conformance.facts.claimed != rtk_types::CustodianClass::Sc3
+            || self.inner.apart.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(Error::new(
+                Outcome::CapabilityAbsent,
+                "a custodian apart from its endpoint cannot verify whose key it was named",
+            ));
+        }
+        Ok(())
+    }
+
+    /// This custodian is installed to stand apart from its endpoint, whatever class it can state:
+    /// an installation whose record does not cover its build states SC-3 and still guards what it
+    /// took in before. There is no way back.
+    pub fn stand_apart(&self) {
+        self.inner
+            .apart
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Take the keys this custodian's endpoint names for theirs, as a test's fixtures stand for
+    /// recipients somebody verified.
+    #[cfg(feature = "test-support")]
+    pub fn vouch_for_recipients(&self) {
+        self.inner
+            .recipients_vouched
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     /// Whether this custodian must establish its construction and has not
     /// ([`Self::establish_conformance`]). A confined cell then lifts nothing either: what the
     /// cell is confined from is not known to be separate from it.
@@ -465,30 +522,7 @@ impl Custodian {
         &self,
         policy: &rtk_secrets::policy::UsePolicy,
     ) -> rtk_secrets::custody::CapabilityEvidence {
-        let mut evidence = policy.evidence.clone();
-        for clause in &policy.uses {
-            if let rtk_secrets::policy::UseForm::Bound {
-                adapter, operation, ..
-            } = &clause.form
-            {
-                evidence.policy_mints |= adapter == "assertion-exchange";
-                evidence.policy_decrypts |= self
-                    .inner
-                    .adapters
-                    .get(adapter)
-                    .and_then(|a| a.manifest().operation(operation).ok())
-                    .is_some_and(|op| {
-                        matches!(
-                            op.output,
-                            Some(
-                                rtk_secrets::custody::CryptoOutput::Decryption
-                                    | rtk_secrets::custody::CryptoOutput::PublicDecryption
-                            )
-                        )
-                    });
-            }
-        }
-        evidence
+        crate::adapter::observed_capabilities(policy)
     }
 
     /// Every adapter in this build and every §25 E1 queue entry, with its evidence status and

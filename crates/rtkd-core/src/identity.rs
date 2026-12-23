@@ -17,7 +17,8 @@ use rtk_broker::wire::{
 use rtk_crypto::{FileKeyStore, KeyStore, SigningKey};
 use rtk_proto::Signed;
 use rtk_sdk::{
-    BrokerClient, ControllerWrite, Endpoint, IdentityOutcome, LinkProposal, TicketPresented,
+    BrokerClient, ControllerWrite, Endpoint, IdentityOutcome, LinkProposal, TicketHandoff,
+    TicketPresented,
 };
 use rtk_types::{HasOutcome, Outcome, ProposalId};
 use serde_json::Value;
@@ -246,6 +247,8 @@ pub async fn maintain_with(
     let _ = endpoint.exchange_comparisons().await;
     // Quiet hours chosen while the broker was away (§11.2).
     let _ = endpoint.publish_quiet_hours(client).await;
+    // And what members were shown of them, where that could not change yet (§13.1).
+    let _ = endpoint.refresh_availability().await;
     // Rights that a role, a grant or its expiry changed since the sequencer was last told (§11.3).
     for space in endpoint.spaces().await.unwrap_or_default() {
         let _ = endpoint.align_broker_rights(client, space).await;
@@ -262,6 +265,11 @@ async fn publish_with(
     // it does, its high-risk rights stay withheld, so a refusal here only delays them; the next
     // round tries again.
     let _ = endpoint.announce_recovery(client).await;
+    // Its own renewed credential goes there as well (§4.1). One that is refused now, because the
+    // principal was revoked, stays unjournaled and changes nothing else.
+    if let Err(error) = endpoint.journal_renewal(client).await {
+        tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "a renewed credential was not journaled");
+    }
     // The device-set changes this device made go to the principal's journal, where every other
     // device of the principal and the org's identity authority read them.
     endpoint
@@ -283,6 +291,13 @@ async fn publish_with(
         return Ok(None);
     }
     let principal = identity.certificate.statement.principal;
+    // A device this daemon admitted to its own principal with a recovery code (§4.6): nobody meets
+    // it before its objection window is open.
+    let access = authority_access(endpoint, authority, principal).await?;
+    endpoint
+        .announce_admitted(client, access, principal)
+        .await
+        .map_err(domain)?;
     if let Err(error) = declare(endpoint, client, authority, principal, true).await {
         tracing::warn!(target: "rtk_service", %error, "this principal's devices have no current declaration");
     }
@@ -528,12 +543,32 @@ pub async fn run_maintenance(
         // Nothing is lost by a failed round: the journal and KT are read afresh next time.
         // The agents journal first: the owner, as their org's authority, publishes what they said.
         for agent in agents.endpoints().await {
-            let _ = maintain(&agent).await;
-            let _ = crate::consent::apply(&agent, &runtime, &consent).await;
+            let _ = maintenance_round(&agent, &runtime, &consent).await;
         }
-        let _ = maintain(&runtime).await;
-        let _ = crate::consent::apply(&runtime, &runtime, &consent).await;
+        let _ = maintenance_round(&runtime, &runtime, &consent).await;
     }
+}
+
+/// One round of [`run_maintenance`] for one principal: what certifies it is renewed first, so the
+/// rest of the round and the broker session after it rest on that. `founder` is the endpoint whose
+/// installation `runtime` belongs to, or `runtime` itself.
+pub async fn maintenance_round(
+    runtime: &EndpointRuntime,
+    founder: &EndpointRuntime,
+    consent: &crate::config::ConsentConfig,
+) -> Result<()> {
+    if let Err(error) = crate::renewal::renew_own(runtime).await {
+        tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "this installation's own credential was not renewed");
+    }
+    if let Err(error) = crate::renewal::ask(runtime).await {
+        tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "the organization's authority gave no renewed credential");
+    }
+    let maintained = maintain(runtime).await.map(drop);
+    let erased = runtime.endpoint().erase_ended_key_packages().await;
+    let consented = crate::consent::apply(runtime, founder, consent).await;
+    maintained
+        .and(consented)
+        .and(erased.map(drop).map_err(domain))
 }
 
 /// Complete a confirmed identity proposal and publish what it changed.
@@ -565,7 +600,8 @@ pub(crate) async fn confirm(
         | IdentityOutcome::Recovered { .. }
         | IdentityOutcome::Bound(ControllerWrite::Applied)
         | IdentityOutcome::Revoked
-        | IdentityOutcome::Rotated => {
+        | IdentityOutcome::Rotated
+        | IdentityOutcome::AlertsAccepted => {
             reported(OperationId::Confirm, Outcome::DurablyQueued, None, None)
         }
     }
@@ -592,7 +628,7 @@ pub(crate) fn result(runtime: &EndpointRuntime) -> EnrollmentResult {
 
 /// The org identity-authority key that certified this daemon's own credential: only a daemon
 /// holding it issues and redeems enrollment tickets for its org.
-async fn org_authority(runtime: &EndpointRuntime) -> Result<SigningKey> {
+pub(crate) async fn org_authority(runtime: &EndpointRuntime) -> Result<SigningKey> {
     let identity = runtime.endpoint().identity().await.map_err(domain)?;
     authority_key(runtime)?
         .filter(|key| key.verifying_key() == identity.authority.key)
@@ -621,55 +657,87 @@ pub(crate) async fn require_founder(owner: &EndpointRuntime) -> Result<()> {
     })
 }
 
-/// Enroll another agent of `owner`'s installation in the org it founded: the ordinary ticket
-/// (§4.2), whose bearer token never leaves this process.
+/// Enroll another agent of `owner`'s installation in the owner's org (§4.2). An owner that holds
+/// the org's identity authority issues the ordinary ticket itself, and its bearer token never
+/// leaves this process. On a machine that joined somebody else's org, `ticket` is the operator's
+/// invitation, and the authority answers through the broker.
 pub(crate) async fn enroll_agent(
     owner: &EndpointRuntime,
     agent: &Endpoint,
     keys: &FileKeyStore,
+    ticket: Option<TicketHandoff>,
 ) -> Result<()> {
-    let authority = org_authority(owner).await?;
-    let recipient = rtk_crypto::X25519Secret::generate(&mut rand_core::OsRng);
-    let grant = owner
-        .endpoint()
-        .issue_enrollment_ticket(
-            recipient.public_key(),
-            rtk_proto::PrincipalKind::Agent,
-            None,
-        )
-        .await
-        .map_err(domain)?;
-    let token = rtk_crypto::hpke_open(
-        &recipient,
-        rtk_identity::TICKET_GRANT_CONTEXT,
-        &grant.ticket.id.0,
-        &grant.sealed_token,
-    )
-    .map_err(domain)?;
+    let (handoff, authority) = match ticket {
+        Some(handoff) => (handoff, None),
+        None => {
+            let authority = org_authority(owner).await?;
+            let recipient = rtk_crypto::X25519Secret::generate(&mut rand_core::OsRng);
+            let grant = owner
+                .endpoint()
+                .issue_enrollment_ticket(
+                    recipient.public_key(),
+                    rtk_proto::PrincipalKind::Agent,
+                    rtk_types::KeyCustody::PrincipalHeld,
+                    None,
+                )
+                .await
+                .map_err(domain)?;
+            let handoff = TicketHandoff::open(grant, &recipient).map_err(domain)?;
+            (handoff, Some(authority))
+        }
+    };
     let TicketPresented::Presentation(presentation) = agent
-        .present_enrollment_ticket(grant.ticket, controller_set(keys)?, None, None, None)
+        .present_enrollment_ticket(handoff.ticket, controller_set(keys)?, None, None, None)
         .await
         .map_err(domain)?
     else {
         return Err(Error::denied("agent enrollment ticket"));
     };
-    let claim = rtk_identity::TicketClaim {
-        sealed_token: rtk_crypto::hpke_seal(
-            &grant.claim_key,
-            rtk_identity::TICKET_CLAIM_CONTEXT,
-            &presentation.digest().map_err(domain)?,
-            &token,
-        )
-        .map_err(domain)?,
-        presentation: *presentation,
+    let claim = handoff.bearer.claim(*presentation).map_err(domain)?;
+    let approval = match authority {
+        Some(authority) => owner
+            .endpoint()
+            .redeem_enrollment_ticket(claim, authority)
+            .await
+            .map_err(domain)?,
+        None => redeem_remotely(owner, &claim).await?,
     };
-    let approval = owner
-        .endpoint()
-        .redeem_enrollment_ticket(claim, authority)
-        .await
-        .map_err(domain)?;
     agent.install_link(approval).await.map_err(domain)?;
     Ok(())
+}
+
+/// Have the org's identity authority redeem `claim` (§4.2), asked through the broker.
+pub(crate) async fn redeem_remotely(
+    runtime: &EndpointRuntime,
+    claim: &rtk_identity::TicketClaim,
+) -> Result<rtk_identity::LinkApproval> {
+    let step = EnrollLink::RedeemTicket {
+        claim: artifact(claim, "ticket claim")?,
+    };
+    approved_remotely(runtime, &step).await
+}
+
+/// What the org's identity authority approves of `step`, asked through the broker.
+async fn approved_remotely(
+    runtime: &EndpointRuntime,
+    step: &EnrollLink,
+) -> Result<rtk_identity::LinkApproval> {
+    let answer = ask_authority(runtime, step).await?;
+    let reply = &answer["reply"];
+    if reply["status"] != "completed" {
+        let outcome = reply["outcome"]
+            .as_str()
+            .and_then(|outcome| outcome.parse().ok())
+            .unwrap_or(Outcome::Failed);
+        return Err(Error::refused(
+            outcome,
+            "the organization's identity authority did not accept this",
+        ));
+    }
+    serde_json::from_value::<Rce<rtk_identity::LinkApproval>>(reply["result"]["approval"].clone())
+        .ok()
+        .and_then(|approval| approval.decode().ok())
+        .ok_or_else(|| Error::malformed("identity authority answer"))
 }
 
 /// Publish what `owner`'s org certifies of its agent `principal` in KT, when the log does not
@@ -689,7 +757,7 @@ pub(crate) async fn publish_agent(
 /// The controller set this daemon brings to the principal it enrolls as with a ticket (§4.2,
 /// §12.9): its working and offline controller keys, either of which uses the controller and
 /// both of which change the set without an objection window.
-fn controller_set(keys: &FileKeyStore) -> Result<rtk_proto::ControllerSet> {
+pub(crate) fn controller_set(keys: &FileKeyStore) -> Result<rtk_proto::ControllerSet> {
     let keys = crate::second_device::CONTROLLER_KEYS
         .iter()
         .map(|name| {
@@ -731,7 +799,28 @@ async fn publish_principal(
             .map_err(domain)
     };
     let mut journal = read().await?;
+    // A device admitted with a recovery code is published only once its objection window is open.
+    let announce = async || -> Result<bool> {
+        let access = authority_access(endpoint, authority, principal).await?;
+        endpoint
+            .announce_admitted(client, access, principal)
+            .await
+            .map_err(domain)
+    };
     if current.entry.is_some() {
+        if announce().await? {
+            journal = read().await?;
+        }
+        // Its credential, where it is due (§4.1): the renewal goes to its journal, where its
+        // devices read it, and then into the entry published here. The broker journals none for a
+        // revoked principal, and what else its journal says is still published.
+        match renew_principal(endpoint, client, authority, principal).await {
+            Ok(true) => journal = read().await?,
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(target: "rtk_service", %principal, %error, "a credential was not renewed");
+            }
+        }
         match declare(endpoint, client, authority, principal, false).await {
             // The publication names the journal as it now is.
             Ok(true) => journal = read().await?,
@@ -747,13 +836,23 @@ async fn publish_principal(
         .map(kt_entry_digest)
         .transpose()
         .map_err(domain)?;
-    let Some(entry) = endpoint
+    let first = current.entry.is_none();
+    let Some(mut entry) = endpoint
         .principal_kt_entry(principal, current.entry, current.size)
         .await
         .map_err(domain)?
     else {
         return Ok(None);
     };
+    // Its journal takes this authority's records only once the log names the principal. So a first
+    // publication leaves out what a recovery code admitted, and the next one, below, announces it.
+    let known = entry.devices.len();
+    if first {
+        entry
+            .devices
+            .retain(|device| !matches!(device.admitted_by, rtk_proto::Admitter::RecoverySigner(_)));
+    }
+    let again = entry.devices.len() < known;
     let publication = Signed::sign(
         KtPublication {
             org: endpoint
@@ -771,11 +870,37 @@ async fn publish_principal(
         authority,
     )
     .map_err(domain)?;
-    client
+    let published = client
         .request(&KtPublish { publication }, REQUEST_TIMEOUT)
         .await
-        .map(Some)
-        .map_err(domain)
+        .map_err(domain)?;
+    if again {
+        return Box::pin(publish_principal(endpoint, client, authority, principal)).await;
+    }
+    Ok(Some(published))
+}
+
+/// Journal a renewed credential for `principal`, whose journal was just read, when it is due and the
+/// principal is in good standing. `true` when it was.
+async fn renew_principal(
+    endpoint: &Endpoint,
+    client: &BrokerClient,
+    authority: &SigningKey,
+    principal: rtk_types::PrincipalId,
+) -> Result<bool> {
+    let Some(renewal) = endpoint
+        .renewal_for(principal, authority.clone())
+        .await
+        .map_err(domain)?
+    else {
+        return Ok(false);
+    };
+    let access = authority_access(endpoint, authority, principal).await?;
+    endpoint
+        .authority_submit(client, access, renewal)
+        .await
+        .map_err(domain)?;
+    Ok(true)
 }
 
 fn artifact<T: serde::Serialize + serde::de::DeserializeOwned>(
@@ -785,12 +910,311 @@ fn artifact<T: serde::Serialize + serde::de::DeserializeOwned>(
     Rce::new(value).map_err(|_| Error::malformed(name))
 }
 
-/// One step of an out-of-band device link (§4.3).
-pub(crate) async fn enroll_link(
+/// Ask this device's org authority, before it has an identity to open a session with (§4.2, §4.6):
+/// the broker relays the request and its answer, which prove themselves.
+pub(crate) async fn ask_authority(runtime: &EndpointRuntime, step: &EnrollLink) -> Result<Value> {
+    let unavailable = || {
+        Error::refused(
+            Outcome::TargetUnavailable,
+            "the organization's identity authority did not answer. Repeat the same command on this machine: the invitation stays good for it, whether or not the request arrived. Or carry the claim to its operator",
+        )
+    };
+    let provision = runtime.enrollment()?;
+    let destination =
+        rtk_net::Destination::parse(&format!("{}/v1/enrollment/request", provision.origin()))
+            .map_err(domain)?;
+    let network = crate::endpoint::pinned_network(
+        &destination,
+        provision.ca.clone(),
+        provision.addresses.clone(),
+        None,
+    )?;
+    let body = rtk_codec::to_vec(&rtk_broker::wire::EnrollmentPost {
+        org: provision.anchor.org,
+        body: serde_json::to_vec(step).map_err(|_| Error::malformed("enrollment request"))?,
+    })
+    .map_err(domain)?;
+    let response = network
+        .send(
+            rtk_net::HttpRequest::new(
+                http::Method::POST,
+                destination,
+                zeroize::Zeroizing::new(body),
+            ),
+            rtk_net::Limits {
+                absolute: rtk_types::DurationMs::from_secs(40),
+                request_bytes: 128 * 1024,
+                response_bytes: 128 * 1024,
+                ..Default::default()
+            },
+            rtk_net::SendProgress::default(),
+        )
+        .await
+        .map_err(|_| unavailable())?;
+    if response.status != http::StatusCode::OK {
+        return Err(unavailable());
+    }
+    serde_json::from_slice(&response.body)
+        .map_err(|_| Error::malformed("identity authority answer"))
+}
+
+/// How often an identity authority looks for enrollment requests its broker holds.
+const ENROLLMENT_POLL: Duration = Duration::from_secs(2);
+
+/// As the identity authority of an org on a standalone broker, answer what devices without an
+/// identity ask through it, until the daemon stops. Only the two requests that prove themselves
+/// are answered: a ticket's claim and a recovery's admission.
+pub async fn serve_enrollment(
+    runtime: Arc<EndpointRuntime>,
+    context: Arc<crate::ops::DispatchContext>,
+) {
+    let stop = context.lifecycle.shutdown.clone();
+    let mut answers = Vec::new();
+    loop {
+        if answers.is_empty() {
+            tokio::select! {
+                () = stop.cancelled() => return,
+                () = tokio::time::sleep(ENROLLMENT_POLL) => {}
+            }
+        }
+        // Answers that do not reach the broker are given again when the device asks again.
+        let requests = match exchange_enrollment(&runtime, std::mem::take(&mut answers)).await {
+            Ok(requests) => requests,
+            Err(_) => continue,
+        };
+        for request in requests {
+            let answer = answer_enrollment(&runtime, &context, &request.body).await;
+            if let Ok(body) = serde_json::to_vec(&answer) {
+                answers.push(rtk_broker::wire::EnrollmentAnswer {
+                    id: request.id,
+                    body,
+                });
+            }
+        }
+    }
+}
+
+async fn exchange_enrollment(
+    runtime: &EndpointRuntime,
+    answers: Vec<rtk_broker::wire::EnrollmentAnswer>,
+) -> Result<Vec<rtk_broker::wire::EnrollmentRequest>> {
+    let authority = org_authority(runtime).await?;
+    let client = runtime.sequencer().await?;
+    let access = authority_access(runtime.endpoint(), &authority, runtime.principal()).await?;
+    let page: rtk_broker::wire::EnrollmentPage = client
+        .request(
+            &rtk_broker::wire::EnrollmentExchange { access, answers },
+            REQUEST_TIMEOUT,
+        )
+        .await
+        .map_err(domain)?;
+    Ok(page.requests)
+}
+
+async fn answer_enrollment(
+    runtime: &EndpointRuntime,
+    context: &crate::ops::DispatchContext,
+    body: &[u8],
+) -> Value {
+    let answer = match serde_json::from_slice::<EnrollLink>(body) {
+        Ok(step @ (EnrollLink::RedeemTicket { .. } | EnrollLink::AdmitRecovery { .. })) => {
+            // Boxed: this is itself reached from a step.
+            Box::pin(enroll_link(runtime, context, step)).await
+        }
+        _ => Err(Error::malformed("relayed enrollment request")),
+    };
+    answer
+        .or_else(|error| reported(OperationId::Enroll, error.outcome(), None, error.context()))
+        .unwrap_or(Value::Null)
+}
+
+/// The kind of principal a ticket creates and who holds its device keys.
+pub(crate) fn ticket_principal(
+    principal: TicketPrincipal,
+) -> Result<(rtk_proto::PrincipalKind, rtk_types::KeyCustody)> {
+    use rtk_proto::PrincipalKind;
+    use rtk_types::KeyCustody;
+    Ok(match principal {
+        TicketPrincipal::Agent => (PrincipalKind::Agent, KeyCustody::PrincipalHeld),
+        TicketPrincipal::Human => (PrincipalKind::Human, KeyCustody::PrincipalHeld),
+        TicketPrincipal::Service { operator } => (
+            PrincipalKind::Service,
+            KeyCustody::OperatedBy(
+                operator
+                    .parse()
+                    .map_err(|_| Error::malformed("service operator"))?,
+            ),
+        ),
+    })
+}
+
+/// Enroll the redeemers of this endpoint's enrollment links that it approved (§13.5): redeem each
+/// claim as if it had been carried back by hand, publish the principal, and answer its device.
+pub(crate) async fn settle_enrollment_links(runtime: &EndpointRuntime) -> Result<()> {
+    let endpoint = runtime.endpoint();
+    // Without the org's identity authority this endpoint makes no such link (`ops::link`).
+    let Ok(authority) = org_authority(runtime).await else {
+        return Ok(());
+    };
+    let client = runtime.sequencer().await?;
+    let approved = client
+        .approved_enrollments(&authority)
+        .await
+        .map_err(domain)?;
+    for enrollment in approved {
+        let settled = async {
+            let approval = endpoint
+                .redeem_enrollment_ticket(enrollment.claim, authority.clone())
+                .await
+                .map_err(domain)?;
+            let principal = approval.credential.statement.principal_id;
+            publish_principal(endpoint, &client, &authority, principal).await?;
+            client
+                .answer_enrollment(enrollment.link, approval)
+                .await
+                .map_err(domain)
+        };
+        if let Err(error) = settled.await {
+            tracing::debug!(link = %enrollment.link, outcome = %rtk_types::HasOutcome::outcome(&error), "link enrollment deferred");
+        }
+    }
+    Ok(())
+}
+
+/// What a human's first device shows and proves in its enrollment ceremony (§4.2, §20.1).
+struct FirstDevice {
+    recipient: Option<[u8; 32]>,
+    confirmation: Option<Rce<Signed<rtk_proto::CeremonyConfirmation>>>,
+    authentication: Option<Rce<rtk_identity::EnrollmentAuthentication>>,
+}
+
+/// Present `ticket` as this device's new identity, or say which ceremony that waits for.
+async fn present(
+    runtime: &EndpointRuntime,
+    ticket: rtk_identity::EnrollmentTicket,
+    first: FirstDevice,
+) -> Result<TicketPresented> {
+    let confirmation = first
+        .confirmation
+        .map(|confirmation| confirmation.decode())
+        .transpose()
+        .map_err(|_| Error::malformed("ceremony confirmation"))?;
+    let authentication = first
+        .authentication
+        .map(|authentication| authentication.decode())
+        .transpose()
+        .map_err(|_| Error::malformed("enrollment authentication"))?;
+    runtime
+        .endpoint()
+        .present_enrollment_ticket(
+            ticket,
+            controller_set(runtime.identity_keys()?.as_ref())?,
+            first.recipient.map(rtk_crypto::X25519Public::from_bytes),
+            confirmation,
+            authentication,
+        )
+        .await
+        .map_err(domain)
+}
+
+fn first_device_ceremony(proposal: ProposalId) -> Result<Value> {
+    reported(
+        OperationId::Enroll,
+        Outcome::CeremonyRequired,
+        Some(proposal),
+        Some(
+            "PRD §4.2, §20.1: confirm the first-device enrollment on a separated channel and authenticate",
+        ),
+    )
+}
+
+/// Redeem an enrollment link on the device it enrolls, as far as that goes now.
+async fn redeem_link(
+    runtime: &EndpointRuntime,
+    context: &crate::ops::DispatchContext,
+    input: rtk_api::dto::JoinLinkInput,
+    first: FirstDevice,
+) -> Result<Value> {
+    let endpoint = runtime.endpoint();
+    let link = input.link;
+    let (url, passphrase, network) = crate::ops::link::redeemable(&input, runtime, context).await?;
+    let ticket = endpoint
+        .open_enrollment_link(&url, passphrase, &network)
+        .await
+        .map_err(domain)?
+        .1;
+    let redeemed = endpoint
+        .enrollment_link_redemption(link)
+        .await
+        .map_err(domain)?;
+    let redemption = match redeemed {
+        Some(redemption) => redemption,
+        None if ticket.mode == rtk_identity::EnrollmentMode::OrgManaged => endpoint
+            .redeem_org_enrollment_link(link)
+            .await
+            .map_err(domain)?,
+        None => match present(runtime, ticket, first).await? {
+            TicketPresented::Ceremony(proposal) => return first_device_ceremony(proposal),
+            TicketPresented::Presentation(presentation) => endpoint
+                .redeem_enrollment_link(link, *presentation)
+                .await
+                .map_err(domain)?,
+        },
+    };
+    let mut reply = EnrollmentResult {
+        code: Some(redemption.code),
+        ..result(runtime)
+    };
+    let answer = endpoint
+        .enrollment_link_answer(link, &network)
+        .await
+        .map_err(domain)?;
+    let shutdown = &context.lifecycle.shutdown;
+    match answer {
+        None => {}
+        Some(rtk_sdk::LinkAnswer::Approval(approval)) => {
+            reply.credential = Some(take_on(runtime, shutdown, *approval).await?);
+        }
+        Some(rtk_sdk::LinkAnswer::OrgTicket(ticket, bearer)) => {
+            let redeemed = crate::roles::enrollment::redeem_org_ticket(runtime, &ticket, &bearer);
+            if let Err(failure) = redeemed.await {
+                return crate::roles::enrollment::reported(failure);
+            }
+            let identity = endpoint.identity().await.map_err(domain)?;
+            reply.credential = Some(artifact(&identity.credential, "credential")?);
+            // As for every identity a device takes on: the next start serves it.
+            shutdown.cancel();
+        }
+    }
+    completed(OperationId::Enroll, reply)
+}
+
+/// Take on the identity `approval` admits this device to.
+async fn take_on(
     runtime: &EndpointRuntime,
     shutdown: &CancellationToken,
+    approval: rtk_identity::LinkApproval,
+) -> Result<Rce<Signed<rtk_proto::PrincipalCredential>>> {
+    let identity = runtime
+        .endpoint()
+        .install_link(approval)
+        .await
+        .map_err(domain)?;
+    // `rtk` tells by this record that a workspace belongs to this device, before the next start.
+    runtime.save_bootstrap(identity.clone())?;
+    // The running daemon was assembled around its first identity; it stops so that its
+    // next start serves the linked one.
+    shutdown.cancel();
+    artifact(&identity.credential, "credential")
+}
+
+/// One step of an out-of-band device link (§4.3), or of an enrollment by ticket or by link.
+pub(crate) async fn enroll_link(
+    runtime: &EndpointRuntime,
+    context: &crate::ops::DispatchContext,
     link: EnrollLink,
 ) -> Result<Value> {
+    let shutdown = &context.lifecycle.shutdown;
     let endpoint = runtime.endpoint();
     let operation = OperationId::Enroll;
     match link {
@@ -878,14 +1302,12 @@ pub(crate) async fn enroll_link(
             lifetime,
         } => {
             org_authority(runtime).await?;
-            let kind = match principal {
-                TicketPrincipal::Agent => rtk_proto::PrincipalKind::Agent,
-                TicketPrincipal::Human => rtk_proto::PrincipalKind::Human,
-            };
+            let (kind, custody) = ticket_principal(principal)?;
             let grant = endpoint
                 .issue_enrollment_ticket(
                     rtk_crypto::X25519Public::from_bytes(recipient),
                     kind,
+                    custody,
                     lifetime,
                 )
                 .await
@@ -907,33 +1329,13 @@ pub(crate) async fn enroll_link(
             let ticket = ticket
                 .decode()
                 .map_err(|_| Error::malformed("enrollment ticket"))?;
-            let confirmation = confirmation
-                .map(|confirmation| confirmation.decode())
-                .transpose()
-                .map_err(|_| Error::malformed("ceremony confirmation"))?;
-            let authentication = authentication
-                .map(|authentication| authentication.decode())
-                .transpose()
-                .map_err(|_| Error::malformed("enrollment authentication"))?;
-            match endpoint
-                .present_enrollment_ticket(
-                    ticket,
-                    controller_set(runtime.identity_keys()?.as_ref())?,
-                    recipient.map(rtk_crypto::X25519Public::from_bytes),
-                    confirmation,
-                    authentication,
-                )
-                .await
-                .map_err(domain)?
-            {
-                TicketPresented::Ceremony(proposal) => reported(
-                    operation,
-                    Outcome::CeremonyRequired,
-                    Some(proposal),
-                    Some(
-                        "PRD §4.2, §20.1: confirm the first-device enrollment on a separated channel and authenticate",
-                    ),
-                ),
+            let first = FirstDevice {
+                recipient,
+                confirmation,
+                authentication,
+            };
+            match present(runtime, ticket, first).await? {
+                TicketPresented::Ceremony(proposal) => first_device_ceremony(proposal),
                 TicketPresented::Presentation(presentation) => completed(
                     operation,
                     EnrollmentResult {
@@ -942,6 +1344,19 @@ pub(crate) async fn enroll_link(
                     },
                 ),
             }
+        }
+        EnrollLink::RedeemLink {
+            link,
+            recipient,
+            confirmation,
+            authentication,
+        } => {
+            let first = FirstDevice {
+                recipient,
+                confirmation,
+                authentication,
+            };
+            redeem_link(runtime, context, link, first).await
         }
         EnrollLink::RedeemTicket { claim } => {
             let claim = claim
@@ -1016,6 +1431,18 @@ pub(crate) async fn enroll_link(
             {
                 return install(runtime, shutdown, approval).await;
             }
+            // The operator's daemon is the authority of a server somebody set up with `rtkd server`.
+            if runtime.enrollment().is_ok() {
+                let step = EnrollLink::AdmitRecovery {
+                    admission: artifact(&admission, "recovery admission")?,
+                };
+                match approved_remotely(runtime, &step).await {
+                    Ok(approval) => return install(runtime, shutdown, approval).await,
+                    // Nobody decided: the person can still carry the admission.
+                    Err(error) if error.outcome() == Outcome::TargetUnavailable => {}
+                    Err(error) => return Err(error),
+                }
+            }
             completed(
                 operation,
                 EnrollmentResult {
@@ -1035,13 +1462,12 @@ pub(crate) async fn enroll_link(
                 .admit_recovered_device(admission, authority.verifying_key())
                 .await
                 .map_err(domain)?;
-            publish_principal(
-                endpoint,
-                runtime.sequencer().await?.as_ref(),
-                &authority,
-                principal,
-            )
-            .await?;
+            let client = runtime.sequencer().await?;
+            if principal == runtime.principal() {
+                publish_with(endpoint, &client, Some(&authority)).await?;
+            } else {
+                publish_principal(endpoint, &client, &authority, principal).await?;
+            }
             completed(
                 operation,
                 EnrollmentResult {
@@ -1182,6 +1608,7 @@ pub(crate) async fn enroll_link(
             if principal == runtime.principal() {
                 return Err(Error::denied("re-issue of the authority's own principal"));
             }
+            let (kind, custody) = ticket_principal(kind)?;
             let (authority, client, access) = authority_for(runtime, principal).await?;
             let record = authority_announcement(
                 endpoint,
@@ -1203,10 +1630,8 @@ pub(crate) async fn enroll_link(
             let grant = endpoint
                 .issue_reissue_ticket(
                     rtk_crypto::X25519Public::from_bytes(recipient),
-                    match kind {
-                        TicketPrincipal::Agent => rtk_proto::PrincipalKind::Agent,
-                        TicketPrincipal::Human => rtk_proto::PrincipalKind::Human,
-                    },
+                    kind,
+                    custody,
                     principal,
                     announcement,
                 )
@@ -1220,6 +1645,77 @@ pub(crate) async fn enroll_link(
                     ..result(runtime)
                 },
             )
+        }
+        EnrollLink::Expel { principal } => {
+            let authority = org_authority(runtime).await?;
+            if principal == runtime.principal() {
+                return Err(Error::refused(
+                    Outcome::PolicyDenied,
+                    "the operator's own identity runs this organization",
+                ));
+            }
+            let client = runtime.sequencer().await?;
+            let facts = endpoint.identity_facts(principal).await.map_err(domain)?;
+            let mut id = [0; 16];
+            rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut id);
+            let _: rtk_broker::wire::AuthorityAck = client
+                .request(
+                    &rtk_broker::wire::MemberRevoke {
+                        access: authority_access(endpoint, &authority, principal).await?,
+                        credential: facts.credential,
+                        revocation: rtk_broker::wire::RevokeSubmit {
+                            id: rtk_proto::RevocationId::from_bytes(id),
+                            target: rtk_proto::RevocationTarget::Principal(principal),
+                            compromised_since: None,
+                            requested_at: endpoint.now(),
+                        },
+                    },
+                    REQUEST_TIMEOUT,
+                )
+                .await
+                .map_err(domain)?;
+            completed(
+                operation,
+                EnrollmentResult {
+                    note: Some(format!(
+                        "{principal} is expelled: the server takes nothing from it and gives it nothing any more. It keeps what it received before. Its spaces still list it until somebody who may runs `rtk space remove` there."
+                    )),
+                    ..result(runtime)
+                },
+            )
+        }
+        EnrollLink::CancelTicket { ticket } => {
+            let ticket = ticket
+                .decode()
+                .map_err(|_| Error::malformed("enrollment ticket"))?;
+            match endpoint
+                .cancel_enrollment_ticket(ticket.id)
+                .await
+                .map_err(domain)?
+            {
+                None => completed(
+                    operation,
+                    EnrollmentResult {
+                        note: Some("Nobody can enroll with this invitation any more.".into()),
+                        ..result(runtime)
+                    },
+                ),
+                Some(principal) => reported(
+                    operation,
+                    Outcome::PolicyDenied,
+                    None,
+                    Some(&format!(
+                        "{principal} enrolled with this invitation already"
+                    )),
+                ),
+            }
+        }
+        EnrollLink::SubmitClaim { claim } => {
+            let claim = claim
+                .decode()
+                .map_err(|_| Error::malformed("ticket claim"))?;
+            let approval = redeem_remotely(runtime, &claim).await?;
+            install(runtime, shutdown, approval).await
         }
         EnrollLink::Install { approval } => {
             let approval = approval
@@ -1236,18 +1732,11 @@ async fn install(
     shutdown: &CancellationToken,
     approval: rtk_identity::LinkApproval,
 ) -> Result<Value> {
-    let identity = runtime
-        .endpoint()
-        .install_link(approval)
-        .await
-        .map_err(domain)?;
-    // The running daemon was assembled around its first identity; it stops so that its next start
-    // serves the linked one.
-    shutdown.cancel();
+    let credential = take_on(runtime, shutdown, approval).await?;
     completed(
         OperationId::Enroll,
         EnrollmentResult {
-            credential: Some(artifact(&identity.credential, "credential")?),
+            credential: Some(credential),
             ..result(runtime)
         },
     )

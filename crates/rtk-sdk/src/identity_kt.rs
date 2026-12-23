@@ -300,6 +300,18 @@ impl Endpoint {
                 controller_set,
                 attributes,
             };
+            // The custodians its other devices certified and journaled (§7.11, §25 F2), then this
+            // one's, which its journal may not say yet.
+            for (device, custodian) in &crate::identity_journal::custody(ctx, principal)?
+                .0
+                .custodians
+            {
+                crate::custodian_kt::publish(
+                    &mut entry,
+                    *device,
+                    Some(&crate::custodian_kt::OwnCustodian::stated(custodian)),
+                );
+            }
             crate::custodian_kt::publish(
                 &mut entry,
                 ctx.inner.device,
@@ -464,40 +476,9 @@ impl crate::Endpoint {
         key: Option<Vec<u8>>,
     ) -> Result<ExternalKeyRoleBinding> {
         self.run(move |ctx| {
-            let facts = crate::facts::load(ctx.tx, principal)?
-                .ok_or(crate::SdkError::Outcome(rtk_types::Outcome::NotFound))?;
-            let proof = facts
-                .kt
-                .iter()
-                .filter(|proof| {
-                    matches!(
-                        proof.lookup.identifier,
-                        rtk_kt::LookupIdentifier::Principal(_)
-                    )
-                })
-                .max_by_key(|proof| proof.lookup.head.size)
-                .ok_or(crate::SdkError::Outcome(
-                    rtk_types::Outcome::PolicyInputStale,
-                ))?;
             // Freshness and inclusion are proven on this proof, the one whose attributes are read.
-            let trust = &ctx.inner.trust.kt;
-            let freshness = rtk_kt::evaluate_freshness(
-                &proof.checkpoint,
-                None,
-                &[],
-                &trust.witnesses,
-                ctx.now,
-                rtk_types::defaults::KT_MAX_STALENESS,
-                &trust.origin,
-                &trust.log_key,
-            )?;
-            let entry = rtk_kt::principal_entry_at_fresh_head(
-                &freshness,
-                &proof.lookup,
-                trust.vrf,
-                principal,
-                ctx.now,
-            )?;
+            let proof = held_proof(ctx, principal)?;
+            let entry = fresh_entry(ctx, &proof, principal)?;
             let role = role.kt_name();
             entry
                 .attributes
@@ -522,5 +503,111 @@ impl crate::Endpoint {
                 .ok_or(crate::SdkError::Outcome(rtk_types::Outcome::NotFound))
         })
         .await
+    }
+}
+
+/// The newest lookup of `principal` this endpoint holds.
+fn held_proof(
+    ctx: &crate::endpoint::Ctx<'_>,
+    principal: rtk_types::PrincipalId,
+) -> Result<crate::KtProof> {
+    crate::facts::load(ctx.tx, principal)?
+        .ok_or(crate::SdkError::Outcome(rtk_types::Outcome::NotFound))?
+        .kt
+        .into_iter()
+        .filter(|proof| {
+            matches!(
+                proof.lookup.identifier,
+                rtk_kt::LookupIdentifier::Principal(_)
+            )
+        })
+        .max_by_key(|proof| proof.lookup.head.size)
+        .ok_or(crate::SdkError::Outcome(
+            rtk_types::Outcome::PolicyInputStale,
+        ))
+}
+
+/// `principal`'s entry as `proof` shows it, where its witnessed head is fresh within
+/// `kt-max-staleness` (§7.6); `policy-input-stale` otherwise.
+fn fresh_entry(
+    ctx: &crate::endpoint::Ctx<'_>,
+    proof: &crate::KtProof,
+    principal: rtk_types::PrincipalId,
+) -> Result<KtEntry> {
+    let trust = &ctx.inner.trust.kt;
+    let freshness = rtk_kt::evaluate_freshness(
+        &proof.checkpoint,
+        None,
+        &[],
+        &trust.witnesses,
+        ctx.now,
+        rtk_types::defaults::KT_MAX_STALENESS,
+        &trust.origin,
+        &trust.log_key,
+    )?;
+    Ok(rtk_kt::principal_entry_at_fresh_head(
+        &freshness,
+        &proof.lookup,
+        trust.vrf,
+        principal,
+        ctx.now,
+    )?
+    .clone())
+}
+
+impl crate::Endpoint {
+    /// `principal`'s KT entry, proven in the log at a witnessed head fresh within
+    /// `kt-max-staleness` (§7.6), read from `source` where there is one and it answers, else from
+    /// the newest lookup this endpoint holds. A principal this endpoint shares no space with is
+    /// found by its identifier alone. Without such a proof this fails closed with
+    /// `policy-input-stale`: nothing is sealed to a key without one.
+    pub async fn proven_kt_entry(
+        &self,
+        principal: rtk_types::PrincipalId,
+        source: Option<&crate::KtSource>,
+    ) -> Result<KtEntry> {
+        let read = match source {
+            Some(source) => {
+                crate::transparency::fetch_proof(&source.network, &source.broker, principal)
+                    .await
+                    .ok()
+            }
+            None => None,
+        };
+        // A lookup of a principal whose facts are held passes their fork checks and is kept.
+        if let Some(proof) = &read
+            && let Some(mut facts) = self
+                .run(move |ctx| crate::facts::load(ctx.tx, principal))
+                .await?
+            && !facts.kt.contains(proof)
+        {
+            facts.kt.push(proof.clone());
+            self.record_principal(facts).await?;
+        }
+        self.run(move |ctx| {
+            let proof = match read {
+                Some(proof) => proof,
+                None => held_proof(ctx, principal)?,
+            };
+            if crate::verification::kt_conflict(
+                ctx.tx,
+                &ctx.inner.trust.kt,
+                &proof.checkpoint,
+                ctx.now,
+            )?
+            .is_some()
+            {
+                return Err(rtk_kt::KtError::Contradicted.into());
+            }
+            fresh_entry(ctx, &proof, principal)
+        })
+        .await
+        .map_err(|error| match error {
+            // A principal nothing is known of has no evidence here, which is not its refusal.
+            crate::SdkError::Outcome(rtk_types::Outcome::NotFound) => {
+                crate::SdkError::Outcome(rtk_types::Outcome::PolicyInputStale)
+            }
+            error => error,
+        })
     }
 }

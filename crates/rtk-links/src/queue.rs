@@ -32,6 +32,9 @@ pub const MAX_LINK_WAITING: usize = 8;
 /// The most of them one depositor of a secret box has, so that no single one fills the box while
 /// its receiver is away.
 pub const MAX_DEPOSITOR_WAITING: usize = 2;
+/// The most deposits waiting for one receiver in a space, so that no single member's boxes take
+/// every place there is.
+const MAX_RECEIVER_WAITING: usize = 256;
 /// The most deposits waiting in one space, which bounds its queue record.
 const MAX_SPACE_WAITING: usize = 1024;
 /// How long plain content waits for its receiver, which screens it while the poster waits. A
@@ -188,6 +191,23 @@ async fn save_redeemed<T: ApplyTxn>(
         .await
 }
 
+/// When the first of the deposits that wait in `space` lapses, if any does. This only reads, so it
+/// needs no lease: a broker asks it of every space before it wakes one.
+pub async fn first_lapse<P: JournalApplier>(
+    primary: &P,
+    space: SpaceId,
+) -> Result<Option<Timestamp>> {
+    let mut tx = primary
+        .begin_apply(
+            rtk_store::JournalKind::Authority,
+            rtk_proto::Scope::Space(space),
+            None,
+        )
+        .await?;
+    let queue = load_queue(&mut tx, space).await?;
+    Ok(queue.values().map(|waiting| waiting.expires).min())
+}
+
 impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
     /// The space's queue without what lapsed, whose ciphertext this deletes.
     async fn queue(&self, tx: &mut P::ApplyTxn) -> Result<(Queue, bool)> {
@@ -200,6 +220,9 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
     /// Queue a posting for its receiver. A deposit is named by its content (and one through a
     /// gateway by the gateway's request), so posting it again is the same deposit: the one still
     /// waiting, or the redemption it already had, which uses the link no second time.
+    ///
+    /// `outcome-unknown` means that it may be in the queue. Any other error means that this call
+    /// put nothing there.
     pub async fn post_deposit(
         &self,
         posting: Posting,
@@ -299,7 +322,12 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             let on_link = queue
                 .values()
                 .filter(|waiting| waiting.link == deposit.link);
+            let for_receiver = queue
+                .values()
+                .filter(|waiting| waiting.receiver == deposit.receiver)
+                .count();
             if queue.len() >= MAX_SPACE_WAITING
+                || for_receiver >= MAX_RECEIVER_WAITING
                 || on_link.clone().count() >= MAX_LINK_WAITING
                 || (deposit.secret
                     && on_link
@@ -337,7 +365,9 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
                 .await?;
         }
         save_queue(&mut tx, self.space, &queue).await?;
-        tx.commit().await?;
+        tx.commit()
+            .await
+            .map_err(|_| Error::new(Outcome::OutcomeUnknown { reason: None }, "deposit commit"))?;
         Ok((id, Standing::Waiting))
     }
 
@@ -452,6 +482,17 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
                 expires: waiting.expires,
             })
             .collect())
+    }
+
+    /// Delete what lapsed, for a space whose boxes nobody asks about any more.
+    pub async fn drop_lapsed(&self) -> Result<()> {
+        let mut tx = self.current().await?;
+        let (queue, lapsed) = self.queue(&mut tx).await?;
+        if lapsed {
+            save_queue(&mut tx, self.space, &queue).await?;
+            tx.commit().await?;
+        }
+        Ok(())
     }
 
     /// The waiting deposit `id` for its receiver.

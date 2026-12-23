@@ -32,8 +32,10 @@ use zeroize::Zeroizing;
 mod dropbox;
 mod open;
 mod shortener;
+pub(crate) use open::certificate_of;
 
-pub use dropbox::{AbandonedDeposit, MAX_CIPHERTEXT, SecretDeposit};
+pub(crate) use dropbox::abandon as abandon_deposits;
+pub use dropbox::{DepositRef, MAX_CIPHERTEXT, SecretDeposit};
 pub use open::{DropBoxInfo, OpenedLink};
 pub use rtk_links::deposits::DepositTask;
 pub use rtk_links::machine::NamedGateway;
@@ -82,6 +84,24 @@ pub struct LinkCreate {
     pub drop: Option<DropSpec>,
     /// A shortener to attach once the link is live (§13.7). It is part of the declaration.
     pub shortener: Option<ShortenSpec>,
+    /// A join link (`verb = JoinGuest`): whom it admits, and what they may do.
+    pub join: Option<JoinSpec>,
+    /// An enrollment link (`verb = Enroll`): whom it enrolls in this endpoint's org.
+    pub enroll: Option<crate::EnrollSpec>,
+}
+
+/// How a join link admits, and what its guests may do (§13.5).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinSpec {
+    /// The threads a guest may send in. It reads every thread from its join epoch on.
+    pub threads: BTreeSet<ThreadId>,
+    /// Whether the creator compares codes with each redeeming device before it is admitted.
+    pub approve_on_redeem: bool,
+    /// How many the link admits: one, for a link in `once` mode.
+    pub uses: u32,
+    /// What the link opens: the space, or, when the space is a projection (§7.9), the content
+    /// this message's manifest names, and no other thread of its source.
+    pub projection: Option<MessageRef>,
 }
 
 /// The most deposits one drop box may take (the per-link quota of §13.5).
@@ -107,16 +127,12 @@ struct Extras {
 }
 
 /// Whether this endpoint builds the form asked for, and whether it is well formed. A form the
-/// PRD offers that is not built here (join and enrollment tickets, the gateway's L3) is
-/// `capability-absent`; whether a level offers a verb at all (post on L0, say) is left to the link
+/// PRD offers that is not built here (the gateway's L3 drop box) is `capability-absent`; whether a level offers a verb at all (post on L0, say) is left to the link
 /// machine's typed verdict (§13.5), so that the refusal is the policy's own.
 fn check_shape(input: &LinkCreate, gateway: bool) -> Result<()> {
-    // A ticket is never shortened (§13.7), whether or not tickets are built here.
+    // A ticket is never shortened (§13.7).
     if let Some(shortener) = &input.shortener {
         shortener.check(input.level, input.verb)?;
-    }
-    if matches!(input.verb, LinkVerb::JoinGuest | LinkVerb::Enroll) {
-        return Err(Outcome::CapabilityAbsent.into());
     }
     // An L3 link is served by the gateway its creator names, and only an L3 link is (§13.8).
     // A gateway drop box takes its deposits through the gateway, which holds no receiver key
@@ -127,9 +143,33 @@ fn check_shape(input: &LinkCreate, gateway: bool) -> Result<()> {
     if input.level == LinkLevel::L3 && input.verb != LinkVerb::View {
         return Err(Outcome::CapabilityAbsent.into());
     }
-    let plain =
-        input.messages.is_empty() && !input.paste && input.mode == RetrievalMode::Repeatable;
+    let bare = input.messages.is_empty() && !input.paste;
+    let plain = bare && input.mode == RetrievalMode::Repeatable;
+    if input.join.is_some() != (input.verb == LinkVerb::JoinGuest)
+        || input.enroll.is_some() != (input.verb == LinkVerb::Enroll)
+    {
+        return Err(Outcome::Malformed.into());
+    }
     let well_formed = match input.verb {
+        // Whoever finds the URL of an unapproved link becomes a principal of the org, so a
+        // human's device is always compared first (§13.5).
+        LinkVerb::Enroll => {
+            bare && input.drop.is_none()
+                && input.mode == RetrievalMode::Once
+                && input.enroll.is_some_and(|enroll| match enroll.kind {
+                    rtk_proto::PrincipalKind::Human => enroll.approve_on_redeem,
+                    rtk_proto::PrincipalKind::Agent => true,
+                    _ => false,
+                })
+        }
+        LinkVerb::JoinGuest => {
+            bare && input.drop.is_none()
+                && input.join.as_ref().is_some_and(|join| {
+                    (1..=crate::join_link::MAX_THREADS).contains(&join.threads.len())
+                        && (1..=crate::MAX_JOIN_USES).contains(&join.uses)
+                        && (input.mode == RetrievalMode::Repeatable || join.uses == 1)
+                })
+        }
         LinkVerb::Post => {
             plain
                 && input
@@ -225,6 +265,23 @@ fn record_ended(ctx: &mut Ctx<'_>, space: SpaceId, link: LinkId, cause: EndedBy)
         ctx.tx.delete(SECRET, link.as_bytes())?;
         ctx.tx.delete(PASSPHRASE, link.as_bytes())?;
     }
+    crate::link_enroll::ended(ctx, link)?;
+    note_ended(ctx, space, link)?;
+    crate::egress::end_link_path(ctx, space, link)
+}
+
+/// Whether this device knows that its link `link` was revoked or had to end.
+pub(crate) fn has_ended(ctx: &Ctx<'_>, link: LinkId) -> Result<bool> {
+    let saved = ctx.tx.get::<Saved>(RECORD, link.as_bytes())?;
+    Ok(saved.is_none_or(|saved| saved.ended.is_some()))
+}
+
+/// The space's state says a join link was revoked.
+pub(crate) fn record_revoked(ctx: &mut Ctx<'_>, space: SpaceId, link: LinkId) -> Result<()> {
+    record_ended(ctx, space, link, EndedBy::Revoked)
+}
+
+fn note_ended(ctx: &Ctx<'_>, space: SpaceId, link: LinkId) -> Result<()> {
     if let Some(mut declared) = ctx.tx.get::<Declared>(DECLARED, link.as_bytes())? {
         if declared.space != space {
             return Err(Outcome::TargetMismatch.into());
@@ -232,7 +289,7 @@ fn record_ended(ctx: &mut Ctx<'_>, space: SpaceId, link: LinkId, cause: EndedBy)
         declared.ended_at.get_or_insert(ctx.now);
         ctx.tx.put(DECLARED, link.as_bytes(), &declared)?;
     }
-    crate::egress::end_link_path(ctx, space, link)
+    Ok(())
 }
 
 /// Queue the room's notice that `link` stopped serving, once.
@@ -245,13 +302,18 @@ fn announce_ended(ctx: &mut Ctx<'_>, space: SpaceId, link: LinkId) -> Result<()>
         return Ok(());
     }
     let record = crate::space::load(ctx.tx, space)?;
+    let name = if record.policy.join_links.is_open(link) {
+        crate::join_link::ENDED_CONTROL
+    } else {
+        REVOKED_CONTROL
+    };
     crate::outbox::queue(
         ctx,
         Compose::new(
             space,
             record.main_thread,
             Payload::Control(rtk_proto::ControlPayload::Domain {
-                name: REVOKED_CONTROL.into(),
+                name: name.into(),
                 body: rtk_codec::to_vec(&link)?,
             }),
         ),
@@ -308,17 +370,24 @@ struct Saved {
     ended_at: Option<Timestamp>,
 }
 
+impl Saved {
+    /// Whether the link serves no more, as far as its creator knows.
+    fn over(&self, now: Timestamp) -> bool {
+        self.ended.is_some() || self.draft.expiry <= now
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum EndedBy {
     Revoked,
     Invalidated,
 }
 
-fn mapped(error: impl HasOutcome) -> SdkError {
+pub(crate) fn mapped(error: impl HasOutcome) -> SdkError {
     error.outcome().into()
 }
 
-fn private_put(ctx: &mut Ctx<'_>, kind: &str, link: LinkId, value: &[u8]) -> Result<()> {
+pub(crate) fn private_put(ctx: &mut Ctx<'_>, kind: &str, link: LinkId, value: &[u8]) -> Result<()> {
     let value = crate::keys::seal_local(
         ctx.inner.keystore.as_ref(),
         ctx.rng,
@@ -329,7 +398,11 @@ fn private_put(ctx: &mut Ctx<'_>, kind: &str, link: LinkId, value: &[u8]) -> Res
     ctx.tx.put(kind, link.as_bytes(), &value)
 }
 
-fn private_get(ctx: &Ctx<'_>, kind: &str, link: LinkId) -> Result<Option<Zeroizing<Vec<u8>>>> {
+pub(crate) fn private_get(
+    ctx: &Ctx<'_>,
+    kind: &str,
+    link: LinkId,
+) -> Result<Option<Zeroizing<Vec<u8>>>> {
     ctx.tx
         .get::<crate::keys::SealedLocal>(kind, link.as_bytes())?
         .map(|sealed| {
@@ -349,7 +422,9 @@ fn saved(ctx: &Ctx<'_>, link: LinkId) -> Result<Saved> {
         .ok_or_else(|| Outcome::NotFound.into())
 }
 
-fn passphrase(bytes: Option<Zeroizing<Vec<u8>>>) -> Result<Option<rtk_crypto::Passphrase>> {
+pub(crate) fn passphrase(
+    bytes: Option<Zeroizing<Vec<u8>>>,
+) -> Result<Option<rtk_crypto::Passphrase>> {
     bytes
         .map(|bytes| {
             if bytes.is_empty() || bytes.len() > 4096 {
@@ -448,12 +523,12 @@ fn required_rights(input: &LinkCreate) -> Result<BTreeSet<rtk_policy::Right>> {
         format!("link:create:{:?}", input.level),
         "request:root".into(),
     ];
-    // The registry's descriptor for `link:create:L1` and `L2` names `declassify`, whatever the verb.
-    if input.level != LinkLevel::L0 {
-        names.push("declassify".into());
-    }
+    // The registry's descriptor for `link:create:L1` and `L2` names `declassify`. A ticket
+    // discloses nothing of the space and lets somebody in instead (§13.8).
     if matches!(input.verb, LinkVerb::JoinGuest | LinkVerb::Enroll) {
         names.push("invite".into());
+    } else if input.level != LinkLevel::L0 {
+        names.push("declassify".into());
     }
     names
         .into_iter()
@@ -497,6 +572,14 @@ pub(crate) fn request_descriptor(
         descriptor.approval_required =
             declaration.level == LinkLevel::L3 && record.policy.policy.approvals_on_e3;
         descriptor.ceremony_required &= descriptor.approval_required;
+        if matches!(declaration.verb, LinkVerb::JoinGuest | LinkVerb::Enroll) {
+            descriptor
+                .required_rights
+                .retain(|right| right.as_str() != "declassify");
+            descriptor
+                .required_rights
+                .extend(crate::space::rights(&["invite"]));
+        }
     }
     descriptor
 }
@@ -550,12 +633,6 @@ fn authorize_creation(
         });
     }
     intersection.ok_or_else(|| Outcome::PolicyDenied.into())
-}
-
-/// Whether `op` is the typed request that creates a link (`link:create:L<level>`).
-pub(crate) fn is_creation(op: &str) -> bool {
-    op.strip_prefix("link:create:")
-        .is_some_and(|level| matches!(level, "L0" | "L1" | "L2" | "L3"))
 }
 
 /// Whether the author of `reference` still allows a snapshot of it (§12.9, §8.8). A paste's
@@ -703,6 +780,51 @@ fn resolve_sources(ctx: &Ctx<'_>, input: &LinkCreate) -> Result<Sources> {
     Ok(Sources { sources, messages })
 }
 
+/// The manifest of the projection a join link opens, as this endpoint made it.
+fn projected(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    join: &JoinSpec,
+) -> Result<Option<Signed<crate::ProjectionManifest>>> {
+    let Some(copy) = join.projection else {
+        return Ok(None);
+    };
+    let manifest = crate::derivation::held_manifest(ctx, copy)?;
+    let selection = &manifest.statement.selection;
+    if copy.space != space
+        || selection.destination != space
+        || !selection.projection
+        || manifest.statement.projector != ctx.inner.device
+    {
+        return Err(Outcome::TargetMismatch.into());
+    }
+    Ok(Some(manifest))
+}
+
+/// What a join link opens, resolved against what this endpoint holds: every thread it names is
+/// one of the space's, and a projection is one this device made here.
+fn join_target(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    join: &JoinSpec,
+) -> Result<rtk_links::machine::JoinTarget> {
+    let record = crate::space::load(ctx.tx, space)?;
+    for thread in &join.threads {
+        let key = crate::space::thread_key(space, *thread);
+        if *thread != record.main_thread && !ctx.tx.exists(crate::store::kind::THREAD, &key)? {
+            return Err(Outcome::NotFound.into());
+        }
+    }
+    Ok(match projected(ctx, space, join)? {
+        None => rtk_links::machine::JoinTarget::Space,
+        Some(manifest) => rtk_links::machine::JoinTarget::Projection {
+            space,
+            thread: manifest.statement.selection.thread,
+            manifest_digest: crate::join_link::manifest_digest(&manifest)?,
+        },
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn plan(
     ctx: &mut Ctx<'_>,
@@ -737,14 +859,36 @@ fn plan(
         verb: input.verb,
         mode: Some(input.mode),
         expiry: Some(input.expiry),
-        uses: input.drop.as_ref().map(|drop| drop.uses),
+        uses: input
+            .drop
+            .as_ref()
+            .map(|drop| drop.uses)
+            .or(input.join.as_ref().map(|join| join.uses)),
         sources: resolved.sources,
         gateway,
         shortener: input.shortener.as_ref().map(|spec| spec.origin.clone()),
-        approve_on_redeem: false,
-        join_target: None,
-        guest_threads: BTreeSet::new(),
-        enrollment_org: None,
+        approve_on_redeem: input
+            .join
+            .as_ref()
+            .map(|join| join.approve_on_redeem)
+            .or(input.enroll.map(|enroll| enroll.approve_on_redeem))
+            .unwrap_or_default(),
+        join_target: match &input.join {
+            Some(join) => Some(join_target(ctx, input.space, join)?),
+            None => None,
+        },
+        guest_threads: input
+            .join
+            .as_ref()
+            .map(|join| join.threads.clone())
+            .unwrap_or_default(),
+        enrollment_org: match input.enroll {
+            Some(enroll) => {
+                crate::link_enroll::check_spec(ctx, enroll, input.expiry)?;
+                Some(ctx.identity()?.credential.statement.org)
+            }
+            None => None,
+        },
         receiver: extras.receiver.clone(),
         reader: ReachClass::R3,
         admission_key: extras.admission_key,
@@ -775,6 +919,18 @@ fn plan(
         .map_err(mapped)?;
     if plan.declaration().expiry <= ctx.now {
         return Err(Outcome::NotFound.into());
+    }
+    if plan.declaration().verb == LinkVerb::JoinGuest {
+        // Every member checks the same when the declaration is sequenced.
+        let declaration = plan.declaration();
+        let shown = crate::join_link::projection(declaration);
+        crate::join_link::check_declaration(
+            input.space,
+            &record.policy,
+            declaration,
+            shown,
+            ctx.now,
+        )?;
     }
     Ok((plan, resolved.messages))
 }
@@ -835,6 +991,8 @@ fn serving_cause(ctx: &Ctx<'_>, d: &Declaration) -> Result<Option<Cause>> {
     let required = rtk_policy::Right::new(format!("link:create:{:?}", d.level))?;
     if rules.revoked
         || !rights.iter().any(|right| right.covers(&required))
+        || (matches!(d.verb, LinkVerb::JoinGuest | LinkVerb::Enroll)
+            && !record.policy.holds_at(d.creator, "invite", ctx.now))
         || (d.level != LinkLevel::L0
             && d.verb == LinkVerb::View
             && !record.policy.holds_at(d.creator, "declassify", ctx.now))
@@ -929,7 +1087,7 @@ impl Endpoint {
             Ok(ctx
                 .tx
                 .get::<Saved>(RECORD, link.as_bytes())?
-                .is_some_and(|saved| saved.ended.is_some() || saved.draft.expiry <= ctx.now))
+                .is_some_and(|saved| saved.over(ctx.now)))
         })
         .await
     }
@@ -1350,6 +1508,10 @@ impl CreationSystem<'_> {
                 // stored at the broker (§13.5).
                 let bearer = (declaration.level == LinkLevel::L3)
                     .then(|| rtk_links::machine::GatewayCredential::generate(ctx.rng));
+                let manifest = match &state.input.join {
+                    Some(join) => projected(ctx, declaration.space, join)?,
+                    None => None,
+                };
                 let row = match (declaration.level, declaration.verb) {
                     (LinkLevel::L3, _) => rtk_links::machine::NewLink::new(
                         active,
@@ -1373,22 +1535,30 @@ impl CreationSystem<'_> {
                         .map_err(mapped)?;
                         rtk_links::machine::NewLink::dropbox(active, boxed).map_err(mapped)?
                     }
+                    // A ticket's box serves its bearer credential and who made it.
+                    (_, LinkVerb::JoinGuest | LinkVerb::Enroll) => {
+                        let content = match state.input.enroll {
+                            Some(enroll) => crate::link_enroll::content(ctx, &declaration, enroll)?,
+                            None => crate::link_join::ticket_content(ctx, &declaration)?,
+                        };
+                        let ticket = rtk_links::ticket::seal_box(
+                            &fragment,
+                            options,
+                            provenance(&declaration),
+                            &content,
+                            ctx.inner.keys().signing(),
+                            ctx.rng,
+                        )
+                        .map_err(mapped)?;
+                        rtk_links::machine::NewLink::ticket(active, ticket).map_err(mapped)?
+                    }
                     _ => {
                         let content =
                             box_content(&state.input, &declaration.skipped, &messages, &contents)?;
-                        let provenance = rtk_links::linkbox::Provenance {
-                            link,
-                            creator: declaration.creator,
-                            device: declaration.device,
-                            created_at: declaration.created_at,
-                            source_label: declaration.source_label,
-                            level: declaration.level,
-                            content_digest: [0; 32],
-                        };
                         let ciphertext = rtk_links::linkbox::seal(
                             &fragment,
                             options,
-                            provenance,
+                            provenance(&declaration),
                             &content,
                             ctx.inner.keys().signing(),
                             ctx.rng,
@@ -1422,12 +1592,19 @@ impl CreationSystem<'_> {
                 // as the broker's durable record that it was made. The room's copy is sealed
                 // by the space's group and travels the ordinary outbox.
                 let record = crate::space::load(ctx.tx, declaration.space)?;
+                // A join link changes who may enter, so it is a signed document of the space's
+                // state (docs/notes/join-links.md).
+                let announcement = if declaration.verb == LinkVerb::JoinGuest {
+                    crate::join_link::created(ctx, &declaration, manifest)?
+                } else {
+                    declaration.control_message().map_err(mapped)?
+                };
                 let control = crate::outbox::queue(
                     ctx,
                     Compose::new(
                         declaration.space,
                         record.main_thread,
-                        Payload::Control(declaration.control_message().map_err(mapped)?),
+                        Payload::Control(announcement),
                     ),
                 )?;
                 let creation = row
@@ -1484,10 +1661,23 @@ impl CreationSystem<'_> {
     }
 }
 
-fn capability(level: LinkLevel) -> Result<CapabilityId> {
+pub(crate) fn capability(level: LinkLevel) -> Result<CapabilityId> {
     wire::capability(level)
         .parse()
         .map_err(|_| Outcome::Malformed.into())
+}
+
+/// What the creating device signs about a box it seals.
+fn provenance(declaration: &Declaration) -> rtk_links::linkbox::Provenance {
+    rtk_links::linkbox::Provenance {
+        link: declaration.link,
+        creator: declaration.creator,
+        device: declaration.device,
+        created_at: declaration.created_at,
+        source_label: declaration.source_label,
+        level: declaration.level,
+        content_digest: [0; 32],
+    }
 }
 
 /// The content of a box: a snapshot of the included messages, or for a paste the one
@@ -1785,6 +1975,14 @@ impl BrokerClient {
         link: LinkId,
         origin: String,
     ) -> Result<LinkSummary> {
+        summary(self.link_info(space, link).await?, &origin)
+    }
+
+    async fn link_info(
+        &self,
+        space: SpaceId,
+        link: LinkId,
+    ) -> Result<rtk_links::endpoint::LinkInfo> {
         let level = self.link_level(space, link).await?;
         let frame = self
             .domain_request(
@@ -1797,7 +1995,7 @@ impl BrokerClient {
         if info.declaration.space != space || info.declaration.link != link {
             return Err(Outcome::TargetMismatch.into());
         }
-        summary(info, &origin)
+        Ok(info)
     }
 
     /// The space's links of every level, in ID order after `after`, at most `limit`.
@@ -1913,7 +2111,7 @@ impl BrokerClient {
         Ok(committed)
     }
 
-    async fn live_links(&self) -> Result<Vec<Declaration>> {
+    pub(crate) async fn live_links(&self) -> Result<Vec<Declaration>> {
         self.endpoint
             .run(|ctx| {
                 Ok(ctx

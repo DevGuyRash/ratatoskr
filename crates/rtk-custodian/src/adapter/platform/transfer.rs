@@ -322,12 +322,8 @@ impl Custodian {
             return Err(Error::new(Outcome::TargetUnavailable, crate::net::NOT_SENT));
         }
         if plan.platform == "slack"
-            && matches!(
-                &plan.request,
-                Request::Post { .. } | Request::Delete { .. } | Request::Upload { .. }
-            )
+            && matches!(&plan.request, Request::Post { .. } | Request::Upload { .. })
             && (path == "/api/chat.postMessage"
-                || path == "/api/chat.delete"
                 || path == "/api/files.getUploadURLExternal"
                 || path == "/api/files.completeUploadExternal")
             && (200..300).contains(&status)
@@ -587,69 +583,8 @@ impl Custodian {
                 .await
             }
             Request::Delete { target, post } => {
-                let (method, path, body) = match plan.platform.as_str() {
-                    "slack" => (
-                        "POST",
-                        "/api/chat.delete".into(),
-                        json_bytes(&json!({"channel":target,"ts":post}))?,
-                    ),
-                    "github" => (
-                        "DELETE",
-                        format!(
-                            "/repos/{}/issues/comments/{}",
-                            repo(&plan.account)?,
-                            segment(post)
-                        ),
-                        vec![],
-                    ),
-                    "discord" => (
-                        "DELETE",
-                        format!(
-                            "/api/v10/channels/{}/messages/{}",
-                            segment(target),
-                            segment(post)
-                        ),
-                        vec![],
-                    ),
-                    "teams" => (
-                        "DELETE",
-                        format!(
-                            "/v3/conversations/{}/activities/{}",
-                            segment(target),
-                            segment(post)
-                        ),
-                        vec![],
-                    ),
-                    "matrix" => (
-                        "PUT",
-                        format!(
-                            "/_matrix/client/v3/rooms/{}/redact/{}/{}",
-                            segment(target),
-                            segment(post),
-                            effect_id(plan)?
-                        ),
-                        json_bytes(&json!({}))?,
-                    ),
-                    "telegram" => (
-                        "POST",
-                        "/deleteMessage".into(),
-                        json_bytes(
-                            &json!({"chat_id":target,"message_id":post.parse::<u64>().map_err(|_|outside())?}),
-                        )?,
-                    ),
-                    _ => return Err(Outcome::CapabilityAbsent.into()),
-                };
-                self.platform_http(
-                    plan,
-                    dest,
-                    value,
-                    received,
-                    method,
-                    &path,
-                    "application/json",
-                    body,
-                )
-                .await
+                self.delete_parts(plan, dest, value, received, target, post)
+                    .await
             }
             Request::TwilioMessage { sid } => {
                 self.platform_http(
@@ -892,13 +827,167 @@ impl Custodian {
                     )
                     .await;
                 if uploads.is_empty() {
-                    result
-                } else {
-                    result.map_err(|_| Error::unknown("publication after upload ambiguous"))
+                    return result;
                 }
+                let ambiguous = || Error::unknown("publication after upload ambiguous");
+                let (status, reply) = result.map_err(|_| ambiguous())?;
+                if !(200..300).contains(&status) {
+                    return Ok((status, reply));
+                }
+                // On these a burn has to take back each file by a request of its own.
+                let parts = match plan.platform.as_str() {
+                    "slack" => file_parts(&reply, "/ts", &uploads, |file| field(file, "/id")),
+                    "github" => file_parts(&reply, "/id", &uploads, |file| {
+                        Ok(format!("{}@{}", field(file, "/path")?, field(file, "/id")?))
+                    }),
+                    _ => return Ok((status, reply)),
+                };
+                let named = parts.and_then(|parts| whole(&reply, &parts));
+                Ok((status, named.map_err(|_| ambiguous())?))
             }
             _ => Err(outside()),
         }
+    }
+    /// Take back every part of a post, whatever becomes of the others. A part that is already gone
+    /// is done. If one may still go, the whole deletion is unfinished and is asked for again; only
+    /// then does a refusal count.
+    #[allow(clippy::too_many_arguments)]
+    async fn delete_parts(
+        &self,
+        plan: &PlatformPlan,
+        dest: &Destination,
+        value: &SecretValue,
+        received: &crate::usepath::Received,
+        target: &str,
+        post: &str,
+    ) -> Result<(u16, Zeroizing<Vec<u8>>)> {
+        let (mut unfinished, mut refused) = (None, None);
+        for (index, part) in post.split(' ').enumerate() {
+            let answer = self
+                .delete_part(plan, dest, value, received, target, part, index)
+                .await;
+            match &answer {
+                Ok((200..=299 | 404 | 410, _)) => {}
+                Ok((429 | 500..=599, _)) => unfinished = Some(answer),
+                // Somebody changed the repository meanwhile.
+                Ok((409, _)) => {
+                    unfinished = Some(Err(Error::unknown("the repository changed meanwhile")));
+                }
+                Ok(_) => refused = Some(answer),
+                Err(error) if error.outcome == Outcome::Failed => refused = Some(answer),
+                Err(_) if index > 0 => {
+                    unfinished = Some(Err(Error::unknown("part of a post may still be there")));
+                }
+                Err(_) => unfinished = Some(answer),
+            }
+        }
+        unfinished
+            .or(refused)
+            .unwrap_or_else(|| Ok((200, Zeroizing::new(b"{\"ok\":true}".to_vec()))))
+    }
+    /// Take back the message or file `post` names, the part at `index` of a whole post.
+    #[allow(clippy::too_many_arguments)]
+    async fn delete_part(
+        &self,
+        plan: &PlatformPlan,
+        dest: &Destination,
+        value: &SecretValue,
+        received: &crate::usepath::Received,
+        target: &str,
+        post: &str,
+        index: usize,
+    ) -> Result<(u16, Zeroizing<Vec<u8>>)> {
+        let (method, path, body) = match plan.platform.as_str() {
+            "slack" if index > 0 => (
+                "POST",
+                "/api/files.delete".into(),
+                json_bytes(&json!({"file":post}))?,
+            ),
+            "slack" => (
+                "POST",
+                "/api/chat.delete".into(),
+                json_bytes(&json!({"channel":target,"ts":post}))?,
+            ),
+            "github" if index > 0 => {
+                let (path, sha) = kept_file(post)?;
+                (
+                    "DELETE",
+                    format!("/repos/{}/contents/{path}", repo(&plan.account)?),
+                    json_bytes(&json!({"message":"Remove bridge attachment","sha":sha}))?,
+                )
+            }
+            // Every other post is one message, with its files in it.
+            _ if index > 0 => return Err(outside()),
+            "github" => (
+                "DELETE",
+                format!(
+                    "/repos/{}/issues/comments/{}",
+                    repo(&plan.account)?,
+                    segment(post)
+                ),
+                vec![],
+            ),
+            "discord" => (
+                "DELETE",
+                format!(
+                    "/api/v10/channels/{}/messages/{}",
+                    segment(target),
+                    segment(post)
+                ),
+                vec![],
+            ),
+            "teams" => (
+                "DELETE",
+                format!(
+                    "/v3/conversations/{}/activities/{}",
+                    segment(target),
+                    segment(post)
+                ),
+                vec![],
+            ),
+            "matrix" => (
+                "PUT",
+                format!(
+                    "/_matrix/client/v3/rooms/{}/redact/{}/{}",
+                    segment(target),
+                    segment(post),
+                    effect_id(plan)?
+                ),
+                json_bytes(&json!({}))?,
+            ),
+            "telegram" => (
+                "POST",
+                "/deleteMessage".into(),
+                json_bytes(
+                    &json!({"chat_id":target,"message_id":post.parse::<u64>().map_err(|_|outside())?}),
+                )?,
+            ),
+            _ => return Err(Outcome::CapabilityAbsent.into()),
+        };
+        let (status, body) = self
+            .platform_http(
+                plan,
+                dest,
+                value,
+                received,
+                method,
+                &path,
+                "application/json",
+                body,
+            )
+            .await?;
+        if plan.platform == "slack" && (200..300).contains(&status) {
+            let gone = serde_json::from_slice::<Value>(&body).is_ok_and(|json| {
+                matches!(
+                    json.get("error").and_then(Value::as_str),
+                    Some("message_not_found" | "file_not_found" | "file_deleted")
+                )
+            });
+            if !gone {
+                slack_response(&body)?;
+            }
+        }
+        Ok((status, body))
     }
     async fn upload_file(
         &self,
@@ -1036,12 +1125,15 @@ impl Custodian {
                 Ok(json!({"id":id}))
             }
             "github" => {
+                // A file of its own for each post: a burn takes it back, and nobody else's.
                 let digest = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(&file.bytes));
-                let path = format!(
-                    "/repos/{}/contents/.ratatoskr/attachments/{digest}-{}",
-                    repo(&plan.account)?,
-                    segment(&file.name)
+                let name: String = file.name.chars().take(64).collect();
+                let kept = format!(
+                    "{KEPT_FILES}{}/{digest}-{}",
+                    effect_id(plan)?,
+                    segment(&name)
                 );
+                let path = format!("/repos/{}/contents/{kept}", repo(&plan.account)?);
                 let body = json_bytes(
                     &json!({"message":"Add bridge attachment","content":data_encoding::BASE64.encode(&file.bytes)}),
                 )?;
@@ -1057,9 +1149,29 @@ impl Custodian {
                         body,
                     )
                     .await?;
-                let reply = object(status, &bytes)?;
+                let content = if matches!(status, 409 | 422) {
+                    // An earlier attempt of this post whose answer was lost put it there.
+                    let (status, bytes) = self
+                        .platform_http(
+                            plan,
+                            dest,
+                            value,
+                            received,
+                            "GET",
+                            &path,
+                            "application/json",
+                            vec![],
+                        )
+                        .await?;
+                    object(status, &bytes)?
+                } else {
+                    object(status, &bytes)?
+                        .get_mut("content")
+                        .map(Value::take)
+                        .ok_or_else(fixed_error)?
+                };
                 Ok(
-                    json!({"url":field(&reply,"/content/html_url")?,"id":field(&reply,"/content/sha")?}),
+                    json!({"url":field(&content,"/html_url")?,"id":field(&content,"/sha")?,"path":kept}),
                 )
             }
             "teams" => {
@@ -1126,6 +1238,54 @@ impl Custodian {
             _ => Err(Outcome::CapabilityAbsent.into()),
         }
     }
+}
+
+/// Where a GitHub bridge keeps the files of its posts, in the repository.
+const KEPT_FILES: &str = ".ratatoskr/attachments/";
+/// The path and blob ID of a file of a GitHub post, as [`file_parts`] named it. Nothing outside the
+/// bridge's own directory can be named.
+fn kept_file(part: &str) -> Result<(&str, &str)> {
+    let (path, sha) = part.rsplit_once('@').ok_or_else(outside)?;
+    let own = path.strip_prefix(KEPT_FILES).is_some_and(|rest| {
+        rest.split('/').all(|name| {
+            !matches!(name, "" | "." | "..")
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.%+*".contains(&b))
+        })
+    });
+    if !own || sha.is_empty() || !sha.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(outside());
+    }
+    Ok((path, sha))
+}
+/// The names of what a post with files is made of: its text, which `reply` names at `pointer`, and
+/// each file.
+fn file_parts(
+    reply: &[u8],
+    pointer: &str,
+    files: &[Value],
+    name: impl Fn(&Value) -> Result<String>,
+) -> Result<Vec<String>> {
+    let reply: Value = serde_json::from_slice(reply).map_err(|_| fixed_error())?;
+    let text = match reply.pointer(pointer) {
+        Some(Value::String(id)) => id.clone(),
+        Some(Value::Number(id)) => id.to_string(),
+        _ => return Err(fixed_error()),
+    };
+    std::iter::once(Ok(text))
+        .chain(files.iter().map(name))
+        .collect()
+}
+/// The reply that names a whole post: the first message's, and in `bridge_parts` every message the
+/// post was made of, so that a deletion reaches its files too.
+pub(super) fn whole(first: &[u8], parts: &[String]) -> Result<Zeroizing<Vec<u8>>> {
+    let mut reply: Value = serde_json::from_slice(first).map_err(|_| fixed_error())?;
+    reply
+        .as_object_mut()
+        .ok_or_else(fixed_error)?
+        .insert("bridge_parts".into(), json!(parts));
+    Ok(Zeroizing::new(json_bytes(&reply)?))
 }
 
 fn effect_id(plan: &PlatformPlan) -> Result<String> {

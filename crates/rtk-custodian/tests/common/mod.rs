@@ -121,6 +121,9 @@ impl Creator {
             relays: vec![],
             token: self.token(policy, &holder, now),
             grant: None,
+            authority: None,
+            activation: None,
+            grants: vec![],
         }
         .encode()
         .unwrap()
@@ -162,6 +165,7 @@ impl Creator {
             origin,
             relay_signers: vec![],
             activation: None,
+            recipient_root: None,
         }
     }
 
@@ -531,11 +535,19 @@ pub struct Cell {
 
 impl Cell {
     pub async fn register(custodian: &Custodian, now: Timestamp) -> Self {
+        Self::register_for(custodian, principal(AGENT), now).await
+    }
+
+    pub async fn register_for(
+        custodian: &Custodian,
+        principal: PrincipalId,
+        now: Timestamp,
+    ) -> Self {
         let key = SigningKey::generate(&mut OsRng, KeyClass::Session);
         let (id, attestation) = custodian
             .register_cell(
                 CellKind::Execution,
-                principal(AGENT),
+                principal,
                 key.verifying_key(),
                 now.checked_add(DurationMs::from_mins(24 * 60)).unwrap(),
                 0,
@@ -939,6 +951,8 @@ pub async fn run_child() {
     let mut config = child_config(&dir, clock.clone());
     config.network = Some(network_with_root(root, &[origin.as_str()], clock));
     let custodian = Custodian::open(config).await.unwrap();
+    #[cfg(feature = "test-support")]
+    custodian.vouch_for_recipients();
     let call: ChildCall = rtk_codec::from_slice(&std::fs::read(dir.join("call")).unwrap()).unwrap();
     let answer = match call {
         ChildCall::Generate(args) => {
@@ -949,6 +963,7 @@ pub async fn run_child() {
             let (creator, request, spec) = *call;
             rtk_codec::to_vec(&custodian.exchange(&creator, request, spec).await)
         }
+        ChildCall::Relay(call) => rtk_codec::to_vec(&custodian.relay(*call).await.is_ok()),
     };
     std::fs::write(dir.join("answer"), answer.unwrap()).unwrap();
 }
@@ -971,6 +986,7 @@ pub enum ChildCall {
             rtk_custodian::protocol::ExchangeSpec,
         )>,
     ),
+    Relay(Box<rtk_custodian::protocol::RelayCall>),
 }
 
 /// A custodian configuration over the persistent state in `dir`, with acme-http reviewed.

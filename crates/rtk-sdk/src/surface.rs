@@ -9,9 +9,9 @@ use crate::receive::{MessageRecord, MessageStatus};
 use crate::{Endpoint, MentionResult, Quoted, ReplyMeta, ReplyState, Result, SdkError};
 use crate::{SealedBodyView, receive};
 use rtk_api::dto::{
-    self, ControlView, MentionStateView, MentionView, MessageContent, MessageStateView,
-    MessageView, QuoteView, ReplyTargetState, ReplyView, ReportedMessage, TrustFloorView,
-    ValueView,
+    self, ApprovalRequestCheck, ControlView, MentionStateView, MentionView, MessageContent,
+    MessageStateView, MessageView, QuoteView, ReplyTargetState, ReplyView, ReportedMessage,
+    TrustFloorView, ValueView,
 };
 use rtk_proto::{ControlPayload, ExternalPayload, Payload, PublicHeader};
 use rtk_types::{HasOutcome, MessageRef, Outcome, PrincipalId};
@@ -52,6 +52,8 @@ pub struct HistoricalMessage {
     pub thread: rtk_types::ThreadId,
     pub kind: rtk_types::Kind,
     pub at: rtk_types::Timestamp,
+    /// Whether the space's host can read it, where this endpoint knows (§3.5).
+    pub host_readable: Option<bool>,
     pub body: SealedBodyView,
 }
 
@@ -74,33 +76,9 @@ impl Endpoint {
     /// now. A message whose views are counted (§8.4) shows that it waits, and nothing it carries:
     /// taking a view is [`Endpoint::take_view`].
     pub async fn message_view(&self, message: MessageRef) -> Result<MessageView> {
-        self.run_changed(move |ctx| {
-            let (held, body) = match readable(ctx, message)? {
-                Ok(read) => read,
-                Err(outcome) => return Ok(Err(outcome)),
-            };
-            if views_limited(&held) {
-                let taken = inbox_entry(ctx.tx, message)?.is_some_and(|entry| {
-                    matches!(
-                        entry.state,
-                        InboxState::ViewConsumedUnconfirmed | InboxState::Dispatched(_)
-                    )
-                });
-                let state = if taken && !crate::dispatch::view_available(ctx, message)? {
-                    MessageStateView::ViewConsumedUnconfirmed
-                } else {
-                    MessageStateView::AwaitingView
-                };
-                return Ok(Ok(withheld(&held, state, body.lineage.trust_floor.into())));
-            }
-            let view = sealed_view(ctx, message, &body)?;
-            let mentions = mentions(&view, |target| {
-                crate::mention::held_result(ctx.tx, message, target)
-            })?;
-            held_view(ctx, &held, view, mentions).map(Ok)
-        })
-        .await?
-        .map_err(SdkError::Outcome)
+        self.run_changed(move |ctx| local_view(ctx, message))
+            .await?
+            .map_err(SdkError::Outcome)
     }
 
     /// Take one permitted view of a `view-once` or `after-n-reads` message (§8.4): the attempt is
@@ -133,11 +111,11 @@ impl Endpoint {
     /// §7.9). It is history: a request in it is not a request, and what only the live store can
     /// establish (how a reply resolves, who was mentioned, later edits) is not claimed.
     pub fn archived_view(&self, held: HistoricalMessage) -> Result<MessageView> {
-        let supersedes = supersedes(&held.body.payload);
         let content = content(&self.inner.registry, None, held.body.payload)?;
         Ok(MessageView {
             message: held.message,
             author: held.author,
+            on_behalf_of: None,
             thread: held.thread,
             kind: held.kind,
             state: MessageStateView::Archived,
@@ -151,9 +129,12 @@ impl Endpoint {
             mentions: Vec::new(),
             refs: held.body.refs.iter().map(artifact).collect::<Result<_>>()?,
             attachments: attachments(held.body.attachments),
-            supersedes,
+            supersedes: None,
             superseded_by: None,
             at: held.at,
+            shared: None,
+            burn_label: None,
+            host_readable: held.host_readable,
         })
     }
 
@@ -168,11 +149,11 @@ impl Endpoint {
             return Err(Outcome::PolicyDenied.into());
         }
         let kind = message.payload.kind();
-        let supersedes = supersedes(&message.payload);
         let content = content(&self.inner.registry, None, message.payload)?;
         Ok(MessageView {
             message: message.message,
             author: message.author,
+            on_behalf_of: None,
             thread: message.thread,
             kind,
             state: MessageStateView::LinkSnapshot,
@@ -197,11 +178,45 @@ impl Endpoint {
                     size: attachment.size,
                 })
                 .collect(),
-            supersedes,
+            supersedes: None,
             superseded_by: None,
             at: message.at,
+            shared: None,
+            burn_label: None,
+            host_readable: None,
         })
     }
+}
+
+/// [`Endpoint::message_view`] inside a transaction. A burn the retention decision makes is kept
+/// only when the caller commits, so a refusal is returned as a value.
+pub(crate) fn local_view(
+    ctx: &Ctx<'_>,
+    message: MessageRef,
+) -> Result<std::result::Result<MessageView, Outcome>> {
+    let (held, body) = match readable(ctx, message)? {
+        Ok(read) => read,
+        Err(outcome) => return Ok(Err(outcome)),
+    };
+    if views_limited(&held) {
+        let taken = inbox_entry(ctx.tx, message)?.is_some_and(|entry| {
+            matches!(
+                entry.state,
+                InboxState::ViewConsumedUnconfirmed | InboxState::Dispatched(_)
+            )
+        });
+        let state = if taken && !crate::dispatch::view_available(ctx, message)? {
+            MessageStateView::ViewConsumedUnconfirmed
+        } else {
+            MessageStateView::AwaitingView
+        };
+        return withheld(ctx, &held, state, body.lineage.trust_floor.into()).map(Ok);
+    }
+    let view = sealed_view(ctx, message, &body)?;
+    let mentions = mentions(&view, |target| {
+        crate::mention::held_result(ctx.tx, message, target)
+    })?;
+    held_view(ctx, &held, view, mentions).map(Ok)
 }
 
 /// The mentions of a view, each with the result `resolve` gives its target.
@@ -239,17 +254,44 @@ pub(crate) fn held_view(
         Some(seq) => receive::message(ctx.tx, message.space, seq)?.map(|later| later.reference()),
         None => None,
     };
-    let supersedes = supersedes(&view.payload);
+    let supersedes = edited(ctx, held, &view.payload)?;
     let content = match view.payload {
         Payload::Report(bytes) => report(ctx, &bytes)?,
-        Payload::Introduction(bytes) => {
-            let human =
-                ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Human;
-            introduced(&bytes, human)
+        payload if !established(ctx, held, &payload)? => Content::typed(MessageContent::Unverified),
+        Payload::ApprovalRequest(asked) => {
+            let check = approval_check(ctx, held, &asked)?;
+            approval_request(&ctx.inner.registry, asked, check)
+        }
+        Payload::Notice(mut notice) => {
+            if !crate::ops::took_effect(ctx.tx, message)? {
+                notice.supersedes = None;
+            }
+            // Who may cancel a notice may still not post one in its place.
+            if !crate::ops::notice_posted(ctx.tx, message)? {
+                notice.text.clear();
+            }
+            content(&ctx.inner.registry, Some(header), Payload::Notice(notice))?
+        }
+        // A copy that everyone can read does not say what it was made from (§6.2). Its members were
+        // told.
+        Payload::External(external) if external.source == rtk_delivery::UNNAMED_SOURCE => {
+            let mut copy = derived(&external.content);
+            let told = receive::verdict(crate::derivation::held_manifest(ctx, message))?;
+            if let (Some(MessageContent::Derived { sources }), Ok(told)) = (&mut copy.content, told)
+            {
+                *sources = told.statement.selection.sources;
+            }
+            copy
         }
         // A derived message says itself what it was made from.
         Payload::External(external) if !external.source.starts_with(DERIVED) => {
-            let told = crate::external::read(ctx, message.space, held.sender, &external)?;
+            let told = crate::external::read(
+                ctx,
+                message.space,
+                held.sender,
+                held.annotation.statement.delivered_at,
+                &external,
+            )?;
             from_outside(external, told)
         }
         payload => content(&ctx.inner.registry, Some(header), payload)?,
@@ -274,7 +316,14 @@ pub(crate) fn held_view(
         attachments: attachments(view.attachments),
         supersedes,
         superseded_by,
-        ..withheld(held, state, view.lineage.trust_floor.into())
+        shared: view.shared.map(|shared| dto::SharedFrom {
+            original: shared.original,
+            author: shared.author,
+            sent_at: shared.sent_at,
+            author_verified: shared.author_verified,
+        }),
+        burn_label: view.burn_label,
+        ..withheld(ctx, held, state, view.lineage.trust_floor.into())?
     })
 }
 
@@ -302,12 +351,26 @@ fn from_outside(payload: ExternalPayload, told: crate::external::External) -> Co
     }
 }
 
-/// What the signed header and the broker's annotation say, and nothing the body carries.
-fn withheld(held: &MessageRecord, state: MessageStateView, trust: TrustFloorView) -> MessageView {
+/// What the signed header, its author's attribution and the broker's annotation say, and nothing
+/// the body carries.
+fn withheld(
+    ctx: &Ctx<'_>,
+    held: &MessageRecord,
+    state: MessageStateView,
+    trust: TrustFloorView,
+) -> Result<MessageView> {
     let header = &held.header.statement;
-    MessageView {
+    let space = crate::space::load(ctx.tx, header.space)?;
+    let delegate = crate::delegate::recorded_attribution(
+        ctx,
+        held.reference().space,
+        header.sender_device,
+        header.idempotency_key,
+    )?;
+    Ok(MessageView {
         message: held.reference(),
         author: held.sender,
+        on_behalf_of: delegate.map(|signed| signed.statement.principal),
         thread: header.thread,
         kind: header.kind.clone(),
         state,
@@ -324,7 +387,10 @@ fn withheld(held: &MessageRecord, state: MessageStateView, trust: TrustFloorView
         supersedes: None,
         superseded_by: None,
         at: held.annotation.statement.delivered_at,
-    }
+        shared: None,
+        burn_label: None,
+        host_readable: Some(crate::transparent::travels(&space, &header.kind)?),
+    })
 }
 
 fn attachments(held: Vec<crate::AttachmentInfo>) -> Vec<dto::AttachmentInfo> {
@@ -339,11 +405,140 @@ fn attachments(held: Vec<crate::AttachmentInfo>) -> Vec<dto::AttachmentInfo> {
         .collect()
 }
 
-fn supersedes(payload: &Payload) -> Option<MessageRef> {
-    match payload {
-        Payload::Text(text) => text.supersedes,
-        _ => None,
+/// The message a text edit replaces, by the rule that applies one (§6.5, §6.10): its author's own
+/// earlier text.
+fn edited(ctx: &Ctx<'_>, held: &MessageRecord, payload: &Payload) -> Result<Option<MessageRef>> {
+    let Payload::Text(rtk_proto::TextPayload {
+        supersedes: Some(target),
+        ..
+    }) = payload
+    else {
+        return Ok(None);
+    };
+    let message = held.reference();
+    if target.space != message.space || target.seq >= message.seq {
+        return Ok(None);
     }
+    Ok(receive::message(ctx.tx, target.space, target.seq)?
+        .filter(|original| {
+            original.reference() == *target
+                && original.sender == held.sender
+                && original.header.statement.kind == rtk_types::Kind::Text
+        })
+        .map(|_| *target))
+}
+
+/// Whether what a message of these kinds claims holds at this endpoint. Validation admits an
+/// approval, a notice or a control that then takes no effect, because its author did not sign it
+/// or lacks the right; a reader must not take one for real (§6.9, §14.5, §14.7).
+fn established(ctx: &Ctx<'_>, held: &MessageRecord, payload: &Payload) -> Result<bool> {
+    let header = &held.header.statement;
+    let space = header.space;
+    match payload {
+        Payload::Approval(approval) => {
+            if approval.statement.space_id != space
+                || approval.statement.approver_principal != held.sender
+            {
+                return Ok(false);
+            }
+            let signer = receive::verdict(crate::evidence::historical_signer(
+                ctx,
+                header.sender_device,
+                approval,
+            ))?;
+            Ok(signer.is_ok_and(|key| approval.verify(&key).is_ok()))
+        }
+        Payload::Notice(_) => Ok(crate::ops::notice_posted(ctx.tx, held.reference())?
+            || crate::ops::took_effect(ctx.tx, held.reference())?),
+        // The library's own controls carry these; it acts on neither of the two bare forms.
+        Payload::Control(ControlPayload::Cancel { .. } | ControlPayload::Andon { .. }) => Ok(false),
+        Payload::Control(ControlPayload::Domain { name, body }) => match name.as_str() {
+            crate::andon::ANDON_CONTROL => crate::ops::took_effect(ctx.tx, held.reference()),
+            // The statement is signed by the key it names itself: only the device set says
+            // whether that key was the device's.
+            crate::DEVICE_ROTATION_CONTROL => {
+                let Ok(notice) = rtk_codec::from_slice::<crate::DeviceRotationNotice>(body) else {
+                    return Ok(false);
+                };
+                Ok(notice.principal == held.sender
+                    && crate::facts::load(ctx.tx, held.sender)?.is_some_and(|facts| {
+                        facts
+                            .rotations
+                            .iter()
+                            .any(|record| record.rotation == notice.rotation)
+                    }))
+            }
+            _ => Ok(true),
+        },
+        _ => Ok(true),
+    }
+}
+
+/// Whether an approval request asks for the operation of the request it names (§6.9).
+fn approval_check(
+    ctx: &Ctx<'_>,
+    held: &MessageRecord,
+    asked: &rtk_proto::ApprovalRequestPayload,
+) -> Result<ApprovalRequestCheck> {
+    let space = held.header.statement.space;
+    if let Some(same) = crate::bridge_approval::states_itself(space, held.sender, asked) {
+        return Ok(if same {
+            ApprovalRequestCheck::MatchesRequest
+        } else {
+            ApprovalRequestCheck::DiffersFromRequest
+        });
+    }
+    let Some(request) = crate::request::load(ctx.tx, space, asked.request_id)? else {
+        return Ok(ApprovalRequestCheck::RequestNotHeld);
+    };
+    let Ok(args) = receive::verdict(crate::request::args(ctx.tx, space, asked.request_id))? else {
+        return Ok(ApprovalRequestCheck::RequestNotHeld);
+    };
+    let same = request.op == asked.op
+        && *args == asked.args
+        && asked.request_generation == crate::ceremony::REQUEST_GENERATION
+        && receive::verdict(crate::ceremony::operation_scope(
+            &request.op,
+            &args,
+            request.message(),
+        ))?
+        .is_ok_and(|scope| scope == asked.scope);
+    Ok(if same {
+        ApprovalRequestCheck::MatchesRequest
+    } else {
+        ApprovalRequestCheck::DiffersFromRequest
+    })
+}
+
+fn approval_request(
+    registry: &rtk_policy::OperationRegistry,
+    asked: rtk_proto::ApprovalRequestPayload,
+    check: ApprovalRequestCheck,
+) -> Content {
+    Content::typed(MessageContent::ApprovalRequest {
+        check,
+        request: asked.request_id,
+        request_generation: asked.request_generation,
+        arguments: arguments::decode(registry, &asked.op, &asked.args).into(),
+        operation: asked.op,
+        scope: match asked.scope {
+            rtk_proto::ApprovalScope::Resolved(messages) => dto::ApprovalScopeView::Resolved {
+                messages: messages
+                    .into_iter()
+                    .map(|(seq, header_digest)| dto::ScopedMessage { seq, header_digest })
+                    .collect(),
+            },
+            rtk_proto::ApprovalScope::Standing {
+                selector,
+                reach_bound,
+                expiry,
+            } => dto::ApprovalScopeView::Standing {
+                selector,
+                reach_bound,
+                expiry,
+            },
+        },
+    })
 }
 
 fn reply(state: ReplyState, meta: ReplyMeta) -> ReplyView {
@@ -410,7 +605,7 @@ fn content(
             MessageContent::Notice {
                 scope: notice.scope,
                 expiry: notice.expiry,
-                supersedes: notice.supersedes,
+                supersedes: notice.supersedes.filter(|_| header.is_some()),
             },
         ),
         Payload::DefectReport(defect) => Content::typed(MessageContent::DefectReport {
@@ -426,6 +621,9 @@ fn content(
             reason: interrupt.reason,
             deadline: interrupt.deadline,
         }),
+        Payload::Control(control) if header.is_none() && !summary(&control) => {
+            Content::typed(MessageContent::Unverified)
+        }
         Payload::Control(control) => {
             let content = controlled(control)?;
             Content {
@@ -443,29 +641,11 @@ fn content(
             target: reaction.target,
             token: reaction.token,
         }),
-        Payload::ApprovalRequest(asked) => Content::typed(MessageContent::ApprovalRequest {
-            request: asked.request_id,
-            request_generation: asked.request_generation,
-            arguments: arguments(&asked.op, &asked.args),
-            operation: asked.op,
-            scope: match asked.scope {
-                rtk_proto::ApprovalScope::Resolved(messages) => dto::ApprovalScopeView::Resolved {
-                    messages: messages
-                        .into_iter()
-                        .map(|(seq, header_digest)| dto::ScopedMessage { seq, header_digest })
-                        .collect(),
-                },
-                rtk_proto::ApprovalScope::Standing {
-                    selector,
-                    reach_bound,
-                    expiry,
-                } => dto::ApprovalScopeView::Standing {
-                    selector,
-                    reach_bound,
-                    expiry,
-                },
-            },
-        }),
+        Payload::ApprovalRequest(asked) => {
+            approval_request(registry, asked, ApprovalRequestCheck::RequestNotHeld)
+        }
+        // What only the live message can establish, a copy does not claim.
+        Payload::Approval(_) if header.is_none() => Content::typed(MessageContent::Unverified),
         Payload::Approval(approval) => {
             let approval = approval.statement;
             Content::typed(MessageContent::Approval {
@@ -499,26 +679,22 @@ fn content(
         Payload::Extension { body, .. } => Content::typed(MessageContent::Extension {
             body: untyped(&body),
         }),
-        // The next two need the endpoint's keys or identity: `held_view` reads them from the held
-        // message, and a copy claims nothing about what was reported or introduced.
-        Payload::Report(bytes) => {
-            match rtk_codec::from_slice::<(String, Vec<crate::EncryptedReport>)>(&bytes) {
-                Ok((reason, packets)) => Content::with_text(
-                    reason,
-                    MessageContent::Report {
-                        reported: packets
-                            .iter()
-                            .map(|packet| ReportedMessage::Unverified {
-                                source: packet.source,
-                                outcome: Outcome::NotVisible,
-                            })
-                            .collect(),
-                    },
-                ),
-                Err(_) => Content::typed(MessageContent::Malformed),
-            }
-        }
-        Payload::Introduction(bytes) => introduced(&bytes, false),
+        // A report needs the moderator's key: `held_view` opens the one it holds, and a copy claims
+        // nothing about what was reported.
+        Payload::Report(bytes) => match rtk_codec::from_slice::<crate::ReportBundle>(&bytes) {
+            Ok(bundle) => Content::typed(MessageContent::Report {
+                reported: bundle
+                    .reported
+                    .iter()
+                    .map(|packet| ReportedMessage::Unverified {
+                        source: packet.source,
+                        outcome: Outcome::NotVisible,
+                    })
+                    .collect(),
+            }),
+            Err(_) => Content::typed(MessageContent::Malformed),
+        },
+        Payload::Introduction(bytes) => introduced(&bytes),
     })
 }
 
@@ -526,7 +702,12 @@ fn derived(bytes: &[u8]) -> Content {
     let read = || -> Option<Content> {
         let content: crate::DerivedContent = rtk_codec::from_slice(bytes).ok()?;
         Some(Content {
-            text: content.text().ok()?,
+            text: content
+                .text_with(|outside| crate::external::copied(outside).body)
+                .ok()?,
+            provenance: content
+                .outside()
+                .map(|payload| crate::external::copied(&payload).statement()),
             ..Content::typed(MessageContent::Derived {
                 sources: content.manifest.statement.selection.sources,
             })
@@ -538,16 +719,10 @@ fn derived(bytes: &[u8]) -> Content {
 fn controlled(control: ControlPayload) -> Result<Content> {
     let mut text = None;
     let control = match control {
-        ControlPayload::Cancel { request } => ControlView::Cancel { request },
-        ControlPayload::Andon {
-            scope,
-            control,
-            raised,
-        } => ControlView::Andon {
-            scope,
-            control,
-            raised,
-        },
+        // `established` admits neither; the library's own controls below carry them.
+        ControlPayload::Cancel { .. } | ControlPayload::Andon { .. } => {
+            return Ok(Content::typed(MessageContent::Unverified));
+        }
         ControlPayload::Attempt(record) => ControlView::Attempt {
             record: artifact(&record)?,
         },
@@ -568,6 +743,27 @@ fn controlled(control: ControlPayload) -> Result<Content> {
                     sources: summary.lineage.derived_from.into_iter().collect(),
                 }
             }
+            crate::andon::ANDON_CONTROL => {
+                let Ok((scope, control, raised)) = rtk_codec::from_slice(&body) else {
+                    return Ok(Content::typed(MessageContent::Malformed));
+                };
+                ControlView::Andon {
+                    scope: match scope {
+                        crate::AndonScope::Space => rtk_proto::AndonScope::Space,
+                        crate::AndonScope::Principal(principal) => {
+                            rtk_proto::AndonScope::Principal(principal)
+                        }
+                    },
+                    control,
+                    raised,
+                }
+            }
+            crate::safety::CONTROL => match rtk_codec::from_slice(&body) {
+                Ok(rtk_delivery::SafetyCommand::Cancel {
+                    request, reason, ..
+                }) => ControlView::Cancel { request, reason },
+                _ => ControlView::Internal { name },
+            },
             _ => {
                 text = domain_text(&name, &body);
                 ControlView::Internal { name }
@@ -597,24 +793,33 @@ fn domain_text(name: &str, body: &[u8]) -> Option<String> {
                     rtk_identity::rotation_text(&notice.principal.to_string(), &notice.rotation)
                 })
         }
+        crate::effect::RECONCILIATION_NOTE_CONTROL => {
+            rtk_codec::from_slice::<(rtk_types::RequestId, String)>(body)
+                .ok()
+                .map(|(request, note)| format!("Why {request} was reconciled: {note}"))
+        }
         _ => None,
     }
 }
 
-/// An introduction is airlock content: its note never enters a model context (§12.9), so only a
-/// human's endpoint shows it.
-fn introduced(bytes: &[u8], human: bool) -> Content {
-    let Ok(introduction) = rtk_codec::from_slice::<rtk_proto::IntroductionPayload>(bytes) else {
-        return Content::typed(MessageContent::Malformed);
-    };
-    Content {
-        text: human.then_some(introduction.note),
-        ..Content::typed(MessageContent::Introduction {
-            subject: introduction.subject,
-            proposed_space: introduction.proposed_space,
-            note_withheld: !human,
-        })
-    }
+/// An introduction is airlock content: its note never enters a model context (§12.9), and a read
+/// can end in one whoever owns the endpoint. The controller reads it in the airlock.
+fn introduced(bytes: &[u8]) -> Content {
+    Content::typed(
+        match rtk_codec::from_slice::<rtk_proto::IntroductionPayload>(bytes) {
+            Ok(introduction) => MessageContent::Introduction {
+                subject: introduction.subject,
+                proposed_space: introduction.proposed_space,
+                note_withheld: true,
+            },
+            Err(_) => MessageContent::Malformed,
+        },
+    )
+}
+
+/// The one control whose content is a member's words.
+fn summary(control: &ControlPayload) -> bool {
+    matches!(control, ControlPayload::Domain { name, .. } if name == crate::SUMMARY_CONTROL)
 }
 
 /// A report as its moderator reads it (§9.4): what each reported message says, once it is proved.
@@ -623,6 +828,11 @@ fn introduced(bytes: &[u8], human: bool) -> Content {
 fn report(ctx: &Ctx<'_>, bytes: &[u8]) -> Result<Content> {
     let Ok(bundle) = rtk_codec::from_slice::<crate::ReportBundle>(bytes) else {
         return Ok(Content::typed(MessageContent::Malformed));
+    };
+    // The reporter's own words are for the moderator's device alone.
+    let reason = match bundle.reported.first() {
+        Some(packet) => crate::receive::verdict(bundle.reason(ctx, packet.source.space))?.ok(),
+        None => return Ok(Content::typed(MessageContent::Malformed)),
     };
     let reported = bundle
         .reported
@@ -634,10 +844,10 @@ fn report(ctx: &Ctx<'_>, bytes: &[u8]) -> Result<Content> {
             })
         })
         .collect();
-    Ok(Content::with_text(
-        bundle.reason,
-        MessageContent::Report { reported },
-    ))
+    Ok(Content {
+        text: reason,
+        ..Content::typed(MessageContent::Report { reported })
+    })
 }
 
 fn reported(ctx: &Ctx<'_>, packet: &crate::EncryptedReport) -> Result<ReportedMessage> {

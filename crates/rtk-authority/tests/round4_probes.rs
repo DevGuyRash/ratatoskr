@@ -57,6 +57,9 @@ impl PrimaryStore for ObservedPrimary {
     ) -> StoreResult<Vec<SequencedItem>> {
         self.inner.read_space_from(space, from, max).await
     }
+    async fn read_cursor(&self, space: SpaceId, recipient: DeviceId) -> StoreResult<Option<Seq>> {
+        self.inner.read_cursor(space, recipient).await
+    }
     async fn sequenced(&self, space: SpaceId, lease: SequencerLease) -> StoreResult<Self::Txn> {
         self.inner.sequenced(space, lease).await
     }

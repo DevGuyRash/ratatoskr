@@ -47,6 +47,31 @@ impl SpaceTemplate {
         }
     }
 
+    /// What the template is for, and what choosing it means (§6.15).
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Direct => "A sealed conversation locked to two principals.",
+            Self::Solo => "A sealed note-to-self space for one principal's devices.",
+            Self::Team => "A private, sealed, invite-only space without history for newcomers.",
+            Self::Swarm => "A private, sealed space for agents, with roles, budgets and approvals.",
+            Self::Incident => {
+                "A private, sealed space with a retention floor for evidence and a declared auditor."
+            }
+            Self::Community => "A listed, sealed space joined on request, with reporting.",
+            Self::Forum => {
+                "A listed, transparent space joined on request: its host and moderators can read \
+                 it, and the broker searches, ranks and moderates its posts and publishes them in \
+                 a feed."
+            }
+            Self::Announce => {
+                "A space in which only publishers send and members read and react. It is sealed \
+                 unless created transparent. MLS cost grows with the number of readers: a very \
+                 large readership is better served by a listed transparent space with a feed."
+            }
+            Self::Paste => "A sealed, unlisted space for a paste.",
+        }
+    }
+
     /// Built-in template policy before caller edits.
     pub fn policy(self) -> TemplatePolicy {
         let mut policy = match self {
@@ -252,6 +277,28 @@ pub struct TemplatePolicy {
     pub moderation: bool,
 }
 
+impl TemplatePolicy {
+    /// Set where the space stands on the two axes of §6.2, with everything that follows from it, so
+    /// that a policy shown before creation says what the space will do: the broker searches and
+    /// moderates what it can read, and it feeds and ranks a transparent space that is Listed
+    /// (§6.9, §13.1, §17.5).
+    pub fn set_axes(&mut self, confidentiality: Confidentiality, discoverability: Discoverability) {
+        self.confidentiality = confidentiality;
+        self.discoverability = discoverability;
+        let readable = confidentiality == Confidentiality::Transparent;
+        let public = readable && discoverability == Discoverability::Listed;
+        self.forum_search = readable;
+        self.moderation = readable;
+        self.forum_feeds = public;
+        self.forum_reaction_ranking = public;
+        if readable {
+            self.min_label = ConfidentialityLabel::Transparent;
+        } else if self.min_label == ConfidentialityLabel::Transparent {
+            self.min_label = ConfidentialityLabel::Sealed;
+        }
+    }
+}
+
 impl Default for TemplatePolicy {
     fn default() -> Self {
         Self {
@@ -285,7 +332,10 @@ impl Default for TemplatePolicy {
     }
 }
 
-/// F1's controller/separation floor for built-in multi-party templates.
+/// F1's controller/separation floor for built-in multi-party templates. A template never sets less.
+/// A space may do without the separation, but not without the keys, by its own signed policy
+/// ([`check`](Self::check)). The product floor, which nobody
+/// can lower, is another rule: an approval that needs a human always needs a separated one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TemplateFloor {
     /// Rights covered by the floor.
@@ -294,6 +344,35 @@ pub struct TemplateFloor {
     pub min_controller_keys: u8,
     /// Maximum enum value (CC-1 or CC-2) accepted.
     pub max_separation: ControllerSeparation,
+}
+
+impl TemplateFloor {
+    /// Check the floor a space's own policy sets: it covers every right F1 names, and asks for the
+    /// two controller keys. What is left to lower is the separation, which
+    /// [`without_separation`](Self::without_separation) tells.
+    pub fn check(&self) -> Result<(), PolicyError> {
+        if self.min_controller_keys < 2 || !self.covers_every_right() {
+            return Err(PolicyError::InvalidTemplate);
+        }
+        Ok(())
+    }
+
+    fn covers_every_right(&self) -> bool {
+        normative_floor_rights()
+            .iter()
+            .all(|required| self.rights.iter().any(|granted| granted.covers(required)))
+    }
+
+    /// Whether a member may hold these rights although nothing separates its controller from it.
+    pub fn without_separation(&self) -> bool {
+        self.max_separation == ControllerSeparation::Cc3
+    }
+
+    /// Whether this asks for at least as much as `other`.
+    pub fn is_at_least(&self, other: &Self) -> bool {
+        self.min_controller_keys >= other.min_controller_keys
+            && self.max_separation <= other.max_separation
+    }
 }
 
 impl Default for TemplateFloor {
@@ -389,19 +468,10 @@ impl TemplateDocument {
         {
             return Err(PolicyError::InvalidTemplate);
         }
-        if self.policy.floor.min_controller_keys < 2
-            || self.policy.floor.max_separation > ControllerSeparation::Cc2
-            || !normative_floor_rights().iter().all(|required| {
-                self.policy
-                    .floor
-                    .rights
-                    .iter()
-                    .any(|granted| granted.covers(required))
-            })
-        {
+        if self.policy.floor.without_separation() {
             return Err(PolicyError::InvalidTemplate);
         }
-        Ok(())
+        self.policy.floor.check()
     }
 
     /// Verify and validate a document as one atomic load operation.

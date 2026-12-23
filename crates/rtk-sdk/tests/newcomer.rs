@@ -2185,11 +2185,32 @@ fn rotated_root(
     rtk_identity::IdentityAuthorityKeyCertificate,
     rtk_crypto::SigningKey,
 ) {
+    rotated_root_since(pki, seed, pki.authority_cert.issued_at)
+}
+
+/// [`rotated_root`], where the authority's certificate under the new root begins at `since`.
+fn rotated_root_since(
+    pki: &Pki,
+    seed: u64,
+    since: rtk_types::Timestamp,
+) -> (
+    rtk_sdk::OrgRootStatement,
+    rtk_identity::IdentityAuthorityKeyCertificate,
+    rtk_crypto::SigningKey,
+) {
     let now = pki.now();
     let root = rtk_crypto::SigningKey::generate(
         &mut rtk_crypto::SeededRng::from_u64(seed),
         rtk_crypto::KeyClass::OrgRoot,
     );
+    let authority = rtk_identity::IdentityAuthorityKeyCertificate::sign(
+        pki.org,
+        pki.authority.verifying_key(),
+        since,
+        now.saturating_add(DurationMs::from_days(30)),
+        &root,
+    )
+    .unwrap();
     let mut rotation = rtk_identity::SignedOrgRootRotation::sign(
         rtk_identity::OrgRootRotation {
             org: pki.org,
@@ -2197,24 +2218,16 @@ fn rotated_root(
             new_root: root.verifying_key(),
             generation: 1,
             issued_at: now,
+            agreed_by: pki.signers(),
             signers: pki.signers(),
+            authorities: vec![authority.clone()],
         },
         &pki.root,
-    )
-    .unwrap();
-    rotation.add_signer(&pki.authority).unwrap();
-    let authority = rtk_identity::IdentityAuthorityKeyCertificate::sign(
-        pki.org,
-        pki.authority.verifying_key(),
-        pki.authority_cert.issued_at,
-        now.saturating_add(DurationMs::from_days(30)),
         &root,
     )
     .unwrap();
-    let statement = rtk_sdk::OrgRootStatement::Rotation {
-        rotation,
-        authorities: vec![authority.clone()],
-    };
+    rotation.add_signer(&pki.authority).unwrap();
+    let statement = rtk_sdk::OrgRootStatement::Rotation { rotation };
     (statement, authority, root)
 }
 
@@ -2431,6 +2444,42 @@ async fn a_removed_device_joins_the_same_space_again() {
         assert_eq!(t.state(member).await, SpaceState::Active);
     }
     t.close(vec![c, d]).await;
+}
+
+/// Leaving is asked for once per stay (§12.4): Carol leaves, is admitted again, and leaves again.
+/// The first leave, long carried out, does not answer for the second.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_joined_again_can_leave_again() {
+    let t = team(10_281).await;
+    let (carol, mut c) = carol_of(&t, 10_283).await;
+    let mut before = None;
+    for _ in 0..2 {
+        t.admit(&carol).await;
+        t.confirmed(&carol).await;
+        assert_eq!(t.state(&carol).await, SpaceState::Active);
+        let leave = carol.endpoint.request_space_leave(t.space).await.unwrap();
+        assert_eq!(t.state(&carol).await, SpaceState::Leaving);
+        assert_ne!(before.replace(leave), Some(leave));
+        // Asking twice is one leave.
+        let repeated = carol.endpoint.request_space_leave(t.space).await.unwrap();
+        assert_eq!(repeated, leave);
+        c.flush();
+        eventually(&carol.endpoint, || async {
+            t.state(&carol).await == SpaceState::Removed
+        })
+        .await;
+        for member in [&t.alice, &t.bob] {
+            eventually(&member.endpoint, || async {
+                let info = member.endpoint.space_info(t.space).await.unwrap();
+                !info.members.contains(&carol.principal)
+            })
+            .await;
+        }
+        c.close().await;
+        c = BrokerClient::start(carol.endpoint.clone(), t.broker.connector());
+        c.connected(WAIT).await.unwrap();
+    }
+    t.close(vec![c]).await;
 }
 
 /// Carol knows who Alice is, and never got the org's word on where Alice keeps her keys. Alice's
@@ -2656,16 +2705,96 @@ async fn a_right_its_holder_is_giving_up_admits_nobody() {
     t.close(vec![c, d]).await;
 }
 
+/// Bob may invite through a grant, and replaces the authority of the space, which ends every grant
+/// from before (§12.2). Until that is sequenced his endpoint makes no admission that rests on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grant_its_holder_is_ending_admits_nobody() {
+    let mut t = team(10_271).await;
+    let both = [&t.alice, &t.bob];
+    let editors = write("editors", 0, &["role:edit"], &[t.bob.principal]);
+    t.role(RoleMutation::Create, editors, &both).await;
+    let until = t.alice.endpoint.now();
+    let until = until.saturating_add(DurationMs::from_mins(30));
+    t.alice
+        .endpoint
+        .issue_grant(
+            t.space,
+            t.bob.principal,
+            t.bob.endpoint.device_key(),
+            rights(&["invite"]),
+            until,
+            None,
+        )
+        .await
+        .unwrap();
+    let (carol, c) = carol_of(&t, 10_273).await;
+    eventually(&t.bob.endpoint, || async {
+        t.bob
+            .endpoint
+            .invite(t.space, carol.principal)
+            .await
+            .is_ok()
+    })
+    .await;
+    let invitation = t.bob.endpoint.invite(t.space, carol.principal).await;
+    let decision = carol.endpoint.consider_invitation(invitation.unwrap());
+    let JoinDecision::Offer(offer) = decision.await.unwrap() else {
+        panic!("Carol's manifest allows the join");
+    };
+    t.away().await;
+    let same = write("editors", 1, &["role:edit"], &[t.bob.principal]);
+    t.bob
+        .endpoint
+        .write_role(t.space, same, RoleMutation::ReplaceAuthority)
+        .await
+        .unwrap();
+    let refused = t.bob.endpoint.admit(*offer).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::CasConflict);
+    t.back().await;
+    t.agree(&[&t.alice, &t.bob]).await;
+    t.close(vec![c]).await;
+}
+
 /// The editor of a role left, and its credential has run out since. The role still counts, so
 /// nobody who joins is refused for it (§4.2, §4.6).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_newcomer_counts_a_role_of_somebody_whose_credential_ran_out() {
+    counts_a_departed_editor(10_231, None).await;
+}
+
+/// The same after the org's root rotated too, whether the rotation certified the authority's key
+/// again or gave it up (§18.6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newcomer_counts_a_role_from_before_a_root_rotation() {
+    counts_a_departed_editor(10_251, Some(true)).await;
+    counts_a_departed_editor(10_261, Some(false)).await;
+}
+
+/// `rotated`: whether the org's root rotates before the newcomer joins, and then whether it
+/// certifies the authority of the editor again, from then on, or gives that authority up.
+async fn counts_a_departed_editor(seed: u64, rotated: Option<bool>) {
     let clock = clock_at(-60 * 60 * 1000);
-    let t = team_on(Pki::new(clock.clone()), 10_231).await;
-    let mut editor = Member::enroll(&t.pki, 10_234, PrincipalKind::Human).await;
+    let t = team_on(Pki::new(clock.clone()), seed).await;
+    let mut editor = Member::enroll(&t.pki, seed + 3, PrincipalKind::Human).await;
     let mut credential = editor.facts.credential.statement.clone();
     credential.expiry = t.pki.now().saturating_add(DurationMs::from_mins(30));
-    editor.facts.credential = Signed::sign(credential, &t.pki.authority).unwrap();
+    if rotated == Some(false) {
+        let former = rtk_crypto::SigningKey::generate(
+            &mut rtk_crypto::SeededRng::from_u64(seed + 8),
+            rtk_crypto::KeyClass::IdentityAuthority,
+        );
+        editor.facts.authority = rtk_identity::IdentityAuthorityKeyCertificate::sign(
+            t.pki.org,
+            former.verifying_key(),
+            t.pki.authority_cert.issued_at,
+            t.pki.authority_cert.expiry,
+            &t.pki.root,
+        )
+        .unwrap();
+        editor.facts.credential = Signed::sign(credential, &former).unwrap();
+    } else {
+        editor.facts.credential = Signed::sign(credential, &t.pki.authority).unwrap();
+    }
     for member in [&t.alice, &t.bob] {
         introduce(member, &editor).await;
     }
@@ -2686,8 +2815,19 @@ async fn a_newcomer_counts_a_role_of_somebody_whose_credential_ran_out() {
         .await
         .unwrap();
     clock.advance(DurationMs::from_mins(31));
-    let (carol, c) = carol_of(&t, 10_233).await;
+    let (carol, c) = carol_of(&t, seed + 2).await;
+    if rotated.is_some() {
+        let (statement, _, root) = rotated_root_since(&t.pki, seed + 9, t.pki.now());
+        t.alice.endpoint.relay_org_root(statement).await.unwrap();
+        t.caught_up(&[&t.alice, &t.bob]).await;
+        let posture = posture_under(&t.alice, &root).await;
+        t.alice.endpoint.record_posture(posture).await.unwrap();
+    }
     t.admit(&carol).await;
+    if rotated.is_some() {
+        let root = carol.endpoint.org_root(t.pki.org).await.unwrap();
+        assert_eq!(root.generation(), 1);
+    }
     assert_eq!(t.decision(&carol, "call:start").await.unwrap(), None);
     t.confirmed(&carol).await;
     t.close(vec![c, e]).await;
@@ -2722,6 +2862,127 @@ async fn a_newcomer_is_told_how_the_org_root_changed() {
     let info = carol.endpoint.space_info(t.space).await.unwrap();
     assert!(info.devices.contains(&dave.device));
     t.close(vec![c, d]).await;
+}
+
+/// The host hands Carol a role under a broker's annotation that does not fit it: one of an earlier
+/// sequencer generation, or one that names another header. She refuses it and goes on, and knows that
+/// something was there which she did not get.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_control_the_broker_misdescribes_is_missed() {
+    for (seed, fenced) in [(10_251, true), (10_261, false)] {
+        let t = team(seed).await;
+        let (carol, c) = carol_of(&t, seed + 2).await;
+        t.with_an_editor(&carol).await;
+        t.caught_up(&[&t.alice, &t.bob, &carol]).await;
+        c.close().await;
+        let role = new_role(&t, "unheard", &t.bob, &t.bob);
+        let withheld = t.bob_sends(ROLE, role, |_| {}, |_| {}).await.unwrap();
+        let from = t.info_cursor(&carol).await;
+        for mut item in t.broker.log(t.space).await {
+            let mut annotation = item.annotation.statement.clone();
+            if annotation.seq <= from {
+                continue;
+            }
+            if annotation.seq == withheld {
+                if fenced {
+                    annotation.generation = Generation(0);
+                } else {
+                    annotation.header_digest = rtk_types::HeaderDigest::from_bytes([9; 32]);
+                }
+                item.annotation = Signed::sign(annotation, &t.pki.broker).unwrap();
+            }
+            carol.endpoint.process_delivery(item).await.unwrap();
+        }
+        assert!(t.info_cursor(&carol).await >= withheld);
+        assert_eq!(
+            carol.endpoint.state_confirmation(t.space).await.unwrap(),
+            StateConfirmation::Unchecked {
+                source: carol.principal,
+                since: withheld
+            }
+        );
+        t.close(vec![]).await;
+    }
+}
+
+/// The broker dates what Carol reads back to when Bob was still a member: an admission, a role and a
+/// text of his. Its two signatures contradict each other, so she takes none of them, stops, and
+/// holds it against nobody else (§18.5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_counts_that_the_broker_dates_back() {
+    for (seed, what) in [(10_281, "text"), (10_291, "role"), (10_301, "add")] {
+        let clock = clock_at(-60 * 60 * 1000);
+        let mut t = team_on(Pki::new(clock.clone()), seed).await;
+        let (carol, c) = carol_of(&t, seed + 2).await;
+        t.with_an_editor(&carol).await;
+        t.caught_up(&[&t.alice, &t.bob, &carol]).await;
+        c.close().await;
+        let before = t.pki.now();
+        clock.advance(DurationMs::from_mins(20));
+        aside(&t, &t.alice).await;
+        clock.advance(DurationMs::from_mins(1));
+        let guest = person(&t, seed + 3, &[&t.alice, &t.bob, &carol]).await;
+        let dated = match what {
+            "text" => {
+                let bob = &t.bob.endpoint;
+                let thread = bob.space_info(t.space).await.unwrap().main_thread;
+                let id = bob.send_text(t.space, thread, "back then".into()).await;
+                let b = t.b.as_ref().unwrap();
+                b.wait_accepted(id.unwrap(), WAIT).await.unwrap()
+            }
+            "role" => {
+                let role = new_role(&t, "backdated", &t.bob, &t.bob);
+                t.bob_sends(ROLE, role, |_| {}, |_| {}).await.unwrap()
+            }
+            _ => t.admit(&guest.0).await,
+        };
+        t.away().await;
+        for mut item in t.broker.log(t.space).await {
+            let mut annotation = item.annotation.statement.clone();
+            if annotation.seq == dated {
+                annotation.delivered_at = before;
+                item.annotation = Signed::sign(annotation, &t.pki.broker).unwrap();
+            }
+            carol.endpoint.process_delivery(item).await.unwrap();
+        }
+        assert!(t.info_cursor(&carol).await < dated, "{what}");
+        assert_eq!(t.state(&carol).await, SpaceState::Contradicted, "{what}");
+        let reasons = carol.endpoint.contradictions(t.space).await.unwrap();
+        assert_eq!(reasons, ["broker-signed-time-regression"]);
+        t.close(vec![guest.1]).await;
+    }
+}
+
+/// What the broker dates two hours ahead of Carol's clock waits until that time is near. Neither
+/// clock is known to be wrong, so nothing stops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_is_dated_ahead_waits_for_its_time() {
+    let clock = clock_at(-4 * 60 * 60 * 1000);
+    let t = team_on(Pki::new(clock.clone()), 10_311).await;
+    let (carol, c) = carol_of(&t, 10_313).await;
+    t.admit(&carol).await;
+    t.confirmed(&carol).await;
+    t.caught_up(&[&t.alice, &t.bob, &carol]).await;
+    c.close().await;
+    let early = aside(&t, &t.alice).await;
+    let log = t.broker.log(t.space).await;
+    let mut item = log
+        .into_iter()
+        .find(|item| item.annotation.statement.seq == early)
+        .unwrap();
+    let mut annotation = item.annotation.statement.clone();
+    annotation.delivered_at = annotation
+        .delivered_at
+        .saturating_add(DurationMs::from_hours(2));
+    item.annotation = Signed::sign(annotation, &t.pki.broker).unwrap();
+    let endpoint = &carol.endpoint;
+    endpoint.process_delivery(item.clone()).await.unwrap();
+    assert!(t.info_cursor(&carol).await < early);
+    assert_eq!(t.state(&carol).await, SpaceState::Active);
+    clock.advance(DurationMs::from_mins(61));
+    endpoint.process_delivery(item).await.unwrap();
+    assert_eq!(t.info_cursor(&carol).await, early);
+    t.close(vec![]).await;
 }
 
 impl Team {

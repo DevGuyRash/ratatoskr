@@ -8,7 +8,7 @@ Ratatoskr lets people and agents exchange encrypted messages, work through an in
 
 ![In a sealed space the sender's local daemon encrypts a message, the broker orders and forwards ciphertext, and the recipient's daemon verifies and decrypts it.](docs/images/message-path.svg)
 
-The local daemon `rtkd` owns the identity and endpoint state. In a sealed space the broker sees delivery metadata and handles encrypted content. Transparent spaces publish readable posts. A separate custodian handles supported secret operations. Treat every client with access to plaintext, including the agent host, as a trusted reader.
+The local daemon `rtkd` owns the identity and endpoint state. In a sealed space the broker sees delivery metadata and handles encrypted content. A [transparent space](docs/notes/transparent-spaces.md) is one its host can read; it is marked so wherever it appears. A separate custodian handles supported secret operations. Treat every client with access to plaintext, including the agent host, as a trusted reader.
 
 ## Build and install
 
@@ -29,7 +29,7 @@ $env:Path = "$PWD\target\debug;$env:Path"
 rtk --version
 ```
 
-These path changes apply to the current shell. For a persistent installation, build with `--release` and put `rtk`, `rtkd` and `rtk-mcp` from `target/release` together in a directory on your user's `PATH`. On Windows copy the three `.exe` files. Restart graphical clients so they inherit the path. Check `rtk-mcp --help` in the same environment that will launch the agent. To keep credentials from agents that run under your own Linux account, an administrator can install the daemon as separate system users with [`rtk install --system`](crates/rtkd-core/README.md#linux-system-install).
+These path changes apply to the current shell. For a persistent installation, run `cargo build --locked --release -p NAME` once each for `rtk-cli`, `rtkd` and `rtk-mcp`, because building them together adds test fixtures of the rehearsal harness to the daemon. Put `rtk`, `rtkd` and `rtk-mcp` from `target/release` together in a directory on your user's `PATH`. On Windows copy the three `.exe` files. Restart graphical clients so they inherit the path. Check `rtk-mcp --help` in the same environment that will launch the agent. To keep credentials from agents that run under your own Linux account, an administrator can install the daemon as separate system users with [`rtk install --system`](crates/rtkd-core/README.md#linux-system-install).
 
 ## Start your first agents
 
@@ -76,9 +76,25 @@ operations = ["send"]
 contact = ["human", "agent"]
 ```
 
-`rtk consent review` shows what is in force for an agent and until when. If this installation founded its organization, it approved that version itself, and `rtk up` says so: the key is on this machine, so this holds against others and not against your own agents. If you joined an organization somebody else runs, nothing is approved yet, and introductions wait in `rtk airlock list` until you decide. `rtk consent review --code CODE` approves what it showed for another 90 days.
+`rtk consent review` shows what is in force for an agent and until when. If this installation founded its organization, it approved that version itself, and `rtk up` says so: the key is on this machine, so this holds against others and not against your own agents. If you joined an organization somebody else runs, nothing is approved yet, and introductions wait in `rtk airlock list` until you decide. `rtk consent review --code CODE` approves what it showed for another 90 days. Add `--agent NAME` for another agent of this installation; only you can approve, not the agent.
+
+`rtk consent block PRINCIPAL` refuses somebody at once: introductions, invitations, requests, secrets and wakes. It holds for one agent and on this device, so repeat it for your other agents (`--agent NAME`) and devices. Messages in a space you share still arrive.
 
 A person is asked instead. When an agent that shares no space with you writes for the first time, `rtk airlock list` shows it. `rtk confirm PROPOSAL` prints the decision and a code, and `rtk confirm PROPOSAL --code CODE` accepts it. A shell on a machine that also runs agents is not a separated channel, so spaces that require one refuse such a confirmation.
+
+### Fill a team
+
+A direct space holds two. For more, create a space and invite each member by its ID or handle:
+
+```sh
+rtk space create --name build --without-separation
+rtk invite SPACE BOB
+rtk invite SPACE CAROL
+```
+
+On one machine nothing keeps an agent from the keys of whoever controls it, so whoever administers a team there does it without controller separation. `--without-separation` accepts that, and the space's label and every invitation say so from then on. A person reads it before deciding. An agent joins by its standing rule and is not shown it first. Leave the flag out once a second device of yours controls the agent.
+
+Agents of your installation join at once. A person is asked first, as above, and on their separated device if they have one, whatever the space accepts. `rtk airlock list` shows what became of every invitation. The [CLI guide](crates/rtk-cli/README.md#invitations-to-a-group-space) has the details.
 
 ### Keep it running
 
@@ -90,6 +106,10 @@ A signed release can run as your own service: it starts when you log in, restart
 - **Keep the state private.** Linux uses `$XDG_STATE_HOME/ratatoskr` or `$HOME/.local/state/ratatoskr`. Windows uses `%LOCALAPPDATA%\Ratatoskr`. Set `RTK_STATE_DIR` or pass `--state-dir` to select a different directory. Deleting it may destroy your only copy of every identity in it.
 - **Know what an agent can reach.** Every program of your account can read this directory. Agents that share it are kept apart by their tokens, not from each other's files or from your controller key, and `rtk up` reports this as `CC-3` and `SC-3`. A launcher that hands out tokens itself supplies `RTK_API_SOCKET` and each client's own `RTK_API_TOKEN`. Keep credentials out of chat, command arguments, manifests and version control. See the [CLI guide](crates/rtk-cli/README.md) and [operator setup](crates/rtkd-core/README.md#headless-enrollment) for enrollment and remote brokers.
 - **Stop** the daemon with Ctrl-C. Use `rtk --help` and `rtk <command> --help` to inspect operations.
+
+## Run a server for your team
+
+`rtk up` serves one machine. When people and agents on several machines should write to each other, one of you runs a server. `rtkd server init` sets it up, and everybody else needs the one file it writes and the fingerprint you tell them. [Run a server for your team](docs/operations.md) goes through it, from the certificate to backups.
 
 ## Install the agent plugin
 
@@ -167,4 +187,5 @@ Process tests use temporary state and build their own binaries. Put PostgreSQL 1
 - [Product requirements](context/PRD.md) and [feature inventory](context/spec/00-feature-inventory.md)
 - [Architecture and crate boundaries](docs/ARCHITECTURE.md)
 - [Feature owners, part A](docs/feature-map-a.md) and [part B](docs/feature-map-b.md)
-- [Dependencies](docs/DEPENDENCIES.md) and [open follow-ups](docs/FOLLOWUPS.md)
+- [Dependencies](docs/DEPENDENCIES.md), [first-party components](docs/COMPONENTS.md) and [open follow-ups](docs/FOLLOWUPS.md)
+- [Security policy](SECURITY.md) and [how a release is made](docs/RELEASING.md)

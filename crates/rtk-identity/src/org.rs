@@ -17,6 +17,11 @@ pub const ORG_ROOT_ROTATION_SIGNER: StatementClass = StatementClass::new(
     "ratatoskr.identity.org-root-rotation-signer",
     KeyClass::IdentityAuthority,
 );
+/// Domain class for the new root's signature over the rotation that ends in it.
+pub const ORG_ROOT_ROTATION_NEW: StatementClass = StatementClass::new(
+    "ratatoskr.identity.org-root-rotation-new",
+    KeyClass::OrgRoot,
+);
 /// Domain class for an identity-authority key certificate.
 pub const IDENTITY_AUTHORITY_KEY: StatementClass =
     StatementClass::new("ratatoskr.identity.authority-key", KeyClass::OrgRoot);
@@ -44,6 +49,15 @@ impl OrgSigners {
         let set = Self { keys, threshold };
         set.check()?;
         Ok(set)
+    }
+
+    /// Whether the set can stand beside `root`. The root is no signer of its own rotation: whoever
+    /// stole it would then hold one signature of the threshold already.
+    fn check_beside(&self, root: &VerifyingKey) -> Result<(), IdentityError> {
+        if self.keys.contains(root) {
+            return Err(IdentityError::PolicyDenied);
+        }
+        self.check()
     }
 
     fn check(&self) -> Result<(), IdentityError> {
@@ -100,7 +114,7 @@ impl OrgRoot {
         signers: Option<OrgSigners>,
     ) -> Result<Self, IdentityError> {
         if let Some(signers) = &signers {
-            signers.check()?;
+            signers.check_beside(&self.key)?;
         }
         self.generation = generation;
         self.signers = signers;
@@ -216,6 +230,17 @@ impl OrgRoot {
         self
     }
 
+    /// The root `rotation` replaced on the way to this one, for reading what the org said while it
+    /// was in force. The caller holds the rotation because it followed it.
+    pub fn before(&self, rotation: &SignedOrgRootRotation) -> Self {
+        Self {
+            key: rotation.rotation.old_root,
+            generation: rotation.rotation.generation.saturating_sub(1),
+            identity_authorities: BTreeMap::new(),
+            ..self.clone()
+        }
+    }
+
     /// The org's online keys certified again under this root since it was rotated to.
     pub fn authorities(&self) -> impl Iterator<Item = &IdentityAuthorityKeyCertificate> {
         self.identity_authorities.values()
@@ -245,8 +270,7 @@ impl OrgRoot {
     }
 
     /// Validates and applies a rotation: the old root and the threshold of the signers pinned with
-    /// it signed the new root and its signers. The org's online keys count again once certified
-    /// under the new root.
+    /// it signed the new root, its signers and the org's online keys under it.
     pub fn apply_rotation(
         &mut self,
         signed: &SignedOrgRootRotation,
@@ -262,13 +286,33 @@ impl OrgRoot {
         {
             return Err(IdentityError::PolicyDenied);
         }
-        rotation.signers.check()?;
+        rotation.check()?;
         signed.verify(self)?;
-        self.key = rotation.new_root;
-        self.generation = rotation.generation;
-        self.signers = Some(rotation.signers.clone());
-        self.identity_authorities.clear();
+        let mut next = self.clone();
+        next.key = rotation.new_root;
+        next.generation = rotation.generation;
+        next.signers = Some(rotation.signers.clone());
+        next.identity_authorities.clear();
+        for authority in &rotation.authorities {
+            // One that has lapsed must not keep a late reader from the new root.
+            next.recertify(authority.clone())?;
+        }
+        *self = next;
         Ok(())
+    }
+
+    /// Whether `statement` is the rotation that ended in this root, as its own signature says: what
+    /// somebody who already pins this root hands to those who still pin the one before.
+    pub fn ends_here(&self, statement: &OrgRootStatement) -> bool {
+        let OrgRootStatement::Rotation { rotation: signed } = statement else {
+            return false;
+        };
+        let rotation = &signed.rotation;
+        rotation.org == self.org
+            && rotation.new_root == self.key
+            && rotation.generation == self.generation
+            && rotation.check().is_ok()
+            && signed.complete().is_ok()
     }
 
     /// Apply a relayed statement; `true` when it changed this root. A rotation already applied,
@@ -280,25 +324,13 @@ impl OrgRoot {
     ) -> Result<bool, IdentityError> {
         let before = self.clone();
         match statement {
-            OrgRootStatement::Rotation {
-                rotation,
-                authorities,
-            } => {
-                if authorities.len() > 32 {
-                    return Err(IdentityError::PolicyDenied);
-                }
+            OrgRootStatement::Rotation { rotation } => {
                 if rotation.rotation.org == self.org
                     && rotation.rotation.generation <= self.generation
                 {
                     return Ok(false);
                 }
-                let mut next = self.clone();
-                next.apply_rotation(rotation, now)?;
-                for authority in authorities {
-                    // One that has lapsed must not keep a late reader from the new root.
-                    next.recertify(authority.clone())?;
-                }
-                *self = next;
+                self.apply_rotation(rotation, now)?;
             }
             OrgRootStatement::Compromise(compromise) => self.apply_compromise(compromise)?,
         }
@@ -310,12 +342,10 @@ impl OrgRoot {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::large_enum_variant)]
 pub enum OrgRootStatement {
-    /// A rotation, with the org's online keys certified again under the new root.
+    /// A rotation.
     Rotation {
         /// The rotation.
         rotation: SignedOrgRootRotation,
-        /// The org's identity-authority keys under the new root.
-        authorities: Vec<IdentityAuthorityKeyCertificate>,
     },
     /// A compromise declaration signed by the root itself.
     Compromise(Signed<RootCompromiseStatement>),
@@ -361,8 +391,26 @@ pub struct OrgRootRotation {
     pub generation: u64,
     /// When the rotation was proposed.
     pub issued_at: Timestamp,
+    /// The signers pinned with the root it replaces, who had to agree. Said here, so whoever pins
+    /// only the new root can still tell that they did.
+    pub agreed_by: OrgSigners,
     /// The signers the next rotation needs.
     pub signers: OrgSigners,
+    /// The org's identity-authority keys, certified again under the new root. Everyone who signs
+    /// the rotation signs them, so nobody can pass it on without them.
+    pub authorities: Vec<IdentityAuthorityKeyCertificate>,
+}
+
+impl OrgRootRotation {
+    fn check(&self) -> Result<(), IdentityError> {
+        self.signers.check_beside(&self.new_root)?;
+        self.agreed_by.check_beside(&self.old_root)?;
+        // An org's first root replaced none.
+        if self.generation == 0 || self.authorities.len() > 32 {
+            return Err(IdentityError::PolicyDenied);
+        }
+        Ok(())
+    }
 }
 
 /// A rotation with the signatures collected for it.
@@ -372,6 +420,8 @@ pub struct SignedOrgRootRotation {
     pub rotation: OrgRootRotation,
     /// The old root's signature.
     pub old_root_signature: Signature,
+    /// The new root's own signature.
+    pub new_root_signature: Signature,
     /// The org signers' signatures.
     pub signer_signatures: Vec<(VerifyingKey, Signature)>,
 }
@@ -394,19 +444,30 @@ impl Statement for RootCompromiseStatement {
 }
 
 impl SignedOrgRootRotation {
-    /// Sign `rotation` with the root it replaces. The org's signers add theirs with
-    /// [`Self::add_signer`].
-    pub fn sign(rotation: OrgRootRotation, old_root: &SigningKey) -> Result<Self, IdentityError> {
-        rotation.signers.check()?;
-        if old_root.class() != KeyClass::OrgRoot || old_root.verifying_key() != rotation.old_root {
+    /// Sign `rotation` with the root it replaces and the one it ends in. The org's signers add
+    /// theirs with [`Self::add_signer`].
+    pub fn sign(
+        rotation: OrgRootRotation,
+        old_root: &SigningKey,
+        new_root: &SigningKey,
+    ) -> Result<Self, IdentityError> {
+        rotation.check()?;
+        if [old_root, new_root].map(SigningKey::class) != [KeyClass::OrgRoot; 2]
+            || old_root.verifying_key() != rotation.old_root
+            || new_root.verifying_key() != rotation.new_root
+        {
             return Err(IdentityError::PolicyDenied);
         }
-        let old_root_signature = old_root
-            .sign(ORG_ROOT_ROTATION, &rotation)
-            .map_err(|_| IdentityError::SignatureInvalid)?;
+        let sign = |root: &SigningKey, class| {
+            root.sign(class, &rotation)
+                .map_err(|_| IdentityError::SignatureInvalid)
+        };
+        let old_root_signature = sign(old_root, ORG_ROOT_ROTATION)?;
+        let new_root_signature = sign(new_root, ORG_ROOT_ROTATION_NEW)?;
         Ok(Self {
             rotation,
             old_root_signature,
+            new_root_signature,
             signer_signatures: Vec::new(),
         })
     }
@@ -427,17 +488,38 @@ impl SignedOrgRootRotation {
         Ok(())
     }
 
-    /// Verifies the old root's signature and those of distinct signers pinned with it.
+    /// Verifies this against the root it replaces, as pinned: the signers it names are the ones
+    /// pinned with that root.
     pub fn verify(&self, current: &OrgRoot) -> Result<(), IdentityError> {
         // Nobody can agree to a rotation of a root pinned without signers.
-        let signers = current
-            .signers
-            .as_ref()
-            .ok_or(IdentityError::PolicyDenied)?;
-        current
-            .key
-            .verify(ORG_ROOT_ROTATION, &self.rotation, &self.old_root_signature)
-            .map_err(|_| IdentityError::SignatureInvalid)?;
+        if self.rotation.old_root != current.key
+            || current.signers.as_ref() != Some(&self.rotation.agreed_by)
+        {
+            return Err(IdentityError::PolicyDenied);
+        }
+        self.complete()
+    }
+
+    /// Verifies every signature the rotation needs by its own words: both roots', and those of
+    /// distinct signers up to their threshold.
+    fn complete(&self) -> Result<(), IdentityError> {
+        let rotation = &self.rotation;
+        for (root, class, signature) in [
+            (
+                rotation.old_root,
+                ORG_ROOT_ROTATION,
+                &self.old_root_signature,
+            ),
+            (
+                rotation.new_root,
+                ORG_ROOT_ROTATION_NEW,
+                &self.new_root_signature,
+            ),
+        ] {
+            root.verify(class, rotation, signature)
+                .map_err(|_| IdentityError::SignatureInvalid)?;
+        }
+        let signers = &rotation.agreed_by;
         let agreed: std::collections::BTreeSet<_> = self
             .signer_signatures
             .iter()

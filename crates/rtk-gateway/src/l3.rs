@@ -18,7 +18,7 @@ pub(crate) struct InstalledLink {
     declaration: Declaration,
     delegated: DelegatedEndpoint,
     assistant: Option<Assistant>,
-    services: Vec<String>,
+    services: Vec<crate::DelegateService>,
 }
 impl Gateway {
     /// Trusted creation/import path. NewLink can only come from rtk-links' validated,
@@ -28,7 +28,7 @@ impl Gateway {
         link: NewLink,
         context: DelegateContext,
         assistant: Option<Assistant>,
-        services: Vec<String>,
+        services: Vec<crate::DelegateService>,
         private: EndpointStore,
         broker_key: rtk_sdk::services::crypto::VerifyingKey,
     ) -> Result<LinkId> {
@@ -42,14 +42,15 @@ impl Gateway {
             return Err(Outcome::UnsupportedForReachClass.into());
         }
         let declaration = link.declaration().clone();
+        let host = self.endpoint.broker_operating_parties().await?;
         if declaration.gateway.as_ref().is_none_or(|g| {
-            g.declaration != self.declaration.gateway()
+            g.declaration != self.declaration.gateway(&host)
                 || g.origin.trim_end_matches('/') != self.origin
         }) {
             return Err(Outcome::PolicyDenied.into());
         }
         let id = declaration.link;
-        let store = GatewayStore::new(private, link, self.declaration.principal, broker_key)
+        let store = GatewayStore::new(private, link, self.principal, broker_key)
             .map_err(|e| Error::from(e.outcome()))?;
         let mut links = self.links.write().await;
         if links.len() >= 4096 {
@@ -114,7 +115,7 @@ impl Gateway {
                 ip: IpClass::Public,
             };
             let d = binding.declaration.clone();
-            let recipient = self.declaration.disclosure(binding.services.clone());
+            let recipient = self.disclosure(&binding.services).await?;
             let answer =
                 binding
                     .store

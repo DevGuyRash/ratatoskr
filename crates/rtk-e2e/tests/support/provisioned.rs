@@ -198,6 +198,42 @@ pub async fn provisioned(env: &Env, config: &str) -> (Daemon, Process, String) {
 
 /// One daemon for each of `configs`, all of one org and attached to one standalone broker.
 pub async fn team(env: &Env, configs: &[&str]) -> (Vec<Daemon>, Process, String) {
+    deployment(env, configs, true, None).await
+}
+
+/// As [`team`], where the broker's operator names one of them, by index, as its moderator (§13.1).
+pub async fn moderated_team(
+    env: &Env,
+    configs: &[&str],
+    moderator: usize,
+) -> (Vec<Daemon>, Process, String) {
+    deployment(env, configs, true, Some(moderator)).await
+}
+
+/// As [`team`], but no daemon was told who the others are.
+pub async fn strangers(env: &Env, configs: &[&str]) -> (Vec<Daemon>, Process, String) {
+    deployment(env, configs, false, None).await
+}
+
+/// The key of the device `daemon` runs on, with which its human answers a ceremony elsewhere. The
+/// daemon is stopped while the key is read.
+pub async fn device_key(daemon: &mut Daemon) -> SigningKey {
+    drop(daemon.process.take());
+    let key = keys(daemon.state.path())
+        .await
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    daemon.restart().await;
+    key
+}
+
+async fn deployment(
+    env: &Env,
+    configs: &[&str],
+    introduced: bool,
+    moderator: Option<usize>,
+) -> (Vec<Daemon>, Process, String) {
     let mut states: Vec<tempfile::TempDir> = Vec::new();
     let mut identities = Vec::new();
     let mut anchor = None;
@@ -246,6 +282,12 @@ pub async fn team(env: &Env, configs: &[&str]) -> (Vec<Daemon>, Process, String)
         .unwrap()
         .verifying_key();
     let broker_config = write_config_for(env, &broker_state, &Stores::main(env), &[&anchor], "");
+    if let Some(index) = moderator {
+        let who = identities[index].credential.statement.principal_id;
+        let named = format!("[operator]\nmoderators = [\"{who}\"]\n");
+        let text = std::fs::read_to_string(&broker_config).unwrap();
+        std::fs::write(&broker_config, text.replace("[operator]\n", &named)).unwrap();
+    }
     let (broker, address, mode) =
         Process::broker(&broker_config, &env.path("captures"), None, false).await;
     assert_eq!(mode, "Serving");
@@ -259,7 +301,7 @@ pub async fn team(env: &Env, configs: &[&str]) -> (Vec<Daemon>, Process, String)
 
     // The deployment hands every endpoint its org's declarations while attached to its broker,
     // before the daemon runs. One daemon alone has nobody to know.
-    let known = if configs.len() > 1 {
+    let known = if introduced && configs.len() > 1 {
         directory(&identities, now)
     } else {
         Vec::new()

@@ -275,6 +275,7 @@ pub(crate) fn supported() -> BTreeSet<CapabilityId> {
         .collect();
     for extra in [
         "space.direct",
+        rtk_types::capabilities::SPACE_TRANSPARENT,
         "locator",
         "register",
         "link.l0",
@@ -308,7 +309,16 @@ impl Endpoint {
     /// Open a committed device or finish an interrupted first creation. A missing database
     /// never authorizes replacement of an already published device key.
     pub async fn open_or_create(store: EndpointStore, config: EndpointConfig) -> Result<Endpoint> {
-        Self::initialize(store, config, true).await
+        let endpoint = Self::initialize(store, config, true).await?;
+        endpoint.recover().await?;
+        Ok(endpoint)
+    }
+
+    /// What a stopped process left unfinished: reserved budgets, and handling attempts whose
+    /// handler died with it (§10.1).
+    async fn recover(&self) -> Result<()> {
+        self.recover_monetary_budgets().await?;
+        self.run_changed(crate::handling::recover).await
     }
 
     async fn initialize(
@@ -485,8 +495,7 @@ impl Endpoint {
             .run(|ctx| crate::contradiction::held(ctx.tx))
             .await?;
         endpoint.set_regressed(regressed);
-        endpoint.recover_monetary_budgets().await?;
-        endpoint.run_changed(crate::handling::recover).await?;
+        endpoint.recover().await?;
         Ok(endpoint)
     }
 
@@ -690,7 +699,8 @@ impl Endpoint {
         self.install_enrollment(identity, None).await
     }
 
-    /// Install a device-code or parent-ticket certificate (§4.2). The authority
+    /// Install a device-code or parent-ticket certificate, or one the org's enrollment service
+    /// admitted for an agent the org manages (§4.2). The authority
     /// confirmation travels with the exact principal lookup and pinned log checkpoint.
     pub async fn install_sponsored_identity(
         &self,
@@ -700,16 +710,17 @@ impl Endpoint {
         proof: facts::KtProof,
     ) -> Result<()> {
         let entry = &proof.lookup.entry;
-        if !matches!(certificate.statement.admitted_by, Admitter::Device(id) if id != certificate.statement.device)
-            || !entry.credentials.contains(&credential.statement)
-        {
+        if !entry.credentials.contains(&credential.statement) {
             return Err(Outcome::NotAdmitted.into());
         }
-        let signer = entry
-            .sponsored_admission()
-            .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
-            .statement
-            .signer;
+        let signer = match certificate.statement.admitted_by {
+            Admitter::Device(id) if id != certificate.statement.device => entry
+                .sponsored_admission()
+                .map(|admission| admission.statement.signer),
+            Admitter::OrgEnrollment(org) if org == credential.statement.org => Some(authority.key),
+            _ => None,
+        }
+        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
         self.install_enrollment(
             Identity {
                 certificate,
@@ -920,7 +931,7 @@ impl Endpoint {
         admission: Signed<rtk_identity::CommitterAdmission>,
     ) -> Result<()> {
         self.run_changed(move |ctx| {
-            facts::record_committer_admission(ctx, admission)?;
+            facts::record_committer_admission(ctx, ctx.now, admission)?;
             crate::receive::retry_waiting(ctx)
         })
         .await
@@ -1054,7 +1065,6 @@ pub(crate) fn catch_up_counter(keystore: &dyn KeyStore, generation: u64) -> Resu
 }
 
 fn install_operations(registry: &mut OperationRegistry) -> Result<()> {
-    #[cfg(feature = "gateway")]
     registry.register(rtk_policy::OperationDescriptor::new(
         crate::GATEWAY_READ,
         "rtk-sdk.gateway-read/1",

@@ -200,6 +200,14 @@ pub(crate) fn anticipate(policy: &mut SpacePolicy, name: &str, bytes: &[u8]) -> 
     match name {
         ROLE_CONTROL => {
             let role = rtk_codec::from_slice::<Conferral<RoleEdit>>(bytes)?.statement;
+            if role.statement.mutation == RoleMutation::ReplaceAuthority {
+                // Every grant from before it ends.
+                policy.replacement = Some(Replacement {
+                    generation: role.statement.authority_generation,
+                    since: rtk_types::Seq(u64::MAX),
+                    stop: role.statement.stop.clone(),
+                });
+            }
             policy.roles.insert(role.statement.role.clone(), role);
         }
         GRANT_REVOKE_CONTROL => {
@@ -333,7 +341,7 @@ impl Endpoint {
             let postures = crate::authority::postures(ctx, &record, &roster, &conferred)?;
             check_role_edit(ctx, &record, &roster, &edit, prior.as_ref(), &postures)?;
             let statement = Signed::sign(edit, ctx.inner.keys().signing())?;
-            crate::outbox::queue(
+            let id = crate::outbox::queue(
                 ctx,
                 crate::Compose::new(
                     space,
@@ -346,7 +354,9 @@ impl Endpoint {
                         })?,
                     }),
                 ),
-            )
+            )?;
+            crate::outbox::note_change(ctx, space, id)?;
+            Ok(id)
         })
         .await
     }
@@ -431,7 +441,7 @@ impl Endpoint {
                     holder,
                     rights: rights.clone(),
                     expires: expiry,
-                    thread,
+                    threads: thread.into_iter().collect(),
                     constraints: constraints.clone(),
                 },
             )?;
@@ -451,7 +461,7 @@ impl Endpoint {
             let signer = crate::capability::issuer(ctx, &record, &token)?;
             check_grant_issuance(ctx, &record, &roster, &issuance, signer, &postures)?;
             let statement = Signed::sign(issuance, ctx.inner.keys().signing())?;
-            crate::outbox::queue(
+            let id = crate::outbox::queue(
                 ctx,
                 crate::Compose::new(
                     space,
@@ -465,6 +475,7 @@ impl Endpoint {
                     }),
                 ),
             )?;
+            crate::outbox::note_change(ctx, space, id)?;
             Ok(capability)
         })
         .await
@@ -494,7 +505,7 @@ impl Endpoint {
                 },
                 ctx.inner.keys().signing(),
             )?;
-            crate::outbox::queue(
+            let id = crate::outbox::queue(
                 ctx,
                 crate::Compose::new(
                     space,
@@ -505,6 +516,7 @@ impl Endpoint {
                     }),
                 ),
             )?;
+            crate::outbox::note_change(ctx, space, id)?;
             Ok(())
         })
         .await
@@ -568,6 +580,29 @@ impl Endpoint {
         .await
     }
 
+    /// The members of `space` that hold the named role `role` now, directly or through a role
+    /// that inherits it. Nobody where the space has no such role.
+    pub async fn role_members(
+        &self,
+        space: SpaceId,
+        role: String,
+    ) -> Result<BTreeSet<PrincipalId>> {
+        self.run(move |ctx| {
+            let record = space::load(ctx.tx, space)?;
+            Ok(space::roster(ctx, space)?
+                .into_iter()
+                .map(|member| member.principal)
+                .filter(|principal| {
+                    record
+                        .policy
+                        .roles_of(*principal, Some(ctx.now))
+                        .any(|held| held.role == role)
+                })
+                .collect())
+        })
+        .await
+    }
+
     /// Replace this endpoint's consent manifest with a device-authorized monotone narrowing.
     pub async fn narrow_consent(&self, manifest: ConsentManifest) -> Result<()> {
         self.run_changed(move |ctx| {
@@ -578,7 +613,11 @@ impl Endpoint {
             let old = in_force(ctx)?;
             rtk_policy::validate_narrowing(&old, &manifest)?;
             publish_narrowing(ctx, Some(&old), &manifest)?;
-            ctx.tx.put(kind::SINGLETON, b"consent-manifest", &manifest)
+            crate::identity_bindings::retain_manifest(ctx, &old)?;
+            crate::consent_review::denied_here(ctx, Some(&old), &manifest)?;
+            ctx.tx
+                .put(kind::SINGLETON, b"consent-manifest", &manifest)?;
+            crate::space::reconsider_airlock(ctx)
         })
         .await
     }
@@ -847,7 +886,11 @@ fn audit_key(space: SpaceId, role: &str, version: Generation) -> Vec<u8> {
 }
 
 /// A role's current version.
-fn current_role(ctx: &Ctx<'_>, record: &SpaceRecord, role: &str) -> Result<Option<RoleRecord>> {
+pub(crate) fn current_role(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    role: &str,
+) -> Result<Option<RoleRecord>> {
     record
         .policy
         .roles
@@ -952,6 +995,9 @@ fn check_role_edit(
             .any(|holder| !record.policy.rights.contains_key(holder))
     {
         return Err(Outcome::PolicyDenied.into());
+    }
+    for holder in &edit.holders {
+        crate::join_link::require_no_guest(&record.policy, *holder)?;
     }
     match (edit.mutation, prior) {
         (RoleMutation::Create, Some(_)) => return Err(Outcome::CasConflict.into()),
@@ -1117,6 +1163,7 @@ fn check_grant_issuance(
     if !policy.rights.contains_key(&grantee) {
         return Err(Outcome::Malformed.into());
     }
+    crate::join_link::require_no_guest(policy, grantee)?;
     for grant in &issuance.grants {
         if grant.authority_generation != policy.authority_generation()
             || grant.issued_at > ctx.now.saturating_add(CLOCK_SKEW)
@@ -1372,7 +1419,7 @@ pub(crate) fn verify_held(ctx: &Ctx<'_>, space: SpaceId, policy: &SpacePolicy) -
             return Err(mismatch());
         }
     }
-    Ok(())
+    crate::join_link::verify_held(ctx, space, policy)
 }
 
 /// The audited record of a role version this endpoint applied or was given.
@@ -1552,8 +1599,8 @@ impl SpacePolicy {
             .is_some_and(|gone| gone.contains(&principal))
     }
 
-    /// The issuer's rules for `principal` as they count now. Those from before it last left keep
-    /// what they took from it and confer nothing: its rights are the member's default ones, less
+    /// The issuer's rules for `principal` as they count now. Those from before it last left, and
+    /// those for a guest, keep what they took from it and confer nothing: its rights are the member's default ones, less
     /// whatever the rules had already withheld of those.
     pub(crate) fn rules(
         &self,
@@ -1561,7 +1608,7 @@ impl SpacePolicy {
     ) -> Option<std::borrow::Cow<'_, crate::authority::AuthorityRules>> {
         use std::borrow::Cow;
         let rules = &self.authority.get(&principal)?.statement.rules;
-        if !self.departed.snapshots.contains(&principal) {
+        if !self.departed.snapshots.contains(&principal) && !self.is_guest(principal) {
             return Some(Cow::Borrowed(rules));
         }
         let rights = rules.rights.as_ref().map(|given| {
@@ -1626,8 +1673,10 @@ impl SpacePolicy {
         now: Timestamp,
     ) -> impl Iterator<Item = &GrantIssuance> {
         let generation = self.authority_generation();
+        let guest = self.is_guest(principal);
         self.grants
             .iter()
+            .filter(move |_| !guest)
             .map(|signed| &signed.statement)
             .filter(move |issuance| {
                 issuance.grantee() == Some(principal)
@@ -1644,9 +1693,11 @@ impl SpacePolicy {
 /// leaf is gone certifies no key any more, and the grants it issued under that key end with it;
 /// one readmitted with a fresh leaf (§4.6) certifies a key anew. A principal that lost its last
 /// device leaves the table of members, the grants to it end, and what roles and an authority
-/// snapshot conferred on it by name lapses.
+/// snapshot conferred on it by name lapses. Whoever lost a device loses every way in that this
+/// device held open for it.
 pub(crate) fn follow_roster(
     ctx: &Ctx<'_>,
+    space: SpaceId,
     policy: &mut SpacePolicy,
     roster: &[DeviceCertificate],
     removes: &[DeviceCertificate],
@@ -1662,9 +1713,20 @@ pub(crate) fn follow_roster(
         .map(|removed| removed.principal)
         .filter(|left| roster.iter().all(|member| member.principal != *left))
         .collect();
+    crate::join_link::drop_lapsed(policy, at);
     for principal in &left {
+        crate::join_link::departed(policy, *principal);
         lapse(policy, *principal);
         policy.rights.remove(principal);
+    }
+    // No device that was taken out comes back by an invitation or an approval from before.
+    let gone: BTreeSet<_> = removes
+        .iter()
+        .filter(|removed| roster.iter().all(|member| member.device != removed.device))
+        .map(|removed| removed.principal)
+        .collect();
+    for principal in gone {
+        space::end_admissions(ctx, space, Some(principal))?;
     }
     let creator = policy.creator;
     let issuers = &policy.issuers;
@@ -1682,8 +1744,16 @@ pub(crate) fn follow_roster(
     retire(ctx, policy, ended, at)
 }
 
-/// `principal` joins, with the rights a member has by default unless it is one already.
-pub(crate) fn arrived(policy: &mut SpacePolicy, principal: PrincipalId) {
+/// `principal` joins, with the rights a member has by default unless it is one already. With a
+/// `redemption` it comes by a join link, as that link's guest (§13.5).
+pub(crate) fn arrived(
+    policy: &mut SpacePolicy,
+    principal: PrincipalId,
+    redemption: Option<&Signed<rtk_links::ticket::Redemption>>,
+) {
+    if let Some(redemption) = redemption {
+        crate::join_link::arrived(policy, &redemption.statement);
+    }
     let rights = space::expected_rights(policy, principal);
     policy.rights.entry(principal).or_insert(rights);
 }
@@ -1780,12 +1850,17 @@ fn in_force(ctx: &Ctx<'_>) -> Result<ConsentManifest> {
 
 /// Refuse a statement whose local effect could not apply now: a loosening or replacement that
 /// was made from another decision than the one in force fails its compare-and-set before it is
-/// journaled (§12.9).
+/// journaled (§12.9), and an agent's allowance or opt-in that lasts too long is no version at all.
 pub(crate) fn check_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement) -> Result<()> {
-    if let ControllerStatementBody::ConsentLoosen(manifest)
-    | ControllerStatementBody::ConsentReplace(manifest) = &statement.statement.body
-    {
-        crate::consent_review::replacement(ctx, manifest)?;
+    match &statement.statement.body {
+        ControllerStatementBody::ConsentLoosen(manifest)
+        | ControllerStatementBody::ConsentReplace(manifest) => {
+            crate::consent_review::replacement(ctx, manifest)?;
+        }
+        ControllerStatementBody::BridgeOptIn { target, expiry, .. } => {
+            crate::consent_review::bounded_opt_in(ctx, target, *expiry)?;
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -1799,11 +1874,13 @@ pub(crate) fn apply_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
         ControllerStatementBody::ConsentNarrow(manifest) => {
             let old = in_force(ctx)?;
             rtk_policy::validate_narrowing(&old, manifest)?;
+            crate::identity_bindings::retain_manifest(ctx, &old)?;
             ctx.tx.put(kind::SINGLETON, b"consent-manifest", manifest)?;
         }
         ControllerStatementBody::ConsentLoosen(manifest)
         | ControllerStatementBody::ConsentReplace(manifest) => {
             let next = crate::consent_review::replacement(ctx, manifest)?;
+            let next = crate::consent_review::keep_denials(ctx, statement, next)?;
             if let Some(old) = crate::ops::consent_config(ctx.tx)?.0 {
                 crate::identity_bindings::retain_manifest(ctx, &old)?;
             }
@@ -1815,6 +1892,7 @@ pub(crate) fn apply_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
             space,
             expiry,
         } => {
+            crate::consent_review::bounded_opt_in(ctx, target, *expiry)?;
             let manifest = in_force(ctx)?;
             let rule = rtk_proto::ConsentRule::new(
                 rtk_proto::ConsentSubject::ViaBridge,
@@ -1932,13 +2010,7 @@ pub(crate) fn apply_narrowing(
     bytes: &[u8],
 ) -> Result<()> {
     let projection: rtk_proto::Signed<ConsentManifest> = rtk_codec::from_slice(bytes)?;
-    projection.verify(&crate::facts::device_key(
-        ctx.tx,
-        ctx.now,
-        &ctx.inner.trust,
-        sender,
-        device,
-    )?)?;
+    crate::facts::sent(ctx, sender, device, &projection)?;
     let manifest = &projection.statement;
     if manifest.principal != sender || manifest.rules != derivative_rules(manifest, space) {
         return Err(Outcome::PolicyDenied.into());

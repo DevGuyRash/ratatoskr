@@ -35,6 +35,7 @@ pub(crate) async fn outbox_frame(
             let crate::outbox::EntryKind::Commit(purpose) = entry.kind else {
                 return Ok(Frame::wrap(corr, &message)?);
             };
+            rtk_env::failpoint!("outbox.before_commit")?;
             let mut commit = MembershipCommit {
                 device_generation: message.device_generation,
                 header: message.header,
@@ -351,6 +352,21 @@ fn apply_notice_payload(
                 "budget-settlement",
                 &crate::request::key(annotation.space, *request),
                 &notice,
+            )?;
+        }
+        rtk_broker::wire::Notice::Acknowledged {
+            target,
+            acknowledgments,
+        } => {
+            if target.space != annotation.space || target.seq >= annotation.seq {
+                return Err(Outcome::Malformed.into());
+            }
+            crate::acknowledgment::receive(
+                ctx,
+                annotation.seq,
+                annotation.delivered_at,
+                *target,
+                acknowledgments,
             )?;
         }
         rtk_broker::wire::Notice::JoinRequest {

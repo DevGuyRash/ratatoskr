@@ -11,6 +11,9 @@ use rtk_store::{JournalStore, SqliteJournalStore, SqlitePrimaryStore};
 use rtk_types::{DurationMs, Generation, Outcome, PrincipalId};
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
+/// The signed configuration of the local authority.
+const CONFIGURATION: &str = "configuration.rce";
+
 pub(crate) type LocalAuthority = Authority<SqlitePrimaryStore, SqliteJournalStore, FileKeyStore>;
 
 pub(crate) async fn open(
@@ -23,16 +26,38 @@ pub(crate) async fn open(
             "remote identity authority",
         ));
     }
-    // One authority owns the stores, compute pool and writer lock for this runtime. The
-    // OnceCell also serializes first use so concurrent calls cannot race initialization.
-    let (authority, controller) = runtime
-        .identity_authority
-        .get_or_try_init(|| async {
-            let (authority, controller) = open_local(runtime, state_dir).await?;
-            Ok::<_, Error>((Arc::new(authority), controller.map(Arc::new)))
-        })
-        .await?;
-    Ok((authority.clone(), controller.clone()))
+    // One authority owns the stores, compute pool and writer lock for this runtime. The lock
+    // also serializes first use so concurrent calls cannot race initialization. It is opened
+    // again once the certificate it signs under was renewed (§4.1).
+    let certificate = runtime
+        .endpoint()
+        .identity()
+        .await
+        .map_err(domain)?
+        .authority;
+    let mut open = runtime.identity_authority.lock().await;
+    if let Some((authority, controller)) = open.as_ref()
+        && authority.configuration().authority == certificate
+    {
+        return Ok((authority.clone(), controller.clone()));
+    }
+    *open = None;
+    let (authority, controller) = open_local(runtime, state_dir).await?;
+    let opened = (Arc::new(authority), controller.map(Arc::new));
+    *open = Some(opened.clone());
+    Ok(opened)
+}
+
+/// Keep `config` beside the authority's stores.
+fn save(directory: &Path, config: &Signed<OrgConfiguration>) -> Result<()> {
+    use std::io::Write;
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    file.write_all(&rtk_codec::to_vec(config).map_err(domain)?)?;
+    file.as_file().sync_all()?;
+    file.persist(directory.join(CONFIGURATION))
+        .map_err(|error| error.error)?;
+    rtk_crypto::private_fs::sync_directory(directory)?;
+    Ok(())
 }
 
 /// Have this daemon's own org adopt its principal, where it is its own org: the command is signed
@@ -45,6 +70,75 @@ pub(crate) async fn adopt(runtime: &EndpointRuntime) -> Result<()> {
     open(runtime, &state).await.map(|_| ())
 }
 
+const FORMER: &str = "former-authorities.rce";
+
+/// The authority keys of the roots before this one, certified again for reading this authority's
+/// own records and nothing else: no certificate here leaves the machine.
+fn former_authorities(
+    directory: &Path,
+) -> Result<Vec<rtk_identity::IdentityAuthorityKeyCertificate>> {
+    match std::fs::read(directory.join(FORMER)) {
+        Ok(bytes) => rtk_codec::from_slice(&bytes).map_err(domain),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// `held`, or its next version where the root that signed it was replaced
+/// ([`crate::founded_root`]).
+fn under_root(
+    held: Signed<OrgConfiguration>,
+    directory: &Path,
+    root: &SigningKey,
+    authority: &rtk_identity::IdentityAuthorityKeyCertificate,
+) -> Result<Signed<OrgConfiguration>> {
+    if held.verify(&root.verifying_key()).is_ok() {
+        return Ok(held);
+    }
+    let mut former = former_authorities(directory)?;
+    if former
+        .iter()
+        .all(|old| old.key != held.statement.authority.key)
+    {
+        former.push(held.statement.authority.clone());
+    }
+    let former = former
+        .into_iter()
+        .map(|old| {
+            rtk_identity::IdentityAuthorityKeyCertificate::sign(
+                old.org,
+                old.key,
+                old.issued_at,
+                old.expiry,
+                root,
+            )
+            .map_err(domain)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    crate::org_root::write(
+        &directory.join(FORMER),
+        &rtk_codec::to_vec(&former).map_err(domain)?,
+    )?;
+    let next = Signed::sign(
+        OrgConfiguration {
+            version: held
+                .statement
+                .version
+                .checked_add(1)
+                .ok_or_else(|| Error::malformed("org configuration version"))?,
+            authority: authority.clone(),
+            ..held.statement
+        },
+        root,
+    )
+    .map_err(domain)?;
+    crate::org_root::write(
+        &directory.join("configuration.rce"),
+        &rtk_codec::to_vec(&next).map_err(domain)?,
+    )?;
+    Ok(next)
+}
+
 async fn open_local(
     runtime: &EndpointRuntime,
     state_dir: &Path,
@@ -53,7 +147,7 @@ async fn open_local(
     rtk_ipc::ensure_secure_socket_dir(&directory)?;
     let keys = runtime.identity_keys()?;
     let root_key = keys
-        .signing_key("daemon-org-root")
+        .signing_key(crate::endpoint::ROOT_KEY)
         .map_err(domain)?
         .ok_or_else(|| Error::denied("local authority root"))?;
     // Absent once the principal's controllers are on another device: the authority is configured
@@ -67,13 +161,16 @@ async fn open_local(
     };
     let identity = runtime.endpoint().identity().await.map_err(domain)?;
     let org = identity.credential.statement.org;
-    let mut root = rtk_identity::OrgRoot::new(org, root_key.verifying_key());
+    let generation = runtime.broker_anchor().await?.generation;
+    let mut root = rtk_identity::OrgRoot::new(org, root_key.verifying_key())
+        .pinned(generation, None)
+        .map_err(domain)?;
     root.pin_namespace(
         &Signed::sign(
             rtk_identity::OrgNamespace {
                 org,
                 domain: "local.invalid".into(),
-                root_generation: 0,
+                root_generation: generation,
             },
             &root_key,
         )
@@ -85,9 +182,11 @@ async fn open_local(
         .local_authority_seeds()
         .await
         .map_err(domain)?;
-    let config_path = directory.join("configuration.rce");
-    let config: Signed<OrgConfiguration> = match std::fs::read(&config_path) {
-        Ok(bytes) => rtk_codec::from_slice(&bytes).map_err(domain)?,
+    let config: Signed<OrgConfiguration> = match std::fs::read(directory.join(CONFIGURATION)) {
+        Ok(bytes) => {
+            let held: Signed<OrgConfiguration> = rtk_codec::from_slice(&bytes).map_err(domain)?;
+            under_root(held, &directory, &root_key, &identity.authority)?
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let config = Signed::sign(
                 OrgConfiguration {
@@ -116,21 +215,39 @@ async fn open_local(
                 &root_key,
             )
             .map_err(domain)?;
-            let mut file = tempfile::NamedTempFile::new_in(&directory)?;
-            use std::io::Write;
-            file.write_all(&rtk_codec::to_vec(&config).map_err(domain)?)?;
-            file.as_file().sync_all()?;
-            file.persist_noclobber(&config_path)
-                .map_err(|error| error.error)?;
-            rtk_crypto::private_fs::sync_directory(&directory)?;
+            save(&directory, &config)?;
             config
         }
         Err(error) => return Err(error.into()),
     };
+    // The root renewed the certificate of the key this authority signs with (§4.1).
+    let named = &config.statement.authority;
+    let config = if named != &identity.authority
+        && named.key == identity.authority.key
+        && named.issued_at == identity.authority.issued_at
+    {
+        let renewed = Signed::sign(
+            OrgConfiguration {
+                version: config.statement.version.saturating_add(1),
+                authority: identity.authority.clone(),
+                ..config.statement
+            },
+            &root_key,
+        )
+        .map_err(domain)?;
+        save(&directory, &renewed)?;
+        renewed
+    } else {
+        config
+    };
+    for former in former_authorities(&directory)? {
+        root.recertify(former).map_err(domain)?;
+    }
     let primary = Arc::new(SqlitePrimaryStore::open(directory.join("primary.db")).map_err(domain)?);
     let journal = Arc::new(SqliteJournalStore::open(directory.join("journal.db")).map_err(domain)?);
     let lease = rtk_store::SequencerLease::new(
-        Generation(1),
+        // The root names the holder, so another root is another generation.
+        Generation(generation.saturating_add(1)),
         rtk_proto::BrokerId::from_bytes(root_key.verifying_key().to_bytes()),
     );
     journal
@@ -161,7 +278,31 @@ async fn open_local(
     .await
     .map_err(domain)?;
     let needs_adoption = match authority.principal(runtime.principal()).await {
-        Ok(_) => false,
+        Ok(record) => {
+            let held = &record.enrollment.credential.statement;
+            let now = runtime.endpoint().now();
+            if rtk_identity::replaces(held, &identity.credential.statement, now)
+                && held.expiry != identity.credential.statement.expiry
+            {
+                // The handle lives here alone, so the renewal is said again with it.
+                let mut next = identity.credential.statement.clone();
+                next.handle.clone_from(&held.handle);
+                let signer = runtime
+                    .identity_keys()?
+                    .signing_key(crate::endpoint::AUTHORITY_KEY)
+                    .map_err(domain)?
+                    .ok_or_else(|| Error::denied("local identity authority"))?;
+                let renewal = rtk_identity::CredentialRenewal {
+                    credential: Signed::sign(next, &signer).map_err(domain)?,
+                    authority: identity.authority.clone(),
+                };
+                // What it holds otherwise stays usable without the later credential.
+                if let Err(error) = authority.record_renewal(renewal).await {
+                    tracing::warn!(target: "rtk_service", %error, "this org's authority did not take its principal's renewed credential");
+                }
+            }
+            false
+        }
         Err(error) if rtk_types::HasOutcome::outcome(&error) == Outcome::NotAdmitted => true,
         Err(error) => return Err(domain(error)),
     };
@@ -184,11 +325,10 @@ async fn open_local(
             .zip(&facts.recovery_changes)
             .map(|(entry, change)| rtk_authority::Recovery {
                 signer: entry.signer,
-                admission: rtk_identity::RecoveryAdmission {
-                    certificate: entry.certificate.clone(),
-                    rotation: change.rotation.clone(),
-                    device_signature: change.device_signature,
-                },
+                certificate: entry.certificate.clone(),
+                rotation: change.rotation.clone(),
+                device_signature: change.device_signature,
+                announcement: None,
             })
             .collect::<Vec<_>>();
         authority
@@ -204,7 +344,7 @@ async fn open_local(
                     },
                     recovery_key: recoveries
                         .last()
-                        .map(|recovery| recovery.admission.rotation.statement.new_key)
+                        .map(|recovery| recovery.rotation.statement.new_key)
                         .or(facts.recovery_key),
                     recovery_binding: facts.recovery_binding,
                     recoveries,
@@ -359,32 +499,40 @@ pub(crate) async fn revoke(
         .sign_device_removal(device)
         .await
         .map_err(domain)?;
-    let (authority, _) = open(runtime, state_dir).await?;
-    let event = if authority
-        .principal(runtime.principal())
-        .await
-        .map_err(domain)?
-        .revoked_devices
-        .contains(&device)
-    {
-        let digest = rtk_proto::tagged_digest("ratatoskr.authority.device-removal", &removal)
-            .map_err(domain)?;
-        let mut id = [0; 16];
-        id.copy_from_slice(&digest[..16]);
-        rtk_proto::AuthorityEvent::Revocation {
-            id: rtk_proto::RevocationId::from_bytes(id),
-            target: rtk_proto::RevocationTarget::Device {
-                principal: runtime.principal(),
-                device,
-            },
-            at: removal.statement.removed_at,
-            compromised_since: None,
-        }
-    } else {
-        authority
-            .remove_device(runtime.device(), removal.clone())
+    // Where somebody else's broker holds the journal, that is the one place it is recorded.
+    let authority = match state_dir.join("remote-broker.rce").try_exists()? {
+        true => None,
+        false => Some(open(runtime, state_dir).await?.0),
+    };
+    let known = match &authority {
+        None => true,
+        Some(authority) => authority
+            .principal(runtime.principal())
             .await
             .map_err(domain)?
+            .revoked_devices
+            .contains(&device),
+    };
+    let event = match &authority {
+        Some(authority) if !known => authority
+            .remove_device(runtime.device(), removal.clone())
+            .await
+            .map_err(domain)?,
+        _ => {
+            let digest = rtk_proto::tagged_digest("ratatoskr.authority.device-removal", &removal)
+                .map_err(domain)?;
+            let mut id = [0; 16];
+            id.copy_from_slice(&digest[..16]);
+            rtk_proto::AuthorityEvent::Revocation {
+                id: rtk_proto::RevocationId::from_bytes(id),
+                target: rtk_proto::RevocationTarget::Device {
+                    principal: runtime.principal(),
+                    device,
+                },
+                at: removal.statement.removed_at,
+                compromised_since: None,
+            }
+        }
     };
     let rtk_proto::AuthorityEvent::Revocation {
         id,
@@ -395,20 +543,24 @@ pub(crate) async fn revoke(
     else {
         return Err(Error::malformed("device authority event"));
     };
-    let position = authority.journal_head().await.map_err(domain)?.position;
     let client = runtime.sequencer().await?;
-    let record = rtk_identity::RevocationRecord {
+    let mut record = rtk_identity::RevocationRecord {
         id,
         target,
         sequenced_at: at,
         compromised_since,
-        journal_position: Some(rtk_types::Seq(position)),
+        journal_position: None,
     };
-    runtime
+    let acknowledged = runtime
         .endpoint()
         .publish_device_revocation(&client, &record)
         .await
         .map_err(domain)?;
+    let position = match &authority {
+        Some(authority) => authority.journal_head().await.map_err(domain)?.position,
+        None => acknowledged.position,
+    };
+    record.journal_position = Some(rtk_types::Seq(position));
     let spaces = runtime
         .endpoint()
         .apply_device_removal(removal, record)

@@ -82,6 +82,7 @@ async fn lifecycle(visibility: Discoverability) {
                 witnesses: None,
                 kt_max_staleness: None,
                 verified_within: None,
+                goes_public: false,
                 register_writers: None,
             })
             .await,
@@ -101,9 +102,10 @@ async fn lifecycle(visibility: Discoverability) {
     let pending = api::completed(
         requester
             .call::<ops::Join>(&JoinRequest {
-                space,
+                space: Some(space),
                 note: "sealed to the advertised key".into(),
                 introduction: None,
+                link: None,
             })
             .await,
     );

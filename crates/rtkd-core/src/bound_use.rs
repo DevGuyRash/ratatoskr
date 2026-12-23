@@ -8,7 +8,7 @@ use rand_core::OsRng;
 use rtk_crypto::{KeyClass, SigningKey};
 use rtk_custodian::{
     CellKind,
-    protocol::{AcceptFacts, GateAnswer, GateCall, GateFacts, UseCall},
+    protocol::{GateAnswer, GateCall, GateFacts, UseCall},
 };
 use rtk_proto::{Signed, UseEffect, UseRequest};
 use rtk_secrets::policy::UseClause;
@@ -28,6 +28,20 @@ impl UseGate for CustodianPeer {
     async fn ask(&self, call: GateCall) -> Result<GateAnswer> {
         self.gate(call).await
     }
+}
+
+/// The platform credential `handle`, created here or received from whoever holds the account.
+pub(crate) fn usable(
+    context: &DispatchContext,
+    handle: SecretHandleId,
+) -> Result<secret_state::Usable> {
+    let runtime = context.endpoint()?;
+    secret_state::Usable::load(
+        &context.state_dir,
+        handle,
+        runtime.principal(),
+        runtime.endpoint().secret_sequencer_key(),
+    )
 }
 
 struct Cell {
@@ -70,10 +84,9 @@ impl BoundUses {
     /// uses and again after a restart.
     async fn hold(
         &self,
-        context: &DispatchContext,
         gate: &impl UseGate,
         handle: SecretHandleId,
-        record: &secret_state::Record,
+        record: &secret_state::Usable,
     ) -> Result<()> {
         let mut held = self.held.lock().await;
         if held.contains(&handle) {
@@ -83,19 +96,10 @@ impl BoundUses {
             .payload
             .clone()
             .ok_or_else(|| Error::refused(Outcome::CeremonyRequired, "credential activation"))?;
-        let runtime = context.endpoint()?;
         match gate
             .ask(GateCall::Accept {
                 payload,
-                facts: AcceptFacts {
-                    creator_root: record.creator.root,
-                    space: record.space,
-                    sequencer: Some(runtime.endpoint().secret_sequencer_key()),
-                    twin_of: None,
-                    origin: rtk_proto::IngestOrigin::Import,
-                    relay_signers: Vec::new(),
-                    activation: None,
-                },
+                facts: record.facts.clone(),
             })
             .await
             .map_err(|error| Error::refused(error.outcome(), "credential acceptance"))?
@@ -165,27 +169,21 @@ impl BoundUses {
         content: Option<Vec<u8>>,
         effect: UseEffect,
         space: Option<(rtk_types::SpaceId, rtk_types::RequestId)>,
-    ) -> Result<(UseCall, secret_state::Record)> {
+    ) -> Result<(UseCall, secret_state::Usable)> {
         let runtime = context.endpoint()?;
         let endpoint = runtime.endpoint();
-        let record = secret_state::load(&context.state_dir, handle)?;
-        self.hold(context, gate, handle, &record).await?;
+        let record = usable(context, handle)?;
+        self.hold(gate, handle, &record).await?;
         let clause: &UseClause = record
             .policy
             .uses
             .iter()
             .find(|clause| clause.name == name)
             .ok_or_else(|| Error::denied("credential has no such use"))?;
-        if endpoint
-            .secret_is_revoked(handle)
+        endpoint
+            .require_secret_standing(record.space, handle, record.policy.creator)
             .await
-            .map_err(|error| Error::refused(error.outcome(), "credential revocation"))?
-        {
-            return Err(Error::refused(
-                Outcome::SecretUseDenied { reason: None },
-                "credential revoked",
-            ));
-        }
+            .map_err(|error| Error::refused(error.outcome(), "credential revocation"))?;
         let state = endpoint
             .secret_gate_state(record.space, "secret:use".into())
             .await
@@ -215,9 +213,10 @@ impl BoundUses {
             &key,
         )
         .map_err(|error| Error::refused(error.outcome(), "credential passport"))?;
-        let token = secret_state::credential(
+        let revoked = runtime.revoked_among(record.sources.clone()).await?;
+        let token = record.credential(
             runtime.policy_keys(false).await?.as_ref(),
-            &record,
+            runtime.principal(),
             key.verifying_key().to_bytes(),
             now,
         )?;
@@ -231,13 +230,9 @@ impl BoundUses {
                 authority_allowed: state.authority_allowed,
                 approvals_satisfied: state.approvals_satisfied,
                 andon_clear: state.andon_clear,
-                revoked: state.revoked,
+                revoked: [state.revoked, revoked].concat(),
                 revocation_as_of: state.revocation_as_of,
-                grant: record
-                    .grants
-                    .iter()
-                    .find(|grant| grant.grant.statement.use_name == clause.name)
-                    .cloned(),
+                grant: record.grant(&clause.name).cloned(),
             },
             content: content.map(Into::into),
             register: None,

@@ -545,7 +545,10 @@ async fn signed_mail() {
     const PKCS7: &str = "application/pkcs7-signature";
     let first = entity("written with OpenPGP", "hello");
     // The certificate is known by now, so the second mail need not carry it.
-    let second = entity("OpenPGP again", "rtk archive the-thread");
+    let second = format!(
+        "To: bridge@example.test\r\n{}",
+        entity("OpenPGP again", "rtk archive the-thread")
+    );
     let third = entity("written with S/MIME", "hello");
     let forged = entity("words Bob never signed", "hello");
     let stranger = MailKey::new("bob@example.test");
@@ -559,7 +562,8 @@ async fn signed_mail() {
     // A signature proves who wrote a mail, and whoever ever received one can send it on: what Bob
     // signed long ago, at no stated time or for somebody else is not something he says here now.
     let old = entity("signed last month", "rtk archive everything");
-    let recent = entity("signed last week", "hello");
+    // A command nobody is named for is nobody's: the mail says who wrote it, and not for whom.
+    let recent = entity("signed last week", "rtk archive for-whom");
     let undated = entity("signed at no time", "hello");
     let ago = |days: i64| Some(seconds() - days * 86_400);
     let dated = |text: &str, at: Option<i64>| {
@@ -695,7 +699,7 @@ async fn signed_mail() {
                 let read = s
                     .alice
                     .endpoint
-                    .external(s.space, view.facts.author, payload)
+                    .external(s.space, view.facts.author, view.facts.at, payload)
                     .await
                     .unwrap();
                 if String::from_utf8(read.body.clone()).unwrap().trim_end() == text {
@@ -710,6 +714,15 @@ async fn signed_mail() {
             .await
             .starts_with(&format!("member-verified: signed by {}", s.bob.principal))
     );
+    assert!(!told("OpenPGP again").await.contains("for whom"));
+    let unaddressed = told("signed last week").await;
+    assert!(
+        unaddressed.starts_with(&format!("member-verified: signed by {}", s.bob.principal))
+            && unaddressed.ends_with(
+                "the signature does not say for whom, so anyone who received this mail could have sent it here"
+            ),
+        "{unaddressed}"
+    );
     assert!(
         told("signed at no time")
             .await
@@ -722,7 +735,7 @@ async fn signed_mail() {
         .filter(|message| message["trust"] == bob)
         .filter_map(|message| message["operation"]["name"].as_str())
         .collect();
-    assert_eq!(operations, ["archive"]);
+    assert_eq!(operations, ["archive", "archive"]);
     // It becomes a proposal the bridge asks Bob to confirm, never an executed operation.
     let asked = world::until(&s.bob.endpoint, || async {
         let requests = rtk_bridges::principal::operation_proposals(
@@ -733,10 +746,27 @@ async fn signed_mail() {
         )
         .await
         .unwrap();
-        (!requests.is_empty()).then_some(requests)
+        (requests.len() >= 4).then_some(requests)
     })
     .await;
-    assert_eq!(asked.len(), 1);
+    let shown: Vec<_> = asked
+        .iter()
+        .map(|(proposal, _)| rtk_bridges::identity::render(proposal).unwrap())
+        .collect();
+    let own = shown.iter().filter(|text| text.contains("your signature"));
+    assert_eq!(own.count(), 1, "{shown:#?}");
+    // A command nobody signed is asked of him too, as an approver, and is told apart: anybody can
+    // write that address. No more than three of it wait at once.
+    let claimed: Vec<_> = shown
+        .iter()
+        .filter(|text| text.contains("claims to be from \"anyone@example.test\""))
+        .collect();
+    assert_eq!(claimed.len(), 3, "{shown:#?}");
+    assert!(
+        claimed
+            .iter()
+            .all(|text| text.contains("Nothing proves who sent it"))
+    );
 
     // Bob revokes the bindings: the next mail under the same key is a stranger's.
     let next = facts.kt.last().unwrap().lookup.head.size + 1;

@@ -1,0 +1,110 @@
+//! Whom a new secret or a relay is sealed to, decided before anything is sealed (PRD §7.11,
+//! §7.6, §12.9, §25 F2): each recipient's custodian as KT proves it, whether its class and
+//! enforcement meet the policy, and whether the recipient's own endpoint takes such a secret.
+use super::*;
+use rtk_sdk::SecretRecipient;
+use rtk_secrets::custody::{CarryMode, ClassBasis, Custody, RecipientPath, check_recipient};
+use rtk_types::{PrincipalId, SpaceId};
+
+/// How long a recipient's endpoint has to answer. One that is away answers when it returns, and
+/// the caller asks again.
+const ANSWER: std::time::Duration = std::time::Duration::from_secs(30);
+/// Recipients one secret names.
+pub(super) const MAX: usize = 16;
+
+/// The custodian of each of `principals` in `space`, in order.
+pub(super) async fn custodians(
+    endpoint: &crate::endpoint::EndpointRuntime,
+    space: SpaceId,
+    principals: &[PrincipalId],
+) -> Result<Vec<SecretRecipient>> {
+    if principals.is_empty() {
+        return Ok(Vec::new());
+    }
+    let source = endpoint.kt_reader().await.ok();
+    let mut found = Vec::with_capacity(principals.len());
+    for principal in principals {
+        let recipient = endpoint
+            .endpoint()
+            .secret_recipient(space, *principal, source.as_ref())
+            .await
+            .map_err(|error| Error::refused(error.outcome(), "secret recipient custodian"))?;
+        found.push(recipient);
+    }
+    Ok(found)
+}
+
+/// Whether `recipient` meets the custody floor of every use of
+/// `policy`: `unsupported-for-recipient` otherwise (§7.11: never to X0 or SC-3).
+fn floor(policy: &UsePolicy, recipient: &SecretRecipient) -> Result<()> {
+    let evidence = rtk_custodian::adapter::observed_capabilities(policy);
+    for clause in &policy.uses {
+        let path = RecipientPath {
+            mode: if clause.class == UseClass::Mediated(MraClass::Mra4) {
+                CarryMode::S2Contained
+            } else {
+                CarryMode::S2Bound
+            },
+            agent: recipient.agent,
+            enforcement: recipient.enforcement,
+            custody: Custody {
+                class: recipient.class,
+                basis: ClassBasis::Declared,
+            },
+            veiled: clause.class == UseClass::Veiled,
+            signed_same_host_ack: policy.acknowledgments.same_host_custody,
+            require_attested: policy.require_attested,
+        };
+        check_recipient(&evidence, path)
+            .map_err(|error| Error::refused(error.outcome(), "secret recipient custody class"))?;
+    }
+    Ok(())
+}
+
+/// Whether each recipient's custody and enforcement allow a secret of `policy`, and then, by its
+/// own endpoint's answer, whether it takes one from this principal, created or by the relay `relay`.
+pub(super) async fn admit(
+    client: &rtk_sdk::BrokerClient,
+    space: SpaceId,
+    policy: &UsePolicy,
+    relay: Option<rtk_types::RequestId>,
+    recipients: &[SecretRecipient],
+) -> Result<()> {
+    // Another device of the creator's own principal takes what its creator puts there, as this
+    // one does: its custodian uses it from a confined cell alone where it has no better class,
+    // and asking the device would only fail while it is away.
+    let recipients: Vec<_> = recipients
+        .iter()
+        .filter(|recipient| recipient.principal != policy.creator)
+        .collect();
+    if recipients.is_empty() {
+        return Ok(());
+    }
+    // What is known of a recipient without it is decided without asking anyone.
+    for recipient in &recipients {
+        floor(policy, recipient)?;
+    }
+    let devices = recipients
+        .iter()
+        .map(|recipient| (recipient.principal, recipient.device))
+        .collect();
+    let offered = rtk_sdk::OfferedSecret {
+        handle: policy.handle,
+        generation: policy.generation,
+        creator: policy.creator,
+        relay,
+        uses: policy
+            .uses
+            .iter()
+            .map(|clause| (clause.name.clone(), clause.class))
+            .collect(),
+    };
+    let consents = client
+        .secret_consents(space, devices, offered, ANSWER)
+        .await
+        .map_err(|error| Error::refused(error.outcome(), "secret recipient consent"))?;
+    match consents.into_iter().find_map(|consent| consent.refusal) {
+        Some(outcome) => Err(Error::refused(outcome, "secret recipient consent")),
+        None => Ok(()),
+    }
+}

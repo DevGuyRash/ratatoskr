@@ -94,6 +94,52 @@ pub async fn until(mut check: impl AsyncFnMut() -> bool) {
     .await
     .unwrap();
 }
+/// `owner` admits `joiner` to `space`, and `watching` has applied the change.
+pub async fn admit(
+    owner: &EndpointRuntime,
+    joiner: &EndpointRuntime,
+    watching: &EndpointRuntime,
+    space: SpaceId,
+) {
+    let invitation = owner
+        .endpoint()
+        .invite(space, joiner.principal())
+        .await
+        .unwrap();
+    let rtk_sdk::JoinDecision::Offer(offer) = joiner
+        .endpoint()
+        .consider_invitation(invitation)
+        .await
+        .unwrap()
+    else {
+        panic!("the invitee's manifest allows the join")
+    };
+    let pending = owner.endpoint().admit(*offer).await.unwrap();
+    owner
+        .sequencer()
+        .await
+        .unwrap()
+        .wait_accepted(pending.commit, WAIT)
+        .await
+        .unwrap();
+    joiner
+        .endpoint()
+        .accept_welcome(owner.endpoint().welcome(pending).await.unwrap())
+        .await
+        .unwrap();
+    until(async || joiner.endpoint().create_space_locator(space).await.is_ok()).await;
+    until(async || {
+        watching
+            .endpoint()
+            .space_info(space)
+            .await
+            .unwrap()
+            .members
+            .contains(&joiner.principal())
+    })
+    .await;
+}
+
 pub struct Fixture {
     pub dirs: Vec<tempfile::TempDir>,
     pub members: Vec<Arc<EndpointRuntime>>,
@@ -441,7 +487,10 @@ impl Fixture {
                         version: 1,
                         base_version: None,
                         rules,
-                        issued_at: now,
+                        // Standing for longer than the 30 days after which `consent.list` flags it.
+                        issued_at: rtk_types::Timestamp::from_millis(
+                            now.as_millis() - rtk_types::DurationMs::from_days(31).as_millis(),
+                        ),
                     }),
                     Some(rtk_policy::AgentConsentPolicy {
                         own_org: Some(anchor.org),
@@ -495,6 +544,7 @@ impl Fixture {
                     },
                     SystemClock.now(),
                 )
+                .await
                 .unwrap();
         }
         let address = format!("wss://127.0.0.1:{}/v1/ws", broker.local_addr().port());
