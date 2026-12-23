@@ -510,6 +510,10 @@ pub enum EnrollLink {
         )]
         authentication: Option<Rce<rtk_identity::EnrollmentAuthentication>>,
     },
+    /// On the daemon's machine, when the person's own device was lost (§4.6, §12.9): the text to
+    /// carry to the device that takes its place (`rtkd recovery use --state-dir`). The recovery code
+    /// typed there makes the keys of that device this principal's controllers.
+    ReplaceDevice,
     /// On a new device, when every device of `principal` was lost (§4.6): the text to carry to the
     /// person's recovery client (`rtkd recovery use`), which certifies this device.
     RecoverDevice {

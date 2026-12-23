@@ -438,6 +438,7 @@ async fn authority_announcement(
         .map_err(domain)?,
         authority: Some(identity.authority),
         certificate: None,
+        controllers: None,
     })
 }
 
@@ -728,6 +729,30 @@ pub(crate) async fn redeem_remotely(
         claim: artifact(claim, "ticket claim")?,
     };
     approved_remotely(runtime, &step).await
+}
+
+/// Have the org's own authority admit a recovered device, where the broker reaches it. `None` where
+/// it does not: the person carries the admission to whoever enrolled them.
+async fn admit_elsewhere(
+    runtime: &EndpointRuntime,
+    admission: &rtk_identity::RecoveryAdmission,
+) -> Result<Option<rtk_identity::LinkApproval>> {
+    if let Some(approval) = crate::roles::enrollment::recover_here(runtime, admission).await? {
+        return Ok(Some(approval));
+    }
+    // The operator's daemon is the authority of a server somebody set up with `rtkd server`.
+    if runtime.enrollment().is_err() {
+        return Ok(None);
+    }
+    let step = EnrollLink::AdmitRecovery {
+        admission: artifact(admission, "recovery admission")?,
+    };
+    match approved_remotely(runtime, &step).await {
+        Ok(approval) => Ok(Some(approval)),
+        // Nobody decided: the person can still carry the admission.
+        Err(error) if error.outcome() == Outcome::TargetUnavailable => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// What the org's identity authority approves of `step`, asked through the broker.
@@ -1355,6 +1380,13 @@ pub(crate) async fn enroll_link(
                 ..result(runtime)
             },
         ),
+        EnrollLink::ReplaceDevice => completed(
+            operation,
+            EnrollmentResult {
+                handover: Some(crate::recovery::invite(runtime).await?),
+                ..result(runtime)
+            },
+        ),
         EnrollLink::AdmitDevice { answer, code } => {
             let admitted = crate::second_device::admit(runtime, &answer, &code).await?;
             completed(
@@ -1532,25 +1564,11 @@ pub(crate) async fn enroll_link(
                 .decode()
                 .map_err(|_| Error::malformed("recovery signer rotation"))?;
             let admission = endpoint
-                .prepare_recovery_admission(certificate, rotation)
+                .prepare_recovery_admission(certificate, rotation, None)
                 .await
                 .map_err(domain)?;
-            if let Some(approval) =
-                crate::roles::enrollment::recover_here(runtime, &admission).await?
-            {
+            if let Some(approval) = admit_elsewhere(runtime, &admission).await? {
                 return install(runtime, shutdown, approval).await;
-            }
-            // The operator's daemon is the authority of a server somebody set up with `rtkd server`.
-            if runtime.enrollment().is_ok() {
-                let step = EnrollLink::AdmitRecovery {
-                    admission: artifact(&admission, "recovery admission")?,
-                };
-                match approved_remotely(runtime, &step).await {
-                    Ok(approval) => return install(runtime, shutdown, approval).await,
-                    // Nobody decided: the person can still carry the admission.
-                    Err(error) if error.outcome() == Outcome::TargetUnavailable => {}
-                    Err(error) => return Err(error),
-                }
             }
             completed(
                 operation,
@@ -1565,22 +1583,57 @@ pub(crate) async fn enroll_link(
                 .decode()
                 .map_err(|_| Error::malformed("recovery admission"))?;
             let principal = admission.certificate.statement.principal;
-            // The principal's journal is read first: a re-issuance that ended it refuses this.
-            let (authority, _, _) = authority_for(runtime, principal).await?;
-            let approval = endpoint
-                .admit_recovered_device(admission, authority.verifying_key())
-                .await
-                .map_err(domain)?;
-            let client = runtime.sequencer().await?;
-            if principal == runtime.principal() {
-                publish_with(endpoint, &client, Some(&authority)).await?;
-            } else {
-                publish_principal(endpoint, &client, &authority, principal, None).await?;
+            // The person's own device reads no broker, so what it needs comes with the approval.
+            let own_device = admission.controllers.is_some();
+            let own_principal = principal == runtime.principal();
+            if own_principal {
+                let client = runtime.sequencer().await?;
+                endpoint.sync_identity(&client).await.map_err(domain)?;
+                endpoint
+                    .announce_for(&client, admission.clone())
+                    .await
+                    .map_err(domain)?;
             }
+            let approval = if own_principal && org_authority(runtime).await.is_err() {
+                match admit_elsewhere(runtime, &admission).await? {
+                    Some(approval) => approval,
+                    None => {
+                        return completed(
+                            operation,
+                            EnrollmentResult {
+                                admission: Some(artifact(&admission, "recovery admission")?),
+                                note: Some("The recovery is announced. Whoever enrolled you runs `rtk enroll --admit-recovery` with this admission, and what that prints goes to the new device.".into()),
+                                ..result(runtime)
+                            },
+                        );
+                    }
+                }
+            } else {
+                // The principal's journal is read first: a re-issuance that ended it refuses this.
+                let (authority, client, _) = authority_for(runtime, principal).await?;
+                let approval = endpoint
+                    .admit_recovered_device(admission, authority.verifying_key())
+                    .await
+                    .map_err(domain)?;
+                if own_principal {
+                    publish_with(endpoint, &client, Some(&authority)).await?;
+                } else {
+                    publish_principal(endpoint, &client, &authority, principal, None).await?;
+                }
+                approval
+            };
+            let (handover, note) = if own_device {
+                let (handover, note) = crate::recovery::admitted(runtime, &approval).await?;
+                (Some(handover), Some(note))
+            } else {
+                (None, None)
+            };
             completed(
                 operation,
                 EnrollmentResult {
                     approval: Some(artifact(&approval, "recovery approval")?),
+                    handover,
+                    note,
                     ..result(runtime)
                 },
             )

@@ -319,6 +319,7 @@ impl Endpoint {
                     announcement: announcement.clone(),
                     authority: None,
                     certificate: None,
+                    controllers: None,
                 },
             )
             .await?;

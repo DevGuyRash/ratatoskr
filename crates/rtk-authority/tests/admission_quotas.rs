@@ -73,6 +73,7 @@ fn recovery(
             &key,
         )
         .unwrap(),
+        controllers: None,
         certificate: Signed {
             signature: code.sign(&certificate).unwrap(),
             statement: certificate,

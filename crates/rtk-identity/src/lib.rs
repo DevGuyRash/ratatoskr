@@ -29,6 +29,7 @@
 
 mod admission;
 mod controller;
+mod controller_recovery;
 mod core;
 mod enrollment;
 mod error;
@@ -64,6 +65,7 @@ pub use controller::{
     objection_window_end, require_human_separation, revert_suspect_range, statement_risk,
     valid_controller_signature_count, valid_controller_signers,
 };
+pub use controller_recovery::{CONTROLLER_RECOVERY, ControllerRecovery, RecoveredControllers};
 pub use core::{
     DEVICE_SET_RECOVERY_KEY_ROTATION, DEVICE_SET_RECOVERY_REMOVAL, DEVICE_SET_REMOVAL, Device,
     DeviceSet, DeviceSetEntry, DeviceSetEntryKind, DeviceSetRecoveryRemoval, DeviceSetRemoval,

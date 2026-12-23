@@ -325,7 +325,7 @@ pub(crate) fn state_of(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Identity
 
 /// Whether `principal`'s high-risk rights (`invite`, `admit`, `declassify`, `secret:share`,
 /// spending) are withheld from its `device` at `now` (§4.6): a recovery or re-issuance window
-/// of the principal is open, or the recovery that admitted `device` was vetoed. Decided from the
+/// of the principal is open, or the recovery that brought `device` was vetoed. Decided from the
 /// journal entries held here (this endpoint's own journal for its own principal, the broadcast
 /// notices for any other) for every principal, whether or not it has a controller set.
 pub(crate) fn withheld_from(
@@ -335,13 +335,34 @@ pub(crate) fn withheld_from(
     principal: PrincipalId,
     device: rtk_types::DeviceId,
 ) -> Result<bool> {
-    Ok(held_recoveries(tx, trust, now, principal)?
+    let recoveries = held_recoveries(tx, trust, now, principal)?;
+    if recoveries
         .iter()
-        .any(|record| match record.state {
-            RecoveryState::WindowOpen { .. } => true,
-            RecoveryState::Vetoed => record.announcement.statement.device == Some(device),
-            RecoveryState::Applied { .. } | RecoveryState::Refused(_) => false,
-        }))
+        .any(|record| matches!(record.state, RecoveryState::WindowOpen { .. }))
+    {
+        return Ok(true);
+    }
+    let Some(vetoed) = vetoed(&recoveries) else {
+        return Ok(false);
+    };
+    // Whom that device admitted has no more than it has.
+    let through = crate::facts::load(tx, principal)?
+        .map(|facts| facts.device_set_with_trust(tx, now, trust))
+        .transpose()?
+        .and_then(|set| set.recovered_through(device));
+    Ok(vetoed.contains(&device) || through.is_some_and(|through| vetoed.contains(&through)))
+}
+
+/// The devices whose recovery met an objection; `None` where there is none.
+fn vetoed(
+    recoveries: &[rtk_identity::RecoveryRecord],
+) -> Option<std::collections::BTreeSet<rtk_types::DeviceId>> {
+    let vetoed: std::collections::BTreeSet<_> = recoveries
+        .iter()
+        .filter(|record| record.state == RecoveryState::Vetoed)
+        .filter_map(|record| record.announcement.statement.device)
+        .collect();
+    (!vetoed.is_empty()).then_some(vetoed)
 }
 
 /// The recovery and re-issuance events of `principal` in the journal entries held here (this
@@ -608,6 +629,7 @@ pub(crate) fn custody(
         principal,
         &device_set,
         root.as_ref(),
+        rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
         ctx.now,
     )?;
     Ok((records, device_set.active_devices().collect()))
@@ -1418,16 +1440,24 @@ impl Endpoint {
     /// principal that reads no broker: which controller set is in force follows from it. The
     /// authority's declarations are left out, because each is about a device that has it already.
     pub async fn identity_notices(&self) -> Result<Vec<IdentityNotice>> {
-        self.run(|ctx| {
-            Ok(entries_of(ctx.tx, ctx.principal()?, true)?
-                .into_iter()
-                .filter(|notice| {
-                    !matches!(
-                        IdentityEvent::from_authority(&notice.event),
-                        Ok(Some(IdentityEvent::Record(IdentityRecord::Posture { .. })))
-                    )
-                })
-                .collect())
+        let principal = self.run(|ctx| ctx.principal()).await?;
+        self.identity_notices_of(principal).await
+    }
+
+    /// The same for a device of `principal`, which this endpoint is an identity authority of.
+    pub async fn identity_notices_of(&self, principal: PrincipalId) -> Result<Vec<IdentityNotice>> {
+        self.run(move |ctx| {
+            Ok(
+                entries_of(ctx.tx, principal, principal == ctx.principal()?)?
+                    .into_iter()
+                    .filter(|notice| {
+                        !matches!(
+                            IdentityEvent::from_authority(&notice.event),
+                            Ok(Some(IdentityEvent::Record(IdentityRecord::Posture { .. })))
+                        )
+                    })
+                    .collect(),
+            )
         })
         .await
     }
@@ -1441,6 +1471,7 @@ impl Endpoint {
                 accept_own(ctx, notice)?;
             }
             settle_device_set(ctx, ctx.principal()?)?;
+            crate::identity_recovery::announced_elsewhere(ctx, &notices)?;
             settle(ctx).map(drop)
         })
         .await

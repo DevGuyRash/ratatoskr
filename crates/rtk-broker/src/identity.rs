@@ -194,7 +194,14 @@ fn authority_record(
             announcement,
             authority: None,
             certificate: Some(certificate),
-        }) => announces_recovery(&announcement, &certificate, principal, now),
+            controllers,
+        }) => announces_recovery(
+            &announcement,
+            &certificate,
+            controllers.as_ref(),
+            principal,
+            now,
+        ),
         Ok(IdentityRecord::Renewal(renewal)) => {
             renewal.credential.statement.principal_id == principal
                 && renewal.authority == access.authority
@@ -229,17 +236,23 @@ fn renewed_credential(event: &AuthorityEvent) -> Option<rtk_proto::PrincipalCred
 }
 
 /// Whether `announcement`, journaled `at`, is what the device `certificate` admits says of its own
-/// recovery. One dated later than that opens no window, whoever reads it.
+/// recovery, with the `controllers` it says it brings. One dated later than that opens no window,
+/// whoever reads it.
 fn announces_recovery(
     announcement: &rtk_proto::Signed<rtk_identity::RecoveryAnnouncement>,
     certificate: &rtk_proto::Signed<rtk_proto::DeviceCertificate>,
+    controllers: Option<&rtk_identity::RecoveredControllers>,
     principal: rtk_types::PrincipalId,
     at: rtk_types::Timestamp,
 ) -> bool {
     certificate.statement.principal == principal
         && announcement.statement.proposed_at <= at
-        && rtk_identity::RecoveryAnnouncement::of_recovered(announcement, &certificate.statement)
-            .is_ok()
+        && rtk_identity::RecoveryAnnouncement::of_recovered(
+            announcement,
+            &certificate.statement,
+            controllers,
+        )
+        .is_ok()
 }
 
 /// The devices of `entry` that a recovery signer admitted and this broker's log does not name yet.
@@ -288,6 +301,7 @@ where
             announcement,
             authority: None,
             certificate: Some(certificate),
+            controllers,
         } = &record
         else {
             continue;
@@ -295,7 +309,13 @@ where
         if !new
             .iter()
             .any(|device| device.device == certificate.statement.device)
-            || !announces_recovery(announcement, certificate, entry.principal, shared.now())
+            || !announces_recovery(
+                announcement,
+                certificate,
+                controllers.as_ref(),
+                entry.principal,
+                shared.now(),
+            )
         {
             continue;
         }
@@ -343,9 +363,16 @@ where
                 announcement,
                 authority: None,
                 certificate: Some(certificate),
+                controllers,
             }) = rtk_identity::IdentityRecord::decode(&record)
                 && let Some(at) = data.sequenced_at
-                && announces_recovery(&announcement, &certificate, entry.principal, at)
+                && announces_recovery(
+                    &announcement,
+                    &certificate,
+                    controllers.as_ref(),
+                    entry.principal,
+                    at,
+                )
             {
                 missing.remove(&certificate.statement.device);
             }

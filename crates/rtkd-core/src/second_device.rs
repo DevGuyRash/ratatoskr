@@ -241,7 +241,7 @@ pub fn require_not_second_device(state: &Path) -> Result<()> {
     Ok(())
 }
 
-fn held(runtime: &EndpointRuntime) -> Result<Vec<SigningKey>> {
+pub(crate) fn held(runtime: &EndpointRuntime) -> Result<Vec<SigningKey>> {
     let keys = runtime.identity_keys()?;
     let mut held = Vec::new();
     for name in CONTROLLER_KEYS {
@@ -250,11 +250,11 @@ fn held(runtime: &EndpointRuntime) -> Result<Vec<SigningKey>> {
     Ok(held)
 }
 
-fn material(key: &SigningKey) -> KeyMaterial {
+pub(crate) fn material(key: &SigningKey) -> KeyMaterial {
     KeyMaterial::Ed25519(key.verifying_key())
 }
 
-fn id(key: &SigningKey) -> Result<ControllerKeyId> {
+pub(crate) fn id(key: &SigningKey) -> Result<ControllerKeyId> {
     material(key).id().map_err(domain)
 }
 
@@ -264,7 +264,7 @@ pub(crate) async fn invite(runtime: &EndpointRuntime) -> Result<String> {
     if endpoint.had_separate_device().await.map_err(domain)? {
         return Err(Error::refused(
             Outcome::SeparationRequired,
-            "this principal has its own device. If that one did not get the result of its admission, repeat the admission with the same answer and code; a further device is linked with `rtk enroll --args` and confirmed there (PRD §20.1)",
+            "this principal has its own device. If that one did not get the result of its admission, repeat the admission with the same answer and code; if it is lost, `rtk enroll --recover-device` and the recovery code put another in its place; a further device is linked with `rtk enroll --args` and confirmed there (PRD §20.1)",
         ));
     }
     let controllers = match endpoint.controller_set().await {
@@ -306,6 +306,14 @@ pub async fn join(state: &Path) -> Result<()> {
         return print(&serde_json::json!({ "handover": answer, "code": code }));
     }
     let invitation = invitation(&read().await?)?;
+    let runtime = begin(state, &invitation.statement.broker).await?;
+    let host = host_mark(invitation.statement.link.principal);
+    let (answer, code) = answer(&runtime, invitation, host).await?;
+    print(&serde_json::json!({ "handover": answer, "code": code }))
+}
+
+/// Open `state` as a person's own device, which no daemon ever serves an agent from.
+pub(crate) async fn begin(state: &Path, broker: &RemoteBrokerProvision) -> Result<EndpointRuntime> {
     if state.join("endpoint.db").try_exists()? && !state.join(MARKER).try_exists()? {
         return Err(Error::refused(
             Outcome::PolicyDenied,
@@ -316,12 +324,9 @@ pub async fn join(state: &Path) -> Result<()> {
     std::fs::write(state.join(MARKER), b"")?;
     std::fs::write(
         state.join("remote-broker.rce"),
-        rtk_codec::to_vec(&invitation.statement.broker).map_err(domain)?,
+        rtk_codec::to_vec(broker).map_err(domain)?,
     )?;
-    let runtime = EndpointRuntime::open(state).await?;
-    let host = host_mark(invitation.statement.link.principal);
-    let (answer, code) = answer(&runtime, invitation, host).await?;
-    print(&serde_json::json!({ "handover": answer, "code": code }))
+    EndpointRuntime::open(state).await
 }
 
 /// The answer the second device in `state` gave, if it gave one.
@@ -764,7 +769,7 @@ pub async fn take_on(runtime: &EndpointRuntime, handover: &str) -> Result<()> {
     Ok(())
 }
 
-async fn second_device(state: &Path) -> Result<EndpointRuntime> {
+pub(crate) async fn second_device(state: &Path) -> Result<EndpointRuntime> {
     if !state.join(MARKER).try_exists()? {
         return Err(Error::refused(
             Outcome::NotAdmitted,

@@ -693,6 +693,7 @@ async fn a_new_device_recovers_with_the_recovery_code_once_in_an_objection_windo
                     &thief,
                 )
                 .unwrap(),
+                controllers: None,
                 certificate: Signed {
                     signature: code.sign(&stolen).unwrap(),
                     statement: stolen,

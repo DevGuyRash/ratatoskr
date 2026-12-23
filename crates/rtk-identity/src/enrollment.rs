@@ -439,6 +439,10 @@ pub struct RecoveryAdmission {
     pub device_signature: Signature,
     /// The new device's announcement of the recovery.
     pub announcement: Signed<crate::journal::RecoveryAnnouncement>,
+    /// The controllers it brings, where the device is the person's own and serves no agent
+    /// (§12.9). The announcement names them, so they cannot be left out on the way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controllers: Option<crate::controller_recovery::RecoveredControllers>,
 }
 
 impl RecoveryAdmission {
@@ -450,7 +454,11 @@ impl RecoveryAdmission {
         now: Timestamp,
     ) -> Result<crate::journal::IdentityRecord, IdentityError> {
         let certificate = &self.certificate.statement;
-        crate::journal::RecoveryAnnouncement::of_recovered(&self.announcement, certificate)?;
+        crate::journal::RecoveryAnnouncement::of_recovered(
+            &self.announcement,
+            certificate,
+            self.controllers.as_ref(),
+        )?;
         if certificate.issued_at > now {
             return Err(IdentityError::PolicyDenied);
         }
@@ -458,6 +466,7 @@ impl RecoveryAdmission {
             announcement: self.announcement.clone(),
             authority: None,
             certificate: Some(self.certificate.clone()),
+            controllers: self.controllers.clone(),
         })
     }
 }
