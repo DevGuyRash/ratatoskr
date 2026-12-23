@@ -24,6 +24,9 @@ use zeroize::Zeroizing;
 // that release a previously queued packet after network feedback or a timeout.
 const MEDIA_SEND_OFFSET: Duration = Duration::from_millis(2);
 
+/// How long one datagram may wait for the socket, and how long a failed receive pauses.
+const NETWORK_PAUSE: Duration = Duration::from_millis(20);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     Media,
@@ -299,7 +302,12 @@ pub async fn run(role: Role, mut control: rtk_ipc::AuthenticatedUnixStream) -> R
                 tokio::select! {
                     result = &mut incoming => break Zeroizing::new(result?),
                     received = receive_udp(&socket, &mut buffer) => {
-                        let (size, source) = received?;
+                        let Ok((size, source)) = received else {
+                            // The network failed, not the call: pause, so that a failure that
+                            // lasts does not spin, and listen again.
+                            tokio::time::sleep(NETWORK_PAUSE).await;
+                            continue;
+                        };
                         let current = now(&mut last);
                         let started = Instant::now();
                         let (next, result) = pool
@@ -420,12 +428,13 @@ async fn transmit(
         if socket.local_addr()? != packet.source {
             return Err(Error::PolicyDenied);
         }
-        tokio::time::timeout(
-            Duration::from_secs(1),
+        // A datagram the host cannot send is a lost datagram, as on any path: a network that
+        // comes and goes, or one participant's unreachable address, never ends the process.
+        let _ = tokio::time::timeout(
+            NETWORK_PAUSE,
             socket.send_to(&packet.contents, packet.destination),
         )
-        .await
-        .map_err(|_| Error::Transport)??;
+        .await;
     }
     Ok(())
 }

@@ -90,7 +90,7 @@ pub(super) async fn view(
 
 /// Offset cursors are presentation positions, never an authorization input. Reject malformed
 /// cursors instead of silently replaying page zero; callers bound the collection through the SDK.
-pub(super) fn page<T>(
+pub(crate) fn page<T>(
     items: Vec<T>,
     request: &rtk_api::dto::PageRequest,
 ) -> Result<rtk_api::dto::Page<T>> {

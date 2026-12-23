@@ -26,6 +26,8 @@ use str0m::{
 
 pub const MAX_SDP_BYTES: usize = 64 * 1024;
 const MAX_DATAGRAM_BYTES: usize = 2048;
+/// A forwarder silent for this long is gone, or out of reach: it misses several ICE checks.
+const FORWARDER_SILENCE: Duration = Duration::from_secs(10);
 
 /// DTLS/SRTP/SRTCP/STUN only. No decrypted media is returned by the forwarder.
 #[derive(Clone, Debug)]
@@ -177,6 +179,8 @@ pub struct Endpoint {
     next_frame: Option<Instant>,
     media_ticks: u64,
     last_now: Instant,
+    /// When the forwarder was last heard: it answers the endpoint's ICE checks every few seconds.
+    last_heard: Instant,
     encoder: Encoder,
     decoders: BTreeMap<DeviceId, (Decoder, Instant)>,
     decode_clock: Instant,
@@ -231,6 +235,7 @@ impl Endpoint {
             next_frame: None,
             media_ticks: 0,
             last_now: now,
+            last_heard: now,
             encoder: Encoder::new()?,
             decoders: BTreeMap::new(),
             decode_clock: now,
@@ -243,7 +248,11 @@ impl Endpoint {
         let out = endpoint.output(batch, now)?;
         Ok((endpoint, offer, out))
     }
+    /// Whether this endpoint has a connection to the forwarder and still hears it.
     pub fn is_connected(&self) -> bool {
+        self.established() && self.last_now.duration_since(self.last_heard) < FORWARDER_SILENCE
+    }
+    fn established(&self) -> bool {
         self.session.as_ref().is_some_and(|s| s.connected)
     }
     pub fn is_closed(&self) -> bool {
@@ -322,27 +331,6 @@ impl Endpoint {
         }
         result
     }
-    /// Bind an authenticated broker answer to this endpoint's call, epoch and SFU.
-    /// The broker/SDK verifies the enclosing session signature and correlation ID.
-    pub fn accept_signal_answer(
-        &mut self,
-        answer: &crate::signaling::Answer,
-        now: Instant,
-    ) -> Result<EndpointOutput, Error> {
-        let context = self.crypto.as_ref().ok_or(Error::Inactive)?.context();
-        crate::signaling::check_context(
-            answer.call,
-            answer.space,
-            answer.epoch,
-            context.call,
-            context.space,
-            context.epoch,
-        )?;
-        if answer.forwarder != self.forwarder {
-            return Err(Error::PolicyDenied);
-        }
-        self.accept_answer(answer.sdp.as_str(), now)
-    }
     pub fn receive(
         &mut self,
         now: Instant,
@@ -361,6 +349,7 @@ impl Endpoint {
                 .as_mut()
                 .ok_or(Error::Inactive)?
                 .input(Input::Receive(now, received))?;
+            self.last_heard = now;
             self.output(batch, now)
         })();
         if result.is_err() {
@@ -496,7 +485,7 @@ impl Endpoint {
         {
             return Err(Error::PolicyDenied);
         }
-        if self.is_connected() && self.next_frame.is_none() {
+        if self.established() && self.next_frame.is_none() {
             self.next_frame = Some(now);
         }
         let mut out = EndpointOutput {
@@ -616,35 +605,6 @@ impl Forwarder {
     }
     pub fn participant_count(&self) -> usize {
         self.legs.len()
-    }
-    /// The device and Call come from the broker's authenticated, committed admission,
-    /// never from the wire body. This adapter does not dial or serve signaling.
-    pub fn join_signal(
-        &mut self,
-        call: &Call,
-        device: DeviceId,
-        offer: &crate::signaling::Offer,
-        now: Instant,
-    ) -> Result<(crate::signaling::Answer, ForwarderOutput), Error> {
-        offer.profile(call)?;
-        let (sdp, out) = self.join(call, device, offer.sdp.as_str(), now)?;
-        let sdp = match crate::signaling::Sdp::new(sdp) {
-            Ok(sdp) => sdp,
-            Err(error) => {
-                self.legs.remove(&device);
-                return Err(error);
-            }
-        };
-        Ok((
-            crate::signaling::Answer {
-                call: call.id(),
-                space: call.space(),
-                epoch: call.epoch(),
-                forwarder: self.local,
-                sdp,
-            },
-            out,
-        ))
     }
     pub fn deadline(&self) -> Option<Instant> {
         self.legs.values().map(|l| l.session.timeout).min()

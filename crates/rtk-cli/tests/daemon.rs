@@ -272,7 +272,7 @@ async fn bridged_dm_uses_the_source_lock_without_a_separate_target() {
         .await
         .unwrap();
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(value["schema"], "cli.json.dm/5");
+    assert_eq!(value["schema"], "cli.json.dm/6");
     assert_eq!(value["reply"]["outcome"], "not-admitted");
     daemon.stop();
 }

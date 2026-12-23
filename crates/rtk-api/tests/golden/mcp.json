@@ -23173,8 +23173,87 @@
     }
   },
   {
+    "name": "call_list",
+    "description": "List the calls running in the caller's spaces, each with the announcement the other call operations take; media assurance is unproven until reviewed.",
+    "inputSchema": {
+      "$defs": {
+        "PageRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "cursor": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "limit": {
+              "format": "uint32",
+              "maximum": 256,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "space": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SpaceId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "limit"
+          ],
+          "type": "object"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.call.list/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "cursor": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "format": "uint32",
+          "maximum": 256,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "space": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SpaceId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "limit"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
     "name": "call_start",
-    "description": "Start an MLS-keyed call with the selected speaking policy; media assurance is unproven until reviewed.",
+    "description": "Start an MLS-keyed call with the selected speaking policy, optionally waking whom it is for; media assurance is unproven until reviewed.",
     "inputSchema": {
       "$defs": {
         "CallStartRequest": {
@@ -23189,6 +23268,19 @@
             },
             "thread": {
               "$ref": "#/$defs/ThreadId"
+            },
+            "wake": {
+              "$ref": "#/$defs/WakeLevel",
+              "default": "none",
+              "description": "The wake the announcement asks for (§11.1); the caller's wake rights and each recipient's\nown policy decide what is granted."
+            },
+            "wake_targets": {
+              "default": [],
+              "description": "Whom to wake; empty asks for everyone else in the space.",
+              "items": {
+                "$ref": "#/$defs/PrincipalId"
+              },
+              "type": "array"
             }
           },
           "required": [
@@ -23198,6 +23290,10 @@
           ],
           "type": "object"
         },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
         "SpaceId": {
           "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
@@ -23205,9 +23301,18 @@
         "ThreadId": {
           "pattern": "^thread:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
+        },
+        "WakeLevel": {
+          "enum": [
+            "none",
+            "normal",
+            "urgent",
+            "interrupt"
+          ],
+          "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.start/5:request",
+      "$id": "urn:ratatoskr:cli.json.call.start/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Start a call in a space; production availability is governed by call.sframe.",
@@ -23220,6 +23325,19 @@
         },
         "thread": {
           "$ref": "#/$defs/ThreadId"
+        },
+        "wake": {
+          "$ref": "#/$defs/WakeLevel",
+          "default": "none",
+          "description": "The wake the announcement asks for (§11.1); the caller's wake rights and each recipient's\nown policy decide what is granted."
+        },
+        "wake_targets": {
+          "default": [],
+          "description": "Whom to wake; empty asks for everyone else in the space.",
+          "items": {
+            "$ref": "#/$defs/PrincipalId"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -23285,7 +23403,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.join/5:request",
+      "$id": "urn:ratatoskr:cli.json.call.join/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
@@ -23305,7 +23423,7 @@
   },
   {
     "name": "call_leave",
-    "description": "Leave the announced call and stop receiving media; media assurance is unproven until reviewed.",
+    "description": "Leave the announced call: this device's media stops at once, and the others are told as soon as they can be; media assurance is unproven until reviewed.",
     "inputSchema": {
       "$defs": {
         "CallRequest": {
@@ -23355,7 +23473,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.leave/5:request",
+      "$id": "urn:ratatoskr:cli.json.call.leave/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
@@ -23375,7 +23493,7 @@
   },
   {
     "name": "call_end",
-    "description": "End the announced call for its participants under call policy; media assurance is unproven until reviewed.",
+    "description": "End the announced call for everyone: its starter and a space administrator may, and any participant or call starter once the call's own starter no longer answers; media assurance is unproven until reviewed.",
     "inputSchema": {
       "$defs": {
         "CallRequest": {
@@ -23425,7 +23543,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.end/5:request",
+      "$id": "urn:ratatoskr:cli.json.call.end/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
@@ -23445,7 +23563,7 @@
   },
   {
     "name": "call_mute",
-    "description": "Change the named participant mute state under moderation policy; media assurance is unproven until reviewed.",
+    "description": "Mute or unmute a participant under moderation policy; muting this device silences it at once; media assurance is unproven until reviewed.",
     "inputSchema": {
       "$defs": {
         "CallControlRequest": {
@@ -23507,7 +23625,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.mute/5:request",
+      "$id": "urn:ratatoskr:cli.json.call.mute/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Authorized participant moderation; no caller-provided authority proof booleans.",
@@ -23649,7 +23767,7 @@
   },
   {
     "name": "call_media_status",
-    "description": "Read call membership, this endpoint's media connection, the recorders and the participant cap; media assurance is unproven until reviewed.",
+    "description": "Read a call, this endpoint's media connection, whether its voice is sent, and the participant cap; media assurance is unproven until reviewed.",
     "inputSchema": {
       "$defs": {
         "CallRequest": {
@@ -23719,7 +23837,7 @@
   },
   {
     "name": "call_audio_write",
-    "description": "Queue one 20 ms PCM16 capture frame for this endpoint's media process; a full queue is overloaded.",
+    "description": "Queue one 20 ms PCM16 capture frame for this endpoint's media process and learn whether it is sent, muted or held; a full queue is overloaded.",
     "inputSchema": {
       "$defs": {
         "CallAudioInput": {

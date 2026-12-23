@@ -522,15 +522,26 @@ impl EndpointRuntime {
             )
         })
     }
-    /// The call driver, started on the first call operation with the deployment's call
-    /// provisioning. It runs until [`stop_monitoring`](Self::stop_monitoring).
+    /// The call driver, started with the daemon ([`resume_calls`]) or by the first call operation,
+    /// with the deployment's call provisioning. It runs until
+    /// [`stop_monitoring`](Self::stop_monitoring), or until the last handle of this endpoint goes,
+    /// which stops its processes without a word to anybody.
+    ///
+    /// [`resume_calls`]: crate::ops::DispatchContext::resume_calls
     #[cfg(feature = "calls")]
     pub async fn calls(
         &self,
         config: crate::config::CallConfig,
     ) -> Result<&crate::calls::CallDriver> {
         self.calls
-            .get_or_try_init(|| async { crate::calls::CallDriver::start(self.clone(), config) })
+            .get_or_try_init(|| async {
+                // The driver lives in this endpoint's cell: its own handle must not hold the cell.
+                let runtime = Self {
+                    calls: Default::default(),
+                    ..self.clone()
+                };
+                crate::calls::CallDriver::start(runtime, config)
+            })
             .await
     }
     #[cfg(feature = "calls")]

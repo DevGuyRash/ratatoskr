@@ -3,7 +3,7 @@
 use super::{CallSession, MODE, STATE, SpeakingPolicy, save, speaking_policy};
 use crate::{Result, endpoint::Ctx};
 use rtk_calls::machine::Call;
-use rtk_types::{DeviceId, MessageRef, Outcome, SpaceId, ThreadId};
+use rtk_types::{DeviceId, MessageRef, Outcome, SpaceId, ThreadId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -25,6 +25,7 @@ struct Standing {
     thread: ThreadId,
     muted: BTreeSet<DeviceId>,
     recordings: BTreeMap<DeviceId, rtk_proto::LedgerId>,
+    checked: Option<Timestamp>,
 }
 
 /// The canonical encoding of the call state this device holds in `space`, where calls exist.
@@ -43,6 +44,7 @@ pub(crate) fn capture(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<Vec<u8>>> 
             thread: s.thread,
             muted: s.muted,
             recordings: s.recordings,
+            checked: s.checked,
         });
     let snapshot = Snapshot {
         call,
@@ -96,6 +98,7 @@ pub(crate) fn install(
                 answers: BTreeMap::new(),
                 muted: standing.muted,
                 recordings: standing.recordings,
+                checked: standing.checked,
             },
         )?;
     }
