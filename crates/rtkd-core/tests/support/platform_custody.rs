@@ -56,6 +56,14 @@ pub struct Custody {
 impl Custody {
     /// A custodian that may reach exactly `origins`, all on this host, under `ca`.
     pub async fn start(ca: &rtk_testkit::TestCa, origins: &[String]) -> Self {
+        Self::claiming(CustodianClass::Sc2, ca, origins).await
+    }
+    /// The same, declaring `class`.
+    pub async fn claiming(
+        class: CustodianClass,
+        ca: &rtk_testkit::TestCa,
+        origins: &[String],
+    ) -> Self {
         let dir = rtk_testkit::private_tempdir().unwrap();
         let clock: Arc<dyn rtk_env::Clock> = Arc::new(rtk_env::SystemClock);
         let mut policy = rtk_net::NetworkPolicy::default();
@@ -90,7 +98,7 @@ impl Custody {
             conformance: ConformanceInput {
                 issued_at: clock.now(),
                 facts: Conformance {
-                    claimed: CustodianClass::Sc2,
+                    claimed: class,
                     signed_build_statement: true,
                     kt_digest_bound: true,
                     every_construction_listed: true,
@@ -145,6 +153,53 @@ impl Custody {
             task,
             _dir: dir,
         }
+    }
+    /// The custodian as a daemon on another machine reaches it (PRD §17.5, SC-1).
+    #[allow(dead_code)]
+    pub async fn remote(&self, files: &Path) -> rtkd_core::custody::CustodianPeer {
+        use rtk_net::tls::{SpkiPin, TlsIdentity, TrustRoots};
+        let ca = rtk_testkit::TestCa::new();
+        let (server, client) = (ca.issue_localhost(), ca.issue_client("rtkd.test"));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // It serves until the test's runtime ends.
+        tokio::spawn(rtk_custodian::remote::serve_remote(
+            self.custodian.clone(),
+            listener,
+            TlsIdentity::from_pkcs8(
+                server.chain(),
+                Zeroizing::new(server.key_der().secret_der().to_vec()),
+            )
+            .unwrap(),
+            TrustRoots::Private(vec![ca.cert_der()]),
+            vec![SpkiPin::from_certificate(&client.chain()[0]).unwrap()],
+            std::future::pending::<()>(),
+        ));
+        let file = |name: &str, bytes: &[u8]| {
+            let path = files.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let hex = |bytes: &[u8]| data_encoding::HEXLOWER.encode(bytes);
+        let identity = self.custodian.identity();
+        let config = rtkd_core::config::RemoteCustodian {
+            endpoint: format!("https://127.0.0.1:{port}"),
+            addresses: vec!["127.0.0.1".parse().unwrap()],
+            ca: file("custodian-ca.der", ca.cert_der().as_ref()),
+            spki: vec![
+                hex(&SpkiPin::from_certificate(&server.chain()[0]).unwrap().0),
+                "17".repeat(32),
+            ],
+            custodian_key: hex(&identity.custodian_key.to_bytes()),
+            statement_key: hex(&identity.statement_key.to_bytes()),
+            client_certificate: file("custodian-client.der", client.chain()[0].as_ref()),
+            client_key: file("custodian-client.key", client.key_der().secret_der()),
+        };
+        rtkd_core::custody::CustodianPeer::Remote(Arc::new(
+            rtkd_core::custody::RemoteCustodian::connect(&config)
+                .await
+                .unwrap(),
+        ))
     }
     /// What the bridge process holds of it: an authenticated socket.
     pub fn gate(&self) -> SocketGate {

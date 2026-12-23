@@ -83,6 +83,23 @@ where
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
+/// What the member's listener decides of `callback`. It answers `503` to an event it has not
+/// decided within its three seconds, which a busy machine can spend at the custodian, and expects
+/// the same event again.
+async fn decided(
+    callback: &rtk_testkit::provider::Callback,
+    ca: &rtk_testkit::TestCa,
+    url: &str,
+) -> u16 {
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    loop {
+        let status = callback.deliver(ca, url).await;
+        if status != 503 || tokio::time::Instant::now() >= deadline {
+            return status;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
 #[track_caller]
 fn completed<T: std::fmt::Debug>(reply: Reply<T>) -> T {
     match reply {
@@ -681,18 +698,19 @@ async fn ping() {
         r.sink.deliveries().is_empty(),
         "an unproven origin is sent nothing"
     );
+    // What was said meanwhile is told once the origin is proven. The first attempt fails; the
+    // retry is the same event under a fresh timestamp.
+    r.sink.queue_reply(Answer::Fail(500));
     let view = r.prove(&view).await;
     assert_eq!(view.state, WebhookState::Verified);
-
-    // The first attempt fails; the retry is the same event under a fresh timestamp.
-    r.sink.queue_reply(Answer::Fail(500));
-    r.says("the launch code is swordfish", |_| {}).await;
     let seen = r.sink.wait_for(2, PATIENCE).await;
     assert_eq!(
         header(&seen[0], "webhook-id"),
         header(&seen[1], "webhook-id")
     );
     assert_eq!(seen[0].body, seen[1].body);
+    r.says("the launch code is swordfish", |_| {}).await;
+    let seen = r.sink.wait_for(3, PATIENCE).await;
     for delivery in &seen {
         assert_eq!(signed_by(delivery, &view.signing_keys), 1);
         let body = json(delivery);
@@ -835,6 +853,154 @@ async fn shared_ping() {
         assert!(!holds(r.base.world.dir.path(), text.as_bytes()));
         assert!(!holds(r.base.world.dir.path(), secret));
     }
+    r.close().await;
+}
+
+/// AT-15, AT-19 and AT-37 (PRD §7.11, §10.3): `secret.use` through the operation dispatch the
+/// local API serves, with a custodian reached as one on another machine. An operation without
+/// an external effect answers its projection. One with an effect is journaled under the caller's
+/// request first: the same call again reads its outcome and the sink sees nothing new, and another
+/// call may not take its request. What the policy or the adapter does not allow is refused before
+/// anything is sent, and the value is in nothing the endpoint keeps.
+#[test]
+fn a_caller_uses_a_bound_secret_through_the_local_api() {
+    world::on_large_stack(local_use);
+}
+async fn local_use() {
+    let _serial = SERIAL.lock().await;
+    let r = Running::start("", None).await;
+    r.grant(&["secret:use"]).await;
+    let origin = r.url.strip_suffix("/hook").unwrap().to_owned();
+    let custody = Custody::claiming(
+        rtk_types::CustodianClass::Sc1,
+        &r.base.world.ca,
+        std::slice::from_ref(&origin),
+    )
+    .await;
+    let raw = random();
+    let handle = custody
+        .secret(
+            &r.alice.context.state_dir,
+            &r.base.alice,
+            r.base.space,
+            rtk_types::SecretKind::MacKey,
+            shared_secret(&raw).as_bytes(),
+            vec![deliveries(&origin, "/hook"), verdicts(&origin)],
+        )
+        .await;
+    let mut context = (*r.alice.context).clone();
+    context.custodian = Some(custody.remote(&context.state_dir).await);
+    let context = Arc::new(context);
+    let call = async |id: u8, use_name: &str, parameters: serde_json::Value, body: &[u8]| {
+        let request = rtk_api::Request::SecretUse(rtk_api::dto::SecretUseRequest {
+            space: r.base.space,
+            request: rtk_types::RequestId::from_bytes([id; 16]),
+            handle,
+            use_name: use_name.into(),
+            args: serde_json::json!({
+                "parameters": parameters,
+                "content_base64": data_encoding::BASE64.encode(body),
+            }),
+            deadline: r
+                .base
+                .alice
+                .endpoint
+                .now()
+                .saturating_add(DurationMs::from_mins(5)),
+        });
+        let answer =
+            rtkd_core::ops::dispatch(rtk_api::OperationId::SecretUse, request, context.clone())
+                .await
+                .unwrap();
+        serde_json::from_value::<rtk_api::dto::Response<rtk_api::dto::SecretUseResult>>(answer)
+            .unwrap()
+            .reply
+    };
+
+    // No external effect: the verdict on a signature made here, with the same secret.
+    let body = br#"{"built":true}"#;
+    let now = r.base.alice.endpoint.now().as_millis() / 1000;
+    let signature = |id: &str| {
+        let signed = [format!("{id}.{now}.").as_bytes(), body].concat();
+        format!(
+            "v1,{}",
+            data_encoding::BASE64.encode(&rtk_crypto::hmac_sha256(&raw, &signed))
+        )
+    };
+    for (id, valid) in [("event-1", true), ("event-2", false)] {
+        let answer = call(
+            1,
+            "bound:webhook-verify:verify",
+            serde_json::json!({
+                "msg_id": id, "timestamp": now, "signature": signature("event-1"),
+            }),
+            body,
+        )
+        .await;
+        let Reply::Completed { result } = answer else {
+            panic!("{answer:?}")
+        };
+        assert_eq!(result.output["valid"], valid, "{:?}", result.output);
+        assert_eq!(result.attempt, None);
+        assert!(!result.reveal_equivalent);
+    }
+
+    // An external effect, once, whoever asks again.
+    let deliver = async |id: u8, body: &[u8]| {
+        call(
+            id,
+            "bound:webhook-v1:deliver_event",
+            serde_json::json!({"path": "/hook", "msg_id": "event-3", "repeat": false}),
+            body,
+        )
+        .await
+    };
+    let Reply::Completed { result: first } = deliver(2, body).await else {
+        panic!("the first delivery")
+    };
+    assert!(first.attempt.is_some());
+    let delivered = r.sink.wait_for(1, PATIENCE).await.remove(0);
+    assert_eq!(delivered.body.as_ref(), body);
+    assert_eq!(header(&delivered, "webhook-id"), "event-3");
+    let Reply::Completed { result: again } = deliver(2, body).await else {
+        panic!("the same call again")
+    };
+    assert_eq!(again.output, first.output);
+    assert_eq!(
+        outcome(deliver(2, br#"{"built":false}"#).await),
+        Outcome::CasConflict,
+        "another call under the same request"
+    );
+
+    // Refused before anything is sent.
+    let outside = Outcome::SecretUseDenied {
+        reason: Some(rtk_types::SecretUseDeniedReason::OutsideAdapter),
+    };
+    for (use_name, parameters) in [
+        ("bound:webhook-v1:deliver", serde_json::json!({})),
+        (
+            "bound:webhook-v1:deliver_event",
+            serde_json::json!({"path": "/hook", "msg_id": "e", "repeat": false, "content_sha256": ""}),
+        ),
+    ] {
+        assert_eq!(outcome(call(3, use_name, parameters, body).await), outside);
+    }
+    assert!(matches!(
+        outcome(
+            call(
+                4,
+                "bound:webhook-v1:deliver_event",
+                serde_json::json!({"path": "/elsewhere", "msg_id": "e", "repeat": false}),
+                body,
+            )
+            .await
+        ),
+        Outcome::SecretUseDenied { .. }
+    ));
+    tokio::time::sleep(ROUND).await;
+    assert_eq!(r.sink.deliveries().len(), 1, "one delivery in all");
+    assert!(!holds(&context.state_dir, shared_secret(&raw).as_bytes()));
+    drop(context);
     r.close().await;
 }
 
@@ -1564,10 +1730,10 @@ async fn ingest() {
     );
     let github_url = view.callback_url.clone().unwrap();
     let comment = github.comment("created", known::ISSUE, 9, 42, "please look");
-    assert_eq!(comment.deliver(&ca, &github_url).await, 200);
+    assert_eq!(decided(&comment, &ca, &github_url).await, 200);
     let mut forged = comment.clone();
     forged.body.push(b' ');
-    assert_eq!(forged.deliver(&ca, &github_url).await, 401);
+    assert_eq!(decided(&forged, &ca, &github_url).await, 401);
     awaited("the comment", || async {
         external()
             .await
@@ -1617,14 +1783,14 @@ async fn ingest() {
     let standard_url = standard.callback_url.clone().unwrap();
     let alarm = standard_event(&raw, "evt-1", now(), "the freezer is warm");
     for _ in 0..2 {
-        assert_eq!(alarm.deliver(&ca, &standard_url).await, 200);
+        assert_eq!(decided(&alarm, &ca, &standard_url).await, 200);
     }
     let mut forged = alarm.clone();
     forged.body.push(b' ');
     let stranger = standard_event(&random(), "evt-2", now(), "not from them");
     let stale = standard_event(&raw, "evt-3", now() - 3600, "from an hour ago");
     for refused in [forged, stranger, stale] {
-        assert_eq!(refused.deliver(&ca, &standard_url).await, 401);
+        assert_eq!(decided(&refused, &ca, &standard_url).await, 401);
     }
     awaited("the alarm", || async {
         external().await.iter().any(|body| {
