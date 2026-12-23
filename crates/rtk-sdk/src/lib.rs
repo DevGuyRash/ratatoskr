@@ -85,7 +85,7 @@ mod acceptance;
 mod acknowledgment;
 mod activation;
 pub use activation::{
-    ActivationEnd, ActivationRun, FollowedRegister, OpenRequest, Unread, UnreadPage,
+    ActivationEnd, ActivationRun, FollowedRegister, OpenRequest, Unread, UnreadPage, WokenMessage,
 };
 mod admission_key;
 pub use acceptance::{AcceptanceView, EvidenceCitation};
@@ -182,7 +182,7 @@ mod join;
 mod join_flow;
 mod join_packages;
 mod space_archive;
-pub use contact::{IntroductionKey, IntroductionStatus, SentIntroduction};
+pub use contact::{IntroductionKey, IntroductionStatus, SentIntroduction, Withdrawn};
 mod join_link;
 pub use introduction::Introduction;
 pub use space_archive::{ArchivedMessage, SpaceArchive};
@@ -259,6 +259,7 @@ pub mod space_management;
 mod store;
 mod trust;
 mod verification;
+mod who;
 mod withdrawal;
 pub use broker_consent::BrokerConsentDisclosure;
 mod wss;
@@ -325,7 +326,7 @@ pub use governance::{
 pub use handoff::{
     IngestAttachments, IngestEvent, IngestRoute, SecretDeliveryConstraints, VerifiedSecret,
 };
-pub use identity_card::{IdentityCard, StoredIntroductions};
+pub use identity_card::{HoldReason, IdentityCard, StoredIntroductions};
 pub use identity_confirm::IdentityOutcome;
 pub use identity_journal::{IdentityNotice, proposal_id};
 pub use identity_link::{DeviceSetNotice, LinkProposal};
@@ -380,4 +381,5 @@ pub use space::{
 };
 pub use trust::OrgRootStatement;
 pub use verification::VerifiedWithin;
+pub use who::{Name, Who};
 pub use wss::{EXPORTER_LABEL, WssConnector, WssTransport};

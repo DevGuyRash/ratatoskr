@@ -54,7 +54,7 @@ impl World {
     }
 
     /// Move both into a team space that Bob makes and Alice joins, or the other way round.
-    async fn into_team(&mut self, bob_creates: bool) {
+    async fn move_into_team(&mut self, bob_creates: bool) {
         let (creator, client, other) = if bob_creates {
             (&self.bob, &self.b, &self.alice)
         } else {
@@ -191,13 +191,16 @@ async fn each_kind_is_shown_with_its_typed_content() {
         })
     );
 
-    let view = w
-        .shown(Payload::Interrupt(InterruptPayload {
-            request: Some(request),
-            reason: "stop at a safe point".into(),
-            deadline: later,
-        }))
-        .await;
+    let mut interrupt = w.compose(Payload::Interrupt(InterruptPayload {
+        request: Some(request),
+        reason: "stop at a safe point".into(),
+        deadline: later,
+    }));
+    interrupt.audience = rtk_proto::Audience::Principals([w.bob.principal].into());
+    interrupt.wake = rtk_types::WakeLevel::Interrupt;
+    interrupt.wake_targets.insert(w.bob.principal);
+    let interrupt = w.send(interrupt).await;
+    let view = w.bob.endpoint.message_view(interrupt).await.unwrap();
     assert_eq!(
         view.content,
         Some(MessageContent::Interrupt {
@@ -508,7 +511,7 @@ async fn a_device_key_rotation_is_shown_only_when_the_device_set_holds_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_alarm_is_shown_by_what_it_did_and_not_by_rights_that_changed_since() {
     let mut w = World::new(9501, PrincipalKind::Human).await;
-    w.into_team(true).await;
+    w.move_into_team(true).await;
     let mut rights = w
         .bob
         .endpoint
@@ -777,7 +780,26 @@ async fn an_edit_or_a_cancellation_of_someone_elses_message_names_nothing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_message_with_counted_views_is_not_forked_by_its_reader() {
     let mut w = World::new(9481, PrincipalKind::Human).await;
-    w.into_team(false).await;
+    w.move_into_team(false).await;
+    let mut rights = w
+        .alice
+        .endpoint
+        .authority_view(w.space, w.alice.principal)
+        .await
+        .unwrap()
+        .rights;
+    rights.extend(["project", "declassify"].map(|right| rtk_policy::Right::new(right).unwrap()));
+    let rules = rtk_sdk::AuthorityRules {
+        rights: Some(rights),
+        ..Default::default()
+    };
+    let id = w
+        .alice
+        .endpoint
+        .publish_authority(w.space, w.alice.principal, rules)
+        .await
+        .unwrap();
+    w.a.wait_accepted(id, WAIT).await.unwrap();
     let id = w
         .bob
         .endpoint

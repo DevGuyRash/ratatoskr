@@ -336,7 +336,7 @@ async fn bounced_and_answered(
     let seen = eventually(async || signals(owner).await.pop()).await;
     assert_eq!(
         signals(member).await,
-        [seen.clone()],
+        std::slice::from_ref(&seen),
         "both read one signal"
     );
     assert_eq!(seen.subject, owner_id);

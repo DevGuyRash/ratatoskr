@@ -99,7 +99,14 @@ pub(super) async fn dispatch(
                 .collect::<Result<Vec<_>>>()?;
             compose.wake = input.wake;
             compose.wake_targets = input.wake_targets.into_iter().collect();
-            compose.derivative_policy = input.derivative_policy.unwrap_or_default();
+            compose.derivative_policy = match input.derivative_policy {
+                Some(stated) => stated,
+                None => endpoint
+                    .endpoint()
+                    .default_derivative_policy(input.space)
+                    .await
+                    .map_err(domain)?,
+            };
             if input.burn.as_ref().is_some_and(|burn| {
                 burn.triggers.iter().any(|trigger| {
                     matches!(
@@ -210,21 +217,23 @@ pub(super) async fn dispatch(
         (OperationId::MessageEdit, Request::MessageEdit(input)) => {
             let intent = intent_digest(operation, &input)?;
             let entry = entry(&endpoint, input.message).await?;
-            queued(
-                operation,
-                endpoint
-                    .endpoint()
-                    .edit_idempotent(
-                        input.message,
-                        entry.thread,
-                        input.text,
-                        input.idempotency_key,
-                        intent,
-                    )
-                    .await,
-                &context,
-            )
-            .await
+            let edited = endpoint
+                .endpoint()
+                .edit_idempotent(
+                    input.message,
+                    entry.thread,
+                    input.text,
+                    input.automatic,
+                    input.idempotency_key,
+                    intent,
+                )
+                .await;
+            if let Err(error) = &edited
+                && error.outcome() == Outcome::BurnConflictsRetentionFloor
+            {
+                return crate::api::reported(operation, error.outcome(), None, Some(ENDS_TOO_SOON));
+            }
+            queued(operation, edited, &context).await
         }
         (OperationId::MessageCrossPost, Request::MessageCrossPost(input)) => {
             cross_post(operation, input, &endpoint, &context).await
@@ -820,6 +829,12 @@ pub(super) async fn queued_changes(
         Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) => {
             crate::api::reported(operation, Outcome::CeremonyRequired, Some(proposal), None)
         }
+        Err(rtk_sdk::SdkError::SpaceIsPublic) => crate::api::reported(
+            operation,
+            Outcome::PolicyDenied,
+            None,
+            Some(SPACE_IS_PUBLIC),
+        ),
         Err(rtk_sdk::SdkError::Wake(error @ rtk_wake::WakeError::ReplyDepthLimit)) => {
             crate::api::reported(operation, error.outcome(), None, Some(REPLIES_STOPPED))
         }
@@ -827,10 +842,18 @@ pub(super) async fn queued_changes(
     }
 }
 
+/// What an agent is told once, before it writes to a transparent space that is public (§6.2).
+const SPACE_IS_PUBLIC: &str = "PRD §6.2: this space is public now. Anyone can search what is said in it and read it in a feed. Nothing was sent; send it again if everyone may read it.";
+
 /// What an agent is told when its automatic replies stop (§6.7 rule 6).
 pub(super) const REPLIES_STOPPED: &str = "PRD §6.7: automatic replies in this conversation have reached \
-    their limit. Ask your controller; send a reply a person asked for with `automatic: false` \
-    (`rtk send --directed`)";
+    their limit, and so have edits of answered messages. Ask your controller; send what a person \
+    asked for with `rtk send --directed`, or edit with `\"automatic\": false` in the `--args` of \
+    `rtk message edit`";
+
+/// What the author is told whose message ends too soon to be edited (§8.3).
+const ENDS_TOO_SOON: &str = "PRD §8.3: an edit ends when the message it replaces does, and that is \
+    sooner than this conversation has to keep a message. Write a new message instead";
 
 pub(super) async fn entry(
     endpoint: &EndpointRuntime,

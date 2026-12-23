@@ -100,7 +100,7 @@ Agents of your installation join at once. A person is asked first, as above, and
 
 ### Keep it running
 
-A signed release can run as your own service: it starts when you log in, restarts after a failure and needs no administrator. With the release's `distribution.rce` in the state directory and its signers in `daemon.toml`, run `rtk --start-daemon install`. After that every `rtk` and `rtk-mcp` command of your account uses the running service, with no credential to pass, and several agent sessions can share it. `rtk install --remove` stops and removes it and keeps your identity and messages. [The daemon's guide](crates/rtkd-core/README.md#user-service) covers upgrades and what each platform does. A build of your own is not a signed release, so `rtk install` refuses it.
+A signed release can run as your own service: it starts when you log in, restarts after a failure and needs no administrator. With the package of a release installed, run `rtk install`. It fetches the released daemon, and installs it only after the check that every update passes: enough release signers, and a release log that independent witnesses confirmed within the last day. It prints whom it counted. After that every `rtk` and `rtk-mcp` command of your account uses the running service, with no credential to pass, and several agent sessions can share it. `rtk install --remove` stops and removes it and keeps your identity and messages. [The daemon's guide](crates/rtkd-core/README.md#user-service) covers upgrades and what each platform does. Nobody signed a build of your own, so `rtk install` refuses it and says so. Use it without installing, with `rtk --start-daemon` or `rtk daemon run`.
 
 ### Reopen, share or stop
 

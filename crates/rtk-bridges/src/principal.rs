@@ -516,6 +516,10 @@ pub async fn serve_pairs(
                 }
                 match endpoint.accepted_join_offer(pair).await.map_err(mapped)? {
                     Some(offer) => {
+                        endpoint
+                            .keep_bridged_pair(pair, registration, space, bridge)
+                            .await
+                            .map_err(mapped)?;
                         send_pair_offer(endpoint, client, space, registration, pair, offer).await?;
                         report.offered.push(registration);
                         Considered::Offered
@@ -524,31 +528,39 @@ pub async fn serve_pairs(
                 }
             }
             Some(_) => continue,
-            None => match answer_pair(endpoint, client, space, registration, invitation).await {
-                Ok(PairAnswer::Offered(_)) => {
-                    report.offered.push(registration);
-                    Considered::Offered
+            None => {
+                // If a standing rule about contact takes it, nobody is told where their words go, and
+                // they cross only if the manifest opts in to this bridge.
+                endpoint
+                    .keep_bridged_pair(pair, registration, space, bridge)
+                    .await
+                    .map_err(mapped)?;
+                match answer_pair(endpoint, client, space, registration, invitation).await {
+                    Ok(PairAnswer::Offered(_)) => {
+                        report.offered.push(registration);
+                        Considered::Offered
+                    }
+                    Ok(PairAnswer::Held) => {
+                        report.held.push(registration);
+                        Considered::Held
+                    }
+                    Err(Error(Outcome::DeclinedByRecipientPolicy)) => {
+                        send(
+                            endpoint,
+                            client,
+                            space,
+                            &Dialogue::PairDeclined {
+                                registration,
+                                space: pair,
+                            },
+                        )
+                        .await?;
+                        report.declined.push(registration);
+                        Considered::Closed
+                    }
+                    Err(error) => return Err(error),
                 }
-                Ok(PairAnswer::Held) => {
-                    report.held.push(registration);
-                    Considered::Held
-                }
-                Err(Error(Outcome::DeclinedByRecipientPolicy)) => {
-                    send(
-                        endpoint,
-                        client,
-                        space,
-                        &Dialogue::PairDeclined {
-                            registration,
-                            space: pair,
-                        },
-                    )
-                    .await?;
-                    report.declined.push(registration);
-                    Considered::Closed
-                }
-                Err(error) => return Err(error),
-            },
+            }
         };
         store.put(seen, now).await?;
     }

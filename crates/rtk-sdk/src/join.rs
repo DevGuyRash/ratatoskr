@@ -135,6 +135,8 @@ pub struct JoinRequestInfo {
     pub request: RequestId,
     pub space: SpaceId,
     pub requester: PrincipalId,
+    /// Who that is, for the person who decides.
+    pub who: crate::Who,
     /// The org that vouches for the requester.
     pub org: rtk_types::OrgId,
     pub device: DeviceId,
@@ -150,7 +152,8 @@ pub struct JoinRequestInfo {
     /// Somebody approved it, and nobody came in by it yet. A decline takes that back until
     /// the requester's answer is being carried out.
     pub approved: bool,
-    /// Whose device approved it, this one or another: only that device takes it back.
+    /// Whose device approved it, this one or another. That device takes it back at once; its owner's
+    /// other devices and a holder of `space:admin` do so through the space.
     pub approved_by: Option<(PrincipalId, DeviceId)>,
 }
 fn info(ctx: &Ctx<'_>, pending: PendingJoinRequest) -> Result<JoinRequestInfo> {
@@ -171,6 +174,7 @@ fn info(ctx: &Ctx<'_>, pending: PendingJoinRequest) -> Result<JoinRequestInfo> {
         None => Default::default(),
     };
     Ok(JoinRequestInfo {
+        who: crate::Who::of(ctx, pending.requester)?,
         org: credential.org,
         kind: credential.kind,
         key_custody: device.certificate.statement.key_custody.clone(),
@@ -648,17 +652,16 @@ fn verify_card(ctx: &Ctx<'_>, card: &Signed<rtk_proto::Card>, listed: bool) -> R
     let devices = owner.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
     let signed = owner.chain.iter().any(|entry| {
         let certificate = &entry.certificate.statement;
-        certificate.issued_at <= value.issued_at
-            && devices.device(certificate.device).is_some_and(|device| {
-                // A rotation leaves what the device signed before it in force (§4.5).
-                device.is_active()
-                    && [
-                        &certificate.device_key,
-                        &device.current_certificate().device_key,
-                    ]
-                    .into_iter()
-                    .any(|key| card.verify(key).is_ok())
-            })
+        devices.device(certificate.device).is_some_and(|device| {
+            // A rotation leaves what the device signed before it in force (§4.5).
+            device.is_active()
+                && [
+                    &certificate.device_key,
+                    &device.current_certificate().device_key,
+                ]
+                .into_iter()
+                .any(|key| card.verify(key).is_ok())
+        })
     });
     card_is_genuine(ctx, card, listed, signed)
 }

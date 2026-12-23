@@ -77,6 +77,10 @@ pub struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a process parses one command from its command line"
+)]
 pub enum Command {
     /// Create your identity on this machine, or add an agent with `--agent NAME`. Repeating it is
     /// safe.
@@ -577,6 +581,17 @@ pub struct RecoveryArgs {
     /// Release the code, sealed, to the client that signed this confirmation.
     #[arg(long, value_name = "CONFIRMATION")]
     pub recovery_code: Option<String>,
+    /// When your own device is lost: print the text for `rtkd recovery use --state-dir DIR` on the
+    /// device that takes its place and will decide for you.
+    #[arg(long)]
+    pub recover_device: bool,
+    /// Remove this device with your recovery code, also the one that decides for you or that objected
+    /// to a recovery: print the text for `rtkd recovery settle`.
+    #[arg(long, value_name = "DEVICE")]
+    pub remove_with_code: Option<rtk_types::DeviceId>,
+    /// Remove it with what `rtkd recovery settle` printed.
+    #[arg(long, value_name = "PROOF")]
+    pub settle: Option<String>,
     /// On a new device, when every other is lost: print the text for `rtkd recovery use`.
     #[arg(long, value_name = "PRINCIPAL")]
     pub recover: Option<rtk_types::PrincipalId>,
@@ -584,7 +599,8 @@ pub struct RecoveryArgs {
     /// admission for whoever enrolled the principal.
     #[arg(long, value_name = "PROOF")]
     pub recovery_proof: Option<String>,
-    /// Where the principal was enrolled: admit the new device and print its approval.
+    /// On the daemon's machine, for a device `--recover-device` was printed for, or where the
+    /// principal was enrolled: admit the new device and print what to carry back to it.
     #[arg(long, value_name = "ADMISSION")]
     pub admit_recovery: Option<String>,
     /// On the new device: take on the identity this approval returns.
@@ -614,6 +630,14 @@ impl RecoveryArgs {
         } else if let Some(confirmation) = &self.recovery_code {
             EnrollLink::RecoveryCode {
                 confirmation: carried(confirmation)?,
+            }
+        } else if self.recover_device {
+            EnrollLink::ReplaceDevice
+        } else if let Some(device) = self.remove_with_code {
+            EnrollLink::AskSettlement { device }
+        } else if let Some(proof) = &self.settle {
+            EnrollLink::Settle {
+                proof: carried(proof)?,
             }
         } else if let Some(principal) = self.recover {
             EnrollLink::RecoverDevice { principal }
@@ -837,8 +861,20 @@ pub enum SpaceCommand {
     Leave(SpaceArgs),
     #[command(about = OperationId::SpaceRecovery.spec().description)]
     Recovery(SpaceArgs),
+    /// Remove somebody from a space: what is written from then on is not encrypted for them.
+    Remove(SpaceRemoveArgs),
     #[command(flatten)]
     Other(SpaceOperation),
+}
+
+#[derive(Args, Debug)]
+#[command(group = clap::ArgGroup::new("who").required(true).multiple(true).args(["space", "args"]))]
+pub struct SpaceRemoveArgs {
+    #[arg(requires = "principal", conflicts_with = "args")]
+    pub space: Option<rtk_types::SpaceId>,
+    pub principal: Option<rtk_types::PrincipalId>,
+    #[command(flatten)]
+    pub json: JsonArgs,
 }
 
 #[derive(Args, Debug)]
@@ -1021,7 +1057,7 @@ macro_rules! simple_group {
     };
 }
 
-simple_group!(SpaceOperation { List => SpaceList, Update => SpaceUpdate, Close => SpaceClose, Invite => SpaceInvite, InviteWithdraw => SpaceInviteWithdraw, Remove => SpaceRemove, Fork => SpaceFork, Inventory => SpaceInventory, LabelsSet => SpaceLabelsSet, AutoAdmit => SpaceAutoAdmit, PolicySetEnvelope => SpacePolicySetEnvelope, LegalHoldApply => SpaceLegalHoldApply, PolicySetPadding => SpacePolicySetPadding, Recover => SpaceRecover, Search => SpaceSearch });
+simple_group!(SpaceOperation { List => SpaceList, Update => SpaceUpdate, Close => SpaceClose, Invite => SpaceInvite, InviteWithdraw => SpaceInviteWithdraw, Fork => SpaceFork, Inventory => SpaceInventory, LabelsSet => SpaceLabelsSet, AutoAdmit => SpaceAutoAdmit, PolicySetEnvelope => SpacePolicySetEnvelope, LegalHoldApply => SpaceLegalHoldApply, PolicySetPadding => SpacePolicySetPadding, Recover => SpaceRecover, Search => SpaceSearch });
 simple_group!(TemplateCommand { List => TemplateList, Get => TemplateGet, Apply => TemplateApply });
 simple_group!(RoleCommand { List => RoleList, Get => RoleGet, Create => RoleCreate, Edit => RoleEdit, ReplaceAuthority => RoleReplaceAuthority });
 simple_group!(GrantCommand { Issue => GrantIssue, Revoke => GrantRevoke, List => GrantList });
@@ -1120,7 +1156,57 @@ simple_group!(QuorumCommand { Arrange => QuorumArrange, List => QuorumList });
 simple_group!(LocatorCommand { Rotate => LocatorRotate });
 simple_group!(WakeCommand { QuietHours => QuietHoursGet, SetQuietHours => QuietHoursSet });
 simple_group!(ReminderCommand { Set => ReminderSet, List => ReminderList });
-simple_group!(DeviceCommand { List => DeviceList, Get => DeviceGet, Revoke => DeviceRevoke, Rotate => DeviceRotate, Alerts => DeviceAlerts, AcceptAlerts => DeviceAcceptAlerts });
+#[derive(Subcommand, Debug)]
+pub enum DeviceCommand {
+    /// The devices of a principal, by ID.
+    List(DeviceListArgs),
+    /// Shut a device of your own out for good, such as a lost one. Its messages stay where they are.
+    Revoke(DeviceRevokeArgs),
+    #[command(flatten)]
+    Operation(DeviceOperation),
+}
+impl DeviceCommand {
+    fn operation(&self) -> OperationId {
+        match self {
+            Self::List(_) => OperationId::DeviceList,
+            Self::Revoke(_) => OperationId::DeviceRevoke,
+            Self::Operation(command) => command.request().0,
+        }
+    }
+    fn invocation(&self) -> Result<Invocation, SurfaceError> {
+        match self {
+            Self::List(args) => match args.principal {
+                Some(principal) => plain::<ops::DeviceList>(&PrincipalPageRequest {
+                    principal,
+                    cursor: None,
+                    limit: 256,
+                }),
+                None => generic(self.operation(), &args.json),
+            },
+            Self::Revoke(args) => match args.device {
+                Some(device) => plain::<ops::DeviceRevoke>(&DeviceRequest { device }),
+                None => generic(self.operation(), &args.json),
+            },
+            Self::Operation(command) => generic(self.operation(), command.request().1),
+        }
+    }
+}
+#[derive(Args, Debug)]
+#[command(group = clap::ArgGroup::new("whose").required(true).args(["principal", "args"]))]
+pub struct DeviceListArgs {
+    pub principal: Option<rtk_types::PrincipalId>,
+    #[command(flatten)]
+    pub json: JsonArgs,
+}
+#[derive(Args, Debug)]
+#[command(group = clap::ArgGroup::new("which").required(true).args(["device", "args"]))]
+pub struct DeviceRevokeArgs {
+    /// As `rtk device list` names it.
+    pub device: Option<rtk_types::DeviceId>,
+    #[command(flatten)]
+    pub json: JsonArgs,
+}
+simple_group!(DeviceOperation { Get => DeviceGet, Rotate => DeviceRotate, Alerts => DeviceAlerts, AcceptAlerts => DeviceAcceptAlerts });
 simple_group!(CustodianCommand { Get => CustodianGet, Rotate => CustodianRotate });
 simple_group!(OrgRootCommand { Get => OrgRootGet, Apply => OrgRootApply });
 simple_group!(KeyCommand { List => KeyList, Bind => KeyBind, Revoke => KeyRevoke });
@@ -1607,6 +1693,12 @@ fn generic(operation: OperationId, args: &JsonArgs) -> Result<Invocation, Surfac
         operation,
         json_arguments(args.args.as_deref())?,
     ))
+}
+
+/// An operation whose request the arguments spell out.
+fn plain<O: Operation>(request: &O::Request) -> Result<Invocation, SurfaceError> {
+    let request = serde_json::to_vec(request).map_err(|_| SurfaceError::Malformed)?;
+    Ok(Invocation::new(O::ID, request))
 }
 
 fn parse_value<T: DeserializeOwned>(value: &str) -> Result<T, SurfaceError> {
@@ -2518,27 +2610,49 @@ async fn install_service(state: &Path, remove: bool) -> Value {
         }
     };
     match done.await {
-        Ok(()) => ops::Install::response(Reply::Completed { result: Empty {} })
-            .ok()
-            .and_then(|response| serde_json::to_value(response).ok())
-            .unwrap_or_else(|| {
-                reported(
-                    OperationId::Install,
-                    Outcome::Failed,
-                    Some("installation response"),
-                )
-            }),
-        Err(error) => {
-            // The error's own text begins with its outcome.
-            let text = error.to_string();
-            let outcome = error.outcome();
-            let reason = text
-                .strip_prefix(&format!("{outcome}: "))
-                .unwrap_or(&text)
-                .to_owned();
-            reported(OperationId::Install, outcome, Some(&reason))
-        }
+        Ok(()) => installed_response(),
+        Err(error) => refused_install(&error),
     }
+}
+
+/// Fetch and check the released programs of a user install, and say on standard error what was
+/// checked (PRD §7.8, §20.1).
+async fn install_programs(state: &Path) -> rtkd_core::Result<()> {
+    let verified = rtkd_core::user_service::install(state).await?;
+    let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+    for (program, release) in &verified {
+        eprintln!("{program}: {}", release.describe(now));
+    }
+    if verified.is_empty() {
+        eprintln!(
+            "The programs are in place and still are the releases that were checked when they came. `rtkd release-update` brings newer ones."
+        );
+    }
+    Ok(())
+}
+
+fn installed_response() -> Value {
+    ops::Install::response(Reply::Completed { result: Empty {} })
+        .ok()
+        .and_then(|response| serde_json::to_value(response).ok())
+        .unwrap_or_else(|| {
+            reported(
+                OperationId::Install,
+                Outcome::Failed,
+                Some("installation response"),
+            )
+        })
+}
+
+fn refused_install(error: &rtkd_core::Error) -> Value {
+    // The error's own text begins with its outcome.
+    let text = error.to_string();
+    let outcome = error.outcome();
+    let reason = text
+        .strip_prefix(&format!("{outcome}: "))
+        .unwrap_or(&text)
+        .to_owned();
+    reported(OperationId::Install, outcome, Some(&reason))
 }
 
 /// How this account operates a service of the Linux system install (§17.5).
@@ -3188,6 +3302,12 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
                     )),
                 }
             }
+            SpaceCommand::Remove(args) => match (args.space, args.principal) {
+                (Some(space), Some(principal)) => {
+                    plain::<ops::SpaceRemove>(&MemberRequest { space, principal })
+                }
+                _ => generic(operation, &args.json),
+            },
             SpaceCommand::Other(command) => generic(operation, command.request().1),
         }
         .map(Some),
@@ -3289,7 +3409,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         }
         Command::Device {
             command: Some(command),
-        } => generic(operation, command.request().1).map(Some),
+        } => command.invocation().map(Some),
         Command::Key { command } => generic(operation, command.request().1).map(Some),
         Command::OrgRoot { command } => generic(operation, command.request().1).map(Some),
         Command::Custodian { command } => generic(operation, command.request().1).map(Some),
@@ -3401,6 +3521,7 @@ fn operation_hint(command: &Command) -> OperationId {
             SpaceCommand::Get(_) => OperationId::SpaceGet,
             SpaceCommand::Leave(_) => OperationId::SpaceLeave,
             SpaceCommand::Recovery(_) => OperationId::SpaceRecovery,
+            SpaceCommand::Remove(_) => OperationId::SpaceRemove,
             SpaceCommand::Other(command) => command.request().0,
         },
         Command::Template { command } => command.request().0,
@@ -3475,7 +3596,7 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Enroll(_) => OperationId::Enroll,
         Command::Device { command } => command
             .as_ref()
-            .map_or(OperationId::SecurityAnswer, |c| c.request().0),
+            .map_or(OperationId::SecurityAnswer, DeviceCommand::operation),
         Command::Key { command } => command.request().0,
         Command::OrgRoot { command } => command.request().0,
         Command::Custodian { command } => command.request().0,
@@ -3798,6 +3919,7 @@ async fn warn_expiring(client: &SurfaceClient) {
         let what = match item.what {
             rtk_api::dto::ExpiringThing::Credential => "credential",
             rtk_api::dto::ExpiringThing::ConsentReview => "reviewed consent",
+            rtk_api::dto::ExpiringThing::RecoveryObjection => "time to object to a recovery",
         };
         eprintln!("The {what} of {} {when}: {}.", item.principal, item.remedy);
     }
@@ -4404,11 +4526,20 @@ where
             emit_line(render(&value, cli.json));
             return response_exit_code(&value);
         }
-        registers_service = cli.service.is_none()
-            && !args.system
-            && !args.no_service
-            && args.args.is_none()
-            && args.kt_trust.is_none();
+        let own =
+            cli.service.is_none() && !args.system && args.args.is_none() && args.kt_trust.is_none();
+        // The check needs no daemon. One that a socket names installs for itself.
+        if own && cli.socket.is_none() {
+            let state = cli.state_dir.unwrap_or_else(crate::default_state_dir);
+            let value = match install_programs(&state).await {
+                Ok(()) if args.no_service => installed_response(),
+                Ok(()) => install_service(&state, false).await,
+                Err(error) => refused_install(&error),
+            };
+            emit_line(render(&value, cli.json));
+            return response_exit_code(&value);
+        }
+        registers_service = own && !args.no_service;
     }
     let approval = match &cli.command {
         Command::Enroll(args) => args.approve_device_code.clone(),
@@ -4718,10 +4849,10 @@ where
         return exit_code;
     }
     // A deposit is answered once its receiver took it, which may take most of a minute (§13.5).
-    let least = if operation == OperationId::LinkPost {
-        70
-    } else {
-        1
+    let least = match operation {
+        OperationId::LinkPost => 70,
+        OperationId::Up => rtkd_core::supervisor::START_PATIENCE.as_secs(),
+        _ => 1,
     };
     let call_timeout = Duration::from_secs(cli.timeout_seconds.max(least));
     // A passphrase or pasted content reaches the daemon as a private transfer, never as a
@@ -4743,16 +4874,29 @@ where
         Some(_) => crate::delegate::Interrupts::listen().ok(),
         None => None,
     };
+    let begun = std::time::Instant::now();
     let bodies = loop {
-        let result = match await_with_daemon_shutdown(
-            &mut lease,
-            client.call(operation.spec(), &invocation.arguments, call_timeout),
-        )
-        .await
-        {
+        let call = client.call(operation.spec(), &invocation.arguments, call_timeout);
+        let call = async {
+            match operation {
+                OperationId::Up => crate::patiently("The installation is being set up", call).await,
+                _ => call.await,
+            }
+        };
+        let result = match await_with_daemon_shutdown(&mut lease, call).await {
             Ok(result) => result,
             Err(()) => return 130,
         };
+        // One step of it met a limit of its own. What is done is kept, and the next call goes on.
+        if operation == OperationId::Up
+            && begun.elapsed() < call_timeout
+            && let Ok(body) = &result
+            && let Ok(value) = serde_json::from_slice::<Value>(body)
+            && value["reply"]["outcome"] == Outcome::TimedOut.to_string()
+        {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            continue;
+        }
         if operation == OperationId::DirectorySearch
             && let Ok(body) = &result
             && let Ok(value) = serde_json::from_slice::<Value>(body)
@@ -4777,8 +4921,12 @@ where
         Ok(bodies) => bodies,
         Err(error) => {
             let error = crate::session::unanswered(&client, &mut lease, error).await;
-            let reason = match error {
-                SurfaceError::Malformed => expected_arguments(operation),
+            let reason = match (&error, operation) {
+                (SurfaceError::Malformed, _) => expected_arguments(operation),
+                (SurfaceError::DaemonDied, _) => error.to_string(),
+                (_, OperationId::Up) => format!(
+                    "{error}. The installation is not finished: `rtk up` goes on where it stopped"
+                ),
                 _ => error.to_string(),
             };
             let value = reported(operation, error.outcome(), Some(&reason));

@@ -8,6 +8,8 @@
 //!   the fallback for networks that block WebSockets. Every authenticated HTTPS request carries
 //!   an `rtk-proof` header: the session-key-signed proof over method, path, body hash, timestamp
 //!   and nonce;
+//! - `POST /v1/recovery`: what a device without a session may say about a recovery of its principal
+//!   ([`RecoveryAppeal`](crate::wire::RecoveryAppeal)), signed with its device key;
 //! - unauthenticated reads: `GET /v1/operator-statement` (and its release-log inclusion,
 //!   `GET /v1/operator-statement/inclusion`), `GET /v1/directory?q=`, and the KT reads
 //!   (`POST /v1/kt/lookup`, `GET /v1/kt/checkpoint`, `GET /v1/kt/consistency`).
@@ -376,8 +378,8 @@ fn frame_response(frame: &Frame) -> Response<Body> {
     }
 }
 
-/// Why a request body was not read: too large, or it stalled (nothing arrived within the idle
-/// deadline) or the broker is shutting down.
+/// Why a request body was not read: it is too large, or it never arrived whole (nothing came within
+/// the idle deadline, the upload broke off or was no valid body, or the broker is shutting down).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BodyRefused {
     TooLarge,
@@ -442,7 +444,10 @@ async fn read_parts<P, J>(
                     append(data);
                 }
             }
-            Some(Err(_)) => return Err(BodyRefused::TooLarge),
+            Some(Err(error)) if error.is::<http_body_util::LengthLimitError>() => {
+                return Err(BodyRefused::TooLarge);
+            }
+            Some(Err(_)) => return Err(BodyRefused::Stalled),
         }
     }
 }
@@ -491,6 +496,9 @@ where
     }
     if path == "/v1/enrollment/device-code" {
         return device_code(&server, request, ip).await;
+    }
+    if method == Method::POST && path == "/v1/recovery" {
+        return recovery_appeal(&server, request, ip).await;
     }
     if method == Method::POST && path == "/v1/enrollment/request" {
         return enrollment_request(&server, request, ip).await;
@@ -1190,6 +1198,44 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// What a device without a session may say about a recovery of its principal (§4.6).
+async fn recovery_appeal<P, J>(
+    server: &Server<P, J>,
+    request: Request<Incoming>,
+    ip: IpAddr,
+) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let shared = &server.shared;
+    if !shared.limiter.allow(
+        "recovery-appeal",
+        &[(Subject::Address(ip), shared.rates.lookups)],
+        shared.now(),
+    ) {
+        return closing(overloaded(
+            StatusCode::TOO_MANY_REQUESTS,
+            rtk_types::DurationMs::from_millis(shared.rates.lookups.per_ms),
+        ));
+    }
+    let Ok(body) = read_body(shared, request.into_body(), 4_096).await else {
+        return closing(not_found());
+    };
+    let Ok(appeal) = decode_body::<crate::wire::RecoveryAppeal>(&body) else {
+        return not_found();
+    };
+    match crate::identity::appeal(shared, appeal).await {
+        Ok(entries) => match rtk_codec::to_vec(&entries) {
+            Ok(bytes) => respond(StatusCode::OK, "application/octet-stream", bytes.into()),
+            Err(_) => not_found(),
+        },
+        // Which principals are here, and which of them recover, is nobody else's business.
+        Err(BrokerError::Refused(Outcome::NotAdmitted)) => not_found(),
+        Err(error) => enrollment_failure(error),
+    }
+}
+
 fn enrollment_failure(error: BrokerError) -> Response<Body> {
     match error {
         BrokerError::Overloaded { retry_after } => {
@@ -1600,7 +1646,14 @@ where
     let body = if post {
         match read_body(&shared, request.into_body(), shared.limits.max_body_bytes).await {
             Ok(body) => body,
-            Err(_) => return closing(not_found()),
+            Err(BodyRefused::TooLarge) => return closing(not_found()),
+            // Nobody looked at anything yet, so this is no word on the link, whatever its ID.
+            Err(BodyRefused::Stalled) => {
+                return closing(overloaded(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    rtk_types::DurationMs::from_millis(shared.limits.retry_after_ms),
+                ));
+            }
         }
     } else {
         Bytes::new()
@@ -1615,13 +1668,16 @@ where
         client,
         authority: crate::context::authority(&shared),
     };
+    // The share of the pool is each address's own for each link: nobody without the link's
+    // credential can use up what its holder needs, or tell from it that a link is in use.
+    let place = format!("{ip}/{id}");
     // A stalled link service, or an answer that is long in coming, never holds the request past
     // shutdown. What a `POST` brought may have been taken by then.
     let mut answer = tokio::select! {
         answer = shared
             .pools
             .get(crate::pool::PoolClass::Links)
-            .run(id.as_bytes(), service.serve(fetch)) => answer,
+            .run(place.as_bytes(), service.serve(fetch)) => answer,
         () = shared.cancel.cancelled() => Ok(match posted {
             true => service.interrupted(),
             false => LinkAnswer::NotFound,
@@ -1658,14 +1714,12 @@ where
             );
             response
         }
-        Ok(LinkAnswer::Busy) => overloaded(
+        // An error is the pool's: the service was not asked.
+        Ok(LinkAnswer::Busy) | Err(_) => overloaded(
             StatusCode::SERVICE_UNAVAILABLE,
             rtk_types::DurationMs::from_millis(shared.limits.retry_after_ms),
         ),
-        Err(BrokerError::Overloaded { retry_after }) => {
-            overloaded(StatusCode::SERVICE_UNAVAILABLE, retry_after)
-        }
-        Ok(LinkAnswer::NotFound | LinkAnswer::Later { .. }) | Err(_) => not_found(),
+        Ok(LinkAnswer::NotFound | LinkAnswer::Later { .. }) => not_found(),
     }
 }
 
@@ -1855,13 +1909,17 @@ where
                     ws_send(&mut ws, &reply, write_timeout).await?;
                 }
                 core_ops::SESSION_PROVE => {
-                    let prove = frame.open::<SessionProve>()?;
                     let liveness = Liveness::wss(probes.clone());
-                    match server
-                        .sessions
-                        .prove(&shared, prove, ip, binding, liveness)
-                        .await
-                    {
+                    let proved = match frame.open::<SessionProve>() {
+                        Ok(prove) => {
+                            server
+                                .sessions
+                                .prove(&shared, prove, ip, binding, liveness)
+                                .await
+                        }
+                        Err(error) => Err(error.into()),
+                    };
+                    match proved {
                         Ok(session) => {
                             let mut ready = ready_frame(&session)?;
                             ready.corr = frame.corr;

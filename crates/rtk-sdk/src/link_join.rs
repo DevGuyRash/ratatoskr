@@ -174,20 +174,24 @@ pub struct LinkRedemption {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinkParty {
     pub principal: PrincipalId,
+    /// Its handle, if the key-transparency log confirms it.
     pub handle: Option<String>,
+    /// Who that is, for the person who decides.
+    pub who: crate::Who,
     pub org: OrgId,
     pub kind: rtk_proto::PrincipalKind,
 }
 fn party(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Option<LinkParty>> {
-    let facts = crate::facts::load(ctx.tx, principal)?;
-    Ok(facts.map(|facts| {
-        let credential = facts.credential.statement;
-        LinkParty {
-            principal,
-            handle: credential.handle,
-            org: credential.org,
-            kind: credential.kind,
-        }
+    let who = crate::Who::of(ctx, principal)?;
+    Ok(who.credential.map(|(kind, org)| LinkParty {
+        principal,
+        handle: match &who.name {
+            crate::Name::Logged(name, _) => Some(name.clone()),
+            _ => None,
+        },
+        org,
+        kind,
+        who,
     }))
 }
 pub(crate) fn redemption_view(
@@ -453,24 +457,14 @@ impl Endpoint {
                 .map(|(_, waiting)| waiting)
                 .find(|waiting| waiting.decision.is_none() && waiting.proposal == Some(proposal))
                 .ok_or(Outcome::NotFound)?;
-            let principal = ctx.principal()?;
-            let devices = crate::facts::load(ctx.tx, principal)?
-                .ok_or(Outcome::NotAdmitted)?
-                .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
-            match crate::ceremony::complete(
-                &pending,
-                &confirmation,
-                &devices,
-                Separation::Required,
-                ctx.now,
-            ) {
+            match crate::ceremony::complete_own(ctx, &pending, &confirmation, Separation::Required)
+            {
                 Ok(_) => {}
                 Err(SdkError::Outcome(Outcome::DeclinedByRecipientPolicy)) => {
                     return decide(ctx, waiting, Decision::Refuse).map(drop);
                 }
                 Err(error) => return Err(error),
             }
-            crate::ceremony::separated_device(ctx, principal, confirmation.statement.device)?;
             waiting.approval = Some(AdmissionApproval {
                 proposal: pending,
                 confirmation,
@@ -876,7 +870,7 @@ impl Endpoint {
     /// guest that left and was invited back as a member did not come by the link.
     pub(crate) async fn remove_guests(&self) -> Result<()> {
         let jobs = self
-            .run(|ctx| Ok(ctx.tx.scan::<(SpaceId, LinkId)>(REMOVAL, &[])?))
+            .run(|ctx| ctx.tx.scan::<(SpaceId, LinkId)>(REMOVAL, &[]))
             .await?;
         for (key, (space, link)) in jobs {
             self.run_changed(move |ctx| {

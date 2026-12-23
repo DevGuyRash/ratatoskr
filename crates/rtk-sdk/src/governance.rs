@@ -1902,6 +1902,7 @@ pub(crate) fn apply_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
             next.base_version = Some(next.version);
             next.version = next.version.saturating_add(1);
             next.issued_at = ctx.now;
+            crate::consent_review::lift_withdrawals(ctx, statement, &rule, &mut next.rules)?;
             next.rules.push(rule);
             ctx.tx.put(kind::SINGLETON, b"consent-manifest", &next)?;
         }

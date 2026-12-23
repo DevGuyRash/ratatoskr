@@ -2953,17 +2953,9 @@ async fn a_held_invitation_admits_nobody_the_space_would_not_admit_now() {
             [world.alice.principal].into(),
             "{overtaken:?}"
         );
-        // It failed for the reason it should.
-        let why = match overtaken {
-            Overtaken::MadeHostConfidential => Outcome::CapabilityAbsent,
-            _ => Outcome::NotAdmitted,
-        };
-        common::eventually(alice, || async {
-            alice.drive_pending_joins(&world.client).await.unwrap();
-            let ended = alice.join_progress(request).await.unwrap().unwrap().status;
-            ended == rtk_sdk::JoinStatus::Failed(why.clone())
-        })
-        .await;
+        // The approver reads the same, whatever ended it (§13.9 step 5).
+        let ended = alice.join_progress(request).await.unwrap().unwrap().status;
+        assert_eq!(ended, rtk_sdk::JoinStatus::NotAdmitted, "{overtaken:?}");
         client.close().await;
     }
     shutdown(world).await;

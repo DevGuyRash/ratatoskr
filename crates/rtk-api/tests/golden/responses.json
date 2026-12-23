@@ -737,7 +737,8 @@
             "older_than_30_days": false,
             "grows_with_membership": false
           }
-        ]
+        ],
+        "version": 1
       },
       "status": "completed"
     },
@@ -8432,7 +8433,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.message.edit/3"
+    "schema": "cli.json.message.edit/4"
   },
   "message.read": {
     "operation": "message.read",
@@ -9883,7 +9884,8 @@
         "recipient": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
         "until": 5000,
         "accepted": true,
-        "outcome": null
+        "outcome": null,
+        "notice": null
       },
       "status": "completed"
     },
@@ -9999,7 +10001,9 @@
         ],
         "contradiction": {
           "acknowledged_at": 1000,
-          "disputed_with": ["principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"],
+          "disputed_with": [
+            "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
           "evidence": "authenticated-peer-comparison",
           "evidence_digest": "0000000000000000000000000000000000000000000000000000000000000000",
           "fault": {
@@ -10569,7 +10573,8 @@
             "recipient": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
             "until": 5000,
             "accepted": false,
-            "outcome": "declined-by-recipient-policy"
+            "outcome": "declined-by-recipient-policy",
+            "notice": null
           }
         ]
       },

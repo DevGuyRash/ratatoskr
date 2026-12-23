@@ -356,6 +356,9 @@ struct Carried {
     approval: Signed<Approval>,
     device: DeviceId,
     ceremony: Option<CeremonyEvidence>,
+    /// How the approver came to the device that confirmed: a second device is often one that no
+    /// other member has met.
+    devices: crate::facts::DeviceHistory,
 }
 
 impl StandingApproval {
@@ -697,7 +700,7 @@ impl Endpoint {
             }
             let judged = decision(ctx, &record, &attachment, &args, &schema)?;
             let counted = approval::judge(ctx, &judged, held.clone())?;
-            Ok(carry(judged.generation, held, &counted))
+            carry(ctx, judged.generation, held, &counted)
         })
         .await
     }
@@ -736,13 +739,11 @@ impl Endpoint {
             .await
     }
 
-    /// The attachments that stand in `space` now, as every member derives them.
+    /// The attachments that stand in `space` now, as every member derives them. They are the space's
+    /// own state, no message in it, so they ask for no right to read.
     pub async fn bridge_attachments(&self, space: SpaceId) -> Result<Vec<HeldAttachment>> {
         self.run(move |ctx| {
-            let record = space::load(ctx.tx, space)?;
-            if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
-                return Ok(Vec::new());
-            }
+            space::load(ctx.tx, space)?;
             Ok(held(ctx.tx, space)?
                 .into_values()
                 .filter(|row| row.stands(ctx.now))
@@ -886,10 +887,10 @@ fn verify_standing<S: Standing>(
 }
 
 /// The attachments of a space that have not expired, by registration: part of its state.
-const ANNOUNCED: &str = "bridge-announced";
+const ANNOUNCED: &str = "bridge-attachment";
 /// Attachments that expired, and those of an earlier stay in a space. They say who spoke for a
 /// platform when an old message was sequenced, and are no part of the state.
-const PAST: &str = "bridge-past";
+const PAST: &str = "bridge-attachment-past";
 
 /// One attachment as the members of its space agree on it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1054,10 +1055,11 @@ pub(crate) fn apply_announced(
     ctx.tx.put(ANNOUNCED, &key, &row)
 }
 
-/// Whether the space approved `attachment`, as every member decides it: enough named approvers,
-/// each by the key its device has in the group, under a policy the space had. Whose device
-/// confirmed is left to the attacher, which judged it, and to the bridge
-/// ([`Endpoint::verify_bridge_approval`]).
+/// Whether the space approved `attachment`, as every member decides it: enough of its named approvers,
+/// each a human, by the key their device has in the group, under a policy the space had, and
+/// confirmed on a device of their own. What the announcement cannot prove is left to the attacher and
+/// to the bridge ([`Endpoint::verify_bridge_approval`]): that such a device was not removed since, that
+/// no agent can use it, and that the person was shown the right words.
 fn judge_in_space(
     ctx: &crate::endpoint::Ctx<'_>,
     record: &SpaceRecord,
@@ -1073,26 +1075,46 @@ fn judge_in_space(
         .resolve(OP)
         .args_schema_id;
     let mut candidates = Vec::new();
+    let mut asked = None;
     for carried in &standing.approvals {
-        let confirmed = match &carried.ceremony {
-            Some(evidence) => {
-                approval::confirmed_in_form(evidence, &carried.approval, &schema, &args, ctx.now)?
-            }
-            None => None,
-        };
-        // An approver that is not in the group any more does not count.
+        // An approver that is not in the group any more does not count, nor one that is no human.
         let Ok(signer) = Author::of(roster, carried.device) else {
             continue;
         };
+        let Some(devices) =
+            crate::facts::human_devices_shown(ctx, signer.principal, &carried.devices, ctx.now)?
+        else {
+            continue;
+        };
+        let confirmed = match &carried.ceremony {
+            Some(evidence) => approval::confirmed_by(
+                evidence,
+                &carried.approval,
+                &devices,
+                &schema,
+                &args,
+                ctx.now,
+            )?,
+            None => None,
+        };
+        // The scope says in words what the arguments say already. Those words are the attacher's
+        // build's, so only its bounds are compared.
+        let separation = confirmed.map(|(separation, scope)| {
+            if matches!(&scope, ApprovalScope::Standing { reach_bound, expiry, .. }
+                if (*reach_bound, *expiry) == (attachment.reach_bound, attachment.expires))
+            {
+                asked.get_or_insert(scope);
+            }
+            separation
+        });
         candidates.push(rtk_delivery::ApprovalCandidate {
             approval: carried.approval.clone(),
             key: *signer.key(),
             principal: signer.principal,
             bridge_asserted: false,
             standing_fresh: true,
-            ceremony_confirmed: confirmed.is_some(),
-            separation: confirmed.unwrap_or(rtk_types::ControllerSeparation::Cc3),
-            // Not in the roster: judged with whose device confirmed.
+            ceremony_confirmed: separation.is_some(),
+            separation: separation.unwrap_or(rtk_types::ControllerSeparation::Cc3),
             human: true,
         });
     }
@@ -1100,7 +1122,7 @@ fn judge_in_space(
         space: record.space,
         policy_generation: standing.generation,
         op: OP.into(),
-        scope: attachment.scope(record.space),
+        scope: asked.unwrap_or_else(|| attachment.scope(record.space)),
         args,
         request: attachment.request_id(),
         request_generation: ceremony::REQUEST_GENERATION,
@@ -1166,25 +1188,27 @@ pub(crate) fn is_bridge(
 }
 
 fn carry(
+    ctx: &crate::endpoint::Ctx<'_>,
     generation: Generation,
     held: Vec<Held>,
     counted: &BTreeSet<rtk_proto::ApprovalDigest>,
-) -> StandingApproval {
-    StandingApproval {
-        generation,
-        approvals: held
-            .into_iter()
-            .filter(|(approval, _)| {
-                approval
-                    .approval
-                    .digest()
-                    .is_ok_and(|digest| counted.contains(&digest))
-            })
-            .map(|(approval, ceremony)| Carried {
-                approval: approval.approval,
-                device: approval.device,
-                ceremony,
-            })
-            .collect(),
+) -> Result<StandingApproval> {
+    let mut approvals = Vec::new();
+    for (approval, ceremony) in held {
+        if !counted.contains(&approval.approval.digest()?) {
+            continue;
+        }
+        let approver = crate::facts::load(ctx.tx, approval.principal)?
+            .ok_or_else(|| crate::store::missing("approver"))?;
+        approvals.push(Carried {
+            approval: approval.approval,
+            device: approval.device,
+            ceremony,
+            devices: approver.device_history(),
+        });
     }
+    Ok(StandingApproval {
+        generation,
+        approvals,
+    })
 }

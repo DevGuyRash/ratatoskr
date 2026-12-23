@@ -20,6 +20,7 @@ use rtk_types::{
 };
 use serde_json::json;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 const REVIEWED: [&str; 8] = [
     "jwt",
@@ -209,6 +210,46 @@ async fn a_jwt_use_returns_only_a_token_built_from_typed_claims() {
     let mut with_content = jwt_call(&cell, &creator, &policy, 60, &env);
     with_content.content = Some(serde_bytes::ByteBuf::from(b"raw bytes to sign".to_vec()));
     assert_eq!(refusal(&custodian.use_secret(with_content).await), outside);
+}
+
+/// A clock that moves on by a second whenever it is read, as a slow machine's does between two
+/// readings.
+struct Moving(Arc<rtk_env::ManualClock>);
+impl rtk_env::Clock for Moving {
+    fn now(&self) -> rtk_types::Timestamp {
+        self.0.advance(rtk_types::DurationMs::from_secs(1));
+        self.0.now()
+    }
+}
+
+/// SEC-7.11-ADAPTER-CRYPTO-SIGN: the token says the time that was signed, however long the use took
+/// between its plan and its signature.
+#[tokio::test]
+async fn a_token_of_a_slow_use_still_verifies() {
+    let env = Env::new();
+    let mut config = env.config();
+    config.reviewed_adapters = REVIEWED.iter().map(|a| reviewed(a)).collect();
+    config.clock = Arc::new(Moving(env.clock.clone()));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let (policy, public) =
+        generated_key(&env, &custodian, &creator, vec![jwt_clause()], None).await;
+    let cell = Cell::register(&custodian, env.now()).await;
+    let answer = custodian
+        .use_secret(jwt_call(&cell, &creator, &policy, 600, &env))
+        .await;
+    let output: serde_json::Value = serde_json::from_slice(&done(&answer)).unwrap();
+    let (signed, signature) = output["token"].as_str().unwrap().rsplit_once('.').unwrap();
+    let signature = data_encoding::BASE64URL_NOPAD
+        .decode(signature.as_bytes())
+        .unwrap();
+    ed25519_dalek::VerifyingKey::from_bytes(&public)
+        .unwrap()
+        .verify_strict(
+            signed.as_bytes(),
+            &ed25519_dalek::Signature::from_slice(&signature).unwrap(),
+        )
+        .expect("the claims are the ones that were signed");
 }
 
 /// APX-F-NO-RAW-CRYPTO: a policy naming a raw `sign`, `mac` or `decrypt` use is refused at

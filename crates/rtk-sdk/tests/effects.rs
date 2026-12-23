@@ -3811,6 +3811,66 @@ async fn a_token_does_not_reverse_what_was_decided_about_an_attempt() {
     t.c.close().await;
 }
 
+/// A resolution counts for nothing once its author may not reconcile any more, but a device that
+/// learns of it only then knows that it was decided, and asks a person before it decides otherwise.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_token_does_not_reverse_what_somebody_decided_who_may_not_any_more() {
+    use rtk_crypto::KeyStore;
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(4211, PrincipalKind::Human).await;
+    t.broker.serve_evidence();
+    let (request, attempt) = unknown_effect(&t, 15).await;
+    let effect_id = EffectRunner::new(t.bob.endpoint.clone())
+        .journaled_attempt(t.space, request)
+        .await
+        .unwrap()
+        .unwrap()
+        .statement
+        .effect_id;
+    // Carol holds no `reconcile` now. Her device journaled this while she did, and died before it
+    // told the space.
+    let key = t
+        .carol
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let decided = rtk_proto::Signed::sign(
+        rtk_proto::ReconciliationRecord {
+            attempt_id: attempt,
+            effect_id,
+            request_id: request,
+            resolution: Resolution::Abandoned,
+            reconciler: t.carol.device,
+            time: t.carol.endpoint.now(),
+            next_attempt_epoch: None,
+        },
+        &key,
+    )
+    .unwrap();
+    t.broker
+        .journal_evidence(t.space, rtk_proto::EvidenceEvent::Reconciliation(decided))
+        .await;
+    let before = t.broker.evidence_entries(t.space).await.len();
+    let reversed = EffectRunner::new(t.alice.endpoint.clone())
+        .reconcile(
+            &t.a,
+            t.space,
+            request,
+            Resolution::ConfirmedNotDone,
+            String::new(),
+        )
+        .await;
+    assert!(
+        matches!(reversed, Err(SdkError::CeremonyRequired(_))),
+        "{reversed:?}"
+    );
+    assert_eq!(t.broker.evidence_entries(t.space).await.len(), before);
+    t.a.close().await;
+    t.b.close().await;
+    t.c.close().await;
+}
+
 /// §20: the inbox lists every effect whose outcome is unknown. Its executor's own result is no
 /// outcome: it stays in everybody else's inbox until the journal or a reconciler settles it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

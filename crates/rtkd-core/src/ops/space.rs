@@ -20,7 +20,11 @@ pub(super) async fn dispatch(
             crate::api::completed(operation, super::thread::page(items, &input)?)
         }
         (OperationId::SpaceGet, Request::SpaceGet(input)) => {
-            crate::api::completed(operation, held(&endpoint, input.space).await?)
+            let mut view = held(&endpoint, input.space).await?;
+            let sdk = endpoint.endpoint();
+            let holds = sdk.introduction_holds(input.space).await.map_err(domain)?;
+            view.introductions_held = holds.into_iter().map(introduction_hold).collect();
+            crate::api::completed(operation, view)
         }
         (OperationId::SpaceCreate, Request::SpaceCreate(input)) => {
             guided(
@@ -251,12 +255,15 @@ pub(super) async fn dispatch(
             crate::api::completed(operation, super::airlock::sent_view(sent))
         }
         (OperationId::SpaceInviteWithdraw, Request::SpaceInviteWithdraw(input)) => {
-            endpoint
+            let withdrawn = endpoint
                 .endpoint()
                 .withdraw_invitation(input.space, input.principal)
                 .await
                 .map_err(domain)?;
             context.lifecycle.introductions.notify_one();
+            if withdrawn == rtk_sdk::Withdrawn::OnItsWay {
+                return crate::api::reported(operation, Outcome::DurablyQueued, None, None);
+            }
             crate::api::completed(operation, rtk_api::dto::Empty {})
         }
         (OperationId::SpaceSearch, Request::SpaceSearch(input)) => {
@@ -441,6 +448,34 @@ fn template_view(template: &rtk_policy::TemplateDocument) -> Result<rtk_api::dto
         .collect::<Result<_>>()?,
         document: rtk_api::dto::Rce::new(template).map_err(|_| Error::malformed("template"))?,
     })
+}
+
+/// A member nobody new can be introduced to, and what ends that.
+fn introduction_hold(
+    (principal, why): (rtk_types::PrincipalId, rtk_sdk::HoldReason),
+) -> rtk_api::dto::IntroductionHoldView {
+    use rtk_api::dto::IntroductionHoldReason as Reason;
+    let (reason, way_out) = match why {
+        rtk_sdk::HoldReason::DeviceNotListed => (
+            Reason::DeviceNotListed,
+            "it ends when the key-transparency log lists the member's devices, or when an \
+             administrator removes from the space the device it does not list",
+        ),
+        rtk_sdk::HoldReason::LogNotRead => (
+            Reason::LogNotRead,
+            "it ends when this daemon reaches the key-transparency log; the next request to join \
+             asks it",
+        ),
+        rtk_sdk::HoldReason::OrgNotTrusted => (
+            Reason::OrgNotTrusted,
+            "it ends when the member's organization is pinned again under a root nobody stole",
+        ),
+    };
+    rtk_api::dto::IntroductionHoldView {
+        principal,
+        reason,
+        way_out: way_out.into(),
+    }
 }
 
 /// What a creator without controller separation is told: both ways to a group space (§25 F1).
@@ -909,6 +944,13 @@ async fn remove(
         .await
         .map_err(domain)?;
     let client = endpoint.sequencer().await?;
+    // Whoever is being invited again is taken out as well: this decision is the later one, also
+    // where the removal that invitation ordered is under way already.
+    endpoint
+        .endpoint()
+        .end_invitations(space, principal)
+        .await
+        .map_err(domain)?;
     let generation = endpoint
         .endpoint()
         .space_info(space)

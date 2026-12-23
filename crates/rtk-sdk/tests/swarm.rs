@@ -384,6 +384,7 @@ async fn a_member_refuses_a_spend_inside_the_senders_recovery_window() {
         .unwrap(),
         authority: Some(pki.authority_cert.clone()),
         certificate: None,
+        controllers: None,
     })
     .to_authority()
     .unwrap();

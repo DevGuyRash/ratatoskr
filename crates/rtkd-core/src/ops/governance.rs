@@ -491,6 +491,7 @@ pub(super) async fn dispatch(
             crate::api::completed(
                 operation,
                 rtk_api::dto::ConsentView {
+                    version: manifest.statement.version,
                     manifest: rtk_api::dto::Rce::new(&manifest)
                         .map_err(|_| Error::malformed("consent manifest"))?,
                     allowances,
@@ -523,11 +524,16 @@ pub(super) async fn dispatch(
         }
         (OperationId::Join, Request::Join(input)) => join(&endpoint, &context, input).await,
         (OperationId::JoinList, Request::JoinList(input)) => {
-            let requests = endpoint
-                .endpoint()
-                .join_requests(input.space)
-                .await
-                .map_err(domain)?;
+            let sdk = endpoint.endpoint();
+            let mut requests = sdk.join_requests(input.space).await.map_err(domain)?;
+            // A request may have waited since yesterday, and a name counts only while the log's word
+            // on it is recent. Without an answer in time it is shown as unverified.
+            if let Ok(kt) = endpoint.kt_reader().await {
+                let asking = requests.iter().map(|asked| asked.requester).collect();
+                let again = sdk.refresh_old_lookups(&kt, asking);
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), again).await;
+                requests = sdk.join_requests(input.space).await.map_err(domain)?;
+            }
             let items = requests.into_iter().map(join_request_view).collect();
             crate::api::completed(operation, super::thread::page(items, &input)?)
         }
@@ -1103,6 +1109,7 @@ fn join_request_view(request: rtk_sdk::JoinRequestInfo) -> rtk_api::dto::JoinReq
         request: request.request,
         space: request.space,
         requester: request.requester,
+        who: request.who.to_string(),
         org: request.org,
         device: request.device,
         client_class: request.client_class,
@@ -1155,6 +1162,7 @@ fn exchange_view(progress: rtk_sdk::JoinProgress) -> rtk_api::dto::RequestView {
         },
         result: None,
         accepted: progress.status == JoinStatus::Admitted,
+        waiting: progress.waiting,
     }
 }
 

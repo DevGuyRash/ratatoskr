@@ -841,6 +841,26 @@ async fn edits_supersede_only_their_authors_text_and_locators_follow_them() {
         p.bob.endpoint.superseded_by(first).await.unwrap(),
         Some(edit.seq)
     );
+    // A reply can be corrected after the message it answers has burned.
+    let asked = p.text(&p.alice, &p.bob, "do you agree?").await;
+    let id = p
+        .bob
+        .endpoint
+        .reply(asked, p.thread, "I agre".into(), None)
+        .await
+        .unwrap();
+    let reply = p.delivered(&p.bob, id, &p.alice).await;
+    p.alice.endpoint.burn_local(asked).await.unwrap();
+    p.bob.endpoint.burn_local(asked).await.unwrap();
+    let id = p
+        .bob
+        .endpoint
+        .edit(reply, p.thread, "I agree".into())
+        .await
+        .unwrap();
+    let corrected = p.delivered(&p.bob, id, &p.alice).await;
+    let body = p.alice.endpoint.body(corrected).await.unwrap();
+    assert_eq!(body.reply_to, Some(asked));
     // It burns when the message it replaces would have.
     let mut compose = rtk_sdk::Compose::new(
         p.space,
@@ -1520,6 +1540,20 @@ async fn agents_that_answer_by_editing_stop_too() {
     };
     assert_eq!(turns, 4);
     assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+    // The agent whose turn it is may still correct what a person asks it to.
+    let key = rtk_types::RequestId::from_bytes([4; 16]);
+    let edit = |automatic| {
+        let text = "as my controller put it".into();
+        p.bob
+            .endpoint
+            .edit_idempotent(answer, p.thread, text, automatic, key, [4; 32])
+    };
+    assert_eq!(
+        edit(None).await.unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+    let id = edit(Some(false)).await.unwrap();
+    p.delivered(&p.bob, id, &p.alice).await;
     p.close().await;
 }
 
