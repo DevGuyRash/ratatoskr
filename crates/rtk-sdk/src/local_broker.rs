@@ -15,6 +15,13 @@ fn domain(error: impl HasOutcome) -> SdkError {
     error.outcome().into()
 }
 
+/// A refusal of what the owner configured, with its reason in the log: the outcome alone does
+/// not say which setting is wrong.
+fn refused(error: rtk_broker::BrokerError) -> SdkError {
+    tracing::error!(%error, "the local broker's configuration is refused");
+    domain(error)
+}
+
 fn io(error: std::io::Error) -> SdkError {
     let _ = error;
     Outcome::TargetUnavailable.into()
@@ -43,6 +50,16 @@ fn keys(directory: &Path) -> Result<rtk_broker::BrokerKeys> {
     #[cfg(not(windows))]
     std::fs::create_dir_all(directory).map_err(io)?;
     rtk_broker::BrokerKeys::load_or_create(directory, rtk_broker::KT_KEY_NAME).map_err(domain)
+}
+
+/// The owner's choice of an independent store for the embedded broker's journals (§5.1, §19):
+/// the `[journal]` tables of a broker configuration, kept in this file of the broker's
+/// directory. It is chosen before the first start, because journals do not move between stores.
+const JOURNAL: &str = "journal.toml";
+
+/// Whether the owner put the embedded broker's journals outside its directory.
+pub fn independent_journals(directory: &Path) -> bool {
+    directory.join(JOURNAL).is_file()
 }
 
 /// Prepare a private, persistent TLS identity and the ordinary broker configuration. The
@@ -75,12 +92,20 @@ pub fn prepare(directory: &Path, anchor: TrustAnchor, port: u16) -> Result<()> {
             .ok_or(SdkError::Outcome(Outcome::Malformed))?
             .to_owned(),
     );
+    let journal = match std::fs::read_to_string(directory.join(JOURNAL)) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            "[journal.authority]\nbackend = \"sqlite\"\npath = \"authority.db\"\n\
+             [journal.evidence]\nbackend = \"sqlite\"\npath = \"evidence.db\"\n"
+                .to_owned()
+        }
+        Err(error) => return Err(io(error)),
+    };
     let config = format!(
         "[server]\nlisten = \"127.0.0.1:{port}\"\ntls_cert = \"tls.pem\"\ntls_key = \"tls-key.pem\"\n\
          [state]\ndir = {path}\nmember_operated_log = true\n\
          [store]\nbackend = \"sqlite\"\npath = \"primary.db\"\n\
-         [journal.authority]\nbackend = \"sqlite\"\npath = \"authority.db\"\n\
-         [journal.evidence]\nbackend = \"sqlite\"\npath = \"evidence.db\"\n\
+         {journal}\n\
          [trust]\nanchors = [\"trust.rce\"]\n\
          [operator]\noperator = \"member-embedded\"\njurisdiction = \"local owner\"\n\
          client_ip_retention = \"local owner storage\"\nsession_log_retention = \"local owner storage\"\n\
@@ -89,7 +114,16 @@ pub fn prepare(directory: &Path, anchor: TrustAnchor, port: u16) -> Result<()> {
          call_metadata_retention = \"local owner storage\"\nat_rest_encryption = \"operating system storage\"\n\
          legal_demand_policy = \"local owner\"\ntransparency_report_cadence = \"none\"\nroles = []\n"
     );
-    rtk_broker::BrokerConfig::parse(&config).map_err(domain)?;
+    let parsed = rtk_broker::BrokerConfig::parse(&config).map_err(refused)?;
+    // The store's lock bounds how old a backup may be when it is restored (§25 C3), so what
+    // it covers is the backup retention this broker declares.
+    let config = match &parsed.journal.object_store {
+        Some(store) => format!(
+            "{config}backup_retention_days = {}\n",
+            store.retention_days.saturating_sub(7)
+        ),
+        None => config,
+    };
     std::fs::write(directory.join("broker.toml"), config).map_err(io)
 }
 
@@ -131,35 +165,25 @@ async fn provision(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(io(error)),
     }
-    let clock: Arc<dyn Clock> = Arc::new(rtk_env::SystemClock);
-    let tls = rtk_net::tls::TlsIdentity::from_pkcs8(
-        vec![std::fs::read(directory.join("tls.der")).map_err(io)?.into()],
-        zeroize::Zeroizing::new(std::fs::read(directory.join("tls-key.der")).map_err(io)?),
-    )?;
-    let broker = listen(
-        directory,
-        &tls,
-        None,
-        clock.clone(),
-        std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
-    )
-    .await?;
-    let result = broker
-        .kt_append(
-            rtk_kt::LookupIdentifier::Principal(identity.credential.statement.principal_id),
-            rtk_kt::KtEntry {
-                principal: identity.credential.statement.principal_id,
-                devices: vec![identity.certificate.statement.clone()],
-                custodian_keys: vec![],
-                credentials: vec![identity.credential.statement.clone()],
-                controller_set: identity.credential.statement.controller_set.clone(),
-                attributes,
-            },
-            clock.now(),
-        )
-        .map_err(domain);
-    broker.shutdown().await;
-    result?;
+    let entry = rtk_kt::KtEntry {
+        principal: identity.credential.statement.principal_id,
+        devices: vec![identity.certificate.statement.clone()],
+        custodian_keys: vec![],
+        credentials: vec![identity.credential.statement.clone()],
+        controller_set: identity.credential.statement.controller_set.clone(),
+        attributes,
+    };
+    let bootstrap = directory.join("enrollment-kt.rce");
+    std::fs::write(&bootstrap, rtk_codec::to_vec(&entry)?).map_err(io)?;
+    let mut config =
+        rtk_broker::BrokerConfig::load(&directory.join("broker.toml")).map_err(refused)?;
+    config.server.listen = (std::net::Ipv4Addr::LOCALHOST, 0).into();
+    config.state.bootstrap_kt = vec![bootstrap];
+    rtk_broker::launch(&config, false)
+        .await
+        .map_err(refused)?
+        .shutdown()
+        .await;
     private_write(&enrollment, &digest)
 }
 
@@ -343,13 +367,14 @@ pub(crate) fn initial_policy(
         policy.join_mode = record.policy.policy.join_mode;
     }
     policy.confidentiality = record.policy.policy.confidentiality;
+    policy.webhooks = record.policy.policy.webhooks_allowed;
     policy.generation = record.policy.generation;
     Ok(policy)
 }
 
 /// How the space's sealed policy departs, now, from the broker roles every member starts with
 /// (§11.3, §12.2): named roles, grants for the whole space and authority revisions, over exactly
-/// the rights the broker enforces from the header. An expired role or grant departs no more, so
+/// the rights the broker enforces from the header or orders commits by. An expired role or grant departs no more, so
 /// the projection is derived afresh each time it is published.
 pub(crate) fn departures(
     ctx: &crate::endpoint::Ctx<'_>,
@@ -361,7 +386,7 @@ pub(crate) fn departures(
         let expected = crate::space::expected_rights(&record.policy, *principal);
         let ceiling = crate::authority::wake_restriction(record, *principal, ctx.now);
         let mut departure = Departure::default();
-        for name in rights::ALL {
+        for name in rights::ALL.into_iter().chain(rights::TOLD) {
             // The header names the interrupt right by its wake level.
             let (names, level): (&[&str], _) = match name {
                 rights::WAKE_INTERRUPT => (&[name, "interrupt"], rtk_types::WakeLevel::Interrupt),

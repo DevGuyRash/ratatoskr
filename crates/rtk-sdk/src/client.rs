@@ -1000,7 +1000,7 @@ async fn drive<C: Connector>(
     }
 }
 
-struct Session<T: FrameTransport> {
+pub(crate) struct Session<T: FrameTransport> {
     transport: T,
     key: SigningKey,
     session: SessionId,
@@ -1009,13 +1009,13 @@ struct Session<T: FrameTransport> {
 }
 
 impl<T: FrameTransport> Session<T> {
-    fn corr(&mut self) -> u64 {
+    pub(crate) fn corr(&mut self) -> u64 {
         self.corr = self.corr.wrapping_add(1).max(1);
         self.corr
     }
 
     /// Send frames as one session-signed batch.
-    async fn send(&mut self, frames: Vec<Frame>) -> Result<()> {
+    pub(crate) async fn send(&mut self, frames: Vec<Frame>) -> Result<()> {
         if frames.is_empty() {
             return Ok(());
         }
@@ -1140,6 +1140,7 @@ struct Inflight {
     explicit_cursor_reads: bool,
     read_after: BTreeMap<SpaceId, Seq>,
     read_next: BTreeMap<SpaceId, Seq>,
+    push: crate::push::Presented,
 }
 
 impl Inflight {
@@ -1199,8 +1200,14 @@ async fn run_session<T: FrameTransport>(
     if rotated {
         endpoint.switch_device_key().await?;
     }
-    let regressed = matches!(*status.borrow(), ClientStatus::BrokerRegressed { .. });
-    if !regressed {
+    // Whatever was acknowledged or claimed between two sessions was not announced here.
+    endpoint
+        .run(|ctx| {
+            crate::quorum::touch(ctx);
+            Ok(())
+        })
+        .await?;
+    if !endpoint.broker_regressed() {
         status.send_replace(ClientStatus::Connected {
             session: session.session,
         });
@@ -1221,6 +1228,7 @@ async fn run_session<T: FrameTransport>(
         if std::mem::take(&mut due) {
             last_pass = tokio::time::Instant::now();
             changes.mark_unchanged();
+            inflight.push.present(endpoint, &mut session).await?;
             // Spaces joined since the session started are resumed from their cursors too.
             if *sending {
                 steps
@@ -1242,6 +1250,9 @@ async fn run_session<T: FrameTransport>(
             }
             due = steps
                 .take(SessionStep::Reports, flush_receipts(endpoint, &mut session))
+                .await?;
+            steps
+                .take(SessionStep::Reports, read_quorums(endpoint, &mut session))
                 .await?;
         }
         let mut reads = Vec::new();
@@ -1533,6 +1544,24 @@ async fn send_frame(
     }
 }
 
+/// Ask how the pending quorum wakes stand when one of them may have been decided (§6.6).
+async fn read_quorums<T: FrameTransport>(
+    endpoint: &Endpoint,
+    session: &mut Session<T>,
+) -> Result<()> {
+    if !endpoint.quorums_due() {
+        return Ok(());
+    }
+    let mut frames = Vec::new();
+    for watch in endpoint.run(crate::quorum::due).await? {
+        frames.push(Frame::wrap(session.corr(), &watch)?);
+    }
+    if !frames.is_empty() {
+        session.send(frames).await?;
+    }
+    Ok(())
+}
+
 /// Report queued receipts and typed denials, deleting them once the session has sent them; a
 /// session lost before that reports them again on the next one. Returns whether more may wait.
 async fn flush_receipts<T: FrameTransport>(
@@ -1597,6 +1626,17 @@ async fn handle_frame(
             Ok(frame)
         };
         let _ = reply.send(result);
+        return Ok(None);
+    }
+    if inflight.push.answers(frame.corr) {
+        let answer = if frame.is::<Refused>() {
+            Err(frame.open::<Refused>()?.outcome)
+        } else if frame.is::<Overloaded>() {
+            Err(Outcome::Overloaded)
+        } else {
+            Ok(())
+        };
+        inflight.push.answered(endpoint, answer).await?;
         return Ok(None);
     }
     if frame.is::<rtk_broker::wire::NoticeDeliver>() {
@@ -1691,12 +1731,10 @@ async fn handle_frame(
         let end: CursorEnd = frame.open()?;
         if let Some(after) = inflight.read_after.get(&end.space).copied() {
             if end.through < after {
-                endpoint.set_regressed(true);
-                status.send_replace(ClientStatus::BrokerRegressed {
-                    space: end.space,
-                    held: after,
-                    broker: end.through,
-                });
+                // Nothing more of this space can be read, and it holds up no other.
+                inflight.read_after.remove(&end.space);
+                inflight.catching_up.remove(&end.space);
+                report_regression(endpoint, status, end.space, after, end.through).await?;
                 return Ok(None);
             }
             if end.through > after {
@@ -1717,16 +1755,29 @@ async fn handle_frame(
         if let Some(held) = held
             && end.through < held
         {
-            // The broker's record is older than this endpoint's own state (§4.6, §19). The
-            // endpoint stops E2/E3 work before anyone is told.
-            tracing::warn!(target: "rtk_sdk", "broker-record-regressed");
-            endpoint.set_regressed(true);
-            status.send_replace(ClientStatus::BrokerRegressed {
-                space: end.space,
-                held,
-                broker: end.through,
-            });
+            report_regression(endpoint, status, end.space, held, end.through).await?;
+        } else if held.is_some() && endpoint.broker_regressed() {
+            // The operator restored what was missing: this space's record is whole again.
+            let space = end.space;
+            let left = endpoint
+                .run_changed(move |ctx| {
+                    crate::contradiction::caught_up(ctx, Some(space))?;
+                    crate::contradiction::held(ctx.tx)
+                })
+                .await?;
+            endpoint.set_regressed(left);
+            if !left {
+                // A new session says that it is connected, and sends what was held.
+                return Ok(Some(SessionEnd::Lost(None)));
+            }
         }
+    } else if frame.is::<Receipts>() {
+        endpoint.quorum_receipts(&frame.open()?).await?;
+    } else if frame.is::<rtk_broker::quorum::QuorumState>() {
+        let state: rtk_broker::quorum::QuorumState = frame.open()?;
+        endpoint
+            .run_changed(move |ctx| crate::quorum::settle(ctx, state))
+            .await?;
     } else if frame.is::<Denial>() {
         let denial: Denial = frame.open()?;
         endpoint
@@ -1746,6 +1797,35 @@ async fn handle_frame(
         }));
     }
     Ok(None)
+}
+
+/// The broker's record is older than this endpoint's own state (§4.6, §19). Unless its human took
+/// that loss already, the endpoint stops E2/E3 work before anyone is told.
+async fn report_regression(
+    endpoint: &Endpoint,
+    status: &watch::Sender<ClientStatus>,
+    space: SpaceId,
+    held: Seq,
+    broker: Seq,
+) -> Result<()> {
+    let of = crate::Regression {
+        space: Some(space),
+        held: held.0,
+        broker: broker.0,
+    };
+    if endpoint
+        .run_changed(move |ctx| crate::contradiction::regressed(ctx, of))
+        .await?
+    {
+        tracing::warn!(target: "rtk_sdk", "broker-record-regressed");
+        endpoint.set_regressed(true);
+        status.send_replace(ClientStatus::BrokerRegressed {
+            space,
+            held,
+            broker,
+        });
+    }
+    Ok(())
 }
 
 /// Act on the broker's refusal of a message. Whether the refusal was recorded: the message is
@@ -1835,11 +1915,6 @@ impl Endpoint {
         self.inner
             .regressed
             .load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    /// Resolve a reported regression once the owner has reconciled with the broker.
-    pub fn resolve_regression(&self) {
-        self.set_regressed(false);
     }
 
     /// The typed denial a recipient returned for one of this endpoint's messages.

@@ -35,6 +35,9 @@ fn published_registry_is_unique_and_excludes_forbidden_primitives() {
             assert!(
                 search_name.starts_with("message")
                     || search_name.starts_with("directory")
+                    // The posts of a transparent space (PRD §6.2, §6.10).
+                    || words.ends_with(&["space", "search"])
+                    || search_name == "space.search/1"
                     || name == "local-search",
                 "people search: {name}"
             );
@@ -239,7 +242,7 @@ fn inapplicable_outcomes_are_rejected_by_constructor_and_decoder() {
         reply,
     };
     assert!(serde_json::to_vec(&response).is_err());
-    assert_eq!(ops::Inbox::spec().schema_id().as_str(), "cli.json.inbox/3");
+    assert_eq!(ops::Inbox::spec().schema_id().as_str(), "cli.json.inbox/4");
 }
 
 #[test]

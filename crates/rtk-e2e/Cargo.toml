@@ -10,6 +10,8 @@ publish.workspace = true
 
 [dependencies]
 reqwest = { workspace = true, features = ["blocking"] }
+# A dependency here also reaches `credential-load`, which runs inside a confined cell that forbids
+# what Tokio's signal handling opens. Everything else belongs in the dev-dependencies.
 
 [dev-dependencies]
 rtk-wasm.workspace = true
@@ -22,7 +24,7 @@ syn.workspace = true
 proc-macro2.workspace = true
 rtk-api.workspace = true
 rtk-ipc.workspace = true
-rtkd-core = { workspace = true, features = ["notify"] }
+rtkd-core = { workspace = true, features = ["notify", "test-support"] }
 rtk-gateway.workspace = true
 rtk-calls.workspace = true
 rtk-custodian.workspace = true
@@ -61,7 +63,7 @@ rand_core.workspace = true
 rand_chacha.workspace = true
 tokio-util.workspace = true
 tracing-subscriber.workspace = true
-nix = { workspace = true, features = ["signal", "process", "term"] }
+nix = { workspace = true, features = ["signal", "process", "ptrace", "term", "uio"] }
 futures = { workspace = true, features = ["std", "async-await"] }
 bytes.workspace = true
 http.workspace = true
@@ -75,8 +77,14 @@ rusqlite.workspace = true
 deadpool-postgres.workspace = true
 tokio-postgres.workspace = true
 data-encoding.workspace = true
+url.workspace = true
 rcgen = { workspace = true, features = ["x509-parser"] }
 ct-merkle.workspace = true
+
+[[test]]
+name = "system_install"
+path = "tests/system_install.rs"
+harness = false
 
 [[test]]
 name = "hostile_host"

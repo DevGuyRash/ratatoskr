@@ -37,16 +37,21 @@ pub use protocol::{
     Secret as AuthoritySecret, call_local_authority,
 };
 
-const IDENTITY_KEY: &str = "rtk-authority.identity";
+/// The authority's online signing key in its key store.
+pub(crate) const IDENTITY_KEY: &str = "rtk-authority.identity";
 const SEED_KEY: &str = "rtk-authority.kt-seed";
 
 /// The root-pinned `state_dir/authority/configuration.rce`. The org root signs the
 /// configuration offline; the role holds only its public key.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthorityRoleConfiguration {
     pub root: VerifyingKey,
     pub organization: Signed<rtk_authority::OrgConfiguration>,
+    /// Online keys of the org certified again under `root` after an earlier root was replaced
+    /// (§18.6): principals enrolled under them stay enrolled.
+    #[serde(default)]
+    pub recertified: Vec<rtk_identity::IdentityAuthorityKeyCertificate>,
     /// PostgreSQL primary and journal. Absent, the role keeps local SQLite files whose journal
     /// never qualifies as independent, so a restore over it fails closed (§19).
     pub postgres: Option<AuthorityPostgres>,
@@ -59,13 +64,13 @@ pub struct AuthorityRoleConfiguration {
 
 /// Public routing data. The password is the PostgreSQL client's own private credential, never
 /// part of this file.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthorityPostgres {
     pub primary: AuthorityDatabase,
     pub journal: AuthorityDatabase,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthorityDatabase {
     pub connection: String,
@@ -358,6 +363,9 @@ async fn provisioned(
     .map_err(domain)?
 }
 
+/// How long before its certificate lapses the authority starts to warn.
+const RENEWAL_NOTICE: rtk_types::DurationMs = rtk_types::DurationMs::from_days(60);
+
 async fn serve<P: JournalApplier + 'static, J: JournalStore + 'static>(
     mut context: RoleContext,
     primary: Arc<P>,
@@ -372,13 +380,17 @@ async fn serve<P: JournalApplier + 'static, J: JournalStore + 'static>(
     pool: Arc<rtk_crypto::ComputePool>,
 ) -> Result<()> {
     let org = configuration.organization.statement.org;
+    let mut root = rtk_identity::OrgRoot::new(org, configuration.root);
+    for certificate in configuration.recertified {
+        root.recertify(certificate).map_err(domain)?;
+    }
     let lease = acquire_lease(journal.as_ref(), org).await?;
     let service = Authority::open(
         primary,
         journal,
         lease,
         configuration.organization,
-        rtk_identity::OrgRoot::new(org, configuration.root),
+        root,
         keys,
         IDENTITY_KEY.into(),
         Arc::new(rtk_env::SystemClock),
@@ -400,6 +412,17 @@ async fn serve<P: JournalApplier + 'static, J: JournalStore + 'static>(
         Arc::new(network),
         context.cancellation.clone(),
     ));
+    let lapses = service.configuration().authority.expiry;
+    tasks.spawn(async move {
+        // Nothing renews the certificate by itself, and the org stops with it (§4.1).
+        loop {
+            let left = lapses.saturating_since(rtk_env::Clock::now(&rtk_env::SystemClock));
+            if left <= RENEWAL_NOTICE {
+                tracing::warn!(target: "rtk_service", lapses = %lapses.rfc3339(), "the authority's certificate lapses soon, and nobody of the org can connect after that: rotate the org's root (`rtkd org-root rotate`)");
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(24 * 60 * 60)).await;
+        }
+    });
     let mut sessions = opaque::Sessions::default();
     context.ready()?;
     let result = loop {
@@ -442,7 +465,14 @@ async fn answer<P: JournalApplier, J: JournalStore>(
 ) -> (Reply, Option<Secret>) {
     if let Some(query) = request.strip_prefix(&[enrollment::STANDING]) {
         let reply = match enrollment::standing(service, query).await {
-            Ok(()) => Reply::Completed(AuthorityResponse::Done),
+            Ok(_) => Reply::Completed(AuthorityResponse::Done),
+            Err(error) => Reply::Refused(error),
+        };
+        return (reply, None);
+    }
+    if let Some(query) = request.strip_prefix(&[enrollment::LISTING]) {
+        let reply = match enrollment::listing(service, query).await {
+            Ok(listing) => Reply::Completed(listing),
             Err(error) => Reply::Refused(error),
         };
         return (reply, None);
@@ -572,6 +602,10 @@ async fn dispatch<P: JournalApplier, J: JournalStore>(
                 .approve_device_code(ticket, confirmation, certificate)
                 .await?,
         )),
+        Request::BindRecoverySigner(binding) => {
+            service.bind_recovery_signer(binding).await?;
+            Response::Done
+        }
         Request::PollDeviceCode(poll) => {
             Response::DeviceCodeResult(service.poll_device_code(poll).await?.map(Box::new))
         }

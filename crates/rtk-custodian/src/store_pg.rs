@@ -87,6 +87,85 @@ pub(crate) async fn migrate(pool: &deadpool_postgres::Pool) -> Result<()> {
     session.commit().await
 }
 
+/// Replacing the whole store for a restored custody backup (§7.9, §7.11 "Backups"). The store
+/// waits under other names, and each step is one transaction, so a crash leaves either the
+/// original in place or all of it aside.
+const TABLES: [&str; 4] = [
+    "custodian_records",
+    "custodian_head",
+    "custodian_verifier",
+    "custodian_seeds",
+];
+
+/// Whether an original store waits aside. Taken under the schema lock.
+async fn aside(client: &deadpool_postgres::Client) -> Result<bool> {
+    client
+        .execute("SELECT pg_advisory_xact_lock($1)", &[&MIGRATION_LOCK])
+        .await
+        .map_err(pg("lock custodian schema"))?;
+    client
+        .query_one(
+            "SELECT to_regclass('custodian_head_before_restore') IS NOT NULL",
+            &[],
+        )
+        .await
+        .map(|row| row.get(0))
+        .map_err(pg("find a custodian store set aside"))
+}
+
+async fn replace(pool: &deadpool_postgres::Pool, step: impl Fn(bool) -> String) -> Result<()> {
+    let session = Session::begin(pool, "READ COMMITTED").await?;
+    let client = session.client()?;
+    let aside = aside(client).await?;
+    client
+        .batch_execute(&step(aside))
+        .await
+        .map_err(pg("replace the custodian store"))?;
+    session.commit().await
+}
+
+fn drop_tables(suffix: &str) -> String {
+    TABLES
+        .map(|table| format!("DROP TABLE IF EXISTS {table}{suffix};"))
+        .concat()
+}
+
+/// Make room for a restore. An original already aside stays the one kept, and what is in its
+/// place is a restore that did not finish.
+pub async fn set_aside(pool: &deadpool_postgres::Pool) -> Result<()> {
+    replace(pool, |aside| {
+        if aside {
+            drop_tables("")
+        } else {
+            TABLES
+                .map(|table| {
+                    format!("ALTER TABLE IF EXISTS {table} RENAME TO {table}_before_restore;")
+                })
+                .concat()
+        }
+    })
+    .await
+}
+
+/// Put an original store that is aside back, over whatever a restore left in its place.
+pub async fn put_back(pool: &deadpool_postgres::Pool) -> Result<()> {
+    replace(pool, |aside| {
+        if !aside {
+            return String::new();
+        }
+        drop_tables("")
+            + &TABLES
+                .map(|table| format!("ALTER TABLE {table}_before_restore RENAME TO {table};"))
+                .concat()
+    })
+    .await
+}
+
+/// The restore succeeded: the original goes.
+pub async fn discard_aside(pool: &deadpool_postgres::Pool) -> Result<()> {
+    replace(pool, |_| drop_tables("_before_restore")).await
+}
+
 pub(crate) async fn head(pool: &deadpool_postgres::Pool) -> Result<Option<HeadRecord>> {
     let client = pool
         .get()
@@ -216,7 +295,8 @@ pub(crate) async fn commit(pool: &deadpool_postgres::Pool, write: Write) -> Resu
     if let Some(seeds) = &write.seeds {
         client
             .execute(
-                "INSERT INTO custodian_seeds (id, wrapped) VALUES (1, $1)",
+                "INSERT INTO custodian_seeds (id, wrapped) VALUES (1, $1)
+                 ON CONFLICT (id) DO UPDATE SET wrapped = excluded.wrapped",
                 &[seeds],
             )
             .await

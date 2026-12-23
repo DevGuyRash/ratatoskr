@@ -335,6 +335,7 @@ async fn admission_carriers_cannot_poison_another_space_or_committer() {
                     expiry: pki
                         .now()
                         .saturating_add(rtk_types::DurationMs::from_hours(1)),
+                    redemption: None,
                 },
                 &key,
             )
@@ -486,6 +487,15 @@ async fn an_invite_holder_cannot_remove_a_peer_without_that_peers_rejoin_consent
         after.state,
         SpaceState::Contradicted,
         "the unauthorized MLS commit is refused before merging"
+    );
+    // The commit is signed by the member that made it: the others can go on without it, from
+    // the last position before it (§7.7).
+    assert_eq!(
+        alice.endpoint.fork_response(space).await.unwrap(),
+        rtk_sdk::ForkResponse::MemberReinitialize {
+            member: raw.principal,
+            checkpoint: rtk_types::Seq(accepted.annotation.statement.seq.0 - 1),
+        }
     );
     assert_eq!(after.epoch, info.epoch);
     assert!(after.devices.contains(&alice.device));

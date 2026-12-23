@@ -105,7 +105,10 @@ pub struct UseContext<'a> {
     pub operation_effect: EffectClass,
     pub custody: Custody,
     pub enforcement: rtk_types::EnforcementClass,
+    /// The custodian as the policy names it.
     pub custodian: CustodianId,
+    /// The custodian as its leakage slices name it: the two differ once it rotated its key.
+    pub ledger_owner: CustodianId,
     pub destination: &'a Destination,
     pub network_policy_allowed: bool,
     pub adapter: Option<&'a AdapterAdmission<'a>>,
@@ -796,7 +799,7 @@ impl UseState {
             let created = new_ledger.reserve(
                 context.release,
                 context.leak_slice,
-                context.custodian,
+                context.ledger_owner,
                 clause.response_alphabet,
             )?;
             if !created {
@@ -848,7 +851,7 @@ impl UseState {
             response_alphabet: clause.response_alphabet,
             charge_source: crate::release::ChargeSource {
                 slice: context.leak_slice,
-                custodian: context.custodian,
+                custodian: context.ledger_owner,
             },
             output,
             candidates,
@@ -1061,7 +1064,7 @@ impl UseState {
         let mut next_ledger = ledger.clone();
         next_ledger.transfer(
             input.leakage.source,
-            input.source_custodian,
+            input.leakage.owner,
             input.leakage.child,
             input.grant.custodian,
             input.leakage.bits,
@@ -1097,6 +1100,8 @@ impl UseState {
 #[derive(Clone, Copy, Debug)]
 pub struct LeakTransfer {
     pub source: SliceId,
+    /// The relaying custodian as its leakage slices name it.
+    pub owner: CustodianId,
     pub child: SliceId,
     pub bits: u32,
 }

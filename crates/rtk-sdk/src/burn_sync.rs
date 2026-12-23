@@ -157,7 +157,9 @@ impl BrokerClient {
                                     space,
                                     tombstone.statement.seq,
                                 )?
-                                .is_some()
+                                // Without content there is nothing to delete, and the notice in
+                                // the log is judged on its own.
+                                .is_some_and(|held| held.has_content())
                                     && !crate::facts::has_verified_tombstone(
                                         ctx.tx, tombstone,
                                     )? =>

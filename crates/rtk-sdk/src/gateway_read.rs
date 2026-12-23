@@ -49,18 +49,11 @@ pub struct GatewayDisclosure {
     pub recipients: GatewayRecipients,
     pub possible: bool,
 }
-/// Plaintext is returned only after the disclosure transaction commits. No Debug or Serialize
-/// implementation exists: surfaces explicitly choose the fields to release.
+/// Plaintext is returned only after the disclosure transaction commits.
 pub struct PreparedGatewayRead {
-    pub message: MessageRef,
-    pub payload: Payload,
-    pub author: PrincipalId,
-    pub thread: rtk_types::ThreadId,
-    pub at: Timestamp,
-    pub reply_to: Option<MessageRef>,
-    pub refs: Vec<rtk_proto::Locator>,
-    /// Display metadata only; attachment keys never leave the endpoint through this view.
-    pub attachments: Vec<rtk_api::dto::AttachmentInfo>,
+    /// What the delegate may see: no secret envelope or attachment key, and mentions resolved only
+    /// within the thread it reads (§6.8).
+    pub view: rtk_api::dto::MessageView,
     pub disclosure: GatewayDisclosure,
 }
 impl DelegatedEndpoint {
@@ -170,27 +163,8 @@ impl DelegatedEndpoint {
                     recipients,
                 )?;
                 rtk_env::failpoint!("gateway.before_plaintext")?;
-                let held = crate::receive::message(ctx.tx, message.space, message.seq)?
-                    .ok_or(Outcome::NotFound)?;
                 Ok(Ok(PreparedGatewayRead {
-                    message,
-                    payload: body.payload,
-                    author: held.sender,
-                    thread: held.header.statement.thread,
-                    at: held.annotation.statement.delivered_at,
-                    reply_to: body.reply_to,
-                    refs: body.refs,
-                    attachments: body
-                        .attachments
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, a)| rtk_api::dto::AttachmentInfo {
-                            index: index as u32,
-                            name: a.name,
-                            media_type: a.media_type,
-                            size: a.size,
-                        })
-                        .collect(),
+                    view: view(ctx, message, &body)?,
                     disclosure,
                 }))
             })
@@ -246,7 +220,7 @@ impl DelegatedEndpoint {
                         header_digest: *header_digest,
                     };
                     match content(ctx, message, &recipients.gateway)? {
-                        Ok(body) => bodies.push(body.payload),
+                        Ok(body) => bodies.push(view(ctx, message, &body)?),
                         Err(outcome) => return Ok(Err(outcome)),
                     }
                 }
@@ -353,6 +327,49 @@ impl crate::Endpoint {
         })
         .await
     }
+}
+/// Whether a delegate that may read `reply` may also read the excerpt it quotes. The excerpt is the
+/// quoted author's: that author's consent and the delegate's thread decide, and where this endpoint
+/// does not hold the target neither can be established (§12.9, §17.4).
+fn quotable(
+    ctx: &Ctx<'_>,
+    reply: &crate::receive::MessageRecord,
+    target: MessageRef,
+) -> Result<std::result::Result<(), Outcome>> {
+    let Some(quoted) = crate::receive::message(ctx.tx, target.space, target.seq)?
+        .filter(|quoted| quoted.reference() == target && quoted.has_content())
+    else {
+        return Ok(Err(Outcome::TargetUnavailable));
+    };
+    if quoted.header.statement.thread != reply.header.statement.thread {
+        return Ok(Err(Outcome::NotVisible));
+    }
+    let body = crate::receive::held_body(ctx.tx, &quoted)?;
+    crate::receive::verdict(crate::derivation::author_consent(
+        ctx,
+        target,
+        quoted.sender,
+        &body,
+        rtk_policy::DerivativeKind::Snapshot,
+    ))
+    .map(|consent| consent.map_err(|_| Outcome::QuoteDeniedByAuthor))
+}
+/// What a delegate sees of a message [`content`] let it read.
+fn view(
+    ctx: &mut Ctx<'_>,
+    message: MessageRef,
+    body: &rtk_proto::SealedBody,
+) -> Result<rtk_api::dto::MessageView> {
+    let held =
+        crate::receive::message(ctx.tx, message.space, message.seq)?.ok_or(Outcome::NotFound)?;
+    let mut view = crate::dispatch::sealed_view(ctx, message, body)?;
+    if let (Some(target), Some(reply)) = (body.reply_to, view.reply.as_mut())
+        && let Err(outcome) = quotable(ctx, &held, target)?
+    {
+        reply.hide_quote(outcome);
+    }
+    let mentions = crate::surface::scoped_mentions(ctx, &held, &view)?;
+    crate::surface::held_view(ctx, &held, view, mentions)
 }
 fn persist(ctx: &Ctx<'_>, disclosure: GatewayDisclosure) -> Result<()> {
     crate::effect::record_disclosure(ctx, &disclosure.intent)?;
@@ -485,7 +502,16 @@ fn content(
         return Ok(Err(Outcome::NotVisible));
     }
     let body = crate::receive::held_body(ctx.tx, &held)?;
-    if matches!(body.payload, Payload::Secret(_) | Payload::Control(_)) {
+    // A report is the moderator's to open, not a delegate's: it can hold what the delegate may not
+    // read (§9.4, §17.4). An introduction is airlock content (§12.9).
+    if matches!(
+        body.payload,
+        Payload::Secret(_)
+            | Payload::Control(_)
+            | Payload::Report(_)
+            | Payload::Introduction(_)
+            | Payload::JoinRequest(_)
+    ) {
         return Ok(Err(Outcome::NotVisible));
     }
     crate::derivation::author_consent(

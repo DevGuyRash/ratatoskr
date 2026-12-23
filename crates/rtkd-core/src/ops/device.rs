@@ -50,8 +50,7 @@ pub(super) async fn dispatch(
         }
         (OperationId::Enroll, Request::Enroll(input)) => {
             if let Some(link) = input.link {
-                return crate::identity::enroll_link(&runtime, &context.lifecycle.shutdown, link)
-                    .await;
+                return crate::identity::enroll_link(&runtime, &context, link).await;
             }
             let identity = endpoint.identity().await.map_err(domain)?;
             if input.new_device
@@ -91,6 +90,8 @@ pub(super) async fn dispatch(
                     presentation: None,
                     recovery_code: None,
                     admission: None,
+                    handover: None,
+                    note: None,
                 },
             )
         }

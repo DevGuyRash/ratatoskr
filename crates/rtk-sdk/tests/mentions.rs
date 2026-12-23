@@ -3,9 +3,71 @@ mod common;
 use common::{Member, Pki, WAIT, eventually, introduce, join};
 use rtk_policy::SpaceTemplate;
 use rtk_proto::{Mention, MentionTarget, PrincipalKind};
-use rtk_sdk::{BrokerClient, MentionResult, SpaceKind};
-use rtk_types::{HasOutcome, Outcome};
+use rtk_sdk::{BrokerClient, MentionResult, RoleMutation, RoleWrite, SpaceKind};
+use rtk_types::{Generation, HasOutcome, Outcome, PrincipalId, SpaceId, ThreadId};
 use std::collections::BTreeSet;
+
+fn text(space: SpaceId, thread: ThreadId, text: &str, mention: Mention) -> rtk_sdk::Compose {
+    let mut compose = rtk_sdk::Compose::new(
+        space,
+        thread,
+        rtk_proto::Payload::Text(rtk_proto::TextPayload {
+            text: text.into(),
+            supersedes: None,
+        }),
+    );
+    compose.mentions.push(mention);
+    compose
+}
+
+/// Sequence the next version of `reviewers` from Alice and wait until both members hold it.
+async fn role(
+    alice: &Member,
+    a: &BrokerClient,
+    bob: &Member,
+    space: SpaceId,
+    expected: u64,
+    holders: BTreeSet<PrincipalId>,
+    rights: &[&str],
+) {
+    let id = alice
+        .endpoint
+        .write_role(
+            space,
+            RoleWrite {
+                role: "reviewers".into(),
+                expected: Generation(expected),
+                rights: rights
+                    .iter()
+                    .map(|right| rtk_policy::Right::new(*right).unwrap())
+                    .collect(),
+                constraints: BTreeSet::new(),
+                holders,
+                parents: Vec::new(),
+                expires: None,
+                reason: "who reviews".into(),
+                stop: BTreeSet::new(),
+            },
+            if expected == 0 {
+                RoleMutation::Create
+            } else {
+                RoleMutation::Edit
+            },
+        )
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    for member in [alice, bob] {
+        eventually(&member.endpoint, || async {
+            member
+                .endpoint
+                .role_record(space, "reviewers".into())
+                .await
+                .is_ok_and(|record| record.version == Generation(expected + 1))
+        })
+        .await;
+    }
+}
 
 async fn roles<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>)
 where
@@ -26,64 +88,46 @@ where
         .unwrap();
     join(pki, &alice, &a, &bob, space).await;
     let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let thread_text = "ask @reviewers";
+    let mention = |role: &str, membership_epoch| Mention {
+        target: MentionTarget::Role {
+            role: role.into(),
+            membership_epoch,
+        },
+        start: 4,
+        end: 14,
+    };
+    // A role the space does not have is plain text, and @all needs its own right.
+    for (role, refusal) in [
+        ("reviewers", Outcome::MentionUnresolved),
+        (rtk_sdk::ALL_MEMBERS_ROLE, Outcome::PolicyDenied),
+    ] {
+        assert_eq!(
+            alice
+                .endpoint
+                .send(text(space, thread, thread_text, mention(role, 0)))
+                .await
+                .unwrap_err()
+                .outcome(),
+            refusal
+        );
+    }
+    // The role is the space's named role, and its version is the membership epoch.
+    role(&alice, &a, &bob, space, 0, [bob.principal].into(), &[]).await;
+    let queued = text(space, thread, thread_text, mention("reviewers", 0));
+    let id = alice.endpoint.send(queued).await.unwrap();
+    // Bob leaves the role after the mention: it addressed him all the same.
+    role(&alice, &a, &bob, space, 1, BTreeSet::new(), &[]).await;
     assert_eq!(
-        bob.endpoint
-            .publish_role(space, "reviewers".into(), BTreeSet::from([bob.principal]))
+        alice
+            .endpoint
+            .send(text(space, thread, thread_text, mention("reviewers", 1)))
             .await
             .unwrap_err()
             .outcome(),
-        Outcome::PolicyDenied
+        Outcome::PolicyInputStale,
+        "a mention addresses the membership in force when it is sent"
     );
-    assert_eq!(
-        bob.endpoint
-            .publish_role(
-                space,
-                rtk_sdk::ALL_MEMBERS_ROLE.into(),
-                BTreeSet::from([alice.principal, bob.principal])
-            )
-            .await
-            .unwrap_err()
-            .outcome(),
-        Outcome::PolicyDenied
-    );
-    let id = alice
-        .endpoint
-        .publish_role(space, "reviewers".into(), BTreeSet::from([bob.principal]))
-        .await
-        .unwrap();
-    a.wait_accepted(id, WAIT).await.unwrap();
-    eventually(&bob.endpoint, || async {
-        bob.endpoint
-            .role_membership(space, "reviewers".into(), 1)
-            .await
-            .unwrap()
-            .is_some()
-    })
-    .await;
-    let id = alice
-        .endpoint
-        .publish_role(space, "reviewers".into(), BTreeSet::new())
-        .await
-        .unwrap();
-    a.wait_accepted(id, WAIT).await.unwrap();
-    // Historical role addressing continues to name Bob after the role's membership changes.
-    let id = alice
-        .endpoint
-        .send_role_mention(
-            space,
-            thread,
-            "reviewers".into(),
-            Mention {
-                target: MentionTarget::Role {
-                    role: "reviewers".into(),
-                    membership_epoch: 1,
-                },
-                start: 0,
-                end: 9,
-            },
-        )
-        .await
-        .unwrap();
     a.wait_accepted(id, WAIT).await.unwrap();
     let message = alice.endpoint.sent_ref(id).await.unwrap();
     eventually(&bob.endpoint, || async {
@@ -126,6 +170,46 @@ where
             .await
             .unwrap(),
         MentionResult::Unresolved
+    );
+    // The role regains Bob, and lets Alice mention everybody.
+    role(
+        &alice,
+        &a,
+        &bob,
+        space,
+        2,
+        [alice.principal, bob.principal].into(),
+        &["mention:all"],
+    )
+    .await;
+    let id = alice
+        .endpoint
+        .send(text(
+            space,
+            thread,
+            thread_text,
+            mention(rtk_sdk::ALL_MEMBERS_ROLE, 0),
+        ))
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let group = alice.endpoint.sent_ref(id).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.inbox_entry(group).await.unwrap().is_some()
+    })
+    .await;
+    assert!(
+        bob.endpoint
+            .inbox_entry(group)
+            .await
+            .unwrap()
+            .unwrap()
+            .mentioned
+    );
+    assert_eq!(
+        alice.endpoint.mention_results(group).await.unwrap(),
+        vec![(bob.principal, MentionResult::Valid)],
+        "a group mention reports on everybody but its sender"
     );
     // Pull needs explicit target permission and still applies only to an expanded audience.
     let rtk_sdk::SdkError::CeremonyRequired(proposal) = bob
@@ -244,19 +328,12 @@ where
         space,
         thread,
         rtk_proto::Payload::Text(rtk_proto::TextPayload {
-            text: "reviewers".into(),
+            text: thread_text.into(),
             supersedes: None,
         }),
     );
     compose.audience = rtk_proto::Audience::Principals(BTreeSet::from([bob.principal]));
-    compose.mentions.push(Mention {
-        target: MentionTarget::Role {
-            role: "reviewers".into(),
-            membership_epoch: 1,
-        },
-        start: 0,
-        end: 9,
-    });
+    compose.mentions.push(mention("reviewers", 0));
     compose.wake = rtk_types::WakeLevel::Normal;
     compose.wake_targets.insert(bob.principal);
     let id = alice.endpoint.send(compose).await.unwrap();

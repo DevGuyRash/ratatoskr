@@ -47,6 +47,7 @@ pub(super) async fn dispatch(
         | Request::BridgeDetach(_)
         | Request::BridgeList(_)
         | Request::BridgeLink(_)
+        | Request::BridgeProposals(_)
         | Request::BridgeConfirm(_)) => super::bridge::dispatch(operation, request, context).await,
         _ => Err(Error::malformed("integration operation mismatch")),
     }
@@ -61,34 +62,12 @@ async fn directory(
         return Err(Error::malformed("directory query"));
     }
     let endpoint = context.endpoint()?;
-    let (origin, certificate, addresses) = endpoint.broker_http_parameters().await?;
+    let origin = endpoint.broker_origin().await?;
     let mut url = url::Url::parse(&origin).map_err(|_| Error::malformed("broker origin"))?;
     url.set_path("/v1/directory");
     url.query_pairs_mut().append_pair("q", &input.query);
     let destination = rtk_net::Destination::parse(url.as_str()).map_err(domain)?;
-    let mut policy = rtk_net::NetworkPolicy::default();
-    policy.allowed_ports.clear();
-    policy
-        .allowed_ports
-        .insert((rtk_net::Protocol::Https, destination.port()));
-    policy
-        .internal_destinations
-        .push(rtk_net::InternalDestination {
-            origin: destination.origin().clone(),
-            addresses: addresses.into_iter().collect(),
-        });
-    let tls = rtk_net::tls::ClientTls::new(
-        rtk_net::tls::TrustRoots::Private(vec![certificate.into()]),
-        None,
-        None,
-        Arc::new(rtk_env::SystemClock),
-    )
-    .map_err(domain)?;
-    let network = rtk_net::Network::new(
-        policy,
-        Arc::new(rtk_net::SystemDns::new().map_err(domain)?),
-        tls,
-    );
+    let network = endpoint.broker_network().await?;
     let fetcher = rtk_sdk::public_fetch::PublicFetcher::new(
         network,
         context.state_dir.clone(),

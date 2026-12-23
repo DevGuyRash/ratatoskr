@@ -167,6 +167,7 @@ impl Custodian {
                     origin: record.origin,
                     relay_signers: record.relay_signers.clone(),
                     activation: None,
+                    recipient_root: record.recipient_root,
                 },
             });
         }

@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 const HOLD: &str = "egress-growth-hold";
 pub(crate) const REATTEST: &str = "rtk-sdk.admission-reattest";
+/// A member's human took note of new destinations before it sends on.
+pub(crate) const ACKNOWLEDGED_CONTROL: &str = "rtk-sdk.egress-growth-acknowledged";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EgressGrowth {
     pub member: rtk_types::PrincipalId,
@@ -20,6 +22,8 @@ pub struct EgressGrowth {
 pub struct StandingPath {
     pub id: rtk_labels::ledger::ExportedObjectId,
     pub destination: Option<rtk_labels::inventory::Destination>,
+    /// Always `None`, and ignored: a join link is part of the space's state
+    /// (`docs/notes/join-links.md`). It stays so that paths stored before keep their bytes.
     pub join: Option<rtk_labels::labels::JoinPath>,
     pub expires: rtk_types::Timestamp,
     pub revoked: bool,
@@ -46,7 +50,9 @@ pub(crate) fn declarations(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Sequence
         let key = device.certificate.statement.device_key;
         // Assurance is recomputed from authenticated org posture, never from a stored label.
         let org = member.credential.statement.org;
-        let posture = crate::posture::current(ctx.tx, &ctx.inner.trust, d.device, ctx.now)?;
+        // A locally enforced egress policy is the org's to declare (§7.5): what the device says of
+        // its own class does not establish one.
+        let posture = crate::posture::declared(ctx.tx, &ctx.inner.trust, d.device, ctx.now)?;
         let attestation: Option<Signed<OrgEgressAttestation>> = ctx.tx.get(
             "egress-org-attestation",
             &[space.as_bytes().as_slice(), d.device.as_bytes()].concat(),
@@ -244,7 +250,6 @@ pub(crate) fn standing(
     space: SpaceId,
     host: &BTreeSet<rtk_types::OperatingParty>,
 ) -> Result<(Vec<rtk_labels::labels::JoinPath>, Vec<String>)> {
-    let mut joins = Vec::new();
     let mut paths = Vec::new();
     for (_, path) in ctx
         .tx
@@ -252,9 +257,6 @@ pub(crate) fn standing(
     {
         if path.revoked || ctx.now >= path.expires {
             continue;
-        }
-        if let Some(join) = path.join {
-            joins.push(join);
         }
         if path
             .destination
@@ -264,6 +266,10 @@ pub(crate) fn standing(
             paths.push(path.description);
         }
     }
+    let policy = crate::space::find(ctx.tx, space)?.map(|record| record.policy);
+    let joins = policy.map_or_else(Vec::new, |policy| {
+        crate::join_link::label_paths(&policy, ctx.now)
+    });
     Ok((joins, paths))
 }
 impl Endpoint {
@@ -595,21 +601,14 @@ pub(crate) fn record_link_declaration(
     {
         crate::space::host_export_for(&record, sender)?;
     }
-    if record.policy.policy.min_label == rtk_types::ConfidentialityLabel::HostConfidential
-        && declaration.verb == rtk_links::LinkVerb::JoinGuest
-        && !declaration.approve_on_redeem
-    {
+    // A join link changes the space's state, so it travels as a control of that state.
+    if declaration.verb == rtk_links::LinkVerb::JoinGuest {
         return Err(Outcome::PolicyDenied.into());
     }
     let path = StandingPath {
         id: rtk_labels::ledger::ExportedObjectId::Link(declaration.link),
         destination,
-        join: (declaration.verb == rtk_links::LinkVerb::JoinGuest).then_some(
-            rtk_labels::labels::JoinPath {
-                approve_on_redeem: declaration.approve_on_redeem,
-                expires_at: declaration.expiry,
-            },
-        ),
+        join: None,
         expires: declaration.expiry,
         revoked: false,
         description: format!("link {} reaches a host-operated gateway", declaration.link),

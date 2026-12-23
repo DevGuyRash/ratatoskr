@@ -18,13 +18,15 @@ pub(super) async fn dispatch(
     let endpoint = context.endpoint()?;
     match (operation, request) {
         (OperationId::RequestSubmit, Request::RequestSubmit(input)) => {
+            // One JSON value is one intent, whatever its key order or number spelling.
+            let args = rtk_sdk::canonical_json(&input.args).map_err(domain)?;
             // The preferred request ID is selected on the first submission; it is not a
             // different logical intent when a retry supplies a fresh ID (§10.1, §10.3).
             let fields = (
                 input.space,
                 input.thread,
                 &input.operation,
-                &input.args,
+                &args,
                 &input.capability_ref,
                 input.parent_request,
                 input.deadline,
@@ -81,8 +83,10 @@ pub(super) async fn dispatch(
                             .map_err(domain)?
                     }
                 };
-                let args = rtk_codec::to_vec(&input.args)
-                    .map_err(|_| Error::malformed("request arguments"))?;
+                let args = endpoint
+                    .endpoint()
+                    .encode_arguments(&input.operation, &input.args)
+                    .map_err(domain)?;
                 let audience = if input.targets.is_empty() {
                     Audience::ThreadSubscribers
                 } else {
@@ -142,7 +146,19 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(domain)?
                 .ok_or_else(|| Error::refused(Outcome::NotFound, "request"))?;
-            crate::api::completed(operation, view(snapshot))
+            let request = Some(readable(&endpoint, snapshot.message).await?);
+            let result = match &snapshot.result {
+                Some((_, message)) => Some(readable(&endpoint, *message).await?),
+                None => None,
+            };
+            crate::api::completed(
+                operation,
+                rtk_api::dto::RequestDetail {
+                    status: view(snapshot),
+                    request,
+                    result,
+                },
+            )
         }
         (OperationId::Accept, Request::Accept(input)) => {
             let mut evidence = Vec::new();
@@ -286,8 +302,7 @@ pub(super) async fn dispatch(
             {
                 return Err(Error::refused(Outcome::Fenced, "result claim generation"));
             }
-            let output = rtk_codec::to_vec(&input.result.output)
-                .map_err(|_| Error::malformed("request result"))?;
+            let output = rtk_sdk::encode_json(&input.result.output).map_err(domain)?;
             let outbox = endpoint
                 .endpoint()
                 .send_result(
@@ -827,6 +842,26 @@ pub(super) async fn dispatch(
             crate::api::reported(operation, Outcome::DurablyQueued, None, None)
         }
         _ => unavailable(operation, "request operation is not assembled"),
+    }
+}
+
+/// A message the request's record names. Its record stays when its content burns, so that is an
+/// answer here, not a refusal (§8.7).
+async fn readable(
+    endpoint: &EndpointRuntime,
+    message: rtk_types::MessageRef,
+) -> Result<rtk_api::dto::ReadableMessage> {
+    match super::message::read(endpoint, message).await {
+        Ok(view) => Ok(rtk_api::dto::ReadableMessage::Readable {
+            message: Box::new(view),
+        }),
+        Err(error) if super::message::hidden(&error.outcome()) => {
+            Ok(rtk_api::dto::ReadableMessage::Unavailable {
+                message,
+                outcome: error.outcome(),
+            })
+        }
+        Err(error) => Err(error),
     }
 }
 

@@ -2628,7 +2628,7 @@ async fn platform_bounds_and_mms_urls_preserve_filtered_content() {
                 .clone()
                 .with_mms_media(
                     &registration,
-                    vec!["https://media.example.test/file".into()],
+                    vec![Some("https://media.example.test/file".into())],
                 )
                 .unwrap()
                 .bound_request(&registration, "sender")
@@ -2645,17 +2645,20 @@ async fn platform_bounds_and_mms_urls_preserve_filtered_content() {
                 Outcome::Malformed
             );
             assert_eq!(
-                base.with_mms_media(&registration, vec!["http://media.example.test/file".into()])
-                    .err()
-                    .unwrap()
-                    .outcome(),
+                base.with_mms_media(
+                    &registration,
+                    vec![Some("http://media.example.test/file".into())]
+                )
+                .err()
+                .unwrap()
+                .outcome(),
                 Outcome::PolicyDenied
             );
             assert_eq!(
                 delivery(String::new(), vec![], true)
                     .with_mms_media(
                         &registration,
-                        vec!["https://media.example.test/file".into()]
+                        vec![Some("https://media.example.test/file".into())]
                     )
                     .err()
                     .unwrap()

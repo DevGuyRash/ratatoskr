@@ -73,6 +73,7 @@ fn declared(
                 on_agent_host: false,
             })
             .collect(),
+        issued: None,
     };
     Signed::sign(posture, root).unwrap()
 }
@@ -197,6 +198,32 @@ pub async fn provisioned(env: &Env, config: &str) -> (Daemon, Process, String) {
 
 /// One daemon for each of `configs`, all of one org and attached to one standalone broker.
 pub async fn team(env: &Env, configs: &[&str]) -> (Vec<Daemon>, Process, String) {
+    deployment(env, configs, true).await
+}
+
+/// As [`team`], but no daemon was told who the others are.
+pub async fn strangers(env: &Env, configs: &[&str]) -> (Vec<Daemon>, Process, String) {
+    deployment(env, configs, false).await
+}
+
+/// The key of the device `daemon` runs on, with which its human answers a ceremony elsewhere. The
+/// daemon is stopped while the key is read.
+pub async fn device_key(daemon: &mut Daemon) -> SigningKey {
+    drop(daemon.process.take());
+    let key = keys(daemon.state.path())
+        .await
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    daemon.restart().await;
+    key
+}
+
+async fn deployment(
+    env: &Env,
+    configs: &[&str],
+    introduced: bool,
+) -> (Vec<Daemon>, Process, String) {
     let mut states: Vec<tempfile::TempDir> = Vec::new();
     let mut identities = Vec::new();
     let mut anchor = None;
@@ -258,7 +285,7 @@ pub async fn team(env: &Env, configs: &[&str]) -> (Vec<Daemon>, Process, String)
 
     // The deployment hands every endpoint its org's declarations while attached to its broker,
     // before the daemon runs. One daemon alone has nobody to know.
-    let known = if configs.len() > 1 {
+    let known = if introduced && configs.len() > 1 {
         directory(&identities, now)
     } else {
         Vec::new()

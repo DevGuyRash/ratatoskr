@@ -258,7 +258,7 @@ async fn serve_gate(
             break;
         }
         let answer = match decode::<GateCall>(&frame) {
-            Ok(call) => gate_call_answer(&custodian, call).await,
+            Ok(call) => answer_gate(&custodian, call).await,
             Err(e) => GateAnswer::Refused(e.outcome),
         };
         let Ok(bytes) = rtk_codec::to_vec(&answer) else {
@@ -270,7 +270,8 @@ async fn serve_gate(
     }
 }
 
-pub(crate) async fn gate_call_answer(custodian: &Custodian, call: GateCall) -> GateAnswer {
+/// One gate call, for a driver that authenticated its caller itself.
+pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
     let refused = |e: Error| GateAnswer::Refused(e.outcome);
     match call {
         GateCall::PreflightReserve(call) => custodian
@@ -325,6 +326,21 @@ pub(crate) async fn gate_call_answer(custodian: &Custodian, call: GateCall) -> G
             .record_controller_grant(*call)
             .await
             .map_or_else(refused, GateAnswer::Grant),
+        GateCall::ReserveRelay(call) => custodian
+            .reserve_relay(&call)
+            .await
+            .map_or_else(refused, |proposal| {
+                proposal.map_or(GateAnswer::Done, GateAnswer::ReserveProposal)
+            }),
+        GateCall::ReplayRelay {
+            handle,
+            child,
+            terminal,
+            items,
+        } => custodian
+            .replay_relay(handle, child, terminal, &items)
+            .await
+            .map_or_else(refused, GateAnswer::ReserveProgress),
         GateCall::Relay(call) => {
             custodian
                 .relay(*call)

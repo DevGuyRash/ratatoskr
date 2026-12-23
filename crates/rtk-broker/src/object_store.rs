@@ -1,0 +1,215 @@
+//! The object-store journals (PRD §19, §25 C3): an S3-compatible store reached through
+//! `rtk-net`, each request signed with a credential this process reads from a private file.
+//! The conditional-write protocol, the compliance locks and the qualification rules belong to
+//! [`rtk_store::ObjectJournalStore`].
+
+use std::future::Future;
+use std::io::Read;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use http::{Request, Response};
+use rtk_env::Clock;
+use rtk_net::sigv4;
+use rtk_store::{JournalStore, ObjectJournalDeployment, ObjectJournalStore, StoreError};
+use zeroize::Zeroizing;
+
+use crate::config::{BrokerConfig, ObjectStoreConfig};
+use crate::error::{BrokerError, BrokerResult};
+
+/// Three fields of at most 128, 256 and 16 384 bytes, their separators and a final newline.
+const MAX_CREDENTIALS: u64 = 17 * 1024;
+
+type Reply = Pin<Box<dyn Future<Output = Result<Response<Vec<u8>>, StoreError>> + Send>>;
+
+struct Client {
+    network: rtk_net::Network,
+    region: String,
+    credentials: PathBuf,
+    clock: Arc<dyn Clock>,
+    /// Reads the credential and signs, off the async executor.
+    pool: rtk_crypto::ComputePool,
+}
+
+/// Read the credential file: the access-key ID, the secret access key and an optional session
+/// token, one per line. It is read for each request, so a rotated credential needs no restart.
+fn read_credentials(path: &std::path::Path) -> Option<Zeroizing<Vec<u8>>> {
+    let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_CREDENTIALS as usize + 1));
+    rtk_crypto::private_fs::open(path)
+        .ok()?
+        .take(MAX_CREDENTIALS + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let end = bytes.trim_ascii_end().len();
+    bytes.truncate(end);
+    Some(bytes)
+}
+
+impl Client {
+    /// `Unavailable` when nothing was sent; `CommitUnknown` once the store may have the request.
+    async fn send(
+        self: Arc<Self>,
+        request: Request<Vec<u8>>,
+    ) -> Result<Response<Vec<u8>>, StoreError> {
+        let client = self.clone();
+        let signed = self
+            .pool
+            .submit(move || client.sign(request))
+            .map_err(|_| StoreError::Unavailable)?
+            .await
+            .map_err(|_| StoreError::Unavailable)??;
+        let limits = rtk_net::Limits {
+            request_bytes: rtk_store::MAX_OBJECT_BYTES,
+            response_bytes: rtk_store::MAX_OBJECT_BYTES,
+            ..Default::default()
+        };
+        let received = self
+            .network
+            .send(signed, limits, rtk_net::SendProgress::default())
+            .await
+            .map_err(|error| {
+                tracing::warn!(%error, "object store request failed");
+                if error.is_pre_send() {
+                    StoreError::Unavailable
+                } else {
+                    StoreError::CommitUnknown
+                }
+            })?;
+        if !received.status.is_success()
+            && !matches!(
+                received.status,
+                http::StatusCode::NOT_FOUND | http::StatusCode::PRECONDITION_FAILED
+            )
+        {
+            tracing::warn!(status = %received.status, "object store refused a request");
+        }
+        let mut response = Response::new(received.body.to_vec());
+        *response.status_mut() = received.status;
+        *response.headers_mut() = received.headers;
+        Ok(response)
+    }
+
+    fn sign(&self, request: Request<Vec<u8>>) -> Result<rtk_net::HttpRequest, StoreError> {
+        let (parts, body) = request.into_parts();
+        let destination = rtk_net::Destination::parse(&parts.uri.to_string())
+            .map_err(|_| StoreError::Unavailable)?;
+        let value = read_credentials(&self.credentials).ok_or(StoreError::Unavailable)?;
+        let credentials = sigv4::Credentials::parse(&value).map_err(|_| StoreError::Unavailable)?;
+        let mut headers = parts.headers;
+        let added = sigv4::sign(
+            &credentials,
+            &sigv4::Scope {
+                region: &self.region,
+                service: "s3",
+                at: self.clock.now(),
+            },
+            &parts.method,
+            &destination,
+            &headers,
+            &body,
+        )
+        .map_err(|_| StoreError::Unavailable)?;
+        headers.extend(added);
+        Ok(rtk_net::HttpRequest {
+            method: parts.method,
+            destination,
+            headers,
+            body: Zeroizing::new(body),
+        })
+    }
+}
+
+/// Open the authority and the execution-evidence journal. Each start probes the store's
+/// conditional writes and its compliance lock, so a store that cannot be independent stops the
+/// broker here instead of at the next restore.
+pub(crate) async fn journals(
+    config: &BrokerConfig,
+    store: &ObjectStoreConfig,
+    clock: Arc<dyn Clock>,
+) -> BrokerResult<[impl JournalStore + Clone + 'static; 2]> {
+    let ca = match &store.ca {
+        Some(path) => crate::launch::certificates(
+            &crate::launch::read(&config.state_path(path))?,
+            "object store CA certificate",
+        )?
+        .into_iter()
+        .map(|certificate| certificate.as_ref().to_vec())
+        .collect(),
+        None => Vec::new(),
+    };
+    let origin = rtk_net::Destination::parse(&store.endpoint)
+        .map_err(|_| BrokerError::Config("the object store endpoint must be an https URL".into()))?
+        .origin()
+        .as_str()
+        .to_owned();
+    let internal = if store.addresses.is_empty() {
+        Vec::new()
+    } else {
+        vec![(origin, store.addresses.clone())]
+    };
+    let network = rtk_net::Network::https(
+        std::slice::from_ref(&store.endpoint),
+        &ca,
+        &internal,
+        clock.clone(),
+    )
+    .map_err(|error| BrokerError::Config(format!("object store: {error}")))?;
+    let credentials = config.state_path(&store.credentials);
+    let usable = read_credentials(&credentials)
+        .is_some_and(|value| sigv4::Credentials::parse(&value).is_ok());
+    if !usable {
+        return Err(BrokerError::Config(
+            "object store: expected a private credentials file holding the access-key ID, the \
+             secret access key and an optional session token, one per line"
+                .into(),
+        ));
+    }
+    let client = Arc::new(Client {
+        network,
+        region: store.region.clone(),
+        credentials,
+        clock: clock.clone(),
+        pool: rtk_crypto::ComputePool::new(
+            std::num::NonZeroUsize::MIN,
+            std::num::NonZeroUsize::new(config.limits.compute_queue)
+                .unwrap_or(std::num::NonZeroUsize::MIN),
+        )
+        .map_err(|_| BrokerError::Config("object store worker unavailable".into()))?,
+    });
+    let deployment = ObjectJournalDeployment {
+        primary: store.primary.clone(),
+        journal: store.journal.clone(),
+        synchronous_ack_domains: store.synchronous_ack_domains.clone(),
+        backup_retention_days: config.operator.backup_retention_days.ok_or_else(|| {
+            BrokerError::Config(
+                "an object-store journal needs operator.backup_retention_days: its lock must \
+                 outlast every backup"
+                    .into(),
+            )
+        })?,
+        compliance_retention_days: store.retention_days,
+    };
+    let endpoint = store.endpoint.trim_end_matches('/');
+    let open = |name: &str| {
+        let client = client.clone();
+        let transport = move |request| -> Reply { Box::pin(client.clone().send(request)) };
+        let endpoint = format!("{endpoint}/{name}");
+        let deployment = deployment.clone();
+        let clock = clock.clone();
+        async move {
+            ObjectJournalStore::new_independent(&endpoint, transport, deployment, clock)
+                .await
+                .map_err(|error| match error {
+                    StoreError::Invalid(reason) => {
+                        BrokerError::Config(format!("object store: {reason}"))
+                    }
+                    error => {
+                        tracing::error!(%error, "the object store journal cannot be opened");
+                        BrokerError::from_outcome(&error)
+                    }
+                })
+        }
+    };
+    Ok([open("authority").await?, open("evidence").await?])
+}

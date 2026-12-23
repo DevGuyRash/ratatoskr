@@ -156,6 +156,7 @@ async fn signed_domain_request_round_trips_and_preserves_broker_refusals() {
             transparency_report_cadence: "test fixture only".into(),
             roles: Vec::new(),
             inclusion: None,
+            moderators: Vec::new(),
         }),
         Arc::new(ProviderPush::new(None, None)),
         dir.path().join("state"),
@@ -166,6 +167,8 @@ async fn signed_domain_request_round_trips_and_preserves_broker_refusals() {
         authorities: vec![pki.authority_cert.clone()],
         namespace: None,
         probationary: false,
+        generation: 0,
+        signers: None,
     }])
     .service(
         rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
