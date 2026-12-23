@@ -17,6 +17,8 @@ const WAIT: Duration = Duration::from_secs(120);
 /// One user's installation, with nothing in it.
 struct Installation {
     state: tempfile::TempDir,
+    /// A working directory for each agent: enrollment binds the one it runs in to its device.
+    work: tempfile::TempDir,
     daemon: Option<Child>,
 }
 
@@ -24,18 +26,21 @@ impl Installation {
     fn new() -> Self {
         Self {
             state: rtk_testkit::private_tempdir().unwrap(),
+            work: rtk_testkit::private_tempdir().unwrap(),
             daemon: None,
         }
     }
 
     fn command(&self, agent: Option<&str>, args: &[&str]) -> Command {
         let mut command = Command::new(rtk_testkit::bin_path("rtk-cli", "rtk"));
+        let work = self.work.path().join(agent.unwrap_or("owner"));
+        std::fs::create_dir_all(&work).unwrap();
         command
             .env_clear()
             .envs(rtkd_core::process::child_environment())
             .env("RTKD_BIN", rtk_testkit::bin_path("rtkd", "rtkd"))
             // The workspace check looks upwards from here: no identity of the checkout applies.
-            .current_dir(self.state.path())
+            .current_dir(work)
             .args(["--json", "--timeout-seconds", "300", "--state-dir"])
             .arg(self.state.path());
         if let Some(agent) = agent {
@@ -306,6 +311,10 @@ fn a_person_decides_who_may_write_to_them_and_reaches_their_own_agent() {
     // An agent that shares no space with a person waits for them (§12.9: a person is asked).
     let note = ["dm", person, "--note", "I am your build agent"];
     assert_eq!(machine.refused(Some("bob"), &note), "ceremony-required");
+    // Asking again goes on waiting for the same answer.
+    assert_eq!(machine.refused(Some("bob"), &note), "ceremony-required");
+    let sent = machine.done(Some("bob"), &["airlock", "list"]);
+    assert_eq!(sent["sent"].as_array().unwrap().len(), 1, "{sent}");
     let held = machine.eventually("the introduction reaches the person", || {
         machine.done(None, &["airlock", "list"])["held"]
             .as_array()
@@ -316,6 +325,11 @@ fn a_person_decides_who_may_write_to_them_and_reaches_their_own_agent() {
     assert_eq!(held["sender"], agent);
     assert_eq!(held["note"], "I am your build agent");
     let proposal = text(&held, "proposal");
+
+    // Writing to them instead starts no second conversation: it points at the one that waits.
+    let reply = machine.rtk(None, &["dm", agent]);
+    assert_eq!(reply["outcome"], "ceremony-required");
+    assert_eq!(reply["proposal_id"], proposal);
 
     // The person reads the decision first. The peer's own words are no part of it.
     let shown = machine.rtk(None, &["confirm", proposal]);
@@ -436,6 +450,10 @@ fn a_person_reaches_their_agent_without_waiting_for_it() {
     let id = text(&space, "space");
     machine.done(None, &["send", "--space", id, "--text", "hello"]);
     machine.receives(Some("bob"), "hello");
+    // Only who founded the organization invites into it: their agent cannot make up a person.
+    let invite = ["enroll", "--issue-ticket", "--human"];
+    assert_eq!(machine.refused(Some("bob"), &invite), "target-unavailable");
+    machine.done(None, &invite);
     // The installation stays the person's.
     machine.stop_daemon();
     let again = machine.done(None, &["up", "--person"]);
@@ -454,7 +472,8 @@ fn an_installation_in_another_organization_approves_and_adds_nothing_by_itself()
     let mut machine = Installation::new();
     let ticket = text(&invitation, "handoff");
     let claim = machine.done(None, &["--start-daemon", "enroll", "--ticket", ticket]);
-    let step = |link: Value| json!({"display_name": "", "link": link}).to_string();
+    let step =
+        |link: Value| json!({"new_device": false, "display_name": "", "link": link}).to_string();
     let redeem = step(json!({"step": "redeem-ticket", "claim": claim["claim"]}));
     let approval = operator.done(None, &["enroll", "--args", &redeem]);
     let install = step(json!({"step": "install", "approval": approval["approval"]}));
@@ -529,7 +548,83 @@ fn leftovers_and_a_damaged_agent_do_not_stop_the_daemon() {
         machine.done(Some("eve"), &["up"])["principal"],
         principals[0]
     );
-    assert_eq!(machine.refused(Some("bob"), &["inbox"]), "not-found");
+    // Nobody takes bob's place: the name stays theirs, and the refusal says where they are.
+    for command in [["inbox"], ["up"]] {
+        let reply = machine.rtk(Some("bob"), &command);
+        assert_eq!(reply["outcome"], "target-unavailable", "{reply}");
+        assert!(text(&reply, "reason").contains(bob.to_str().unwrap()));
+    }
+    assert_eq!(std::fs::read_dir(&agents).unwrap().count(), 2);
+    machine.stop_daemon();
+
+    // A daemon that ended while it made an agent told nobody about it: the name is free.
+    let half = agents.join(rtk_types::PrincipalId::from_bytes([9; 16]).to_string());
+    std::fs::create_dir(&half).unwrap();
+    std::fs::write(half.join("unfinished"), b"").unwrap();
+    std::fs::write(half.join("name"), b"zoe").unwrap();
+    machine.run_daemon();
+    machine.done(Some("zoe"), &["up"]);
+    assert!(!half.exists());
+}
+
+/// An agent holds its own token and no other. With it, it does not extend what its person once
+/// allowed (§12.9, §25 F3), nor see what would do so.
+#[cfg(unix)]
+#[test]
+fn an_agent_does_not_review_its_own_consent() {
+    use std::io::Write;
+    let machine = Installation::new();
+    machine.done(None, &["up"]);
+    let rtkd = || {
+        let mut command = Command::new(rtk_testkit::bin_path("rtkd", "rtkd"));
+        command
+            .env_clear()
+            .envs(rtkd_core::process::child_environment())
+            .current_dir(machine.state.path())
+            .stdin(Stdio::piped());
+        command
+    };
+    let seed = [0x5c; 32];
+    let state = machine.state.path();
+    let mut daemon = rtkd()
+        .args(["run", "--token-stdin", "--resume-embedded", "--state-dir"])
+        .arg(state)
+        .spawn()
+        .unwrap();
+    daemon.stdin.take().unwrap().write_all(&seed).unwrap();
+    let socket = state.join("api/rtkd.sock");
+    machine.eventually("the daemon listens", || {
+        std::os::unix::net::UnixStream::connect(&socket).ok()
+    });
+    let mut minting = rtkd()
+        .args(["token", "--token-stdin", "--state-dir"])
+        .arg(state)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    minting.stdin.take().unwrap().write_all(&seed).unwrap();
+    let minted = String::from_utf8(minting.wait_with_output().unwrap().stdout).unwrap();
+    let token = minted.lines().nth(1).unwrap();
+    let as_agent = |args: &[&str]| -> Value {
+        let output = machine
+            .command(None, args)
+            .env("RTK_API_TOKEN", token)
+            .env("RTK_API_SOCKET", &socket)
+            .output()
+            .unwrap();
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["reply"].take()
+    };
+    // The token is good for what an agent does.
+    assert_eq!(as_agent(&["inbox"])["status"], "completed");
+    let reply = as_agent(&["consent", "review"]);
+    assert_eq!(reply["outcome"], "policy-denied", "{reply}");
+    assert!(text(&reply, "reason").contains("not an agent"), "{reply}");
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(daemon.id() as i32),
+        nix::sys::signal::Signal::SIGTERM,
+    )
+    .unwrap();
+    daemon.wait().unwrap();
 }
 
 /// §12.9: a restriction holds at once, also for a person who has decided nothing before.
@@ -555,7 +650,9 @@ fn a_person_blocks_somebody_at_once() {
     machine.eventually("the introduction reaches the person", || held().pop());
 
     let block = ["consent", "block", agent];
-    assert_eq!(machine.refused(None, &block), "durably-queued");
+    let reply = machine.rtk(None, &block);
+    assert_eq!(reply["outcome"], "durably-queued", "{reply}");
+    assert!(text(&reply, "reason").contains("on this device"));
     assert!(held().is_empty(), "what waited is gone");
     introduce();
     machine.eventually("the second introduction is declined", || {

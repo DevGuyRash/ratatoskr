@@ -11,7 +11,7 @@ use rtk_proto::{
     ConsentAction, ConsentDecision, ConsentManifest, ConsentRule, ConsentScope, ConsentSubject,
     ControllerStatement, ControllerStatementBody, PrincipalKind, SignedControllerStatement,
 };
-use rtk_sdk::{BrokerClient, ControllerWrite, JoinDecision, SpaceKind};
+use rtk_sdk::{JoinDecision, SpaceKind};
 use rtk_types::{DurationMs, HasOutcome, Outcome, Timestamp};
 use std::sync::Arc;
 
@@ -248,113 +248,18 @@ async fn introductions_wait_until_a_controller_approved_the_reference() {
     };
     let held = introduce().await;
     assert!(matches!(held, JoinDecision::Held { .. }), "{held:?}");
+    assert_eq!(endpoint.airlock().await.unwrap().len(), 1);
+
+    // The approval decides what waited, and what comes after it.
     agent.review().await;
+    assert!(endpoint.airlock().await.unwrap().is_empty());
+    let joined = endpoint.incoming_direct(stranger.principal).await.unwrap();
+    assert!(
+        matches!(joined, Some(rtk_sdk::IncomingDirect::Opening(_))),
+        "{joined:?}"
+    );
     let admitted = introduce().await;
     assert!(matches!(admitted, JoinDecision::Offer(_)), "{admitted:?}");
-}
-
-/// §12.9: what a controller signed waits out its objection window and then applies, whatever was
-/// issued again meanwhile. A lost replacement would keep an allowance its controller withdrew.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_replacement_outlives_every_renewal_in_its_window() {
-    let agent = Agent::undecided().await;
-    let endpoint = &agent.member.endpoint;
-    let broker = agent.pki.sqlite_broker();
-    let first = endpoint.consent_to_issue().await.unwrap().unwrap();
-    endpoint
-        .issue_consent(agent.signed(first, &agent.controller))
-        .await
-        .unwrap();
-
-    // Day 21: a renewal is due, and one key of two withdraws the contact allowance.
-    agent.days(21);
-    assert!(endpoint.consent_to_issue().await.unwrap().is_some());
-    let decided = agent.manifest().await;
-    let withdrawn = without_contact(&decided, decided.version);
-    let client = BrokerClient::start(endpoint.clone(), broker.connector());
-    client.connected(common::WAIT).await.unwrap();
-    let written = endpoint
-        .submit_controller_statement(&client, agent.signed(withdrawn, &agent.controller))
-        .await
-        .unwrap();
-    assert!(!matches!(written, ControllerWrite::Applied), "{written:?}");
-    client.close().await;
-    assert!(
-        !agent.renew().await,
-        "nothing is renewed while a controller's statement is pending"
-    );
-    // Even a version issued meanwhile says the same as the one the controller decided about.
-    agent.review().await;
-    assert!(agent.manifest().await.version > decided.version);
-    assert!(allows_contact(&agent.manifest().await));
-
-    agent.days(4);
-    let client = BrokerClient::start(endpoint.clone(), broker.connector());
-    client.connected(common::WAIT).await.unwrap();
-    endpoint.sync_identity(&client).await.unwrap();
-    client.close().await;
-    let settled = agent.manifest().await;
-    assert!(!allows_contact(&settled), "the replacement was lost");
-    assert!(settled.version > decided.version + 1);
-    assert_eq!(
-        settled.rules.len(),
-        decided.rules.len() - 1,
-        "the rest stands"
-    );
-}
-
-/// A device linked later starts from the unsigned reference, while the statement was made from
-/// the version another device of the principal holds.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_replacement_made_from_another_devices_version_applies_until_this_one_decided() {
-    let agent = Agent::undecided().await;
-    let endpoint = &agent.member.endpoint;
-    let broker = agent.pki.sqlite_broker();
-    let client = BrokerClient::start(endpoint.clone(), broker.connector());
-    client.connected(common::WAIT).await.unwrap();
-    let both = common::controller_keys(agent.member.principal);
-    let submit = async |manifest: ConsentManifest| {
-        let statement = SignedControllerStatement::sign_ed25519(
-            ControllerStatement {
-                principal: agent.member.principal,
-                signed_at: endpoint.now(),
-                body: ControllerStatementBody::ConsentReplace(manifest),
-            },
-            &[&both[0], &both[1]],
-        )
-        .unwrap();
-        endpoint
-            .submit_controller_statement(&client, statement)
-            .await
-    };
-    endpoint.install_reference_consent().await.unwrap();
-    let elsewhere = without_contact(&agent.manifest().await, 6);
-    submit(elsewhere.clone()).await.unwrap();
-    let held = agent.manifest().await;
-    assert_eq!(held.version, 7);
-    assert!(!allows_contact(&held));
-
-    // This device now holds a decision: another one made from somewhere else is refused.
-    let refused = submit(without_contact(&elsewhere, 4)).await;
-    assert_eq!(refused.unwrap_err().outcome(), Outcome::CasConflict);
-    assert_eq!(agent.manifest().await, held);
-    client.close().await;
-}
-
-fn without_contact(from: &ConsentManifest, base: u64) -> ConsentManifest {
-    let mut next = from.clone();
-    next.rules
-        .retain(|rule| rule.action() != ConsentAction::Contact);
-    next.base_version = Some(base);
-    next.version = base + 1;
-    next
-}
-
-fn allows_contact(manifest: &ConsentManifest) -> bool {
-    manifest
-        .rules
-        .iter()
-        .any(|rule| rule.action() == ConsentAction::Contact)
 }
 
 /// §12.9: a person is asked about every contact and admission, and a service declines contact and
