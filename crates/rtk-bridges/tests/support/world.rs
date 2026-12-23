@@ -445,13 +445,21 @@ impl Base {
     }
     /// The world for a bridge serving `platform`.
     pub async fn build_for(clock: Arc<dyn rtk_env::Clock>, platform: Platform) -> Box<Self> {
+        Self::build_as(clock, platform, PrincipalKind::Human).await
+    }
+    /// The same, where Alice is a principal of `kind`.
+    pub async fn build_as(
+        clock: Arc<dyn rtk_env::Clock>,
+        platform: Platform,
+        kind: PrincipalKind,
+    ) -> Box<Self> {
         let world = deployment::Deployment::start_on(clock.clone()).await;
         let pki = &world.pki;
         let alice = {
             let member = enrollment::enroll_with(
                 pki,
                 9201,
-                PrincipalKind::Human,
+                kind,
                 KeyCustody::PrincipalHeld,
                 vec![opt_in_for(platform)],
             )
