@@ -278,7 +278,6 @@ impl<T: PlatformTransport> Bridge<T> {
             report.deferred = Some(rtk_types::HasOutcome::outcome(&error));
             return Ok(report);
         }
-        self.forget_media(None).await?;
         if let Err(error) = self.delete_burned(registration, &mut report).await {
             report.deferred = Some(error.0);
             return Ok(report);
@@ -692,7 +691,6 @@ impl<T: PlatformTransport> Bridge<T> {
                 continue;
             }
             self.burn_carried(&posted).await?;
-            self.forget_media(Some(posted.message)).await?;
             if !registration.config().platform.deletes_posts() {
                 self.retire(id, posted.message).await?;
                 continue;

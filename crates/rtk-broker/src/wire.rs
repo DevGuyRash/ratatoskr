@@ -13,13 +13,15 @@
 //!
 //! - [`LogRecord::Message`]: the sender-signed header and MLS ciphertext, with the sequencing
 //!   time, the MLS epoch, and the wake level the broker granted each woken principal; in a
-//!   transparent space, the post's text and its franking opening instead of ciphertext;
+//!   transparent space, the message in the clear ([`rtk_proto::ClearMessage`]) where its kind
+//!   travels that way;
 //! - [`LogRecord::Commit`]: an MLS commit with the broker-visible roster delta (the added
 //!   devices' certificates and the removed device IDs) and the Welcome for the added devices;
 //! - [`LogRecord::Notice`]: an authority event the space's members must see in order (a policy
 //!   generation, a burn, a join request), with the authority-journal position it came from.
 //!
-//! A record holds only host-visible metadata (§3.3) and ciphertext. Delivery annotations and the
+//! A record holds only host-visible metadata (§3.3) and ciphertext, but for the clear messages of
+//! a transparent space. Delivery annotations and the
 //! `accepted-by-broker` receipt are re-derived from a record deterministically (Ed25519 signing
 //! is deterministic), so a catch-up read, a deduplicated send and the live fan-out all carry
 //! byte-identical annotations.
@@ -107,6 +109,10 @@ pub mod ops {
     pub const CONSENT_FILTER: &str = "authority.consent-filter";
     /// [`QuietHoursSubmit`](super::QuietHoursSubmit).
     pub const QUIET_HOURS: &str = "authority.quiet-hours";
+    /// [`QuietHoursRead`](super::QuietHoursRead).
+    pub const QUIET_HOURS_READ: &str = "authority.quiet-hours-read";
+    /// [`QuietHoursCurrent`](super::QuietHoursCurrent).
+    pub const QUIET_HOURS_CURRENT: &str = "authority.quiet-hours-current";
     /// [`GrantFence`](super::GrantFence).
     pub const GRANT_FENCE: &str = "authority.grant-fence";
     /// [`AuthorityAck`](super::AuthorityAck).
@@ -129,10 +135,12 @@ pub mod ops {
     pub const SEND_CHILD: &str = "send.child";
     /// [`RelayedSend`](super::RelayedSend).
     pub const SEND_RELAYED: &str = "send.relayed";
-    /// [`TransparentPost`](super::TransparentPost).
-    pub const POST: &str = "space.post";
-    /// [`PostDeliver`](super::PostDeliver).
-    pub const POST_DELIVER: &str = "space.post-deliver";
+    /// [`SpaceSearch`](super::SpaceSearch).
+    pub const SPACE_SEARCH: &str = "space.search";
+    /// [`SpaceSearchResults`](super::SpaceSearchResults).
+    pub const SPACE_SEARCH_RESULTS: &str = "space.search-results";
+    /// [`PostModeration`](super::PostModeration).
+    pub const POST_MODERATION: &str = "space.moderate-post";
     /// [`BlobPut`](crate::blob::BlobPut).
     pub const BLOB_PUT: &str = "blob.put";
     /// [`BlobSeal`](crate::blob::BlobSeal).
@@ -626,31 +634,64 @@ pub struct RelayedSend {
     pub credential: Signed<rtk_proto::PrincipalCredential>,
 }
 
-/// A post into a transparent space (§6.2: broker-readable): the sender-signed header with the
-/// text in the clear and the franking key that opens the header's content commitment over it
-/// (§9.4), so the broker can check that the text is what the sender committed to. Sequenced like
-/// any message; refused in a sealed space.
+/// Search the posts of a transparent space at the broker (§6.10, §13.1). The broker reads the
+/// query. A sealed space answers as one that does not exist.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TransparentPost {
-    /// The sender-signed header.
-    pub header: SignedHeader,
-    /// The text.
-    pub text: String,
-    /// The franking key opening the header's content commitment.
-    pub franking_key: [u8; 32],
+pub struct SpaceSearch {
+    /// The space.
+    pub space: SpaceId,
+    /// Every word of it occurs in a post found; empty finds every post.
+    pub query: String,
+    /// The order of the answer.
+    pub order: PostOrder,
+    /// Only posts sequenced before this position, for [`PostOrder::Newest`].
+    pub before: Option<Seq>,
+    /// How many posts to answer with, at most 50.
+    pub limit: u32,
 }
 
-/// A transparent post delivered to a member, with the broker's annotation.
+/// The order a search answers in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PostOrder {
+    /// Newest first.
+    #[default]
+    Newest,
+    /// By how many principals reacted, most first, over the posts with a reaction. Listed spaces
+    /// only (§6.9).
+    Reactions,
+}
+
+/// A post a search found, as a member would receive it, so that its author, order and content are
+/// checked and never believed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PostDeliver {
-    /// The broker's annotation.
-    pub annotation: SignedAnnotation,
-    /// The sender-signed header.
-    pub header: SignedHeader,
-    /// The text.
-    pub text: String,
-    /// The franking key opening the header's content commitment.
-    pub franking_key: [u8; 32],
+pub struct FoundPost {
+    /// The post.
+    pub post: rtk_proto::Deliver,
+    /// The broker's count of the reactions to it, in a Listed space.
+    pub reactions: BTreeMap<rtk_proto::ReactionToken, u32>,
+}
+
+/// Take a post of a transparent space out of what the broker shows, or put it back (§12.7,
+/// §13.1): from a principal the operator named as a moderator, member or not. The members keep
+/// what they hold: removing it there takes a burn by a holder of `burn`, whose authorization
+/// each of them can check (§8.6).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostModeration {
+    /// The post, in any of its versions.
+    pub post: MessageRef,
+    /// Whether the broker's search and feed leave it out.
+    pub hidden: bool,
+}
+
+/// What a search found.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceSearchResults {
+    /// The posts.
+    pub posts: Vec<FoundPost>,
+    /// The search stopped here; the same search `before` this position continues it. It can stop
+    /// without having found anything.
+    pub continue_before: Option<Seq>,
 }
 
 /// A generic acknowledgment of a request with no other result.
@@ -760,6 +801,18 @@ pub struct QuietHoursSubmit {
     pub hours: Option<rtk_types::QuietHours>,
 }
 
+/// Ask which quiet hours the broker applies to the caller's principal: any of its devices may
+/// have chosen them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuietHoursRead {}
+
+/// The choice in force at the broker, or none if the principal never made one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuietHoursCurrent {
+    /// The choice.
+    pub choice: Option<QuietHoursSubmit>,
+}
+
 /// Publish or update the caller's own directory card (§13.1). The first publication lists the
 /// principal: a visibility change committed journal-first (§13.9). Later publications update
 /// the card; a change of its declared availability is accepted at most once an hour.
@@ -832,7 +885,7 @@ pub enum PushPlatform {
 pub struct PushRegister {
     /// The platform.
     pub platform: PushPlatform,
-    /// The platform's device token.
+    /// The platform's device token. An empty one withdraws the device's registration.
     #[serde(with = "serde_bytes")]
     pub token: Vec<u8>,
 }
@@ -1032,15 +1085,24 @@ frame_body!(
 );
 frame_body!(JoinCardRead, caps::SIGNATURE_BINDING, ops::JOIN_CARD);
 frame_body!(
+    PostModeration,
+    caps::SIGNATURE_BINDING,
+    ops::POST_MODERATION
+);
+frame_body!(SpaceSearch, caps::SIGNATURE_BINDING, ops::SPACE_SEARCH);
+frame_body!(
     ReadmittersRead,
     caps::SIGNATURE_BINDING,
     ops::READMITTERS_READ
 );
 frame_body!(Readmitters, caps::SIGNATURE_BINDING, ops::READMITTERS);
-frame_body!(TransparentPost, caps::SIGNATURE_BINDING, ops::POST);
 frame_body!(ChildSend, caps::SIGNATURE_BINDING, ops::SEND_CHILD);
 frame_body!(RelayedSend, caps::SIGNATURE_BINDING, ops::SEND_RELAYED);
-frame_body!(PostDeliver, caps::SIGNATURE_BINDING, ops::POST_DELIVER);
+frame_body!(
+    SpaceSearchResults,
+    caps::SIGNATURE_BINDING,
+    ops::SPACE_SEARCH_RESULTS
+);
 frame_body!(PushRegister, caps::SIGNATURE_BINDING, ops::PUSH_REGISTER);
 /// Check the issuer's applied position under the current writable space lease (§18.4).
 /// The issuer alone holds the grant payload, recipient and signing material.
@@ -1366,6 +1428,8 @@ frame_body!(OrgRootRead, AUTHORITY_CAP, ops::ORG_ROOT_READ);
 frame_body!(OrgRoots, AUTHORITY_CAP, ops::ORG_ROOTS);
 frame_body!(ConsentFilterSubmit, AUTHORITY_CAP, ops::CONSENT_FILTER);
 frame_body!(QuietHoursSubmit, AUTHORITY_CAP, ops::QUIET_HOURS);
+frame_body!(QuietHoursRead, AUTHORITY_CAP, ops::QUIET_HOURS_READ);
+frame_body!(QuietHoursCurrent, AUTHORITY_CAP, ops::QUIET_HOURS_CURRENT);
 frame_body!(AuthorityAck, AUTHORITY_CAP, ops::AUTHORITY_ACK);
 frame_body!(CardPublish, AUTHORITY_CAP, ops::CARD_PUBLISH);
 frame_body!(CardEdit, AUTHORITY_CAP, ops::CARD_EDIT);
@@ -1795,7 +1859,7 @@ pub enum LogRecord {
 pub struct MessageRecord {
     /// The sender-signed header.
     pub header: SignedHeader,
-    /// The MLS ciphertext.
+    /// The MLS ciphertext, or the clear message, as it was sent.
     #[serde(with = "serde_bytes")]
     pub mls: Vec<u8>,
     /// When the broker sequenced it.
@@ -1806,8 +1870,8 @@ pub struct MessageRecord {
     pub grants: BTreeMap<PrincipalId, WakeLevel>,
     /// The wake outcome reported to the sender, when a wake was reduced.
     pub wake: Option<Outcome>,
-    /// A transparent post's text and franking key (its `mls` is then empty).
-    pub post: Option<(String, [u8; 32])>,
+    /// Always absent. It stays so that stored records keep their encoding.
+    pub post: Option<()>,
 }
 
 /// A sequenced MLS commit.
@@ -2056,6 +2120,15 @@ pub enum JournalAdmission {
     Admitted(Box<Signed<crate::identity_admission::AdmissionReceipt>>),
 }
 
+/// How the principal of a roster entry came by a join link (§13.5): the link, who created it, and
+/// the threads it may send in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Guest {
+    pub link: rtk_types::LinkId,
+    pub creator: PrincipalId,
+    pub threads: BTreeSet<rtk_types::ThreadId>,
+}
+
 /// A member device's place in a space: its principal, its key, and the position it joined at
 /// (`0` for the space's creator, the adding commit's position for every other device).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -2081,6 +2154,10 @@ pub struct RosterEntry {
     /// have a status, so omitting wire metadata never grants journal authority by default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub journal_admission: Option<JournalAdmission>,
+    /// The join link the principal came by, whose threads bound what it sends (§13.5). The
+    /// sequencer takes it from its own ticket; a member that came otherwise has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guest: Option<Guest>,
 }
 
 impl<'de> Deserialize<'de> for RosterEntry {
@@ -2097,9 +2174,12 @@ impl<'de> Deserialize<'de> for RosterEntry {
             consent: compat::Newer<Option<Signed<JoinConsent>>>,
             #[serde(default)]
             journal_admission: compat::Newer<Option<JournalAdmission>>,
+            #[serde(default)]
+            guest: compat::Newer<Option<Guest>>,
         }
         let fields: Fields = compat::fields(deserializer)?;
         Ok(RosterEntry {
+            guest: fields.guest.0,
             principal: fields.principal,
             certificate: fields.certificate,
             joined_at: fields.joined_at,
@@ -2297,25 +2377,14 @@ pub(crate) fn frame(
 ) -> BrokerResult<Option<rtk_proto::Frame>> {
     let frame = match (record, class) {
         (_, ViewClass::Skip) => return Ok(None),
-        (LogRecord::Message(m), ViewClass::Message(wake)) => match &m.post {
-            Some((text, franking_key)) => rtk_proto::Frame::wrap(
-                0,
-                &PostDeliver {
-                    annotation: signer.annotation(space, seq, generation, record, wake)?,
-                    header: m.header.clone(),
-                    text: text.clone(),
-                    franking_key: *franking_key,
-                },
-            )?,
-            None => rtk_proto::Frame::wrap(
-                0,
-                &rtk_proto::Deliver {
-                    annotation: signer.annotation(space, seq, generation, record, wake)?,
-                    header: m.header.clone(),
-                    mls: m.mls.clone(),
-                },
-            )?,
-        },
+        (LogRecord::Message(m), ViewClass::Message(wake)) => rtk_proto::Frame::wrap(
+            0,
+            &rtk_proto::Deliver {
+                annotation: signer.annotation(space, seq, generation, record, wake)?,
+                header: m.header.clone(),
+                mls: m.mls.clone(),
+            },
+        )?,
         (LogRecord::Message(m), ViewClass::Header) => rtk_proto::Frame::wrap(
             0,
             &rtk_proto::Deliver {

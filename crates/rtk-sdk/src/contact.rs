@@ -47,9 +47,6 @@ const SENT: &str = "introduction-sent";
 const RECEIVED: &str = "introduction-received";
 const INFO: &[u8] = b"ratatoskr.introduction";
 const WAIT: Duration = Duration::from_secs(10);
-/// What an invitation or a Welcome may take with the cards beside it: a step of the broker's
-/// mailbox, seven eighths of a frame, holds that and its sender's own card (rtk-broker).
-const ROOM: usize = 800 * 1024;
 /// How long a join-consent must still stand for the sender to admit it.
 const CONSENT_LEFT: DurationMs = DurationMs::from_mins(10);
 /// How often an unchanged card is published again.
@@ -121,8 +118,6 @@ struct Sent {
     /// The invitation the recipient's answer has to be to.
     invitation: InvitationDigest,
     note: Option<String>,
-    /// Whom the invitation introduced to the recipient, beside this principal.
-    introduced: BTreeSet<PrincipalId>,
     /// The recipient is in the space; what goes on is for its other devices.
     joined: bool,
     phase: Phase,
@@ -179,7 +174,6 @@ impl Sent {
             until: statement.expires,
             invitation: space::invitation_digest(&invitation)?,
             note: statement.note.clone(),
-            introduced: BTreeSet::new(),
             joined,
             phase: Phase::Seal(Box::new(invitation)),
         })
@@ -274,8 +268,7 @@ fn own_card(ctx: &mut Ctx<'_>) -> Result<IntroductionCard> {
     };
     Ok(IntroductionCard {
         key,
-        principal: IdentityCard::of(ctx, principal)?
-            .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?,
+        principal: IdentityCard::own(ctx)?,
     })
 }
 
@@ -312,7 +305,7 @@ fn current_device(ctx: &Ctx<'_>, principal: PrincipalId, device: DeviceId) -> Re
         device,
         &trust.kt,
         trust,
-        ctx.now,
+        (ctx.now, ctx.now),
         rtk_types::defaults::KT_MAX_STALENESS,
     ))?
     .is_ok())
@@ -393,7 +386,11 @@ fn open(
 fn sent_key(space: SpaceId, recipient: PrincipalId) -> Vec<u8> {
     [space.as_bytes().as_slice(), recipient.as_bytes()].concat()
 }
+/// Keep where an exchange stands. One that is over, or being ended, lets nobody in any more.
 fn put_sent(ctx: &Ctx<'_>, sent: &Sent) -> Result<()> {
+    if matches!(sent.phase, Phase::Close(_) | Phase::Done(_)) {
+        space::end_invitation(ctx, sent.space, sent.recipient, &sent.invitation)?;
+    }
     ctx.tx
         .put(SENT, &sent_key(sent.space, sent.recipient), sent)
 }
@@ -488,7 +485,6 @@ impl Endpoint {
         note: Option<String>,
     ) -> Result<()> {
         self.run_changed(move |ctx| {
-            let invitation = space::invite(ctx, space, invitee, note.clone())?;
             if let Some(mut sent) = ctx.tx.get::<Sent>(SENT, &sent_key(space, invitee))?
                 && sent.open()
             {
@@ -500,6 +496,7 @@ impl Endpoint {
                 }
                 return Ok(());
             }
+            let invitation = space::invite(ctx, space, invitee, note)?;
             room_to_send(ctx)?;
             let joined = !members_of(ctx, space, invitee)?.is_empty();
             let sent = Sent::new(ctx, invitation, joined)?;
@@ -610,18 +607,10 @@ impl Endpoint {
     ) -> Result<()> {
         let mut failure = None;
         // A stranger believes a card only for the log's proof of the devices in it.
-        if let Some(kt) = kt {
-            let me = self
-                .run(|ctx| {
-                    let me = ctx.principal()?;
-                    Ok((!current_device(ctx, me, ctx.inner.device)?).then_some(me))
-                })
-                .await?;
-            if let Some(me) = me
-                && let Err(error) = self.refresh_principal_kt(kt, me).await
-            {
-                failure = Some(error);
-            }
+        if let Some(kt) = kt
+            && let Err(error) = self.refresh_own_lookup(kt).await
+        {
+            failure = Some(error);
         }
         self.publish_introduction_card(client).await?;
         let listed: Introductions = client.request(&IntroductionList {}, WAIT).await?;
@@ -638,7 +627,7 @@ impl Endpoint {
         })
         .await?;
         for summary in listed.introductions {
-            if let Err(error) = self.receive_introduction(client, summary).await {
+            if let Err(error) = self.receive_introduction(client, kt, summary).await {
                 if !waits(&error)
                     && let Err(error) = self
                         .drop_introduction(client, summary, error.outcome() == Outcome::Malformed)
@@ -757,6 +746,7 @@ impl Endpoint {
     async fn receive_introduction(
         &self,
         client: &BrokerClient,
+        kt: Option<&crate::KtSource>,
         summary: IntroductionSummary,
     ) -> Result<()> {
         let IntroductionSummary { id, sender, .. } = summary;
@@ -790,8 +780,15 @@ impl Endpoint {
                 let Some(bytes) = read().await?.introduction else {
                     return settle(Received::Done).await;
                 };
+                let (device, key, handoff) = self
+                    .run_changed(move |ctx| open(ctx, id, sender, &bytes))
+                    .await?;
+                let JoinHandoff::Invitation(invitation, cards) = handoff else {
+                    return Err(Outcome::Malformed.into());
+                };
+                self.meet_inviter(kt, &invitation.statement, cards).await?;
                 let decided = self
-                    .run_changed(move |ctx| decide(ctx, id, sender, &bytes))
+                    .run_changed(move |ctx| decide(ctx, id, sender, (device, key), invitation))
                     .await?;
                 match decided {
                     Decided::Waits => Ok(()),
@@ -816,22 +813,27 @@ impl Endpoint {
                 let Some(bytes) = read().await?.welcome else {
                     return settle(Received::Done).await;
                 };
-                let joined = self
-                    .run_changed(move |ctx| {
-                        let (_, _, handoff) = open(ctx, id, sender, &bytes)?;
-                        let JoinHandoff::Welcome(welcome) = handoff else {
-                            return Err(Outcome::Malformed.into());
-                        };
-                        if space::invitation_digest(&welcome.invitation)? != asked.invitation {
-                            return Err(Outcome::PolicyDenied.into());
-                        }
+                let joined = async {
+                    let (_, _, handoff) = self
+                        .run_changed(move |ctx| open(ctx, id, sender, &bytes))
+                        .await?;
+                    let JoinHandoff::Welcome(welcome) = handoff else {
+                        return Err(Outcome::Malformed.into());
+                    };
+                    if space::invitation_digest(&welcome.invitation)? != asked.invitation {
+                        return Err(Outcome::PolicyDenied.into());
+                    }
+                    self.meet_members(&welcome, client).await?;
+                    self.run_changed(move |ctx| {
                         // A Welcome accepted before this step was recorded is not accepted again.
                         if !is_member(ctx, asked.space)? {
                             space::accept_welcome(ctx, welcome)?;
                         }
                         Ok(())
                     })
-                    .await;
+                    .await
+                }
+                .await;
                 match joined {
                     Ok(()) => submit(IntroductionStep::End).await?,
                     Err(error) if waits(&error) => return Err(error),
@@ -905,27 +907,19 @@ impl Endpoint {
                 match keys {
                     Some(keys) => {
                         let invitation = (**invitation).clone();
-                        let (sealed, introduced) = self
+                        let sealed = self
                             .run(move |ctx| {
                                 let statement = &invitation.statement;
-                                // The two parties of a direct space introduce themselves.
+                                // The two people of a direct space introduce themselves.
                                 let cards = match statement.group.membership {
                                     rtk_mls::MembershipLock::Pair(..) => Vec::new(),
-                                    _ => identity_card::for_invitation(ctx, statement, ROOM)?,
+                                    _ => identity_card::for_invitation(ctx, statement)?,
                                 };
-                                let introduced =
-                                    cards.iter().map(IdentityCard::principal).collect();
                                 let handoff = JoinHandoff::Invitation(invitation, cards);
-                                Ok((seal(ctx, id, recipient, &keys, handoff)?, introduced))
+                                seal(ctx, id, recipient, &keys, handoff)
                             })
                             .await?;
-                        return self
-                            .settle_introduction(Sent {
-                                introduced,
-                                phase: Phase::Submit(sealed),
-                                ..sent
-                            })
-                            .await;
+                        Phase::Submit(sealed)
                     }
                     // Every device it has here is in.
                     None if sent.joined => Phase::Done(IntroductionStatus::Accepted),
@@ -980,11 +974,9 @@ impl Endpoint {
                     }
                     crate::OutboxStatus::Failed(outcome) => return Err(outcome.into()),
                     _ => {
-                        let mut welcome = self.welcome(pending).await?;
-                        let introduced = sent.introduced.clone();
+                        let welcome = self.welcome(pending).await?;
                         let sealed = self
                             .run(move |ctx| {
-                                space::introduce(ctx, &mut welcome, &introduced, ROOM)?;
                                 let to = [(device, key)].into();
                                 seal(ctx, id, recipient, &to, JoinHandoff::Welcome(welcome))
                             })
@@ -1127,14 +1119,9 @@ impl Endpoint {
         {
             return Err(Outcome::Malformed.into());
         }
-        // The answer may be old by now, and so may what it proves of the device.
-        if let Some(kt) = kt
-            && !self
-                .run(move |ctx| current_device(ctx, recipient, device))
-                .await?
-        {
-            self.refresh_principal_kt(kt, recipient).await?;
-        }
+        // Whoever answered has to be introduced to the members, and they to it, or nobody is added.
+        self.prepare_introductions(client, kt, sent.space, recipient)
+            .await?;
         let next = self
             .run_changed(move |ctx| {
                 let key_of = sent_key(sent.space, recipient);
@@ -1321,20 +1308,16 @@ enum Decided {
     Declined,
 }
 
-/// Read an invitation `sender` sent this principal and ask its manifest (§12.9).
+/// Ask this principal's manifest about an invitation that `sender` sent it from the device `from`,
+/// whose introduction key comes with it (§12.9).
 fn decide(
     ctx: &mut Ctx<'_>,
     id: IntroductionId,
     sender: PrincipalId,
-    bytes: &[u8],
+    from: (DeviceId, X25519Public),
+    invitation: Signed<Invitation>,
 ) -> Result<Decided> {
-    let (device, key, handoff) = open(ctx, id, sender, bytes)?;
-    let JoinHandoff::Invitation(invitation, cards) = handoff else {
-        return Err(Outcome::Malformed.into());
-    };
-    for card in cards {
-        card.take(ctx)?;
-    }
+    let (device, key) = from;
     let statement = &invitation.statement;
     if statement.inviter != sender
         || statement.inviter_device != device

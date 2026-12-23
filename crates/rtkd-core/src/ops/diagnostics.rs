@@ -210,18 +210,8 @@ async fn preflight_endpoint(
         })
         .await
         .map_err(domain)?;
-    let recipients = preview
-        .info
-        .members
-        .iter()
-        .map(|principal| rtk_api::dto::RecipientPrediction {
-            principal: *principal,
-            reached: rtk_api::dto::Prediction::Unknown,
-            flagged: rtk_api::dto::Prediction::Unknown,
-            wake: None,
-            outcome: Some(Outcome::Unknown),
-        })
-        .collect();
+    let recipients = recipient_predictions(&evaluated);
+    let andons = super::governance::andons(endpoint, send.space).await?;
     crate::api::completed(
         operation,
         rtk_api::dto::PreflightResult {
@@ -241,6 +231,7 @@ async fn preflight_endpoint(
             approval_required: evaluated.effect.required_approvers != 0,
             ceremony_required: preview.ceremony_required,
             unavailable: Vec::new(),
+            andons,
             template_policy: None,
         },
     )
@@ -319,30 +310,8 @@ async fn explain(
             crate::api::completed(operation, result)?
         }
         rtk_api::dto::ExplainTarget::Revocation(id) => {
-            let client = runtime.sequencer().await?;
-            let mut entries =
-                authority_pages(&client, rtk_proto::Scope::Principal(runtime.principal())).await?;
-            for space in endpoint.spaces().await.map_err(domain)? {
-                entries.extend(authority_pages(&client, rtk_proto::Scope::Space(space)).await?);
-            }
-            let (head, event) = entries.iter().find(|(_, event)| matches!(event, Some(rtk_proto::AuthorityEvent::Revocation { id: held, .. }) if *held == (*id).into()))
-                .ok_or_else(|| Error::refused(Outcome::NotFound, "committed revocation"))?;
-            let Some(rtk_proto::AuthorityEvent::Revocation {
-                id,
-                target,
-                compromised_since,
-                at,
-            }) = event
-            else {
-                return Err(Error::malformed("revocation event"));
-            };
-            let record = rtk_identity::RevocationRecord {
-                id: *id,
-                target: target.clone(),
-                sequenced_at: *at,
-                compromised_since: *compromised_since,
-                journal_position: Some(rtk_types::Seq(head.position)),
-            };
+            let (head, record) = committed_revocation(&runtime, (*id).into()).await?;
+            let target = record.target.clone();
             let effects = rtk_identity::revocation_effects(&record).map_err(domain)?;
             let report = rtk_explain::explain::RevocationReport::new(record).map_err(domain)?;
             let item = rtk_explain::explain::Item::Revocation(report);
@@ -353,12 +322,12 @@ async fn explain(
                     .map_err(|_| Error::malformed("revocation detail"))?,
             );
             result.authority = vec![
-                rtk_api::dto::Rce::new(head)
+                rtk_api::dto::Rce::new(&head)
                     .map_err(|_| Error::malformed("revocation position"))?,
             ];
             result.revocation = Some(rtk_api::dto::RevocationTrace { stopped_immediately: [(effects.end_sessions, "sessions"), (effects.fence_claims, "claims"), (effects.revoke_custodian, "custodian uses"),
                 (effects.end_links, "owned links"), (effects.remove_registrations, "owned registrations"), (effects.fence_secret_policies, "owned secret policies")].into_iter().filter(|(stopped,_)| *stopped).map(|(_,name)| name.into()).collect(),
-                outstanding_tokens_until: None, stops_at_expiry: vec![], suspect_range_actions: crate::identity::suspect_range_actions(endpoint, target).await?, readable_epochs: vec![], custodian_held_secrets: vec![], contained_use_secrets: vec![], disclosures: vec![],
+                outstanding_tokens_until: None, stops_at_expiry: vec![], suspect_range_actions: crate::identity::suspect_range_actions(endpoint, &target).await?, readable_epochs: vec![], custodian_held_secrets: vec![], contained_use_secrets: vec![], disclosures: vec![],
                 advice: vec!["Commit position is observed; token expiries and prior escaped disclosures require their issuer's retained records, and absence here is not proof of erasure.".into()] });
             if input.diagram {
                 result.mermaid = Some(rtk_explain::diagram::mermaid(&report).map_err(domain)?);
@@ -430,32 +399,7 @@ async fn explain(
             crate::api::completed(operation, result)?
         }
         rtk_api::dto::ExplainTarget::Link(id) => {
-            let client = runtime.sequencer().await?;
-            let mut observed = None;
-            for space in endpoint.spaces().await.map_err(domain)? {
-                match client
-                    .request::<_, rtk_broker::wire::LinkDiagnostic>(
-                        &rtk_broker::wire::LinkDiagnosticRead { space, link: *id },
-                        std::time::Duration::from_secs(30),
-                    )
-                    .await
-                {
-                    Ok(found) => {
-                        observed = Some(found);
-                        break;
-                    }
-                    Err(error)
-                        if matches!(error.outcome(), Outcome::NotFound | Outcome::NotVisible) => {}
-                    Err(error) => return Err(domain(error)),
-                }
-            }
-            let observed = observed.ok_or_else(|| Error::refused(Outcome::NotFound, "link"))?;
-            let declaration: rtk_links::machine::Declaration =
-                rtk_codec::from_slice(&observed.declaration)
-                    .map_err(|_| Error::malformed("link declaration"))?;
-            if declaration.link != *id {
-                return Err(Error::malformed("link diagnostic binding"));
-            }
+            let (observed, declaration) = observed_link(&runtime, *id).await?;
             let mut result = metadata_result(input.target.clone());
             result.detail = Some(
                 serde_json::json!({"link": declaration, "fetches": observed.fetches, "redemptions": observed.redemptions, "ip_classes": observed.ip_classes, "revoked": observed.revoked}),
@@ -692,7 +636,71 @@ fn registration_report(revoked: bool) -> rtk_explain::explain::RegistrationRepor
         expiry: None,
     }
 }
-async fn secret_panel(
+/// A revocation the authority journal committed, for this principal or a space it is in.
+pub(super) async fn committed_revocation(
+    runtime: &EndpointRuntime,
+    id: rtk_proto::RevocationId,
+) -> Result<(rtk_proto::JournalHead, rtk_identity::RevocationRecord)> {
+    let client = runtime.sequencer().await?;
+    let mut scopes = vec![rtk_proto::Scope::Principal(runtime.principal())];
+    let spaces = runtime.endpoint().spaces().await.map_err(domain)?;
+    scopes.extend(spaces.into_iter().map(rtk_proto::Scope::Space));
+    for scope in scopes {
+        for (head, event) in authority_pages(&client, scope).await? {
+            if let Some(rtk_proto::AuthorityEvent::Revocation {
+                id: held,
+                target,
+                compromised_since,
+                at,
+            }) = event
+                && held == id
+            {
+                let record = rtk_identity::RevocationRecord {
+                    id,
+                    target,
+                    sequenced_at: at,
+                    compromised_since,
+                    journal_position: Some(rtk_types::Seq(head.position)),
+                };
+                return Ok((head, record));
+            }
+        }
+    }
+    Err(Error::refused(Outcome::NotFound, "committed revocation"))
+}
+/// A link's declaration and what the broker observed of it, in whichever space holds it.
+pub(super) async fn observed_link(
+    runtime: &EndpointRuntime,
+    link: rtk_types::LinkId,
+) -> Result<(
+    rtk_broker::wire::LinkDiagnostic,
+    rtk_links::machine::Declaration,
+)> {
+    let client = runtime.sequencer().await?;
+    for space in runtime.endpoint().spaces().await.map_err(domain)? {
+        match client
+            .request::<_, rtk_broker::wire::LinkDiagnostic>(
+                &rtk_broker::wire::LinkDiagnosticRead { space, link },
+                std::time::Duration::from_secs(30),
+            )
+            .await
+        {
+            Ok(found) => {
+                let declaration: rtk_links::machine::Declaration =
+                    rtk_codec::from_slice(&found.declaration)
+                        .map_err(|_| Error::malformed("link declaration"))?;
+                if declaration.link != link {
+                    return Err(Error::malformed("link diagnostic binding"));
+                }
+                return Ok((found, declaration));
+            }
+            Err(error) if matches!(error.outcome(), Outcome::NotFound | Outcome::NotVisible) => {}
+            Err(error) => return Err(domain(error)),
+        }
+    }
+    Err(Error::refused(Outcome::NotFound, "link"))
+}
+pub(super) async fn secret_panel(
     context: &DispatchContext,
     handle: rtk_types::SecretHandleId,
 ) -> Result<rtk_custodian::lifecycle::Explanation> {
@@ -955,8 +963,13 @@ async fn explain_endpoint(
         (None, None)
     };
     if let Some(request) = request_target {
-        for (space, held, gap) in endpoint.unknown_effects().await.map_err(domain)? {
-            if space == message.space && held == request && gap {
+        for effect in endpoint
+            .unknown_effects(Some(message.space))
+            .await
+            .map_err(domain)?
+            .effects
+        {
+            if effect.request == request && effect.evidence_gap {
                 denials.push(rtk_api::dto::DenialTrace {
                     outcome: Outcome::OutcomeUnknown {
                         reason: Some(rtk_types::UnknownReason::EvidenceGap),
@@ -1004,6 +1017,7 @@ async fn explain_endpoint(
             wake: Some(rtk_api::dto::WakeTrace {
                 requested: trace.requested,
                 granted: trace.granted,
+                outcome: trace.wake_outcome.clone(),
                 tier: None,
             }),
             denials,
@@ -1332,6 +1346,27 @@ fn preflight_space(action: &rtk_api::dto::PreflightAction) -> Option<rtk_types::
         Space(_) | Template(_) => None,
     }
 }
+/// What each recipient's published consent predicts; unpublished consent predicts nothing.
+fn recipient_predictions(
+    report: &rtk_explain::preflight::PreflightReport,
+) -> Vec<rtk_api::dto::RecipientPrediction> {
+    use rtk_explain::preflight::Decision;
+    report
+        .recipients
+        .iter()
+        .map(|recipient| rtk_api::dto::RecipientPrediction {
+            principal: recipient.principal,
+            reached: match recipient.decision {
+                Decision::Allowed => rtk_api::dto::Prediction::Yes,
+                Decision::Refused(_) => rtk_api::dto::Prediction::No,
+                _ => rtk_api::dto::Prediction::Unknown,
+            },
+            flagged: rtk_api::dto::Prediction::Unknown,
+            wake: recipient.wake.as_ref().map(|wake| wake.granted),
+            outcome: recipient.consent_outcome.clone(),
+        })
+        .collect()
+}
 fn evaluated_preflight(
     report: &rtk_explain::preflight::PreflightReport,
 ) -> Result<rtk_api::dto::PreflightResult> {
@@ -1387,21 +1422,7 @@ fn evaluated_preflight(
             .chain(&report.destinations.notify)
             .map(|destination| destination.destination.clone())
             .collect(),
-        recipients: report
-            .recipients
-            .iter()
-            .map(|recipient| rtk_api::dto::RecipientPrediction {
-                principal: recipient.principal,
-                reached: match recipient.decision {
-                    Decision::Allowed => rtk_api::dto::Prediction::Yes,
-                    Decision::Refused(_) => rtk_api::dto::Prediction::No,
-                    _ => rtk_api::dto::Prediction::Unknown,
-                },
-                flagged: rtk_api::dto::Prediction::Unknown,
-                wake: recipient.wake.as_ref().map(|wake| wake.granted),
-                outcome: recipient.consent_outcome.clone(),
-            })
-            .collect(),
+        recipients: recipient_predictions(report),
         burn_conflicts: report.burn_conflicts.clone(),
         registration: None,
         secrets: vec![],
@@ -1421,6 +1442,7 @@ fn evaluated_preflight(
         } else {
             vec![]
         },
+        andons: Vec::new(),
         template_policy: None,
     })
 }
@@ -1441,8 +1463,9 @@ async fn preflight_other(
         if let Some(policy) = &create.policy {
             document.policy = policy.clone();
         }
-        document.policy.confidentiality = create.confidentiality;
-        document.policy.discoverability = create.discoverability;
+        document
+            .policy
+            .set_axes(create.confidentiality, create.discoverability);
         document.validate().map_err(domain)?;
         if create.profile == CryptoProfile::LongTermConfidential {
             return crate::api::reported(
@@ -1473,6 +1496,7 @@ async fn preflight_other(
             approval_required: false,
             ceremony_required: false,
             unavailable: vec![],
+            andons: vec![],
             template_policy: Some(preview.policy),
         };
         return crate::api::completed(operation, result);
@@ -1832,6 +1856,7 @@ async fn preflight_other(
         .await
         .map_err(domain)?;
     let mut result = evaluated_preflight(&report)?;
+    result.andons = super::governance::andons(endpoint, space).await?;
     if let PreflightAction::Request(request) = &input.action
         && request.independently_reproducible_evidence
     {

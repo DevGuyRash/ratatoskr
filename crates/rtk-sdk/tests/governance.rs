@@ -45,6 +45,24 @@ async fn exercise_request(template: SpaceTemplate) {
         .await
         .unwrap();
     join(&pki, &alice, &a, &bob, space).await;
+    // These templates take invitations only; this space takes requests as well.
+    let mut policy = alice.endpoint.managed_policy(space).await.unwrap().policy;
+    policy.join_mode = rtk_proto::JoinMode::RequestToJoin;
+    let base = alice.endpoint.space_info(space).await.unwrap();
+    let change = rtk_sdk::space_management::PolicyChange {
+        policy: Some(policy),
+        ..Default::default()
+    };
+    let (id, _) = alice
+        .endpoint
+        .change_space_policy(space, base.policy_generation, change)
+        .await
+        .unwrap();
+    let seq = a.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&alice.endpoint, || async {
+        alice.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
     let mut rights = alice
         .endpoint
         .authority_view(space, alice.principal)

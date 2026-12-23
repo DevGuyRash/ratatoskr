@@ -26,6 +26,24 @@ Set `space` to the space ID returned by `rtk up`. Run `rtk thread list --args "{
 
 For a local installation without a running daemon, pass the same `--state-dir` to `rtk up` and each subsequent `rtk --start-daemon` command. Ordinary local sends wait for the embedded broker's acknowledgment before that command exits. The `durably-queued` outcome means the endpoint has saved the message and its delivery remains pending. Retry with the original idempotency key.
 
+## Asking what is safe, and what happened
+
+`rtk security QUESTION [ID]` answers one question of PRD §20 from the daemon's real state. The questions are `device-origin DEVICE`, `growth`, `readers`, `two-person`, `visibility`, `verification` and `guarantee` with a space ID (`visibility` without one is about yourself), `disclosures` and `burn` with a message reference as JSON, `link LINK`, `secret HANDLE`, `revocation ID`, and `consent`, `consent-loosening`, `controller`, `keys`, `recovery-loss` and `outcome-unknown` alone. `guarantee` takes `--guarantee NAME` for one entry of the catalog. In the answer, `text` is what a person reads and `not_established` names what could not be read. An empty `not_established` is the only sign that nothing is missing.
+
+`rtk reconcile` without arguments lists every effect whose outcome is unknown, with its request, attempt, executor and whether this device started the call. Settle one with `rtk reconcile --args '{"request":"request:…","attempt":"attempt:…","resolution":"confirmed-done","note":"…"}'`. `rtk device` without a subcommand says what is gone if every device and the recovery code are lost. `rtk consent ls` lists every standing allowance and flags those older than 30 days and those that grow with membership.
+
+`rtk andon ls --args '{"space":"…"}'` lists the andons in force in a space, and every preflight for that space names them. `rtk consent publish --args '{"space":"…"}'` publishes your consent rules about reaching you in that space (contact, dispatch, wake, mention and reply notification) so that other members' preflights can answer. Until then they say `unknown`. Publish again after changing a rule.
+
+`rtk device alerts` lists what key transparency shows under your principal that this device did not add. If you added an entry yourself, name its `id` in `rtk device accept-alerts --args '{"alerts":["…"]}'` and confirm the proposal from a separated device. A device you link from this one raises no alert here.
+
+## Reporting defects
+
+`rtk defect report --args @report.json` sends `target`, `steps`, `observed`, `expected` and `severity` to the owner role of `space`, whoever holds it. To have recurring errors fingerprinted, add the shipped watcher with `rtk --state-dir DIR ext provision --template error-watcher`, restart the daemon, and install it in a space with `rtk ext install`. `rtk ext provision --module FILE --manifest FILE` adds a module of your own, and with `--broker-policy FILE` makes it the header policy of this machine's broker.
+
+## Files the operator writes
+
+`rtk operator show KIND` prints one of this machine's provisioning files as JSON, and `rtk operator write KIND --from FILE` replaces it once the program that reads it accepts it. A byte string is `base64:…`. The kinds are `kt-trust`, `monitoring`, `public-fetch`, `public-fetch-proof`, `monitor-network`, `extensions`, `metadata-extension`, `custodian-network` and `journal-witnessing`. Files are found in the state directory; an identity authority and a separate broker keep theirs elsewhere, so give `--file PATH` for `monitor-network` and `journal-witnessing`. To start a `monitoring` file, use the output of `rtk operator show kt-trust` as its `kt`. Restart the program to use a new file.
+
 ## Finding a space
 
 Run `rtk directory search --args '{"query":"project","page":{"limit":10}}'` to search published space cards. Unlisted spaces require the exact space ID. The CLI prints the host visibility warning before the first direct fetch. A configured oblivious relay keeps the request on the relayed path.
@@ -102,7 +120,7 @@ A space can name one member that holds `admit` as its admission agent. Its daemo
 rtk space auto-admit --args "{\"space\":\"$space\",\"if_generation\":$generation,\"rule\":{\"agent\":\"$agent\",\"orgs\":[]}}"
 ```
 
-`rtk join list` keeps showing what you approved, with `approved` set, until somebody came in by it. Until then `rtk join approve` with `"approve":false` takes the approval back. What the space demands when the requester comes back decides: an approval lapses with the rule it rested on, and when the space becomes host-confidential.
+`rtk join list` keeps showing what you approved, with `approved` set, until somebody came in by it. Until the requester's answer is being carried out, `rtk join approve` with `"approve":false` takes the approval back, on the device that gave it; after that, or on another device, it says that it is too late. What holds when the requester comes back decides, not what held when you approved: an approval ends with the rule it rested on, when the space becomes invite-only or host-confidential, and when the requester was a member since and left or was removed.
 
 ## Reputation
 
@@ -121,16 +139,16 @@ A space has at most one moderator who receives reports (PRD §9.4), and `rtk spa
 3. `rtk report` sends the moderator the `messages`, a `reason`, and messages given as `context`. The report is an entry in the space's disclosure ledger, which members can read.
 4. The moderator runs `rtk report list` and `rtk report read`. Each message is verified on its own and is marked as reported or context; one that cannot be verified shows no content.
 
-A message can no longer be reported once the reporter's copy has burned. `rtk report preserve` keeps a sealed copy that only the declared moderator can open. `rtk burn` asks for that decision where it matters: it burns nothing until `preserve_for_report` is true or false.
+A message can no longer be reported once the reporter's copy has burned. `rtk report preserve` keeps a sealed copy that only the declared moderator can open. `rtk burn` asks for that decision where it matters: it burns nothing until `preserve_for_report` is true or false. A kept copy is good for the moderator declared when it was made; after a change, preserve the message again while you still hold it. Only the reporter and the moderator can burn a report.
 
 ## When a space stops
 
 `rtk space recovery` shows what stops work in a space and whose signatures say so (PRD §4.6, §7.7, §19). `rtk space recover` takes one step at a time:
 
-- **A member's own signatures conflict.** The others go on in a new space without it. One of them runs the step `propose`, confirms the proposal and hands each other member their text. Each runs `answer` with it, confirms, runs `answer` again and hands the answer back. The proposer runs `complete` with all answers and hands out the welcome texts, and each member runs `join`. Nothing can be sent in the stopped space, so carry the texts over another channel. They hold no key and no message content. An answer is good for an hour; `answer` makes a new one. Only messages from before the fork can carry over (`carry`).
+- **A member's own signatures conflict.** The others go on in a new space without it. One of them runs the step `propose`, confirms the proposal and hands each other member their text. Each runs `answer` with it, confirms, runs `answer` again and hands the answer back. The proposer runs `complete` with all answers and hands out the welcome texts, and each member runs `join`. Nothing can be sent in the stopped space, so carry the texts over another channel. They hold no key and no message content. An answer is good for an hour; `answer` makes a new one. Only messages from before the fork can carry over (`carry`). Whoever proposes owns the new space, and its settings start from the template: the decision names the owner and anybody who is left out.
 - **The broker's own signatures conflict.** The space needs a new sequencer first, and `propose` answers `fenced`.
 - **The evidence names nobody.** No member can be excluded for it. Start a new space with the members you agree with.
-- **The broker lost part of its record.** This device sends nothing through it and starts no work with outside effects. That ends when the broker has its record again, or when a person confirms the step `acknowledge-regression`.
+- **The broker lost part of its record.** This device sends nothing through it and starts no work with outside effects. That ends when the broker has its record again, or when a person confirms the step `acknowledge-regression`, for the space or, without `space`, for the broker's record of this device. The space the loss is in stays held even then, because the broker would give a new message a position this device already holds. Go on with its members in a new space.
 - **A request is `outcome-unknown: evidence-gap`.** It is never run again. `acknowledge-evidence-gap` records that a person knows, as `acknowledge-contradiction` does for a stopped space.
 
 ## Offline bundles

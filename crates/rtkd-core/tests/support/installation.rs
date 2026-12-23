@@ -320,20 +320,23 @@ fn image() {
     // Two runs of an upgrade cut off before they replaced anything, then the same upgrade: what
     // is on disk is still the version before both.
     let fourth = released(&desk, "fourth", 5, None);
-    let cut_off = || {
+    let failing = |release: &str, failpoints: &str| {
         let status = Command::new("/proc/self/exe")
-            .args(["installation-apply", "fourth"])
-            .env("RTK_FAILPOINTS", "install.receipt_written=crash")
+            .args(["installation-apply", release])
+            .env("RTK_FAILPOINTS", failpoints)
             .stderr(std::process::Stdio::null())
             .status()
             .unwrap();
         assert!(!status.success());
-        assert_eq!(std::fs::read(at("opt/ratatoskr/rtkd")).unwrap(), b"third");
     };
-    cut_off();
-    cut_off();
+    for _ in 0..2 {
+        failing("fourth", "install.receipt_written=crash");
+        assert_eq!(std::fs::read(at("opt/ratatoskr/rtkd")).unwrap(), b"third");
+    }
     fourth.apply().unwrap();
     assert_eq!(std::fs::read(at("opt/ratatoskr/rtkd")).unwrap(), b"fourth");
+
+    interrupted_rollback(&desk, &kept, &failing);
 
     swapped_configuration(&kept, &at("etc/ratatoskr/bridge-bridge-slack.toml"));
 
@@ -354,6 +357,61 @@ fn image() {
         "{passwd}"
     );
     refused(uninstall(image), Outcome::NotFound);
+}
+
+/// The stores of a service hold keys and secrets nobody can make again: an upgrade that cannot
+/// save them changes nothing, and one that is cut off while it puts them back loses none.
+fn interrupted_rollback(desk: &Desk, kept: &SystemInstaller, failing: &dyn Fn(&str, &str)) {
+    let at = |path: &str| Path::new("/image").join(path);
+    let stores = [
+        "var/lib/rtk-endpoint/keys",
+        "var/lib/rtk-custodian/endpoint/secrets",
+    ];
+    for store in stores {
+        std::fs::create_dir_all(at(store).parent().unwrap()).unwrap();
+        std::fs::write(at(store), store).unwrap();
+    }
+    let receipt = || std::fs::read(at("etc/ratatoskr/install.json")).unwrap();
+    let spare = || {
+        ["state", "files"]
+            .iter()
+            .any(|name| at("var/lib/rtk-installer").join(name).exists())
+            || at("opt/ratatoskr/rtkd.previous").exists()
+    };
+    let before = receipt();
+    released(desk, "fifth", 6, None);
+
+    // The disk is full while the stores are saved: the previous version simply stays.
+    failing("fifth", "install.stores_saved=error");
+    assert_eq!(receipt(), before);
+    assert_eq!(std::fs::read(at("opt/ratatoskr/rtkd")).unwrap(), b"fourth");
+    assert!(!spare());
+
+    // The upgrade fails, and going back is cut off between removing a store and putting the saved
+    // one in its place. The machine starts again, and what starts finds an empty store.
+    failing(
+        "fifth",
+        "install.files_in_place=error,install.store_removed=crash",
+    );
+    assert!(!at(stores[0]).exists(), "cut off before the store was back");
+    std::fs::create_dir_all(at(stores[0]).parent().unwrap()).unwrap();
+    std::fs::write(at(stores[0]), "a store begun anew").unwrap();
+    // Cut off a second time at the same place, then run without naming a version: the previous
+    // one is whole again.
+    failing("fifth", "install.store_removed=crash");
+    kept.apply().unwrap();
+    for store in stores {
+        assert_eq!(std::fs::read(at(store)).unwrap(), store.as_bytes());
+    }
+    assert_eq!(std::fs::read(at("opt/ratatoskr/rtkd")).unwrap(), b"fourth");
+    assert!(!spare());
+
+    // The upgrade itself still goes through afterwards, and keeps them.
+    named("fifth").apply().unwrap();
+    assert_eq!(std::fs::read(at("opt/ratatoskr/rtkd")).unwrap(), b"fifth");
+    for store in stores {
+        assert_eq!(std::fs::read(at(store)).unwrap(), store.as_bytes());
+    }
 }
 
 /// Another account swaps what a named configuration path leads to while the installer runs:

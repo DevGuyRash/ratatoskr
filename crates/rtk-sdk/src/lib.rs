@@ -48,7 +48,9 @@
 pub mod calls;
 
 pub mod public_fetch;
+mod push;
 /// Canonical managed-quote digest from the retention implementation (PRD §6.7).
+pub use org_reissue::{IssuedCredential, OrgCredentials};
 pub use rtk_retention::derivatives::excerpt_digest;
 
 /// Public service contracts for the separately built gateway (PRD B2). These are the
@@ -137,11 +139,17 @@ mod evidence;
 mod extension;
 pub mod external;
 pub use egress::{EgressGrowth, StandingPath};
+pub use join_link::{Guest, JoinLinks, MAX_JOIN_USES};
+pub use link_enroll::{EnrollSpec, LinkEnrollment};
+pub use link_join::{LinkParty, LinkRedemption, OpenedJoinTicket};
 mod facts;
 mod transparency;
+mod transparent;
 pub use consent_review::{ConsentReview, ConsentUnderReview};
 pub use transparency::{KT_CHECKPOINT_PATH, KT_LOOKUP_PATH, kt_lookup_proof, kt_lookup_request};
-pub use transparency::{KtSource, MonitorState, OperatorObservation, TransparencyStatus};
+pub use transparency::{
+    KtSource, MonitorState, OperatorObservation, TransparencyStatus, alert_id, describe_alert,
+};
 mod gateway_inventory;
 mod governance;
 pub mod identity_ops;
@@ -167,15 +175,19 @@ mod join;
 mod join_flow;
 mod space_archive;
 pub use contact::{IntroductionKey, IntroductionStatus, SentIntroduction};
+mod join_link;
 pub use introduction::Introduction;
 pub use space_archive::{ArchivedMessage, SpaceArchive};
 mod keys;
 mod label_state;
 mod ledger_retention;
 mod lineage;
+mod link_enroll;
+mod link_join;
 pub mod links;
 pub use label_state::{LabelStateSnapshot, SpaceInventories};
 pub mod local_broker;
+mod local_delegate;
 mod mention;
 mod monetary;
 mod native_broker;
@@ -187,12 +199,15 @@ pub use newcomer::StateConfirmation;
 mod operational;
 mod operator_labels;
 mod ops;
+mod org_reissue;
 mod quiet_hours;
 mod quorum;
 mod reminder;
 pub use reminder::{Reminder, ReminderId};
+pub use security_answers::HeldVisibility;
 mod outbound;
 mod outbox;
+mod posts;
 mod posture;
 mod preflight;
 pub use preflight::{SendPreview, SendPreviewInput};
@@ -212,6 +227,7 @@ mod request;
 mod request_lifecycle;
 mod safety;
 mod search;
+mod security_answers;
 mod summary;
 #[cfg(feature = "surface")]
 mod surface;
@@ -220,6 +236,7 @@ pub use surface::HistoricalMessage;
 mod transmission;
 pub use summary::{CONTROL as SUMMARY_CONTROL, SummaryContent};
 mod secret_carry;
+mod secret_consent;
 pub mod secret_gate;
 mod space;
 pub mod space_management;
@@ -249,10 +266,11 @@ pub use budget::BudgetReservation;
 pub use bundle::{BundleImport, ImportedItem};
 pub use capability::IssuerKey;
 pub use ceremony::{
-    AddedDevice, AirlockDecision, CeremonyLabel, ContradictionDecision, EvidenceGapDecision,
-    GrowthDecision, HumanApprovalDecision, IntroductionDecision, RecoverySetupDecision,
-    RenderedProposal, Separation, TypedDecision, complete as verify_confirmation,
-    proposal as make_proposal, render as render_proposal,
+    AddedDevice, AdmissionApproval, AirlockDecision, CeremonyLabel, ContradictionDecision,
+    EvidenceGapDecision, GrowthDecision, HumanApprovalDecision, IntroductionDecision,
+    RecoverySetupDecision, RenderedProposal, Separation, TypedDecision,
+    complete as verify_confirmation, decision as proposal_decision, proposal as make_proposal,
+    render as render_proposal,
 };
 pub use client::{
     BrokerClient, ClientStatus, Connector, MAX_APPLY_ATTEMPTS, SESSION_BATCH_OP, SessionBatch,
@@ -288,13 +306,14 @@ pub use governance::{
 pub use handoff::{
     IngestAttachments, IngestEvent, IngestRoute, SecretDeliveryConstraints, VerifiedSecret,
 };
-pub use identity_card::IdentityCard;
+pub use identity_card::{IdentityCard, StoredIntroductions};
 pub use identity_confirm::IdentityOutcome;
 pub use identity_journal::{IdentityNotice, proposal_id};
 pub use identity_link::{DeviceSetNotice, LinkProposal};
 pub use join::{JoinHandoff, JoinIntent, JoinRequestInfo};
 pub use join_flow::{JoinDriver, JoinProgress, JoinStatus};
 pub use keys::{DEVICE_KEY, SealedLocal, WRAP_KEY};
+pub use local_delegate::{DelegateEnd, DelegateScope, LocalDelegate, delegate_principal};
 pub use mention::ALL_MEMBERS_ROLE;
 pub use ops::{
     ApprovalRequest, LocatorResolution, MentionResult, NoticeView, Quoted, RegisterValue,
@@ -303,9 +322,11 @@ pub use ops::{
 };
 pub use outbound::OutboundEvent;
 pub use outbox::{Compose, OutboxId, OutboxStatus, RequestHeader};
+pub use posts::{FoundPosts, Post};
 pub use posture::{ControllerLocation, MemberPosture};
+pub use push::{PushPlatform, PushStatus};
 pub use qr::QrReceiver;
-pub use quiet_hours::QuietHoursView;
+pub use quiet_hours::{BrokerQuietHours, QuietHoursView};
 pub use quorum::{QuorumProgress, QuorumRecord, QuorumWakeSpec};
 pub use read_claim::{ReadClaimGrant, ReadClaimRequest};
 pub use receive::{DeliveryReport, Erasure, HistoryEntry, HistoryStatus, Refusal, VisibleMessage};
@@ -319,17 +340,19 @@ pub use reinitialize::{
 pub use rejoin::{RejoinRequest, RejoinState, StartupState};
 pub use reporting::{
     EncryptedReport, MAX_REASON, MAX_REPORTED, REPORT_OPERATION, ReceivedReport, ReportBundle,
-    ReportPlan, ReportRecipient, ReportSystem, ReportedMessage, Reporting, ReportingPolicy,
-    VerifiedMessage,
+    ReportDraft, ReportPlan, ReportRecipient, ReportSystem, ReportedMessage, Reporting,
+    ReportingPolicy, VerifiedMessage,
 };
 pub use reputation::{
     REPUTATION_HALF_LIFE, REPUTATION_RESPONSE_CONTROL, ReputationResponse, ReputationSignal,
     ReputationView, SignalId, SignalKind,
 };
 pub use rtk_broker::quorum::QuorumTarget;
+pub use rtk_broker::wire::PostOrder;
 pub use rtk_identity::{BindingEvidence, BindingRevocationProof};
 pub use rtk_kt::ForkResponse;
 pub use rtk_retention::report::REPORTING_LIMITS;
+pub use secret_consent::{OfferedSecret, SecretConsent, SecretRecipient};
 pub use space::{
     AirlockItem, DirectSpace, Invitation, JoinDecision, JoinOffer, MembershipChanges,
     PendingAdmission, PolicyStatement, RegisterWriters, SpaceInfo, SpaceKind, SpacePolicy,

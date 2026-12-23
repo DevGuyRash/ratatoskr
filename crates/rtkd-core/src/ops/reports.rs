@@ -4,7 +4,7 @@ use rtk_api::dto::{
     MessageRequest, Page, ReportPreserved, ReportRecipientView, ReportSummary, ReportView,
     ReportedMessageView, ReportingState, ReportingView,
 };
-use rtk_sdk::{EncryptedReport, ReportBundle, ReportPlan};
+use rtk_sdk::{EncryptedReport, ReportDraft, ReportPlan};
 use rtk_types::{DurationMs, MessageRef, PrincipalId};
 
 const SEQUENCED: std::time::Duration = std::time::Duration::from_secs(20);
@@ -176,6 +176,7 @@ async fn read(endpoint: &rtk_sdk::Endpoint, input: MessageRequest) -> Result<Rep
                                 thread: proved.entry.thread,
                                 kind: proved.entry.kind,
                                 at: proved.entry.at,
+                                host_readable: Some(proved.entry.host_readable),
                                 body,
                             })
                         })
@@ -233,7 +234,7 @@ async fn report_to(
         return Err(Error::malformed("report selection"));
     }
     let intent = super::message::intent_digest(OperationId::Report, &input)?;
-    let mut bundle = ReportBundle {
+    let mut bundle = ReportDraft {
         reason: input.reason,
         reported: Vec::new(),
         context: Vec::new(),
@@ -303,8 +304,13 @@ async fn seal(
         .await
         .map_err(domain)?;
     let space = message.space;
+    // A packet is good for one recipient and its retention. After that the message is sealed anew,
+    // where a repetition would be answered with the old packet.
+    let to = system.recipient();
+    let period = endpoint.now().as_millis() / to.retention.as_millis().max(1);
     let intent = rtk_crypto::sha256(
-        &rtk_codec::to_vec(&(intent, message)).map_err(|_| Error::malformed("report intent"))?,
+        &rtk_codec::to_vec(&(intent, message, to.device, period))
+            .map_err(|_| Error::malformed("report intent"))?,
     );
     let lifetime = DurationMs::from_mins(10);
     let capability = endpoint

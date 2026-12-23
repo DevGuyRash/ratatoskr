@@ -615,6 +615,26 @@ pub(super) async fn dispatch(
                 },
             )
         }
+        (OperationId::ConsentPublish, Request::ConsentPublish(input)) => {
+            let id = endpoint
+                .endpoint()
+                .publish_contact_consent(input.space)
+                .await
+                .map_err(domain)?;
+            let seq = endpoint
+                .sequencer()
+                .await?
+                .wait_accepted(id, BROKER_WAIT)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::Committed {
+                    generation: Generation(1),
+                    seq,
+                },
+            )
+        }
         (OperationId::Floor, Request::Floor(input)) => {
             let action = input
                 .action

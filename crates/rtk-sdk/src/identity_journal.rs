@@ -343,7 +343,7 @@ pub(crate) fn withheld_from(
 /// The recovery and re-issuance events of `principal` in the journal entries held here (this
 /// endpoint's own journal for its own principal, the entries read or received for any other),
 /// with where each stands at `now`, for every principal, whether or not it has a controller set.
-fn held_recoveries(
+pub(crate) fn held_recoveries(
     tx: &Tx<'_>,
     trust: &crate::endpoint::TrustAnchors,
     now: Timestamp,

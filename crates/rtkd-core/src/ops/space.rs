@@ -254,6 +254,9 @@ pub(super) async fn dispatch(
             context.lifecycle.introductions.notify_one();
             crate::api::completed(operation, rtk_api::dto::Empty {})
         }
+        (OperationId::SpaceSearch, Request::SpaceSearch(input)) => {
+            search(operation, input, &endpoint).await
+        }
         (OperationId::SpaceRemove, Request::SpaceRemove(input)) => {
             remove(operation, input.space, input.principal, &endpoint).await
         }
@@ -402,18 +405,22 @@ fn template_view(template: &rtk_policy::TemplateDocument) -> Result<rtk_api::dto
             .id()
             .parse()
             .map_err(|_| Error::malformed("template id"))?,
-        description: template.template.id().to_owned(),
+        description: template.template.description().to_owned(),
         confidentiality: template.policy.confidentiality,
         discoverability: template.policy.discoverability,
-        required_capabilities: if template.template == SpaceTemplate::Direct {
-            vec![
-                "space.direct"
-                    .parse()
-                    .map_err(|_| Error::malformed("direct capability"))?,
-            ]
-        } else {
-            Vec::new()
-        },
+        required_capabilities: match template.template {
+            SpaceTemplate::Direct => Some("space.direct"),
+            _ if template.policy.confidentiality == rtk_types::Confidentiality::Transparent => {
+                Some(rtk_types::capabilities::SPACE_TRANSPARENT)
+            }
+            _ => None,
+        }
+        .map(|id| {
+            id.parse()
+                .map_err(|_| Error::malformed("template capability"))
+        })
+        .into_iter()
+        .collect::<Result<_>>()?,
         document: rtk_api::dto::Rce::new(template).map_err(|_| Error::malformed("template"))?,
     })
 }
@@ -422,6 +429,67 @@ fn template_view(template: &rtk_policy::TemplateDocument) -> Result<rtk_api::dto
 const SEPARATE_OR_ACCEPT: &str = "whoever administers this space needs a controller its agents \
     cannot reach: link a second device of yours, or create the space with `rtk space create --name \
     NAME --without-separation`, which every member reads before joining";
+
+/// Search a transparent space's posts at its broker (PRD §6.10, §13.1).
+async fn search(
+    operation: OperationId,
+    input: rtk_api::dto::SpaceSearchRequest,
+    endpoint: &EndpointRuntime,
+) -> Result<Value> {
+    use rtk_api::dto::{PostOrderView, PostView};
+    if !(1..=50).contains(&input.limit) {
+        return Err(Error::malformed("search limit"));
+    }
+    let before = input
+        .cursor
+        .map(|cursor| cursor.parse().map(rtk_types::Seq))
+        .transpose()
+        .map_err(|_| Error::malformed("search cursor"))?;
+    let found = endpoint
+        .sequencer()
+        .await?
+        .search_posts(
+            input.space,
+            input.query,
+            match input.order {
+                PostOrderView::Newest => rtk_sdk::PostOrder::Newest,
+                PostOrderView::Reactions => rtk_sdk::PostOrder::Reactions,
+            },
+            before,
+            input.limit,
+        )
+        .await
+        .map_err(domain)?;
+    let items = found
+        .posts
+        .into_iter()
+        .map(|post| {
+            Ok(PostView {
+                message: post.message,
+                thread: post.thread,
+                device: post.device,
+                author: post.author,
+                text: post.text,
+                at: post.at,
+                reactions: post
+                    .reactions
+                    .into_iter()
+                    .map(|(token, count)| match serde_json::to_value(token) {
+                        Ok(Value::String(name)) => Ok((name, count)),
+                        _ => Err(Error::malformed("reaction token")),
+                    })
+                    .collect::<Result<_>>()?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    crate::api::completed(
+        operation,
+        rtk_api::dto::Page {
+            items,
+            next_cursor: found.continue_before.map(|seq| seq.0.to_string()),
+        },
+    )
+}
 
 async fn create(
     operation: OperationId,

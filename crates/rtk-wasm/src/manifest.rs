@@ -51,6 +51,12 @@ pub struct OperationDescriptor {
     pub e3_stance: E3Stance,
     pub duplicate_tolerant: bool,
     pub external_retention: Option<DurationMs>,
+    /// For an E2 operation, where its external system answers whether it acted on a key
+    /// (§10.2): `GET <lookup><key>` is 2xx when it did and 404 when it did not. The key is the
+    /// `Idempotency-Key` of the effect's request, which the system keeps for
+    /// `external_retention`. It names an origin the module declares as a network capability. An
+    /// endpoint performs no E2 effect for an operation without one.
+    pub lookup: Option<String>,
     pub approval_required: bool,
     pub human_ceremony: bool,
     /// The operation's completion contract (§10.2, §16.4, §17.3): the 2xx statuses of its
@@ -162,6 +168,10 @@ impl Manifest {
                 || (op.e3_stance == E3Stance::AtLeastOnce && !op.duplicate_tolerant)
                 || (op.effect_class == Some(EffectClass::E2)
                     && op.external_retention.is_none_or(|v| v == DurationMs::ZERO))
+                || op
+                    .lookup
+                    .as_ref()
+                    .is_some_and(|lookup| !self.declares_lookup(op, lookup))
                 || op.completion.len() > 16
                 || op
                     .completion
@@ -218,6 +228,17 @@ impl Manifest {
             return Err(Error::Invalid(Invalid::Manifest));
         }
         Ok(())
+    }
+    /// Whether `lookup` belongs to an E2 operation and to an origin this module declares.
+    fn declares_lookup(&self, op: &OperationDescriptor, lookup: &str) -> bool {
+        op.effect_class == Some(EffectClass::E2)
+            && lookup.len() <= 1024
+            && rtk_net::Destination::parse(lookup).is_ok_and(|parsed| {
+                parsed.protocol() == rtk_net::Protocol::Https
+                    && self.capabilities.contains(&Capability::Network {
+                        origin: parsed.origin().as_str().to_owned(),
+                    })
+            })
     }
     pub fn has_egress(&self) -> bool {
         (self.capabilities.contains(&Capability::Plaintext)

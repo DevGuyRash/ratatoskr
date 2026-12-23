@@ -106,9 +106,7 @@ fn policy_shape(policy: &SpacePolicy, group: &GroupPolicy) -> Result<()> {
         .map_err(|e| SdkError::from(rtk_types::HasOutcome::outcome(&e)))?;
     policy.policy.floor.check()?;
     crate::auto_admit::check_shape(policy)?;
-    if policy.policy.confidentiality == rtk_types::Confidentiality::Transparent {
-        return Err(Outcome::UnsupportedRequirementUnqualified.into());
-    }
+    crate::transparent::check_agreement(policy, group)?;
     if policy.name.trim().is_empty()
         || policy.name.len() > 256
         || policy.name.chars().any(char::is_control)
@@ -223,8 +221,11 @@ fn plan_named(
     if let Some(policy) = options.policy {
         planned.policy.policy = policy;
     }
-    planned.policy.policy.confidentiality = options.confidentiality;
-    planned.policy.policy.discoverability = options.discoverability;
+    planned
+        .policy
+        .policy
+        .set_axes(options.confidentiality, options.discoverability);
+    crate::transparent::require(&planned.policy, &mut planned.group)?;
     if !explicit && options.discoverability == rtk_types::Discoverability::Listed {
         planned.policy.policy.join_mode = listed_join_mode(planned.policy.policy.join_mode);
     }
@@ -480,12 +481,14 @@ impl Endpoint {
             if let Some(policy) = options.policy {
                 next.policy = policy;
             }
-            if let Some(value) = options.confidentiality {
-                next.policy.confidentiality = value;
-            }
-            if let Some(value) = options.discoverability {
-                next.policy.discoverability = value;
-            }
+            next.policy.set_axes(
+                options
+                    .confidentiality
+                    .unwrap_or(next.policy.confidentiality),
+                options
+                    .discoverability
+                    .unwrap_or(next.policy.discoverability),
+            );
             if let Some(value) = options.retention {
                 next.retention_floor = value.floor();
                 next.retention_ceiling = value.ceiling();
@@ -644,6 +647,7 @@ impl Endpoint {
                     }),
                 ),
             )?;
+            crate::outbox::note_change(ctx, space, carrier)?;
             let outbox = if group != record.group {
                 crate::outbox::require_lasting(ctx, &record, "space:admin")?;
                 crate::outbox::prepare_membership(ctx, space, Some(carrier))?;
@@ -661,7 +665,7 @@ impl Endpoint {
                     commit,
                     space::CommitPurpose::Update,
                 )?;
-                crate::outbox::commit_rests_on(ctx, &record, id, Some("space:admin"))?;
+                crate::outbox::commit_rests_on(ctx, &record, id, Some("space:admin"), None)?;
                 ctx.tx.put(
                     NATIVE_COMMIT,
                     &id.0,
@@ -982,6 +986,7 @@ fn check_change(ctx: &Ctx<'_>, space: SpaceId, change: &Change) -> Result<()> {
     if change.policy.creator != record.policy.creator
         || change.policy.kind != record.policy.kind
         || change.group.membership != record.group.membership
+        || change.group.is_transparent() != record.group.is_transparent()
     {
         return Err(Outcome::PolicyDenied.into());
     }

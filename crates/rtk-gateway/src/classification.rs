@@ -120,6 +120,14 @@ impl Classification {
         }
     }
 }
+/// One assistant's examined result as the release authority publishes it: the record, and its
+/// threshold signatures and release-log evidence over the record's digest (§7.8, §22.4).
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExaminationRecord {
+    pub classification: Classification,
+    pub release: rtk_sdk::services::kt::ReleaseUpdate,
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConstructionFloor {
     pub reach: ReachClass,

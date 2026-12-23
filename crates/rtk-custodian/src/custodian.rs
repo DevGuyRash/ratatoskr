@@ -403,6 +403,7 @@ impl Custodian {
                     origin: rtk_proto::IngestOrigin::Exchange,
                     relay_signers: vec![],
                     activation: None,
+                    recipient_root: None,
                 },
             )
             .await?;
@@ -440,6 +441,21 @@ impl Custodian {
         self.inner.conformance.facts.evaluate(self.now())
     }
 
+    /// Whether this custodian seals a value to another custodian: at its creation for others, or
+    /// by a relay. One that claims SC-2 does not. The other's key, class and consent reach it on
+    /// the word of the endpoint beside it, whose breach must not open a value (§7.11 zero-trust
+    /// table), and it holds no key-transparency trust of its own to check them with. The claim
+    /// decides, not the class in force: that one is withheld and granted from outside.
+    pub(crate) fn seals_to_others(&self) -> Result<()> {
+        if self.inner.conformance.facts.claimed == rtk_types::CustodianClass::Sc2 {
+            return Err(Error::new(
+                Outcome::CapabilityAbsent,
+                "an SC-2 custodian cannot verify another custodian's key",
+            ));
+        }
+        Ok(())
+    }
+
     /// Whether this custodian must establish its construction and has not
     /// ([`Self::establish_conformance`]). A confined cell then lifts nothing either: what the
     /// cell is confined from is not known to be separate from it.
@@ -465,30 +481,7 @@ impl Custodian {
         &self,
         policy: &rtk_secrets::policy::UsePolicy,
     ) -> rtk_secrets::custody::CapabilityEvidence {
-        let mut evidence = policy.evidence.clone();
-        for clause in &policy.uses {
-            if let rtk_secrets::policy::UseForm::Bound {
-                adapter, operation, ..
-            } = &clause.form
-            {
-                evidence.policy_mints |= adapter == "assertion-exchange";
-                evidence.policy_decrypts |= self
-                    .inner
-                    .adapters
-                    .get(adapter)
-                    .and_then(|a| a.manifest().operation(operation).ok())
-                    .is_some_and(|op| {
-                        matches!(
-                            op.output,
-                            Some(
-                                rtk_secrets::custody::CryptoOutput::Decryption
-                                    | rtk_secrets::custody::CryptoOutput::PublicDecryption
-                            )
-                        )
-                    });
-            }
-        }
-        evidence
+        crate::adapter::observed_capabilities(policy)
     }
 
     /// Every adapter in this build and every §25 E1 queue entry, with its evidence status and
