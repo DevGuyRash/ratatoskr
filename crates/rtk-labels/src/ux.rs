@@ -196,7 +196,7 @@ pub enum Visibility {
         handles: Vec<LinkId>,
     },
     /// In the directory, with the card exactly as the public sees it.
-    Listed { card: PublicCard },
+    Listed { card: Box<PublicCard> },
     /// The asking principal, who is in no directory and has no handle.
     PrincipalPrivate,
     /// The asking principal, whom only somebody who knows its handle can find.

@@ -172,7 +172,7 @@ async fn visibility(
         {
             HeldVisibility::Private => SecurityAnswer::visibility(ux::Visibility::Private),
             HeldVisibility::Listed(card) => SecurityAnswer::visibility(ux::Visibility::Listed {
-                card: public_card(*card)?,
+                card: Box::new(public_card(*card)?),
             }),
             held => {
                 let (handles, mut unknown) = live_handles(runtime, space).await;
@@ -231,7 +231,7 @@ async fn own_visibility(runtime: &EndpointRuntime) -> Result<SecurityAnswer> {
     Ok(match (listing.visibility, listing.card) {
         (rtk_types::Discoverability::Listed, Some(card)) => {
             SecurityAnswer::visibility(ux::Visibility::Listed {
-                card: public_card(card)?,
+                card: Box::new(public_card(card)?),
             })
         }
         (rtk_types::Discoverability::Listed, None) => {
