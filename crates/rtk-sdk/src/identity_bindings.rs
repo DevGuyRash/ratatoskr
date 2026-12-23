@@ -1023,6 +1023,7 @@ pub(crate) fn revert_suspect(ctx: &Ctx<'_>, state: &IdentityState) -> Result<()>
         };
         ctx.tx
             .put(kind::SINGLETON, b"consent-manifest", &reverted)?;
+        crate::consent_review::forget(ctx)?;
     }
     Ok(())
 }

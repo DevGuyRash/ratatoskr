@@ -1045,20 +1045,6 @@ fn covers(left: &[usize], right_len: usize, adjacent: &dyn Fn(usize, usize) -> b
     matched.iter().all(Option::is_some)
 }
 
-/// Compare-and-set a controller-signed loosening against the manifest version it replaces.
-pub fn compare_and_set_loosen(
-    current: &ConsentManifest,
-    replacement: ConsentManifest,
-) -> Result<ConsentManifest, PolicyError> {
-    if replacement.principal != current.principal
-        || replacement.base_version != Some(current.version)
-        || replacement.version <= current.version
-    {
-        return Err(PolicyError::CasConflict);
-    }
-    Ok(replacement)
-}
-
 /// What an endpoint without a manifest may take from one that only a backup vouches for (§7.9,
 /// §12.9): its restrictions. A backup proves neither who wrote it nor that nothing was narrowed
 /// since, and only a controller's signature loosens. So nothing in the result allows more than
