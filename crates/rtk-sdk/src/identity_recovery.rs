@@ -142,7 +142,7 @@ pub(crate) fn learn(ctx: &Ctx<'_>, event: &rtk_proto::AuthorityEvent) -> Result<
         return Ok(());
     };
     let Some(signer) =
-        crate::receive::verdict(facts.device_set_with_trust(ctx.now, &ctx.inner.trust))?
+        crate::receive::verdict(facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust))?
             .ok()
             .and_then(|set| {
                 set.recovery_key()
@@ -259,7 +259,7 @@ impl Endpoint {
                     return Err(Outcome::PolicyInputStale.into());
                 }
                 let live = facts
-                    .device_set_with_trust(ctx.now, &ctx.inner.trust)?
+                    .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?
                     .recovery_keys()
                     .iter()
                     .filter_map(|held| held.binding().ok())
@@ -272,7 +272,7 @@ impl Endpoint {
                     change: change.clone(),
                 });
             }
-            let set = facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+            let set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
             let signer = set
                 .recovery_key()
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;

@@ -1348,7 +1348,7 @@ impl Endpoint {
                 };
                 if facts::load(ctx.tx, peer)?
                     .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
-                    .device_set_with_trust(ctx.now, &ctx.inner.trust)?
+                    .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?
                     .active_devices()
                     .next()
                     .is_none()
@@ -1689,7 +1689,7 @@ impl Endpoint {
                     };
                     let devices = facts::load(ctx.tx, identity.certificate.statement.principal)?
                         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
-                        .device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+                        .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
                     label = Some(crate::ceremony::complete(
                         &proposal,
                         &confirmation,
@@ -2741,7 +2741,7 @@ fn accept_from_airlock(
     let me = ctx.principal()?;
     let devices = facts::load(ctx.tx, me)?
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
-        .device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+        .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
     crate::ceremony::complete(
         &proposal,
         &confirmation,
@@ -2849,6 +2849,7 @@ pub(crate) fn check_admission(
         .entry(candidate.device)
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     let kt = candidate_facts.kt_evidence(
+        tx,
         candidate.device,
         &crate::space_management::admission_trust(&trust.kt, record)?,
         trust,
@@ -2918,14 +2919,14 @@ pub(crate) fn check_admission(
     let request = AdmissionRequest {
         certificate: entry.certificate.clone(),
         certificate_signer: entry.signer,
-        device_set: candidate_facts.device_set_with_trust(now, trust)?,
+        device_set: candidate_facts.device_set_with_trust(tx, now, trust)?,
         kt,
         kt_max_staleness: record.policy.kt_max_staleness,
         witness_k: usize::try_from(record.policy.witness_k)
             .map_err(|_| SdkError::Invalid("witness k"))?,
         committer: authorization,
         policy_generation: policy_generation.0,
-        committer_device_set: committer_facts.device_set_with_trust(now, trust)?,
+        committer_device_set: committer_facts.device_set_with_trust(tx, now, trust)?,
         committer_certificate: committer_entry.certificate.clone(),
         committer_device_key: committer.device_key,
         label: record.policy.label,

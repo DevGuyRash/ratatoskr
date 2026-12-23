@@ -197,7 +197,7 @@ fn validate_rules(
         let facts = crate::facts::load(ctx.tx, principal)?
             .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
         for device in facts
-            .device_set_with_trust(ctx.now, &ctx.inner.trust)?
+            .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?
             .active_devices()
         {
             if crate::posture::current(ctx.tx, &ctx.inner.trust, device, ctx.now)?.is_none() {

@@ -121,7 +121,7 @@ impl Endpoint {
                 }
                 let devices = crate::facts::load(ctx.tx, principal)?
                     .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
-                    .device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+                    .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
                 crate::ceremony::complete(
                     &pending,
                     &confirmation,
@@ -325,7 +325,7 @@ fn replacement(ctx: &crate::endpoint::Ctx<'_>, lost: &[DeviceId]) -> Result<Devi
     let principal = ctx.principal()?;
     let facts =
         crate::facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    let set = facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+    let set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
     if lost.is_empty()
         || lost.contains(&ctx.inner.device)
         || lost.iter().any(|device| set.device(*device).is_none())

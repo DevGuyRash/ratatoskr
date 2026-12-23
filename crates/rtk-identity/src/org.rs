@@ -209,6 +209,13 @@ impl OrgRoot {
         }
     }
 
+    /// This root for reading what it certified, whether or not it was declared compromised since.
+    /// Admissions are decided with the root itself.
+    pub fn for_history(mut self) -> Self {
+        self.compromised = false;
+        self
+    }
+
     /// The org's online keys certified again under this root since it was rotated to.
     pub fn authorities(&self) -> impl Iterator<Item = &IdentityAuthorityKeyCertificate> {
         self.identity_authorities.values()

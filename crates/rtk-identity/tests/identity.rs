@@ -1166,6 +1166,34 @@ fn a_root_rotates_with_the_old_root_and_the_threshold_of_pinned_signers() {
         online(1, 1000, &org.root).verify(&root, Timestamp::from_millis(12)),
         Err(IdentityError::SignatureInvalid)
     );
+    // A device the org enrolled before the rotation still begins its set, at its own time.
+    let (agent, device, _) = ids(90);
+    let key = SigningKey::generate(&mut rng, KeyClass::Device);
+    let enrolled = Signed::sign(
+        certificate(agent, device, &key, Admitter::OrgEnrollment(org.id)),
+        &org.signers[0],
+    )
+    .unwrap();
+    let old = IdentityAuthorityKeyCertificate::sign(
+        org.id,
+        org.signers[0].verifying_key(),
+        Timestamp::from_millis(10),
+        Timestamp::from_millis(1000),
+        &org.root,
+    )
+    .unwrap();
+    let set = |root: &OrgRoot| {
+        DeviceSet::from_initial_org(
+            enrolled.clone(),
+            root.certified(&old),
+            root,
+            Timestamp::from_millis(10),
+            PrincipalKind::Agent,
+            None,
+        )
+    };
+    set(&org.pinned()).unwrap();
+    set(&root).unwrap();
     // Relayed again it changes nothing.
     assert!(!root.apply(&statement, Timestamp::from_millis(12)).unwrap());
     // A client that was offline until the new certificate lapsed still follows the root.

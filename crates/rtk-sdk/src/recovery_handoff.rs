@@ -66,7 +66,7 @@ impl Endpoint {
                         },
                         ctx.inner.keys().signing(),
                     )?);
-                    facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+                    facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
                     ctx.tx.put(kind::PEER, principal.as_bytes(), &facts)?;
                     key
                 }
@@ -221,7 +221,7 @@ fn confirmed(
     crate::ceremony::complete(
         proposal,
         confirmation,
-        &facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?,
+        &facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?,
         crate::ceremony::Separation::Required,
         ctx.now,
     )?;

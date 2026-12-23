@@ -1356,7 +1356,7 @@ impl Endpoint {
                         } => {
                             binding.revoke_by_device_and_recovery(
                                 statement,
-                                &facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?,
+                                &facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?,
                                 device_signature,
                                 recovery_signature,
                                 requested_at.into(),

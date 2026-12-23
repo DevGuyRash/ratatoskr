@@ -240,7 +240,7 @@ pub(crate) fn has_separate_device(ctx: &Ctx<'_>, principal: PrincipalId) -> Resu
         return Ok(false);
     };
     for device in facts
-        .device_set_with_trust(ctx.now, &ctx.inner.trust)?
+        .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?
         .active_devices()
     {
         if current(ctx.tx, &ctx.inner.trust, device, ctx.now)?.is_some_and(|posture| {

@@ -413,7 +413,7 @@ pub(crate) fn roster(
     let records: Vec<(Vec<u8>, facts::PrincipalFacts)> = tx.scan(kind::PEER, &[])?;
     for (_, facts) in records {
         let principal = facts.principal();
-        if let Ok(set) = facts.device_set_with_trust(now, trust) {
+        if let Ok(set) = facts.device_set_with_trust(tx, now, trust) {
             for device in set.active_devices().collect::<Vec<_>>() {
                 if let Some(entry) = set.device(device) {
                     roster.insert(

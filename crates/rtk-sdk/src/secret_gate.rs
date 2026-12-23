@@ -192,7 +192,7 @@ impl Endpoint {
             crate::ceremony::separated_device(ctx, ctx.principal()?, device)?;
             let facts = crate::facts::load(ctx.tx, ctx.principal()?)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-            let devices = facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+            let devices = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
             let device = devices
                 .device(device)
                 .filter(|device| device.is_active())

@@ -234,7 +234,7 @@ pub(crate) fn recovery_state(
     let Some(facts) = crate::facts::load(tx, principal)? else {
         return Ok(None);
     };
-    let device_set = facts.device_set_with_trust(now, trust)?;
+    let device_set = facts.device_set_with_trust(tx, now, trust)?;
     let root = crate::receive::verdict(crate::trust::root_in(
         tx,
         trust,
@@ -359,7 +359,7 @@ fn held_recoveries(
     if held.is_empty() {
         return Ok(Vec::new());
     }
-    let device_set = facts.device_set_with_trust(now, trust)?;
+    let device_set = facts.device_set_with_trust(tx, now, trust)?;
     let root = crate::receive::verdict(crate::trust::root_in(
         tx,
         trust,
@@ -592,7 +592,7 @@ pub(crate) fn custody(
     let own = principal == ctx.principal()?;
     let facts =
         crate::facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    let device_set = facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+    let device_set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
     let root =
         crate::receive::verdict(crate::trust::root(ctx, facts.credential.statement.org))?.ok();
     let records = rtk_identity::replay_custody(
@@ -961,7 +961,7 @@ fn replay(
 ) -> Result<IdentityState> {
     let facts =
         crate::facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    let device_set = facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+    let device_set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
     let root =
         crate::receive::verdict(crate::trust::root(ctx, facts.credential.statement.org))?.ok();
     let mut entries = entries(ctx.tx, principal, own)?;

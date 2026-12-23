@@ -38,12 +38,13 @@ fn attribute(
 /// endpoint has not learned of yet (another device linked it, a recovery admitted it) stays
 /// listed: only a removal this endpoint verified takes a device out.
 fn active_devices(
+    tx: &crate::store::Tx<'_>,
     facts: &crate::PrincipalFacts,
     current: Option<&KtEntry>,
     now: rtk_types::Timestamp,
     trust: &crate::TrustAnchors,
 ) -> Result<Vec<rtk_proto::DeviceCertificate>> {
-    let set = facts.device_set_with_trust(now, trust)?;
+    let set = facts.device_set_with_trust(tx, now, trust)?;
     let mut devices: Vec<_> = facts
         .chain
         .iter()
@@ -209,7 +210,7 @@ impl Endpoint {
                 if crate::identity_journal::ended(ctx.tx, &ctx.inner.trust, ctx.now, principal)? {
                     Vec::new()
                 } else {
-                    active_devices(&facts, current.as_ref(), ctx.now, &ctx.inner.trust)?
+                    active_devices(ctx.tx, &facts, current.as_ref(), ctx.now, &ctx.inner.trust)?
                 };
             // The bindings its journal installed, renewed and revoked, applied before its
             // controller statements are evaluated with them.
@@ -274,7 +275,7 @@ impl Endpoint {
                 if crate::identity_journal::ended(ctx.tx, &ctx.inner.trust, ctx.now, principal)? {
                     Vec::new()
                 } else {
-                    active_devices(&facts, current.as_ref(), ctx.now, &ctx.inner.trust)?
+                    active_devices(ctx.tx, &facts, current.as_ref(), ctx.now, &ctx.inner.trust)?
                 };
             let controller_set = match identity.credential.statement.controller_set {
                 Some(_) => {

@@ -422,7 +422,7 @@ fn verify_card(ctx: &Ctx<'_>, card: &Signed<rtk_proto::Card>, listed: bool) -> R
     if owner.credential.statement.expiry <= ctx.now {
         return Ok(false);
     }
-    let devices = owner.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+    let devices = owner.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
     if !owner.chain.iter().any(|entry| {
         let certificate = &entry.certificate.statement;
         certificate.issued_at <= value.issued_at
