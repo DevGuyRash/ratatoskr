@@ -1075,7 +1075,11 @@ pub(crate) async fn settle_enrollment_links(runtime: &EndpointRuntime) -> Result
                 .map_err(domain)
         };
         if let Err(error) = settled.await {
-            tracing::debug!(link = %enrollment.link, outcome = %rtk_types::HasOutcome::outcome(&error), "link enrollment deferred");
+            let outcome = rtk_types::HasOutcome::outcome(&error);
+            client
+                .note_problem(enrollment.link, &rtk_sdk::SdkError::from(outcome))
+                .await
+                .map_err(domain)?;
         }
     }
     Ok(())

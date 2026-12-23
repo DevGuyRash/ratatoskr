@@ -58,12 +58,12 @@ What each side holds after each step, and what can still end the enrollment:
 | 2. The creator takes it up | who waits, and the proposal | the same | the same | the same, a no, and no answer within a day |
 | 3. The creator says yes | the confirmation | the same | the same | the same, and a yes taken back |
 | 4. The claim is judged whole and the use asked for | the signed request for the use, and when it was judged | the same | the same | only the broker's no, because the link ended first |
-| 5. The broker takes the use | that it was taken | the use, and when | the same | nothing |
+| 5. The broker takes the use | that it was taken | the use, and when | the same | only the replacement of the org's identity authority, which voids its open tickets |
 | 6. The principal is made and published | the approval, by ticket | the same | the same | nothing |
 | 7. The answer is left | nothing | the answer, for seven days from step 5 | the same | nothing |
 | 8. The device fetches it | nothing | the same | its identity | |
 
-A stop between two steps repeats the later one: the same request for the use gets the same yes, the same claim makes the same principal, and the first answer stays. The claim is judged as of step 4, so an expiry afterwards does not matter, and the creator finishes even after it left the space.
+A stop between two steps repeats the later one: the same request for the use gets the same yes, the same claim makes the same principal, and the first answer stays. The claim is judged as of step 4, so an expiry afterwards does not matter, and the creator finishes even after it left the space. A creator or a device that stays away for seven days after step 5 loses the enrollment.
 
 For an **agent the org manages** the ticket is the org's own: its enrollment service issued it to an operator, and only that service redeems it (§4.2). The link hands it over. The box says which ticket it is, and not what opens it. The redeeming device signs the key the bearer secret is to be sealed to, because the host carries that key. After the code was compared, the creator seals the secret to it and leaves it at the link. The device takes both to the service, which signs its certificate and publishes it. A lost answer is asked for again: the service answers the same device with what it made.
 

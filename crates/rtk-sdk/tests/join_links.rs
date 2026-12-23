@@ -555,11 +555,20 @@ async fn a_stranger_sees_no_member_but_the_creator_before_it_joins() {
 
 /// A device that belongs to nobody yet.
 async fn new_device(world: &World, seed: u64) -> Endpoint {
+    new_device_at(world, seed, world.pki.clock.clone()).await
+}
+
+/// As [`new_device`], with a clock of its own.
+async fn new_device_at(
+    world: &World,
+    seed: u64,
+    clock: std::sync::Arc<dyn rtk_env::Clock>,
+) -> Endpoint {
     let keystore = std::sync::Arc::new(rtk_crypto::MemoryKeyStore::new());
     let store = rtk_store::EndpointStore::in_memory().unwrap();
-    Endpoint::create(store, world.pki.config(keystore, seed))
-        .await
-        .unwrap()
+    let mut config = world.pki.config(keystore, seed);
+    config.clock = clock;
+    Endpoint::create(store, config).await.unwrap()
 }
 
 /// `device` redeems the enrollment link behind `url` for an agent: who it will be, and the code.
@@ -682,6 +691,59 @@ async fn an_enrollment_whose_use_was_taken_is_finished_whatever_happens() {
         bob_client.stop().await.ok();
         shutdown(world).await;
     }
+}
+
+/// A new machine's clock is a little off. Ahead of the creator's, its claim waits until the dates
+/// have passed; behind the ticket's, it dates its certificate with the ticket. Either is enrolled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_machine_whose_clock_is_off_is_enrolled_all_the_same() {
+    use rtk_env::{Clock, ManualClock, SystemClock};
+    let clock = ManualClock::new(SystemClock.now());
+    let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
+    let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
+    let world = connect_world(pki, alice).await;
+    let space = bare_space(&world).await;
+    let alice = &world.alice.endpoint;
+    let authority = &world.pki.authority;
+    for (seed, ahead) in [(451, true), (452, false)] {
+        let mut input = enrollment(&world, space);
+        input.enroll.as_mut().unwrap().approve_on_redeem = false;
+        let (link, url) = create(&world, input).await;
+        let own = ManualClock::new(clock.now());
+        if ahead {
+            own.advance(DurationMs::from_secs(10));
+        } else {
+            let behind = clock.now().as_millis() - 10_000;
+            own.set(rtk_types::Timestamp::from_millis(behind));
+        }
+        let device = new_device_at(&world, seed, std::sync::Arc::new(own)).await;
+        redeem_enrollment(&world, &device, &url).await;
+        let network = world.holder();
+        let answer = device.enrollment_link_answer(link, &network).await;
+        assert!(answer.unwrap().is_none());
+        alice.drive_pending_joins(&world.client).await.unwrap();
+        if ahead {
+            let taken = world.client.approved_enrollments(authority).await.unwrap();
+            assert!(taken.is_empty());
+            let problem = alice.enrollment_link_problem(link).await.unwrap();
+            assert_eq!(problem, Some(Outcome::PolicyInputStale), "it waits");
+            alice.drive_pending_joins(&world.client).await.unwrap();
+            clock.advance(DurationMs::from_secs(11));
+        }
+        let taken = world.client.approved_enrollments(authority).await.unwrap();
+        assert_eq!(taken.len(), 1);
+        assert_eq!(alice.enrollment_link_problem(link).await.unwrap(), None);
+        let made = alice.enroll_redeemer(&taken[0], authority.clone());
+        let approval = made.await.unwrap();
+        world
+            .client
+            .answer_enrollment(link, approval)
+            .await
+            .unwrap();
+        let answer = device.enrollment_link_answer(link, &network).await;
+        assert!(answer.unwrap().is_some());
+    }
+    shutdown(world).await;
 }
 
 /// A claim that can never work is let go, and the creator sees why: here the device was enrolled
