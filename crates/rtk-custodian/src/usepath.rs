@@ -66,6 +66,8 @@ pub(crate) struct Prepared {
     pub(crate) plaintext: Option<zeroize::Zeroizing<Vec<u8>>>,
     pub(crate) network_allowed: bool,
     pub(crate) revocation_as_of: Timestamp,
+    /// The time the plan was made at. What finishes it says the same time as what it signed.
+    planned_at: Timestamp,
     /// Set once the destination may have been asked: from then on only what it answered, or a
     /// request that provably never left, is a definite failure.
     calling: Arc<std::sync::atomic::AtomicBool>,
@@ -441,6 +443,7 @@ impl Custodian {
             network_allowed: true,
             revocation_as_of: facts.revocation_as_of,
             clause,
+            planned_at: now,
             calling: Default::default(),
         };
         if matches!(prepared.clause.form, UseForm::Contained { .. }) {
@@ -1311,7 +1314,6 @@ impl Custodian {
                         request,
                         record,
                         &value,
-                        now,
                         &received,
                     );
                     match tokio::time::timeout(std::time::Duration::from_millis(deadline), run)
@@ -1362,7 +1364,6 @@ impl Custodian {
                         request,
                         record,
                         &value,
-                        now,
                         &received,
                     );
                     match tokio::time::timeout(std::time::Duration::from_millis(19_950), run).await
@@ -1421,7 +1422,6 @@ impl Custodian {
                     request,
                     record,
                     &value,
-                    now,
                     &received,
                 )
                 .await;
@@ -1480,7 +1480,6 @@ impl Custodian {
         request: &UseRequest,
         record: &HandleRecord,
         value: &SecretValue,
-        now: Timestamp,
         received: &Received,
     ) -> Result<Projection> {
         let op = prepared.operation.ok_or_else(outside)?;
@@ -1496,7 +1495,7 @@ impl Custodian {
             clause: &prepared.clause,
             domain: &prepared.domain,
             caller: rtk_types::PrincipalId::from_bytes([0; 16]),
-            now,
+            now: prepared.planned_at,
             expires: record.bundle.policy.expires,
             ext_key,
         };
@@ -1841,7 +1840,6 @@ impl Custodian {
                     request,
                     record,
                     &value,
-                    now,
                     &received,
                 )
                 .await
