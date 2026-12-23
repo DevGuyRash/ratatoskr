@@ -1052,7 +1052,7 @@ pub(crate) fn verify_tombstone_with(
     let proof_digest = rtk_proto::tagged_digest("ratatoskr.sdk.burn-policy-generation", tombstone)?;
     let verified_generation: Option<rtk_types::Generation> =
         ctx.tx.get("burn-policy-generation", &proof_digest)?;
-    let roster = if verified_generation.is_some() {
+    let mut roster = if verified_generation.is_some() {
         historical_burn_roster(ctx.tx, statement)?
     } else {
         let mut roster = crate::dispatch::roster(ctx.tx, ctx.now, &ctx.inner.trust)?;
@@ -1114,7 +1114,8 @@ pub(crate) fn verify_tombstone_with(
             .policy
             .rights
             .keys()
-            .filter(|principal| record.policy.holds_at(**principal, "burn", ctx.now))
+            // The right counts when the burn was decided, whenever this endpoint learns of it.
+            .filter(|principal| record.policy.holds_at(**principal, "burn", statement.time))
             .copied(),
     );
     if verified_generation.is_some()
@@ -1123,6 +1124,13 @@ pub(crate) fn verify_tombstone_with(
     {
         // The exact proof was already authorized, before any later rights withdrawal.
         burners.insert(requester.principal);
+    }
+    if let rtk_proto::BurnAuthorization::Explicit(request) = &statement.burn_authorization
+        && let Some(requester) = roster.get_mut(&request.statement.requester)
+        && request.verify(&requester.key).is_err()
+        && let Some(key) = replaced_key(ctx.tx, requester.principal, request)?
+    {
+        requester.key = key;
     }
     let context = rtk_retention::integrity::BurnVerification {
         broker_key: &ctx.inner.trust.broker,
@@ -1139,13 +1147,43 @@ pub(crate) fn verify_tombstone_with(
         state_messages: &[],
         authorized_space_close: None,
     };
-    let verified = rtk_retention::integrity::verify_tombstone(tombstone, &context)?;
+    // The header of a message this endpoint took was authenticated then, with the key its sender
+    // had. The sender may have replaced that key since (§4.5).
+    let authenticated = held
+        .as_ref()
+        .is_some_and(|held| !matches!(held.status, crate::receive::MessageStatus::Denied(_)));
+    let verified = if authenticated {
+        rtk_retention::integrity::verify_authenticated_tombstone(tombstone, &context)?
+    } else {
+        rtk_retention::integrity::verify_tombstone(tombstone, &context)?
+    };
     ctx.tx.put(
         "burn-policy-generation",
         &proof_digest,
         &envelope.generation,
     )?;
     Ok(Some(verified))
+}
+
+/// The key that `request` verifies with among those its device replaced after it signed it (§4.5).
+fn replaced_key(
+    tx: &Tx<'_>,
+    principal: PrincipalId,
+    request: &Signed<rtk_proto::BurnRequest>,
+) -> Result<Option<VerifyingKey>> {
+    let Some(facts) = load(tx, principal)? else {
+        return Ok(None);
+    };
+    Ok(facts
+        .rotations
+        .iter()
+        .map(|record| &record.rotation)
+        .find(|rotation| {
+            rotation.device == request.statement.requester
+                && request.statement.requested_at <= rotation.rotated_at
+                && request.verify(&rotation.old_key).is_ok()
+        })
+        .map(|rotation| rotation.old_key))
 }
 
 /// Resolve authenticated historical keys for an already verified proof or the held header
@@ -1336,9 +1374,7 @@ pub(crate) fn burn_notice(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<Optio
 /// An endpoint that never held the target still removes excerpts and records its tombstone view.
 pub(crate) fn record_burn_notice_only(ctx: &mut Ctx<'_>, notice: &BurnNotice) -> Result<()> {
     let key = seq_key(notice.space, notice.seq);
-    if crate::receive::message(ctx.tx, notice.space, notice.seq)?
-        .is_none_or(|held| held.status == crate::receive::MessageStatus::Withheld)
-    {
+    if crate::receive::message(ctx.tx, notice.space, notice.seq)?.is_none() {
         crate::receive::apply_burn_notice(ctx, notice)?;
         ctx.tx.put(kind::BURN, &key, notice)?;
     }

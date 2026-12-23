@@ -1139,6 +1139,20 @@ fn buffer(
     }
 }
 
+/// When the item at the cursor of `space` was sequenced.
+pub(crate) fn applied_until(tx: &Tx<'_>, space: SpaceId) -> Result<Option<Timestamp>> {
+    let record = space::load(tx, space)?;
+    if let Some(held) = message(tx, space, record.cursor)? {
+        return Ok(Some(held.annotation.statement.delivered_at));
+    }
+    Ok(tx
+        .get::<rtk_broker::wire::NoticeDeliver>(
+            "native-broker-notice",
+            &seq_key(space, record.cursor),
+        )?
+        .map(|notice| notice.annotation.statement.delivered_at))
+}
+
 /// What stands at a position whose message burned before it reached this endpoint: the broker has
 /// nothing left to send there, and the burn's notice, which comes later in the log, carries the
 /// signed header and its annotation (§8.6). They fill the position like any message whose content
@@ -1534,18 +1548,28 @@ fn header_only(
     }
     // The space's state is sent without a burn trigger, so what carries one and burned was none.
     let burned = facts::burn_notice(ctx.tx, message.space, message.seq)?.is_some();
-    let noticed = burned
-        || ctx
-            .tx
-            .exists(BURNED_AHEAD, &seq_key(message.space, message.seq))?;
-    if !noticed || header.statement.burn_class == rtk_proto::HeaderBurnClass::default() {
+    // A notice counts here only with the proof that names this very message: anybody at the
+    // broker can say that something burned.
+    let proven = matches!(
+        burned_ahead(ctx, message.space, message.seq)?,
+        Some(Ok(item)) if item.annotation().statement.message_ref() == message
+    );
+    let device = header.statement.sender_device;
+    // Nor does a header say anything before its sender's signature holds.
+    let signed = match facts::principal_of(ctx.tx, device)? {
+        Some(sender) => sender_signed(ctx, header, sender, device, None)?,
+        None => false,
+    };
+    if !(burned || proven)
+        || !signed
+        || header.statement.burn_class == rtk_proto::HeaderBurnClass::default()
+    {
         unread(ctx, header)?;
     }
-    let device = header.statement.sender_device;
     let sender =
         facts::principal_of(ctx.tx, device)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, sender, device)?;
-    if !sender_signed(ctx, header, sender, device, None)? {
+    if !signed {
         return Err(Outcome::SignatureInvalid.into());
     }
     let me = ctx.principal()?;
@@ -1554,7 +1578,7 @@ fn header_only(
     } else if !crate::ops::addressed(ctx.tx, record, &header.statement, me)? {
         MessageStatus::NotAddressed
     } else {
-        if !noticed {
+        if !proven {
             tracing::warn!(target: "rtk_sdk", "an addressed message arrived without its content");
         }
         MessageStatus::Withheld

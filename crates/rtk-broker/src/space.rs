@@ -3670,10 +3670,16 @@ where
         let (notice, burn_proof) = match found {
             Some((generation, record)) if record.digest()? == target.header_digest => {
                 let header = match &record {
-                    LogRecord::Message(message) => message.header.clone(),
+                    // What changes authority or stops work is no content either: a member that
+                    // was away would miss it and hold another state than the rest.
+                    LogRecord::Message(message)
+                        if message.header.statement.kind != Kind::Control =>
+                    {
+                        message.header.clone()
+                    }
                     // A commit has no content, and nobody could follow the group past a hole
                     // where one was.
-                    LogRecord::Commit(_) | LogRecord::Notice(_) => {
+                    _ => {
                         return Err(BrokerError::refused(Outcome::PolicyDenied));
                     }
                 };

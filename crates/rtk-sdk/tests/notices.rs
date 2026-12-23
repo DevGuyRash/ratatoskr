@@ -1619,3 +1619,90 @@ async fn only_a_matching_proof_carries_a_member_past_a_burned_position() {
         a.close().await;
     }
 }
+
+/// PRD §8.6, §18.5: what the broker alone says about a burn hides nothing. A made-up header beside
+/// a notice without a proof leaves the member knowing that it may miss a change of the space's
+/// state, and a message kept from it stays withheld, never burned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claimed_burn_hides_neither_a_control_nor_a_withheld_message() {
+    for forged in [true, false] {
+        let pki = common::system_pki();
+        let broker = pki.sqlite_broker();
+        let seed = if forged { 200 } else { 202 };
+        let alice = Member::enroll(&pki, seed, rtk_proto::PrincipalKind::Human).await;
+        let bob = Member::enroll(&pki, seed + 1, rtk_proto::PrincipalKind::Human).await;
+        common::introduce(&alice, &bob).await;
+        let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+        let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+        a.connected(WAIT).await.unwrap();
+        b.connected(WAIT).await.unwrap();
+        let space = common::direct_space(&pki, &alice, &a, &bob).await;
+        let info = alice.endpoint.space_info(space).await.unwrap();
+        let at = async || bob.endpoint.space_info(space).await.unwrap().cursor;
+        eventually(&bob.endpoint, || async { at().await == info.cursor }).await;
+        b.close().await;
+        let id = alice
+            .endpoint
+            .send_text(space, info.main_thread, "kept from Bob".into())
+            .await
+            .unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap();
+        let target = alice.endpoint.sent_ref(id).await.unwrap();
+        let mut delivery = broker
+            .log(space)
+            .await
+            .into_iter()
+            .find(|item| item.annotation.statement.message_ref() == target)
+            .unwrap();
+        delivery.mls.clear();
+        if forged {
+            // Not what Alice signed, with a trigger that no control of the space's state carries.
+            delivery.header.statement.burn_class.triggers =
+                rtk_types::BurnClass::new([rtk_types::BurnTrigger::OnSpaceClose]);
+            let mut statement = delivery.annotation.statement.clone();
+            statement.header_digest = delivery.header.digest().unwrap();
+            delivery.annotation = Signed::sign(statement, &pki.broker).unwrap();
+        }
+        let reference = delivery.annotation.statement.message_ref();
+        let claim = |seq| -> NoticeDeliver {
+            notice(
+                &pki,
+                space,
+                seq,
+                Notice::Burn(rtk_proto::BurnNotice {
+                    space,
+                    seq: reference.seq,
+                    header_digest: reference.header_digest,
+                    trigger_class: rtk_proto::BurnTriggerClass::Explicit,
+                    authorization_ref: [7; 32],
+                }),
+            )
+            .open()
+            .unwrap()
+        };
+        // The notice stands far ahead, where the member never gets to judge it.
+        bob.endpoint
+            .apply_initial_broker_notice(claim(target.seq.0 + 50))
+            .await
+            .unwrap();
+        bob.endpoint.process_delivery(delivery).await.unwrap();
+        assert_eq!(at().await, target.seq);
+        if forged {
+            assert!(matches!(
+                bob.endpoint.state_confirmation(space).await.unwrap(),
+                rtk_sdk::StateConfirmation::Unchecked { source, since }
+                    if source == bob.principal && since == target.seq
+            ));
+        } else {
+            // Nor does the notice, once it is judged, make a burn of it.
+            bob.endpoint
+                .apply_initial_broker_notice(claim(target.seq.0 + 1))
+                .await
+                .unwrap();
+            assert_eq!(at().await, Seq(target.seq.0 + 1));
+            let entry = bob.endpoint.history_entry(target).await.unwrap().unwrap();
+            assert_eq!(entry.status, rtk_sdk::HistoryStatus::Withheld);
+        }
+        a.close().await;
+    }
+}
