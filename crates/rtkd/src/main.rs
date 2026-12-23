@@ -1420,11 +1420,7 @@ async fn run(
                 ..Default::default()
             },
         );
-        let mut classes = class_report(&report, veiled_unavailable)?;
-        if remote.is_some() {
-            // A remote custodian's class is the SC-1 its verified statement earned (§17.5).
-            classes.custodian = rtk_types::CustodianClass::Sc1;
-        }
+        let classes = class_report(&report, veiled_unavailable)?;
         let (changes, _) = tokio::sync::watch::channel(0);
         let config_store = rtkd_core::config::ConfigStore::open(
             state_dir.join("daemon.toml"),
@@ -1617,6 +1613,7 @@ async fn run(
         let introductions = tokio::spawn(context.clone().run_introductions());
         let archives = tokio::spawn(context.clone().run_archives());
         let reminders = tokio::spawn(context.clone().run_reminders());
+        let secrets = tokio::spawn(context.clone().run_secret_reception());
         let mut signal_result = Ok(());
         let operator_runtime = context.endpoint()?;
         let retention_endpoint = operator_runtime.endpoint().clone();
@@ -1696,6 +1693,7 @@ async fn run(
         let _ = introductions.await;
         let _ = archives.await;
         let _ = reminders.await;
+        let _ = secrets.await;
         if let Some(maintenance) = maintenance {
             let _ = maintenance.await;
         }

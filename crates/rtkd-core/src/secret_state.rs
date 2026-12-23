@@ -2,7 +2,7 @@
 //! a key-store key; provider values and the custodian's private keys never enter this store.
 use crate::{Error, Result};
 use rtk_crypto::{FileKeyStore, HpkeEnvelope, KeyStore, OsRng, X25519Secret};
-use rtk_custodian::protocol::{CreatorContext, GrantFacts};
+use rtk_custodian::protocol::{AcceptFacts, CreatorContext, GrantFacts};
 use rtk_proto::{CeremonyConfirmation, Proposal, SecretEnvelope, SecretPayload, Signed};
 use rtk_secrets::policy::{PolicyCredential, UsePolicy};
 use rtk_types::{Outcome, SecretHandleId, Timestamp};
@@ -61,9 +61,43 @@ pub(crate) struct Record {
     /// Where the reveal's use-ledger record was sequenced in the space.
     #[serde(default)]
     pub revealed_at: Option<rtk_types::Seq>,
+    /// Statement keys of the other recipients' custodians, which sign a sequenced budget's
+    /// reservations beside this one's.
+    #[serde(default)]
+    pub signers: Vec<Signer>,
+    /// The custodians the value is sealed to.
+    #[serde(default)]
+    pub recipients: Vec<rtk_proto::CustodianRecipient>,
+    /// This device's statement of the secret's policy issuer, for its recipients.
+    #[serde(default)]
+    pub authority: Option<Signed<rtk_proto::SecretAuthority>>,
+}
+
+/// A custodian and the key it signs its statements with, from KT.
+pub(crate) type Signer = (rtk_crypto::X25519Public, rtk_crypto::VerifyingKey);
+
+/// A secret another principal, or another device of this one, sealed to this device's custodian.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Received {
+    pub space: rtk_types::SpaceId,
+    pub message: rtk_types::MessageRef,
+    pub policy: UsePolicy,
+    pub payload: SecretPayload,
+    /// What this endpoint verified about it, as its custodian was told.
+    pub facts: AcceptFacts,
+    /// The creator controllers' pass-through grants to this principal, with their evidence.
+    pub grants: Vec<GrantFacts>,
+    /// The device that created it.
+    pub device: rtk_types::DeviceId,
+    /// The seed of this recipient's own token issuer for it.
+    pub issuer: HpkeEnvelope,
+    /// The custodian was told it is over: revoked, or its message burned.
+    #[serde(default)]
+    pub ended: bool,
 }
 
 const RECORDS: &str = "secret-policies";
+const RECEIVED: &str = "secret-received";
 /// Rotations awaiting their activation (§7.11 "rotate"): the active generation's record stays
 /// in place until the next one activates.
 const ROTATIONS: &str = "secret-rotations";
@@ -76,7 +110,25 @@ pub(crate) fn load(state: &Path, handle: SecretHandleId) -> Result<Record> {
 pub(crate) fn load_rotation(state: &Path, handle: SecretHandleId) -> Result<Option<Record>> {
     load_from(state, ROTATIONS, handle)
 }
-fn load_from(state: &Path, directory: &str, handle: SecretHandleId) -> Result<Option<Record>> {
+pub(crate) fn load_received(state: &Path, handle: SecretHandleId) -> Result<Option<Received>> {
+    load_from(state, RECEIVED, handle)
+}
+pub(crate) fn save_received(state: &Path, received: &Received) -> Result<()> {
+    save_in(state, RECEIVED, received.policy.handle, received)
+}
+/// Every secret received here.
+pub(crate) fn all_received(state: &Path) -> Result<Vec<Received>> {
+    let mut all = Vec::new();
+    for handle in handles(state, RECEIVED)? {
+        all.extend(load_received(state, handle)?);
+    }
+    Ok(all)
+}
+fn load_from<T: Serialize + for<'de> Deserialize<'de>>(
+    state: &Path,
+    directory: &str,
+    handle: SecretHandleId,
+) -> Result<Option<T>> {
     let path = state.join(directory).join(format!("{handle}.rce"));
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
@@ -95,10 +147,10 @@ fn load_from(state: &Path, directory: &str, handle: SecretHandleId) -> Result<Op
     .map_err(|_| Error::malformed("secret policy authority"))
 }
 pub(crate) fn save(state: &Path, record: &Record) -> Result<()> {
-    save_in(state, RECORDS, record)
+    save_in(state, RECORDS, record.policy.handle, record)
 }
 pub(crate) fn save_rotation(state: &Path, record: &Record) -> Result<()> {
-    save_in(state, ROTATIONS, record)
+    save_in(state, ROTATIONS, record.policy.handle, record)
 }
 /// Drop the record of a secret that was never created: its value was refused.
 pub(crate) fn remove(state: &Path, handle: SecretHandleId) -> Result<()> {
@@ -118,33 +170,37 @@ pub(crate) fn remove_rotation(state: &Path, handle: SecretHandleId) -> Result<()
         Err(error) => Err(error.into()),
     }
 }
-/// The first active record, then rotation, that `matches`. Only `<handle>.rce` files are
-/// records; another file beside them is not one.
+/// The secrets with a record in `directory`. Only `<handle>.rce` files are records; another file
+/// beside them is not one.
+fn handles(state: &Path, directory: &str) -> Result<Vec<SecretHandleId>> {
+    let entries = match std::fs::read_dir(state.join(directory)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut handles = Vec::new();
+    for (index, entry) in entries.enumerate() {
+        if index >= 4096 {
+            return Err(Error::refused(
+                Outcome::Overloaded,
+                "secret proposal inventory",
+            ));
+        }
+        let path = entry?.path();
+        if path.extension().is_some_and(|extension| extension == "rce") {
+            handles.extend(
+                path.file_stem()
+                    .and_then(|name| name.to_str())
+                    .and_then(|name| name.parse::<SecretHandleId>().ok()),
+            );
+        }
+    }
+    Ok(handles)
+}
+/// The first active record, then rotation, that `matches`.
 pub(crate) fn find(state: &Path, matches: impl Fn(&Record) -> bool) -> Result<Option<Record>> {
     for directory in [RECORDS, ROTATIONS] {
-        let entries = match std::fs::read_dir(state.join(directory)) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
-        };
-        for (index, entry) in entries.enumerate() {
-            if index >= 4096 {
-                return Err(Error::refused(
-                    Outcome::Overloaded,
-                    "secret proposal inventory",
-                ));
-            }
-            let path = entry?.path();
-            if path.extension().is_none_or(|extension| extension != "rce") {
-                continue;
-            }
-            let Some(handle) = path
-                .file_stem()
-                .and_then(|name| name.to_str())
-                .and_then(|name| name.parse::<SecretHandleId>().ok())
-            else {
-                continue;
-            };
+        for handle in handles(state, directory)? {
             if let Some(record) = load_from(state, directory, handle)?
                 && matches(&record)
             {
@@ -154,14 +210,19 @@ pub(crate) fn find(state: &Path, matches: impl Fn(&Record) -> bool) -> Result<Op
     }
     Ok(None)
 }
-fn save_in(state: &Path, directory: &str, record: &Record) -> Result<()> {
+fn save_in<T: Serialize>(
+    state: &Path,
+    directory: &str,
+    handle: SecretHandleId,
+    record: &T,
+) -> Result<()> {
     let directory = state.join(directory);
     rtk_ipc::ensure_secure_socket_dir(&directory)?;
     let bytes = rtk_codec::to_vec(record).map_err(super::custody::domain)?;
     let mut file = tempfile::NamedTempFile::new_in(&directory)?;
     file.write_all(&bytes)?;
     file.as_file().sync_all()?;
-    file.persist(directory.join(format!("{}.rce", record.policy.handle)))
+    file.persist(directory.join(format!("{handle}.rce")))
         .map_err(|error| Error::Io(error.error))?;
     rtk_crypto::private_fs::sync_directory(directory)?;
     Ok(())
@@ -193,11 +254,7 @@ fn wrapping_key(keys: &FileKeyStore) -> Result<X25519Secret> {
         .ok_or_else(|| Error::refused(Outcome::NotFound, "secret policy issuer"))
 }
 
-pub(crate) fn wrap(
-    keys: &FileKeyStore,
-    handle: SecretHandleId,
-    seed: &[u8; 32],
-) -> Result<HpkeEnvelope> {
+fn wrap(keys: &FileKeyStore, handle: SecretHandleId, seed: &[u8; 32]) -> Result<HpkeEnvelope> {
     rtk_crypto::hpke_seal(
         &wrapping_key(keys)?.public_key(),
         INFO,
@@ -247,21 +304,48 @@ pub(crate) fn open_webhook(
 /// The creator's per-secret policy issuer, opened from its wrapped seed and checked against the
 /// capability root its custodian verifies policies under.
 pub(crate) fn issuer(keys: &FileKeyStore, record: &Record) -> Result<rtk_policy::CapabilityIssuer> {
+    open_issuer(
+        keys,
+        record.policy.handle,
+        &record.issuer,
+        record.creator.root,
+    )
+}
+/// The issuer whose seed `wrapped` holds, checked against the root its custodian knows.
+fn open_issuer(
+    keys: &FileKeyStore,
+    handle: SecretHandleId,
+    wrapped: &HpkeEnvelope,
+    root: rtk_policy::CapabilityRoot,
+) -> Result<rtk_policy::CapabilityIssuer> {
     let key = wrapping_key(keys)?;
-    let seed = rtk_crypto::hpke_open(&key, INFO, record.policy.handle.as_bytes(), &record.issuer)
+    let seed = rtk_crypto::hpke_open(&key, INFO, handle.as_bytes(), wrapped)
         .map_err(super::custody::domain)?;
     let bytes: &[u8; 32] = seed
         .as_slice()
         .try_into()
         .map_err(|_| Error::malformed("secret policy issuer"))?;
     let issuer = rtk_policy::CapabilityIssuer::from_bytes(bytes);
-    if issuer.root().map_err(super::custody::domain)? != record.creator.root {
+    if issuer.root().map_err(super::custody::domain)? != root {
         return Err(Error::refused(
             Outcome::SignatureInvalid,
             "secret policy issuer binding",
         ));
     }
     Ok(issuer)
+}
+/// A new policy issuer for `handle` and its wrapped seed.
+pub(crate) fn new_issuer(
+    keys: &FileKeyStore,
+    handle: SecretHandleId,
+) -> Result<(rtk_policy::CapabilityIssuer, HpkeEnvelope)> {
+    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+    rand_core::RngCore::try_fill_bytes(&mut OsRng, &mut *seed)
+        .map_err(|_| Error::refused(Outcome::Failed, "policy entropy"))?;
+    Ok((
+        rtk_policy::CapabilityIssuer::from_bytes(&seed),
+        wrap(keys, handle, &seed)?,
+    ))
 }
 /// The capability token of a confirmed use policy for `holder`. The policy states its own expiry,
 /// which the creator confirmed and §7.11 does not cap; every token minted from it stays within
@@ -278,13 +362,16 @@ fn token(
         issuer,
         holder,
         now,
-        policy
-            .expires
-            .min(now.saturating_add(rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME)),
+        token_expiry(policy, now),
         &mut OsRng,
     )
     .map_err(super::custody::domain)?;
     Ok(credential.token().to_bytes())
+}
+fn token_expiry(policy: &UsePolicy, now: Timestamp) -> Timestamp {
+    policy
+        .expires
+        .min(now.saturating_add(rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME))
 }
 /// The fresh token one use, or one reveal, of an unexpired policy presents.
 pub(crate) fn credential(
@@ -295,11 +382,140 @@ pub(crate) fn credential(
 ) -> Result<Vec<u8>> {
     token(&record.policy, &issuer(keys, record)?, holder, now)
 }
+
+/// A secret this endpoint may use through its custodian: one it created for itself, or one it
+/// received. Every use, by a tool's session or a worker, starts from this.
+pub(crate) struct Usable {
+    pub space: rtk_types::SpaceId,
+    pub policy: UsePolicy,
+    /// The `secret` message sealed to this device's custodian; none before its activation.
+    pub payload: Option<SecretPayload>,
+    pub grants: Vec<GrantFacts>,
+    /// What the custodian is told when it is handed the payload.
+    pub facts: AcceptFacts,
+    /// The creator's activation proposal, for a secret created here.
+    pub proposal: Option<rtk_types::ProposalId>,
+    /// The principals and the creating device a received secret descends from: it stops with
+    /// them (§4.7).
+    pub sources: Vec<(rtk_types::PrincipalId, Option<rtk_types::DeviceId>)>,
+    issuer: HpkeEnvelope,
+}
+impl Usable {
+    /// The secret `handle` as `me` may use it: `not-found` where it neither created nor received
+    /// it, `policy-denied` where it created it for others only.
+    pub(crate) fn load(
+        state: &Path,
+        handle: SecretHandleId,
+        me: rtk_types::PrincipalId,
+        sequencer: rtk_crypto::VerifyingKey,
+    ) -> Result<Self> {
+        if let Some(received) = load_received(state, handle)? {
+            let mut sources = vec![(received.policy.creator, Some(received.device))];
+            for relayer in relayers(&received.payload)? {
+                sources.push((relayer, None));
+            }
+            return Ok(Self {
+                space: received.space,
+                policy: received.policy,
+                payload: Some(received.payload),
+                grants: received.grants,
+                facts: received.facts,
+                proposal: None,
+                sources,
+                issuer: received.issuer,
+            });
+        }
+        let record = load(state, handle)?;
+        if !record.policy.recipients.iter().any(|r| r.principal == me) {
+            return Err(Error::refused(
+                Outcome::PolicyDenied,
+                "this secret was sealed to others only",
+            ));
+        }
+        Ok(Self {
+            space: record.space,
+            facts: AcceptFacts {
+                creator_root: record.creator.root,
+                space: record.space,
+                sequencer: Some(sequencer),
+                twin_of: None,
+                origin: crate::ops::secret::creation_origin(&record)?,
+                relay_signers: record.signers.clone(),
+                activation: None,
+                recipient_root: None,
+            },
+            policy: record.policy,
+            payload: record.payload,
+            grants: record.grants,
+            proposal: Some(record.proposal.id),
+            sources: Vec::new(),
+            issuer: record.issuer,
+        })
+    }
+
+    /// The token one use or relay presents to the custodian: minted under the policy's own
+    /// issuer by its creator, and by a recipient under its own, for exactly the policy it
+    /// received. Neither outlives the hour of §3.9 nor the policy.
+    pub(crate) fn credential(
+        &self,
+        keys: &FileKeyStore,
+        me: rtk_types::PrincipalId,
+        holder: [u8; 32],
+        now: Timestamp,
+    ) -> Result<Vec<u8>> {
+        let handle = self.policy.handle;
+        let Some(root) = self.facts.recipient_root else {
+            let issuer = open_issuer(keys, handle, &self.issuer, self.facts.creator_root)?;
+            return token(&self.policy, &issuer, holder, now);
+        };
+        let issuer = open_issuer(keys, handle, &self.issuer, root)?;
+        let credential = PolicyCredential::mint_received(
+            self.policy.clone(),
+            me,
+            &issuer,
+            holder,
+            now,
+            token_expiry(&self.policy, now),
+            &mut OsRng,
+        )
+        .map_err(super::custody::domain)?;
+        Ok(credential.token().to_bytes())
+    }
+
+    /// The pass-through grant of the clause `name`, if its creator's controllers gave one.
+    pub(crate) fn grant(&self, name: &str) -> Option<&GrantFacts> {
+        self.grants
+            .iter()
+            .find(|grant| grant.grant.statement.use_name == name)
+    }
+}
+/// The principals whose custodians relayed `payload`'s secret here.
+pub(crate) fn relayers(payload: &SecretPayload) -> Result<Vec<rtk_types::PrincipalId>> {
+    let bundle =
+        rtk_custodian::PolicyBundle::decode(&payload.policy).map_err(super::custody::domain)?;
+    let parents: Vec<_> = bundle
+        .root
+        .iter()
+        .chain(bundle.relays.iter().map(|relay| &relay.statement.child))
+        .flat_map(|policy| &policy.recipients)
+        .collect();
+    Ok(bundle
+        .relays
+        .iter()
+        .filter_map(|relay| {
+            parents
+                .iter()
+                .find(|r| r.custodian == relay.statement.source)
+                .map(|r| r.principal)
+        })
+        .collect())
+}
 /// The creator-signed policy bundle a secret is sealed under: the policy and a token that
 /// authenticates it to the custodian (§7.11 "use policy"). No one holds that token's key.
 pub(crate) fn policy_bundle(
     policy: &UsePolicy,
     issuer: &rtk_policy::CapabilityIssuer,
+    authority: Signed<rtk_proto::SecretAuthority>,
     now: Timestamp,
 ) -> Result<Vec<u8>> {
     let mut holder = [0u8; 32];
@@ -310,6 +526,9 @@ pub(crate) fn policy_bundle(
         relays: Vec::new(),
         token: token(policy, issuer, holder, now)?,
         grant: None,
+        authority: Some(authority),
+        activation: None,
+        grants: Vec::new(),
     }
     .encode()
     .map_err(super::custody::domain)

@@ -1387,19 +1387,20 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         {
             return Err(denied());
         }
-        let digest = custodian.conformance;
-        self.publish_custodian_with(stated.statement.certificate, Some(digest))
+        let attribute = rtk_kt::KtAttribute::CustodianConformance {
+            custodian_key: custodian.certificate.statement.custodian_key,
+            statement_key: custodian.statement_key,
+            earlier: custodian.earlier.clone(),
+            digest: custodian.conformance,
+        };
+        self.publish_custodian_with(stated.statement.certificate, Some(attribute))
             .await
     }
     async fn publish_custodian_with(
         &self,
         certificate: Signed<rtk_proto::CustodianKeyCertificate>,
-        conformance: Option<[u8; 32]>,
+        attribute: Option<rtk_kt::KtAttribute>,
     ) -> Result<()> {
-        let attribute = conformance.map(|digest| rtk_kt::KtAttribute::CustodianConformance {
-            custodian_key: certificate.statement.custodian_key,
-            digest,
-        });
         let c = &certificate.statement;
         certificate.verify(&self.active_device(c.device).await?)?;
         if c.issued_at > self.clock.now() {

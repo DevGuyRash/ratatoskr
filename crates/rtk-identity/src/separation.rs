@@ -268,6 +268,11 @@ pub struct DeviceCustodian {
     pub principal: PrincipalId,
     /// The certified custodian key and its class.
     pub certificate: Signed<rtk_proto::CustodianKeyCertificate>,
+    /// The key the custodian signs its statements with.
+    pub statement_key: rtk_crypto::VerifyingKey,
+    /// Keys this custodian rotated away from, newest first. Policies and relay certificates may
+    /// still name them; nothing is sealed to one.
+    pub earlier: Vec<rtk_crypto::X25519Public>,
     /// The conformance statement's digest.
     pub conformance: [u8; 32],
 }

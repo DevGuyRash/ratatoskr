@@ -568,6 +568,29 @@ impl Endpoint {
         .await
     }
 
+    /// The members of `space` that hold the named role `role` now, directly or through a role
+    /// that inherits it. Nobody where the space has no such role.
+    pub async fn role_members(
+        &self,
+        space: SpaceId,
+        role: String,
+    ) -> Result<BTreeSet<PrincipalId>> {
+        self.run(move |ctx| {
+            let record = space::load(ctx.tx, space)?;
+            Ok(space::roster(ctx, space)?
+                .into_iter()
+                .map(|member| member.principal)
+                .filter(|principal| {
+                    record
+                        .policy
+                        .roles_of(*principal, Some(ctx.now))
+                        .any(|held| held.role == role)
+                })
+                .collect())
+        })
+        .await
+    }
+
     /// Replace this endpoint's consent manifest with a device-authorized monotone narrowing.
     pub async fn narrow_consent(&self, manifest: ConsentManifest) -> Result<()> {
         self.run_changed(move |ctx| {

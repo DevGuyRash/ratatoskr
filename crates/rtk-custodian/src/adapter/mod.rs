@@ -43,7 +43,9 @@ use rtk_proto::ExtKey;
 use rtk_secrets::policy::UseClause;
 use rtk_types::{PrincipalId, Timestamp};
 
-pub use registry::{AdapterEvidence, AdapterStatus, QUEUE, built, review_identity};
+pub use registry::{
+    AdapterEvidence, AdapterStatus, QUEUE, built, observed_capabilities, review_identity,
+};
 pub use schema::{
     AdapterKind, AdapterManifest, AuthorityListing, Charset, CredentialPlacement, FieldRuleSpec,
     FieldSpec, FieldType, HttpOperation, OperationManifest, ParamMap, ParamSpec, ParamType,

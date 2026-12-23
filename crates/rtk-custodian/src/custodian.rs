@@ -403,6 +403,7 @@ impl Custodian {
                     origin: rtk_proto::IngestOrigin::Exchange,
                     relay_signers: vec![],
                     activation: None,
+                    recipient_root: None,
                 },
             )
             .await?;
@@ -465,30 +466,7 @@ impl Custodian {
         &self,
         policy: &rtk_secrets::policy::UsePolicy,
     ) -> rtk_secrets::custody::CapabilityEvidence {
-        let mut evidence = policy.evidence.clone();
-        for clause in &policy.uses {
-            if let rtk_secrets::policy::UseForm::Bound {
-                adapter, operation, ..
-            } = &clause.form
-            {
-                evidence.policy_mints |= adapter == "assertion-exchange";
-                evidence.policy_decrypts |= self
-                    .inner
-                    .adapters
-                    .get(adapter)
-                    .and_then(|a| a.manifest().operation(operation).ok())
-                    .is_some_and(|op| {
-                        matches!(
-                            op.output,
-                            Some(
-                                rtk_secrets::custody::CryptoOutput::Decryption
-                                    | rtk_secrets::custody::CryptoOutput::PublicDecryption
-                            )
-                        )
-                    });
-            }
-        }
-        evidence
+        crate::adapter::observed_capabilities(policy)
     }
 
     /// Every adapter in this build and every §25 E1 queue entry, with its evidence status and

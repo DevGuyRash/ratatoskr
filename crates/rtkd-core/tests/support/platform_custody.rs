@@ -260,6 +260,9 @@ impl Custody {
                         relays: vec![],
                         token,
                         grant: None,
+                        authority: None,
+                        activation: None,
+                        grants: Vec::new(),
                     }
                     .encode()
                     .unwrap(),

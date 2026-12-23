@@ -68,6 +68,7 @@
 mod accept;
 pub mod adapter;
 mod authority;
+mod authorize;
 pub mod backup;
 #[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
 pub mod cell_guest;
