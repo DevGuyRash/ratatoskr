@@ -353,8 +353,10 @@ async fn canonical(backend: super::common::Backend) {
             text: "canonical remote message".into(),
             idempotency_key: rtk_types::RequestId::from_bytes([61; 16]),
             reply_to: None,
+            automatic: None,
             quote: None,
             mentions: Vec::new(),
+            role_mentions: Vec::new(),
             refs: Vec::new(),
             attachments: Vec::new(),
             wake: rtk_types::WakeLevel::None,
@@ -397,8 +399,10 @@ async fn canonical(backend: super::common::Backend) {
         text: "canonical remote reply".into(),
         idempotency_key: rtk_types::RequestId::from_bytes([62; 16]),
         reply_to: Some(message.message),
+        automatic: None,
         quote: None,
         mentions: Vec::new(),
+        role_mentions: Vec::new(),
         refs: Vec::new(),
         attachments: Vec::new(),
         wake: rtk_types::WakeLevel::None,
@@ -458,6 +462,7 @@ async fn canonical(backend: super::common::Backend) {
     request_lifecycle(&a, space, message.thread).await;
     let burned = completed(
         a.call::<ops::Burn>(&BurnRequest {
+            preserve_for_report: None,
             message: message.message,
         })
         .await,

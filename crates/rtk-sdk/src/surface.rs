@@ -13,9 +13,12 @@ use rtk_api::dto::{
     MessageStateView, MessageView, QuoteView, ReplyTargetState, ReplyView, ReportedMessage,
     TrustFloorView, ValueView,
 };
-use rtk_proto::{ControlPayload, Payload, PublicHeader};
+use rtk_proto::{ControlPayload, ExternalPayload, Payload, PublicHeader};
 use rtk_types::{HasOutcome, MessageRef, Outcome, PrincipalId};
 use serde::{Serialize, de::DeserializeOwned};
+
+/// The source of content derived from another space, which carries its own manifest.
+const DERIVED: &str = "ratatoskr:space/";
 
 /// A message's prose, typed content and secret handle.
 #[derive(Default)]
@@ -248,6 +251,11 @@ pub(crate) fn held_view(
             }
             content(&ctx.inner.registry, Some(header), Payload::Notice(notice))?
         }
+        // A derived message says itself what it was made from.
+        Payload::External(external) if !external.source.starts_with(DERIVED) => {
+            let told = crate::external::read(ctx, message.space, held.sender, &external)?;
+            from_outside(external, told)
+        }
         payload => content(&ctx.inner.registry, Some(header), payload)?,
     };
     let state = match held.status {
@@ -272,6 +280,25 @@ pub(crate) fn held_view(
         superseded_by,
         ..withheld(held, state, view.lineage.trust_floor.into())
     })
+}
+
+/// What came from outside the space, as `told` says who vouches for it (§17.3, §17.6).
+fn from_outside(payload: ExternalPayload, told: crate::external::External) -> Content {
+    let provenance = Some(told.statement());
+    let (text, value) = match String::from_utf8(told.body) {
+        Ok(text) => (Some(text), None),
+        Err(error) => (None, Some(untyped(error.as_bytes()))),
+    };
+    Content {
+        text,
+        provenance,
+        ..Content::typed(MessageContent::External {
+            source: payload.source,
+            event_id: payload.event_id,
+            received_at: payload.received_at,
+            value,
+        })
+    }
 }
 
 /// What the signed header and the broker's annotation say, and nothing the body carries.
@@ -588,87 +615,37 @@ fn content(
             value: untyped(&write.value),
             if_seq: write.if_seq,
         }),
-        Payload::External(external) if external.source.starts_with("ratatoskr:space/") => {
+        Payload::External(external) if external.source.starts_with(DERIVED) => {
             derived(&external.content)
         }
+        // `held_view` knows who sealed a held one. A copy does not show it.
         Payload::External(external) => {
-            let (words, provenance) = match outside(&external) {
-                Some((words, statement)) => (words, Some(statement)),
-                None => (external.content, None),
-            };
-            let (text, value) = match String::from_utf8(words) {
-                Ok(text) => (Some(text), None),
-                Err(error) => (None, Some(untyped(error.as_bytes()))),
-            };
-            Content {
-                text,
-                provenance,
-                ..Content::typed(MessageContent::External {
-                    source: external.source,
-                    event_id: external.event_id,
-                    received_at: external.received_at,
-                    value,
-                })
-            }
+            let told = crate::external::copied(&external);
+            from_outside(external, told)
         }
         Payload::Extension { body, .. } => Content::typed(MessageContent::Extension {
             body: untyped(&body),
         }),
         // A report needs the moderator's key: `held_view` opens the one it holds, and a copy claims
         // nothing about what was reported.
-        Payload::Report(bytes) => {
-            match rtk_codec::from_slice::<(String, Vec<crate::EncryptedReport>)>(&bytes) {
-                Ok((reason, packets)) => Content::with_text(
-                    reason,
-                    MessageContent::Report {
-                        reported: packets
-                            .iter()
-                            .map(|packet| ReportedMessage::Unverified {
-                                source: packet.source,
-                                outcome: Outcome::NotVisible,
-                            })
-                            .collect(),
-                    },
-                ),
-                Err(_) => Content::typed(MessageContent::Malformed),
-            }
-        }
+        Payload::Report(bytes) => match rtk_codec::from_slice::<crate::ReportBundle>(&bytes) {
+            Ok(bundle) => Content::with_text(
+                bundle.reason,
+                MessageContent::Report {
+                    reported: bundle
+                        .reported
+                        .iter()
+                        .map(|packet| ReportedMessage::Unverified {
+                            source: packet.source,
+                            outcome: Outcome::NotVisible,
+                        })
+                        .collect(),
+                },
+            ),
+            Err(_) => Content::typed(MessageContent::Malformed),
+        },
         Payload::Introduction(bytes) => introduced(&bytes),
     })
-}
-
-/// What an external message carries, and who vouches for it (PRD §17.3 "Who can forge each ingest
-/// mode", §17.6). `None` is content this build cannot read.
-pub fn outside(external: &rtk_proto::ExternalPayload) -> Option<(Vec<u8>, String)> {
-    if rtk_webhooks::ingest::Sender::records(&external.source) {
-        let sealed = rtk_webhooks::ingest::Sealed::open(&external.content).ok()?;
-        let statement = sealed.statement();
-        return Some((sealed.body, statement));
-    }
-    // A deposit's bytes are its depositor's (§13.5), so an author named in them is no bridge's
-    // word.
-    if rtk_links::dropbox::deposited(&external.source) {
-        return Some((
-            external.content.clone(),
-            "left in a drop box by whoever held its link, not by a member".into(),
-        ));
-    }
-    // A bridge seals what someone wrote with the account it came from.
-    if let Ok(said) = serde_json::from_slice::<serde_json::Value>(&external.content)
-        && let Some(text) = said.get("text").and_then(serde_json::Value::as_str)
-        && let Some(user) = said
-            .pointer("/account/user")
-            .and_then(serde_json::Value::as_str)
-    {
-        return Some((
-            text.as_bytes().to_vec(),
-            format!("asserted by its bridge: {user} on {}", external.source),
-        ));
-    }
-    Some((
-        external.content.clone(),
-        "asserted by the member that brought it in, not by its author".into(),
-    ))
 }
 
 fn derived(bytes: &[u8]) -> Content {
@@ -784,53 +761,40 @@ fn summary(control: &ControlPayload) -> bool {
     matches!(control, ControlPayload::Domain { name, .. } if name == crate::SUMMARY_CONTROL)
 }
 
-/// A report as its moderator reads it (§9.4): each packet sealed to this device is opened and
-/// checked. What cannot be checked is named with its outcome and claims nothing.
+/// A report as its moderator reads it (§9.4): what each reported message says, once it is proved.
+/// One that is not proved is named with its outcome and claims nothing. The messages given for
+/// context are not reported, and only `report.read` shows them.
 fn report(ctx: &Ctx<'_>, bytes: &[u8]) -> Result<Content> {
-    let Ok((reason, packets)) =
-        rtk_codec::from_slice::<(String, Vec<crate::EncryptedReport>)>(bytes)
-    else {
+    let Ok(bundle) = rtk_codec::from_slice::<crate::ReportBundle>(bytes) else {
         return Ok(Content::typed(MessageContent::Malformed));
     };
-    let devices = crate::dispatch::roster(ctx.tx, ctx.now, &ctx.inner.trust)?;
-    let reported = packets
+    let reported = bundle
+        .reported
         .iter()
         .map(|packet| {
-            reported(ctx, &devices, packet).unwrap_or_else(|error| ReportedMessage::Unverified {
+            reported(ctx, packet).unwrap_or_else(|error| ReportedMessage::Unverified {
                 source: packet.source,
                 outcome: error.outcome(),
             })
         })
         .collect();
     Ok(Content::with_text(
-        reason,
+        bundle.reason,
         MessageContent::Report { reported },
     ))
 }
 
-fn reported(
-    ctx: &Ctx<'_>,
-    devices: &rtk_retention::integrity::DeviceRoster,
-    packet: &crate::EncryptedReport,
-) -> Result<ReportedMessage> {
-    let report = crate::reporting::open(ctx, packet)?;
-    let verified =
-        rtk_retention::report::verify_report_opening(&report, devices, &ctx.inner.trust.broker)?;
-    // A report carries the unpadded encoding; the plaintext form is that, length-prefixed.
-    let mut framed = zeroize::Zeroizing::new(Vec::new());
-    rtk_codec::write_bytes(&mut framed, report.plaintext());
-    let body = rtk_proto::SealedBody::from_plaintext(&framed)?;
-    let kind = report.header().statement.kind.clone();
-    // The opened body is what the sender committed to; a secret still shows only its handle.
-    let content = content(
-        &ctx.inner.registry,
-        None,
-        SealedBodyView::of(&body, None, None).payload,
-    )?;
+fn reported(ctx: &Ctx<'_>, packet: &crate::EncryptedReport) -> Result<ReportedMessage> {
+    let proved = crate::reporting::verify(ctx, packet)?;
+    let content = match proved.body {
+        // The body is what the sender committed to; a secret still shows only its handle.
+        Some(body) => content(&ctx.inner.registry, None, body.payload)?,
+        None => Content::typed(MessageContent::Malformed),
+    };
     Ok(ReportedMessage::Verified {
-        source: verified.message,
-        sender: verified.sender,
-        kind,
+        source: proved.entry.message,
+        sender: proved.sender_device,
+        kind: proved.entry.kind,
         text: content.text,
         content: content.content.map(Box::new),
         secret: content.secret,

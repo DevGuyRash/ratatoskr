@@ -517,6 +517,20 @@ pub struct ConfirmRequest {
     pub proposal: ProposalId,
 }
 
+/// A decision another member asked the space's approvers for, that the caller, one of them, has not
+/// made. `approval.propose` on `message` prepares it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ApprovalAskView {
+    #[schemars(with = "Via<MessageRef>")]
+    pub message: MessageRef,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub requester: PrincipalId,
+    pub operation: String,
+    /// What it would do, from its typed arguments: for a bridge, which one, on which platform, who
+    /// operates it and what it keeps.
+    pub rendered: String,
+}
+
 /// Prepare or submit an approval; only canonical signed decisions authorize consumption.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

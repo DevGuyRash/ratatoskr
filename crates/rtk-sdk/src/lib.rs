@@ -101,7 +101,10 @@ mod bundle;
 mod burn;
 mod capability;
 pub use bridge_approval::{
-    BridgeAsk, BridgeAttachment, EgressWebhook, OP as BRIDGE_ATTACH_OP, StandingApproval,
+    ATTACHMENT as BRIDGE_ATTACHMENT_CONTROL, ApprovalAsk, BridgeAnnouncement, BridgeApproved,
+    BridgeAttachment, BridgeDeclaration, EgressWebhook, MIRROR_APPROVAL, OP as BRIDGE_ATTACH_OP,
+    RELAY_LABEL, StandingApproval, UNPROTECTED_FIELDS, attachment_of, platform_display,
+    platform_effect,
 };
 pub use bridge_support::{BridgeCandidate, BridgeMessage, ControlRecord, MessageFacts};
 mod burn_sync;
@@ -112,6 +115,8 @@ mod compaction;
 mod conformance;
 mod consent;
 mod consent_review;
+mod contacts;
+mod contradiction;
 mod coordination;
 mod delegate;
 mod derivation;
@@ -128,6 +133,7 @@ mod endpoint;
 mod error;
 mod evidence;
 mod extension;
+pub mod external;
 pub use egress::{EgressGrowth, StandingPath};
 mod facts;
 mod transparency;
@@ -179,6 +185,8 @@ pub use newcomer::StateConfirmation;
 mod operational;
 mod operator_labels;
 mod ops;
+mod quiet_hours;
+mod quorum;
 mod reminder;
 pub use reminder::{Reminder, ReminderId};
 mod outbound;
@@ -206,7 +214,7 @@ mod summary;
 #[cfg(feature = "surface")]
 mod surface;
 #[cfg(feature = "surface")]
-pub use surface::{HistoricalMessage, outside};
+pub use surface::HistoricalMessage;
 mod transmission;
 pub use summary::{CONTROL as SUMMARY_CONTROL, SummaryContent};
 mod secret_carry;
@@ -249,6 +257,7 @@ pub use client::{
     SessionStep,
 };
 pub use conformance::{ReleaseTrust, VerifiedRelease};
+pub use contradiction::{Acknowledge, Fork, Regression, Trouble};
 pub use delegate::{DelegateAttribution, DelegateContext, DelegateRequestInfo, DelegatedEndpoint};
 pub use derivation::{
     DerivedContent, ExportSelection, ExportSystem, ProjectionCopy, ProjectionManifest,
@@ -256,8 +265,8 @@ pub use derivation::{
 pub use dispatch::{Dispatched, InboxEntry, InboxState, SealedBodyView, WakeLimits};
 pub use effect::{
     CLAIM_LEASE, CallResult, Disclosure, DisclosureEvidence, EffectOutcome, EffectPermit,
-    EffectRunner, EffectTarget, ExternalDeclaration, ExternalResponse, ExternalSystem, HttpSystem,
-    LookupAnswer,
+    EffectRunner, EffectStanding, EffectTarget, ExternalDeclaration, ExternalResponse,
+    ExternalSystem, HttpSystem, LookupAnswer,
 };
 pub use endpoint::{Endpoint, EndpointConfig, Identity, TrustAnchors};
 pub use error::{Result, SdkError};
@@ -283,7 +292,7 @@ pub use identity_link::{DeviceSetNotice, LinkProposal};
 pub use join::{JoinHandoff, JoinIntent, JoinRequestInfo};
 pub use join_flow::{JoinDriver, JoinProgress, JoinStatus};
 pub use keys::{DEVICE_KEY, SealedLocal, WRAP_KEY};
-pub use mention::{ALL_MEMBERS_ROLE, RoleMembership};
+pub use mention::ALL_MEMBERS_ROLE;
 pub use ops::{
     ApprovalRequest, LocatorResolution, MentionResult, NoticeView, Quoted, RegisterValue,
     ReplyMeta, ReplyState, RequestSnapshot, RequestSpec, native_locator, parse_locator,
@@ -293,27 +302,35 @@ pub use outbound::OutboundEvent;
 pub use outbox::{Compose, OutboxId, OutboxStatus, RequestHeader};
 pub use posture::{ControllerLocation, MemberPosture};
 pub use qr::QrReceiver;
+pub use quiet_hours::QuietHoursView;
+pub use quorum::{QuorumProgress, QuorumRecord, QuorumWakeSpec};
 pub use read_claim::{ReadClaimGrant, ReadClaimRequest};
 pub use receive::{DeliveryReport, Erasure, HistoryEntry, HistoryStatus, Refusal, VisibleMessage};
 pub use recovery_evidence::{
     DeviceState, EpochObservation, PeerGeneration, StartupChallenge, StartupEvidence,
 };
 pub use reinitialize::{
-    RecoveryAgreement, RecoveryMembership, ReinitializationDecision, ReinitializationPlan,
+    RecoveryAgreement, RecoveryAnswer, RecoveryInvitation, RecoveryMembership, RecoveryProposal,
+    ReinitializationDecision, ReinitializationPlan,
 };
 pub use rejoin::{RejoinRequest, RejoinState, StartupState};
 pub use reporting::{
-    EncryptedReport, REPORT_OPERATION, ReportPlan, ReportRecipient, ReportSystem, ReportingPolicy,
+    EncryptedReport, MAX_REASON, MAX_REPORTED, REPORT_OPERATION, ReceivedReport, ReportBundle,
+    ReportPlan, ReportRecipient, ReportSystem, ReportedMessage, Reporting, ReportingPolicy,
+    VerifiedMessage,
 };
 pub use reputation::{
     REPUTATION_HALF_LIFE, REPUTATION_RESPONSE_CONTROL, ReputationResponse, ReputationSignal,
     ReputationView, SignalId, SignalKind,
 };
+pub use rtk_broker::quorum::QuorumTarget;
 pub use rtk_identity::{BindingEvidence, BindingRevocationProof};
+pub use rtk_kt::ForkResponse;
+pub use rtk_retention::report::REPORTING_LIMITS;
 pub use space::{
     AirlockItem, DirectSpace, Invitation, JoinDecision, JoinOffer, MembershipChanges,
-    PendingAdmission, PolicyStatement, SpaceInfo, SpaceKind, SpacePolicy, SpacePosition,
-    SpaceState, Welcome,
+    PendingAdmission, PolicyStatement, RegisterWriters, SpaceInfo, SpaceKind, SpacePolicy,
+    SpacePosition, SpaceState, Welcome,
 };
 pub use trust::OrgRootStatement;
 pub use verification::VerifiedWithin;

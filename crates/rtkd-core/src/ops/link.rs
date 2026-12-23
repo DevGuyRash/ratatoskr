@@ -47,6 +47,14 @@ pub(super) async fn dispatch(
                 },
             )
         }
+        (OperationId::LocatorRotate, Request::LocatorRotate(input)) => {
+            super::message::queued(
+                operation,
+                endpoint.endpoint().rotate_locator_key(input.space).await,
+                &context,
+            )
+            .await
+        }
         (OperationId::LocatorResolve, Request::LocatorResolve(input)) => {
             let locator = input
                 .locator
@@ -827,12 +835,7 @@ async fn post(
     let network = endpoint.link_network(&origin).await?;
     let annotation = endpoint
         .endpoint()
-        .post_deposit(
-            input.link,
-            input.ciphertext,
-            input.idempotency_key,
-            &network,
-        )
+        .post_deposit(input.link, input.ciphertext, &network)
         .await
         .map_err(domain)?;
     context

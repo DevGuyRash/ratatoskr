@@ -340,7 +340,12 @@ where
             supersedes: None,
         })
     };
-    let report = rtk_codec::to_vec(&("reason", Vec::<rtk_sdk::EncryptedReport>::new())).unwrap();
+    let report = rtk_codec::to_vec(&rtk_sdk::ReportBundle {
+        reason: "reason".into(),
+        reported: Vec::new(),
+        context: Vec::new(),
+    })
+    .unwrap();
     let report = post(Payload::Report(report), None).await;
     assert_eq!(
         delegate

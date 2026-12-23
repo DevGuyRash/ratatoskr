@@ -620,8 +620,10 @@ async fn summaries_are_readable_and_searchable_with_author_consent_and_burn_with
                 text: "squirrelrawsource".into(),
                 idempotency_key: RequestId::from_bytes([241; 16]),
                 reply_to: None,
+                automatic: None,
                 quote: None,
                 mentions: vec![],
+                role_mentions: Vec::new(),
                 refs: vec![],
                 attachments: vec![],
                 wake: WakeLevel::None,
@@ -744,7 +746,10 @@ async fn summaries_are_readable_and_searchable_with_author_consent_and_burn_with
     );
     completed(
         daemon
-            .call::<ops::Burn>(&BurnRequest { message: source })
+            .call::<ops::Burn>(&BurnRequest {
+                message: source,
+                preserve_for_report: None,
+            })
             .await,
     );
     tokio::time::timeout(support::WAIT, async {

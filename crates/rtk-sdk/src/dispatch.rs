@@ -317,7 +317,7 @@ fn mention_flag(
     let me = ctx.principal()?;
     let mut mine = Vec::new();
     for mention in mentions {
-        if crate::mention::members(ctx.tx, record.space, &mention.target)?.contains(&me) {
+        if crate::mention::members(ctx, record, &mention.target)?.contains(&me) {
             mine.push(&mention.target);
         }
     }
@@ -394,6 +394,10 @@ fn mention_flag(
         if status != rtk_wake::MentionStatus::Notified {
             // A mention this principal's consent blocks is plain text here too (§6.8).
             crate::mention::record_result(ctx.tx, message, me, status.into())?;
+        }
+        // The mentioner takes a member that does not follow the thread for not reached, so one
+        // it was allowed to pull in says that it was.
+        if status != rtk_wake::MentionStatus::Notified || !recipient.subscribed {
             crate::ops::report_mention(ctx, record, sender, message, status)?;
         }
         notified |= status == rtk_wake::MentionStatus::Notified;
@@ -788,6 +792,7 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool, part: u64) -> Res
     let request = WakeRequest::new(header.wake_requested, header.wake_targets.iter().copied())?;
     let rights = wake_rights(ctx, &record, entry.sender);
     let mut consent_ceiling = wake_ceiling(ctx, &record, entry.sender)?;
+    let local_ceiling = LOCAL_WAKE_CEILING.min(crate::quiet_hours::ceiling(ctx)?);
     if !record
         .policy
         .holds_at(entry.sender, "wake:multicast", ctx.now)
@@ -825,7 +830,7 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool, part: u64) -> Res
             cycles,
             broker_grant: Some(annotation.wake_granted),
             consent_ceiling,
-            local_policy_ceiling: LOCAL_WAKE_CEILING,
+            local_policy_ceiling: local_ceiling,
             role_proof: &rights,
             message_seq: Some(message.seq),
             validation: MessageValidation {
@@ -869,7 +874,7 @@ fn gate(ctx: &mut Ctx<'_>, entry: &InboxEntry, explicit: bool, part: u64) -> Res
                 },
                 Some(annotation.wake_granted),
                 consent_ceiling,
-                LOCAL_WAKE_CEILING,
+                local_ceiling,
                 &rights,
                 me,
                 Some(message.seq),
@@ -1400,6 +1405,17 @@ impl Endpoint {
                 }
             }
             ctx.tx.put("register-replacement-ack", &key, &ctx.now)?;
+            queue_receipt(ctx, receipt)
+        })
+        .await
+    }
+
+    /// The agent says it acted on a message it was given (§9.2). A claim of its own: it does not
+    /// acknowledge the message, and no receipt implies another.
+    pub async fn acted_upon(&self, message: MessageRef) -> Result<()> {
+        self.run_changed(move |ctx| {
+            inbox_entry(ctx.tx, message)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            let receipt = receive::device_receipt(ctx, ReceiptKind::ActedUpon, message)?;
             queue_receipt(ctx, receipt)
         })
         .await

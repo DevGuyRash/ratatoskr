@@ -74,12 +74,7 @@ impl Callback {
     }
     /// The same, with what the answer says.
     pub async fn answered(&self, ca: &TestCa, url: &str) -> (u16, String) {
-        let client = reqwest::Client::builder()
-            .tls_certs_only([reqwest::Certificate::from_der(&ca.cert_der()).expect("the test CA")])
-            .no_proxy()
-            .build()
-            .expect("a client");
-        let response = client
+        let response = client(ca)
             .post(url)
             .headers(self.headers.clone())
             .body(self.body.clone())
@@ -89,6 +84,14 @@ impl Callback {
         let status = response.status().as_u16();
         (status, response.text().await.unwrap_or_default())
     }
+}
+
+fn client(ca: &TestCa) -> reqwest::Client {
+    reqwest::Client::builder()
+        .tls_certs_only([reqwest::Certificate::from_der(&ca.cert_der()).expect("the test CA")])
+        .no_proxy()
+        .build()
+        .expect("a client")
 }
 
 /// The names the fake knows itself by. They are what the provisioning of a bridge must name.
@@ -128,6 +131,18 @@ struct Inner {
     resumed: usize,
     /// Discord commands and buttons someone used, by their ID.
     interactions: BTreeMap<String, Interaction>,
+    /// How this provider reaches the addresses it is given (Twilio).
+    client: reqwest::Client,
+    fetched: Vec<Fetched>,
+    to_fetch: Vec<String>,
+}
+/// A file the provider fetched from the address a message named.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fetched {
+    pub url: String,
+    pub status: u16,
+    pub media_type: String,
+    pub bytes: Vec<u8>,
 }
 struct Interaction {
     token: String,
@@ -196,6 +211,9 @@ impl ProviderFake {
             identified: 0,
             resumed: 0,
             interactions: BTreeMap::new(),
+            client: client(ca),
+            fetched: Vec::new(),
+            to_fetch: Vec::new(),
         }));
         let connector = (provider == Provider::Teams).then(Connector::new);
         let jwks = connector
@@ -268,6 +286,15 @@ impl ProviderFake {
     /// Faults not yet met.
     pub fn faults_left(&self) -> usize {
         lock(&self.state).faults.len()
+    }
+    /// What Twilio got from the addresses its messages named.
+    pub fn fetched(&self) -> Vec<Fetched> {
+        lock(&self.state).fetched.clone()
+    }
+    /// Fetch `url` as a provider does, now.
+    pub async fn fetch(&self, url: &str) -> Fetched {
+        let client = lock(&self.state).client.clone();
+        fetch(&client, url).await
     }
     /// Refuse every access token issued so far (Teams).
     pub fn expire_tokens(&self) {
@@ -679,6 +706,23 @@ fn json_reply(status: u16, body: Value) -> Response {
         .into_response()
 }
 
+/// As Twilio does: it asks for the headers first, then for the file.
+async fn fetch(client: &reqwest::Client, url: &str) -> Fetched {
+    let _ = client.head(url).send().await;
+    let response = client.get(url).send().await.expect("the address answers");
+    Fetched {
+        url: url.to_owned(),
+        status: response.status().as_u16(),
+        media_type: response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned(),
+        bytes: response.bytes().await.unwrap_or_default().to_vec(),
+    }
+}
+
 async fn answer(
     State(state): State<Arc<Mutex<Inner>>>,
     Extension(close): Extension<CloseConnection>,
@@ -689,8 +733,17 @@ async fn answer(
     body: Bytes,
 ) -> Response {
     let answered = {
-        let mut state = lock(&state);
-        state.answer(&method, &uri, &headers, &body, &jwks)
+        let mut held = lock(&state);
+        let answered = held.answer(&method, &uri, &headers, &body, &jwks);
+        for url in std::mem::take(&mut held.to_fetch) {
+            let (client, state) = (held.client.clone(), state.clone());
+            // After the message was accepted, in Twilio's own time.
+            tokio::spawn(async move {
+                let file = fetch(&client, &url).await;
+                lock(&state).fetched.push(file);
+            });
+        }
+        answered
     };
     match answered {
         Some(response) => response,
@@ -1005,9 +1058,20 @@ impl Inner {
             {
                 let form: BTreeMap<String, String> =
                     url::form_urlencoded::parse(body).into_owned().collect();
-                (form.get("From").map(String::as_str) == Some(known::NUMBER))
-                    .then(|| Some((form.get("To")?.clone(), form.get("Body")?.clone(), 0)))
+                let media: Vec<String> = url::form_urlencoded::parse(body)
+                    .filter(|(name, _)| name == "MediaUrl")
+                    .map(|(_, url)| url.into_owned())
+                    .collect();
+                let files = media.len();
+                let taken = (form.get("From").map(String::as_str) == Some(known::NUMBER)
+                    && files <= 10)
+                    .then(|| Some((form.get("To")?.clone(), form.get("Body")?.clone(), files)))
                     .flatten()
+                    .filter(|(_, text, _)| text.chars().count() <= 1600);
+                if taken.is_some() {
+                    self.to_fetch.extend(media);
+                }
+                taken
             }
             (Provider::Teams, ["teams", "v3", "conversations", conversation, "activities"])
                 if json["type"] == "message" =>

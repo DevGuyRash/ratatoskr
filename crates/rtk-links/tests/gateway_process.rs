@@ -51,7 +51,6 @@ async fn gateway_process_never_sends_plaintext_or_bearer_to_broker_and_obeys_rev
         .await
         .unwrap();
     let store = LinkStore {
-        pending_deposits: &Default::default(),
         primary: &primary,
         authority: &journal,
         space: space(),
@@ -125,21 +124,37 @@ async fn gateway_process_never_sends_plaintext_or_bearer_to_broker_and_obeys_rev
         if turn == 1 {
             store.revoke(id(121), true, false).await.unwrap();
         }
-        let result = store
-            .deposit_gateway(
-                request,
-                gateway_cert.clone(),
-                &deposit,
-                |d, deposit| async move { Ok(screened_deposit(&d, &deposit)) },
-                ready_facts(&facts()),
-                &broker,
-            )
-            .await
-            .map_err(|e| e.outcome());
+        let result = async {
+            let claim = request.statement.clone();
+            let (id, _) = store
+                .post_through_gateway(
+                    request,
+                    gateway_cert.clone(),
+                    deposit.clone(),
+                    &facts(),
+                    &broker,
+                )
+                .await?;
+            let taken = store
+                .accept_deposit(
+                    id,
+                    acceptance(&deposit),
+                    receiver_of(&deposit),
+                    &facts(),
+                    &broker,
+                )
+                .await?;
+            let deposits::DepositResult::Redeemed { redemption, .. } = taken else {
+                panic!("a waiting deposit of a live box: {taken:?}")
+            };
+            store.post_permit(claim, redemption, &broker).await
+        }
+        .await
+        .map_err(|e: Error| e.outcome());
         assert_eq!(result.is_ok(), turn == 0);
         send(&mut stream, &rtk_codec::to_vec(&result).unwrap()).await;
     }
-    assert!(store.deposit_outbox(id(121), 1).await.unwrap().is_some());
+    assert_eq!(store.inspect(id(121)).await.unwrap().redemptions(), 1);
     assert!(
         tokio::time::timeout(std::time::Duration::from_secs(30), child.wait())
             .await

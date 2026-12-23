@@ -150,6 +150,8 @@ impl Pair {
     /// Alice's daemon seals `text`, or says why it does not.
     async fn alice_says(&self, text: &str, key: u8) -> Outcome {
         let message = MessageSendRequest {
+            automatic: None,
+            role_mentions: Vec::new(),
             space: self.space,
             thread: None,
             text: text.into(),

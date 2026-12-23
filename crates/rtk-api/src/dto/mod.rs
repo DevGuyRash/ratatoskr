@@ -34,3 +34,8 @@ pub use labels::*;
 
 mod calls;
 pub use calls::*;
+
+mod recovery;
+pub use recovery::*;
+mod reports;
+pub use reports::*;
