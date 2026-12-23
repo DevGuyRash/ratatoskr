@@ -3138,7 +3138,7 @@ where
                 ReceiptKind::AcknowledgedByAgent | ReceiptKind::ActedUpon
             ) && let ReceiptSubject::Message(reference) = signed.statement.subject()
             {
-                let target = crate::quorum::QuorumTarget::Message(reference);
+                let target = crate::quorum::QuorumTarget::Message(*reference);
                 self.arrive(&mut txn, &target, caller.principal, self.shared.now())
                     .await?;
             }
