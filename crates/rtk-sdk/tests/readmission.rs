@@ -35,12 +35,33 @@ async fn member(world: &Deployment, seed: u64) -> Member {
     world.member(seed, PrincipalKind::Agent, custody).await
 }
 
-fn rule(action: ConsentAction, decision: ConsentDecision, scope: ConsentScope) -> ConsentRule {
-    let anyone = ConsentSubject::Anyone;
-    ConsentRule::new(
-        anyone, action, decision, None, scope, None, false, None, None,
-    )
-    .unwrap()
+/// Narrow `member`'s manifest to `decision` for everyone in `scope`.
+async fn narrow(
+    member: &Member,
+    actions: &[ConsentAction],
+    decision: ConsentDecision,
+    scope: ConsentScope,
+) {
+    let held = member.endpoint.consent_manifest(member.principal).await;
+    let mut next = held.unwrap().unwrap().statement;
+    next.base_version = Some(next.version);
+    next.version += 1;
+    next.issued_at = member.endpoint.now();
+    for action in actions {
+        let mut expiry = None;
+        if decision == ConsentDecision::Ask {
+            // An ask that takes an allow's place ends no later.
+            let allow = |rule: &ConsentRule| rule.action() == *action;
+            expiry = next.rules.iter().find(|r| allow(r)).unwrap().expiry();
+            next.rules.retain(|rule| !allow(rule));
+        }
+        let anyone = ConsentSubject::Anyone;
+        let rule = ConsentRule::new(
+            anyone, *action, decision, None, scope, expiry, false, None, None,
+        );
+        next.rules.push(rule.unwrap());
+    }
+    member.endpoint.narrow_consent(next).await.unwrap();
 }
 
 /// A human whose manifest asks before every contact and admission, which is the default of one
@@ -48,15 +69,15 @@ fn rule(action: ConsentAction, decision: ConsentDecision, scope: ConsentScope) -
 async fn asking(world: &Deployment, seed: u64) -> Member {
     let custody = rtk_types::KeyCustody::PrincipalHeld;
     let member = world.member(seed, PrincipalKind::Human, custody).await;
-    ask(world, &member, Vec::new()).await;
+    let actions = [ConsentAction::Contact, ConsentAction::Admission];
+    narrow(
+        &member,
+        &actions,
+        ConsentDecision::Ask,
+        ConsentScope::Global,
+    )
+    .await;
     member
-}
-async fn ask(world: &Deployment, member: &Member, mut rules: Vec<ConsentRule>) {
-    for action in [ConsentAction::Contact, ConsentAction::Admission] {
-        rules.push(rule(action, ConsentDecision::Ask, ConsentScope::Global));
-    }
-    let keep = [ConsentAction::Dispatch, ConsentAction::Wake];
-    member.narrow_consent(&world.pki, rules, &keep).await;
 }
 
 /// Take passes of `device` and of whoever may readmit it until it is back in `spaces`.
@@ -466,12 +487,14 @@ async fn a_join_accepted_by_hand_covers_the_devices_return_until_the_controller_
     .await;
 
     let b = restore(&world, &mut bob, b, group).await;
-    let deny = rule(
-        ConsentAction::Admission,
+    let here = ConsentScope::Space(group);
+    narrow(
+        &bob,
+        &[ConsentAction::Admission],
         ConsentDecision::Deny,
-        ConsentScope::Space(group),
-    );
-    ask(&world, &bob, vec![deny]).await;
+        here,
+    )
+    .await;
     let refused = bob.endpoint.drive_rejoin(&b).await.unwrap_err();
     assert_eq!(refused.outcome(), Outcome::NotAdmitted);
     alice.endpoint.drive_readmissions(&a).await.unwrap();
@@ -607,6 +630,13 @@ async fn every_space_comes_back_at_once_and_one_without_another_member_holds_up_
     for _ in 0..13 {
         spaces.push(space(&world, &alice, &a, &[(&bob, &b)], false).await);
     }
+    let log = rusqlite::Connection::open(world.dir.path().join("primary.db")).unwrap();
+    let items = || -> i64 {
+        let count = "SELECT count(*) FROM space_log WHERE space_id = ?1";
+        log.query_row(count, [solo.as_bytes()], |row| row.get(0))
+            .unwrap()
+    };
+    let before = items();
     let b = restore(&world, &mut bob, b, spaces[12]).await;
     assert!(returned((&bob, &b), &[(&alice, &a)], &spaces).await);
     eventually(&bob.endpoint, || async {
@@ -619,15 +649,7 @@ async fn every_space_comes_back_at_once_and_one_without_another_member_holds_up_
     let read = rtk_broker::wire::ReadmittersRead { space: solo };
     let named: rtk_broker::wire::Readmitters = b.request(&read, WAIT).await.unwrap();
     assert!(named.principals.is_empty());
-    let log = rusqlite::Connection::open(world.dir.path().join("primary.db")).unwrap();
-    let requests: i64 = log
-        .query_row(
-            "SELECT count(*) FROM space_log WHERE space_id = ?1",
-            [solo.as_bytes()],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(requests, 0);
+    assert_eq!(items(), before);
     close_broker_client(a).await;
     close_broker_client(b).await;
 }

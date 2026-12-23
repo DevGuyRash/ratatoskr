@@ -164,6 +164,18 @@ async fn archived(custodian: &Member, space: SpaceId, count: usize) {
     })
     .await;
 }
+async fn remove(alice: Seat<'_>, member: &Member, space: SpaceId) {
+    let endpoint = &alice.0.endpoint;
+    let out = endpoint.queue_native_removal(space, member.device).await;
+    endpoint
+        .commit_native_change(alice.1, out.unwrap())
+        .await
+        .unwrap();
+    eventually(&member.endpoint, || async {
+        member.endpoint.space_info(space).await.unwrap().state == SpaceState::Removed
+    })
+    .await;
+}
 fn entries(member: &Member) -> rusqlite::Connection {
     rusqlite::Connection::open(&member.db).unwrap()
 }
@@ -218,6 +230,43 @@ async fn an_archive_is_complete_only_when_everything_sent_is_accounted_for_by_ev
     assert_eq!(archive.omitted, withheld - 1);
     assert_eq!(texts(&erin, space).await, ["first", "second"]);
     for client in [a, b, c, d, e] {
+        close_broker_client(client).await;
+    }
+}
+
+/// The only custodian that holds the archive leaves before it answered Carol. Another that had not
+/// heard from it either when it answered her has since, so Carol asks that one again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_custodian_that_left_handed_on_still_reaches_a_later_member() {
+    let world = World::start(DurationMs::from_hours(12)).await;
+    let [alice, bob, dora, carol] = world.members(7311).await;
+    let a = world.deployment.client(&alice).await;
+    let b = world.deployment.client(&bob).await;
+    let d = world.deployment.client(&dora).await;
+    let c = world.deployment.client(&carol).await;
+    let space = world.space((&alice, &a), &[&bob, &dora]).await;
+    world.join((&alice, &a), (&bob, &b), space).await;
+    say((&alice, &a), space, "first", |_| {}).await;
+    archived(&bob, space, 1).await;
+    world.join((&alice, &a), (&dora, &d), space).await;
+    world.join((&alice, &a), (&carol, &c), space).await;
+    let seats: [Seat<'_>; 2] = [(&carol, &c), (&dora, &d)];
+    let archive = world.answered(&carol, &dora, &seats, space).await;
+    assert_eq!(archive.unanswered, [bob.principal]);
+    let seats: [Seat<'_>; 2] = [(&dora, &d), (&bob, &b)];
+    world.answered(&dora, &bob, &seats, space).await;
+
+    remove((&alice, &a), &bob, space).await;
+    eventually(&carol.endpoint, || async {
+        let archive = carol.endpoint.space_archive(space).await.unwrap();
+        archive.unanswered == [dora.principal] && !archive.complete
+    })
+    .await;
+    let seats: [Seat<'_>; 2] = [(&carol, &c), (&dora, &d)];
+    let archive = world.answered(&carol, &dora, &seats, space).await;
+    assert!(archive.complete, "{archive:?}");
+    assert_eq!(texts(&carol, space).await, ["first"]);
+    for client in [a, b, c, d] {
         close_broker_client(client).await;
     }
 }
@@ -320,16 +369,7 @@ async fn a_restored_member_recovers_its_gap_and_a_member_that_left_erases_what_l
     let gap = ["from the lost disk", "while it was away", "last"];
     assert_eq!(texts(&carol, space).await, gap);
 
-    let out = alice
-        .endpoint
-        .queue_native_removal(space, bob.device)
-        .await
-        .unwrap();
-    alice.endpoint.commit_native_change(&a, out).await.unwrap();
-    eventually(&bob.endpoint, || async {
-        bob.endpoint.space_info(space).await.unwrap().state == SpaceState::Removed
-    })
-    .await;
+    remove((&alice, &a), &bob, space).await;
     let kept = "SELECT count(*) FROM sdk_records WHERE kind = 'archive-entry'";
     let count = || -> i64 { entries(&bob).query_row(kept, [], |row| row.get(0)).unwrap() };
     assert_eq!(count(), 4);

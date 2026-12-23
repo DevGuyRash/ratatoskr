@@ -8,14 +8,17 @@
 //! the space, sealed to a key only that member's device holds, and the member checks every
 //! message against its author's and the broker's own signatures before it keeps it the same way.
 //!
-//! A member may say it holds everything the archive has only when it knows what there is to hold.
-//! The checkpoint in its Welcome tells it: the signed head of every sender's chain says how many
-//! messages that sender had sent. A page accounts for each of them, with the message or with the
-//! statement that none is archived there (a control, a burn class, one erased since), and the
-//! archive is complete once none is left unaccounted for and every custodian device that was
-//! there has answered. A custodian that joined late, or holds only a part, leaves the rest owed;
-//! one that withholds a message has to say so in its answer, and another custodian's answer
-//! supplies it. A restored device owes itself what was sent while it was away in the same way.
+//! A member may say it holds everything the archive has only when it knows what there is to hold,
+//! and that nobody has more. The checkpoint in its Welcome tells it the first: the signed head of
+//! every sender's chain says how many messages that sender had sent. A page accounts for each of
+//! them, with the message or with the statement that none is archived there (a control, a burn
+//! class, one erased since). What is not accounted for stays owed: a custodian that joined late
+//! or holds only a part says so by it, and one that withholds a message has to deny in its answer
+//! that there is one. The second takes every custodian device that was there: the archive is
+//! complete once each has answered, and what is owed then is in nobody's archive. An answer names
+//! the custodians its author was itself still waiting for, so one that leaves before it answered
+//! a member is made up for by those it did answer. A restored device is owed what was sent while
+//! it was away in the same way.
 //!
 //! A burn, a lapsed ceiling or a policy that shortens one deletes the wrapped key at once. The
 //! next rotation re-wraps the surviving keys and destroys the old epoch key, so earlier copies of
@@ -134,10 +137,13 @@ struct Fetch {
     owed: Positions,
     /// What the custodians say is not in the archive.
     omitted: Positions,
-    /// The custodian devices that were there when the retrieval began. Each is asked, also when
-    /// another accounted for everything, because only a second answer shows what a first withheld.
-    first: Option<BTreeSet<DeviceId>>,
-    answered: BTreeSet<DeviceId>,
+    /// The declared custodians, and the devices of theirs that were there when the retrieval
+    /// began or that list last changed: one that joins later has nothing more. Each is asked,
+    /// because only a second answer shows what a first withheld.
+    declared: Vec<PrincipalId>,
+    first: BTreeSet<DeviceId>,
+    /// Who answered, with the custodian devices each was itself waiting for then.
+    answered: BTreeMap<DeviceId, BTreeSet<DeviceId>>,
     ask: Option<Ask>,
 }
 /// The one request that is open.
@@ -179,6 +185,8 @@ struct Page {
     authors: Vec<PrincipalFacts>,
     /// Where the next page starts, while there is one.
     next: Option<Seq>,
+    /// The custodian devices this one still waits for an answer of itself.
+    waiting: BTreeSet<DeviceId>,
 }
 #[derive(Serialize, Deserialize)]
 struct Item {
@@ -216,11 +224,11 @@ pub struct SpaceArchive {
     pub custodian: bool,
     /// Its archive epoch, once it holds one.
     pub epoch: Option<u64>,
-    /// Whether this endpoint holds everything the archive has of the space: every message
-    /// sequenced while it was not a member is held or accounted for, and every custodian device
-    /// has answered.
+    /// Whether this endpoint holds everything the archive has of the space: it is a member, and
+    /// every custodian device that could have more has answered.
     pub complete: bool,
-    /// How many of those messages no custodian has accounted for yet.
+    /// How many messages sequenced while this device was not a member no custodian has accounted
+    /// for. Once the archive is complete, they are in none.
     pub owed: u64,
     /// How many of them the custodians say are not archived: controls, messages with a burn class
     /// or for some members alone, and what was erased.
@@ -284,8 +292,9 @@ pub(crate) fn joined(
             from,
             owed,
             omitted: Positions::default(),
-            first: None,
-            answered: BTreeSet::new(),
+            declared: Vec::new(),
+            first: BTreeSet::new(),
+            answered: BTreeMap::new(),
             ask: None,
         },
         Some(seed.as_slice()),
@@ -545,7 +554,7 @@ fn rotate(ctx: &mut Ctx<'_>, archive: ArchiveId) -> Result<u64> {
 }
 
 /// Answer the members that asked this custodian, one page each.
-fn answer(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<bool> {
+fn answer(ctx: &mut Ctx<'_>, record: &SpaceRecord, custodians: &[PrincipalId]) -> Result<bool> {
     let space = record.space;
     let asked: Vec<(Vec<u8>, Asked)> = ctx.tx.scan(ASKED, space.as_bytes())?;
     if asked.is_empty() {
@@ -556,6 +565,8 @@ fn answer(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<bool> {
     let archive = archive_id(space)?;
     let roster = space::roster(ctx, space)?;
     let through = state(ctx, record)?.through;
+    let waiting = unanswered(ctx, record, custodians)?;
+    let waiting: BTreeSet<DeviceId> = waiting.into_iter().map(|(device, _)| device).collect();
     let mut answered = false;
     for (at, asked) in asked {
         // What this device has not archived yet it would otherwise report as not archived.
@@ -570,7 +581,8 @@ fn answer(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<bool> {
         if !member || !record.policy.holds(asked.principal, "read") {
             continue;
         }
-        let page = build_page(ctx, space, archive, asked.ask.after, asked.at)?;
+        let mut page = build_page(ctx, space, archive, asked.ask.after, asked.at)?;
+        page.waiting = waiting.clone();
         let aad = page_aad(space, asked.ask.request, asked.device)?;
         let sealed = rtk_crypto::hpke_seal(
             &asked.ask.key,
@@ -615,6 +627,7 @@ fn build_page(
         items: Vec::new(),
         authors: Vec::new(),
         next: None,
+        waiting: BTreeSet::new(),
     };
     let mut authors = BTreeMap::new();
     let (mut messages, mut size, mut last) = (0usize, 0usize, after);
@@ -696,46 +709,52 @@ fn control<T: Serialize>(
     crate::outbox::queue(ctx, compose).map(|_| ())
 }
 
-/// The custodian devices, other than this one, that still have to answer: all of them while
-/// something is owed, and those that were there when the retrieval began in any case.
+/// The custodian devices that still have to answer this one: those that were there, and again one
+/// that answered while it waited for another that has left since without answering here.
 fn unanswered(
     ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
     custodians: &[PrincipalId],
-    fetch: &Fetch,
 ) -> Result<Vec<(DeviceId, PrincipalId)>> {
+    let Some(mut fetch) = ctx.tx.get::<Fetch>(FETCH, record.space.as_bytes())? else {
+        return Ok(Vec::new()); // It was here from the start.
+    };
     let me = ctx.inner.device;
-    let mut devices: Vec<(DeviceId, PrincipalId)> = space::roster(ctx, record.space)?
+    let mut there: Vec<(DeviceId, PrincipalId)> = space::roster(ctx, record.space)?
         .into_iter()
         .filter(|member| member.device != me && custodians.contains(&member.principal))
-        .filter(|member| !fetch.answered.contains(&member.device))
-        .filter(|member| {
-            let first = fetch.first.as_ref();
-            !fetch.owed.is_empty() || first.is_none_or(|first| first.contains(&member.device))
-        })
         .map(|member| (member.device, member.principal))
         .collect();
-    devices.sort_unstable();
-    Ok(devices)
+    there.sort_unstable();
+    if fetch.declared != custodians && record.state == SpaceState::Active {
+        fetch.declared = custodians.to_vec();
+        fetch.first = there.iter().map(|(device, _)| *device).collect();
+        let seed = fetch_seed(ctx, record.space)?;
+        let key = record.space.as_bytes();
+        ctx.tx
+            .put_with_secret(FETCH, key, &fetch, Some(seed.as_slice()))?;
+    }
+    let here: BTreeSet<DeviceId> = there.iter().map(|(device, _)| *device).collect();
+    there.retain(|(device, _)| match fetch.answered.get(device) {
+        None => fetch.first.contains(device),
+        Some(waited) => waited
+            .iter()
+            .any(|w| *w != me && !here.contains(w) && !fetch.answered.contains_key(w)),
+    });
+    Ok(there)
 }
 
 /// Ask a custodian device for what this one is owed, or ask the next one when the last did not
 /// answer.
 fn fetch(ctx: &mut Ctx<'_>, record: &SpaceRecord, custodians: &[PrincipalId]) -> Result<bool> {
     let space = record.space;
-    let Some(mut fetch) = ctx.tx.get::<Fetch>(FETCH, space.as_bytes())? else {
-        return Ok(false); // It was here from the start.
-    };
     if !record.policy.holds(ctx.principal()?, "read") {
         return Ok(false);
     }
-    let waiting = unanswered(ctx, record, custodians, &fetch)?;
-    if fetch.first.is_none() {
-        fetch.first = Some(waiting.iter().map(|(device, _)| *device).collect());
-        let seed = fetch_seed(ctx, space)?;
-        ctx.tx
-            .put_with_secret(FETCH, space.as_bytes(), &fetch, Some(seed.as_slice()))?;
-    }
+    let waiting = unanswered(ctx, record, custodians)?;
+    let Some(fetch) = ctx.tx.get::<Fetch>(FETCH, space.as_bytes())? else {
+        return Ok(false);
+    };
     if waiting.is_empty() {
         return Ok(false);
     }
@@ -922,7 +941,16 @@ pub(crate) fn receive_page(
             self::ask(ctx, record, fetch, sender, next, 0)
         }
         _ => {
-            fetch.answered.insert(sender.0);
+            // Asked again, it no longer waits for whoever had left by then, whatever it says: so
+            // each departure costs each custodian one more answer at most.
+            let here = space::roster(ctx, space)?;
+            let before = fetch.answered.remove(&sender.0).unwrap_or_default();
+            let mut waited = page.waiting;
+            waited.retain(|device| {
+                fetch.first.contains(device)
+                    && (!before.contains(device) || here.iter().any(|m| m.device == *device))
+            });
+            fetch.answered.insert(sender.0, waited);
             ctx.tx
                 .put_with_secret(FETCH, space.as_bytes(), &fetch, Some(seed.as_slice()))
         }
@@ -1026,7 +1054,7 @@ impl Endpoint {
                         let custodian = custodians.contains(&ctx.principal()?);
                         match step {
                             Step::Archive if custodian => archive_new(ctx, &record, retention),
-                            Step::Answer if custodian => answer(ctx, &record),
+                            Step::Answer if custodian => answer(ctx, &record, &custodians),
                             Step::Fetch => fetch(ctx, &record, &custodians),
                             Step::Archive | Step::Answer | Step::Sweep => Ok(false),
                         }
@@ -1063,17 +1091,17 @@ impl Endpoint {
             let (custodians, retention) =
                 policy(&record).ok_or(SdkError::Outcome(Outcome::NotFound))?;
             let me = ctx.principal()?;
-            let (mut waiting, mut owed, mut omitted) = (Vec::new(), 0, 0);
+            let (mut owed, mut omitted) = (0, 0);
             if let Some(fetch) = ctx.tx.get::<Fetch>(FETCH, space.as_bytes())? {
                 owed = fetch.owed.count();
                 omitted = fetch.omitted.count();
-                waiting = unanswered(ctx, &record, &custodians, &fetch)?;
             }
+            let waiting = unanswered(ctx, &record, &custodians)?;
             let unanswered: BTreeSet<PrincipalId> = waiting.iter().map(|(_, p)| *p).collect();
             Ok(SpaceArchive {
                 custodian: custodians.contains(&me),
                 epoch: epoch_number(ctx, archive_id(space)?)?,
-                complete: owed == 0 && unanswered.is_empty(),
+                complete: record.state == SpaceState::Active && unanswered.is_empty(),
                 owed,
                 omitted,
                 unanswered: unanswered.into_iter().collect(),
