@@ -11,6 +11,9 @@ pub struct Agent<'a> {
     pub name: &'a str,
     /// Add it to the installation when it has none of this name.
     pub create: bool,
+    /// The invitation it enrolls with, where the installation belongs to an organization somebody
+    /// else runs.
+    pub ticket: Option<&'a str>,
 }
 
 /// A client of the daemon that shares `state` with this account, if one is running.
@@ -71,8 +74,8 @@ pub(crate) enum Decision {
         proposal: rtk_types::ProposalId,
         answer: rtkd_core::ceremony::ShellDecision,
     },
-    /// About the consent in force at the agent (`rtk consent review`).
-    Consent { code: Option<String> },
+    /// About what the principal accepts (`rtk consent review`, `rtk consent block`).
+    Consent(rtkd_core::consent::Step),
 }
 
 /// Show the pending decision, or carry out the answer (§20.1).
@@ -87,8 +90,8 @@ pub(crate) async fn decide(
         Decision::Proposal { proposal, answer } => {
             rtkd_core::api::decide_locally(socket, uid, &token, proposal, &answer).await
         }
-        Decision::Consent { code } => {
-            rtkd_core::api::review_consent_locally(socket, uid, &token, code).await
+        Decision::Consent(step) => {
+            rtkd_core::api::consent_locally(socket, uid, &token, &step).await
         }
     }
     .map_err(|error| match error.outcome() {
@@ -107,10 +110,13 @@ async fn act_as(owner: &SurfaceClient, agent: Agent<'_>) -> Result<SurfaceClient
         &token,
         agent.name,
         agent.create,
+        agent.ticket,
     )
     .await
     .map_err(|error| match error.outcome() {
         Outcome::NotFound => SurfaceError::NoAgent,
+        Outcome::NotAdmitted if agent.ticket.is_some() => SurfaceError::Invitation,
+        Outcome::NotAdmitted => SurfaceError::NotFounder,
         Outcome::Malformed => SurfaceError::Malformed,
         Outcome::PolicyDenied => SurfaceError::Authentication,
         _ => SurfaceError::TargetUnavailable,

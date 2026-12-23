@@ -101,3 +101,40 @@ rtk send --space space:… --text 'Hello'
 ```
 
 `rtk up` prints the principal ID of the machine it runs on.
+
+## Keep the server
+
+### Restart and upgrade
+
+Stop `rtkd server run` with Ctrl-C or through your service manager and start it again. Members reconnect by themselves, and what they wrote meanwhile arrives afterwards. To upgrade, stop it, make a backup, replace `rtk` and `rtkd` and start it. Upgrade the server before the members' machines.
+
+### Back up
+
+```sh
+rtkd server backup --dir /srv/ratatoskr --to /mnt/backup/2026-12-23
+```
+
+This works while the server runs. Encrypt the copy, because it holds the organization's root key. Losing that key and every copy of it loses the organization.
+
+A copy cannot know what happened after it was made. If you restored it as it is, a member you removed yesterday could be back today. So a broker started from a copy first checks its journals, the two databases that record every revocation and every attempted action:
+
+- **The journals are on another machine and complete:** it applies what the copy lacks and serves.
+- **The journals were on the disk you lost,** as in a new server: it lets members read and accepts nothing else. It cannot be made to serve again. Read what you need and set up a new server.
+
+If your team must survive the loss of a disk, put `[journal.authority]` and `[journal.evidence]` in `broker.toml` on a separately run PostgreSQL cluster before you invite anyone.
+
+```sh
+rtkd server restore --from /mnt/backup/2026-12-23 --dir /srv/ratatoskr
+rtkd server run --dir /srv/ratatoskr
+```
+
+### Move to another machine
+
+Stop the server first. A final backup is the whole server, so it serves at once where you restore it. The old directory refuses to run from then on, because two servers with the same keys would write two histories.
+
+```sh
+rtkd server backup --final --dir /srv/ratatoskr --to /mnt/move
+rtkd server restore --from /mnt/move --dir /srv/ratatoskr    # on the new machine
+```
+
+Keep the address that is in the connection file. Members look for the server there.

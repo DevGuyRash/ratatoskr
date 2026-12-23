@@ -522,6 +522,10 @@ pub struct UpArgs {
     /// Start a new installation as a person; agents are added to it with `--agent NAME`.
     #[arg(long)]
     pub person: bool,
+    /// With `--agent NAME`, in an installation that joined somebody else's organization: the
+    /// invitation its operator made for that agent (`@FILE` reads it).
+    #[arg(long, conflicts_with_all = ["person", "args"])]
+    pub ticket: Option<String>,
     #[arg(long = "args")]
     pub args: Option<String>,
 }
@@ -635,6 +639,9 @@ pub enum ConsentCommand {
         #[arg(long)]
         code: Option<String>,
     },
+    /// Refuse somebody from now on: introductions, invitations, requests, secrets and wakes.
+    /// Messages in a space you share still arrive.
+    Block { principal: rtk_types::PrincipalId },
     #[command(flatten)]
     Operation(ConsentOperation),
 }
@@ -642,6 +649,7 @@ impl ConsentCommand {
     fn operation(&self) -> OperationId {
         match self {
             Self::Review { .. } => OperationId::ConsentReplace,
+            Self::Block { .. } => OperationId::ConsentNarrow,
             Self::Operation(command) => command.request().0,
         }
     }
@@ -953,6 +961,12 @@ fn generated_request_id() -> RequestId {
 
 /// `rtk enroll`: `--new-device` asks the daemon to enroll this workspace as a new device;
 /// `--issue-ticket` and `--ticket` run the native-client half of enrollment by ticket.
+fn consent_step(operation: OperationId, step: rtkd_core::consent::Step) -> Invocation {
+    let mut invocation = Invocation::new(operation, Vec::new());
+    invocation.decision = Some(crate::session::Decision::Consent(step));
+    invocation
+}
+
 fn enroll_invocation(args: &EnrollArgs) -> Result<Invocation, SurfaceError> {
     let carried = [
         (&args.redeem, "redeem-ticket", "claim"),
@@ -1939,11 +1953,14 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Authority { command } => generic(operation, command.request().1).map(Some),
         Command::Capability { command } => generic(operation, command.request().1).map(Some),
         Command::Consent { command } => match command {
-            ConsentCommand::Review { code } => {
-                let mut invocation = Invocation::new(operation, Vec::new());
-                invocation.decision = Some(crate::session::Decision::Consent { code });
-                Ok(Some(invocation))
-            }
+            ConsentCommand::Review { code } => Ok(Some(consent_step(
+                operation,
+                rtkd_core::consent::Step::Review { code },
+            ))),
+            ConsentCommand::Block { principal } => Ok(Some(consent_step(
+                operation,
+                rtkd_core::consent::Step::Block { principal },
+            ))),
             ConsentCommand::Operation(command) => generic(operation, command.request().1).map(Some),
         },
         Command::Controller { command } => generic(operation, command.request().1).map(Some),
@@ -2823,6 +2840,30 @@ where
         emit_line(render(&value, cli.json));
         return response_exit_code(&value);
     }
+    let invitation = match &cli.command {
+        Command::Up(args) => args.ticket.as_deref().map(|text| match text.strip_prefix('@') {
+            Some(path) => std::fs::read_to_string(path).map(Zeroizing::new),
+            None => Ok(Zeroizing::new(text.to_owned())),
+        }),
+        _ => None,
+    };
+    let invitation = match invitation {
+        Some(Ok(_)) if cli.agent.is_none() => {
+            let value = reported(
+                OperationId::Up,
+                Outcome::Malformed,
+                Some("--ticket adds an agent, so name it with --agent NAME; enroll this machine itself with `rtk enroll --ticket`"),
+            );
+            emit_line(render(&value, cli.json));
+            return response_exit_code(&value);
+        }
+        Some(Err(_)) => {
+            let value = reported(OperationId::Up, Outcome::Malformed, Some("invitation file"));
+            emit_line(render(&value, cli.json));
+            return response_exit_code(&value);
+        }
+        other => other.and_then(Result::ok),
+    };
     let approval = match &cli.command {
         Command::Enroll(args) => args.approve_device_code.clone(),
         _ => None,
@@ -3009,6 +3050,7 @@ where
         let agent = cli.agent.as_deref().map(|name| crate::session::Agent {
             name,
             create: operation == OperationId::Up,
+            ticket: invitation.as_ref().map(|text| text.trim()),
         });
         let start =
             (cli.start_daemon || operation == OperationId::Up).then_some(crate::session::Start {

@@ -115,6 +115,14 @@ pub enum SurfaceError {
     NoDaemon,
     #[error("this installation has no agent of that name: add one with `rtk up --agent NAME`")]
     NoAgent,
+    #[error(
+        "this installation belongs to an organization somebody else runs, so it cannot add agents by itself: ask its operator for an invitation (`rtk enroll --issue-ticket`), then run `rtk up --agent NAME --ticket @INVITATION`"
+    )]
+    NotFounder,
+    #[error(
+        "the organization did not accept this invitation: it works once and lapses, so ask its operator for a new one"
+    )]
+    Invitation,
 }
 
 impl HasOutcome for SurfaceError {
@@ -128,6 +136,7 @@ impl HasOutcome for SurfaceError {
             Self::TargetUnavailable | Self::Startup => Outcome::TargetUnavailable,
             Self::Authentication | Self::PrivateState | Self::NoDaemon => Outcome::PolicyDenied,
             Self::NoAgent => Outcome::NotFound,
+            Self::NotFounder | Self::Invitation => Outcome::NotAdmitted,
             Self::OutcomeUnknown => Outcome::OutcomeUnknown { reason: None },
             Self::TimedOut => Outcome::TimedOut,
         }
