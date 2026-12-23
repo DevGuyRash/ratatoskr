@@ -262,17 +262,29 @@ fn late_repeated_and_missing_audio_costs_only_itself_and_nothing_piles_up() {
         from.push(chunk, loud(0x80));
     }
     assert_eq!(std::iter::from_fn(|| from.frame()).count(), 6);
-    // A call that never takes the audio holds 200 ms of it, and so does a telephone.
+    // A call that never takes the audio holds 500 ms of it, and so does a telephone.
     let mut from = FromPhone::default();
     let mut to = ToPhone::default();
     for chunk in 1..500 {
         from.push(chunk, loud(0x80));
         to.push("speaker", vec![1_000; CALL_FRAME]);
     }
-    assert_eq!(std::iter::from_fn(|| from.frame()).count(), 10);
+    assert_eq!(from.frames(usize::MAX).len(), 25);
     let silence = ToPhone::<&str>::default().frame();
     let frames = (0..100).filter(|_| to.frame() != silence).count();
-    assert!((10..=11).contains(&frames), "{frames}");
+    assert!((25..=26).contains(&frames), "{frames}");
+    // Of what waited too long the newest is kept.
+    let mut from = FromPhone::default();
+    for (chunk, level) in [(1, 0xff), (2, 0xff), (3, 0xff), (4, 0x80), (5, 0x80)] {
+        from.push(chunk, loud(level));
+    }
+    let kept = from.frames(2);
+    assert_eq!(kept.len(), 2);
+    assert!(
+        kept.iter()
+            .all(|frame| frame[CALL_FRAME / 2].unsigned_abs() > 10_000)
+    );
+    assert!(from.frame().is_none());
     // Whoever is no longer to be heard is not heard for one more frame.
     to.push("speaker", vec![1_000; CALL_FRAME]);
     to.push("speaker", vec![1_000; CALL_FRAME]);

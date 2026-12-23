@@ -8,8 +8,8 @@ pub const PHONE_RATE: u32 = 8_000;
 pub const CALL_FRAME: usize = 960;
 pub const PHONE_FRAME: usize = 160;
 const RATIO: usize = CALL_FRAME / PHONE_FRAME;
-/// The most audio held for a listener that falls behind: 200 ms.
-const HELD: usize = 10;
+/// The most audio held for a listener that falls behind, in frames: 500 ms.
+pub const HELD: usize = 25;
 /// Frames gathered before a voice is played, which absorbs uneven arrival: 40 ms.
 const START: usize = 2;
 /// Packets of the telephone that may wait for one that is late.
@@ -126,6 +126,13 @@ impl FromPhone {
         self.playing = self.samples.len() >= CALL_FRAME;
         self.playing
             .then(|| self.samples.drain(..CALL_FRAME).collect())
+    }
+    /// Everything ready for the call, in order. When there is more than `room` frames, the oldest
+    /// are dropped.
+    pub fn frames(&mut self, room: usize) -> Vec<Vec<i16>> {
+        let mut ready: Vec<_> = std::iter::from_fn(|| self.frame()).collect();
+        ready.drain(..ready.len().saturating_sub(room));
+        ready
     }
 }
 

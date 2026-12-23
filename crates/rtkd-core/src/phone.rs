@@ -67,6 +67,8 @@ use tokio_util::sync::CancellationToken;
 
 /// How often the attachment, its admission and what is left of an earlier call are looked after.
 const TICK: Duration = Duration::from_secs(5);
+/// One frame of audio.
+const FRAME: Duration = Duration::from_millis(20);
 /// How often a running call is judged again: consent, recordings, the call and the attachment.
 const WATCH: Duration = Duration::from_secs(1);
 /// A telephone rings for 30 seconds; its stream opens when somebody answers.
@@ -80,6 +82,8 @@ const LOST: Duration = Duration::from_secs(10);
 const UNHEARD: Duration = Duration::from_secs(15);
 /// One write to the provider's stream. A peer that takes nothing for this long is lost.
 const WRITE: Duration = Duration::from_secs(2);
+/// How long a call may go on without a completed look at its rights, consents and recordings.
+const UNSEEN: Duration = Duration::from_secs(15);
 /// How far the audio may fall behind the clock before the rest is let go.
 const BEHIND: Duration = Duration::from_millis(200);
 /// Frames nobody can read before the stream is given up.
@@ -917,13 +921,19 @@ impl<G: Gate + 'static> Telephone<G> {
         let mut from = audio::FromPhone::default();
         let mut to = audio::ToPhone::<DeviceId>::default();
         let mut watch = Watch::default();
-        self.watch(announcement, &mut watch).await?;
-        let mut heard_at = Instant::now();
-        let mut ticker = tokio::time::interval(Duration::from_millis(20));
+        watch.sees(self.look(announcement).await?);
+        let (mut heard_at, mut seen_at) = (Instant::now(), Instant::now());
+        // What was handed to the call is played at the clock's pace: until when it lasts.
+        let mut supplied = Instant::now();
+        let mut ticker = tokio::time::interval(FRAME);
         let mut watcher = tokio::time::interval(WATCH);
         watcher.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // The exchange with the call and the look at it take as long as they take. They run beside
+        // the clock, one of each at a time, so that no voice waits for them.
+        let mut exchange: Option<Beside<Result<Vec<rtk_calls::audio::ReceivedAudio>>>> = None;
+        let mut looking: Option<Beside<std::result::Result<Seen, End>>> = None;
         // What the person is being told, one thing at a time.
-        let mut saying: Option<(Notice, SayTask)> = None;
+        let mut saying: Option<(Notice, Beside<rtk_bridges::Result<Done>>)> = None;
         loop {
             tokio::select! {
                 _ = self.stop.cancelled() => return Err(End::Over(Outcome::TargetUnavailable)),
@@ -946,27 +956,32 @@ impl<G: Gate + 'static> Telephone<G> {
                     }
                 }
                 _ = watcher.tick() => {
-                    self.watch(announcement, &mut watch).await?;
+                    if seen_at.elapsed() > UNSEEN {
+                        return Err(End::Over(Outcome::TimedOut));
+                    }
+                    if looking.is_none() {
+                        let telephone = self.view();
+                        looking = Some(Beside::start(async move { telephone.look(announcement).await }));
+                    }
+                }
+                seen = done(&mut looking) => {
+                    looking = None;
+                    watch.sees(seen.map_err(|_| End::Over(Outcome::Failed))??);
+                    seen_at = Instant::now();
                     to.retain(|speaker| watch.audible.contains(speaker));
                     if saying.is_none() && let Some(notice) = watch.untold() {
                         let (bridge, registration) = (self.bridge.clone(), self.registration.clone());
                         let leg = placed.leg.clone().unwrap_or_default();
                         let text = notice.text();
-                        saying = Some((notice, SayTask(tokio::spawn(async move {
+                        saying = Some((notice, Beside::start(async move {
                             bridge.phone(&registration, announcement, Phone::Say { leg, text }).await
-                        }))));
+                        })));
                     }
                 }
-                due = ticker.tick() => {
-                    // A host that fell behind does not play its backlog.
-                    if due.elapsed() > BEHIND {
-                        ticker.reset();
-                    }
-                    // Nobody is recorded who has not been told so.
-                    let voice = from.frame().filter(|_| watch.recorded == watch.recorded_told);
-                    let voice = voice.and_then(|samples| rtk_calls::audio::PcmFrame::new(samples).ok());
-                    match self.driver().await?.voice(announcement, voice).await {
-                        Ok((_, frames)) => {
+                heard = done(&mut exchange) => {
+                    exchange = None;
+                    match heard.map_err(|_| End::Over(Outcome::Failed))? {
+                        Ok(frames) => {
                             heard_at = Instant::now();
                             for frame in frames {
                                 if watch.audible.contains(&frame.sender) {
@@ -979,6 +994,33 @@ impl<G: Gate + 'static> Telephone<G> {
                             tracing::debug!(outcome = %error.outcome(), "no call audio for the telephone");
                         }
                         Err(error) => return Err(error.into()),
+                    }
+                }
+                due = ticker.tick() => {
+                    // A host that fell behind does not play its backlog.
+                    if due.elapsed() > BEHIND {
+                        ticker.reset();
+                    }
+                    if exchange.is_none() {
+                        let now = Instant::now();
+                        supplied = supplied.max(now);
+                        let ahead = (supplied - now).as_millis() / FRAME.as_millis();
+                        let room = audio::HELD.saturating_sub(ahead as usize);
+                        let mut voice: Vec<_> = from
+                            .frames(room)
+                            .into_iter()
+                            .filter_map(|samples| rtk_calls::audio::PcmFrame::new(samples).ok())
+                            .collect();
+                        // Nobody is recorded who has not been told so.
+                        if watch.recorded != watch.recorded_told {
+                            voice.clear();
+                        }
+                        supplied += FRAME * voice.len() as u32;
+                        let (runtime, calls) = (self.runtime.clone(), self.context.config.active_calls()?);
+                        exchange = Some(Beside::start(async move {
+                            let (_, frames) = runtime.calls(calls).await?.voice(announcement, voice).await?;
+                            Ok(frames)
+                        }));
                     }
                     stream.play(to.frame()).await;
                 }
@@ -994,13 +1036,28 @@ impl<G: Gate + 'static> Telephone<G> {
         }
     }
 
+    fn view(&self) -> View<G> {
+        View {
+            runtime: self.runtime.clone(),
+            bridge: self.bridge.clone(),
+            registration: self.registration.clone(),
+        }
+    }
+    async fn look(&self, announcement: MessageRef) -> std::result::Result<Seen, End> {
+        self.view().look(announcement).await
+    }
+}
+
+/// What it takes to judge a running call.
+struct View<G> {
+    runtime: Arc<crate::endpoint::EndpointRuntime>,
+    bridge: Arc<Line<G>>,
+    registration: Registration,
+}
+impl<G: Gate + 'static> View<G> {
     /// What a running call has come to: whether it still carries this telephone, who may be heard on
     /// it, and what the person must be told.
-    async fn watch(
-        &self,
-        announcement: MessageRef,
-        watch: &mut Watch,
-    ) -> std::result::Result<(), End> {
+    async fn look(&self, announcement: MessageRef) -> std::result::Result<Seen, End> {
         let endpoint = self.runtime.endpoint();
         // The attachment, the right it came from and this device's own right to be in the call are
         // asked for again while it runs, not only when it began.
@@ -1033,28 +1090,31 @@ impl<G: Gate + 'static> Telephone<G> {
             .heard_by_phone(&self.registration, speakers.values().copied().collect())
             .await
             .map_err(refused)?;
-        watch.withheld = speakers
-            .values()
-            .filter(|speaker| !allowed.contains(speaker))
-            .collect::<BTreeSet<_>>()
-            .len();
-        watch.audible = speakers
-            .into_iter()
-            .filter(|(_, principal)| allowed.contains(principal))
-            .map(|(device, _)| device)
-            .collect();
-        watch.recorded = session.recordings;
-        watch
-            .recorded_told
-            .retain(|device, ledger| watch.recorded.get(device) == Some(ledger));
-        Ok(())
+        Ok(Seen {
+            withheld: speakers
+                .values()
+                .filter(|speaker| !allowed.contains(speaker))
+                .collect::<BTreeSet<_>>()
+                .len(),
+            audible: speakers
+                .into_iter()
+                .filter(|(_, principal)| allowed.contains(principal))
+                .map(|(device, _)| device)
+                .collect(),
+            recorded: session.recordings,
+        })
     }
 }
 
-/// A word to the person that is on its way. It ends with the call it belongs to.
-struct SayTask(tokio::task::JoinHandle<rtk_bridges::Result<Done>>);
-impl Future for SayTask {
-    type Output = std::result::Result<rtk_bridges::Result<Done>, tokio::task::JoinError>;
+/// Work beside the audio's clock. It ends with the call it belongs to.
+struct Beside<T>(tokio::task::JoinHandle<T>);
+impl<T: Send + 'static> Beside<T> {
+    fn start(work: impl Future<Output = T> + Send + 'static) -> Self {
+        Self(tokio::spawn(work))
+    }
+}
+impl<T> Future for Beside<T> {
+    type Output = std::result::Result<T, tokio::task::JoinError>;
     fn poll(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
@@ -1062,12 +1122,25 @@ impl Future for SayTask {
         std::pin::Pin::new(&mut self.0).poll(cx)
     }
 }
-impl Drop for SayTask {
+impl<T> Drop for Beside<T> {
     fn drop(&mut self) {
         self.0.abort();
     }
 }
+/// What `work` came to, once there is any.
+async fn done<T>(work: &mut Option<Beside<T>>) -> std::result::Result<T, tokio::task::JoinError> {
+    match work {
+        Some(work) => work.await,
+        None => std::future::pending().await,
+    }
+}
 
+/// What one look at a running call found.
+struct Seen {
+    audible: BTreeSet<DeviceId>,
+    withheld: usize,
+    recorded: BTreeMap<DeviceId, rtk_proto::LedgerId>,
+}
 #[derive(Default)]
 struct Watch {
     /// Devices whose owners let their voices reach this telephone.
@@ -1096,6 +1169,13 @@ impl Notice {
     }
 }
 impl Watch {
+    fn sees(&mut self, seen: Seen) {
+        self.audible = seen.audible;
+        self.withheld = seen.withheld;
+        self.recorded = seen.recorded;
+        self.recorded_told
+            .retain(|device, ledger| self.recorded.get(device) == Some(ledger));
+    }
     fn untold(&self) -> Option<Notice> {
         if self.recorded != self.recorded_told {
             Some(Notice::Recorded(self.recorded.clone()))

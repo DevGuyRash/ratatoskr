@@ -85,9 +85,9 @@ enum Act {
         id: OutboxId,
         result: Result<MessageRef>,
     },
-    /// 20 ms of the voice bridge's own exchange with the call.
+    /// One turn of the voice bridge's own exchange with the call.
     #[cfg(feature = "voice")]
-    Voice(MessageRef, Option<rtk_calls::audio::PcmFrame>),
+    Voice(MessageRef, Vec<rtk_calls::audio::PcmFrame>),
 }
 /// What the actor made of a step.
 enum Turn {
@@ -205,19 +205,19 @@ impl CallDriver {
             }
         }
     }
-    /// Send `frame`, when there is one and this device is heard, and take what the others said
-    /// since the last time: `call.audio_write` and `call.audio_read` in one step.
+    /// Send `frames`, when this device is heard, and take what the others said since the last
+    /// time: `call.audio_write` and `call.audio_read` in one step.
     #[cfg(feature = "voice")]
     pub(crate) async fn voice(
         &self,
         announcement: MessageRef,
-        frame: Option<rtk_calls::audio::PcmFrame>,
+        frames: Vec<rtk_calls::audio::PcmFrame>,
     ) -> Result<(dto::CallVoice, Vec<rtk_calls::audio::ReceivedAudio>)> {
         let (response, turn) = oneshot::channel();
         self.sender
             .send(Envelope {
                 op: OperationId::CallAudioRead,
-                act: Act::Voice(announcement, frame),
+                act: Act::Voice(announcement, frames),
                 response,
             })
             .await
@@ -478,17 +478,16 @@ impl Worker {
             Act::Begin(request) => self.begin(op, *request).await,
             Act::Settled { then, id, result } => self.settled(op, then, id, result).await,
             #[cfg(feature = "voice")]
-            Act::Voice(announcement, frame) => {
+            Act::Voice(announcement, frames) => {
                 let (media, voice) = self.media(announcement).await?;
-                if voice == dto::CallVoice::Sending
-                    && let Some(frame) = frame
-                {
-                    // A full queue drops this frame; the next one is as good.
-                    match media.component.request(Command::Audio(frame)).await {
-                        Err(error) if error.outcome() != Outcome::Overloaded => {
-                            return Err(domain(error));
+                if voice == dto::CallVoice::Sending {
+                    for frame in frames {
+                        match media.component.request(Command::Audio(frame)).await {
+                            // A full queue takes none of the rest either.
+                            Err(error) if error.outcome() == Outcome::Overloaded => break,
+                            Err(error) => return Err(domain(error)),
+                            Ok(_) => {}
                         }
-                        _ => {}
                     }
                 }
                 let Response::Audio(frames) = media
