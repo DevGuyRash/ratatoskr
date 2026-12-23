@@ -617,7 +617,8 @@ async fn a_removed_members_custodian_loses_what_was_deposited_for_it() {
     let url = secret_box(&pair, &pair.bob, bob).await;
 
     let secret = b"a credential for Bob".as_slice();
-    let post = pair.alice.cli(&["link", "post", &url], Some(secret));
+    let args = ["link", "post", &url];
+    let post = pair.alice.cli(&args, Some(secret));
     let removal = async {
         until("Bob's custodian is given the secret", || async {
             !deposited(&pair.bob).is_empty()
