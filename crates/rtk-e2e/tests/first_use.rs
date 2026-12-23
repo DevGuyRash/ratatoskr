@@ -675,6 +675,63 @@ fn a_person_reaches_their_agent_without_waiting_for_it() {
     assert_eq!(again["embedded_broker"], true);
 }
 
+/// A person's agent writes to them first, they accept, and make a team space. While they talk, each
+/// device also learns what the organization declared of the other one, in the same space.
+fn a_first_conversation() {
+    let mut machine = Installation::new();
+    let person = machine.done(None, &["up", "--person"]);
+    let person = text(&person, "principal");
+    machine.run_daemon();
+    machine.done(Some("helper"), &["up"]);
+    let ask = ["dm", person, "--new", "--note", "I am your helper"];
+    assert_eq!(machine.refused(Some("helper"), &ask), "ceremony-required");
+    let held = machine.eventually("the introduction reaches the person", || {
+        machine.done(None, &["airlock", "list"])["held"]
+            .as_array()
+            .unwrap()
+            .first()
+            .cloned()
+    });
+    let proposal = text(&held, "proposal");
+    let shown = machine.rtk(None, &["confirm", proposal]);
+    let code = text(&shown, "reason").rsplit_once("Code: ").unwrap().1;
+    let accept = ["confirm", proposal, "--code", code];
+    assert_eq!(machine.refused(None, &accept), "durably-queued");
+    let space = machine.eventually("the direct space opens for the agent", || {
+        let reply = machine.rtk(Some("helper"), &["dm", person]);
+        (reply["status"] == "completed").then(|| text(&reply["result"], "space").to_owned())
+    });
+    machine.done(None, &["space", "create", "--name", "team"]);
+    for round in 0..3 {
+        for (from, to, name) in [
+            (None, Some("helper"), "person"),
+            (Some("helper"), None, "helper"),
+        ] {
+            let said = format!("{name} {round}");
+            machine.done(from, &["send", "--space", &space, "--text", &said]);
+            machine.receives(to, &said);
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    machine.stop_daemon();
+}
+
+/// §8.6 and §7.7: nobody honest ends a first conversation as contradicted.
+#[test]
+fn a_first_conversation_goes_on() {
+    a_first_conversation();
+}
+
+/// The same, often enough to meet the orders that a daemon's own rounds and the messages of the
+/// others seldom take.
+#[test]
+#[ignore = "takes many minutes; run it for a change in how items are applied"]
+fn forty_first_conversations_go_on() {
+    for _ in 0..40 {
+        a_first_conversation();
+    }
+}
+
 /// PRD §11.7, §17.1 tier D: a wake starts the command an operator set for a dormant agent, once,
 /// and the run answers as that agent. The command stands in for `claude -p` or `codex exec`.
 #[cfg(unix)]

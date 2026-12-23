@@ -1,4 +1,5 @@
 //! PRD §§13.4, 15.3. Create signed, journal-backed link fixtures over the broker protocol.
+#![allow(dead_code)]
 use super::common::{self, *};
 use rtk_links::{
     LinkLevel, LinkVerb, RetrievalMode, endpoint, linkbox, machine::*, urls::Fragment,

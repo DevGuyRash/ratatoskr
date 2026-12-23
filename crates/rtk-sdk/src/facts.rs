@@ -217,7 +217,7 @@ pub(crate) fn human_devices_shown(
     match facts.device_set_with_trust(ctx.tx, at, trust) {
         Ok(devices) => Ok(Some(devices)),
         Err(error) => {
-            if crate::receive::verdict(held.device_set_at(ctx.tx, at, trust))?.is_err() {
+            if crate::receive::verdict(held.device_set_with_trust(ctx.tx, at, trust))?.is_err() {
                 ctx.unjudged.set(true);
             }
             Err(error)

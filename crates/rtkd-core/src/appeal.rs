@@ -34,7 +34,7 @@ async fn post(runtime: &EndpointRuntime, appeal: RecoveryAppeal) -> Result<()> {
     let request = rtk_net::HttpRequest::new(
         http::Method::POST,
         destination,
-        rtk_codec::to_vec(&appeal).map_err(domain)?,
+        rtk_codec::to_vec(&appeal).map_err(domain)?.into(),
     );
     let limits = rtk_net::Limits {
         request_bytes: 4_096,
