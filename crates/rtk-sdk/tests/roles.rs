@@ -1200,3 +1200,145 @@ async fn a_grant_record_cannot_name_another_holder_or_a_wider_scope() {
     t.b.close().await;
     c.close().await;
 }
+
+/// Bob asks for a charge under `capability`; Alice's endpoint has read it when this returns.
+async fn bob_asks(t: &Team, capability: CapabilityRef) -> MessageRef {
+    let (id, _) = t
+        .bob
+        .endpoint
+        .request(RequestSpec {
+            space: t.space,
+            thread: t.thread,
+            op: CHARGE_E2.into(),
+            args: rtk_codec::to_vec(&5u32).unwrap(),
+            capability,
+            deadline: t
+                .bob
+                .endpoint
+                .now()
+                .saturating_add(DurationMs::from_hours(1)),
+            parent: None,
+            audience: Audience::ThreadSubscribers,
+            wake: WakeLevel::Normal,
+            wake_targets: BTreeSet::from([t.alice.principal]),
+        })
+        .await
+        .unwrap();
+    t.b.wait_accepted(id, WAIT).await.unwrap();
+    let message = t.bob.endpoint.sent_ref(id).await.unwrap();
+    eventually(&t.alice.endpoint, || async {
+        t.alice.endpoint.space_info(t.space).await.unwrap().cursor >= message.seq
+    })
+    .await;
+    message
+}
+async fn alice_serves(t: &Team, request: MessageRef) -> Result<(), Outcome> {
+    t.alice
+        .endpoint
+        .authorize_tool(request, CHARGE_E2.into(), rtk_codec::to_vec(&5u32).unwrap())
+        .await
+        .map_err(|error| error.outcome())
+}
+/// Alice, who pays, grants Bob the charge, held by `holder`.
+async fn payer_grants(t: &Team, holder: rtk_crypto::VerifyingKey) -> CapabilityRef {
+    t.role(
+        RoleMutation::Create,
+        write("payer", 0, &[CHARGE_E2], &[t.alice.principal]),
+    )
+    .await;
+    let until = t
+        .alice
+        .endpoint
+        .now()
+        .saturating_add(DurationMs::from_mins(30));
+    let capability = t
+        .alice
+        .endpoint
+        .issue_grant(
+            t.space,
+            t.bob.principal,
+            holder,
+            rights(&[CHARGE_E2]),
+            until,
+            None,
+        )
+        .await
+        .unwrap();
+    t.bob_reaches(CHARGE_E2, None, None).await;
+    capability
+}
+
+/// A capability attenuated from a grant's is still that grant (§12.3): the holder passes it on
+/// narrowed, and what stops the grants of the one who issued it stops that too, although the
+/// space's own key signed it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_capability_attenuated_from_a_grant_is_worth_what_its_issuer_is() {
+    let t = team(9851).await;
+    let holder =
+        rtk_policy::PrivateKey::from_bytes(&[7; 32], rtk_policy::Algorithm::Ed25519).unwrap();
+    let public: [u8; 32] = holder.public().to_bytes().try_into().unwrap();
+    let public = rtk_crypto::VerifyingKey::from_bytes(&public).unwrap();
+    let capability = payer_grants(&t, public).await;
+    let policy = t.alice.endpoint.managed_policy(t.space).await.unwrap();
+    let narrowed = rtk_policy::CapabilityToken::from_bytes(capability.0)
+        .unwrap()
+        .attenuate_to(
+            policy.capability_root,
+            &holder,
+            t.bob.endpoint.device_key().to_bytes(),
+            &rtk_policy::Attenuation {
+                expires: Some(
+                    t.bob
+                        .endpoint
+                        .now()
+                        .saturating_add(DurationMs::from_mins(5)),
+                ),
+                ..Default::default()
+            },
+            &mut rtk_crypto::SeededRng::from_u64(9853),
+        )
+        .unwrap();
+    let request = bob_asks(&t, CapabilityRef(narrowed.to_bytes())).await;
+    assert_eq!(alice_serves(&t, request).await, Ok(()));
+    let restricted = t
+        .alice
+        .endpoint
+        .publish_authority(
+            t.space,
+            t.alice.principal,
+            rtk_sdk::AuthorityRules {
+                restrictions: rtk_policy::MandatoryRestrictions {
+                    denied_operations: [CHARGE_E2.to_owned()].into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    t.a.wait_accepted(restricted, WAIT).await.unwrap();
+    assert_eq!(alice_serves(&t, request).await, Err(Outcome::PolicyDenied));
+    t.a.close().await;
+    t.b.close().await;
+}
+
+/// What a member has only through a grant, the grant's own capability serves. A token of its own
+/// for it would be refused by everybody, so it is refused when it is asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_mints_nothing_from_a_right_it_holds_through_a_grant() {
+    let t = team(9861).await;
+    let capability = payer_grants(&t, t.bob.endpoint.device_key()).await;
+    assert_eq!(
+        t.bob
+            .endpoint
+            .request_capability(t.space, CHARGE_E2.into(), DurationMs::from_mins(5))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let request = bob_asks(&t, capability).await;
+    assert_eq!(alice_serves(&t, request).await, Ok(()));
+    t.a.close().await;
+    t.b.close().await;
+}
