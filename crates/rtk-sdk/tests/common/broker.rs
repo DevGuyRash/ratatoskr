@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use futures::{SinkExt, StreamExt};
+use rtk_broker::wire::{SpaceCreate, SpaceCreated};
 use rtk_crypto::{
     BrokerFrankingKey, ComputePool, FrankingContext, SeededRng, SigningKey, VerifyingKey,
 };
@@ -105,6 +106,7 @@ struct Inner<P, J> {
     accepted: AtomicU64,
     receipts: AtomicU64,
     overload_sends: AtomicU64,
+    fence_next: AtomicU64,
     send_attempts: AtomicU64,
     hold_overloads: AtomicBool,
     keys: StdMutex<BTreeMap<DeviceId, VerifyingKey>>,
@@ -183,6 +185,7 @@ where
                 accepted: AtomicU64::new(0),
                 receipts: AtomicU64::new(0),
                 overload_sends: AtomicU64::new(0),
+                fence_next: AtomicU64::new(0),
                 send_attempts: AtomicU64::new(0),
                 hold_overloads: AtomicBool::new(false),
                 keys: StdMutex::new(BTreeMap::new()),
@@ -311,6 +314,12 @@ where
     }
 
     /// Refuse before acceptance, optionally withholding the replies until the client closes.
+    /// Refuse the next `count` messages and space creations as a broker without the sequencer
+    /// lease does.
+    pub fn fence_next(&self, count: u64) {
+        self.inner.fence_next.store(count, Ordering::SeqCst);
+    }
+
     pub fn overload_sends(&self, count: u64, hold: bool) {
         self.inner.overload_sends.store(count, Ordering::SeqCst);
         self.inner.hold_overloads.store(hold, Ordering::SeqCst);
@@ -752,6 +761,24 @@ where
                 );
             }
             return Some(out);
+        }
+        if (frame.is::<SendMessage>() || frame.is::<SpaceCreate>())
+            && self
+                .inner
+                .fence_next
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+        {
+            let outcome = Outcome::Fenced;
+            return Some(vec![Frame::wrap(frame.corr, &Refused { outcome }).unwrap()]);
+        }
+        if frame.is::<SpaceCreate>() {
+            let create: SpaceCreate = frame.open().ok()?;
+            let created = SpaceCreated {
+                space: create.space,
+                generation: Generation(1),
+            };
+            return Some(vec![Frame::wrap(frame.corr, &created).unwrap()]);
         }
         if frame.is::<SendMessage>() {
             let send: SendMessage = frame.open().ok()?;

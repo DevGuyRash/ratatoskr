@@ -51,12 +51,12 @@ use std::time::Duration;
 
 use rtk_crypto::{KeyClass, SigningKey};
 use rtk_proto::{
-    AttemptAck, AttemptAppend, BrokerChallenge, BurnRequest, CapabilityOffer, Card,
-    CardAvailability, ClientHello, Cursor, CursorEnd, CursorRead, Deliver, Denial, EgressSummary,
-    EvidenceEvent, Frame, FrameBatch, FrameTransport, Overloaded, Receipts, Refused, SendAccepted,
-    SessionClose, SessionId, SessionProof, SessionProve, SessionReady, SessionResume, Signed, caps,
+    AttemptAck, AttemptAppend, BrokerChallenge, BurnRequest, CapabilityOffer, ClientHello, Cursor,
+    CursorEnd, CursorRead, Deliver, Denial, EvidenceEvent, Frame, FrameBatch, FrameTransport,
+    Overloaded, Receipts, Refused, SendAccepted, SessionClose, SessionId, SessionProof,
+    SessionProve, SessionReady, SessionResume, Signed, caps,
 };
-use rtk_types::{ConfidentialityLabel, DurationMs, HasOutcome, Outcome, Seq, SpaceId, WakeTier};
+use rtk_types::{DurationMs, HasOutcome, Outcome, Seq, SpaceId};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
@@ -604,94 +604,6 @@ impl BrokerClient {
             self.register_endpoint_state().await?;
         }
         Ok(annotation)
-    }
-
-    /// Publish the caller's display name as a signed principal directory card. The broker owns
-    /// the listing journal; retrying the same version and card is idempotent.
-    pub async fn publish_display_name(
-        &self,
-        display_name: String,
-    ) -> Result<rtk_broker::wire::CardAck> {
-        if display_name.trim().is_empty()
-            || display_name.len() > 256
-            || display_name.chars().any(char::is_control)
-        {
-            return Err(Outcome::Malformed.into());
-        }
-        let card = self
-            .endpoint
-            .run(move |ctx| {
-                let identity = ctx.identity()?;
-                let principal = identity.credential.statement.principal_id;
-                // A linked device still publishes the enrollment of the principal's first device.
-                let facts = crate::facts::load(ctx.tx, principal)?
-                    .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-                let first = facts
-                    .chain
-                    .first()
-                    .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-                let description = match first.certificate.statement.admitted_by {
-                    by @ rtk_proto::Admitter::OrgEnrollment(_) => {
-                        format!(
-                            "Ratatoskr native endpoint, {}",
-                            rtk_labels::labels::enrollment_disclosure(by)
-                        )
-                    }
-                    _ => "Ratatoskr native endpoint".into(),
-                };
-                let previous: Option<Signed<Card>> =
-                    ctx.tx.get(kind::SINGLETON, b"principal-card")?;
-                if let Some(previous) = &previous {
-                    previous
-                        .verify(&crate::evidence::historical_signer(
-                            ctx,
-                            ctx.inner.device,
-                            previous,
-                        )?)
-                        .map_err(|_| crate::store::corrupt("principal card"))?;
-                }
-                if let Some(previous) = &previous
-                    && previous.statement.name == display_name
-                    && previous.statement.description == description
-                {
-                    return Ok(previous.clone());
-                }
-                let version = previous
-                    .as_ref()
-                    .map_or(0, |card| card.statement.version)
-                    .checked_add(1)
-                    .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
-                let card = Card {
-                    subject: rtk_proto::CardSubject::Principal(principal),
-                    version,
-                    name: display_name,
-                    description,
-                    capabilities: Vec::new(),
-                    accepted_operations: Vec::new(),
-                    join_mode: None,
-                    admission_key: None,
-                    label: ConfidentialityLabel::Sealed,
-                    label_history: "initial publication".into(),
-                    owner: principal,
-                    egress: EgressSummary::default(),
-                    availability: Some(CardAvailability {
-                        accepts_introductions: false,
-                        wake_tier: WakeTier::A,
-                    }),
-                    gateway: None,
-                    handle: None,
-                    issued_at: ctx.now,
-                };
-                let signed = Signed::sign(card, ctx.inner.keys().signing())?;
-                ctx.tx.put(kind::SINGLETON, b"principal-card", &signed)?;
-                Ok(signed)
-            })
-            .await?;
-        self.request(
-            &rtk_broker::wire::CardPublish { card },
-            Duration::from_secs(10),
-        )
-        .await
     }
 
     /// Whether the broker was found regressed.
@@ -1826,6 +1738,19 @@ async fn report_regression(
 /// Act on the broker's refusal of a message. Whether the refusal was recorded: the message is
 /// failed, or gone, and will not be sent again. A message that goes again was not settled.
 async fn refuse(endpoint: &Endpoint, id: OutboxId, outcome: Outcome) -> Result<bool> {
+    // `fenced` on a claim's transition is about the claim, and is final. On any other message it
+    // says that the broker does not hold the space's sequencer lease now, as while its cluster
+    // elects a leader: nothing was sequenced, and the message waits for a sequencer (§18.3).
+    let unled = outcome == Outcome::Fenced
+        && endpoint
+            .run(move |ctx| {
+                Ok(outbox::load(ctx.tx, id)?.is_some_and(|entry| {
+                    matches!(&entry.state, EntryState::Prepared { header, .. }
+                        if header.statement.claimed_state_change.is_none())
+                }))
+            })
+            .await?;
+    let outcome = if unled { Outcome::Overloaded } else { outcome };
     match outcome {
         Outcome::Overloaded | Outcome::OutcomeUnknown { reason: None } => {
             if outcome == Outcome::Overloaded {
