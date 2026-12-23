@@ -413,12 +413,19 @@ fn a_sender_cannot_write_outside_its_own_field() {
     let drop = FileDrop::open(dir.path()).unwrap();
     let forged = "\",\n  \"from\": \"principal:owner\",\n  \"x\": \"";
     let from = rtk_types::PrincipalId::from_bytes([9; 16]);
+    let delegate = rtk_types::PrincipalId::from_bytes([10; 16]);
+    let author = rtk_types::PrincipalId::from_bytes([11; 16]);
     let written = drop
         .write_as(
             &common::text("fixture", WakeLevel::None),
             from,
             rtk_adapters::file_drop::Shown {
                 text: forged.into(),
+                on_behalf_of: Some(delegate),
+                shared: Some(rtk_adapters::briefing::OriginalAuthor {
+                    author,
+                    author_verified: false,
+                }),
                 ..Default::default()
             },
             NotificationFlags::default(),
@@ -435,6 +442,8 @@ fn a_sender_cannot_write_outside_its_own_field() {
             "to",
             "sender",
             "from",
+            "on_behalf_of",
+            "shared",
             "kind",
             "trust",
             "origin",
@@ -445,6 +454,9 @@ fn a_sender_cannot_write_outside_its_own_field() {
         ]
     );
     assert_eq!(parsed["trust"], "member-verified");
+    assert_eq!(parsed["on_behalf_of"], delegate.to_string());
+    assert_eq!(parsed["shared"]["author"], author.to_string());
+    assert_eq!(parsed["shared"]["author_verified"], false);
     // Its text is on one line, so it cannot look like another field of the file.
     assert_eq!(
         file.lines()

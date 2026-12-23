@@ -266,6 +266,10 @@ pub struct BriefingMessage {
     pub kind: Kind,
     /// How far its origin is established.
     pub trust: Trust,
+    /// The sender's delegate that wrote it (§12.5). The sender vouches for the name.
+    pub on_behalf_of: Option<PrincipalId>,
+    /// The original author, where the sender shared somebody else's message (§7.3).
+    pub shared: Option<OriginalAuthor>,
     /// Whether the host of its space can read it (§3.5).
     pub host_readable: bool,
     /// Whether it carries a wake this briefing answers.
@@ -276,6 +280,16 @@ pub struct BriefingMessage {
     pub origin: Option<Theirs>,
     /// Its content.
     pub body: Body,
+}
+
+/// Who wrote a message that a member shared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OriginalAuthor {
+    /// The author.
+    pub author: PrincipalId,
+    /// Whether the author's own signature was checked. Otherwise the member who shared it names
+    /// the author.
+    pub author_verified: bool,
 }
 
 /// The content of a message, as far as a briefing has it.
@@ -296,6 +310,15 @@ impl BriefingMessage {
             .fact(&self.kind)
             .say(" from ")
             .fact(&self.sender);
+        if let Some(delegate) = &self.on_behalf_of {
+            own = own.say(", written by its delegate ").fact(delegate);
+        }
+        if let Some(shared) = &self.shared {
+            own = own.say(", who shares a message of ").fact(&shared.author);
+            if !shared.author_verified {
+                own = own.say(" by its own account; the author's signature was not checked");
+            }
+        }
         if self.trust != Trust::MemberVerified {
             own = own.say(", ").fact(&self.trust);
         }

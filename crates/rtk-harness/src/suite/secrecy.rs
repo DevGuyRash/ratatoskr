@@ -70,6 +70,8 @@ pub(super) fn projections(
             sender: p(1),
             kind: rtk_types::Kind::Text,
             trust: Trust::MemberVerified,
+            on_behalf_of: None,
+            shared: None,
             host_readable: false,
             wake: true,
             flags: Default::default(),

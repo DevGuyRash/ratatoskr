@@ -5,12 +5,13 @@ use crate::endpoint::EndpointRuntime;
 use crate::ops::DispatchContext;
 use crate::{Error, Result};
 use rtk_adapters::briefing::{
-    Body, Briefing, BriefingMessage, Item, Occasion, Own, Rendered, SecretHandleInfo, Trust,
+    Body, Briefing, BriefingMessage, Item, Occasion, OriginalAuthor, Own, Rendered,
+    SecretHandleInfo, Trust,
 };
 use rtk_api::dto::TrustFloorView;
 use rtk_policy::Constraint;
 use rtk_sdk::{InboxEntry, WokenMessage};
-use rtk_types::{HasOutcome, Outcome, SpaceId};
+use rtk_types::{HasOutcome, Outcome, PrincipalId, SpaceId};
 use rtk_wake::NotificationFlags;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -55,6 +56,8 @@ pub(crate) async fn assemble(
                     trust: wake.trust.into(),
                     origin: None,
                     host_readable: None,
+                    on_behalf_of: None,
+                    shared: None,
                 };
                 (known, Body::Unreadable)
             }
@@ -283,6 +286,10 @@ pub(super) struct Content {
     /// Where content from outside the space came from.
     pub origin: Option<String>,
     pub host_readable: Option<bool>,
+    /// The sender's delegate that wrote it.
+    pub on_behalf_of: Option<PrincipalId>,
+    /// Who wrote what the sender only shared.
+    pub shared: Option<OriginalAuthor>,
 }
 
 impl Content {
@@ -292,6 +299,8 @@ impl Content {
             sender: entry.sender,
             kind: entry.kind.clone(),
             trust: self.trust,
+            on_behalf_of: self.on_behalf_of,
+            shared: self.shared,
             host_readable: self.host_readable == Some(true),
             wake,
             flags: NotificationFlags {
@@ -368,6 +377,11 @@ pub(super) async fn content(
         },
         origin: view.provenance,
         host_readable: view.host_readable,
+        on_behalf_of: view.on_behalf_of,
+        shared: view.shared.map(|shared| OriginalAuthor {
+            author: shared.author,
+            author_verified: shared.author_verified,
+        }),
     }))
 }
 

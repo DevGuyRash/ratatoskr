@@ -150,6 +150,8 @@ async fn pass(agent: &Agent, directory: &Path, activates: bool) -> Result<Writte
         };
         let shown = Shown {
             text: content.text,
+            on_behalf_of: content.on_behalf_of,
+            shared: content.shared,
             origin: content.origin,
             host_readable: content.host_readable,
         };

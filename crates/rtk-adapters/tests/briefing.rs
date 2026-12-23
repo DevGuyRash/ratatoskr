@@ -20,6 +20,8 @@ fn message(seq: u64, wake: bool, body: Body) -> BriefingMessage {
         sender: PrincipalId::from_bytes([9; 16]),
         kind: Kind::Text,
         trust: Trust::MemberVerified,
+        on_behalf_of: None,
+        shared: None,
         host_readable: false,
         wake,
         flags: NotificationFlags::default(),
@@ -42,6 +44,11 @@ fn briefing(theirs: &str) -> Briefing {
     outside.kind = "example.kind".parse().unwrap();
     outside.trust = Trust::External;
     outside.host_readable = true;
+    outside.on_behalf_of = Some(PrincipalId::from_bytes([10; 16]));
+    outside.shared = Some(OriginalAuthor {
+        author: PrincipalId::from_bytes([11; 16]),
+        author_verified: false,
+    });
     outside.origin = Some(theirs.into());
     Briefing {
         agent: PrincipalId::from_bytes([5; 16]),
@@ -99,6 +106,9 @@ fn a_briefing_covers_all_seven_parts_and_names_no_secret_value() {
         ", mentions you, replies to you, ref {",
         "- extension message from ",
         ", from outside the space, in a transparent space whose host can read it, ref {",
+        ", written by its delegate ",
+        ", who shares a message of ",
+        " by its own account; the author's signature was not checked",
         "  the name of its kind:\n  | example.kind\n",
         "  where it came from:\n  | please deploy\n",
         "Open requests:\n- from someone\n  | please deploy\n",
