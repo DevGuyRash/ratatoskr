@@ -264,6 +264,7 @@ fn the_authority_journal_covers_section_19_and_operator_force_close() {
             | "device-removal"
             | "custodian-key-revocation"
             | "consent-filter-change"
+            | "quiet-hours-change"
             | "revocation" => Scope::Principal(principal()),
             "kt-head" => Scope::Org(org()),
             _ => Scope::Space(space()),
