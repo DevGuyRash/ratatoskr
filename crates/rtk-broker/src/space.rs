@@ -2817,7 +2817,8 @@ where
 
     /// Whether something sequenced since `basis`, or the time, may have taken the right the commit of
     /// `committer` rests on. What changes authority is sealed; its header says that it is a control
-    /// (§6.2, `op_class`), and the committer knows its own. One that is far behind reads first.
+    /// (§6.2, `op_class`), which counts from a member that may change it. The committer knows its own.
+    /// One that is far behind reads first.
     async fn overtaken(
         &self,
         committer: DeviceId,
@@ -2841,7 +2842,13 @@ where
         for item in primary.read_space_from(self.space, from, page).await? {
             if let LogRecord::Message(message) = LogRecord::decode(&item.ciphertext)? {
                 let header = &message.header.statement;
-                if header.op_class == OpClass::Control && header.sender_device != committer {
+                let device = header.sender_device;
+                if header.op_class == OpClass::Control
+                    && device != committer
+                    && self.roster.members.get(&device).is_some_and(|sender| {
+                        crate::policy::changes_authority(&self.policy.rights_of(sender.principal))
+                    })
+                {
                     return Ok(true);
                 }
             }
