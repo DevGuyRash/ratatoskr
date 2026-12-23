@@ -266,7 +266,8 @@ fn write_once(path: &FsPath, contents: &[u8]) -> Result<()> {
     file.sync_all()?;
     Ok(())
 }
-/// The local names of the agents of the installation in `state`.
+/// The local names of the agents of the installation in `state`, by the principal each one's own
+/// identity names: a folder's name says nothing of who lives in it.
 pub(crate) fn agent_names(
     state: &FsPath,
 ) -> std::collections::BTreeMap<rtk_types::PrincipalId, String> {
@@ -276,14 +277,10 @@ pub(crate) fn agent_names(
     agents
         .flatten()
         .filter_map(|entry| {
-            let directory = entry.file_name().into_string().ok()?;
-            let id = if cfg!(windows) {
-                directory.replacen('-', ":", 1)
-            } else {
-                directory
-            };
             let name = agent_name(&entry.path()).filter(|name| !name.is_empty())?;
-            Some((id.parse().ok()?, name))
+            let public = std::fs::read(entry.path().join("endpoint-bootstrap.rce")).ok()?;
+            let public: crate::endpoint::PublicBootstrap = rtk_codec::from_slice(&public).ok()?;
+            Some((public.identity.credential.statement.principal_id, name))
         })
         .collect()
 }
