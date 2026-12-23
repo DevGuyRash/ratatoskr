@@ -1450,6 +1450,12 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
             recovery_key_file,
             passphrase_file,
         } => {
+            // `create` writes into a new directory, so that directory names its file too.
+            let backup = if backup.is_dir() {
+                backup.join("000001.rtk")
+            } else {
+                backup
+            };
             let backup = stage(crate::transfer::Source::File(backup));
             let (key, upload) = match (recovery_key_file, passphrase_file) {
                 (Some(path), None) => {
