@@ -3828,6 +3828,103 @@ async fn a_device_rotates_its_key_through_its_spaces_and_kt() {
     f.close().await;
 }
 
+/// §4.5, §12.2 with §7.7: whoever signed a space's policy, its authority snapshots and its roles may
+/// have rotated its device key since. The signatures stay what they were, and the signer's history
+/// certifies both keys, so a device admitted afterwards takes the documents and is confirmed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newcomer_is_admitted_after_the_policys_author_rotated_its_key() {
+    let f = Fixture::new().await;
+    let alice = f.members[0].endpoint();
+    let (principal, device) = (f.members[0].principal(), f.members[0].device());
+    let bob = &f.members[1];
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let old = alice.device_key();
+    let base = alice.space_info(f.space).await.unwrap().policy_generation;
+    let client = f.members[0].sequencer().await.unwrap();
+    let (changed, generation) = alice
+        .change_space_policy(
+            f.space,
+            base,
+            rtk_sdk::space_management::PolicyChange {
+                kt_max_staleness: Some(DurationMs::from_mins(50)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    client.wait_accepted(changed, WAIT).await.unwrap();
+    let mut rights = alice
+        .authority_view(f.space, bob.principal())
+        .await
+        .unwrap()
+        .rights;
+    rights.insert(rtk_policy::Right::new("call:join").unwrap());
+    let snapshot = alice
+        .publish_authority(
+            f.space,
+            bob.principal(),
+            rtk_sdk::AuthorityRules {
+                rights: Some(rights.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    client.wait_accepted(snapshot, WAIT).await.unwrap();
+
+    let proposal = proposed(
+        a.call::<ops::DeviceRotate>(&DeviceRequest { device }).await,
+        Outcome::CeremonyRequired,
+    );
+    reported(
+        a.call::<ops::Confirm>(&ConfirmRequest {
+            secret_grants: vec![],
+            confirmation: Some(confirmation(&a, alice, &f.devices[0], proposal).await),
+            proposal,
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    assert_ne!(alice.device_key(), old);
+    until(async || {
+        bob.endpoint()
+            .device_rotations(principal)
+            .await
+            .unwrap()
+            .len()
+            == 1
+    })
+    .await;
+
+    let carol = &f.members[2];
+    carol
+        .endpoint()
+        .record_principal(alice.identity_facts(principal).await.unwrap())
+        .await
+        .unwrap();
+    admit(&f.members[0], carol, f.space, carol.principal()).await;
+    let held = carol.endpoint().managed_policy(f.space).await.unwrap();
+    assert_eq!(held.kt_max_staleness, DurationMs::from_mins(50));
+    assert!(held.generation > generation);
+    assert_eq!(
+        carol
+            .endpoint()
+            .authority_view(f.space, bob.principal())
+            .await
+            .unwrap()
+            .rights,
+        rights
+    );
+    until(async || {
+        carol.endpoint().state_confirmation(f.space).await.unwrap()
+            == rtk_sdk::StateConfirmation::Confirmed
+    })
+    .await;
+    a.close().await;
+    drop(client);
+    f.close().await;
+}
+
 /// §4.5 with §4.1: a device another device of its principal admitted rotates its key. The device
 /// holds no identity-authority key: the principal's identity authority (the first device's
 /// daemon here) reads the rotation from the principal's journal and publishes the certificate

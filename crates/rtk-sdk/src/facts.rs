@@ -792,15 +792,11 @@ pub(crate) fn committer_admission(
     if let Some(admission) = &admission {
         let facts = load(tx, admission.statement.committer_principal)?
             .ok_or_else(|| crate::store::corrupt("committer admission signer"))?;
-        let key = facts
-            .entry(committer)
-            .ok_or_else(|| crate::store::corrupt("committer admission device"))?
-            .certificate
-            .statement
-            .device_key;
-        admission
-            .verify(&key)
-            .map_err(|_| crate::store::corrupt("committer admission"))?;
+        // It was checked against the committer's key when it was recorded; the committer may have
+        // rotated its key before that (§4.5) or since.
+        if !facts.keys().any(|key| admission.verify(key).is_ok()) {
+            return Err(crate::store::corrupt("committer admission"));
+        }
     }
     Ok(admission)
 }
