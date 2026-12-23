@@ -42,6 +42,9 @@ const CONTROLLER_KEY: &str = "daemon-working-controller";
 const RECOVERY_CONTROLLER_KEY: &str = "daemon-recovery-controller";
 const ORG_FILE: &str = "daemon.org";
 
+/// The attached broker's `https` origin, its certificate and its addresses.
+type BrokerHttp = (String, Vec<u8>, Vec<IpAddr>);
+
 /// One persistent SDK endpoint owned by the `run` process.
 #[derive(Clone)]
 pub struct EndpointRuntime {
@@ -56,6 +59,8 @@ pub struct EndpointRuntime {
     trust: Option<TrustAnchors>,
     broker: Arc<Mutex<Option<BrokerSession>>>,
     monitor: Arc<Mutex<Option<crate::monitoring::Monitor>>>,
+    /// The source of [`kt_reader`](Self::kt_reader), and the broker parameters it was made for.
+    kt_reader: Arc<Mutex<Option<(BrokerHttp, rtk_sdk::KtSource)>>>,
     keystore: Option<Arc<FileKeyStore>>,
     /// The operator-provisioned WASM extensions of this endpoint, if any (PRD §16).
     extensions: Option<Arc<crate::extension::Extensions>>,
@@ -434,6 +439,7 @@ impl EndpointRuntime {
             provisioned_operations: BTreeSet::new(),
             policy_keys: Default::default(),
             monitor: Default::default(),
+            kt_reader: Default::default(),
             identity_authority: Default::default(),
         })
     }
@@ -498,11 +504,21 @@ impl EndpointRuntime {
         if let Some(source) = self.kt_source().await {
             return Ok(source);
         }
-        let (broker, ..) = self.broker_http_parameters().await?;
-        Ok(rtk_sdk::KtSource {
+        let parameters = self.broker_http_parameters().await?;
+        // It is asked for every few seconds, and a network brings a resolver and a TLS client.
+        let mut held = self.kt_reader.lock().await;
+        if let Some((made_for, source)) = &*held
+            && *made_for == parameters
+        {
+            return Ok(source.clone());
+        }
+        let broker = parameters.0.clone();
+        let source = rtk_sdk::KtSource {
             network: self.link_network(&broker).await?,
             broker,
-        })
+        };
+        *held = Some((parameters, source.clone()));
+        Ok(source)
     }
 
     pub(crate) fn provisioned_operations(&self) -> BTreeSet<String> {
@@ -690,7 +706,7 @@ impl EndpointRuntime {
     }
 
     /// HTTP origin and pinned trust from the attached broker's actual deployment.
-    pub(crate) async fn broker_http_parameters(&self) -> Result<(String, Vec<u8>, Vec<IpAddr>)> {
+    pub(crate) async fn broker_http_parameters(&self) -> Result<BrokerHttp> {
         let mut broker = self.broker.lock().await;
         let session = broker.as_mut().ok_or_else(|| {
             Error::refused(Outcome::TargetUnavailable, "sequencer is not running")
