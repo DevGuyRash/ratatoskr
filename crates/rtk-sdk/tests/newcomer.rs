@@ -2175,7 +2175,7 @@ async fn what_goes_ahead_leaves_every_text_with_its_own_header() {
     let mut private = Compose::new(t.space, thread, text("for Bob alone, and not for long"));
     private.audience = rtk_proto::Audience::Principals([t.bob.principal].into());
     let burn = rtk_proto::HeaderBurnClass {
-        triggers: rtk_proto::BurnClass::new([rtk_proto::BurnTrigger::AfterDuration {
+        triggers: rtk_types::BurnClass::new([rtk_types::BurnTrigger::AfterDuration {
             after: DurationMs::from_days(2),
         }]),
         hide_until_floor: false,
