@@ -71,8 +71,8 @@ impl TrustRoots {
 pub fn certificate_expiry(der: &[u8]) -> Result<rtk_types::Timestamp> {
     let malformed = || Error::new(ErrorKind::InvalidTlsConfiguration);
     let (_, certificate) = X509Certificate::from_der(der).map_err(|_| malformed())?;
-    let seconds = u64::try_from(certificate.validity().not_after.timestamp())
-        .map_err(|_| malformed())?;
+    let seconds =
+        u64::try_from(certificate.validity().not_after.timestamp()).map_err(|_| malformed())?;
     Ok(rtk_types::Timestamp::from_millis(
         seconds.saturating_mul(1000),
     ))

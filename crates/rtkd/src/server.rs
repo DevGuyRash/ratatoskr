@@ -43,7 +43,11 @@ pub enum Step {
         /// A witness: the record file its operator sent. Append `,address=IP` when its name does
         /// not resolve publicly, and `,authority=FILE` (PEM) when its certificate is not from a
         /// public authority. Repeat for each.
-        #[arg(long = "witness", required = true, value_name = "FILE[,address=IP][,authority=FILE]")]
+        #[arg(
+            long = "witness",
+            required = true,
+            value_name = "FILE[,address=IP][,authority=FILE]"
+        )]
         witnesses: Vec<String>,
     },
     /// Copy the server to a new directory, while it runs or not.
@@ -253,7 +257,11 @@ async fn check(dir: &Path) -> Result<()> {
         fingerprint(&connection)?
     );
     for finding in &findings {
-        println!("{} {}", if finding.good { "ok      " } else { "look at " }, finding.text);
+        println!(
+            "{} {}",
+            if finding.good { "ok      " } else { "look at " },
+            finding.text
+        );
     }
     println!("\nNothing was changed.");
     Ok(())

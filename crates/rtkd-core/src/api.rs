@@ -222,7 +222,8 @@ impl AgentDirectory {
                 return Err(Error::malformed("agent identity directory"));
             }
             let endpoint = Arc::new(
-                crate::endpoint::EndpointRuntime::open_agent(&entry.path(), &installation, None).await?,
+                crate::endpoint::EndpointRuntime::open_agent(&entry.path(), &installation, None)
+                    .await?,
             );
             let token = match endpoint
                 .endpoint()

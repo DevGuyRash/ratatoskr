@@ -584,7 +584,8 @@ fn entry() -> Result<()> {
                     let config = rtk_broker::BrokerConfig::load(&config).map_err(service_error)?;
                     let policy = rtkd_core::extension::load_broker_policy(&config.state.dir)?;
                     // A server directory put back from a copy says so until its broker served.
-                    let restored = restored || rtkd_core::server::Layout::restored(&config.state.dir)?;
+                    let restored =
+                        restored || rtkd_core::server::Layout::restored(&config.state.dir)?;
                     let broker = rtk_broker::launch_with_metadata(&config, restored, policy)
                         .await
                         .map_err(|error| {

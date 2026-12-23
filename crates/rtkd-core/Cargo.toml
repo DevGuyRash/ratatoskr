@@ -72,7 +72,7 @@ rtk-bridges = { workspace = true, optional = true }
 rtk-webhooks.workspace = true
 rtk-kt.workspace = true
 rtk-wasm.workspace = true
-axum.workspace = true
+axum = { workspace = true, features = ["http1", "tokio"] }
 hyper = { workspace = true, features = ["http1", "server", "client"] }
 hyper-util = { workspace = true, features = ["tokio", "service"] }
 http.workspace = true

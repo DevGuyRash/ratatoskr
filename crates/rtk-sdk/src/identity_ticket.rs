@@ -58,11 +58,17 @@ pub enum TicketPresented {
     Presentation(Box<TicketPresentation>),
 }
 
-/// A ticket as it is handed over out of band: its public part and its bearer token. Whoever holds
-/// it can redeem the ticket once. A native client opens it from the issuer's grant and, on the
-/// enrolling side, seals the token back to the issuer, so neither endpoint sees it in the clear.
+/// A ticket as it is handed over out of band: its public part, which the enrolling device
+/// presents, and its bearer token. Whoever holds it can redeem the ticket once.
 pub struct TicketHandoff {
-    ticket: EnrollmentTicket,
+    pub ticket: EnrollmentTicket,
+    pub bearer: TicketBearer,
+}
+
+/// The bearer token of a handed-over ticket. A native client opens it from the issuer's grant
+/// and, on the enrolling side, seals it back to the issuer, so neither endpoint ever sees it in
+/// the clear.
+pub struct TicketBearer {
     claim_key: X25519Public,
     token: Zeroizing<Vec<u8>>,
 }
@@ -78,8 +84,10 @@ impl TicketHandoff {
         )?;
         Ok(Self {
             ticket: grant.ticket,
-            claim_key: grant.claim_key,
-            token: Zeroizing::new(token.to_vec()),
+            bearer: TicketBearer {
+                claim_key: grant.claim_key,
+                token: Zeroizing::new(token.to_vec()),
+            },
         })
     }
 
@@ -96,27 +104,23 @@ impl TicketHandoff {
         let (ticket, claim_key) = rtk_codec::from_slice(&hex(public)?)?;
         Ok(Self {
             ticket,
-            claim_key,
-            token,
+            bearer: TicketBearer { claim_key, token },
         })
     }
 
     /// The text [`Self::parse`] reads.
     pub fn to_text(&self) -> Result<Zeroizing<String>> {
-        let hex = |bytes: &[u8]| Zeroizing::new(data_encoding::HEXLOWER.encode(bytes));
-        let public = rtk_codec::to_vec(&(&self.ticket, self.claim_key))?;
+        let public = rtk_codec::to_vec(&(&self.ticket, self.bearer.claim_key))?;
+        let token = Zeroizing::new(data_encoding::HEXLOWER.encode(&self.bearer.token));
         Ok(Zeroizing::new(format!(
             "{}#{}",
-            hex(&public).as_str(),
-            hex(&self.token).as_str()
+            data_encoding::HEXLOWER.encode(&public),
+            token.as_str()
         )))
     }
+}
 
-    /// The public part, which the enrolling device presents.
-    pub fn ticket(&self) -> &EnrollmentTicket {
-        &self.ticket
-    }
-
+impl TicketBearer {
     /// What to carry back to the issuer for `presentation`.
     pub fn claim(&self, presentation: TicketPresentation) -> Result<TicketClaim> {
         Ok(TicketClaim {

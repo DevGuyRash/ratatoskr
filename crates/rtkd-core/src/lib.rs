@@ -19,9 +19,9 @@ pub mod bridge_worker;
 pub mod ceremony;
 pub mod config;
 #[cfg(any(unix, windows))]
-pub mod consent;
-#[cfg(any(unix, windows))]
 pub mod connection;
+#[cfg(any(unix, windows))]
+pub mod consent;
 #[cfg(any(unix, windows))]
 pub mod custody;
 #[cfg(target_os = "linux")]
@@ -31,10 +31,10 @@ pub mod endpoint;
 mod error;
 #[cfg(any(unix, windows))]
 pub mod extension;
-pub mod forms;
-pub mod frontend;
 #[cfg(any(unix, windows))]
 pub mod first_device;
+pub mod forms;
+pub mod frontend;
 #[cfg(any(unix, windows))]
 pub mod identity;
 #[cfg(any(unix, windows))]

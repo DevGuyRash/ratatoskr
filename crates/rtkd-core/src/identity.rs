@@ -20,7 +20,7 @@ use rtk_sdk::{
     BrokerClient, ControllerWrite, Endpoint, IdentityOutcome, LinkProposal, TicketHandoff,
     TicketPresented,
 };
-use rtk_types::{Outcome, ProposalId};
+use rtk_types::{HasOutcome as _, Outcome, ProposalId};
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
@@ -675,11 +675,9 @@ pub(crate) async fn ask_authority(runtime: &EndpointRuntime, step: &EnrollLink) 
         )
     };
     let provision = runtime.enrollment()?;
-    let destination = rtk_net::Destination::parse(&format!(
-        "{}/v1/enrollment/request",
-        provision.origin()
-    ))
-    .map_err(domain)?;
+    let destination =
+        rtk_net::Destination::parse(&format!("{}/v1/enrollment/request", provision.origin()))
+            .map_err(domain)?;
     let network = crate::endpoint::pinned_network(
         &destination,
         provision.ca.clone(),
@@ -776,15 +774,10 @@ async fn answer_enrollment(
         _ => Err(Error::malformed("relayed enrollment request")),
     };
     answer
-        .or_else(|error| {
-            reported(
-                OperationId::Enroll,
-                error.outcome(),
-                None,
-                error.context(),
-            )
-        })
+        .or_else(|error| reported(OperationId::Enroll, error.outcome(), None, error.context()))
         .unwrap_or(Value::Null)
+}
+
 /// The kind of principal a ticket creates and who holds its device keys.
 fn ticket_principal(
     principal: TicketPrincipal,

@@ -77,7 +77,11 @@ pub struct Finding {
 }
 
 fn day(at: Timestamp) -> String {
-    at.rfc3339().chars().take(10).collect()
+    i64::try_from(at.as_millis() / 1000)
+        .ok()
+        .and_then(|seconds| time::OffsetDateTime::from_unix_timestamp(seconds).ok())
+        .map(|at| at.date().to_string())
+        .unwrap_or_default()
 }
 
 /// What is right and wrong with the server, ending with whether its broker answers as members
@@ -99,7 +103,8 @@ pub async fn check(layout: &Layout) -> Result<(Connection, Vec<Finding>)> {
         if same {
             "The connection file names this broker's keys.".into()
         } else {
-            "The connection file names other keys than this broker has: nobody can join with it.".into()
+            "The connection file names other keys than this broker has: nobody can join with it."
+                .into()
         },
     );
     let now = rtk_env::SystemClock.now();
@@ -173,11 +178,9 @@ pub async fn check(layout: &Layout) -> Result<(Connection, Vec<Finding>)> {
 
 /// Read the log's head the way a member's machine does: its address, its certificate, its key.
 async fn reach(connection: &Connection) -> Result<()> {
-    let destination = rtk_net::Destination::parse(&format!(
-        "{}/v1/kt/checkpoint",
-        connection.broker.origin()
-    ))
-    .map_err(domain)?;
+    let destination =
+        rtk_net::Destination::parse(&format!("{}/v1/kt/checkpoint", connection.broker.origin()))
+            .map_err(domain)?;
     let network = crate::endpoint::pinned_network(
         &destination,
         connection.broker.ca.clone(),
@@ -231,11 +234,7 @@ pub struct Witness {
 /// Have `witnesses` co-sign this server's log and journals, `required` of them at least. Takes
 /// effect for the broker at its next start, and for members once they connect with the new
 /// connection file, whose fingerprint is another one.
-pub fn set_witnesses(
-    layout: &Layout,
-    witnesses: Vec<Witness>,
-    required: u8,
-) -> Result<Connection> {
+pub fn set_witnesses(layout: &Layout, witnesses: Vec<Witness>, required: u8) -> Result<Connection> {
     let mut connection = layout.read_connection()?;
     let configuration = layout.broker_configuration();
     let config = rtk_broker::BrokerConfig::load(&configuration).map_err(domain)?;
@@ -306,7 +305,13 @@ pub fn set_witnesses(
         )
     };
     let config = rtk_broker::BrokerConfig::parse(&text).map_err(domain)?;
-    let file = config.state_path(config.journal.witnessing.as_deref().unwrap_or(Path::new("")));
+    let file = config.state_path(
+        config
+            .journal
+            .witnessing
+            .as_deref()
+            .unwrap_or(Path::new("")),
+    );
     if file != layout.broker().join("witnessing.rce") {
         return Err(Error::refused(
             Outcome::PolicyDenied,
@@ -342,7 +347,11 @@ pub fn back_up(layout: &Layout, target: &Path, last: bool) -> Result<()> {
     if partial.try_exists()? {
         std::fs::remove_dir_all(&partial)?;
     }
-    copy(&layout.root, &partial, if last { None } else { Some(WITNESSED) })?;
+    copy(
+        &layout.root,
+        &partial,
+        if last { None } else { Some(WITNESSED) },
+    )?;
     if last {
         std::fs::write(partial.join("final"), b"")?;
         std::fs::write(layout.root.join(MOVED), b"")?;
@@ -410,9 +419,7 @@ fn copy_database(from: &Path, to: &Path) -> Result<()> {
         .busy_timeout(std::time::Duration::from_secs(30))
         .map_err(failed)?;
     // An empty target file is allowed, and keeps the permissions it was made with.
-    database
-        .execute("VACUUM INTO ?1", [path])
-        .map_err(failed)?;
+    database.execute("VACUUM INTO ?1", [path]).map_err(failed)?;
     std::fs::File::open(to)?.sync_all()?;
     Ok(())
 }
@@ -479,13 +486,13 @@ pub fn restore(backup: &Path, layout: &Layout, witnessed: Option<&Path>) -> Resu
 /// Read a witness's record as `rtkd witness-configure` prints it.
 pub fn read_witness(path: &Path, addresses: Vec<IpAddr>, ca: Option<&PathBuf>) -> Result<Witness> {
     let text = std::fs::read_to_string(path)?;
-    let record: WitnessRecord = serde_json::from_str(&text)
-        .map_err(|_| Error::malformed("witness record: use the file its operator sent, unchanged"))?;
+    let record: WitnessRecord = serde_json::from_str(&text).map_err(|_| {
+        Error::malformed("witness record: use the file its operator sent, unchanged")
+    })?;
     record.verify_declaration().map_err(domain)?;
     let ca = match ca {
-        Some(path) => {
-            rtk_sdk::provision::certificate_from_pem(&std::fs::read_to_string(path)?).map_err(domain)?
-        }
+        Some(path) => rtk_sdk::provision::certificate_from_pem(&std::fs::read_to_string(path)?)
+            .map_err(domain)?,
         None => Vec::new(),
     };
     Ok(Witness {
