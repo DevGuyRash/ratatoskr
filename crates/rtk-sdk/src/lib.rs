@@ -109,9 +109,9 @@ mod burn;
 mod capability;
 pub use bridge_approval::{
     ATTACHMENT as BRIDGE_ATTACHMENT_CONTROL, ApprovalAsk, BridgeAnnouncement, BridgeApproved,
-    BridgeAttachment, BridgeDeclaration, EgressWebhook, MIRROR_APPROVAL, OP as BRIDGE_ATTACH_OP,
-    RELAY_LABEL, StandingApproval, UNPROTECTED_FIELDS, attachment_of, platform_display,
-    platform_effect,
+    BridgeAttachment, BridgeDeclaration, EgressWebhook, HeldAttachment, MIRROR_APPROVAL,
+    OP as BRIDGE_ATTACH_OP, RELAY_LABEL, StandingApproval, UNPROTECTED_FIELDS, attachment_of,
+    platform_display, platform_effect,
 };
 pub use bridge_support::{BridgeCandidate, BridgeMessage, ControlRecord, MessageFacts};
 mod burn_sync;

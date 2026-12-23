@@ -2,8 +2,8 @@
 //! §6.14, §4.10).
 //!
 //! The members of a space hold state that is a function of its sequenced log: the policy bundle
-//! with its authority snapshots, named roles, grants and revocations, the andons in force, and in
-//! a space with calls the call and the speaking policy. A device admitted later cannot read that
+//! with its authority snapshots, named roles, grants and revocations, the andons in force, the
+//! attached bridges, and in a space with calls the call and the speaking policy. A device admitted later cannot read that
 //! log, so its committer hands it the state with the Welcome. This module owns that handoff and
 //! the rule that keeps one member's word from standing for the group's. The design, and every
 //! adversary and absence case walked through it, is in `docs/notes/newcomer-state.md`.
@@ -121,10 +121,19 @@ struct State {
     #[serde(with = "serde_bytes")]
     calls: Option<Vec<u8>>,
     admissions: BTreeMap<DeviceId, Admission>,
+    /// The bridges attached to the space, and those whose attachment ended before its expiry.
+    bridges: BTreeMap<rtk_types::RegistrationId, crate::bridge_approval::HeldAttachment>,
 }
 impl State {
     fn digest(&self) -> Result<[u8; 32]> {
-        Ok(rtk_proto::tagged_digest("ratatoskr.sdk.space-state", self)?)
+        // An attachment that ended is handed on, so that nothing revives it, and is not compared: a
+        // member that missed its beginning and knows its end holds what the others hold.
+        let mut compared = self.clone();
+        compared.bridges.retain(|_, held| held.ended.is_none());
+        Ok(rtk_proto::tagged_digest(
+            "ratatoskr.sdk.space-state",
+            &compared,
+        )?)
     }
 }
 
@@ -349,6 +358,7 @@ fn capture(ctx: &Ctx<'_>, space: SpaceId) -> Result<State> {
         #[cfg(not(feature = "calls"))]
         calls: None,
         admissions: admissions(ctx.tx, space)?,
+        bridges: crate::bridge_approval::held(ctx.tx, space)?,
         statement: record.policy_statement,
         policy: record.policy,
     })
@@ -468,6 +478,7 @@ pub(crate) fn epoch_started(
     put_admissions(ctx, space, &open)?;
     crate::governance::follow_roster(ctx, space, &mut record.policy, &group.members, removes, at)?;
     space::store(ctx.tx, &record)?;
+    crate::bridge_approval::follow(ctx, space, &group.members, (seq, at))?;
     crate::space_management::drop_abandoned(ctx, space, &group.members)?;
     crate::space_management::drop_left(ctx.tx, space, &group.members)?;
     let digest = capture(ctx, space)?.digest()?;
@@ -604,6 +615,7 @@ pub(crate) fn accept(
     crate::space_management::check_leaving(&state.leaving, &group.members)?;
     check_documents(ctx, space, &state)?;
     crate::reporting::verify_held(space, &state.policy, &group.members)?;
+    crate::bridge_approval::check_held(&state.policy, &state.bridges, &group.members, commit)?;
 
     // Whatever this device kept from an earlier stay in the space is not the space's state now.
     crate::andon::replace(ctx.tx, space, &state.andons)?;
@@ -614,6 +626,7 @@ pub(crate) fn accept(
         }
     }
     crate::space_management::replace_leaving(ctx.tx, space, &state.leaving)?;
+    crate::bridge_approval::replace(ctx.tx, space, commit, &state.bridges)?;
     let revoked = state.policy.all_revoked();
     crate::governance::remember_revoked(ctx, revoked.map(|(id, until)| (id.clone(), *until)))?;
     let mut record = space::load(ctx.tx, space)?;

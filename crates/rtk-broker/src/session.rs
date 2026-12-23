@@ -2600,14 +2600,25 @@ where
             else {
                 return Err(BrokerError::not_found());
             };
+            // An attachment does not outlive its registrant's standing, and a revocation is here
+            // before the Remove that tells the space.
+            let device = rtk_proto::RevocationTarget::Device {
+                principal: registrant,
+                device: input.device,
+            };
+            let removed = authority
+                .registration_removed(input.space, input.registration)
+                .await?
+                .is_some()
+                || authority
+                    .revoked(rtk_proto::RevocationTarget::Principal(registrant))
+                    .await?
+                || authority.revoked(device).await?;
             Ok(vec![Frame::wrap(
                 0,
                 &wire::BridgeStatus {
                     registrant,
-                    removed: authority
-                        .registration_removed(input.space, input.registration)
-                        .await?
-                        .is_some(),
+                    removed,
                 },
             )?])
         }

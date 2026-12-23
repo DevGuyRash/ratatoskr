@@ -530,33 +530,6 @@ pub(crate) fn apply_sequenced(
                     bytes,
                 )?;
             }
-            crate::bridge_approval::ATTACHMENT => {
-                if let Ok(announcement) = rtk_codec::from_slice(bytes) {
-                    crate::bridge_approval::record_announcement(
-                        ctx,
-                        record,
-                        sender,
-                        at,
-                        announcement,
-                    )?;
-                }
-            }
-            crate::bridge_approval::REPEATED => {
-                if let Ok((announcement, first)) =
-                    rtk_codec::from_slice::<(_, rtk_types::Timestamp)>(bytes)
-                {
-                    crate::bridge_approval::record_announcement(
-                        ctx,
-                        record,
-                        sender,
-                        first.min(at),
-                        announcement,
-                    )?;
-                }
-            }
-            crate::bridge_approval::DETACHED => {
-                crate::bridge_approval::record_detached(ctx, record, sender, at, bytes)?;
-            }
             crate::external::INGEST_DECLARED => {
                 crate::external::record_ingest(ctx, record, sender, bytes)?;
             }

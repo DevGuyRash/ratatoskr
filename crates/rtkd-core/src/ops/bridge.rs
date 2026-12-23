@@ -89,17 +89,52 @@ pub(crate) mod enabled {
     const POLL: Duration = Duration::from_millis(250);
 
     /// An attachment this endpoint made, as the daemon keeps it between calls.
-    #[derive(Clone, Serialize, Deserialize)]
+    #[derive(Clone, PartialEq, Serialize, Deserialize)]
     pub(crate) struct Record {
         pub(crate) owner: PrincipalId,
         pub(crate) view: BridgeView,
         pub(crate) removed: bool,
         /// The bridge's offer was admitted and its Welcome left for it.
         pub(crate) admitted: bool,
-        /// The attachment's announcement was sealed into the space.
+        /// The attachment's announcement was sequenced, and with it judged by every member.
         pub(crate) announced: bool,
-        /// The devices that were members when it was last said.
-        pub(crate) told: std::collections::BTreeSet<rtk_types::DeviceId>,
+        /// The announcement, and the message that ends the attachment, as last queued.
+        pub(crate) announcing: Option<rtk_sdk::OutboxId>,
+        pub(crate) ending: Option<rtk_sdk::OutboxId>,
+    }
+
+    /// Whether the message `id` is still on its way to the space.
+    pub(crate) async fn on_its_way(
+        endpoint: &rtk_sdk::Endpoint,
+        id: Option<rtk_sdk::OutboxId>,
+    ) -> rtk_sdk::Result<bool> {
+        let Some(id) = id else { return Ok(false) };
+        Ok(matches!(
+            endpoint.outbox_status(id).await?,
+            rtk_sdk::OutboxStatus::Queued | rtk_sdk::OutboxStatus::Held(_)
+        ))
+    }
+    /// Whether the space's members hold the attachment of `record` as standing.
+    pub(crate) async fn stands(
+        endpoint: &rtk_sdk::Endpoint,
+        record: &Record,
+    ) -> rtk_sdk::Result<bool> {
+        let held = endpoint.bridge_attachments(record.view.space).await?;
+        let id = record.view.registration;
+        Ok(held.iter().any(|row| row.attachment.registration == id))
+    }
+    /// End the attachment of `record`, which the journal has removed, in its space, unless it does
+    /// not stand there or the message that ends it is on its way. Returns whether it was queued.
+    pub(crate) async fn end_in_space(
+        endpoint: &rtk_sdk::Endpoint,
+        record: &mut Record,
+    ) -> rtk_sdk::Result<bool> {
+        if !stands(endpoint, record).await? || on_its_way(endpoint, record.ending).await? {
+            return Ok(false);
+        }
+        let (space, id) = (record.view.space, record.view.registration);
+        record.ending = Some(endpoint.announce_detached(space, id).await?);
+        Ok(true)
     }
 
     pub(crate) async fn records(context: &DispatchContext) -> Result<Vec<Record>> {
@@ -163,33 +198,15 @@ pub(crate) mod enabled {
         serde_json::from_value(Value::String(platform.into()))
             .map_err(|_| Error::malformed("bridge platform"))
     }
-    fn party(value: &Option<rtk_types::OperatingParty>) -> String {
-        value.as_ref().map(ToString::to_string).unwrap_or_default()
-    }
-    pub(crate) fn view(attachment: &rtk_bridges::registration::Attachment) -> Result<BridgeView> {
-        let declaration = &attachment.declaration;
-        let rtk_labels::inventory::DestinationKind::Bridge {
-            platform: name,
-            mode,
-        } = &declaration.destination.kind
-        else {
-            return Err(Error::malformed("bridge destination"));
-        };
-        let (operator, infrastructure) = match &declaration.destination.placement {
-            rtk_labels::inventory::Placement::Service {
-                operator,
-                infrastructure,
-            } => (party(operator), party(infrastructure)),
-            rtk_labels::inventory::Placement::EndpointLocal => Default::default(),
-        };
+    fn view(space: SpaceId, attachment: rtk_sdk::BridgeAttachment) -> Result<BridgeView> {
         Ok(BridgeView {
-            registration: declaration.registration,
-            space: declaration.space,
+            registration: attachment.registration,
+            space,
             principal: attachment.bridge,
-            platform: platform(name)?,
-            mode: *mode,
-            operator,
-            infrastructure,
+            platform: platform(&attachment.platform)?,
+            mode: attachment.mode,
+            operator: attachment.operator,
+            infrastructure: attachment.infrastructure,
         })
     }
     /// The consent candidate a visible attachment is to the authors of its space.
@@ -225,13 +242,11 @@ pub(crate) mod enabled {
             {
                 continue;
             }
-            for (attachment, live) in principal::attachments(endpoint, &client, space)
+            for attachment in principal::attachments(endpoint, &client, space)
                 .await
                 .map_err(domain)?
             {
-                if live {
-                    views.push(view(&attachment)?);
-                }
+                views.push(view(space, attachment)?);
             }
         }
         Ok(views)
@@ -552,7 +567,8 @@ pub(crate) mod enabled {
             removed: false,
             admitted: false,
             announced: false,
-            told: Default::default(),
+            announcing: None,
+            ending: None,
         });
         save(context, &records).await?;
         context
@@ -583,6 +599,23 @@ pub(crate) mod enabled {
             .map_err(domain)?;
         record.removed = true;
         save(context, &records).await?;
+        // The bridge is still a member: the space is told that it speaks for the platform no more.
+        // Should this fail or the daemon stop here, the worker says it.
+        if let Some(record) = records
+            .iter_mut()
+            .find(|record| record.view.registration == id)
+        {
+            match end_in_space(runtime.endpoint(), record).await {
+                Ok(true) => {
+                    client.flush();
+                    save(context, &records).await?;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "the end of a bridge attachment is not said yet");
+                }
+            }
+        }
         context
             .changes
             .send_modify(|value| *value = value.wrapping_add(1));

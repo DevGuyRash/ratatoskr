@@ -4,7 +4,7 @@ Owner: `crates/rtk-sdk/src/newcomer.rs`. Requirements: PRD §7.7 (verification s
 
 ## The problem
 
-The members of a space hold state that is a function of its sequenced log: the policy bundle with its authority snapshots, named roles, grants, revocations and issuer keys; policy changes waiting for their group commit; the andons in force; and, in a space that requires `call.sframe`, the call and the speaking policy. A device admitted later cannot read that log. It must be told the state, and whoever tells it can lie.
+The members of a space hold state that is a function of its sequenced log: the policy bundle with its authority snapshots, named roles, grants, revocations and issuer keys; policy changes waiting for their group commit; the andons in force; the bridges attached to it; and, in a space that requires `call.sframe`, the call and the speaking policy. A device admitted later cannot read that log. It must be told the state, and whoever tells it can lie.
 
 Three requirements pull against each other: the newcomer ends with the members' state although its committer is honest, slow or gone; it is never refused its work for good while it waits; and no single member can make it hold something else. With history `none` nobody can prove the past to it. Two things can be had: it can compare the word of one holder with that of another, and it can always say how sure it is.
 
@@ -73,6 +73,16 @@ Missing a control costs nobody else anything, because any member can send one th
 A member that stopped with `missing-control` does not come back by itself: an anchor shows it that it is behind, and not what it lacks. One that was away for longer than the retention ceiling while a role changed ends there, because the content is gone for good (§8.1). It could ask to be readmitted as a restored device does (§4.6), which hands it the whole state with a fresh Welcome and gives it no new right. That is safe, because this stop is a doubt about itself and no evidence against anybody, and the state it gets is `unchecked` like a newcomer's until a second holder agrees. Not built; it needs a member that did not stop, a limit on how often a device asks, and has to leave alone a space that is contradicted for any other reason (`docs/FOLLOWUPS.md`).
 
 A committer that misses controls hands their positions over with the state, so a newcomer misses them too and holds no difference against it. The price is that a liar can name controls it did not miss, or hide behind ones that everybody misses: its newcomer then stays `unchecked` or stops, and nothing names the liar. That is no more than any member can do with a false anchor, and nobody honest is blamed.
+
+## Attached bridges
+
+Whether a bridge is attached decides who may post a space's words elsewhere, and whose account of what somebody outside said is believed. Every member has to know the same, those who join later too, so an attachment is an entry of the state (`rtk-sdk/src/bridge_approval.rs`): what was approved, the device that declared it, and the positions where it began and ended.
+
+- **It is judged once, where its announcement was sequenced.** The space's approvals travel in it. Each counts if a device in the group signed it with the key in its leaf and its principal is a named approver there. That an approver leaves or the threshold rises afterwards changes nothing. Whose device a human confirmed on is no part of it: members know different devices of a principal. The attacher judges that before it attaches, and the bridge before it carries anything.
+- **It ends in the sequence.** The attacher, or whoever else may attach or administer, says so in a control, which goes out even while a growth of the membership waits to be confirmed. It also ends at the commit after which the attacher, the attaching device or the bridge is not in the group, and at the control after which the attacher does not hold `bridge:attach`. A device readmitted in one commit ends nothing.
+- **An ended entry stays until its expiry**, so a second copy of the announcement does not revive it. It is handed to a newcomer and left out of the digest: a member that missed the announcement and read the end has nothing wrong. Then it leaves the state at the next commit or change of rights, and each member keeps it by itself to read old messages.
+- **A message is the bridge's if the entry stood at its position**, whenever it is read.
+- **The bridge asks more than the state before each post:** whether its attacher or the attaching device is revoked, and whether the authority journal has removed the attachment. Those come before the space hears of them.
 
 ## Limits on resources
 
