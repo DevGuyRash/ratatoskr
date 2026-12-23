@@ -573,7 +573,7 @@ async fn auto_admit(
                 Outcome::PolicyDenied,
                 None,
                 Some(&format!(
-                    "PRD §13.2: with this admission rule the space is {label}. {meaning} To choose it, repeat the change with \"label\": \"{label}\"."
+                    "PRD §13.2: with this admission rule the space is {label}. {meaning} A member that is removed can come straight back while the rule covers it. To choose it, repeat the change with \"label\": \"{label}\"."
                 )),
             );
         }

@@ -94,11 +94,13 @@ rtk join approve --args "{\"request\":\"$request\",\"approve\":true}"
 
 ### Admission by rule
 
-A space can name one member that holds `admit` as its admission agent. Its daemon admits the principals of the orgs you list, or anyone when you list none. The rule decides the space's label, so the first call only says what the label would be; repeat it with that `label` to choose the rule. Whoever comes in under an open rule keeps its mark after the rule is gone. A `rule` of `null` ends it.
+A space can name one member that holds `admit` as its admission agent. Its daemon admits the principals of the orgs you list, or anyone when you list none. The rule decides the space's label, so the first call only says what the label would be; repeat it with that `label` to choose the rule. Whoever comes in under an open rule keeps its mark after the rule is gone. A member you remove can come straight back while the rule covers it: end the rule first, or take its org out of it. A `rule` of `null` ends it.
 
 ```sh
 rtk space auto-admit --args "{\"space\":\"$space\",\"if_generation\":$generation,\"rule\":{\"agent\":\"$agent\",\"orgs\":[]}}"
 ```
+
+`rtk join list` keeps showing what you approved, with `approved` set, until somebody came in by it. Until then `rtk join approve` with `"approve":false` takes the approval back. What the space demands when the requester comes back decides: an approval lapses with the rule it rested on, and when the space becomes host-confidential.
 
 ## Reputation
 
