@@ -104,6 +104,12 @@ pub(crate) fn active_notices(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Notice
         if crate::dispatch::retention_gate(ctx, notice.message)?.is_err() {
             continue;
         }
+        // Only a read takes a counted view (§8.4).
+        if receive::message(ctx.tx, space, notice.message.seq)?
+            .is_some_and(|held| crate::dispatch::views_limited(&held))
+        {
+            continue;
+        }
         let Some(text) = ctx.tx.get_secret(kind::NOTICE, &key)? else {
             continue;
         };
@@ -314,6 +320,48 @@ fn register_key(space: SpaceId, name: &str) -> Vec<u8> {
     key
 }
 
+/// The register's current value under the retention decision in force now: a write whose
+/// trigger elapsed burns here, and the register falls back to the write before it.
+pub(crate) fn current_register(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    register: &str,
+) -> Result<std::result::Result<Option<RegisterValue>, Outcome>> {
+    let key = register_key(space, register);
+    loop {
+        let log = register_log(ctx.tx, &key)?;
+        let Some(current) = register_state(&log, register).current().cloned() else {
+            return Ok(Ok(None));
+        };
+        let decision = match receive::message(ctx.tx, space, current.seq)? {
+            Some(held) => crate::dispatch::retention_gate(ctx, held.reference())?,
+            None => Ok(()),
+        };
+        match decision {
+            Ok(()) => {
+                return Ok(Ok(Some(RegisterValue {
+                    seq: current.seq,
+                    value: current.value,
+                })));
+            }
+            Err(Outcome::TargetBurned) => continue,
+            Err(outcome) => return Ok(Err(outcome)),
+        }
+    }
+}
+
+/// The names of the registers ever written in `space`.
+pub(crate) fn register_names(
+    tx: &Tx<'_>,
+    space: SpaceId,
+) -> Result<std::collections::BTreeSet<String>> {
+    Ok(tx
+        .scan::<String>(kind::REGISTER_INDEX, space.as_bytes())?
+        .into_iter()
+        .map(|(_, name)| name)
+        .collect())
+}
+
 /// A register write's message burned: the write is marked burned and its value cleared, so the
 /// register falls back to its previous valid write, or unset (§6.13).
 pub(crate) fn burn_register_write(tx: &Tx<'_>, space: SpaceId, name: &str, seq: Seq) -> Result<()> {
@@ -379,6 +427,9 @@ pub(crate) fn apply_sequenced(
     let at = annotation.statement.delivered_at;
     crate::mention::track(ctx.tx, record.space, header.statement.thread, sender)?;
     crate::derivation::record(ctx, message, sender, body)?;
+    if own && !history_only {
+        crate::derivation::tell_members(ctx, message, body)?;
+    }
     crate::attachment::record(ctx.tx, message, body)?;
     if !header.statement.burn_class.is_per_principal() {
         crate::search::index(ctx.tx, message, body)?;
@@ -393,8 +444,9 @@ pub(crate) fn apply_sequenced(
         Payload::Introduction(bytes) if !own && !history_only => {
             crate::introduction::hold(ctx, record, message, sender, bytes)?;
         }
-        Payload::Secret(secret) if !own && !history_only => {
-            crate::secret_consent::hold(ctx, message, secret)?;
+        // Also one read as history: it can be the newer generation that ends an older one here.
+        Payload::Secret(_) if !own => {
+            crate::secret_consent::hold(ctx, message)?;
         }
         Payload::Control(ControlPayload::Domain { name, body: bytes }) => match name.as_str() {
             crate::secret_consent::OFFER if !own && !history_only => {
@@ -468,7 +520,7 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(void(error)?));
                 }
             }
-            "link-created" if !history_only => {
+            crate::egress::LINK_CREATED if !history_only => {
                 crate::egress::record_link_declaration(
                     ctx,
                     record.space,
@@ -510,6 +562,13 @@ pub(crate) fn apply_sequenced(
             crate::links::REVOKED_CONTROL => {
                 if let Err(error) =
                     crate::links::receive_revocation(ctx, record.space, sender, bytes)
+                {
+                    return Ok(Some(void(error)?));
+                }
+            }
+            crate::derivation::PROVENANCE_CONTROL => {
+                if let Err(error) =
+                    crate::derivation::receive_provenance(ctx, message, sender, bytes)
                 {
                     return Ok(Some(void(error)?));
                 }
@@ -579,7 +638,7 @@ pub(crate) fn apply_sequenced(
                 let device = header.statement.sender_device;
                 crate::space_archive::receive_page(ctx, record, (device, sender), bytes)?;
             }
-            "rtk-sdk.disclosure" => {
+            crate::effect::DISCLOSURE_CONTROL => {
                 crate::effect::receive_disclosure(ctx, record.space, sender, bytes)?;
             }
             crate::verification::CONTROL if !history_only => {
@@ -641,13 +700,22 @@ pub(crate) fn apply_sequenced(
                     tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored an org-root statement");
                 }
             }
-            // A withdrawal's authority is its release signature and it only ever refuses more,
-            // so one read from history applies as a live one does (§23.4).
+            crate::join_flow::DECISION_CONTROL if !history_only => {
+                let device = header.statement.sender_device;
+                if device != ctx.inner.device
+                    && let Err(error) =
+                        crate::join_flow::apply_decision(ctx, record.space, (sender, device), bytes)
+                {
+                    return Ok(Some(void(error)?));
+                }
+            }
             crate::availability::CONTROL => {
                 if let Err(error) = crate::availability::receive(ctx, record.space, bytes) {
                     return Ok(Some(void(error)?));
                 }
             }
+            // A withdrawal's authority is its release signature and it only ever refuses more,
+            // so one read from history applies as a live one does (§23.4).
             crate::withdrawal::CONTROL => {
                 if let Err(error) = crate::withdrawal::receive(ctx, bytes) {
                     return Ok(Some(void(error)?));
@@ -934,6 +1002,8 @@ pub(crate) fn apply_sequenced(
                     {
                         pinned.cancelled = true;
                         ctx.tx.put(kind::NOTICE, &key, &pinned)?;
+                        ctx.tx
+                            .put(kind::TOOK_EFFECT, &seq_key(record.space, message.seq), &())?;
                         // Cancellation is encoded by an empty payload, independent of clock skew.
                         if !notice.text.is_empty()
                             && record.policy.holds_at(sender, "notice:post", at)
@@ -989,6 +1059,7 @@ pub(crate) fn apply_sequenced(
         }
         _ => {}
     }
+    crate::request_close::record(ctx.tx, annotation, header)?;
     Ok(None)
 }
 
@@ -1131,6 +1202,40 @@ fn derived_depth(
     })
 }
 
+/// When something made now from the message `held` ends at the latest, and how long it is kept at
+/// least: as the message itself, by the clock that began when that was sequenced (§8.8).
+pub(crate) fn limits_of(
+    ctx: &Ctx<'_>,
+    space: &SpaceRecord,
+    held: &receive::MessageRecord,
+) -> Result<(rtk_proto::HeaderBurnClass, rtk_types::RetentionClass)> {
+    let header = &held.header.statement;
+    let sequenced_at = held.annotation.statement.delivered_at;
+    // This device's clock may run behind the sequencer's.
+    let now = ctx.now.max(sequenced_at);
+    let retention = crate::space_management::message_envelope(ctx.tx, space, header)?.retention;
+    let (triggers, retention) = rtk_retention::derivatives::inherit(
+        &[rtk_retention::derivatives::SourceClass {
+            source: held.reference(),
+            sequenced_at,
+            burn: header.burn_class.clone(),
+            retention,
+        }],
+        now,
+    )?;
+    let mut triggers = triggers.triggers().to_vec();
+    if let Some(ceiling) = retention.ceiling() {
+        triggers.push(rtk_types::BurnTrigger::AtTime {
+            at: now.checked_add(ceiling).ok_or(Outcome::Malformed)?,
+        });
+    }
+    let burn = rtk_proto::HeaderBurnClass {
+        triggers: rtk_types::BurnClass::new(triggers),
+        hide_until_floor: false,
+    };
+    Ok((burn, retention))
+}
+
 /// Prepare a managed quote through the same checks for every composition surface
 /// (PRD §6.7, §8.8). Absolute deadlines prevent an outbox wait from renewing its source.
 pub(crate) fn prepare_quote(ctx: &mut Ctx<'_>, compose: &mut Compose) -> Result<()> {
@@ -1160,28 +1265,7 @@ pub(crate) fn prepare_quote(ctx: &mut Ctx<'_>, compose: &mut Compose) -> Result<
     }
     crate::derivation::quote_consent(ctx, target, held.sender, &body)?;
     let policy = space::load(ctx.tx, compose.space)?;
-    let source_retention =
-        crate::space_management::message_envelope(ctx.tx, &policy, &held.header.statement)?
-            .retention;
-    let (triggers, retention) = rtk_retention::derivatives::inherit(
-        &[rtk_retention::derivatives::SourceClass {
-            source: target,
-            sequenced_at: held.annotation.statement.delivered_at,
-            burn: held.header.statement.burn_class,
-            retention: source_retention,
-        }],
-        ctx.now,
-    )?;
-    let mut triggers = triggers.triggers().to_vec();
-    if let Some(ceiling) = retention.ceiling() {
-        triggers.push(rtk_types::BurnTrigger::AtTime {
-            at: ctx.now.checked_add(ceiling).ok_or(Outcome::Malformed)?,
-        });
-    }
-    let inherited = rtk_proto::HeaderBurnClass {
-        triggers: rtk_types::BurnClass::new(triggers),
-        hide_until_floor: false,
-    };
+    let (inherited, retention) = limits_of(ctx, &policy, &held)?;
     let requested = compose.burn.as_ref().unwrap_or(&policy.policy.default_burn);
     compose.burn = Some(rtk_retention::policy::tighten(requested, &inherited));
     compose.retention = Some(rtk_retention::policy::tighten_retention(
@@ -1195,6 +1279,13 @@ pub(crate) fn prepare_quote(ctx: &mut Ctx<'_>, compose: &mut Compose) -> Result<
 /// its target is a message of the same space that this endpoint holds, its depth is one more
 /// than the chain it answers, and an automatic reply stops where rule 6 stops it.
 pub(crate) fn prepare_reply(ctx: &mut Ctx<'_>, compose: &Compose) -> Result<u32> {
+    if let Payload::Text(TextPayload {
+        supersedes: Some(original),
+        ..
+    }) = &compose.payload
+    {
+        return prepare_edit(ctx, *original);
+    }
     let Some(target) = compose.reply_to else {
         return if compose.automatic.is_some() {
             Err(Outcome::Malformed.into())
@@ -1211,16 +1302,7 @@ pub(crate) fn prepare_reply(ctx: &mut Ctx<'_>, compose: &Compose) -> Result<u32>
     if held.status == MessageStatus::Burned {
         return Err(Outcome::TargetBurned.into());
     }
-    let chain = match receive::message_body(ctx.tx, target.space, target.seq)? {
-        Some(plaintext) => {
-            let body = crate::store::stored_body(&plaintext)?;
-            derived_depth(ctx.tx, body.reply_depth, body.reply_to)?
-        }
-        None => rtk_wake::ReplyDepth {
-            depth: 0,
-            verified: false,
-        },
-    };
+    let chain = chain_of(ctx.tx, target)?;
     let automatic = match compose.automatic {
         Some(stated) => stated,
         None => replies_automatically(ctx, held.sender)?,
@@ -1231,12 +1313,87 @@ pub(crate) fn prepare_reply(ctx: &mut Ctx<'_>, compose: &Compose) -> Result<u32>
     Ok(chain.depth.saturating_add(1))
 }
 
+/// How deep in its chain a held message stands, whose text may be gone.
+fn chain_of(tx: &Tx<'_>, message: MessageRef) -> Result<rtk_wake::ReplyDepth> {
+    match receive::message_body(tx, message.space, message.seq)? {
+        Some(plaintext) => {
+            let body = crate::store::stored_body(&plaintext)?;
+            derived_depth(tx, body.reply_depth, body.reply_to)
+        }
+        None => Ok(rtk_wake::ReplyDepth {
+            depth: 0,
+            verified: false,
+        }),
+    }
+}
+
+/// The message at `seq` and the edits that replaced it, oldest first.
+fn versions(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<Vec<receive::MessageRecord>> {
+    /// More edits in a row than this are not followed.
+    const MOST: usize = 64;
+    let mut versions = Vec::new();
+    let mut next = Some(seq);
+    while let Some(seq) = next.filter(|_| versions.len() < MOST) {
+        let Some(held) = receive::message(tx, space, seq)? else {
+            break;
+        };
+        // A later message replaces an earlier one, so this ends.
+        next = held.superseded_by.filter(|later| *later > seq);
+        versions.push(held);
+    }
+    Ok(versions)
+}
+
+/// The depth an edit claims (§6.7 rule 6). It stands where the message it replaces does, unless
+/// another member has answered that message since, or edited what it answers: the edit then
+/// answers them, and two agents that edit what they said in turn stop like two that reply.
+fn prepare_edit(ctx: &mut Ctx<'_>, original: MessageRef) -> Result<u32> {
+    let body = receive::message_body(ctx.tx, original.space, original.seq)?
+        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    let answers = crate::store::stored_body(&body)?.reply_to;
+    let mine = versions(ctx.tx, original.space, original.seq)?;
+    let mut depth = 0;
+    let mut heard: Vec<_> = answers.into_iter().collect();
+    for version in &mine {
+        let message = version.reference();
+        depth = depth.max(chain_of(ctx.tx, message)?.depth);
+        let key = seq_key(message.space, message.seq);
+        heard.extend(ctx.tx.get::<MessageRef>(kind::ANSWERED, &key)?);
+    }
+    let last = mine
+        .last()
+        .map_or(original.seq, |held| held.reference().seq);
+    let mut newest: Option<receive::MessageRecord> = None;
+    for message in heard {
+        if let Some(held) = versions(ctx.tx, message.space, message.seq)?.pop()
+            && held.reference().seq > last
+            && newest
+                .as_ref()
+                .is_none_or(|newest| newest.reference().seq < held.reference().seq)
+        {
+            newest = Some(held);
+        }
+    }
+    if let Some(held) = newest
+        && replies_automatically(ctx, held.sender)?
+    {
+        let chain = chain_of(ctx.tx, held.reference())?;
+        automatic_reply(ctx, &held, chain)?;
+        depth = depth.max(chain.depth.saturating_add(1));
+    }
+    Ok(depth)
+}
+
 /// What a reply is when its sender does not say. An agent answers on its own, so its reply is
 /// automatic unless it answers a human: two agents that answer each other then stop, whatever
 /// started them, and a person can talk with an agent for as long as they like.
 fn replies_automatically(ctx: &mut Ctx<'_>, author: PrincipalId) -> Result<bool> {
-    use rtk_proto::PrincipalKind::{Agent, Human};
-    let agent = ctx.delegate.is_some() || ctx.identity()?.credential.statement.kind == Agent;
+    use rtk_proto::PrincipalKind::{Agent, ExtensionHost, Human};
+    let agent = ctx.delegate.is_some()
+        || matches!(
+            ctx.identity()?.credential.statement.kind,
+            Agent | ExtensionHost
+        );
     Ok(agent
         && crate::facts::load(ctx.tx, author)?
             .is_none_or(|facts| facts.credential.statement.kind != Human))
@@ -1436,7 +1593,7 @@ impl Endpoint {
             if let Err(outcome) = crate::dispatch::retention_gate(ctx, target)? {
                 return Ok(Err(outcome));
             }
-            let compose = Compose::new(
+            let mut compose = Compose::new(
                 target.space,
                 thread,
                 Payload::Text(TextPayload {
@@ -1444,6 +1601,18 @@ impl Endpoint {
                     supersedes: Some(target),
                 }),
             );
+            // An edit changes what the message says. When it burns, who gets it and what may be
+            // made of it stay what its author chose.
+            let record = space::load(ctx.tx, target.space)?;
+            let (mut burn, retention) = limits_of(ctx, &record, &held)?;
+            let header = &held.header.statement;
+            burn.hide_until_floor = header.burn_class.hide_until_floor;
+            compose.burn = Some(burn);
+            compose.retention = Some(retention);
+            compose.audience = header.audience.clone();
+            let body = receive::held_body(ctx.tx, &held)?;
+            compose.derivative_policy = body.derivative_policy;
+            compose.reply_to = body.reply_to;
             match submission {
                 Some((key, intent)) => {
                     outbox::submit_idempotent(ctx, target.space, key, intent, |ctx| {
@@ -1855,35 +2024,9 @@ impl Endpoint {
         space: SpaceId,
         register: String,
     ) -> Result<Option<RegisterValue>> {
-        self.run_changed(move |ctx| {
-            let key = register_key(space, &register);
-            // The current write's retention decision now: a write whose trigger elapsed burns
-            // here, and the register falls back to the write before it.
-            loop {
-                let log = register_log(ctx.tx, &key)?;
-                let Some(current) = register_state(&log, &register).current().cloned() else {
-                    return Ok(Ok(None));
-                };
-                let Some(held) = receive::message(ctx.tx, space, current.seq)? else {
-                    return Ok(Ok(Some(RegisterValue {
-                        seq: current.seq,
-                        value: current.value,
-                    })));
-                };
-                match crate::dispatch::retention_gate(ctx, held.reference())? {
-                    Ok(()) => {
-                        return Ok(Ok(Some(RegisterValue {
-                            seq: current.seq,
-                            value: current.value,
-                        })));
-                    }
-                    Err(Outcome::TargetBurned) => continue,
-                    Err(outcome) => return Ok(Err(outcome)),
-                }
-            }
-        })
-        .await?
-        .map_err(SdkError::Outcome)
+        self.run_changed(move |ctx| current_register(ctx, space, &register))
+            .await?
+            .map_err(SdkError::Outcome)
     }
 
     /// Read a register's sequenced write references without decrypting unrelated history.
@@ -2362,6 +2505,49 @@ impl Endpoint {
         .map_err(SdkError::Outcome)
     }
 
+    /// Burn this endpoint's own copy of a message because its user chose to (§8.2). Everybody else
+    /// keeps theirs. Inside the retention floor the copy has to stay
+    /// (`burn-conflicts-retention-floor`), or is only hidden until then when its sender chose
+    /// `hide-until-floor` (§8.3).
+    pub async fn burn_own_copy(&self, message: MessageRef) -> Result<()> {
+        self.run_changed(move |ctx| {
+            let held = receive::message(ctx.tx, message.space, message.seq)?
+                .filter(|held| held.reference() == message)
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            if !held.has_content() {
+                return Ok(());
+            }
+            let me = ctx.principal()?;
+            let record = space::load(ctx.tx, message.space)?;
+            let header = &held.header.statement;
+            let envelope = crate::space_management::message_envelope(ctx.tx, &record, header)?;
+            let key = seq_key(message.space, message.seq);
+            let sequenced_at = held.annotation.statement.delivered_at;
+            let mut copy = ctx.tx.get(kind::COPY, &key)?.unwrap_or_else(|| {
+                rtk_retention::copy::RecipientCopy::new(message, me, sequenced_at)
+            });
+            let decision = copy.evaluate(
+                &envelope,
+                &header.burn_class,
+                ctx.now,
+                rtk_retention::policy::TriggerFacts::own_copy(
+                    message,
+                    copy.principal(),
+                    ctx.now,
+                    envelope.generation,
+                ),
+            )?;
+            ctx.tx.put(kind::COPY, &key, &copy)?;
+            match decision.burn {
+                rtk_retention::policy::BurnDecision::Delete(_) => {
+                    receive::burn_copy(ctx, message.space, message.seq)
+                }
+                _ => Ok(()),
+            }
+        })
+        .await
+    }
+
     /// Burn this endpoint's own copy of a message (§8.2): its plaintext, flags and index
     /// entries go here and nowhere else.
     pub async fn burn_local(&self, message: MessageRef) -> Result<()> {
@@ -2719,8 +2905,14 @@ pub(crate) fn check_burn(ctx: &Ctx<'_>, message: MessageRef) -> Result<()> {
         .filter(|held| held.reference() == message)
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
     let me = ctx.principal()?;
-    if held.sender != me && !record.policy.holds_at(me, "burn", ctx.now) {
+    let header = &held.header.statement;
+    if held.sender != me && !crate::reporting::burns_as_reader(&record.policy, header, me, ctx.now)
+    {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
+    }
+    // The notice of a burn takes a position, too.
+    if crate::contradiction::lost(ctx.tx, message.space)? {
+        return Err(Outcome::BrokerRecordRegressed.into());
     }
     let mut envelope = record.policy.envelope()?;
     let current_floor = envelope.floor_at(held.annotation.statement.delivered_at)?;
@@ -2740,6 +2932,11 @@ pub(crate) struct NoticeRecord {
     scope: String,
     expiry: Timestamp,
     cancelled: bool,
+}
+
+/// Whether the alarm or the cancellation in this message was applied when it was sequenced.
+pub(crate) fn took_effect(tx: &Tx<'_>, message: MessageRef) -> Result<bool> {
+    tx.exists(kind::TOOK_EFFECT, &seq_key(message.space, message.seq))
 }
 
 /// Whether this message posted a notice its author had the right to post (§14.7).

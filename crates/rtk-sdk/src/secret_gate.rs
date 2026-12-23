@@ -48,26 +48,26 @@ struct RevocationIntent {
 }
 
 impl crate::BrokerClient {
-    /// Commit through the broker's existing owner-policy revocation service before marking
-    /// local state. The durable request ID and timestamp survive a lost reply; a refusal never
-    /// becomes a local-only revocation advertised as an authority-journal commit.
+    /// Have the authority journal of `space`, where this principal created the secret `handle`,
+    /// carry its end (§7.11 "Revoke", §3.9). Every device that holds it reads that in its feed and
+    /// counts it from the creator alone. No right is needed: whoever created a secret takes it
+    /// back, also after losing `secret:create`. Until the broker acknowledged it, each call asks
+    /// anew, since the broker refuses a request that is no longer fresh; asking twice is harmless.
     pub async fn revoke_secret(
         &self,
         space: SpaceId,
         handle: rtk_types::SecretHandleId,
     ) -> Result<u64> {
-        self.endpoint
-            .secret_gate_state(space, "secret:create".into())
-            .await?
-            .require()?;
+        const INTENT: &str = "native-secret-revoke-intent";
         let key = [space.as_bytes().as_slice(), handle.as_bytes().as_slice()].concat();
-        let storage_key = key.clone();
+        let stored = key.clone();
         let mut intent = self
             .endpoint
             .run(move |ctx| {
                 if let Some(intent) = ctx
                     .tx
-                    .get::<RevocationIntent>("native-secret-revoke-intent", &storage_key)?
+                    .get::<RevocationIntent>(INTENT, &stored)?
+                    .filter(|intent| intent.position.is_some())
                 {
                     return Ok(intent);
                 }
@@ -80,8 +80,7 @@ impl crate::BrokerClient {
                     },
                     position: None,
                 };
-                ctx.tx
-                    .put("native-secret-revoke-intent", &storage_key, &intent)?;
+                ctx.tx.put(INTENT, &stored, &intent)?;
                 Ok(intent)
             })
             .await?;
@@ -97,19 +96,95 @@ impl crate::BrokerClient {
         intent.position = Some(ack.position);
         self.endpoint
             .run(move |ctx| {
-                ctx.tx.put("native-secret-revoke-intent", &key, &intent)?;
+                ctx.tx.put(INTENT, &key, &intent)?;
+                let me = ctx.principal()?;
                 ctx.tx
-                    .put("native-secret-revoked", handle.as_bytes(), &true)
+                    .put(REVOKED, &revocation_key(space, handle, me), &true)
             })
             .await?;
         Ok(ack.position)
     }
 }
 
-fn revoked(tx: &crate::store::Tx<'_>, handle: rtk_types::SecretHandleId) -> Result<bool> {
-    Ok(tx
-        .get::<bool>("native-secret-revoked", handle.as_bytes())?
-        .unwrap_or(false))
+/// Revocations of secrets the feeds of this device's spaces carried, by who asked for each.
+const REVOKED: &str = "secret-revoked-by";
+fn revocation_key(
+    space: SpaceId,
+    handle: rtk_types::SecretHandleId,
+    issuer: PrincipalId,
+) -> Vec<u8> {
+    [
+        space.as_bytes().as_slice(),
+        handle.as_bytes(),
+        issuer.as_bytes(),
+    ]
+    .concat()
+}
+
+/// Whether a secret may be used here now, as far as its creator and its space say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SecretStanding {
+    Stands,
+    /// The space's feed is not being read now (contradicted, or waiting to be readmitted), so a
+    /// revocation could have been missed: the secret waits.
+    Unknown,
+    /// It is over: its creator revoked it or is no longer there to, or this device is not.
+    Ended,
+}
+
+/// The standing of the secret `handle` that `creator` made in `space` (§7.11, §3.9). A
+/// revocation is only the creator's to give: the broker journals whoever asked, and any other
+/// member's request ends nothing.
+fn standing(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    handle: rtk_types::SecretHandleId,
+    creator: PrincipalId,
+) -> Result<SecretStanding> {
+    let Some(record) = crate::space::find(ctx.tx, space)?.filter(|record| {
+        !matches!(
+            record.state,
+            crate::space::SpaceState::Removed | crate::space::SpaceState::Leaving
+        )
+    }) else {
+        return Ok(SecretStanding::Ended);
+    };
+    let revoked = ctx
+        .tx
+        .get::<bool>(REVOKED, &revocation_key(space, handle, creator))?
+        .unwrap_or(false);
+    if revoked {
+        return Ok(SecretStanding::Ended);
+    }
+    if !crate::rejoin::reads_feeds(ctx, &record)? {
+        return Ok(SecretStanding::Unknown);
+    }
+    // Nobody outside the space can have a revocation journaled in it: once its creator is gone,
+    // nothing could end the secret any more.
+    let roster = crate::space::roster(ctx, space)?;
+    Ok(if roster.is_empty() {
+        // The group could not be read; that says nothing of the creator.
+        SecretStanding::Unknown
+    } else if roster.iter().any(|member| member.principal == creator) {
+        SecretStanding::Stands
+    } else {
+        SecretStanding::Ended
+    })
+}
+
+/// Refuse unless the secret stands: `secret-use-denied` once it is over, `policy-input-stale`
+/// while that cannot be told.
+fn require_standing(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    handle: rtk_types::SecretHandleId,
+    creator: PrincipalId,
+) -> Result<()> {
+    match standing(ctx, space, handle, creator)? {
+        SecretStanding::Stands => Ok(()),
+        SecretStanding::Unknown => Err(Outcome::PolicyInputStale.into()),
+        SecretStanding::Ended => Err(Outcome::SecretUseDenied { reason: None }.into()),
+    }
 }
 
 /// The gate facts for `right` in `space`, read in the caller's transaction: the endpoint's
@@ -124,7 +199,9 @@ pub(crate) fn gate_state(
     let identity = ctx.identity()?;
     let principal = identity.certificate.statement.principal;
     let record = crate::space::load(ctx.tx, space)?;
-    let authority_allowed = record.policy.holds_at(principal, right, ctx.now);
+    // A closed space starts nothing, a use of its secrets included (§8.4).
+    let authority_allowed = record.state != crate::SpaceState::Closed
+        && record.policy.holds_at(principal, right, ctx.now);
     let andon_clear = !crate::andon::in_force(ctx.tx, space, principal)?.engaged();
     let authority_allowed = authority_allowed
         && crate::receive::verdict(crate::identity_journal::require_right(ctx, right))?.is_ok();
@@ -169,11 +246,10 @@ impl Endpoint {
         &self,
         space: SpaceId,
         handle: rtk_types::SecretHandleId,
+        creator: PrincipalId,
     ) -> Result<SecretGateState> {
         self.run(move |ctx| {
-            if revoked(ctx.tx, handle)? {
-                return Err(Outcome::SecretUseDenied { reason: None }.into());
-            }
+            require_standing(ctx, space, handle, creator)?;
             let state = gate_state(ctx, space, "secret:use")?;
             state.require()?;
             Ok(state)
@@ -291,9 +367,69 @@ impl Endpoint {
             .ok_or(SdkError::Outcome(Outcome::CeremonyRequired))?;
         Ok((key, controllers))
     }
-    /// Durable handle revocations observed in the authenticated native feed.
-    pub async fn secret_is_revoked(&self, handle: rtk_types::SecretHandleId) -> Result<bool> {
-        self.run(move |ctx| revoked(ctx.tx, handle)).await
+    /// How many secrets of `creator`'s went to somebody else in `space` and were not revoked, by the
+    /// messages this device holds: what ends for everybody when its creator is no longer there.
+    pub async fn shared_secrets(&self, space: SpaceId, creator: PrincipalId) -> Result<u32> {
+        self.run(move |ctx| {
+            let mut handles = std::collections::BTreeSet::new();
+            let messages: Vec<(Vec<u8>, crate::receive::MessageRecord)> =
+                ctx.tx.scan(crate::store::kind::MESSAGE, space.as_bytes())?;
+            for (_, held) in messages {
+                if held.sender != creator || !held.has_content() {
+                    continue;
+                }
+                let body = crate::receive::held_body(ctx.tx, &held)?;
+                let rtk_proto::Payload::Secret(secret) = body.payload else {
+                    continue;
+                };
+                let handle = secret.handle.id();
+                let mut to_others = false;
+                for envelope in &secret.envelopes {
+                    to_others |= crate::facts::principal_of(ctx.tx, envelope.device)?
+                        .is_some_and(|recipient| recipient != creator);
+                }
+                // A share this principal only relayed is its creator's.
+                if to_others
+                    && secret.handle.expiry() > ctx.now
+                    && crate::secret_consent::offered_by(ctx, space, handle)?
+                        .is_none_or(|known| known == creator)
+                {
+                    handles.insert(handle);
+                }
+            }
+            let mut shared = 0;
+            for handle in handles {
+                // Asked again while the departure is on its way, the answer is the same.
+                let revoked = ctx
+                    .tx
+                    .get::<bool>(REVOKED, &revocation_key(space, handle, creator))?
+                    .unwrap_or(false);
+                shared += u32::from(!revoked);
+            }
+            Ok(shared)
+        })
+        .await
+    }
+    /// Whether the secret `handle` that `creator` made in `space` still stands, by the feeds this
+    /// device applied.
+    pub async fn secret_standing(
+        &self,
+        space: SpaceId,
+        handle: rtk_types::SecretHandleId,
+        creator: PrincipalId,
+    ) -> Result<SecretStanding> {
+        self.run(move |ctx| standing(ctx, space, handle, creator))
+            .await
+    }
+    /// Refuse unless that secret stands (see [`SecretStanding`]).
+    pub async fn require_secret_standing(
+        &self,
+        space: SpaceId,
+        handle: rtk_types::SecretHandleId,
+        creator: PrincipalId,
+    ) -> Result<()> {
+        self.run(move |ctx| require_standing(ctx, space, handle, creator))
+            .await
     }
     /// The pinned key the space sequencer signs delivery annotations with: what a custodian
     /// verifies a sequenced budget's spend-register prefix under (§6.13, §7.11).
@@ -565,9 +701,15 @@ fn apply_feed_snapshot(
             rtk_codec::from_slice(&rtk_codec::to_vec(feeds)?)?;
         crate::facts::apply_scoped_feeds(ctx, feeds)?;
     }
-    for handle in &snapshot.revoked_secrets {
-        ctx.tx
-            .put("native-secret-revoked", handle.as_bytes(), &true)?;
+    for revoked in &snapshot.revoked_secrets {
+        if !query.spaces.contains(&revoked.space) {
+            return Err(Outcome::SignatureInvalid.into());
+        }
+        ctx.tx.put(
+            REVOKED,
+            &revocation_key(revoked.space, revoked.handle, revoked.issuer),
+            &true,
+        )?;
     }
     for burn in &snapshot.burns {
         if !query.spaces.contains(&burn.space) {

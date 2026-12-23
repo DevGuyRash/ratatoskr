@@ -101,11 +101,12 @@ impl BridgeAttachment {
             }
         };
         Ok(format!(
-            "Attach bridge {} to space {space} in {mode} mode. Platform: {platform}. Operator: {}. \
-             Infrastructure: {}. Effect stance: {}. {statement} This attaches the bridge; it does \
-             not opt any author in. Until the bridge's declaration is sequenced and acknowledged, \
-             nothing crosses it.\n",
+            "Attach bridge {} to space {space} in {mode} mode, for principal {}, whose attachment it \
+             is. Platform: {platform}. Operator: {}. Infrastructure: {}. Effect stance: {}. \
+             {statement} This attaches the bridge; it does not opt any author in. Until the \
+             bridge's declaration is sequenced and acknowledged, nothing crosses it.\n",
             self.bridge,
+            self.attacher,
             party(&self.operator),
             party(&self.infrastructure),
             self.stance,
@@ -281,6 +282,35 @@ impl Standing for BridgeAttachment {
     }
 }
 
+/// Whether `asked` is what its own arguments state, for a registration whose approval no request
+/// message stands behind: they name the request, the scope and who asks. `None` for any other
+/// operation.
+pub(crate) fn states_itself(
+    space: SpaceId,
+    requester: PrincipalId,
+    asked: &ApprovalRequestPayload,
+) -> Option<bool> {
+    let named = match asked.op.as_str() {
+        OP => named::<BridgeAttachment>(requester, asked),
+        EGRESS_OP => named::<EgressWebhook>(requester, asked),
+        _ => return None,
+    };
+    Some(
+        named
+            && asked.request_generation == ceremony::REQUEST_GENERATION
+            && render_standing(&asked.op, &asked.args, space, &asked.scope).is_ok(),
+    )
+}
+
+fn named<S: Standing + serde::de::DeserializeOwned>(
+    requester: PrincipalId,
+    asked: &ApprovalRequestPayload,
+) -> bool {
+    rtk_codec::from_slice::<S>(&asked.args).is_ok_and(|standing| {
+        standing.request_id() == asked.request_id && standing.excluded().contains(&requester)
+    })
+}
+
 /// A decision someone asked the space's approvers for, as one of them sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApprovalAsk {
@@ -411,6 +441,10 @@ fn read_ask(ctx: &crate::endpoint::Ctx<'_>, message: MessageRef) -> Result<Appro
     let held = crate::receive::message(ctx.tx, message.space, message.seq)?
         .filter(|held| held.reference() == message && held.has_content())
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    // Only a read takes a counted view (§8.4).
+    if crate::dispatch::views_limited(&held) {
+        return Err(Outcome::NotVisible.into());
+    }
     let plaintext = crate::receive::message_body(ctx.tx, message.space, message.seq)?
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
     let rtk_proto::Payload::ApprovalRequest(ask) =
@@ -562,8 +596,33 @@ impl Endpoint {
 
     /// What members have asked this space's approvers to decide and this one has not: bridge
     /// attachments, egress webhooks and every other operation that needs a human's approval
-    /// (§6.9). A member the space's policy does not name as an approver is asked nothing.
+    /// (§6.9). A member the space's policy does not name as an approver is asked nothing, and an
+    /// attachment its space was told of, or a request that closed or lapsed, asks for nothing.
     pub async fn approval_asks(&self, space: SpaceId) -> Result<Vec<ApprovalAsk>> {
+        let mut open = self.unanswered_asks(space).await?;
+        let mut after = rtk_types::Seq(0);
+        while open.iter().any(|ask| ask.request.op == OP) {
+            let page = self
+                .control_records(space, ATTACHMENT.into(), after, 64)
+                .await?;
+            let Some(last) = page.last() else { break };
+            after = last.message.seq;
+            for record in &page {
+                // Only the one who asked can say that it was made.
+                if let Ok(made) = rtk_codec::from_slice::<BridgeAnnouncement>(&record.body) {
+                    let request = RequestId::from_bytes(*made.declaration.registration.as_bytes());
+                    open.retain(|ask| {
+                        ask.request.op != OP
+                            || ask.requester != record.sender
+                            || ask.request.request != request
+                    });
+                }
+            }
+        }
+        Ok(open)
+    }
+
+    async fn unanswered_asks(&self, space: SpaceId) -> Result<Vec<ApprovalAsk>> {
         self.run_changed(move |ctx| {
             let record = space::load(ctx.tx, space)?;
             let me = ctx.principal()?;
@@ -580,7 +639,8 @@ impl Endpoint {
                 let askable = match request.op.as_str() {
                     OP => decidable::<BridgeAttachment>(&request, ask.requester, me, ctx.now),
                     EGRESS_OP => decidable::<EgressWebhook>(&request, ask.requester, me, ctx.now),
-                    _ => true,
+                    _ => crate::request::load(ctx.tx, space, request.request)?
+                        .is_none_or(|held| held.result.is_none() && ctx.now < held.deadline),
                 } && ask.requester != me
                     && request.request_generation == ceremony::REQUEST_GENERATION;
                 if !askable || approval::decided(ctx, &record, request.request, me)? {

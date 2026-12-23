@@ -105,14 +105,18 @@ pub async fn enroll(state: &Path, invitation: &str) -> Result<()> {
         }
     };
     let shown = endpoint.proposal(proposal).await.map_err(domain)?;
-    let code = data_encoding::HEXLOWER.encode(&shown.digest.0[..8]);
-    println!(
-        "{}\n\nDo this only on a computer of your own where no agent runs. To confirm, type: CONFIRM {code}",
-        shown.text
-    );
     let deadline = crate::secret_confirmation::decision_deadline(&runtime, &shown.proposal);
+    // The page shows the same code, so that the person sees it belongs to this decision.
+    let mut code = String::new();
     DeviceInput::stdin()
-        .confirmed_by_human(&code, deadline)
+        .confirmed_by_human(deadline, |fresh| {
+            println!(
+                "{}\n\nDo this only on a computer of your own where no agent runs. To confirm, type: CONFIRM {fresh}",
+                shown.text
+            );
+            fresh.clone_into(&mut code);
+            Ok(())
+        })
         .await?;
     let device = keys
         .signing_key(rtk_sdk::DEVICE_KEY)

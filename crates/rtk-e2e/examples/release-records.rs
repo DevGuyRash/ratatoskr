@@ -4,7 +4,7 @@
 //!
 //! One private directory, the desk, holds every key here: two signers who must both sign, the
 //! log and two witnesses. That fits a lab or an operator who ships to their own machines. A public
-//! release keeps those parties apart; its records have the same form.
+//! release keeps those parties apart with `rtkd release`; its records have the same form.
 //!
 //! `release-records trust DESK OUTPUT` writes `release-trust.rce`, which an installation pins with
 //! `--release-trust`. `release-records sign DESK VERSION RTKD PROOF OUTPUT [CELL-INIT]` writes
@@ -231,41 +231,6 @@ fn independence(name: &str) -> IndependenceStatement {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-/// The conformance statement a passing proof of exactly this build supports.
-fn proved(
-    build: [u8; 32],
-    proof: &str,
-    cell_init: Option<&Path>,
-) -> Result<BuildConformance, Failure> {
-    let bytes = std::fs::read(proof)?;
-    let proof: serde_json::Value = serde_json::from_slice(&bytes)?;
-    let construction = proof["construction"]
-        .as_str()
-        .ok_or("the proof names no construction")?;
-    if proof["passed"] != true || proof["build"] != hex(&build) {
-        return Err("the proof did not pass, or is of another build".into());
-    }
-    let cell_init = cell_init
-        .map(|path| Ok::<_, Failure>(rtk_crypto::sha256(&std::fs::read(path)?)))
-        .transpose()?;
-    if let Some(digest) = &cell_init
-        && proof["cell_init"] != hex(digest)
-    {
-        return Err("the proof ran no veiled use with this rtk-cell-init".into());
-    }
-    Ok(BuildConformance {
-        sha256: build,
-        constructions: [construction.to_owned()].into(),
-        cell_init,
-        proof: rtk_crypto::sha256(&bytes),
-        issued_at: rtk_env::SystemClock.now(),
-    })
-}
-
 fn put<T: serde::Serialize>(output: &str, name: &str, value: &T) -> Result<(), Failure> {
     std::fs::create_dir_all(output)?;
     std::fs::write(Path::new(output).join(name), rtk_codec::to_vec(value)?)?;
@@ -284,10 +249,11 @@ pub fn run(args: &[&str]) -> Result<String, Failure> {
             let bytes = std::fs::read(rtkd)?;
             let conformance = match *proof {
                 "-" => None,
-                proof => Some(proved(
-                    rtk_crypto::sha256(&bytes),
-                    proof,
+                proof => Some(rtkd_core::release_desk::proven_conformance(
+                    rtkd.as_ref(),
+                    proof.as_ref(),
                     cell_init.first().map(Path::new),
+                    rtk_env::SystemClock.now(),
                 )?),
             };
             put(

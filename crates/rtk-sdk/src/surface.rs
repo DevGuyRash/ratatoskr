@@ -132,6 +132,8 @@ impl Endpoint {
             supersedes: None,
             superseded_by: None,
             at: held.at,
+            shared: None,
+            burn_label: None,
             host_readable: held.host_readable,
         })
     }
@@ -179,6 +181,8 @@ impl Endpoint {
             supersedes: None,
             superseded_by: None,
             at: message.at,
+            shared: None,
+            burn_label: None,
             host_readable: None,
         })
     }
@@ -255,14 +259,29 @@ pub(crate) fn held_view(
         Payload::Report(bytes) => report(ctx, &bytes)?,
         payload if !established(ctx, held, &payload)? => Content::typed(MessageContent::Unverified),
         Payload::ApprovalRequest(asked) => {
-            let check = approval_check(ctx, message.space, &asked)?;
+            let check = approval_check(ctx, held, &asked)?;
             approval_request(&ctx.inner.registry, asked, check)
         }
         Payload::Notice(mut notice) => {
-            if !supersedes_notice(ctx, held, notice.supersedes)? {
+            if !crate::ops::took_effect(ctx.tx, message)? {
                 notice.supersedes = None;
             }
+            // Who may cancel a notice may still not post one in its place.
+            if !crate::ops::notice_posted(ctx.tx, message)? {
+                notice.text.clear();
+            }
             content(&ctx.inner.registry, Some(header), Payload::Notice(notice))?
+        }
+        // A copy that everyone can read does not say what it was made from (§6.2). Its members were
+        // told.
+        Payload::External(external) if external.source == rtk_delivery::UNNAMED_SOURCE => {
+            let mut copy = derived(&external.content);
+            let told = receive::verdict(crate::derivation::held_manifest(ctx, message))?;
+            if let (Some(MessageContent::Derived { sources }), Ok(told)) = (&mut copy.content, told)
+            {
+                *sources = told.statement.selection.sources;
+            }
+            copy
         }
         // A derived message says itself what it was made from.
         Payload::External(external) if !external.source.starts_with(DERIVED) => {
@@ -297,6 +316,13 @@ pub(crate) fn held_view(
         attachments: attachments(view.attachments),
         supersedes,
         superseded_by,
+        shared: view.shared.map(|shared| dto::SharedFrom {
+            original: shared.original,
+            author: shared.author,
+            sent_at: shared.sent_at,
+            author_verified: shared.author_verified,
+        }),
+        burn_label: view.burn_label,
         ..withheld(ctx, held, state, view.lineage.trust_floor.into())?
     })
 }
@@ -361,6 +387,8 @@ fn withheld(
         supersedes: None,
         superseded_by: None,
         at: held.annotation.statement.delivered_at,
+        shared: None,
+        burn_label: None,
         host_readable: Some(crate::transparent::travels(&space, &header.kind)?),
     })
 }
@@ -406,12 +434,6 @@ fn edited(ctx: &Ctx<'_>, held: &MessageRecord, payload: &Payload) -> Result<Opti
 fn established(ctx: &Ctx<'_>, held: &MessageRecord, payload: &Payload) -> Result<bool> {
     let header = &held.header.statement;
     let space = header.space;
-    let at = held.annotation.statement.delivered_at;
-    let holds = |right: &str| -> Result<bool> {
-        Ok(crate::space::load(ctx.tx, space)?
-            .policy
-            .holds_at(held.sender, right, at))
-    };
     match payload {
         Payload::Approval(approval) => {
             if approval.statement.space_id != space
@@ -426,53 +448,46 @@ fn established(ctx: &Ctx<'_>, held: &MessageRecord, payload: &Payload) -> Result
             ))?;
             Ok(signer.is_ok_and(|key| approval.verify(&key).is_ok()))
         }
-        Payload::Notice(notice) => Ok(crate::ops::notice_posted(ctx.tx, held.reference())?
-            || (notice.text.is_empty() && supersedes_notice(ctx, held, notice.supersedes)?)),
+        Payload::Notice(_) => Ok(crate::ops::notice_posted(ctx.tx, held.reference())?
+            || crate::ops::took_effect(ctx.tx, held.reference())?),
         // The library's own controls carry these; it acts on neither of the two bare forms.
         Payload::Control(ControlPayload::Cancel { .. } | ControlPayload::Andon { .. }) => Ok(false),
         Payload::Control(ControlPayload::Domain { name, body }) => match name.as_str() {
-            crate::andon::ANDON_CONTROL => holds("andon"),
-            crate::DEVICE_ROTATION_CONTROL => Ok(rtk_codec::from_slice::<
-                crate::DeviceRotationNotice,
-            >(body)
-            .is_ok_and(|notice| {
-                notice.principal == held.sender && notice.rotation.verify().is_ok()
-            })),
+            crate::andon::ANDON_CONTROL => crate::ops::took_effect(ctx.tx, held.reference()),
+            // The statement is signed by the key it names itself: only the device set says
+            // whether that key was the device's.
+            crate::DEVICE_ROTATION_CONTROL => {
+                let Ok(notice) = rtk_codec::from_slice::<crate::DeviceRotationNotice>(body) else {
+                    return Ok(false);
+                };
+                Ok(notice.principal == held.sender
+                    && crate::facts::load(ctx.tx, held.sender)?.is_some_and(|facts| {
+                        facts
+                            .rotations
+                            .iter()
+                            .any(|record| record.rotation == notice.rotation)
+                    }))
+            }
             _ => Ok(true),
         },
         _ => Ok(true),
     }
 }
 
-/// Whether the notice names one its author may replace or cancel (§14.7).
-fn supersedes_notice(
-    ctx: &Ctx<'_>,
-    held: &MessageRecord,
-    target: Option<MessageRef>,
-) -> Result<bool> {
-    let space = held.header.statement.space;
-    let Some(target) = target.filter(|target| target.space == space) else {
-        return Ok(false);
-    };
-    let Some(original) = receive::message(ctx.tx, space, target.seq)?.filter(|original| {
-        original.reference() == target && original.header.statement.kind == rtk_types::Kind::Notice
-    }) else {
-        return Ok(false);
-    };
-    Ok(original.sender == held.sender
-        || crate::space::load(ctx.tx, space)?.policy.holds_at(
-            held.sender,
-            "space:admin",
-            held.annotation.statement.delivered_at,
-        ))
-}
-
 /// Whether an approval request asks for the operation of the request it names (§6.9).
 fn approval_check(
     ctx: &Ctx<'_>,
-    space: rtk_types::SpaceId,
+    held: &MessageRecord,
     asked: &rtk_proto::ApprovalRequestPayload,
 ) -> Result<ApprovalRequestCheck> {
+    let space = held.header.statement.space;
+    if let Some(same) = crate::bridge_approval::states_itself(space, held.sender, asked) {
+        return Ok(if same {
+            ApprovalRequestCheck::MatchesRequest
+        } else {
+            ApprovalRequestCheck::DiffersFromRequest
+        });
+    }
     let Some(request) = crate::request::load(ctx.tx, space, asked.request_id)? else {
         return Ok(ApprovalRequestCheck::RequestNotHeld);
     };
@@ -667,19 +682,16 @@ fn content(
         // A report needs the moderator's key: `held_view` opens the one it holds, and a copy claims
         // nothing about what was reported.
         Payload::Report(bytes) => match rtk_codec::from_slice::<crate::ReportBundle>(&bytes) {
-            Ok(bundle) => Content::with_text(
-                bundle.reason,
-                MessageContent::Report {
-                    reported: bundle
-                        .reported
-                        .iter()
-                        .map(|packet| ReportedMessage::Unverified {
-                            source: packet.source,
-                            outcome: Outcome::NotVisible,
-                        })
-                        .collect(),
-                },
-            ),
+            Ok(bundle) => Content::typed(MessageContent::Report {
+                reported: bundle
+                    .reported
+                    .iter()
+                    .map(|packet| ReportedMessage::Unverified {
+                        source: packet.source,
+                        outcome: Outcome::NotVisible,
+                    })
+                    .collect(),
+            }),
             Err(_) => Content::typed(MessageContent::Malformed),
         },
         Payload::Introduction(bytes) => introduced(&bytes),
@@ -690,7 +702,12 @@ fn derived(bytes: &[u8]) -> Content {
     let read = || -> Option<Content> {
         let content: crate::DerivedContent = rtk_codec::from_slice(bytes).ok()?;
         Some(Content {
-            text: content.text().ok()?,
+            text: content
+                .text_with(|outside| crate::external::copied(outside).body)
+                .ok()?,
+            provenance: content
+                .outside()
+                .map(|payload| crate::external::copied(&payload).statement()),
             ..Content::typed(MessageContent::Derived {
                 sources: content.manifest.statement.selection.sources,
             })
@@ -776,6 +793,11 @@ fn domain_text(name: &str, body: &[u8]) -> Option<String> {
                     rtk_identity::rotation_text(&notice.principal.to_string(), &notice.rotation)
                 })
         }
+        crate::effect::RECONCILIATION_NOTE_CONTROL => {
+            rtk_codec::from_slice::<(rtk_types::RequestId, String)>(body)
+                .ok()
+                .map(|(request, note)| format!("Why {request} was reconciled: {note}"))
+        }
         _ => None,
     }
 }
@@ -788,6 +810,7 @@ fn introduced(bytes: &[u8]) -> Content {
             Ok(introduction) => MessageContent::Introduction {
                 subject: introduction.subject,
                 proposed_space: introduction.proposed_space,
+                note_withheld: true,
             },
             Err(_) => MessageContent::Malformed,
         },
@@ -806,6 +829,11 @@ fn report(ctx: &Ctx<'_>, bytes: &[u8]) -> Result<Content> {
     let Ok(bundle) = rtk_codec::from_slice::<crate::ReportBundle>(bytes) else {
         return Ok(Content::typed(MessageContent::Malformed));
     };
+    // The reporter's own words are for the moderator's device alone.
+    let reason = match bundle.reported.first() {
+        Some(packet) => crate::receive::verdict(bundle.reason(ctx, packet.source.space))?.ok(),
+        None => return Ok(Content::typed(MessageContent::Malformed)),
+    };
     let reported = bundle
         .reported
         .iter()
@@ -816,10 +844,10 @@ fn report(ctx: &Ctx<'_>, bytes: &[u8]) -> Result<Content> {
             })
         })
         .collect();
-    Ok(Content::with_text(
-        bundle.reason,
-        MessageContent::Report { reported },
-    ))
+    Ok(Content {
+        text: reason,
+        ..Content::typed(MessageContent::Report { reported })
+    })
 }
 
 fn reported(ctx: &Ctx<'_>, packet: &crate::EncryptedReport) -> Result<ReportedMessage> {

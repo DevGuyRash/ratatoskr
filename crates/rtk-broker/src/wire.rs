@@ -35,8 +35,8 @@ use rtk_proto::{
     Signed, SignedAnnotation, SignedHeader, caps, tagged_digest,
 };
 use rtk_types::{
-    DeviceId, Generation, HeaderDigest, MessageRef, OrgId, Outcome, PrincipalId, Seq, SpaceId,
-    Timestamp, WakeLevel,
+    DeviceId, Generation, HeaderDigest, IntroductionId, MessageRef, OrgId, Outcome, PrincipalId,
+    Seq, SpaceId, Timestamp, WakeLevel,
 };
 use serde::{Deserialize, Serialize};
 
@@ -109,6 +109,10 @@ pub mod ops {
     pub const CONSENT_FILTER: &str = "authority.consent-filter";
     /// [`QuietHoursSubmit`](super::QuietHoursSubmit).
     pub const QUIET_HOURS: &str = "authority.quiet-hours";
+    /// [`QuietHoursRead`](super::QuietHoursRead).
+    pub const QUIET_HOURS_READ: &str = "authority.quiet-hours-read";
+    /// [`QuietHoursCurrent`](super::QuietHoursCurrent).
+    pub const QUIET_HOURS_CURRENT: &str = "authority.quiet-hours-current";
     /// [`GrantFence`](super::GrantFence).
     pub const GRANT_FENCE: &str = "authority.grant-fence";
     /// [`AuthorityAck`](super::AuthorityAck).
@@ -197,6 +201,8 @@ pub mod ops {
     pub const KT_READ: &str = "authority.kt-read";
     /// [`KtCurrent`](super::KtCurrent).
     pub const KT_CURRENT: &str = "authority.kt-current";
+    /// [`MemberRevoke`](super::MemberRevoke).
+    pub const REVOKE_MEMBER: &str = "authority.revoke-member";
     /// [`EnrollmentExchange`](super::EnrollmentExchange).
     pub const ENROLLMENT_EXCHANGE: &str = "authority.enrollment-exchange";
     /// [`EnrollmentPage`](super::EnrollmentPage).
@@ -488,6 +494,13 @@ pub enum Notice {
     /// A message burned (§8.5); in catch-up, notices are delivered before the messages after
     /// the cursor (§15.2).
     Burn(BurnNotice),
+    /// Every recipient endpoint of an `after-ack` message acknowledged it (§8.4): the signed
+    /// acknowledgments its burn refers to (§8.6). A message whose floor has not passed is hidden
+    /// from here on (§8.3).
+    Acknowledged {
+        target: rtk_types::MessageRef,
+        acknowledgments: Vec<Signed<Receipt>>,
+    },
     /// A join request for the space's admission airlock (§13.9): the requester and its sealed
     /// request, never injected as an instruction.
     JoinRequest {
@@ -662,12 +675,34 @@ pub enum PostOrder {
     Reactions,
 }
 
-/// A post a search found, as a member would receive it, so that its author, order and content are
-/// checked and never believed.
+/// How a post is shown to whoever searched.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShownPost {
+    /// As a member would receive it, so that its author, order and content are checked and never
+    /// believed.
+    Signed(Box<rtk_proto::Deliver>),
+    /// Its words, on the broker's word. A reader who is no member gets this where the signed
+    /// message says more than they do: whom it wakes or mentions, which are members, or what it
+    /// quotes, which they may not be shown.
+    Told {
+        /// The post.
+        message: MessageRef,
+        /// Its thread.
+        thread: rtk_types::ThreadId,
+        /// The device that sent it.
+        device: DeviceId,
+        /// Its text.
+        text: String,
+        /// When it was sequenced.
+        at: Timestamp,
+    },
+}
+
+/// A post a search found.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FoundPost {
     /// The post.
-    pub post: rtk_proto::Deliver,
+    pub post: ShownPost,
     /// The broker's count of the reactions to it, in a Listed space.
     pub reactions: BTreeMap<rtk_proto::ReactionToken, u32>,
 }
@@ -726,6 +761,18 @@ pub struct RevokeSubmit {
     pub compromised_since: Option<Timestamp>,
     /// When the requester asked; within the broker's replay window of its own clock.
     pub requested_at: Timestamp,
+}
+
+/// An org's identity authority expels a principal it certified (§4.1, §4.7). Answered with
+/// [`AuthorityAck`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberRevoke {
+    /// Signed by the authority, for the principal it expels.
+    pub access: AuthorityAccess,
+    /// That principal's credential, which tells other brokers whose member it was.
+    pub credential: Signed<rtk_proto::PrincipalCredential>,
+    /// The revocation of exactly that principal.
+    pub revocation: RevokeSubmit,
 }
 
 /// Enrollment status certified by the principal's identity authority (§13.3, §13.5).
@@ -796,6 +843,30 @@ pub struct ConsentFilterSubmit {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuietHoursSubmit {
     /// When the principal chose them. The latest choice stands.
+    pub at: Timestamp,
+    /// The hours, or none.
+    pub hours: Option<rtk_types::QuietHours>,
+    /// Take them only if they let no wake through that the ones in force hold back: the choice
+    /// of an agent, which may not loosen what its controller set meanwhile (§12.9).
+    pub tighten: bool,
+}
+
+/// Ask which quiet hours the broker applies to the caller's principal: any of its devices may
+/// have chosen them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuietHoursRead {}
+
+/// The choice in force at the broker, or none if the principal never made one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuietHoursCurrent {
+    /// The choice.
+    pub choice: Option<QuietHoursChoice>,
+}
+
+/// A principal's choice of quiet hours.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuietHoursChoice {
+    /// When it was made.
     pub at: Timestamp,
     /// The hours, or none.
     pub hours: Option<rtk_types::QuietHours>,
@@ -986,9 +1057,16 @@ pub enum IntroductionStep {
     Introduce(serde_bytes::ByteBuf),
     /// The recipient's answer. A later answer replaces it until the sender admits one.
     Answer(serde_bytes::ByteBuf),
+    /// The recipient's refusal of the Welcome it was sent: it takes no part in the join, and asks
+    /// for its removal (§4.3).
+    Refuse(serde_bytes::ByteBuf),
     /// The sender's Welcome for the join it admitted.
     Welcome(serde_bytes::ByteBuf),
-    /// Either party is done: the content is deleted, and the introduction cannot be sent again.
+    /// The recipient took the Welcome and is in: the content is deleted.
+    Joined,
+    /// Either party ends it without a join: the content is deleted, and the introduction cannot be
+    /// sent again. Not for a recipient that was handed a Welcome: it is a member by then, and says
+    /// `Joined` or `Refuse`.
     End,
 }
 /// Submit one step of the introduction of the calling principal, or to it.
@@ -996,8 +1074,8 @@ pub enum IntroductionStep {
 pub struct IntroductionSubmit {
     /// Whom the introduction is to.
     pub recipient: PrincipalId,
-    /// The space it proposes, which names the introduction.
-    pub space: SpaceId,
+    /// Its sender's random name for it. What it proposes is sealed.
+    pub id: IntroductionId,
     pub step: IntroductionStep,
 }
 /// List the introductions to the calling principal.
@@ -1006,7 +1084,7 @@ pub struct IntroductionList {}
 /// An introduction to the calling principal, without its content.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntroductionSummary {
-    pub space: SpaceId,
+    pub id: IntroductionId,
     pub sender: PrincipalId,
     pub answered: bool,
     pub welcomed: bool,
@@ -1021,15 +1099,18 @@ pub struct Introductions {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntroductionRead {
     pub recipient: PrincipalId,
-    pub space: SpaceId,
+    pub id: IntroductionId,
 }
-/// For the recipient, the introduction and the Welcome; for the sender, the answer.
+/// For the recipient, the introduction and the Welcome; for the sender, the answer, or the refusal
+/// of its Welcome.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntroductionContent {
     pub introduction: Option<serde_bytes::ByteBuf>,
     pub answer: Option<serde_bytes::ByteBuf>,
     pub welcome: Option<serde_bytes::ByteBuf>,
     pub ended: bool,
+    /// It ended because the recipient took the Welcome.
+    pub joined: bool,
 }
 frame_body!(
     IntroductionCardPublish,
@@ -1404,6 +1485,7 @@ frame_body!(
 frame_body!(KtPublish, AUTHORITY_CAP, ops::KT_PUBLISH);
 frame_body!(KtPublished, AUTHORITY_CAP, ops::KT_PUBLISHED);
 frame_body!(KtRead, AUTHORITY_CAP, ops::KT_READ);
+frame_body!(MemberRevoke, AUTHORITY_CAP, ops::REVOKE_MEMBER);
 frame_body!(EnrollmentExchange, AUTHORITY_CAP, ops::ENROLLMENT_EXCHANGE);
 frame_body!(EnrollmentPage, AUTHORITY_CAP, ops::ENROLLMENT_PAGE);
 frame_body!(KtCurrent, AUTHORITY_CAP, ops::KT_CURRENT);
@@ -1414,6 +1496,8 @@ frame_body!(OrgRootRead, AUTHORITY_CAP, ops::ORG_ROOT_READ);
 frame_body!(OrgRoots, AUTHORITY_CAP, ops::ORG_ROOTS);
 frame_body!(ConsentFilterSubmit, AUTHORITY_CAP, ops::CONSENT_FILTER);
 frame_body!(QuietHoursSubmit, AUTHORITY_CAP, ops::QUIET_HOURS);
+frame_body!(QuietHoursRead, AUTHORITY_CAP, ops::QUIET_HOURS_READ);
+frame_body!(QuietHoursCurrent, AUTHORITY_CAP, ops::QUIET_HOURS_CURRENT);
 frame_body!(AuthorityAck, AUTHORITY_CAP, ops::AUTHORITY_ACK);
 frame_body!(CardPublish, AUTHORITY_CAP, ops::CARD_PUBLISH);
 frame_body!(CardEdit, AUTHORITY_CAP, ops::CARD_EDIT);
@@ -1870,6 +1954,16 @@ impl TrustAnchor {
             let _ = root.recertify(authority.clone());
         }
         Ok(root)
+    }
+}
+
+impl TrustAnchor {
+    /// Whether `certificate` is one pinned here, or renews one (§4.1). That the root signed it is
+    /// for the caller to verify.
+    pub fn names(&self, certificate: &rtk_identity::IdentityAuthorityKeyCertificate) -> bool {
+        self.authorities
+            .iter()
+            .any(|pinned| pinned == certificate || certificate.renews(pinned))
     }
 }
 

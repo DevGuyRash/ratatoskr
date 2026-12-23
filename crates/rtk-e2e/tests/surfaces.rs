@@ -1,8 +1,8 @@
 //! Journeys a person finishes with the shipped `rtk` and `rtkd` (PRD §4.3, §4.6, §7.7, §9.4): a
 //! human confirms a growth of a `team` space and sends again; a member reports a message to the
 //! declared moderator, who reads it, also after it burned; the members of a space go on in a new
-//! one without the member whose own signatures contradicted it; and a person accepts what a
-//! restored broker lost.
+//! one without the member whose own signatures contradicted it, and with whom they decide where
+//! nothing proves who lied; and a person accepts what a restored broker lost.
 #![cfg(unix)]
 mod support;
 #[path = "../../rtkd-core/tests/support/governance.rs"]
@@ -168,17 +168,18 @@ fn id<T: serde::de::DeserializeOwned>(value: &Value) -> T {
 }
 
 /// Mallory's endpoint, driven by a client that does not keep to the protocol: it signs two
-/// checkpoints of one epoch that cannot both be true.
+/// checkpoints of one epoch that cannot both be true, about a position before Bob joined.
 async fn equivocate(state: PathBuf, key: &SigningKey, broker: &str, space: SpaceId) {
     let runtime = team::open_runtime(&state).await;
     runtime.start_remote_broker(broker).await.unwrap();
     let endpoint = runtime.endpoint();
-    let truth = endpoint.chain_checkpoint(space).await.unwrap().statement;
-    let mut lie = truth.clone();
+    let mut first = endpoint.chain_checkpoint(space).await.unwrap().statement;
+    first.position = rtk_types::Seq(1);
+    let mut lie = first.clone();
     lie.epoch_authenticator[0] ^= 1;
     let thread = endpoint.space_info(space).await.unwrap().main_thread;
     let client = runtime.sequencer().await.unwrap();
-    for checkpoint in [truth, lie] {
+    for checkpoint in [first, lie] {
         let id = endpoint
             .send(rtk_sdk::Compose::new(
                 space,
@@ -198,40 +199,166 @@ async fn stop(runtime: EndpointRuntime) {
     runtime.stop_monitoring().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn people_confirm_growth_report_abuse_and_leave_a_contradicted_space() {
-    // Alice, an agent, administers a team space with Bob, a human. Mallory is not in it yet.
-    let mut f = Fixture::with_humans(3, &[1]).await;
-    f.publish_card().await;
-    let space = f.space;
-    let broker = f.address.clone();
+/// The daemons of a fixture's three members, once the first has admitted the third, too. The
+/// fixture's own runtimes stop first.
+async fn daemons(f: &mut Fixture) -> [Member; 3] {
+    let [admin, other, newcomer] = f.members.as_slice() else {
+        panic!("three members");
+    };
+    team::admit(admin, newcomer, other, f.space).await;
     for member in f.members.drain(..) {
         stop(std::sync::Arc::into_inner(member).expect("nothing else holds the runtime")).await;
     }
     let mut starting = Vec::new();
     for (state, key) in f.dirs.drain(..).zip(f.devices.clone()) {
-        starting.push(Member::start(state, key, &broker).await);
+        starting.push(Member::start(state, key, &f.address).await);
     }
-    let [alice, bob, mut mallory] = <[Member; 3]>::try_from(starting).ok().unwrap();
+    <[Member; 3]>::try_from(starting).ok().unwrap()
+}
+/// `proposer` proposes to go on, `other` agrees, and each takes the other's texts over. Returns
+/// the new space and what the other's human was shown.
+async fn go_on(proposer: &Member, other: &Member, mut propose: Value) -> (SpaceId, String) {
+    let recover = ["space", "recover"];
+    propose["step"] = json!("propose");
+    let proposed = proposer.done(&recover, propose).await;
+    let next: SpaceId = id(&proposed["space"]);
+    assert_eq!(proposed["handovers"].as_array().unwrap().len(), 1);
+    assert_eq!(proposed["handovers"][0]["to"], json!(other.principal));
+    let answer = json!({
+        "step": "answer", "invitation": proposed["handovers"][0]["text"],
+    });
+    let (outcome, proposal, _) = other.told(&recover, answer.clone()).await;
+    assert_eq!(outcome, Outcome::CeremonyRequired);
+    let shown = other.confirm(&proposal).await;
+    assert!(shown.contains(&next.to_string()), "{shown}");
+    assert!(
+        shown.contains(&format!(
+            "Principal {} creates the new space",
+            proposer.principal
+        )),
+        "{shown}"
+    );
+    let answered = other.done(&recover, answer).await;
+    let complete = json!({
+        "step": "complete", "space": next, "answers": [answered["handovers"][0]["text"]],
+    });
+    let (outcome, _, _) = proposer.told(&recover, complete.clone()).await;
+    assert_eq!(
+        outcome,
+        Outcome::CeremonyRequired,
+        "the proposer's own human decides, too"
+    );
+    proposer.confirm(&proposed["proposal"]).await;
+    let completed = proposer.done(&recover, complete).await;
+    let welcome = &completed["handovers"][0]["text"];
+    let joined = other
+        .done(&recover, json!({ "step": "join", "welcome": welcome }))
+        .await;
+    assert_eq!(joined["space"], json!(next));
+    (next, shown)
+}
+
+/// Mallory's endpoint, driven by a client that does not keep to the protocol: it signs a digest of
+/// the space's state that nobody else holds.
+async fn anchor_falsely(state: PathBuf, broker: &str, space: SpaceId) {
+    let runtime = team::open_runtime(&state).await;
+    runtime.start_remote_broker(broker).await.unwrap();
+    let endpoint = runtime.endpoint();
+    let roles = endpoint.managed_policy(space).await.unwrap().roles;
+    let forged = roles.values().next().expect("a role").clone();
+    let lie = rtk_sdk::FalseState {
+        roles: [("forged".to_owned(), forged)].into(),
+        ..Default::default()
+    };
+    endpoint.falsify_state(space, lie).await.unwrap();
+    let body = endpoint.false_anchor(space).await.unwrap();
+    let thread = endpoint.space_info(space).await.unwrap().main_thread;
+    let id = endpoint
+        .send(rtk_sdk::Compose::new(
+            space,
+            thread,
+            Payload::Control(rtk_proto::ControlPayload::Domain {
+                name: "rtk-sdk.state-anchor/1".into(),
+                body,
+            }),
+        ))
+        .await
+        .unwrap();
+    let client = runtime.sequencer().await.unwrap();
+    client.wait_accepted(id, WAIT).await.unwrap();
+    stop(runtime).await;
+}
+
+/// PRD §7.7: one member's false statement about the space's state stops everybody, and proves
+/// nobody's fault. The others still go on, with whom they decide.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn honest_members_go_on_after_a_false_anchor() {
+    let mut f = Fixture::with_humans(3, &[]).await;
+    let [alice, bob, mut mallory] = daemons(&mut f).await;
+    let (space, broker) = (f.space, f.address.clone());
+    alice
+        .queued(
+            &["role", "create"],
+            json!({
+                "space": space, "role": "greeter", "if_generation": 0, "rights": ["react"],
+                "constraints": [], "holders": [bob.principal], "parents": [], "expires": null,
+                "reason": "for new members", "stop": [],
+            }),
+        )
+        .await;
+    alice.say(space, "everybody is here").await;
+    let agreed = bob.hears(space, "everybody is here").await;
+    mallory.hears(space, "everybody is here").await;
+    drop(mallory.daemon.process.take());
+    let state = mallory.daemon.state.path().to_owned();
+    anchor_falsely(state, &broker, space).await;
+    for member in [&alice, &bob] {
+        let mut status = Value::Null;
+        team::until(async || {
+            status = member
+                .done(&["space", "recovery"], json!({ "space": space }))
+                .await;
+            !status["contradiction"].is_null()
+        })
+        .await;
+        let found = &status["contradiction"];
+        assert_eq!(found["fault"]["party"], "unattributed", "{status}");
+        assert_eq!(found["disputed_with"], json!([mallory.principal]));
+    }
+    // Nobody is left out by default for what proves nothing.
+    let (outcome, _, reason) = alice
+        .told(
+            &["space", "recover"],
+            json!({ "step": "propose", "space": space }),
+        )
+        .await;
+    assert_eq!(outcome, Outcome::PolicyDenied);
+    assert!(reason.contains("`members`"), "{reason}");
+    let propose = json!({
+        "space": space, "members": [alice.principal, bob.principal], "carry": [agreed],
+    });
+    let (next, shown) = go_on(&alice, &bob, propose).await;
+    assert!(shown.contains("does not show who conflicted"), "{shown}");
+    assert!(shown.contains(&mallory.principal.to_string()), "{shown}");
+    alice.say(next, "we go on here").await;
+    bob.hears(next, "we go on here").await;
+    bob.say(next, "so we do").await;
+    alice.hears(next, "so we do").await;
+    let status = bob
+        .done(&["space", "recovery"], json!({ "space": next }))
+        .await;
+    assert_eq!(status["recovered_from"]["excluded"], Value::Null);
+    assert_eq!(status["recovered_from"]["carried"], json!([agreed]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn people_confirm_growth_report_abuse_and_leave_a_contradicted_space() {
+    // Alice, an agent, administers a team space with Bob, a human, and has just admitted Mallory.
+    let mut f = Fixture::with_humans(3, &[1]).await;
+    let [alice, bob, mut mallory] = daemons(&mut f).await;
+    let (space, broker) = (f.space, f.address.clone());
 
     // ── A growth somebody else made ──
-    bob.say(space, "before anybody joined").await;
-    alice.hears(space, "before anybody joined").await;
-    let request = mallory
-        .done(&["join"], json!({ "space": space, "note": "let me in" }))
-        .await["request"]
-        .clone();
-    team::until(async || {
-        alice
-            .daemon
-            .reply(
-                &["join", "approve"],
-                json!({ "request": request, "approve": true }),
-            )
-            .await["outcome"]
-            == "durably-queued"
-    })
-    .await;
     let mut held = Value::Null;
     team::until(async || {
         // Each text is its own message: one sent before Bob's device saw the growth went out.
@@ -361,7 +488,7 @@ async fn people_confirm_growth_report_abuse_and_leave_a_contradicted_space() {
             &["role", "create"],
             json!({
                 "space": space, "role": "cleaner", "if_generation": 0, "rights": ["burn"],
-                "constraints": [], "holders": [alice.principal], "parents": [], "expires": null,
+                "constraints": [], "holders": [alice.principal, mallory.principal], "parents": [], "expires": null,
                 "reason": "cleaning up", "stop": [],
             }),
         )
@@ -416,6 +543,18 @@ async fn people_confirm_growth_report_abuse_and_leave_a_contradicted_space() {
     assert_eq!(read["messages"][0]["content"]["text"], "something worse");
     assert_eq!(read["messages"][1]["content"]["text"], "a threat");
 
+    // Mallory may burn what others wrote, but not the report about them.
+    let theirs = mallory.hears(space, "welcome, whoever you are").await;
+    let burn = json!({ "message": theirs, "preserve_for_report": false });
+    team::until(async || {
+        mallory.daemon.reply(&["burn"], burn.clone()).await["status"] == "completed"
+    })
+    .await;
+    assert_eq!(
+        mallory.told(&["burn"], json!({ "message": late })).await.0,
+        Outcome::PolicyDenied
+    );
+
     // ── A contradiction ──
     bob.say(space, "the last thing everybody agreed on").await;
     let agreed = alice
@@ -436,7 +575,7 @@ async fn people_confirm_growth_report_abuse_and_leave_a_contradicted_space() {
             status = member
                 .done(&["space", "recovery"], json!({ "space": space }))
                 .await;
-            !status["contradiction"].is_null()
+            status["contradiction"]["fault"]["party"] == "member"
         })
         .await;
         let fault = &status["contradiction"]["fault"];
@@ -452,9 +591,8 @@ async fn people_confirm_growth_report_abuse_and_leave_a_contradicted_space() {
         );
     }
     // Bob's human acknowledges it. The space stays stopped.
-    let recover = ["space", "recover"];
     let acknowledge = json!({ "step": "acknowledge-contradiction", "space": space });
-    let (outcome, proposal, _) = bob.told(&recover, acknowledge).await;
+    let (outcome, proposal, _) = bob.told(&["space", "recover"], acknowledge).await;
     assert_eq!(outcome, Outcome::CeremonyRequired);
     bob.confirm(&proposal).await;
     let status = bob
@@ -467,48 +605,11 @@ async fn people_confirm_growth_report_abuse_and_leave_a_contradicted_space() {
     );
 
     // Alice proposes to go on without Mallory, Bob agrees, and each takes the other's text over.
-    let proposed = alice
-        .done(
-            &recover,
-            json!({ "step": "propose", "space": space, "carry": [agreed] }),
-        )
-        .await;
-    let next: SpaceId = id(&proposed["space"]);
-    assert_eq!(proposed["handovers"].as_array().unwrap().len(), 1);
-    assert_eq!(proposed["handovers"][0]["to"], json!(bob.principal));
-    let answer = json!({
-        "step": "answer", "invitation": proposed["handovers"][0]["text"],
-    });
-    let (outcome, proposal, _) = bob.told(&recover, answer.clone()).await;
-    assert_eq!(outcome, Outcome::CeremonyRequired);
-    let shown = bob.confirm(&proposal).await;
-    for named in [
-        mallory.principal.to_string(),
-        alice.principal.to_string(),
-        next.to_string(),
-    ] {
-        assert!(shown.contains(&named), "{named} is missing: {shown}");
-    }
-    let answered = bob.done(&recover, answer).await;
-    let complete = json!({
-        "step": "complete", "space": next, "answers": [answered["handovers"][0]["text"]],
-    });
-    let (outcome, _, _) = alice.told(&recover, complete.clone()).await;
-    assert_eq!(
-        outcome,
-        Outcome::CeremonyRequired,
-        "Alice's own human decides, too"
-    );
-    alice.confirm(&proposed["proposal"]).await;
-    let completed = alice.done(&recover, complete).await;
-    let joined = bob
-        .done(
-            &recover,
-            json!({ "step": "join", "welcome": completed["handovers"][0]["text"] }),
-        )
-        .await;
-    assert_eq!(joined["space"], json!(next));
-
+    let (next, shown) = go_on(&alice, &bob, json!({ "space": space, "carry": [agreed] })).await;
+    assert!(shown.contains(&format!(
+        "Principal {} stays out and can't be invited",
+        mallory.principal
+    )));
     alice.say(next, "we go on here").await;
     bob.hears(next, "we go on here").await;
     bob.say(next, "without them").await;
@@ -628,26 +729,71 @@ async fn a_person_accepts_what_a_restored_broker_lost_and_work_goes_on() {
     // Nothing goes out while the loss is open.
     bob.say(space, "is this thing on?").await;
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-    let recover = ["space", "recover"];
-    let (outcome, proposal, _) = bob
-        .told(
-            &recover,
-            json!({ "step": "acknowledge-regression", "space": space }),
-        )
+    // Bob's human takes the loss as it is: of the space, and of the broker's record of the device
+    // where that is short as well.
+    while let Some(scope) = ["space", "device"]
+        .into_iter()
+        .find(|scope| open(&status, scope))
+    {
+        let mut step = json!({ "step": "acknowledge-regression" });
+        if scope == "space" {
+            step["space"] = json!(space);
+        }
+        let (outcome, proposal, _) = bob.told(&["space", "recover"], step).await;
+        assert_eq!(outcome, Outcome::CeremonyRequired);
+        let shown = bob.confirm(&proposal).await;
+        assert!(shown.contains("The broker was restored"), "{shown}");
+        status = bob
+            .done(&["space", "recovery"], json!({ "space": space }))
+            .await;
+    }
+    // Other spaces go on.
+    let solo = bob.daemon.rtk(&["up", "--broker", &address]).await["solo"]["space"].clone();
+    bob.say(id(&solo), "a note to myself").await;
+    bob.hears(id(&solo), "a note to myself").await;
+    // This one can't: what Bob sent in it waits, and it is not contradicted for that.
+    let status = bob
+        .done(&["space", "recovery"], json!({ "space": space }))
         .await;
-    assert_eq!(outcome, Outcome::CeremonyRequired);
-    let shown = bob.confirm(&proposal).await;
-    assert!(shown.contains("The broker was restored"), "{shown}");
+    assert_eq!(status["contradiction"], Value::Null);
+    let loss = &status["broker_regressions"][0];
+    assert_eq!(loss["scope"], "space");
+    assert!(
+        loss["guidance"]
+            .as_str()
+            .unwrap()
+            .contains("can't go on here"),
+        "{status}"
+    );
+
+    // Alice was away and never had what was lost. What she sends takes its place, so the broker's
+    // log is as long as before and another one. Bob's device compares the two before it goes on.
+    let alice = Member::start(f.dirs.pop().unwrap(), f.devices[0].clone(), &address).await;
+    alice.say(space, "what did I miss?").await;
+    broker.stop().await;
+    broker.start().await;
+    let mut status = Value::Null;
     team::until(async || {
         status = bob
             .done(&["space", "recovery"], json!({ "space": space }))
             .await;
-        !open(&status, "space")
+        !status["contradiction"].is_null()
     })
     .await;
-    // Another space is not touched by what this one lost.
-    let solo = bob.daemon.rtk(&["up", "--broker", &address]).await["solo"]["space"].clone();
-    bob.say(id(&solo), "a note to myself").await;
-    bob.hears(id(&solo), "a note to myself").await;
+    assert_eq!(
+        status["contradiction"]["fault"]["party"], "broker",
+        "{status}"
+    );
+    assert_eq!(
+        bob.send(space, "never mind").await["outcome"],
+        "policy-denied"
+    );
+    let (outcome, _, _) = bob
+        .told(
+            &["space", "recover"],
+            json!({ "step": "propose", "space": space }),
+        )
+        .await;
+    assert_eq!(outcome, Outcome::Fenced);
     broker.stop().await;
 }

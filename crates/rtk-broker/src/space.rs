@@ -38,8 +38,8 @@ use rtk_store::{
     SequencerLease, StateTable,
 };
 use rtk_types::{
-    DeviceId, Discoverability, DurationMs, EffectClass, Generation, Kind, MessageRef, OpClass,
-    Outcome, PrincipalId, RequestId, Seq, SpaceId, Timestamp, WakeLevel,
+    DeviceId, Discoverability, DurationMs, EffectClass, Generation, HeaderDigest, Kind, MessageRef,
+    OpClass, Outcome, PrincipalId, RequestId, Seq, SpaceId, Timestamp, WakeLevel,
 };
 use rtk_wake::{
     WakeBudget, WakeBudgetLedger, WakeCoalescer, WakeCycleDetector, WakeGrantInput, WakeRequest,
@@ -48,6 +48,8 @@ use rtk_wake::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::acknowledgment::Acknowledgments;
+use crate::closure::Closure;
 use crate::context::{Caller, Shared};
 use crate::error::{BrokerError, BrokerResult};
 use crate::hub::{LiveItem, Subscriber};
@@ -69,7 +71,6 @@ pub(crate) enum Command {
     SecretRevocation {
         credential: Box<rtk_proto::Signed<rtk_proto::PrincipalCredential>>,
         event: rtk_proto::AuthorityEvent,
-        local: bool,
         reply: oneshot::Sender<BrokerResult<AuthorityAck>>,
     },
     ForceClose {
@@ -170,7 +171,7 @@ pub(crate) enum Command {
     Member {
         caller: Caller,
         after: Seq,
-        reply: oneshot::Sender<BrokerResult<Recipient>>,
+        reply: oneshot::Sender<BrokerResult<(Recipient, Seq)>>,
     },
     GrantFence {
         caller: Caller,
@@ -545,6 +546,7 @@ pub(crate) fn merge_e1_state(current: Option<Vec<u8>>, restored: Vec<u8>) -> Bro
         restored.roster_version = restored.roster_version.max(current.roster_version);
         restored.policy_generation = restored.policy_generation.max(current.policy_generation);
         restored.noticed_through = restored.noticed_through.max(current.noticed_through);
+        restored.last_at = restored.last_at.max(current.last_at);
         let latest = |changes: &AuthorityChanges| changes.last.0;
         restored.changes = [restored.changes, current.changes]
             .into_iter()
@@ -698,6 +700,8 @@ struct Actor<P, J> {
     burns: Arc<crate::hub::Burns>,
     retention_next: Option<Timestamp>,
     retention_policy: Option<(Generation, rtk_types::RetentionClass)>,
+    /// Set once a signed close statement is sequenced (§8.4).
+    closure: Option<Closure>,
 }
 
 impl<P, J> Actor<P, J>
@@ -785,6 +789,7 @@ where
             burns: Arc::default(),
             retention_next,
             retention_policy,
+            closure: crate::closure::load(&shared.journals.primary, space).await?,
             shared,
         };
         if actor.exists() && actor.shared.journals.mode() != crate::journal::ServingMode::FailClosed
@@ -815,12 +820,27 @@ where
             }
         }
         if actor.policy.visibility == Discoverability::Listed {
-            actor.shared.directory.set(
-                rtk_proto::CardSubject::Space(space),
-                actor.policy.card.clone(),
-            );
+            actor.list();
         }
         Ok(actor)
+    }
+
+    /// Bring the directory in line with the space: its card while it is Listed and open (§13.1).
+    fn list(&self) {
+        self.shared.directory.set(
+            rtk_proto::CardSubject::Space(self.space),
+            (self.policy.visibility == Discoverability::Listed && self.closure.is_none())
+                .then(|| self.policy.card.clone())
+                .flatten(),
+        );
+    }
+
+    /// A closed space takes nothing new (§8.4).
+    fn require_open(&self) -> BrokerResult<()> {
+        match self.closure {
+            None => Ok(()),
+            Some(_) => Err(BrokerError::refused(Outcome::PolicyDenied)),
+        }
     }
 
     fn exists(&self) -> bool {
@@ -873,12 +893,8 @@ where
             self.roster = decode(&bytes)?;
         }
         drop(tx);
-        shared.directory.set(
-            rtk_proto::CardSubject::Space(self.space),
-            (self.policy.visibility == Discoverability::Listed)
-                .then(|| self.policy.card.clone())
-                .flatten(),
-        );
+        self.closure = crate::closure::load(&shared.journals.primary, self.space).await?;
+        self.list();
         if self.exists() {
             self.publish_notices().await?;
         }
@@ -1098,19 +1114,12 @@ where
             Command::SecretRevocation {
                 credential,
                 event,
-                local,
                 reply,
             } => {
                 let result = match self.writable().await {
                     Ok(lease) => {
-                        crate::authority::commit_secret(
-                            &self.shared,
-                            lease,
-                            &credential,
-                            event,
-                            local,
-                        )
-                        .await
+                        crate::authority::commit_secret(&self.shared, lease, &credential, event)
+                            .await
                     }
                     Err(error) => Err(error),
                 };
@@ -1277,7 +1286,13 @@ where
                 after,
                 reply,
             } => {
-                let _ = reply.send(self.reader(&caller, after));
+                let _ = reply.send(self.reader(&caller, after).map(|recipient| {
+                    let last = Seq(self.state.next_seq.0.saturating_sub(1));
+                    (
+                        recipient,
+                        recipient.until.map_or(last, |until| until.min(last)),
+                    )
+                }));
             }
             Command::GrantFence {
                 caller,
@@ -1288,10 +1303,24 @@ where
                 let _ = reply.send(self.fenced(result).await);
             }
             Command::Rights { caller, reply } => {
-                let _ = reply.send(
-                    self.member(&caller)
-                        .map(|_| self.rights_of(caller.principal)),
-                );
+                // In a closed space what is there can be read and burned, and what was under way
+                // settled. No other right is of use: no link, gateway or hook of it is created
+                // (§8.4).
+                let _ = reply.send(self.member(&caller).map(|_| {
+                    let mut held = self.rights_of(caller.principal);
+                    if self.closure.is_some() {
+                        held.retain(|right| {
+                            [
+                                rights::READ,
+                                rights::BURN,
+                                rights::REPORT,
+                                rights::RECONCILE,
+                            ]
+                            .contains(&right.as_str())
+                        });
+                    }
+                    held
+                }));
             }
             Command::Receipts {
                 caller,
@@ -1370,7 +1399,9 @@ where
                 let _ = reply.send(result);
             }
             Command::JoinCard { reply } => {
-                let result = if self.policy.visibility != Discoverability::Private {
+                let result = if self.policy.visibility != Discoverability::Private
+                    && self.closure.is_none()
+                {
                     self.policy
                         .card
                         .as_ref()
@@ -1419,6 +1450,12 @@ where
         self.shared.journals.require_not_fail_closed()?;
         if !self.exists() || event.scope() != Scope::Space(self.space) {
             return Err(BrokerError::not_found());
+        }
+        if matches!(
+            event,
+            rtk_proto::AuthorityEvent::RegistrationDeclared { .. }
+        ) {
+            self.require_open()?;
         }
         let lease = self.writable().await?;
         let validate = self.session_validation();
@@ -1699,6 +1736,7 @@ where
             policy_generation: policy.generation,
             noticed_through: 0,
             changes: None,
+            last_at: None,
         });
         let mut roster = match txn.get(StateTable::Registers, roster_key()).await? {
             Some(bytes) => decode::<Roster>(&bytes)?,
@@ -1796,7 +1834,7 @@ where
         let header = message.header.statement.clone();
         let digest = message.header.digest()?;
         let now = self.now();
-        let retention_next = self.retention_deadline(&header, now)?;
+        let mut retention_next = self.retention_deadline(&header, now)?;
         let (epoch, body) = self.read_content(&caller, &message).await?;
         // An operator-installed policy sees the public header and nothing else (§16.1). It runs
         // before the transaction opens, on the compute pool, so that a slow policy never holds
@@ -1827,16 +1865,36 @@ where
             }
             return self.accepted(prior.seq, true).await;
         }
+        self.closure = txn
+            .get(StateTable::Registers, crate::closure::key())
+            .await?
+            .map(|bytes| decode(&bytes))
+            .transpose()?;
+        self.require_open()?;
         crate::mls::check_epoch(epoch, state.epoch)?;
         if header.policy_generation != self.policy.generation {
             return Err(BrokerError::refused(Outcome::PolicyInputStale));
         }
+        let closing = header.claimed_state_change == Some(StateChange::CloseSpace);
         if header.kind != Kind::Reaction
+            && !closing
             && self
                 .floor
                 .as_ref()
                 .is_some_and(|floor| !floor.allows(caller.principal, now))
         {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
+        // Every member has to learn that the space closed, so the statement goes to all of them and
+        // carries no trigger of its own.
+        if closing
+            && (header.kind != Kind::Control
+                || header.audience != rtk_proto::Audience::ThreadSubscribers
+                || header.burn_class != Default::default())
+        {
+            return Err(BrokerError::refused(Outcome::HeaderMismatch));
+        }
+        if closing && !self.policy.may_close(caller.principal) {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
         let role_rights = self.rights_of(caller.principal);
@@ -1885,9 +1943,17 @@ where
             self.check_request(&mut txn, &caller, &header, &role_rights, now, proven_parent)
                 .await?;
         }
-        if let Some(change) = header.claimed_state_change {
+        if let Some(change) = header.claimed_state_change
+            && !closing
+        {
             self.apply_claim(&mut txn, &caller, &header, change, now)
                 .await?;
+        }
+        if self
+            .track_request(&mut txn, &caller, &header, digest, now)
+            .await?
+        {
+            retention_next = Some(now);
         }
         self.check_dispatch_consent(&caller, &header, now).await?;
         let (grants, wake) = self
@@ -1914,10 +1980,11 @@ where
                 return Err(BrokerError::Overloaded { retry_after });
             }
         };
+        let mut next = state;
         let record = LogRecord::Message(MessageRecord {
             header: message.header,
             mls: message.mls,
-            accepted_at: now,
+            accepted_at: next.stamp(now),
             epoch,
             grants,
             wake,
@@ -1930,10 +1997,14 @@ where
             ));
         }
         if let Some(body) = &body {
-            crate::posts::sequenced(&mut txn, acceptance.seq, digest, caller.principal, body)
-                .await?;
+            let message = crate::posts::Sequenced {
+                seq: acceptance.seq,
+                digest,
+                author: caller.principal,
+                header: &header,
+            };
+            crate::posts::sequenced(&mut txn, message, body).await?;
         }
-        let mut next = state;
         next.next_seq = Seq(acceptance.seq.0 + 1);
         if header.op_class == OpClass::Control
             && self.guest(caller.principal).is_none()
@@ -1944,6 +2015,21 @@ where
         }
         txn.put(StateTable::Registers, space_state_key(), encode(&next)?)
             .await?;
+        let closure = closing.then_some(Closure {
+            statement: digest,
+            at: now,
+        });
+        if let Some(closure) = &closure {
+            txn.put(
+                StateTable::Registers,
+                crate::closure::key(),
+                encode(closure)?,
+            )
+            .await?;
+            // The messages that burn with the space are due now (§8.4). The deadline is stored with
+            // the closure, so a crash here cannot lose them.
+            retention_next = Some(now);
+        }
         if retention_next != self.retention_next {
             txn.put(
                 StateTable::Registers,
@@ -1969,6 +2055,10 @@ where
             return Err(error.into());
         }
         self.retention_next = retention_next;
+        if closure.is_some() {
+            self.closure = closure;
+            self.list();
+        }
         rtk_env::failpoint!("broker.after_send_commit")
             .map_err(|_| BrokerError::refused(Outcome::OutcomeUnknown { reason: None }))?;
         self.state = next;
@@ -2105,7 +2195,7 @@ where
         .await?;
         let record = LogRecord::Notice(NoticeRecord {
             legacy_encoding: false,
-            accepted_at: now,
+            accepted_at: state.stamp(now),
             epoch: state.epoch,
             burn_proof: None,
             notice: Notice::BudgetSettled {
@@ -2205,9 +2295,17 @@ where
     ) -> BrokerResult<SendAccepted> {
         let signer = self.shared.signer();
         let (wake, sender_view) = match record {
+            // The lowest over everybody the sender asked to wake: a target that was denied has
+            // no grant, and counts as none.
             LogRecord::Message(m) => (
                 m.wake.clone(),
-                m.grants.values().copied().min().unwrap_or(WakeLevel::None),
+                m.header
+                    .statement
+                    .wake_targets
+                    .iter()
+                    .map(|target| m.grants.get(target).copied().unwrap_or(WakeLevel::None))
+                    .min()
+                    .unwrap_or(WakeLevel::None),
             ),
             _ => (None, WakeLevel::None),
         };
@@ -2228,9 +2326,9 @@ where
         })
     }
 
-    /// What `caller` may read of this space at the broker: anyone, a Listed transparent space; a
-    /// member, any transparent space from where it joined (§7.3). Every other space, existing or
-    /// not, gets the uniform not-found.
+    /// What `caller` may read of this space at the broker: anyone, a transparent space from where
+    /// it became Listed; a member, any transparent space from where it joined (§7.3), or from
+    /// there if that is earlier. Every other space, existing or not, gets the uniform not-found.
     async fn reading(&self, caller: Option<&Caller>) -> BrokerResult<crate::posts::Reading> {
         if !self.exists() || self.policy.confidentiality != rtk_types::Confidentiality::Transparent
         {
@@ -2249,11 +2347,18 @@ where
         {
             member = Some(entry);
         }
-        let since = match member {
-            _ if listed => Seq(1),
-            Some(entry) => entry.joined_at,
-            None => return Err(BrokerError::not_found()),
+        let public = if listed {
+            let since = crate::posts::public_since(&self.shared.journals.primary, self.space);
+            Some(since.await?.unwrap_or(self.state.next_seq))
+        } else {
+            None
         };
+        let joined = member.map(|entry| entry.joined_at);
+        let since = joined
+            .into_iter()
+            .chain(public)
+            .min()
+            .ok_or_else(BrokerError::not_found)?;
         Ok(crate::posts::Reading {
             listed,
             card: self.policy.card.clone(),
@@ -2361,6 +2466,61 @@ where
         Ok(())
     }
 
+    /// Follow a request towards its closure (§6.5), for the messages that burn with it (§8.4).
+    /// Whether one of those may be due now.
+    async fn track_request(
+        &self,
+        txn: &mut P::Txn,
+        caller: &Caller,
+        header: &rtk_proto::PublicHeader,
+        digest: HeaderDigest,
+        now: Timestamp,
+    ) -> BrokerResult<bool> {
+        let request = header.subject_request();
+        let (timeline_key, dependents_key) = (
+            crate::closure::request_key(request),
+            crate::closure::dependents_key(request),
+        );
+        let dependent = crate::closure::burns_with_request(header);
+        if dependent {
+            txn.put(StateTable::Registers, dependents_key, encode(&())?)
+                .await?;
+        }
+        let requester = match txn.get(StateTable::Registers, request_key(request)).await? {
+            Some(bytes) => decode::<RequestRecord>(&bytes)?.requester,
+            None => return Ok(false),
+        };
+        let own = self
+            .roster
+            .members
+            .get(&requester)
+            .is_some_and(|entry| entry.principal == caller.principal);
+        let change = header.claimed_state_change.filter(|change| match change {
+            StateChange::Complete
+            | StateChange::Cancel
+            | StateChange::DeadLetter
+            | StateChange::Dispute => true,
+            StateChange::Accept | StateChange::ResolveDispute => own,
+            _ => false,
+        });
+        let stored = txn.get(StateTable::Registers, timeline_key).await?;
+        let Some(change) = change else {
+            return Ok(dependent && stored.is_some());
+        };
+        let mut timeline: rtk_retention::request::RequestTimeline = stored
+            .map(|bytes| decode(&bytes))
+            .transpose()?
+            .unwrap_or_default();
+        timeline.record(change, digest, now);
+        txn.put(StateTable::Registers, timeline_key, encode(&timeline)?)
+            .await?;
+        Ok(dependent
+            || txn
+                .get(StateTable::Registers, dependents_key)
+                .await?
+                .is_some())
+    }
+
     /// Apply a claimed state change under the fence (§14.2), mirroring the claim into the
     /// store's claim table, which the evidence journal fences attempts against (§10.4).
     async fn apply_claim(
@@ -2371,14 +2531,7 @@ where
         change: StateChange,
         now: Timestamp,
     ) -> BrokerResult<()> {
-        // SDK result messages have their own request/idempotency lineage and name the
-        // work they close through parent_request. Legacy progress transitions name it
-        // directly; both forms must fence the actual work's claim.
-        let request = if header.kind == Kind::Result {
-            header.parent_request.unwrap_or(header.request_id)
-        } else {
-            header.request_id
-        };
+        let request = header.subject_request();
         let Some(request_record) = txn
             .get(StateTable::Registers, request_key(request))
             .await?
@@ -2450,9 +2603,20 @@ where
             StateChange::Decline => {
                 coordinator.decline(caller.device, header.claim_generation, now)?;
             }
-            StateChange::Complete | StateChange::DeadLetter => {
+            StateChange::Complete => {
                 coordinator.release(caller.device, header.claim_generation, now)?;
                 closed = true;
+            }
+            StateChange::DeadLetter => {
+                // Its holder may still redrive it (§10.1), so the claim stays as it is.
+                return match coordinator.state() {
+                    ClaimState::Held(claim)
+                        if claim.accepts(caller.device, header.claim_generation, now) =>
+                    {
+                        Ok(())
+                    }
+                    _ => Err(BrokerError::refused(Outcome::Fenced)),
+                };
             }
             StateChange::Cancel => {
                 let holder = matches!(coordinator.state(), ClaimState::Held(claim)
@@ -2462,7 +2626,10 @@ where
                 }
                 closed = true;
             }
-            StateChange::Accept | StateChange::Dispute | StateChange::ResolveDispute => {
+            StateChange::Accept
+            | StateChange::Dispute
+            | StateChange::ResolveDispute
+            | StateChange::CloseSpace => {
                 return Ok(());
             }
         }
@@ -2605,9 +2772,23 @@ where
         let rights = wake_rights(role_rights, caller.probationary);
         let members = self.roster.principals();
         let mut grants = BTreeMap::new();
+        // The reduction the sender reads is that of the target granted least.
         let mut outcome: Option<(WakeLevel, Outcome)> = None;
+        let mut reduce = |granted: WakeLevel, reduced: Outcome| {
+            if outcome.as_ref().is_none_or(|(level, _)| granted < *level) {
+                outcome = Some((granted, reduced));
+            }
+        };
         for target in request.wake_targets() {
             if !members.contains(target) {
+                // Its endpoint refuses to name an outsider, so this one left meanwhile. The
+                // roster tells any member as much.
+                reduce(
+                    WakeLevel::None,
+                    Outcome::WakeDenied {
+                        reason: Some(rtk_types::WakeReason::NotInSpace),
+                    },
+                );
                 continue;
             }
             let consent_ceiling = match self.shared.consent_filter(*target).await? {
@@ -2638,12 +2819,8 @@ where
                 grants.insert(*target, grant.granted);
                 let _ = self.cycles.record_edge(now, caller.principal, *target);
             }
-            if let Some(reduced) = grant.outcome()
-                && outcome
-                    .as_ref()
-                    .is_none_or(|(level, _)| grant.granted < *level)
-            {
-                outcome = Some((grant.granted, reduced));
+            if let Some(reduced) = grant.outcome() {
+                reduce(grant.granted, reduced);
             }
         }
         Ok((grants, outcome.map(|(_, outcome)| outcome)))
@@ -2949,6 +3126,9 @@ where
             }
             return self.accepted(prior.seq, true).await;
         }
+        if !commit.adds.is_empty() {
+            self.require_open()?;
+        }
         crate::mls::check_epoch(envelope.epoch, state.epoch)?;
         // Something sequenced since, or the time, may have taken the right this commit rests on. What
         // changes authority is sealed, so any control counts whose sender could change it then. The
@@ -3142,10 +3322,11 @@ where
         };
         let rotated = commit.rotation.map(|rotated| rotated.certificate);
         let mut consents = commit.consents.into_iter();
+        let mut next = state;
         let record = LogRecord::Commit(CommitRecord {
             header: commit.header,
             mls: commit.mls,
-            accepted_at: now,
+            accepted_at: next.stamp(now),
             epoch: envelope.epoch,
             adds: commit.adds,
             removes: commit.removes,
@@ -3190,7 +3371,6 @@ where
             entry.certificate = certificate;
         }
         roster.epoch = envelope.epoch.saturating_add(1);
-        let mut next = state;
         next.next_seq = Seq(acceptance.seq.0 + 1);
         next.epoch = roster.epoch;
         next.roster_version = next.roster_version.saturating_add(1);
@@ -3222,7 +3402,19 @@ where
         self.queue_pointers(&mut txn, &record, acceptance.seq, caller.device)
             .await?;
         machine.commit(request, &decision)?;
+        if !removed.is_empty() {
+            // A message may have waited only for the acknowledgment of a device that left (§8.4).
+            txn.put(
+                StateTable::Registers,
+                crate::retention_policy::deadline_key(),
+                encode(&Some(now))?,
+            )
+            .await?;
+        }
         txn.commit().await?;
+        if !removed.is_empty() {
+            self.retention_next = Some(now);
+        }
         self.state = next;
         self.roster = roster;
         self.backlog.push_back(StoredAcceptance {
@@ -3265,6 +3457,7 @@ where
     ) -> BrokerResult<()> {
         self.shared.journals.require_not_fail_closed()?;
         self.member(&caller)?;
+        let now = self.now();
         let key = caller.key;
         let checked = receipts.clone();
         let space = self.space;
@@ -3290,6 +3483,7 @@ where
             return Err(BrokerError::refused(Outcome::Malformed));
         }
         let mut delivered_through: Option<Seq> = None;
+        let mut acknowledged = false;
         for signed in &receipts {
             let digest = rtk_proto::tagged_digest("ratatoskr.broker.receipt", signed)?;
             txn.put(
@@ -3298,6 +3492,28 @@ where
                 encode(signed)?,
             )
             .await?;
+            if signed.statement.kind() == ReceiptKind::AcknowledgedByAgent
+                && let ReceiptSubject::Message(reference) = signed.statement.subject()
+                && let Some(ciphertext) = txn.ciphertext(reference.seq).await?
+            {
+                let record = LogRecord::decode(&ciphertext)?;
+                let recipients =
+                    crate::acknowledgment::recipients(&record, reference.seq, &self.roster);
+                if recipients.contains(&device) && record.digest()? == reference.header_digest {
+                    let key = crate::acknowledgment::key(reference.seq);
+                    let mut held: Acknowledgments = txn
+                        .get(StateTable::Registers, key)
+                        .await?
+                        .map(|bytes| decode(&bytes))
+                        .transpose()?
+                        .unwrap_or_default();
+                    held.entry(device).or_insert_with(|| signed.clone());
+                    txn.put(StateTable::Registers, key, encode(&held)?).await?;
+                    if recipients.iter().all(|device| held.contains_key(device)) {
+                        acknowledged = true;
+                    }
+                }
+            }
             if signed.statement.kind() == ReceiptKind::DeliveredToEndpoint
                 && let ReceiptSubject::Message(reference) = signed.statement.subject()
             {
@@ -3309,16 +3525,31 @@ where
                 ReceiptKind::AcknowledgedByAgent | ReceiptKind::ActedUpon
             ) && let ReceiptSubject::Message(reference) = signed.statement.subject()
             {
-                let target = crate::quorum::QuorumTarget::Message(*reference);
-                self.arrive(&mut txn, &target, caller.principal, self.shared.now())
-                    .await?;
+                // A burn removed what was counted, and nothing is counted after it.
+                if !self.is_burned(&mut txn, reference.seq).await? {
+                    let target = crate::quorum::QuorumTarget::Message(*reference);
+                    self.arrive(&mut txn, &target, caller.principal, self.shared.now())
+                        .await?;
+                }
             }
         }
         if let Some(seq) = delivered_through {
             txn.set_cursor(caller.device, seq).await?;
             txn.prune_acknowledged(caller.device).await?;
         }
+        if acknowledged {
+            // The burn is due now (§8.4); stored with the receipts, so a crash cannot lose it.
+            txn.put(
+                StateTable::Registers,
+                crate::retention_policy::deadline_key(),
+                encode(&Some(now))?,
+            )
+            .await?;
+        }
         txn.commit().await?;
+        if acknowledged {
+            self.retention_next = Some(now);
+        }
         for signed in receipts {
             let ReceiptSubject::Message(reference) = signed.statement.subject() else {
                 continue;
@@ -3352,6 +3583,16 @@ where
         Ok(())
     }
 
+    /// Whether the message at `seq` burned.
+    async fn is_burned(&self, txn: &mut P::Txn, seq: Seq) -> BrokerResult<bool> {
+        Ok(txn
+            .get(StateTable::Registers, crate::delivery_outcome::key(seq))
+            .await?
+            .map(|bytes| decode::<crate::delivery_outcome::DeliveryHistory>(&bytes))
+            .transpose()?
+            .is_some_and(|history| history.burned))
+    }
+
     /// Count a member that acknowledged a message or claimed a request (§6.6).
     async fn arrive(
         &self,
@@ -3360,7 +3601,7 @@ where
         principal: PrincipalId,
         now: Timestamp,
     ) -> BrokerResult<()> {
-        let key = crate::quorum::key(target)?;
+        let key = crate::quorum::key(target);
         let mut presence: crate::quorum::Presence =
             match txn.get(StateTable::Registers, key).await? {
                 Some(bytes) => decode(&bytes)?,
@@ -3379,11 +3620,11 @@ where
         caller: Caller,
         asked: crate::quorum::QuorumWatch,
     ) -> BrokerResult<crate::quorum::QuorumState> {
-        use crate::quorum::{MAX_PARTICIPANTS, MAX_WATCHES, QuorumTarget};
+        use crate::quorum::{MAX_PARTICIPANTS, QuorumTarget};
         self.member_write(&caller).await?;
         let lease = self.writable().await?;
         let now = self.shared.now();
-        let key = crate::quorum::key(&asked.target)?;
+        let key = crate::quorum::key(&asked.target);
         let mut txn = self.begin(lease).await?;
         self.sync(&mut txn).await?;
         self.member(&caller)?;
@@ -3402,7 +3643,7 @@ where
             {
                 return Err(BrokerError::refused(Outcome::Malformed));
             }
-            if presence.watches.len() >= MAX_WATCHES {
+            if !presence.has_room(caller.principal, now) {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
             let known = match &asked.target {
@@ -3422,6 +3663,7 @@ where
                         .and_then(|item| LogRecord::decode(&item.ciphertext).ok())
                         .and_then(|record| record.sender());
                     message.space == self.space
+                        && !self.is_burned(&mut txn, message.seq).await?
                         && sender
                             .and_then(|device| self.roster.members.get(&device))
                             .is_some_and(|entry| entry.principal == caller.principal)
@@ -3663,6 +3905,7 @@ where
         retention: Option<rtk_types::RetentionClass>,
     ) -> BrokerResult<AuthorityAck> {
         self.member_write(&caller).await?;
+        self.require_open()?;
         let lease = self.writable().await?;
         let shared = self.shared.clone();
         let now = self.now();
@@ -3674,6 +3917,9 @@ where
             caller.principal,
             floor_update.as_ref().map(|(action, _)| action),
         )?;
+        // Retention comes with every published policy; only an administrator's sets it.
+        let retention =
+            retention.filter(|_| holds(&current.rights_of(caller.principal), rights::ADMIN));
         if policy.card.is_some()
             && (current.visibility != policy.visibility || policy.card != current.card)
         {
@@ -3756,12 +4002,7 @@ where
             tx.commit().await?;
         }
         self.state.policy_generation = self.policy.generation;
-        shared.directory.set(
-            rtk_proto::CardSubject::Space(self.space),
-            (self.policy.visibility == Discoverability::Listed)
-                .then(|| self.policy.card.clone())
-                .flatten(),
-        );
+        self.list();
         self.publish_notices().await?;
         Ok(ack(&outcome))
     }
@@ -3895,6 +4136,42 @@ where
         Ok((decision == Some(target)).then_some(rtk_retention::copy::CopyState::Delivered))
     }
 
+    /// Who can burn a sequenced item on request (§8.4): the author their own message, and holders
+    /// of `burn` the others'. A report is evidence, so of others only the moderators it was made to
+    /// can let go of it (§9.4). A commit or a control is how members got to where they are: one that
+    /// is gone is missing for whoever has yet to read it, so its author needs `burn`, too.
+    fn may_burn(
+        &self,
+        caller: &Caller,
+        record: &LogRecord,
+        header: &rtk_proto::PublicHeader,
+        now: Timestamp,
+    ) -> BrokerResult<()> {
+        let own = self
+            .roster
+            .devices_of(caller.principal)
+            .any(|device| device == header.sender_device);
+        if own && matches!(record, LogRecord::Message(_)) && header.kind != Kind::Control {
+            return Ok(());
+        }
+        if let Some(moderators) = header.reports_to() {
+            return if moderators.contains(&caller.principal) {
+                Ok(())
+            } else {
+                Err(BrokerError::refused(Outcome::PolicyDenied))
+            };
+        }
+        authorize(
+            &self.shared.registry,
+            caller.principal,
+            &self.policy.rights_of(caller.principal),
+            rights::BURN,
+            self.space,
+            None,
+            now,
+        )
+    }
+
     async fn burn(
         &mut self,
         caller: Caller,
@@ -3948,7 +4225,8 @@ where
                     // What changes authority or stops work is no content either: a member that
                     // was away would miss it and hold another state than the rest.
                     LogRecord::Message(message)
-                        if message.header.statement.kind != Kind::Control =>
+                        if message.header.statement.op_class != OpClass::Control
+                            && message.header.statement.kind != Kind::Interrupt =>
                     {
                         message.header.clone()
                     }
@@ -3958,6 +4236,7 @@ where
                         return Err(BrokerError::refused(Outcome::PolicyDenied));
                     }
                 };
+                self.may_burn(&caller, &record, &header.statement, now)?;
                 // The signed header carries the message's retention envelope (§6.3,
                 // §8.3). Refuse before journaling any suppression or publishing a notice.
                 let current = shared
@@ -4145,8 +4424,7 @@ where
 
     /// Open the exchange of a redeemed join ticket, once: what a join request's submission opens,
     /// between the device that redeemed the link and the one that created it, and in a Private
-    /// space too. The room hears
-    /// nothing until the creator admits.
+    /// space too. The room hears nothing until the creator admits.
     async fn open_join_exchange(
         &mut self,
         request: RequestId,
@@ -4307,8 +4585,10 @@ where
             let probationary = self.shared.probationary(org, principal).await?;
             let joiner = crate::limits::Subject::Principal(principal);
             checks.extend(rates.shares(joiner, org, probationary, rates.joins));
+            // No longer than a join counts: the joiner's device chose how long it is good for.
             let left = permission.statement.expires.saturating_since(now);
-            checks.push((once, crate::config::Rate::new(1, left.as_millis())));
+            let window = left.as_millis().min(rates.joins.per_ms);
+            checks.push((once, crate::config::Rate::new(1, window)));
         }
         if unsigned {
             let adder = crate::limits::Subject::Adder(caller.principal);
@@ -4339,7 +4619,7 @@ where
         // state was restored (§4.6): its space need not be listed, and its principal is already
         // a member. Its readmitter answers through the same handoff.
         let rejoining = self.member(&caller).is_ok();
-        if !self.exists() {
+        if !self.exists() || self.closure.is_some() {
             return Err(BrokerError::not_found());
         }
         let key = join_pending_key(request);
@@ -4601,6 +4881,7 @@ where
         if !self.exists() {
             return Err(BrokerError::not_found());
         }
+        self.require_open()?;
         let lease = self.writable().await?;
         let mut txn = self.begin(lease).await?;
         self.sync(&mut txn).await?;
@@ -4650,7 +4931,8 @@ where
                 let Some(mut old) = state else {
                     return Err(BrokerError::not_found());
                 };
-                if old.bridge != caller.principal || offer.is_empty() {
+                // A probationary identity is no bridge, whoever attaches it (§13.3).
+                if old.bridge != caller.principal || caller.probationary || offer.is_empty() {
                     return Err(BrokerError::refused(Outcome::PolicyDenied));
                 }
                 if old.offer.as_ref().is_some_and(|held| *held != offer) {
@@ -4818,6 +5100,7 @@ where
                 if record.executor != caller.device {
                     return Err(BrokerError::refused(Outcome::PolicyDenied));
                 }
+                self.require_open()?;
                 live_claim = Some((record.request_id, record.claim_generation));
                 record.attempt_id
             }
@@ -5001,7 +5284,7 @@ where
         let mut state = self.sync(&mut txn).await?;
         let mut sequenced = Vec::new();
         for (key, mut notice) in notices {
-            notice.accepted_at = now;
+            notice.accepted_at = state.stamp(now);
             notice.epoch = state.epoch;
             let record = LogRecord::Notice(notice);
             let item = txn.append_ciphertext(key, record.encode()?).await?;

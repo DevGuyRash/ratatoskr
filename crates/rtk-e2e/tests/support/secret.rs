@@ -494,7 +494,7 @@ impl Fixture {
     }
     /// What `rtk secret put` answers for `value` under the fixture's policy, adjusted by
     /// `adjust` before submission.
-    async fn submit(
+    pub async fn submit(
         &self,
         value: &[u8],
         adjust: impl FnOnce(&mut serde_json::Value),
@@ -605,7 +605,7 @@ impl Fixture {
         self.pending(status, response).await
     }
     /// The proposal a put named.
-    async fn proposal(
+    pub async fn proposal(
         &self,
         response: &serde_json::Value,
     ) -> (SecretHandleId, rtk_proto::Proposal) {

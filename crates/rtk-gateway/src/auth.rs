@@ -440,6 +440,25 @@ impl AuthStore {
         }
         Ok(())
     }
+    /// Whether a newer record than `release` was accepted for `assistant` already.
+    pub(crate) async fn superseded(
+        &self,
+        assistant: &Assistant,
+        release: &rtk_sdk::services::kt::ReleaseUpdate,
+    ) -> Result<bool> {
+        let key = accepted_key(assistant);
+        let version = release.artifact.version;
+        let private = self.private.clone();
+        Ok(self
+            .compute
+            .submit(move || {
+                private.with_txn(|tx| {
+                    let accepted: Option<rtk_sdk::services::kt::ReleaseArtifact> = get(tx, &key)?;
+                    Ok(accepted.is_some_and(|accepted| accepted.version > version))
+                })
+            })?
+            .await??)
+    }
     /// An operator's own failed check (A1: "not shown (date)"). It needs no signature, because
     /// it can only close what a signed record opened.
     pub async fn record_failed_examination(&self, assistant: Assistant) -> Result<()> {

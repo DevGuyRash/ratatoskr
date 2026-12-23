@@ -302,9 +302,13 @@ impl Group {
             .sender_ratchet_configuration(SenderRatchetConfiguration::new(0, 1000))
             .use_ratchet_tree_extension(true)
             .build();
-        let staged = ProcessedWelcome::new_from_welcome(p, &config, welcome)
+        // A member that has not committed since it joined still has the leaf of its KeyPackage,
+        // whose lifetime bounds when it could be added, not how long it stays (RFC 9420 §7.3
+        // leaves this check to the application). Each member's certificate is checked below.
+        let staged = StagedWelcome::build_from_welcome(p, &config, welcome)
             .map_err(Error::from)?
-            .into_staged_welcome(p, None)
+            .skip_lifetime_validation()
+            .build()
             .map_err(Error::from)?;
         if staged.group_context().group_id() != &handle.id() {
             return Err(Error::JoinConsent);

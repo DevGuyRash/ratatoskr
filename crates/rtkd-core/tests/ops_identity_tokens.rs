@@ -632,27 +632,17 @@ async fn two_member_spaces_enforce_administration_invitation_projection_and_thre
     );
     // Bob's outbox must share the fixture sequencer's total order.
     receipts.drain(b, Some(a)).await;
-    let invite = complete(
-        alice
-            .call::<ops::SpaceInvite>(&MemberRequest {
-                space: space.space,
-                principal: bob.runtime.principal(),
-            })
-            .await,
-    );
-    assert!(matches!(
-        rtk_codec::from_slice::<rtk_sdk::TypedDecision>(
-            &invite.proposal.decode().unwrap().decision
-        )
-        .unwrap(),
-        rtk_sdk::TypedDecision::OutgoingInvitation { .. }
-    ));
+    // Bob is in already: there is nobody left to bring in.
+    let invite = |principal| InviteRequest {
+        space: space.space,
+        target: PrincipalTarget::Id { principal },
+        note: None,
+    };
+    let again = invite(bob.runtime.principal());
+    assert!(complete(alice.call::<ops::SpaceInvite>(&again).await).accepted);
     refuse(
-        bob.call::<ops::SpaceInvite>(&MemberRequest {
-            space: space.space,
-            principal: alice.runtime.principal(),
-        })
-        .await,
+        bob.call::<ops::SpaceInvite>(&invite(alice.runtime.principal()))
+            .await,
         Outcome::PolicyDenied,
     );
     refuse(
@@ -1550,6 +1540,8 @@ pub(crate) async fn member_pair_with_sibling(sibling: bool) -> (Api, Api, Ordere
             )
             .await
             .unwrap();
+        // An endpoint that was opened before waits for these feeds before it acts on them.
+        endpoint.complete_resync().await.unwrap();
     }
     (alice, bob, receipts)
 }

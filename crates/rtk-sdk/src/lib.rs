@@ -82,6 +82,11 @@ pub mod services {
 }
 
 mod acceptance;
+mod acknowledgment;
+mod activation;
+pub use activation::{
+    ActivationEnd, ActivationRun, FollowedRegister, OpenRequest, Unread, UnreadPage,
+};
 mod admission_key;
 pub use acceptance::{AcceptanceView, EvidenceCitation};
 mod andon;
@@ -93,7 +98,7 @@ mod attachment;
 mod auto_admit;
 pub use auto_admit::AutoAdmitRule;
 mod availability;
-pub use availability::{MemberAvailability, QuietHours};
+pub use availability::{Availability, MemberAvailability, QuietHoursShown};
 mod authority;
 mod backup;
 mod bridge_approval;
@@ -120,6 +125,7 @@ mod consent_review;
 mod contacts;
 mod contradiction;
 mod coordination;
+mod credential_renewal;
 mod custodian_kt;
 mod declaration;
 mod delegate;
@@ -140,7 +146,7 @@ mod extension;
 pub mod external;
 pub use egress::{EgressGrowth, StandingPath};
 pub use join_link::{Guest, JoinLinks, MAX_JOIN_USES};
-pub use link_enroll::{EnrollSpec, LinkEnrollment};
+pub use link_enroll::{EnrollSpec, LinkAnswer, LinkEnrollment};
 pub use link_join::{LinkParty, LinkRedemption, OpenedJoinTicket};
 mod facts;
 mod transparency;
@@ -173,6 +179,7 @@ mod identity_ticket;
 mod introduction;
 mod join;
 mod join_flow;
+mod join_packages;
 mod space_archive;
 pub use contact::{IntroductionKey, IntroductionStatus, SentIntroduction};
 mod join_link;
@@ -205,7 +212,7 @@ mod quiet_hours;
 mod quorum;
 mod reminder;
 pub use reminder::{Reminder, ReminderId};
-pub use security_answers::HeldVisibility;
+pub use security_answers::{CheckedConditions, HeldVisibility};
 mod outbound;
 mod outbox;
 mod posts;
@@ -225,6 +232,9 @@ mod rejoin;
 mod reporting;
 mod reputation;
 mod request;
+mod request_close;
+mod reshare;
+pub use reshare::Provenance;
 mod request_lifecycle;
 mod safety;
 mod search;
@@ -240,6 +250,8 @@ mod secret_carry;
 mod secret_consent;
 pub mod secret_gate;
 mod space;
+mod space_close;
+pub use space_close::SpaceClosure;
 pub mod space_management;
 mod store;
 mod trust;
@@ -268,8 +280,8 @@ pub use bundle::{BundleImport, ImportedItem};
 pub use capability::IssuerKey;
 pub use ceremony::{
     AddedDevice, AdmissionApproval, AirlockDecision, CeremonyLabel, ContradictionDecision,
-    EvidenceGapDecision, GrowthDecision, HumanApprovalDecision, IntroductionDecision,
-    RecoverySetupDecision, RenderedProposal, Separation, TypedDecision,
+    EvidenceGapDecision, GapResolution, GrowthDecision, HumanApprovalDecision,
+    IntroductionDecision, RecoverySetupDecision, RenderedProposal, Separation, TypedDecision,
     complete as verify_confirmation, decision as proposal_decision, proposal as make_proposal,
     render as render_proposal,
 };
@@ -329,7 +341,7 @@ pub use posts::{FoundPosts, Post};
 pub use posture::{ControllerLocation, MemberPosture};
 pub use push::{PushPlatform, PushStatus};
 pub use qr::QrReceiver;
-pub use quiet_hours::QuietHoursView;
+pub use quiet_hours::{BrokerQuietHours, QuietHoursReach, QuietHoursView};
 pub use quorum::{QuorumProgress, QuorumRecord, QuorumWakeSpec};
 pub use read_claim::{ReadClaimGrant, ReadClaimRequest};
 pub use receive::{DeliveryReport, Erasure, HistoryEntry, HistoryStatus, Refusal, VisibleMessage};
@@ -343,8 +355,8 @@ pub use reinitialize::{
 pub use rejoin::{RejoinRequest, RejoinState, StartupState};
 pub use reporting::{
     EncryptedReport, MAX_REASON, MAX_REPORTED, REPORT_OPERATION, ReceivedReport, ReportBundle,
-    ReportPlan, ReportRecipient, ReportSystem, ReportedMessage, Reporting, ReportingPolicy,
-    VerifiedMessage,
+    ReportDraft, ReportPlan, ReportRecipient, ReportSystem, ReportedMessage, Reporting,
+    ReportingPolicy, VerifiedMessage,
 };
 pub use reputation::{
     REPUTATION_HALF_LIFE, REPUTATION_RESPONSE_CONTROL, ReputationResponse, ReputationSignal,
@@ -355,11 +367,12 @@ pub use rtk_broker::wire::PostOrder;
 pub use rtk_identity::{BindingEvidence, BindingRevocationProof};
 pub use rtk_kt::ForkResponse;
 pub use rtk_retention::report::REPORTING_LIMITS;
-pub use secret_consent::{OfferedSecret, SecretConsent, SecretRecipient};
+pub use secret_consent::{OfferedSecret, SecretConsent, SecretNotice, SecretRecipient};
+pub use secret_gate::SecretStanding;
 pub use space::{
-    AirlockItem, DirectSpace, Invitation, JoinDecision, JoinOffer, MembershipChanges,
-    PendingAdmission, PolicyStatement, RegisterWriters, SpaceInfo, SpaceKind, SpacePolicy,
-    SpacePosition, SpaceState, Welcome,
+    AirlockItem, DirectSpace, IncomingDirect, Invitation, JoinDecision, JoinOffer,
+    MembershipChanges, PendingAdmission, PolicyStatement, RegisterWriters, SpaceInfo, SpaceKind,
+    SpacePolicy, SpacePosition, SpaceState, Welcome,
 };
 pub use trust::OrgRootStatement;
 pub use verification::VerifiedWithin;

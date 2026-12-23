@@ -5,9 +5,11 @@
 use crate::endpoint::Ctx;
 use crate::space::{self, PendingAdmission};
 use crate::{BrokerClient, Endpoint, JoinHandoff, Result};
-use rtk_types::{HasOutcome, LinkId, Outcome, PrincipalId, RequestId, SpaceId, Timestamp};
+use rtk_types::{
+    DeviceId, HasOutcome, LinkId, Outcome, PrincipalId, RequestId, SpaceId, Timestamp,
+};
 use serde::{Deserialize, Serialize};
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use tokio::{sync::watch, task::JoinSet};
 
 const FLOW: &str = "join-flow";
@@ -99,11 +101,22 @@ pub(crate) enum Decision {
     Approved,
     /// The requester's answer is being carried out.
     Admitting,
+    /// Another device approved it, and only that one takes it back.
+    Elsewhere(PrincipalId, DeviceId),
     Final,
 }
-pub(crate) fn decision(ctx: &Ctx<'_>, request: RequestId) -> Result<Decision> {
-    let Some(flow) = ctx.tx.get::<Flow>(FLOW, request.as_bytes())? else {
-        return Ok(Decision::None);
+pub(crate) fn decision(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<Decision> {
+    // An exchange about a request into another space that has the same ID is not about this one.
+    let Some(flow) = ctx
+        .tx
+        .get::<Flow>(FLOW, request.as_bytes())?
+        .filter(|flow| flow.progress.space == space)
+    else {
+        return Ok(match elsewhere(ctx, space, request)? {
+            None => Decision::None,
+            Some(by) if by.approved => Decision::Elsewhere(by.principal, by.device),
+            Some(_) => Decision::Final,
+        });
     };
     if matches!(flow.phase, Phase::Commit { .. }) {
         return Ok(Decision::Admitting);
@@ -122,6 +135,133 @@ pub(crate) fn decision(ctx: &Ctx<'_>, request: RequestId) -> Result<Decision> {
         Decision::Final
     })
 }
+
+/// The sealed control in which an approver tells the others who may decide what it decided.
+pub(crate) const DECISION_CONTROL: &str = "rtk-sdk.join-decision";
+/// What another device decided, by space and request.
+const ELSEWHERE: &str = "join-decision-elsewhere";
+#[derive(Serialize, Deserialize)]
+struct DecisionNotice {
+    request: RequestId,
+    approved: bool,
+}
+#[derive(Serialize, Deserialize)]
+struct Elsewhere {
+    principal: PrincipalId,
+    device: DeviceId,
+    approved: bool,
+}
+fn elsewhere(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<Option<Elsewhere>> {
+    ctx.tx
+        .get(ELSEWHERE, &crate::join::request_key(space, request))
+}
+/// Tell the other devices that may decide requests into `space` what this one decided.
+fn announce(ctx: &mut Ctx<'_>, space: SpaceId, request: RequestId, approved: bool) -> Result<()> {
+    let record = space::load(ctx.tx, space)?;
+    let others: BTreeSet<_> = space::roster(ctx, space)?
+        .into_iter()
+        .filter(|member| member.device != ctx.inner.device)
+        .map(|member| member.principal)
+        .filter(|principal| may_decide(ctx, &record, *principal))
+        .collect();
+    if others.is_empty() || !record.is_operational() {
+        return Ok(());
+    }
+    let mut compose = crate::Compose::new(
+        space,
+        record.main_thread,
+        rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+            name: DECISION_CONTROL.into(),
+            body: rtk_codec::to_vec(&DecisionNotice { request, approved })?,
+        }),
+    );
+    compose.audience = rtk_proto::Audience::Principals(others);
+    crate::outbox::queue(ctx, compose).map(drop)
+}
+fn may_decide(ctx: &Ctx<'_>, record: &space::SpaceRecord, principal: PrincipalId) -> bool {
+    ["admit", "invite"]
+        .iter()
+        .any(|right| record.policy.holds_at(principal, right, ctx.now))
+}
+/// Keep what another approver says it decided. It is for this device's reader alone: nobody is
+/// admitted or refused by it, and the broker holds the exchange to the first decision anyway.
+pub(crate) fn apply_decision(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    (principal, device): (PrincipalId, DeviceId),
+    bytes: &[u8],
+) -> Result<()> {
+    let notice: DecisionNotice = rtk_codec::from_slice(bytes)?;
+    let record = space::load(ctx.tx, space)?;
+    let held = elsewhere(ctx, space, notice.request)?;
+    if !may_decide(ctx, &record, principal) || held.is_some_and(|held| held.device != device) {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    if crate::join::find(ctx, Some(space), notice.request)?.is_none() {
+        return Ok(());
+    }
+    ctx.tx.put(
+        ELSEWHERE,
+        &crate::join::request_key(space, notice.request),
+        &Elsewhere {
+            principal,
+            device,
+            approved: notice.approved,
+        },
+    )
+}
+
+/// Keep an undecided request as decided: nobody is let in by it any more.
+fn settle(ctx: &Ctx<'_>, asked: &crate::join::PendingJoinRequest) -> Result<()> {
+    // An exchange that runs under the same ID for another space goes on.
+    if running(ctx, asked.request)? {
+        return ctx.tx.delete(
+            crate::store::kind::JOIN_REQUEST,
+            &crate::join::request_key(asked.space, asked.request),
+        );
+    }
+    let mut flow = Flow {
+        progress: JoinProgress {
+            space: asked.space,
+            request: asked.request,
+            expires: asked.expires,
+            status: JoinStatus::NotAdmitted,
+        },
+        phase: Phase::Done,
+        link: None,
+        retries: 0,
+        sent: false,
+    };
+    ctx.tx.put(
+        SUBJECT,
+        asked.request.as_bytes(),
+        &(asked.space, asked.requester),
+    )?;
+    terminal(ctx, &mut flow, JoinStatus::NotAdmitted)
+}
+fn running(ctx: &Ctx<'_>, request: RequestId) -> Result<bool> {
+    let flow = ctx.tx.get::<Flow>(FLOW, request.as_bytes())?;
+    Ok(flow.is_some_and(|flow| flow.progress.status == JoinStatus::Pending))
+}
+/// `device` came into `space`, by whatever way and whoever let it in: what it still asks for
+/// there needs no decision any more.
+pub(crate) fn came_in(ctx: &Ctx<'_>, space: SpaceId, device: DeviceId) -> Result<()> {
+    let asked = ctx.tx.scan::<crate::join::PendingJoinRequest>(
+        crate::store::kind::JOIN_REQUEST,
+        space.as_bytes(),
+    )?;
+    for (_, asked) in asked {
+        if asked.device == device
+            && matches!(
+                decision(ctx, space, asked.request)?,
+                Decision::None | Decision::Elsewhere(..)
+            )
+        {
+            settle(ctx, &asked)?;
+        }
+    }
+    Ok(())
+}
 /// End the requests of `principal` into `space`, or of everybody, whether they wait for a decision
 /// or were approved. One that waits is kept as decided, so that it does not come in again.
 pub(crate) fn end_requests(
@@ -136,25 +276,9 @@ pub(crate) fn end_requests(
         if asked.space != space || principal.is_some_and(|gone| gone != asked.requester) {
             continue;
         }
-        match decision(ctx, asked.request)? {
+        match decision(ctx, asked.space, asked.request)? {
             Decision::Approved => ctx.tx.put(WITHDRAWN, asked.request.as_bytes(), &())?,
-            Decision::None => {
-                let mut flow = Flow {
-                    progress: JoinProgress {
-                        space,
-                        request: asked.request,
-                        expires: asked.expires,
-                        status: JoinStatus::NotAdmitted,
-                    },
-                    phase: Phase::Done,
-                    link: None,
-                    retries: 0,
-                    sent: false,
-                };
-                ctx.tx
-                    .put(SUBJECT, asked.request.as_bytes(), &(space, asked.requester))?;
-                terminal(ctx, &mut flow, JoinStatus::NotAdmitted)?;
-            }
+            Decision::None | Decision::Elsewhere(..) => settle(ctx, &asked)?,
             Decision::Admitting | Decision::Final => {}
         }
     }
@@ -167,17 +291,22 @@ fn terminal(ctx: &Ctx<'_>, flow: &mut Flow, status: JoinStatus) -> Result<()> {
         crate::link_join::forget_credential(ctx, link)?;
     }
     crate::join::forget_own(ctx, flow.progress.request)?;
+    ctx.tx.delete(
+        ELSEWHERE,
+        &crate::join::request_key(flow.progress.space, flow.progress.request),
+    )?;
     ctx.tx.delete(WITHDRAWN, flow.progress.request.as_bytes())?;
     ctx.tx.delete(
         crate::store::kind::JOIN_REQUEST,
-        flow.progress.request.as_bytes(),
+        &crate::join::request_key(flow.progress.space, flow.progress.request),
     )?;
     store(ctx, flow)
 }
 
 /// Take an approval back. A requester that may hold the invitation is refused with its offer; one
 /// that cannot is declined instead of invited.
-fn take_back(ctx: &Ctx<'_>, request: RequestId) -> Result<()> {
+fn take_back(ctx: &mut Ctx<'_>, space: SpaceId, request: RequestId) -> Result<()> {
+    announce(ctx, space, request, false)?;
     if let Some(mut flow) = ctx.tx.get::<Flow>(FLOW, request.as_bytes())?
         && !flow.sent
         && let Phase::Send { payload, next, .. } = &mut flow.phase
@@ -317,9 +446,8 @@ pub(crate) fn explain_request(
     request: RequestId,
 ) -> Result<rtk_explain::explain::JoinRequestReport> {
     let flow: Option<Flow> = ctx.tx.get(FLOW, request.as_bytes())?;
-    let pending: Option<crate::join::PendingJoinRequest> = ctx
-        .tx
-        .get(crate::store::kind::JOIN_REQUEST, request.as_bytes())?;
+    let space = flow.as_ref().map(|flow| flow.progress.space);
+    let pending = crate::join::find(ctx, space, request)?;
     let subject: Option<(SpaceId, PrincipalId)> = ctx.tx.get(SUBJECT, request.as_bytes())?;
     let (space, requester) = subject
         .or_else(|| pending.as_ref().map(|p| (p.space, p.requester)))
@@ -404,16 +532,37 @@ impl Endpoint {
     /// decline takes an earlier approval back until the requester's answer is being carried out,
     /// when it is too late: `cas-conflict`.
     pub async fn queue_join_decision(&self, request: RequestId, approve: bool) -> Result<()> {
+        self.decide_join(None, request, approve).await
+    }
+    /// [`queue_join_decision`](Self::queue_join_decision) about the request into `space`, for an
+    /// ID that names requests into several.
+    pub async fn decide_join(
+        &self,
+        space: Option<SpaceId>,
+        request: RequestId,
+        approve: bool,
+    ) -> Result<()> {
         self.run_changed(move |ctx| {
-            let pending = crate::join::pending_request(ctx, request)?;
-            match decision(ctx, request)? {
+            let pending = crate::join::pending_request(ctx, space, request)?;
+            match decision(ctx, pending.space, request)? {
+                // Exchanges go by their ID: this one starts when the other is over.
+                Decision::None if running(ctx, request)? => {
+                    return Err(Outcome::CasConflict.into());
+                }
                 Decision::None => {}
                 Decision::Approved if approve => return Ok(()),
-                Decision::Approved => return take_back(ctx, request),
+                Decision::Approved => return take_back(ctx, pending.space, request),
                 Decision::Admitting if approve => return Ok(()),
-                Decision::Admitting => return Err(Outcome::CasConflict.into()),
+                Decision::Admitting | Decision::Elsewhere(..) => {
+                    return Err(Outcome::CasConflict.into());
+                }
+                // Somebody else declined it.
+                Decision::Final if elsewhere(ctx, pending.space, request)?.is_some() => {
+                    return Err(Outcome::CasConflict.into());
+                }
                 Decision::Final => return Err(Outcome::NotAdmitted.into()),
             }
+            announce(ctx, pending.space, request, approve)?;
             let (payload, next) = if approve {
                 let invitation =
                     space::invite_requested(ctx, pending.space, pending.requester, pending.intent)?;
@@ -449,6 +598,16 @@ impl Endpoint {
                     sent: false,
                 },
             )
+        })
+        .await
+    }
+    /// How a decision of this device's went, once the broker has it. `None` while it is on its way.
+    pub async fn sent_join_decision(&self, request: RequestId) -> Result<Option<JoinStatus>> {
+        self.run(move |ctx| {
+            let flow = ctx.tx.get::<Flow>(FLOW, request.as_bytes())?;
+            Ok(flow
+                .filter(|flow| !matches!(flow.phase, Phase::Send { .. }))
+                .map(|flow| flow.progress.status))
         })
         .await
     }
@@ -537,16 +696,24 @@ impl Endpoint {
                 | Phase::Commit { requester, .. } => Some(*requester),
                 _ => None,
             };
+            // The broker takes a step of an exchange once, and `cas-conflict` says that the exchange
+            // is over: somebody else decided, or the other side ended it.
+            let (sends, answers) = match &flow.phase {
+                Phase::Send { next, .. } => (true, matches!(next, AfterSend::Welcome)),
+                _ => (false, false),
+            };
             let result = self.advance_join(client, kt, flow).await;
             if let Err(error) = result {
                 let outcome = error.outcome();
-                if waits_for_retry(&error) {
+                let over = sends && outcome == Outcome::CasConflict;
+                if waits_for_retry(&error) && !over {
                     tracing::debug!(%request, %outcome, "join waits for retry");
                 } else {
                     self.run_changed(move |ctx| {
                         if let Some(mut flow) = ctx.tx.get::<Flow>(FLOW, request.as_bytes())? {
                             let status = if outcome == Outcome::NotFound
                                 || outcome == Outcome::NotAdmitted
+                                || (over && answers)
                             {
                                 JoinStatus::NotAdmitted
                             } else {
@@ -609,7 +776,7 @@ impl Endpoint {
             let sending = flow.clone();
             let stands = self
                 .run(move |ctx| {
-                    let stands = decision(ctx, request)? == Decision::Approved;
+                    let stands = decision(ctx, space, request)? == Decision::Approved;
                     if stands {
                         store(ctx, &sending)?;
                     }
@@ -801,8 +968,14 @@ impl Endpoint {
                                         consume: Box::new(consume),
                                     }
                                 } else {
+                                    // This asks about the running exchange. `judge_request` asks about the one the
+                                    // invitation names, which may be an earlier one, or none.
+                                    if withdrawn(ctx, request)? {
+                                        return Err(Outcome::NotAdmitted.into());
+                                    }
                                     // What was approved is the KeyPackage the request named.
-                                    let asked = crate::join::pending_request(ctx, request)?;
+                                    let asked =
+                                        crate::join::pending_request(ctx, Some(space), request)?;
                                     if offer.consent.statement.key_package_ref != asked.key_package
                                     {
                                         return Err(Outcome::NotAdmitted.into());

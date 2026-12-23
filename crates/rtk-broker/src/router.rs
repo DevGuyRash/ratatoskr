@@ -67,14 +67,15 @@ pub struct Listing {
     pub device: DeviceId,
     /// What KT is to say of its principal.
     pub entry: rtk_kt::KtEntry,
-    /// The announcement of the recovery that admitted the device, journaled before KT names it
-    /// (§4.6).
-    pub recovery: Option<rtk_identity::IdentityRecord>,
+    /// The announcement of every recovery that admitted one of its devices, journaled before KT
+    /// names that device (§4.6).
+    pub recoveries: Vec<rtk_identity::IdentityRecord>,
 }
 
-/// The secret owner/custodian's authority check (§7.11, §18.6). The broker cannot infer
-/// entitlement from a public principal credential: secret ownership and policy are sealed.
-/// The assembler supplies the service that holds that policy. Absence or failure denies.
+/// A deployment's own narrowing of which secret revocations its broker journals (§7.11).
+/// Without one, any current member of the space of creation may ask for one, within its rate. The
+/// broker cannot know whose secret a handle names, since the policy is sealed: it journals who
+/// asked, and each device that holds the secret counts only its creator's word.
 pub trait SecretRevocations: Send + Sync {
     fn authorize(
         &self,
@@ -371,8 +372,8 @@ pub enum LinkAnswer {
     /// The uniform not-found: an unknown, expired, revoked and already redeemed link are
     /// indistinguishable (§13.4).
     NotFound,
-    /// The link takes no more for now. Only a caller that proved it holds the link's credential
-    /// is told.
+    /// This request did nothing, and the same one may be made again: the link takes no more for
+    /// now, or a passing fault kept this broker from looking.
     Busy,
     /// The answer depends on somebody else, who may take a while. The caller waits for it
     /// without holding a place among the workers that serve links.
@@ -394,6 +395,12 @@ impl From<Option<LinkResponse>> for LinkAnswer {
 pub trait LinkService: Send + Sync {
     /// Answer `request`.
     fn serve(&self, request: LinkRequest) -> Pin<Box<dyn Future<Output = LinkAnswer> + Send + '_>>;
+
+    /// What a `POST` with a body is told when this broker stops before the service answered it:
+    /// it may have taken effect. The same for every link, whether there is one or not.
+    fn interrupted(&self) -> LinkAnswer {
+        LinkAnswer::NotFound
+    }
 }
 
 /// Where a socketless member's frames go: the frames a WSS session would carry (ciphertext,

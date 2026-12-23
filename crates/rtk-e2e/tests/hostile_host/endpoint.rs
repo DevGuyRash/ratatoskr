@@ -420,7 +420,6 @@ fn package(origins: &[String], tag: u8, logs: bool, at_least_once: bool) -> Exte
         e3_stance: E3Stance::AtMostOnce,
         duplicate_tolerant: false,
         external_retention: None,
-        lookup: None,
         approval_required: false,
         human_ceremony: false,
         // The sinks answer 200, which this operation's contract accepts as done.
@@ -931,6 +930,7 @@ async fn an_instance_with_the_most_unfinished_effects_begins_no_more() {
             fixture.space,
             unknown_requests[0],
             rtk_proto::Resolution::Abandoned,
+            String::new(),
         )
         .await
         .unwrap();
@@ -1181,6 +1181,7 @@ async fn a_reconciled_effect_is_released_by_the_process_and_no_longer_reported()
             fixture.space,
             request,
             rtk_proto::Resolution::Abandoned,
+            String::new(),
         )
         .await
         .unwrap();

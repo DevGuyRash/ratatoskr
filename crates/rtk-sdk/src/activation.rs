@@ -1,0 +1,731 @@
+//! The hand-over of validated wakes to an agent run (§11.5, §11.7, §17.1 tiers B, D and F).
+//!
+//! A run takes every wake that is due into one durable record, in the transactions that clear
+//! those wakes through the dispatch gates. The record outlives the process that launches the
+//! agent: a run ends exactly once, as completed, failed, or never started, and what that means
+//! for its messages is decided here. A failed run is a failed handling attempt, retried with
+//! backoff and quarantined at the bound (§10.1); a run that never started costs its messages
+//! nothing.
+//!
+//! The unread index lists the messages an agent has not acknowledged and the wake tier that
+//! presented each one, so a briefing shows a message's content once.
+
+use rtk_proto::{Receipt, ReceiptKind, ReceiptSubject, Signed};
+use rtk_types::{
+    ActivationId, DurationMs, HasOutcome, MessageRef, Outcome, PrincipalId, RequestId, Seq,
+    SpaceId, ThreadId, Timestamp, WakeLevel, WakeTier,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::dispatch::{self, Dispatched, InboxEntry, InboxState, Pass};
+use crate::endpoint::{Ctx, Endpoint};
+use crate::error::{Result, SdkError};
+use crate::receive;
+use crate::space;
+use crate::store::{Tx, kind, seq_key};
+
+const RUN: &[u8] = b"activation-run";
+/// Received messages this principal has not acknowledged, with the tier that presented them.
+const UNREAD: &str = "inbox-unread";
+/// Wakes handed to a running agent's hook that has not confirmed them, with when.
+const HANDED: &str = "wake-handed";
+/// A hook that has not confirmed a briefing by now did not deliver it: the harnesses are told
+/// to wait half as long.
+const HANDED_FOR: DurationMs = DurationMs::from_secs(60);
+/// Receipts this device issued about dispatches and the ones recipients returned for its own
+/// messages, by message, issuer and kind.
+const RECEIPT_SEEN: &str = "receipt-seen";
+
+/// The run an agent has been given wakes for. One endpoint is one agent, so it has at most one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivationRun {
+    /// The run.
+    pub id: ActivationId,
+    /// When its first wake was taken.
+    pub prepared_at: Timestamp,
+    /// Whether the launch was authorized: from then on the agent may have run.
+    pub started: bool,
+    /// The wakes it carries.
+    pub messages: Vec<MessageRef>,
+    /// The messages its briefing shows, wakes and others, once it is started.
+    pub shown: Vec<MessageRef>,
+}
+
+/// How a run ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActivationEnd {
+    /// The agent never ran. Its wakes are due again at once and no attempt is counted.
+    NotStarted,
+    /// The agent took the briefing and ended normally.
+    Completed,
+    /// The agent could not start, crashed, ran past its limit or was interrupted.
+    Failed(Outcome),
+}
+
+/// A received message this principal has not acknowledged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unread {
+    /// The inbox entry, with its flags.
+    pub entry: InboxEntry,
+    /// When the broker delivered it.
+    pub at: Timestamp,
+    /// Whether its burn class limits how often it may be shown: listing it shows nothing.
+    pub limited_views: bool,
+}
+
+/// The unread messages no briefing has shown yet, and how many exist besides.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UnreadPage {
+    /// Oldest first in each space.
+    pub messages: Vec<Unread>,
+    /// Messages not shown yet beyond the ones listed.
+    pub more: usize,
+    /// Messages an earlier briefing showed that are still not acknowledged.
+    pub presented: usize,
+    /// Whether a briefing has something new to show: a message among them whose views are not
+    /// limited. A briefing only names the others, which makes them no less new.
+    pub fresh: bool,
+}
+
+/// A request this principal is asked to execute that has not ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenRequest {
+    /// Its space.
+    pub space: SpaceId,
+    /// The request.
+    pub request: RequestId,
+    /// The message that carries it.
+    pub message: MessageRef,
+    /// The operation it names.
+    pub op: String,
+    /// Who asks.
+    pub requester: PrincipalId,
+    /// Its deadline.
+    pub deadline: Timestamp,
+    /// Whether this device holds the claim.
+    pub claimed: bool,
+}
+
+/// The current value of a register in a thread this principal follows (§6.13).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FollowedRegister {
+    /// Its space.
+    pub space: SpaceId,
+    /// The thread its current value was written in.
+    pub thread: ThreadId,
+    /// Its name.
+    pub register: String,
+    /// The write that set the value.
+    pub seq: Seq,
+    /// The value as its writer encoded it.
+    pub value: Vec<u8>,
+}
+
+fn load(tx: &Tx<'_>) -> Result<Option<ActivationRun>> {
+    tx.get(kind::SINGLETON, RUN)
+}
+
+fn require(tx: &Tx<'_>, id: ActivationId) -> Result<ActivationRun> {
+    load(tx)?
+        .filter(|run| run.id == id)
+        .ok_or(SdkError::Outcome(Outcome::NotFound))
+}
+
+/// Whether agent automation holds off from `record`'s space: a warning pauses it (§20), or an
+/// andon is engaged (§14.5). Its content then reaches no agent, in a briefing or otherwise.
+pub(crate) fn held_off(ctx: &Ctx<'_>, record: &space::SpaceRecord) -> Result<bool> {
+    Ok(dispatch::automation_paused(ctx.tx, ctx.now, record)?
+        || crate::andon::in_force(ctx.tx, record.space, ctx.principal()?)?.engaged())
+}
+
+/// The spaces whose content may go into a briefing now.
+fn briefed_spaces(ctx: &Ctx<'_>) -> Result<Vec<space::SpaceRecord>> {
+    let me = ctx.principal()?;
+    let mut spaces = Vec::new();
+    for record in space::all(ctx.tx)? {
+        if record.is_operational()
+            && record.policy.holds_at(me, "read", ctx.now)
+            && !held_off(ctx, &record)?
+        {
+            spaces.push(record);
+        }
+    }
+    Ok(spaces)
+}
+
+/// Whether the open run carries `message`. Its end settles the message, so startup recovery
+/// leaves it alone.
+pub(crate) fn carries(tx: &Tx<'_>, message: MessageRef) -> Result<bool> {
+    Ok(load(tx)?.is_some_and(|run| run.messages.contains(&message)))
+}
+
+/// A received message joins the unread index.
+pub(crate) fn mark_unread(tx: &Tx<'_>, message: MessageRef) -> Result<()> {
+    tx.put(
+        UNREAD,
+        &seq_key(message.space, message.seq),
+        &None::<WakeTier>,
+    )
+}
+
+/// A message left the unread index: acknowledged, burned, or no longer readable.
+pub(crate) fn clear_unread(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<()> {
+    tx.delete(HANDED, &seq_key(space, seq))?;
+    tx.delete(UNREAD, &seq_key(space, seq))
+}
+
+/// Give back the wakes a hook took and never confirmed: they are due again.
+fn reclaim(ctx: &Ctx<'_>) -> Result<()> {
+    for (key, at) in ctx.tx.scan::<Timestamp>(HANDED, &[])? {
+        if at.saturating_add(HANDED_FOR) > ctx.now {
+            continue;
+        }
+        ctx.tx.delete(HANDED, &key)?;
+        if let Some(entry) = ctx.tx.get::<InboxEntry>(kind::INBOX, &key)? {
+            release(ctx, entry.message)?;
+        }
+    }
+    Ok(())
+}
+
+fn unread_at(tx: &Tx<'_>, key: &[u8]) -> Result<Option<Unread>> {
+    let Some(entry) = tx.get::<InboxEntry>(kind::INBOX, key)? else {
+        return Ok(None);
+    };
+    Ok(
+        receive::message(tx, entry.message.space, entry.message.seq)?.map(|held| Unread {
+            at: held.annotation.statement.delivered_at,
+            limited_views: held.header.statement.burn_class.is_per_principal(),
+            entry,
+        }),
+    )
+}
+
+fn mark_presented(tx: &Tx<'_>, message: MessageRef, tier: WakeTier) -> Result<()> {
+    let key = seq_key(message.space, message.seq);
+    if tx.exists(HANDED, &key)? {
+        tx.delete(HANDED, &key)?;
+        crate::handling::activation_settled(tx, message)?;
+    }
+    // An acknowledged or burned message stays out of the index.
+    if tx.exists(UNREAD, &key)? {
+        tx.put(UNREAD, &key, &Some(tier))?;
+    }
+    Ok(())
+}
+
+/// This device's receipt about a dispatch through `tier`.
+pub(crate) fn dispatch_receipt(
+    ctx: &Ctx<'_>,
+    kind: ReceiptKind,
+    message: MessageRef,
+    tier: Option<WakeTier>,
+) -> Result<Signed<Receipt>> {
+    let receipt = Receipt::new(
+        kind,
+        ReceiptSubject::Message(message),
+        rtk_proto::Issuer::Device(ctx.inner.device),
+        ctx.now,
+    )?;
+    let receipt = match tier {
+        Some(tier) => receipt.delivered_by(tier)?,
+        None => receipt,
+    };
+    Ok(Signed::sign(receipt, ctx.inner.keys().signing())?)
+}
+
+fn receipt_key(message: MessageRef, receipt: &Receipt) -> Result<Vec<u8>> {
+    let mut key = seq_key(message.space, message.seq);
+    let rtk_proto::Issuer::Device(device) = receipt.issuer() else {
+        return Err(Outcome::Malformed.into());
+    };
+    key.extend_from_slice(device.as_bytes());
+    key.push(
+        ReceiptKind::ALL
+            .iter()
+            .position(|kind| *kind == receipt.kind())
+            .and_then(|index| u8::try_from(index).ok())
+            .ok_or(SdkError::Outcome(Outcome::Malformed))?,
+    );
+    Ok(key)
+}
+
+/// Keep a receipt for `explain`. The latest of one kind from one device stands: a message
+/// dispatched again after a failed run reports the last attempt.
+pub(crate) fn keep_receipt(tx: &Tx<'_>, receipt: &Signed<Receipt>) -> Result<()> {
+    if let ReceiptSubject::Message(message) = receipt.statement.subject() {
+        tx.put(
+            RECEIPT_SEEN,
+            &receipt_key(*message, &receipt.statement)?,
+            receipt,
+        )?;
+    }
+    Ok(())
+}
+
+/// Record the receipts a broker forwarded for this principal's own messages (§9.2). Each is
+/// checked against the issuing device's certificate; the broker's word for one is not enough.
+pub(crate) fn receive_receipts(ctx: &mut Ctx<'_>, receipts: Vec<Signed<Receipt>>) -> Result<()> {
+    for receipt in receipts {
+        let rtk_proto::Issuer::Device(device) = receipt.statement.issuer() else {
+            continue;
+        };
+        let ReceiptSubject::Message(message) = receipt.statement.subject() else {
+            continue;
+        };
+        let own = receive::message(ctx.tx, message.space, message.seq)?.is_some_and(|held| {
+            held.reference() == *message && held.status == receive::MessageStatus::Own
+        });
+        if !own {
+            continue;
+        }
+        let issuer = space::roster(ctx, message.space)?
+            .into_iter()
+            .find(|certificate| certificate.device == device);
+        match issuer {
+            Some(certificate) if receipt.verify(&certificate.device_key).is_ok() => {
+                keep_receipt(ctx.tx, &receipt)?;
+            }
+            _ => {
+                tracing::warn!(target: "rtk_sdk", "dropped a receipt no member of its space signed");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Put a wake whose agent never ran back where it was.
+fn release(ctx: &Ctx<'_>, message: MessageRef) -> Result<()> {
+    let Some(mut entry) = dispatch::inbox_entry(ctx.tx, message)? else {
+        return Ok(());
+    };
+    // A view that was claimed stays claimed (§8.4), and a burned message is gone.
+    if !matches!(entry.state, InboxState::Dispatched(_)) || limited(ctx.tx, message)? {
+        return Ok(());
+    }
+    crate::handling::release(ctx, message)?;
+    entry.state = InboxState::Pending;
+    dispatch::store_entry(ctx.tx, &entry)
+}
+
+fn limited(tx: &Tx<'_>, message: MessageRef) -> Result<bool> {
+    Ok(receive::message(tx, message.space, message.seq)?
+        .is_some_and(|held| held.header.statement.burn_class.is_per_principal()))
+}
+
+fn fail(ctx: &mut Ctx<'_>, message: MessageRef, reason: Outcome) -> Result<()> {
+    let key = seq_key(message.space, message.seq);
+    let Some(mut entry) = dispatch::inbox_entry(ctx.tx, message)? else {
+        return Ok(());
+    };
+    if !matches!(entry.state, InboxState::Dispatched(_)) {
+        return Ok(());
+    }
+    // The agent acknowledged it before the run failed: it was read, and is not sent again.
+    if !ctx.tx.exists(UNREAD, &key)? && !crate::handling::in_handling(ctx, message)? {
+        return crate::handling::activation_settled(ctx.tx, message);
+    }
+    if limited(ctx.tx, message)? {
+        return dispatch::view_unconfirmed(ctx.tx, message);
+    }
+    entry.state = crate::handling::activation_failed(ctx, message, reason)?;
+    if let InboxState::Held(outcome) = &entry.state {
+        receive::queue_denial(ctx.tx, message, outcome.clone())?;
+    }
+    dispatch::store_entry(ctx.tx, &entry)
+}
+
+/// The content of `message` reached the agent's context through `tier` (a claim, §9.2).
+pub(crate) fn injected(ctx: &mut Ctx<'_>, message: MessageRef, tier: WakeTier) -> Result<()> {
+    mark_presented(ctx.tx, message, tier)?;
+    let receipt = dispatch_receipt(ctx, ReceiptKind::InjectedIntoContext, message, Some(tier))?;
+    dispatch::queue_receipt(ctx, receipt)
+}
+
+impl Endpoint {
+    /// The highest wake level this endpoint's own policy lets dispatch (§11.2); the operator's
+    /// setting. It lowers the built-in ceiling and never raises it.
+    pub fn set_wake_ceiling(&self, ceiling: WakeLevel) {
+        self.inner
+            .wake
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ceiling = ceiling;
+    }
+
+    /// The run a previous process left open, if any. Its owner settles it with
+    /// [`finish_activation`](Self::finish_activation) before preparing another.
+    pub async fn open_activation(&self) -> Result<Option<ActivationRun>> {
+        self.run(|ctx| load(ctx.tx)).await
+    }
+
+    /// Take every wake that is due, at most `limit`, into one new run (§11.5 coalescing).
+    /// Entries the gates settle on the way (inbox-only, held, burned) are updated. `None` when
+    /// no wake is due; `cas-conflict` while another run is open.
+    pub async fn prepare_activation(
+        &self,
+        limit: usize,
+    ) -> Result<Option<(ActivationId, Vec<Dispatched>)>> {
+        let mut run: Option<ActivationId> = None;
+        let mut wakes = Vec::new();
+        let mut after = None;
+        while wakes.len() < limit {
+            let from = after.take();
+            let pass = self
+                .run(move |ctx| {
+                    reclaim(ctx)?;
+                    let mut open = load(ctx.tx)?;
+                    if open.as_ref().map(|open| open.id) != run {
+                        return Err(Outcome::CasConflict.into());
+                    }
+                    let pass = dispatch::next(ctx, from, Some(WakeTier::D))?;
+                    if let Pass::Dispatched(wake) = &pass {
+                        let id = ActivationId::from_bytes(ctx.random::<16>());
+                        let open = open.get_or_insert(ActivationRun {
+                            id,
+                            prepared_at: ctx.now,
+                            started: false,
+                            messages: Vec::new(),
+                            shown: Vec::new(),
+                        });
+                        open.messages.push(wake.message);
+                        ctx.tx.put(kind::SINGLETON, RUN, open)?;
+                    }
+                    Ok((pass, open.map(|open| open.id)))
+                })
+                .await;
+            let (pass, open) = match pass {
+                Ok(pass) => pass,
+                // What was taken so far is in the open run; the fault meets the next pass again.
+                Err(error) if run.is_some() => {
+                    tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), "wake collection stopped early");
+                    break;
+                }
+                Err(error) => return Err(error),
+            };
+            run = open;
+            match pass {
+                Pass::Dispatched(wake) => wakes.push(*wake),
+                Pass::Exhausted => break,
+                Pass::More(key) => after = Some(key),
+            }
+        }
+        let Some(run) = run else {
+            return Ok(None);
+        };
+        self.notify();
+        Ok(Some((run, wakes)))
+    }
+
+    /// Authorize the launch with a briefing that shows `shown`: from here on the run may have
+    /// reached the agent. Every wake it carries is reported `dispatch-attempted` through tier D.
+    pub async fn start_activation(&self, id: ActivationId, shown: Vec<MessageRef>) -> Result<()> {
+        self.run(move |ctx| {
+            let mut run = require(ctx.tx, id)?;
+            if run.started {
+                return Err(Outcome::CasConflict.into());
+            }
+            run.started = true;
+            run.shown = shown;
+            ctx.tx.put(kind::SINGLETON, RUN, &run)?;
+            for message in run.messages {
+                // The gate already recorded the attempt of a view-limited message.
+                if !limited(ctx.tx, message)? {
+                    let receipt = dispatch_receipt(
+                        ctx,
+                        ReceiptKind::DispatchAttempted,
+                        message,
+                        Some(WakeTier::D),
+                    )?;
+                    dispatch::queue_receipt(ctx, receipt)?;
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Settle a run and what it means for the wakes it carried. A run ends once: a second call
+    /// is `not-found`. An authorized run may still end as never started, when its launcher
+    /// establishes that the agent did not run.
+    pub async fn finish_activation(&self, id: ActivationId, end: ActivationEnd) -> Result<()> {
+        self.run_changed(move |ctx| {
+            let run = require(ctx.tx, id)?;
+            for message in &run.messages {
+                match &end {
+                    ActivationEnd::NotStarted => release(ctx, *message)?,
+                    ActivationEnd::Completed => {
+                        crate::handling::handled(ctx, *message)?;
+                        crate::handling::activation_settled(ctx.tx, *message)?;
+                    }
+                    ActivationEnd::Failed(reason) => fail(ctx, *message, reason.clone())?,
+                }
+            }
+            if end == ActivationEnd::Completed {
+                for message in run.shown {
+                    injected(ctx, message, WakeTier::D)?;
+                }
+            }
+            ctx.tx.delete(kind::SINGLETON, RUN)
+        })
+        .await
+    }
+
+    /// Take the wakes that are due for an agent that is already running, at most `limit`
+    /// (tier B, §17.1). The caller hands them to the agent now and reports what it showed with
+    /// [`presented`](Self::presented). A wake it does not report is due again a minute later.
+    pub async fn take_wakes(&self, limit: usize) -> Result<Vec<Dispatched>> {
+        let mut wakes = Vec::new();
+        let mut after = None;
+        while wakes.len() < limit {
+            let from = after.take();
+            match self
+                .run(move |ctx| {
+                    reclaim(ctx)?;
+                    let pass = dispatch::next(ctx, from, Some(WakeTier::B))?;
+                    if let Pass::Dispatched(wake) = &pass
+                        && !limited(ctx.tx, wake.message)?
+                    {
+                        ctx.tx.put(
+                            HANDED,
+                            &seq_key(wake.message.space, wake.message.seq),
+                            &ctx.now,
+                        )?;
+                        let receipt = dispatch_receipt(
+                            ctx,
+                            ReceiptKind::DispatchAttempted,
+                            wake.message,
+                            Some(WakeTier::B),
+                        )?;
+                        dispatch::queue_receipt(ctx, receipt)?;
+                    }
+                    Ok(pass)
+                })
+                .await?
+            {
+                Pass::Dispatched(wake) => wakes.push(*wake),
+                Pass::Exhausted => break,
+                Pass::More(key) => after = Some(key),
+            }
+        }
+        if !wakes.is_empty() {
+            self.notify();
+        }
+        Ok(wakes)
+    }
+
+    /// Report that the content of `messages` reached the agent's context through `tier`.
+    pub async fn presented(&self, messages: Vec<MessageRef>, tier: WakeTier) -> Result<()> {
+        self.run_changed(move |ctx| {
+            for message in messages {
+                let held = dispatch::inbox_entry(ctx.tx, message)?
+                    .filter(|entry| entry.message == message)
+                    .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+                injected(ctx, held.message, tier)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Whether any message still waits for the dispatch gates.
+    pub async fn dispatch_waiting(&self) -> Result<bool> {
+        self.run(|ctx| {
+            reclaim(ctx)?;
+            Ok(!ctx
+                .tx
+                .scan_after::<()>(kind::INBOX_PENDING, &[], None, 1)?
+                .is_empty())
+        })
+        .await
+    }
+
+    /// The unread messages no briefing has shown yet, at most `limit`, with counts of the rest.
+    /// What the open run carries or shows is left out: the agent has it.
+    pub async fn unread(&self, limit: usize) -> Result<UnreadPage> {
+        self.run(move |ctx| {
+            let mut page = UnreadPage::default();
+            let run = load(ctx.tx)?;
+            let given = |message: &MessageRef| {
+                run.as_ref().is_some_and(|run| {
+                    run.messages.contains(message) || run.shown.contains(message)
+                })
+            };
+            let spaces: std::collections::BTreeSet<SpaceId> = briefed_spaces(ctx)?
+                .into_iter()
+                .map(|record| record.space)
+                .collect();
+            let mut after: Option<Vec<u8>> = None;
+            loop {
+                let rows: Vec<(Vec<u8>, Option<WakeTier>)> =
+                    ctx.tx.scan_after(UNREAD, &[], after.as_deref(), 256)?;
+                let Some((last, _)) = rows.last() else {
+                    return Ok(page);
+                };
+                after = Some(last.clone());
+                for (key, presented) in rows {
+                    if presented.is_some() {
+                        page.presented += 1;
+                        continue;
+                    }
+                    let Some(unread) = unread_at(ctx.tx, &key)? else {
+                        continue;
+                    };
+                    let message = unread.entry.message;
+                    if given(&message) {
+                        continue;
+                    }
+                    page.fresh |= !unread.limited_views && spaces.contains(&message.space);
+                    if page.messages.len() >= limit || !spaces.contains(&message.space) {
+                        page.more += 1;
+                        continue;
+                    }
+                    page.messages.push(unread);
+                }
+            }
+        })
+        .await
+    }
+
+    /// Every message this principal has not acknowledged, shown or not, at most `limit`, in the
+    /// spaces whose content may reach an agent now.
+    pub async fn unacknowledged(&self, limit: usize) -> Result<Vec<Unread>> {
+        self.run(move |ctx| {
+            let mut unread = Vec::new();
+            for record in briefed_spaces(ctx)? {
+                for (key, _) in ctx
+                    .tx
+                    .scan::<Option<WakeTier>>(UNREAD, record.space.as_bytes())?
+                {
+                    if unread.len() >= limit {
+                        return Ok(unread);
+                    }
+                    if let Some(message) = unread_at(ctx.tx, &key)? {
+                        unread.push(message);
+                    }
+                }
+            }
+            Ok(unread)
+        })
+        .await
+    }
+
+    /// Report that `message` was handed to the agent through `tier`, which proves no reading.
+    pub async fn dispatch_attempted(&self, message: MessageRef, tier: WakeTier) -> Result<()> {
+        self.run(move |ctx| {
+            let receipt =
+                dispatch_receipt(ctx, ReceiptKind::DispatchAttempted, message, Some(tier))?;
+            dispatch::queue_receipt(ctx, receipt)
+        })
+        .await
+    }
+
+    /// Requests addressed to this principal whose handling has not ended, at most `limit`.
+    pub async fn open_requests(&self, limit: usize) -> Result<Vec<OpenRequest>> {
+        self.run(move |ctx| {
+            let me = ctx.principal()?;
+            let mut open = Vec::new();
+            for (space, request) in crate::handling::unfinished(ctx)? {
+                if open.len() >= limit {
+                    break;
+                }
+                let Some(held) = crate::request::load(ctx.tx, space, request)? else {
+                    continue;
+                };
+                let Some(record) = space::find(ctx.tx, space)? else {
+                    continue;
+                };
+                if held_off(ctx, &record)?
+                    || held.requester == me
+                    || held.result.is_some()
+                    || held.deadline <= ctx.now
+                    || !crate::ops::addressed(ctx.tx, &record, &held.header.statement, me)?
+                {
+                    continue;
+                }
+                open.push(OpenRequest {
+                    space,
+                    request,
+                    message: held.message(),
+                    op: held.op.clone(),
+                    requester: held.requester,
+                    deadline: held.deadline,
+                    claimed: held.claim.is_some_and(|claim| {
+                        claim.device == ctx.inner.device && claim.expires() > ctx.now
+                    }),
+                });
+            }
+            Ok(open)
+        })
+        .await
+    }
+
+    /// Current values of the registers written in threads this principal follows, at most
+    /// `limit` (§6.13, §11.7).
+    pub async fn followed_registers(&self, limit: usize) -> Result<Vec<FollowedRegister>> {
+        self.run_changed(move |ctx| {
+            let me = ctx.principal()?;
+            let mut followed = Vec::new();
+            for record in briefed_spaces(ctx)? {
+                for register in crate::ops::register_names(ctx.tx, record.space)? {
+                    if followed.len() >= limit {
+                        return Ok(followed);
+                    }
+                    let Ok(Some(current)) =
+                        crate::ops::current_register(ctx, record.space, &register)?
+                    else {
+                        continue;
+                    };
+                    let Some(held) = receive::message(ctx.tx, record.space, current.seq)? else {
+                        continue;
+                    };
+                    let thread = held.header.statement.thread;
+                    if crate::ops::subscribed(ctx.tx, record.space, thread, me)? {
+                        followed.push(FollowedRegister {
+                            space: record.space,
+                            thread,
+                            register,
+                            seq: current.seq,
+                            value: current.value,
+                        });
+                    }
+                }
+            }
+            Ok(followed)
+        })
+        .await
+    }
+
+    /// The notices in force in the spaces whose content may go into a briefing (§14.7).
+    pub async fn briefing_notices(&self) -> Result<Vec<(SpaceId, crate::NoticeView)>> {
+        self.run_changed(|ctx| {
+            let mut notices = Vec::new();
+            for record in briefed_spaces(ctx)? {
+                notices.extend(
+                    crate::ops::active_notices(ctx, record.space)?
+                        .into_iter()
+                        .map(|notice| (record.space, notice)),
+                );
+            }
+            Ok(notices)
+        })
+        .await
+    }
+
+    /// The receipts known here for a message: the ones this device issued when it dispatched it,
+    /// or, for a message of its own, the ones recipients returned (§9.2).
+    pub async fn receipts(&self, message: MessageRef) -> Result<Vec<Receipt>> {
+        self.run(move |ctx| {
+            let mut receipts: Vec<Receipt> = ctx
+                .tx
+                .scan::<Signed<Receipt>>(RECEIPT_SEEN, &seq_key(message.space, message.seq))?
+                .into_iter()
+                .map(|(_, receipt)| receipt.statement)
+                .filter(|receipt| *receipt.subject() == ReceiptSubject::Message(message))
+                .collect();
+            receipts.sort_by_key(|receipt| (receipt.observed_at(), receipt.kind()));
+            Ok(receipts)
+        })
+        .await
+    }
+}

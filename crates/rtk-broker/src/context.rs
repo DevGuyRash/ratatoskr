@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use rtk_env::Clock;
+use rtk_identity::IdentityAuthorityKeyCertificate;
 use rtk_policy::{BrokerConsentFilter, OperationRegistry};
 use rtk_proto::{BrokerId, Scope};
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
@@ -62,11 +63,13 @@ pub(crate) struct Shared<P, J> {
     pub(crate) push_registrations: crate::push::Registrations,
     pub(crate) limiter: RateLimiter,
     pub(crate) trust: Vec<TrustAnchor>,
+    /// Pinned identity-authority certificates as their org root renewed them, by key, from the
+    /// sessions that presented them (§4.1).
+    pub(crate) renewed: Mutex<HashMap<[u8; 32], IdentityAuthorityKeyCertificate>>,
     pub(crate) tracker: TaskTracker,
     pub(crate) cancel: CancellationToken,
     pub(crate) revoked: Mutex<HashSet<(PrincipalId, Option<DeviceId>)>>,
-    pub(crate) consent: Mutex<HashMap<PrincipalId, Option<Arc<BrokerConsentFilter>>>>,
-    pub(crate) quiet_hours: Mutex<HashMap<PrincipalId, Option<rtk_types::QuietHours>>>,
+    pub(crate) consent: Mutex<HashMap<PrincipalId, (Vec<u8>, Arc<BrokerConsentFilter>)>>,
     pub(crate) scope_locks: Mutex<BTreeMap<Scope, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) spaces: Mutex<HashMap<SpaceId, crate::space::SpaceHandle>>,
     pub(crate) retention_deadlines: Mutex<HashMap<SpaceId, Timestamp>>,
@@ -155,74 +158,107 @@ where
         Ok(revoked)
     }
 
-    /// The principal's broker-enforced consent filter projection, if it published one.
+    /// The principal's broker-enforced consent filter projection, if it published one. The
+    /// journal is read each time, because another broker of the cluster may have taken the last
+    /// change; only the checked form of what it holds is kept.
     pub(crate) async fn consent_filter(
         &self,
         principal: PrincipalId,
     ) -> BrokerResult<Option<Arc<BrokerConsentFilter>>> {
-        if let Some(cached) = self
+        let Some(stored) = self
+            .journals
+            .authority_state(Scope::Principal(principal), consent_filter_key())
+            .await?
+        else {
+            return Ok(None);
+        };
+        if let Some((from, filter)) = self
             .consent
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&principal)
+            && *from == stored
         {
-            return Ok(cached.clone());
+            return Ok(Some(filter.clone()));
         }
-        let stored = self
+        let (_version, filter): (u64, Vec<u8>) = decode(&stored)?;
+        let wire: rtk_proto::BrokerConsentFilter = decode(&filter)?;
+        let audience = data_encoding::HEXLOWER.encode(self.broker_id().as_bytes());
+        // Only this trusted journal-load path may use the stored holder: publication already
+        // authenticated it against the principal and the live session.
+        let imported = self
             .journals
-            .authority_state(Scope::Principal(principal), consent_filter_key())
-            .await?;
-        let filter = match stored {
-            Some(bytes) => {
-                let (_version, filter): (u64, Vec<u8>) = decode(&bytes)?;
-                let wire: rtk_proto::BrokerConsentFilter = decode(&filter)?;
-                let audience = data_encoding::HEXLOWER.encode(self.broker_id().as_bytes());
-                // Only this trusted journal-load path may use the stored holder: publication
-                // already authenticated it against the principal and the live session.
-                let imported = self
-                    .journals
-                    .compute()
-                    .submit(move || {
-                        BrokerConsentFilter::from_wire(&wire, principal, &audience, wire.holder)
-                    })?
-                    .await??;
-                Some(Arc::new(imported))
-            }
-            None => None,
-        };
+            .compute()
+            .submit(move || {
+                BrokerConsentFilter::from_wire(&wire, principal, &audience, wire.holder)
+            })?
+            .await??;
+        let filter = Arc::new(imported);
         self.consent
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(principal, filter.clone());
-        Ok(filter)
+            .insert(principal, (stored, filter.clone()));
+        Ok(Some(filter))
     }
 
-    /// The highest wake the principal's quiet hours let through at `now` (§11.2).
+    /// The highest wake the principal's quiet hours let through at `now` (§11.2). Read for every
+    /// grant: another broker of the cluster may have taken the last choice.
     pub(crate) async fn quiet_hours_ceiling(
         &self,
         principal: PrincipalId,
         now: rtk_types::Timestamp,
     ) -> BrokerResult<rtk_types::WakeLevel> {
-        let cache = || self.quiet_hours.lock().unwrap_or_else(|e| e.into_inner());
-        let cached = cache().get(&principal).copied();
-        let hours = match cached {
-            Some(hours) => hours,
-            None => {
-                let hours = self
-                    .journals
-                    .quiet_hours(principal)
-                    .await?
-                    .and_then(|(_, hours)| hours);
-                // A choice made meanwhile is newer than what was read here.
-                *cache().entry(principal).or_insert(hours)
-            }
-        };
+        let choice = self.journals.quiet_hours(principal).await?;
+        let hours = choice.and_then(|(_, hours)| hours);
         Ok(rtk_wake::quiet_hours_ceiling(hours.as_ref(), now))
     }
 
     /// The trust anchor of `org`, if pinned.
     pub(crate) fn anchor(&self, org: OrgId) -> Option<&TrustAnchor> {
         self.trust.iter().find(|anchor| anchor.org == org)
+    }
+
+    /// The renewals of `org`'s identity-authority certificates this broker was shown. Which of them
+    /// count is for [`crate::org_root::trust`] to say.
+    pub(crate) fn renewals(&self, org: OrgId) -> Vec<IdentityAuthorityKeyCertificate> {
+        let renewed = self.renewed.lock().unwrap_or_else(|e| e.into_inner());
+        renewed
+            .values()
+            .filter(|certificate| certificate.org == org)
+            .cloned()
+            .collect()
+    }
+
+    /// Take a presented certificate that renews one in force: the same key, certified by the root
+    /// in force for longer. Any other changes nothing, so a key the operator did not pin, or took
+    /// out of the pinned trust, never comes in this way, and neither does anything while the root
+    /// is declared compromised.
+    pub(crate) async fn renew_authority(
+        &self,
+        presented: IdentityAuthorityKeyCertificate,
+    ) -> BrokerResult<()> {
+        let Ok(trust) = crate::org_root::trust(self, presented.org).await else {
+            return Ok(());
+        };
+        let now = self.now();
+        let checked = presented.clone();
+        let renews = crate::space::run_compute(self, move || {
+            let Ok((root, authorities)) = trust.current() else {
+                return Ok(false);
+            };
+            Ok(!authorities.contains(&checked)
+                && authorities.iter().any(|held| checked.renews(held))
+                && checked.verify(root, now).is_ok())
+        })
+        .await?;
+        if renews {
+            // One certificate per key: a later one, or one a changed root signed, takes its place.
+            self.renewed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(presented.key.to_bytes(), presented);
+        }
+        Ok(())
     }
 
     /// Org-level probation and independently certified enrollment-link probation both apply.

@@ -7,6 +7,8 @@
 #![forbid(unsafe_code)]
 
 #[cfg(any(unix, windows))]
+pub mod agent;
+#[cfg(any(unix, windows))]
 pub mod api;
 #[cfg(any(unix, windows))]
 pub(crate) mod bound_use;
@@ -63,6 +65,9 @@ pub mod process;
 pub mod recovery;
 #[cfg(any(unix, windows))]
 pub mod release;
+pub mod release_desk;
+#[cfg(any(unix, windows))]
+pub mod renewal;
 #[cfg(any(unix, windows))]
 pub mod roles;
 pub mod sandbox;
@@ -78,6 +83,8 @@ pub(crate) mod secret_reception;
 pub(crate) mod secret_register;
 #[cfg(any(unix, windows))]
 pub(crate) mod secret_run;
+#[cfg(any(unix, windows))]
+pub mod secret_sharing;
 #[cfg(any(unix, windows))]
 pub(crate) mod secret_state;
 #[cfg(all(any(unix, windows), feature = "notify"))]

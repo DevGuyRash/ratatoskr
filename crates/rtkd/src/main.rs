@@ -8,6 +8,8 @@ use std::{io::Read, path::PathBuf, sync::Arc};
 
 #[cfg(all(any(unix, windows), feature = "broker"))]
 mod server;
+#[cfg(any(unix, windows))]
+mod release;
 
 #[derive(Parser)]
 #[command(name = "rtkd", version)]
@@ -286,6 +288,10 @@ enum Command {
         #[arg(long)]
         state_dir: PathBuf,
     },
+    /// Internal keeper of one activated agent's run; its plan comes on standard input.
+    #[cfg(any(unix, windows))]
+    #[command(hide = true)]
+    AgentKeeper,
     /// Managed custodian role; bootstrap is received on the supervisor's private pipe.
     Custodian {
         /// Run as the installed custodian of this service, under its own user (§17.5).
@@ -380,6 +386,31 @@ enum Command {
         channel: PathBuf,
         #[arg(long)]
         install: PathBuf,
+    },
+    /// Sign, log and publish releases of this software, as one of the parties who may (§7.8).
+    #[cfg(any(unix, windows))]
+    #[command(subcommand)]
+    Release(release::Step),
+    /// Sign this witness's declaration, write the configuration `rtkd witness` runs with, and
+    /// print the record that others pin.
+    #[cfg(any(unix, windows))]
+    WitnessConfigure {
+        #[arg(long)]
+        state_dir: PathBuf,
+        /// JSON: name, operator, infrastructure, endpoint and independence.
+        #[arg(long)]
+        declaration: PathBuf,
+        /// The first log to witness; others register themselves.
+        #[arg(long)]
+        log_origin: String,
+        /// That log's public key, as `release log-key` prints it.
+        #[arg(long)]
+        log_key: PathBuf,
+        #[arg(long)]
+        listen: std::net::SocketAddr,
+        /// The TLS certificate chain in DER, the server's own first.
+        #[arg(long = "certificate", required = true)]
+        certificates: Vec<PathBuf>,
     },
     /// Provision an encrypted witness role key and print its public C2SP key.
     #[cfg(any(unix, windows))]
@@ -581,6 +612,8 @@ fn entry() -> Result<()> {
     match cli.command {
         #[cfg(all(any(unix, windows), feature = "broker"))]
         Command::Server { step } => runtime()?.block_on(server::run(step)),
+        #[cfg(any(unix, windows))]
+        Command::AgentKeeper => rtkd_core::agent::keeper::run(),
         #[cfg(any(unix, windows))]
         Command::Device { step } => runtime()?.block_on(async {
             use rtkd_core::second_device;
@@ -830,6 +863,26 @@ fn entry() -> Result<()> {
                 .map_err(|_| Error::refused(Outcome::Failed, "authority public keys output"))
         }
         #[cfg(any(unix, windows))]
+        Command::Release(step) => release::run(step),
+        #[cfg(any(unix, windows))]
+        Command::WitnessConfigure {
+            state_dir,
+            declaration,
+            log_origin,
+            log_key,
+            listen,
+            certificates,
+        } => release::print(&rtkd_core::roles::configure_witness(
+            &state_dir,
+            release::read(&declaration)?,
+            rtkd_core::roles::WitnessLogRegistration {
+                origin: log_origin,
+                key: release::read(&log_key)?,
+            },
+            listen,
+            release::files(&certificates)?,
+        )?),
+        #[cfg(any(unix, windows))]
         Command::WitnessKey { state_dir, name } => {
             let key =
                 runtime()?.block_on(rtkd_core::roles::witness_public_key(&state_dir, &name))?;
@@ -986,6 +1039,13 @@ fn entry() -> Result<()> {
                 }
                 runtime()?.block_on(async move {
                     let config = rtk_broker::BrokerConfig::load(&config).map_err(service_error)?;
+                    if announce_lan && config.server.client_ca.is_none() {
+                        // §5.1: a sequencer found on a local network is reached over mutual TLS.
+                        return Err(Error::refused(
+                            Outcome::PolicyDenied,
+                            "--announce-lan needs server.client_ca",
+                        ));
+                    }
                     let policy = rtkd_core::extension::load_broker_policy(&config.state.dir)?;
                     // A server directory put back from a copy says so until its broker served.
                     let restored =
@@ -1368,9 +1428,9 @@ impl rtkd_core::api::ApiExecutor for Control {
     async fn consent_step(
         &self,
         caller: rtkd_core::api::ApiCaller,
-        step: rtkd_core::consent::Step,
+        request: rtkd_core::consent::Request,
     ) -> Result<serde_json::Value> {
-        self.context.consent_step(caller, step).await
+        self.context.consent_step(caller, request).await
     }
     async fn decide_in_shell(
         &self,
@@ -1576,6 +1636,12 @@ async fn run(
             (Some((_, custodian)), None) => endpoint.with_installed_custodian(custodian.clone()),
             _ => endpoint,
         };
+        // Its stores opened under this version. What follows acts for its principal: from here on
+        // an upgrade is not taken back.
+        #[cfg(target_os = "linux")]
+        if let Some((service, custodian)) = &installed {
+            custodian.installation().mark_serving(*service)?;
+        }
         endpoint
             .endpoint()
             .configure_operational_defaults(config.operational().clone())
@@ -1743,10 +1809,7 @@ async fn run(
             context: context.clone(),
             authority_refusal: authority.err(),
         });
-        let socket = config
-            .socket_directory()
-            .map_or_else(|| state_dir.join("api"), PathBuf::from)
-            .join("rtkd.sock");
+        let socket = config.api_socket(&state_dir);
         let caller = rtk_ipc::current_user_id();
         // An installed service serves its operator's account, not its own (§4.9).
         #[cfg(target_os = "linux")]
@@ -1770,6 +1833,19 @@ async fn run(
         };
         #[cfg(not(target_os = "linux"))]
         let api = LocalApi::bind(&socket, caller, tokens, executor, config.loopback()).await?;
+        #[cfg(target_os = "linux")]
+        let serves_other_account = installed.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let serves_other_account = false;
+        // Agents are woken only by a daemon that stays: one that a single command owns would end
+        // the agent with itself (PRD §11.7). Wakes it receives stay due for the next. A shared
+        // one stays: `rtk daemon run`, the user service and `rtk-mcp` keep it.
+        let of_one_command = resume_embedded && !share_token;
+        let agents = if of_one_command || matches!(enroll, rtkd_core::endpoint::EnrollAs::Bridge(_)) {
+            None
+        } else {
+            Some(rtkd_core::agent::AgentWorker::start(context.clone(), serves_other_account).await?)
+        };
         // An installed service has no session behind it to attach its broker.
         #[cfg(target_os = "linux")]
         let attaching = if installed.is_some() {
@@ -1839,6 +1915,9 @@ async fn run(
                 }
             })
             .await;
+        if let Some(agents) = agents {
+            agents.shutdown().await;
+        }
         #[cfg(feature = "notify")]
         {
             if let Some(notify) = notify {

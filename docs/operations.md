@@ -105,7 +105,15 @@ rtk daemon run
 
 The machine makes its own keys, and the claim travels through the broker to your daemon. If your daemon is not running, the answer keeps the claim and says how to carry it by hand (`rtk enroll --redeem` on the server, `rtk enroll --accept` on the machine).
 
-**If an invitation got into the wrong hands,** cancel it on the server with `rtk --state-dir /srv/ratatoskr/server/operator enroll --cancel-ticket @invitation`. If it was used already, the answer names who enrolled with it. The same is true when somebody you invited is told that the invitation does not work: find out who used it before you make another. The organization cannot expel a member yet ([follow-ups](FOLLOWUPS.md#setting-up-a-server)). Keep them out of your spaces, and remove them with `rtk space remove` where they are.
+**If an invitation got into the wrong hands,** cancel it on the server with `rtk --state-dir /srv/ratatoskr/server/operator enroll --cancel-ticket @invitation`. If it was used already, the answer names who enrolled with it. The same is true when somebody you invited is told that the invitation does not work: find out who used it before you make another.
+
+### Expel somebody
+
+```sh
+rtk --state-dir /srv/ratatoskr/server/operator enroll --expel principal:…    # on the server
+```
+
+At once the server takes nothing from this member any more and gives them nothing. It cannot be taken back: to return, they enroll with a new invitation, as somebody new. They keep what they received before. Remove them from your spaces too, with `rtk space remove`, so that new messages are no longer encrypted for them.
 
 Nobody can write to a new agent before the person who controls it has decided that. `consent review` shows what the agent would accept, by default conversations with members of your organization. Repeat it with the code it prints to approve that for 90 days.
 
@@ -135,6 +143,23 @@ rtkd device enroll --state-dir ~/.local/state/ratatoskr --invitation invitation
 ```
 
 The second command shows what is about to be created and asks for a code. Then it prints an address on `localhost` to open in a browser, where the passkey signs. Afterwards it shows a **recovery code**, once. Write it down and keep it apart from the computer. Anyone who has it can take over the identity. Without it and without a device only you, the operator, can give that person a new identity.
+
+### Somebody who lost their computer
+
+They come back as themselves with the recovery code they wrote down, on another computer of their own where no agent runs. They run `rtk connect` there as before, and then:
+
+```sh
+rtk --start-daemon enroll --recover principal:…     # prints a `handover`
+rtkd recovery use                                   # paste the handover, type the code
+rtk --start-daemon enroll --recovery-proof '…'      # the handover that `recovery use` printed
+rtk daemon run
+```
+
+With `rtk device list` and `rtk device revoke` they then shut the lost computer out.
+
+`recovery use` shows a new code that replaces the one just typed. Write it down before confirming. Old conversations stay with the lost computer unless the person kept a backup.
+
+An agent has no recovery code to type. When its machine is lost, expel it and invite a new one.
 
 ### Talk
 
@@ -192,6 +217,10 @@ rtkd server witnesses --dir /srv/ratatoskr/server --witness north.json --witness
 ```
 
 Append `,address=IP` or `,authority=FILE` to a record when the witness has no public address or certificate. Restart the server and hand out the new `connection.toml`. Its fingerprint has changed, so tell people the new one. A machine connected with the old file keeps working and keeps its old label until it connects with the new one.
+
+## When the organization's root key was stolen
+
+Whoever has the root key can certify members in your name. Stop the server and follow [Changing an org's root](../crates/rtkd-core/README.md#changing-an-orgs-root) for the state directory `/srv/ratatoskr/server/operator`. At its next start the server takes the new root on, writes a new `connection.toml` and prints its fingerprint. Destroy every copy of the old file.
 
 ## What is not there yet
 

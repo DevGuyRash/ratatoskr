@@ -2,7 +2,7 @@
 use crate::{Error, Result};
 use rtk_types::HasOutcome;
 use serde::{Deserialize, Serialize};
-use std::{net::IpAddr, path::Path};
+use std::{net::IpAddr, path::Path, sync::Arc};
 use tokio::{sync::watch, task::JoinSet};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

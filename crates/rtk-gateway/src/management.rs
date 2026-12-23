@@ -167,27 +167,44 @@ async fn carry_out(
 /// and who operates it, because its declaration travels with the request. The exchange goes on by
 /// itself from here, across restarts, until it is decided or lapses.
 async fn join(gateway: &Gateway, input: dto::JoinRequest) -> Result<serde_json::Value> {
-    if input.introduction.is_some() {
+    // A gateway becomes an ordinary member by asking; a link would make it a guest.
+    let (Some(space), None, None) = (input.space, &input.link, &input.introduction) else {
         return Err(Outcome::UnsupportedForReachClass.into());
-    }
+    };
     let mut id = [0; 16];
     crypto::OsRng.fill_bytes(&mut id);
     let request = RequestId::from_bytes(id);
     let key = gateway
         .broker
-        .space_join_key(&gateway.endpoint, input.space, Some(&gateway.observer))
+        .space_join_key(&gateway.endpoint, space, Some(&gateway.observer))
         .await
         .map_err(|e| Error::new(e.outcome(), "the space takes no join requests from here"))?;
+    // The request introduces this gateway to an approver that may never have met it.
     gateway
         .endpoint
-        .prepare_join_egress(gateway.join_declaration(input.space)?)
+        .refresh_own_lookup(&gateway.observer)
+        .await?;
+    gateway
+        .endpoint
+        .prepare_join_egress(gateway.join_declaration(space)?)
         .await?;
     let sealed = gateway
         .endpoint
-        .prepare_join_request_with_key(input.space, request, key, input.note)
+        .prepare_join_request_with_key(space, request, key, input.note)
         .await?;
     let progress = gateway.endpoint.queue_join_submission(sealed).await?;
-    serde_json::to_value(join_view(progress)).map_err(|_| Error::from(Outcome::Malformed))
+    let view = join_view(progress);
+    serde_json::to_value(dto::JoinView {
+        space: view.space,
+        request: view.request,
+        state: view.state,
+        deadline: view.deadline,
+        outcome: view.outcome,
+        accepted: view.accepted,
+        code: None,
+        guest_of: None,
+    })
+    .map_err(|_| Error::from(Outcome::Malformed))
 }
 
 async fn joining(gateway: &Gateway, input: dto::RequestRef) -> Result<serde_json::Value> {

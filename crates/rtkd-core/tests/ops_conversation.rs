@@ -97,12 +97,15 @@ impl Pair {
         }
     }
 
-    /// Send as Alice and wait until both daemons hold the message.
+    /// Send as Alice and wait until both daemons hold the message. One that asks to wake somebody
+    /// is answered with what came of it.
     async fn send(&self, message: &MessageSendRequest) -> MessageRef {
-        assert_eq!(
-            outcome(self.alice.call::<ops::MessageSend>(message).await),
-            Outcome::DurablyQueued
-        );
+        let reply = self.alice.call::<ops::MessageSend>(message).await;
+        if message.wake == WakeLevel::None {
+            assert_eq!(outcome(reply), Outcome::DurablyQueued);
+        } else {
+            assert_eq!(completed(reply).requested, message.wake);
+        }
         let found = self.held(&self.alice, &message.text).await;
         assert_eq!(self.held(&self.bob, &message.text).await, found);
         found
@@ -399,6 +402,7 @@ async fn only_the_named_writers_write_a_restricted_register() {
                 witnesses: None,
                 kt_max_staleness: None,
                 verified_within: None,
+                goes_public: false,
                 register_writers: Some([("plan".to_owned(), writers)].into()),
             })
             .await
@@ -470,7 +474,8 @@ async fn only_the_named_writers_write_a_restricted_register() {
 }
 
 /// §11.2: quiet hours reach the broker, which holds a wake back and tells its sender that the
-/// recipient's policy did.
+/// recipient's policy did. The broker keeps the latest choice of any of the principal's devices,
+/// so a choice made again here counts again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn quiet_hours_hold_back_a_wake_at_the_broker() {
     let p = Pair::new().await;
@@ -483,28 +488,47 @@ async fn quiet_hours_hold_back_a_wake_at_the_broker() {
         utc_offset_minutes: 0,
         ceiling: WakeLevel::None,
     };
+    let request = |hours| QuietHoursRequest {
+        principal: None,
+        hours,
+    };
     let mut wrong = hours.clone();
     wrong.until = "24:00".into();
     assert_eq!(
         outcome(
             p.bob
-                .call::<ops::QuietHoursSet>(&QuietHoursRequest { hours: Some(wrong) })
+                .call::<ops::QuietHoursSet>(&request(Some(wrong)))
                 .await
         ),
         Outcome::Malformed
     );
-    let expected = QuietHoursView {
+    let applied = |at_broker| QuietHoursView {
         hours: Some(hours.clone()),
-        at_broker: true,
+        broker: BrokerQuietHours::Applied { hours: at_broker },
     };
-    let set = QuietHoursRequest { hours: Some(hours) };
+    let set = request(Some(hours.clone()));
+    let shown = async || completed(p.bob.call::<ops::QuietHoursGet>(&Empty {}).await);
     assert_eq!(
         completed(p.bob.call::<ops::QuietHoursSet>(&set).await),
-        expected
+        applied(Some(hours.clone()))
     );
+    assert_eq!(shown().await, applied(Some(hours.clone())));
+    // Another device of Bob's clears them, with a clock a minute ahead.
+    let elsewhere = rtk_broker::wire::QuietHoursSubmit {
+        at: rtk_env::Clock::now(&rtk_env::SystemClock).saturating_add(DurationMs::from_mins(1)),
+        hours: None,
+        tighten: false,
+    };
+    let client = p.fixture.members[1].sequencer().await.unwrap();
+    let _: rtk_broker::wire::AuthorityAck = client
+        .request(&elsewhere, Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert_eq!(shown().await, applied(None));
     assert_eq!(
-        completed(p.bob.call::<ops::QuietHoursGet>(&Empty {}).await),
-        expected
+        completed(p.bob.call::<ops::QuietHoursSet>(&set).await),
+        applied(Some(hours.clone())),
+        "the same hours again are a new choice"
     );
     let explained = async |text: &str| {
         let mut wake = p.message(p.main, text);
@@ -512,7 +536,7 @@ async fn quiet_hours_hold_back_a_wake_at_the_broker() {
         wake.wake_targets = vec![bob];
         let message = p.send(&wake).await;
         completed(
-            p.bob
+            p.alice
                 .call::<ops::Explain>(&ExplainRequest {
                     target: ExplainTarget::Wake(message),
                     diagram: false,
@@ -522,13 +546,33 @@ async fn quiet_hours_hold_back_a_wake_at_the_broker() {
         .wake
         .unwrap()
     };
-    assert_eq!(explained("asleep?").await.granted, WakeLevel::None);
-    completed(
-        p.bob
-            .call::<ops::QuietHoursSet>(&QuietHoursRequest { hours: None })
-            .await,
+    let held = explained("asleep?").await;
+    assert_eq!(held.granted, WakeLevel::None);
+    assert_eq!(
+        held.outcome,
+        Some(Outcome::WakeDenied {
+            reason: Some(rtk_types::WakeReason::RecipientPolicy)
+        })
     );
-    assert_eq!(explained("awake?").await.granted, WakeLevel::Normal);
+    // The answer to the send itself says so too, on a broker that is not this daemon's own.
+    let mut wake = p.message(p.main, "still asleep?");
+    wake.wake = WakeLevel::Normal;
+    wake.wake_targets = vec![bob];
+    let sent = completed(p.alice.call::<ops::MessageSend>(&wake).await);
+    assert_eq!(
+        (sent.granted, &sent.wake_outcome),
+        (WakeLevel::None, &held.outcome)
+    );
+    wake.text = "is anybody else there?".into();
+    wake.idempotency_key = RequestId::from_bytes([77; 16]);
+    wake.wake_targets.push(PrincipalId::from_bytes([9; 16]));
+    assert_eq!(
+        outcome(p.alice.call::<ops::MessageSend>(&wake).await),
+        Outcome::NotAdmitted
+    );
+    completed(p.bob.call::<ops::QuietHoursSet>(&request(None)).await);
+    let woken = explained("awake?").await;
+    assert_eq!((woken.granted, woken.outcome), (WakeLevel::Normal, None));
 }
 
 /// §6.6: the member that arranges a quorum wake sends its message, with the wake, once enough

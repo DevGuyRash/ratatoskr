@@ -321,6 +321,19 @@ impl crate::Endpoint {
         .await
     }
 }
+/// What no delegate reads, whatever its author allowed, in the message itself or in a quote of it:
+/// a report is the moderator's to open and can hold what the delegate may not read (§9.4, §17.4),
+/// and an introduction or a join request is airlock content (§12.9).
+fn withheld_from_delegates(payload: &Payload) -> bool {
+    matches!(
+        payload,
+        Payload::Secret(_)
+            | Payload::Control(_)
+            | Payload::Report(_)
+            | Payload::Introduction(_)
+            | Payload::JoinRequest(_)
+    )
+}
 /// Whether a delegate that may read `reply` may also read the excerpt it quotes. The excerpt is the
 /// quoted author's: that author's consent and the delegate's thread decide, and where this endpoint
 /// does not hold the target neither can be established (§12.9, §17.4).
@@ -337,7 +350,16 @@ fn quotable(
     if quoted.header.statement.thread != reply.header.statement.thread {
         return Ok(Err(Outcome::NotVisible));
     }
+    if ctx.tx.exists(
+        "native-burn-pending",
+        &crate::store::seq_key(target.space, target.seq),
+    )? {
+        return Ok(Err(Outcome::PolicyInputStale));
+    }
     let body = crate::receive::held_body(ctx.tx, &quoted)?;
+    if withheld_from_delegates(&body.payload) || crate::dispatch::views_limited(&quoted) {
+        return Ok(Err(Outcome::NotVisible));
+    }
     crate::receive::verdict(crate::derivation::author_consent(
         ctx,
         target,
@@ -495,16 +517,7 @@ fn content(
         return Ok(Err(Outcome::NotVisible));
     }
     let body = crate::receive::held_body(ctx.tx, &held)?;
-    // A report is the moderator's to open, not a delegate's: it can hold what the delegate may not
-    // read (§9.4, §17.4). An introduction is airlock content (§12.9).
-    if matches!(
-        body.payload,
-        Payload::Secret(_)
-            | Payload::Control(_)
-            | Payload::Report(_)
-            | Payload::Introduction(_)
-            | Payload::JoinRequest(_)
-    ) {
+    if withheld_from_delegates(&body.payload) {
         return Ok(Err(Outcome::NotVisible));
     }
     crate::derivation::author_consent(
