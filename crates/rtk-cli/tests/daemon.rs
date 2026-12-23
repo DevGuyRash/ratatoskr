@@ -223,7 +223,7 @@ async fn binary_opens_a_members_locator_against_the_real_daemon() {
             let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
             assert_eq!(output.status.code(), Some(0), "{value}");
             assert_eq!(value["operation"], "locator.resolve");
-            assert_eq!(value["schema"], "cli.json.locator.resolve/3");
+            assert_eq!(value["schema"], "cli.json.locator.resolve/4");
             let result = &value["reply"]["result"];
             match kind {
                 LocatorKind::Message => {

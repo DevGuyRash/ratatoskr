@@ -6113,6 +6113,13 @@
           "message": {
             "$ref": "#/components/schemas/MessageRef"
           },
+          "provenance": {
+            "description": "For content from outside the space, who vouches for it and who could have made it up.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "refs": {
             "description": "Canonical RCE artifact: Locator. Signatures and authority are verified by the executor.",
             "items": {
@@ -7046,6 +7053,21 @@
           "ticket"
         ],
         "type": "object"
+      },
+      "PingField": {
+        "description": "Metadata a registrant can add to its pings (§17.3 \"Ping webhook\").",
+        "oneOf": [
+          {
+            "const": "kind",
+            "description": "The kind of the last message it stands for. Never sent about burn-classed messages.",
+            "type": "string"
+          },
+          {
+            "const": "wake-granted",
+            "description": "The highest wake level the broker granted for what it stands for.",
+            "type": "string"
+          }
+        ]
       },
       "Platform": {
         "enum": [
@@ -18462,6 +18484,13 @@
               }
             ]
           },
+          "include": {
+            "description": "What a ping adds to the bare fact of activity, which its sink then holds as metadata.",
+            "items": {
+              "$ref": "#/components/schemas/PingField"
+            },
+            "type": "array"
+          },
           "ingest": {
             "anyOf": [
               {
@@ -18486,6 +18515,17 @@
           },
           "signing": {
             "$ref": "#/components/schemas/WebhookSigning"
+          },
+          "signing_handle": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SecretHandleId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For an egress webhook signed `compat-hmac`: the shared secret, held by this endpoint's\ncustodian for exactly this sink. A ping's secret is made by the broker that signs it."
           },
           "sink_url": {
             "type": [
@@ -18690,7 +18730,7 @@
         ]
       },
       "WebhookView": {
-        "description": "Public registration state, without signing secrets.",
+        "description": "Public registration state. A signing secret appears once, in the answer that made it.",
         "properties": {
           "callback_url": {
             "description": "Where an ingest provider posts to.",
@@ -18735,6 +18775,13 @@
           },
           "scope": {
             "$ref": "#/components/schemas/ExternalEffectScope"
+          },
+          "secret": {
+            "description": "A secret the broker made for the other side to hold: a `compat-hmac` ping's sink, or the\nprovider of a host-terminated ingest. Both sides can forge with it. It is shown here once.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "signing_keys": {
             "description": "The keys deliveries are signed with, for the sink to pin: the one in force first, then\nthose a rotation is retiring. For an ingest registration, the provider keys it accepts.",
@@ -32609,7 +32656,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.inbox/2"
+                          "const": "cli.json.inbox/3"
                         }
                       }
                     }
@@ -32634,7 +32681,7 @@
         },
         "summary": "Read or long-poll validated inbox entries.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.inbox/2",
+        "x-rtk-json-capability": "cli.json.inbox/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -32759,7 +32806,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.inbox.watch/2"
+                          "const": "cli.json.inbox.watch/3"
                         }
                       }
                     }
@@ -32788,7 +32835,7 @@
         },
         "summary": "Stream validated inbox pages over SSE.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.inbox.watch/2",
+        "x-rtk-json-capability": "cli.json.inbox.watch/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -34737,7 +34784,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.link.open/3"
+                          "const": "cli.json.link.open/4"
                         }
                       }
                     }
@@ -34762,7 +34809,7 @@
         },
         "summary": "Open a link using an existing scoped credential reference.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.link.open/3",
+        "x-rtk-json-capability": "cli.json.link.open/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burn-conflicts-retention-floor",
@@ -35042,7 +35089,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.link.redeem/3"
+                          "const": "cli.json.link.redeem/4"
                         }
                       }
                     }
@@ -35067,7 +35114,7 @@
         },
         "summary": "Explicitly redeem a once-mode link; GET never consumes it.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.link.redeem/3",
+        "x-rtk-json-capability": "cli.json.link.redeem/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burn-conflicts-retention-floor",
@@ -35491,7 +35538,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.locator.resolve/3"
+                          "const": "cli.json.locator.resolve/4"
                         }
                       }
                     }
@@ -35516,7 +35563,7 @@
         },
         "summary": "Open the message, thread or space a locator names, with uniform not-visible for private or unknown targets.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.locator.resolve/3",
+        "x-rtk-json-capability": "cli.json.locator.resolve/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -36301,7 +36348,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.message.read/2"
+                          "const": "cli.json.message.read/3"
                         }
                       }
                     }
@@ -36326,7 +36373,7 @@
         },
         "summary": "Read authorized message content after burn gates.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.message.read/2",
+        "x-rtk-json-capability": "cli.json.message.read/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -36448,7 +36495,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.message.search/2"
+                          "const": "cli.json.message.search/3"
                         }
                       }
                     }
@@ -36473,7 +36520,7 @@
         },
         "summary": "Search the authorized local message index.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.message.search/2",
+        "x-rtk-json-capability": "cli.json.message.search/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -36768,7 +36815,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.notice.list/2"
+                          "const": "cli.json.notice.list/3"
                         }
                       }
                     }
@@ -36793,7 +36840,7 @@
         },
         "summary": "Read active notices for a briefing.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.notice.list/2",
+        "x-rtk-json-capability": "cli.json.notice.list/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -48951,7 +48998,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.webhook.get/4"
+                          "const": "cli.json.webhook.get/5"
                         }
                       }
                     }
@@ -48976,7 +49023,7 @@
         },
         "summary": "Read a webhook declaration and verification state.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.webhook.get/4",
+        "x-rtk-json-capability": "cli.json.webhook.get/5",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -49095,7 +49142,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.webhook.list/4"
+                          "const": "cli.json.webhook.list/5"
                         }
                       }
                     }
@@ -49120,7 +49167,7 @@
         },
         "summary": "List visible webhook registrations.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.webhook.list/4",
+        "x-rtk-json-capability": "cli.json.webhook.list/5",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -49390,7 +49437,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.webhook.register/4"
+                          "const": "cli.json.webhook.register/5"
                         }
                       }
                     }
@@ -49415,7 +49462,7 @@
         },
         "summary": "Register a webhook with its origin, effect stance and approval.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.webhook.register/4",
+        "x-rtk-json-capability": "cli.json.webhook.register/5",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",
@@ -49689,7 +49736,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.webhook.rotate/5"
+                          "const": "cli.json.webhook.rotate/6"
                         }
                       }
                     }
@@ -49714,7 +49761,7 @@
         },
         "summary": "Rotate signing material with queued-event overlap and origin revalidation.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.webhook.rotate/5",
+        "x-rtk-json-capability": "cli.json.webhook.rotate/6",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",
@@ -49839,7 +49886,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.webhook.verify/4"
+                          "const": "cli.json.webhook.verify/5"
                         }
                       }
                     }
@@ -49864,7 +49911,7 @@
         },
         "summary": "Reverify sink control at its origin under network policy.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.webhook.verify/4",
+        "x-rtk-json-capability": "cli.json.webhook.verify/5",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burned-before-delivery",

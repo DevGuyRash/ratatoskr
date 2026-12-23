@@ -7131,7 +7131,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.inbox/2"
+    "schema": "cli.json.inbox/3"
   },
   "inbox.watch": {
     "operation": "inbox.watch",
@@ -7172,7 +7172,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.inbox.watch/2"
+    "schema": "cli.json.inbox.watch/3"
   },
   "install": {
     "operation": "install",
@@ -7377,7 +7377,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.link.open/3"
+    "schema": "cli.json.link.open/4"
   },
   "link.post": {
     "operation": "link.post",
@@ -7429,7 +7429,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.link.redeem/3"
+    "schema": "cli.json.link.redeem/4"
   },
   "link.revoke": {
     "operation": "link.revoke",
@@ -7491,7 +7491,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.locator.resolve/3"
+    "schema": "cli.json.locator.resolve/4"
   },
   "message.cross-post": {
     "operation": "message.cross-post",
@@ -7569,11 +7569,12 @@
         },
         "secret": null,
         "text": "completed surface response",
-        "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "provenance": "verified by the host, not by a member; forgeable by the host"
       },
       "status": "completed"
     },
-    "schema": "cli.json.message.read/2"
+    "schema": "cli.json.message.read/3"
   },
   "message.search": {
     "operation": "message.search",
@@ -7614,7 +7615,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.message.search/2"
+    "schema": "cli.json.message.search/3"
   },
   "message.send": {
     "operation": "message.send",
@@ -7672,7 +7673,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.notice.list/2"
+    "schema": "cli.json.notice.list/3"
   },
   "notice.post": {
     "operation": "notice.post",
@@ -8824,7 +8825,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.webhook.get/4"
+    "schema": "cli.json.webhook.get/5"
   },
   "webhook.list": {
     "operation": "webhook.list",
@@ -8848,7 +8849,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.webhook.list/4"
+    "schema": "cli.json.webhook.list/5"
   },
   "webhook.redrive": {
     "operation": "webhook.redrive",
@@ -8878,7 +8879,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.webhook.register/4"
+    "schema": "cli.json.webhook.register/5"
   },
   "webhook.remove": {
     "operation": "webhook.remove",
@@ -8904,11 +8905,12 @@
         "stance": {
           "class": "e3-at-most-once"
         },
-        "state": "verified"
+        "state": "verified",
+        "secret": "shown once"
       },
       "status": "completed"
     },
-    "schema": "cli.json.webhook.rotate/5"
+    "schema": "cli.json.webhook.rotate/6"
   },
   "webhook.verify": {
     "operation": "webhook.verify",
@@ -8927,7 +8929,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.webhook.verify/4"
+    "schema": "cli.json.webhook.verify/5"
   },
   "admission.reattest": {
     "operation": "admission.reattest",

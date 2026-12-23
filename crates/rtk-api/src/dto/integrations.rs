@@ -419,6 +419,14 @@ pub struct WebhookRegisterRequest {
     pub scope: ExternalEffectScope,
     pub stance: WebhookStance,
     pub signing: WebhookSigning,
+    /// For an egress webhook signed `compat-hmac`: the shared secret, held by this endpoint's
+    /// custodian for exactly this sink. A ping's secret is made by the broker that signs it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<SecretHandleId>>")]
+    pub signing_handle: Option<SecretHandleId>,
+    /// What a ping adds to the bare fact of activity, which its sink then holds as metadata.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<PingField>,
     pub ingest: Option<IngestProfile>,
     #[schemars(with = "Option<Via<ProposalId>>")]
     pub approval: Option<ProposalId>,
@@ -472,7 +480,17 @@ pub struct IngestProfile {
     pub domain: String,
 }
 
-/// Public registration state, without signing secrets.
+/// Metadata a registrant can add to its pings (§17.3 "Ping webhook").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum PingField {
+    /// The kind of the last message it stands for. Never sent about burn-classed messages.
+    Kind,
+    /// The highest wake level the broker granted for what it stands for.
+    WakeGranted,
+}
+
+/// Public registration state. A signing secret appears once, in the answer that made it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct WebhookView {
     #[schemars(with = "Via<RegistrationId>")]
@@ -496,6 +514,10 @@ pub struct WebhookView {
     /// those a rotation is retiring. For an ingest registration, the provider keys it accepts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub signing_keys: Vec<WebhookPublicKey>,
+    /// A secret the broker made for the other side to hold: a `compat-hmac` ping's sink, or the
+    /// provider of a host-terminated ingest. Both sides can forge with it. It is shown here once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
     /// Where an ingest provider posts to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub callback_url: Option<String>,

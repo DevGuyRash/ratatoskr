@@ -989,7 +989,12 @@
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "stance": {
       "class": "e3-at-most-once"
-    }
+    },
+    "include": [
+      "kind",
+      "wake-granted"
+    ],
+    "signing_handle": "secret:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
   "webhook.remove": {
     "registration": "registration:aaaaaaaaaaaaaaaaaaaaaaaaaa"
