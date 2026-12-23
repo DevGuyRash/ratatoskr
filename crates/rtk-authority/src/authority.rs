@@ -1317,6 +1317,34 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         &self,
         certificate: Signed<rtk_proto::CustodianKeyCertificate>,
     ) -> Result<()> {
+        self.publish_custodian_with(certificate, None).await
+    }
+    /// [`Self::publish_custodian`] with the digest of the conformance statement the custodian
+    /// earns its class with, as its device states both (§25 F2).
+    pub async fn publish_stated_custodian(
+        &self,
+        stated: Signed<rtk_identity::DeviceCustodian>,
+    ) -> Result<()> {
+        let custodian = &stated.statement;
+        let device = custodian.certificate.statement.device;
+        stated.verify(&self.active_device(device).await?)?;
+        if self.db.read::<PrincipalId>(key("device", &device)?).await? != Some(custodian.principal)
+        {
+            return Err(denied());
+        }
+        let digest = custodian.conformance;
+        self.publish_custodian_with(stated.statement.certificate, Some(digest))
+            .await
+    }
+    async fn publish_custodian_with(
+        &self,
+        certificate: Signed<rtk_proto::CustodianKeyCertificate>,
+        conformance: Option<[u8; 32]>,
+    ) -> Result<()> {
+        let attribute = conformance.map(|digest| rtk_kt::KtAttribute::CustodianConformance {
+            custodian_key: certificate.statement.custodian_key,
+            digest,
+        });
         let c = &certificate.statement;
         certificate.verify(&self.active_device(c.device).await?)?;
         if c.issued_at > self.clock.now() {
@@ -1331,9 +1359,24 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .await?
         {
             if old == certificate {
-                return Ok(());
-            }
-            if c.issued_at <= old.statement.issued_at {
+                let carried = match &attribute {
+                    None => true,
+                    Some(attribute) => {
+                        let principal: PrincipalId = self
+                            .db
+                            .read(key("device", &c.device)?)
+                            .await?
+                            .ok_or_else(missing)?;
+                        self.kt_entry(&self.principal(principal).await?)
+                            .await?
+                            .attributes
+                            .contains(attribute)
+                    }
+                };
+                if carried {
+                    return Ok(());
+                }
+            } else if c.issued_at <= old.statement.issued_at {
                 return Err(denied());
             }
         }
@@ -1366,15 +1409,26 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .iter()
             .find(|old| old.device == c.device)
         {
-            if old == c {
+            if old == c
+                && attribute
+                    .as_ref()
+                    .is_none_or(|attribute| entry.attributes.contains(attribute))
+            {
                 return Ok(());
             }
-            if c.issued_at <= old.issued_at {
+            if old != c && c.issued_at <= old.issued_at {
                 return Err(denied());
             }
+            // What was said of the replaced key goes with it.
+            let replaced = old.custodian_key;
+            entry.attributes.retain(|held| {
+                !matches!(held, rtk_kt::KtAttribute::CustodianConformance { custodian_key, .. }
+                    if *custodian_key == replaced)
+            });
         }
         entry.custodian_keys.retain(|old| old.device != c.device);
         entry.custodian_keys.push(c.clone());
+        entry.attributes.extend(attribute);
         tx.changes.push(
             self.db
                 .change(key("custodian-certificate", &c.device)?, &certificate)
