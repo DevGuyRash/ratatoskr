@@ -818,6 +818,11 @@ async fn who_joins_while_a_space_goes_public_is_told() {
     assert!(matches!(held, JoinDecision::Held { .. }), "{held:?}");
     let offer = common::accept_from_airlock(&carol, pair.space).await;
     pair.set_listed(true).await;
+    pair.alice
+        .endpoint
+        .prepare_introductions(&pair.a, None, pair.space, carol.principal)
+        .await
+        .unwrap();
     let pending = pair.alice.endpoint.admit(offer).await.unwrap();
     pair.a.wait_accepted(pending.commit, WAIT).await.unwrap();
     let welcome = pair.alice.endpoint.welcome(pending).await.unwrap();
