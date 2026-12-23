@@ -875,8 +875,7 @@ async fn reputation_inputs_keep_signed_responses_and_burned_evidence_remains_an_
         .endpoint
         .report_defect(
             team.space,
-            team.thread,
-            team.alice.principal,
+            Some(team.thread),
             rtk_proto::DefectReport {
                 target: "build".into(),
                 steps: vec!["run it".into()],
@@ -885,6 +884,9 @@ async fn reputation_inputs_keep_signed_responses_and_burned_evidence_remains_an_
                 severity: rtk_proto::Severity::High,
                 fingerprint: "E0001".into(),
             },
+            false,
+            rtk_types::RequestId::from_bytes([77; 16]),
+            [77; 32],
         )
         .await
         .unwrap();
