@@ -99,9 +99,10 @@ impl Config {
             (None, None) => "an undeclared operator, counted as the host".into(),
             (operator, infrastructure) => {
                 let party = |party: &Option<OperatingParty>| {
-                    party
-                        .as_ref()
-                        .map_or_else(|| "undeclared".to_owned(), |party| format!("{party:?}"))
+                    party.as_ref().map_or_else(
+                        || "undeclared".to_owned(),
+                        |party| format!("{:?}", party.as_str()),
+                    )
                 };
                 format!(
                     "operator {}, infrastructure {}, as its registrant declares",
