@@ -3181,6 +3181,19 @@ where
             {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
+            // Its principal removed the device, and the journal says so. Members that know refuse the
+            // Add and others accept it, which would split the space (§4.3, §7.7).
+            if shared
+                .journals
+                .authority_state(
+                    rtk_proto::Scope::Principal(statement.principal),
+                    crate::journal::removed_device_key(statement.device),
+                )
+                .await?
+                .is_some()
+            {
+                return Err(BrokerError::refused(Outcome::NotAdmitted));
+            }
             // The broker checks what it can of the certificate (its signature, where the
             // admitting key is known to it); endpoints validate admission (§4.3).
             if let rtk_proto::Admitter::Device(admitter) = statement.admitted_by {
@@ -4572,7 +4585,7 @@ where
             let org = permission.statement.org;
             let once = crate::limits::Subject::Permission(rtk_crypto::sha256(&encode(permission)?));
             // A home answers only for principals that are its own.
-            let elsewhere = self.shared.kt.entry(principal).is_some_and(|entry| {
+            let elsewhere = self.shared.kt.entry(principal)?.is_some_and(|entry| {
                 entry
                     .credentials
                     .iter()

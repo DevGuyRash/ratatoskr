@@ -119,7 +119,22 @@ where
     }
 
     /// The ops of the device that created a ticket. The store answers for that device's links only.
+    /// Those that ask for no membership take as long whatever they find.
     pub(super) async fn ticket_op(
+        &self,
+        shared: &Arc<Shared<P, J>>,
+        request: &ServiceRequest,
+        restore: &rtk_store::RestoreDecision,
+        signer: &BrokerSigner<'_>,
+    ) -> BrokerResult<Vec<u8>> {
+        let release = tokio::time::Instant::now() + std::time::Duration::from_millis(25);
+        let answer = self.ticket_op_inner(shared, request, restore, signer).await;
+        if matches!(request.frame.op.as_str(), CONSUME | ANSWER) {
+            tokio::time::sleep_until(release).await;
+        }
+        answer
+    }
+    async fn ticket_op_inner(
         &self,
         shared: &Arc<Shared<P, J>>,
         request: &ServiceRequest,
@@ -145,6 +160,10 @@ where
                 let store = self.creators_store(shared, grant.space, restore).await?;
                 let link: LinkId = grant.redemption.link;
                 let row = store.inspect(link).await.map_err(refused)?;
+                // Before the store's own floor, so that a stranger meets only the one above.
+                if row.declaration().device != caller.device {
+                    return Err(BrokerError::not_found());
+                }
                 let facts = facts(shared, row.declaration()).await?;
                 store
                     .consume_ticket(

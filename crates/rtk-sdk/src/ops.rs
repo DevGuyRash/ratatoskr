@@ -430,6 +430,7 @@ pub(crate) fn apply_sequenced(
     if own && !history_only {
         crate::derivation::tell_members(ctx, message, body)?;
     }
+    crate::reshare::record(ctx, annotation, header, body)?;
     crate::attachment::record(ctx.tx, message, body)?;
     if !header.statement.burn_class.is_per_principal() {
         crate::search::index(ctx.tx, message, body)?;
@@ -528,33 +529,6 @@ pub(crate) fn apply_sequenced(
                     header.statement.sender_device,
                     bytes,
                 )?;
-            }
-            crate::bridge_approval::ATTACHMENT => {
-                if let Ok(announcement) = rtk_codec::from_slice(bytes) {
-                    crate::bridge_approval::record_announcement(
-                        ctx,
-                        record,
-                        sender,
-                        at,
-                        announcement,
-                    )?;
-                }
-            }
-            crate::bridge_approval::REPEATED => {
-                if let Ok((announcement, first)) =
-                    rtk_codec::from_slice::<(_, rtk_types::Timestamp)>(bytes)
-                {
-                    crate::bridge_approval::record_announcement(
-                        ctx,
-                        record,
-                        sender,
-                        first.min(at),
-                        announcement,
-                    )?;
-                }
-            }
-            crate::bridge_approval::DETACHED => {
-                crate::bridge_approval::record_detached(ctx, record, sender, at, bytes)?;
             }
             crate::external::INGEST_DECLARED => {
                 crate::external::record_ingest(ctx, record, sender, bytes)?;
@@ -1283,7 +1257,7 @@ pub(crate) fn prepare_reply(ctx: &mut Ctx<'_>, compose: &Compose) -> Result<u32>
         ..
     }) = &compose.payload
     {
-        return prepare_edit(ctx, *original);
+        return prepare_edit(ctx, *original, compose.automatic);
     }
     let Some(target) = compose.reply_to else {
         return if compose.automatic.is_some() {
@@ -1345,8 +1319,10 @@ fn versions(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<Vec<receive::Messag
 
 /// The depth an edit claims (§6.7 rule 6). It stands where the message it replaces does, unless
 /// another member has answered that message since, or edited what it answers: the edit then
-/// answers them, and two agents that edit what they said in turn stop like two that reply.
-fn prepare_edit(ctx: &mut Ctx<'_>, original: MessageRef) -> Result<u32> {
+/// answers them, and two agents that edit what they said in turn stop like two that reply. As
+/// for a reply, `automatic` is what its sender says, and one that a person asked for is not
+/// stopped.
+fn prepare_edit(ctx: &mut Ctx<'_>, original: MessageRef, automatic: Option<bool>) -> Result<u32> {
     let body = receive::message_body(ctx.tx, original.space, original.seq)?
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
     let answers = crate::store::stored_body(&body)?.reply_to;
@@ -1374,10 +1350,12 @@ fn prepare_edit(ctx: &mut Ctx<'_>, original: MessageRef) -> Result<u32> {
         }
     }
     if let Some(held) = newest
-        && replies_automatically(ctx, held.sender)?
+        && (automatic == Some(true) || replies_automatically(ctx, held.sender)?)
     {
         let chain = chain_of(ctx.tx, held.reference())?;
-        automatic_reply(ctx, &held, chain)?;
+        if automatic != Some(false) {
+            automatic_reply(ctx, &held, chain)?;
+        }
         depth = depth.max(chain.depth.saturating_add(1));
     }
     Ok(depth)
@@ -1558,20 +1536,22 @@ impl Endpoint {
         thread: ThreadId,
         text: String,
     ) -> Result<OutboxId> {
-        self.edit_submission(target, thread, text, None).await
+        self.edit_submission(target, thread, text, None, None).await
     }
 
     /// Supersede text with a stable surface retry key, using the same author and retention
-    /// checks as `edit`. `intent` hashes the full canonical surface request.
+    /// checks as `edit`. `intent` hashes the full canonical surface request; `automatic` is as in
+    /// [`Compose::automatic`].
     pub async fn edit_idempotent(
         &self,
         target: MessageRef,
         thread: ThreadId,
         text: String,
+        automatic: Option<bool>,
         key: RequestId,
         intent: [u8; 32],
     ) -> Result<OutboxId> {
-        self.edit_submission(target, thread, text, Some((key, intent)))
+        self.edit_submission(target, thread, text, automatic, Some((key, intent)))
             .await
     }
 
@@ -1580,6 +1560,7 @@ impl Endpoint {
         target: MessageRef,
         thread: ThreadId,
         text: String,
+        automatic: Option<bool>,
         submission: Option<(RequestId, [u8; 32])>,
     ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
@@ -1612,6 +1593,7 @@ impl Endpoint {
             let body = receive::held_body(ctx.tx, &held)?;
             compose.derivative_policy = body.derivative_policy;
             compose.reply_to = body.reply_to;
+            compose.automatic = automatic;
             match submission {
                 Some((key, intent)) => {
                     outbox::submit_idempotent(ctx, target.space, key, intent, |ctx| {

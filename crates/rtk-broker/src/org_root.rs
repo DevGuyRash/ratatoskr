@@ -121,8 +121,11 @@ impl OrgTrust {
 }
 
 /// How many rotations that end in the same root are kept for members who pin an earlier one. The
-/// org makes one. Whoever holds a retired root's key can invent others, and none of them may keep
-/// the genuine one out or fill the store.
+/// org makes one. Whoever holds a retired root's key can invent others that end in it, so the store
+/// takes no more than this. That leaves one way to keep the genuine one out: a broker pinned past
+/// that root before it saw how it began, given this many inventions first. Nothing it holds tells
+/// them from the genuine one. No root in force changes by it; members who pin a root before that one
+/// then repin by hand (`docs/FOLLOWUPS.md`).
 const ALTERNATIVES: usize = 4;
 
 /// Whether `statement` is a rotation on the way to `root`, continuing `held` backwards: a broker

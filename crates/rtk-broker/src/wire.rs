@@ -1402,10 +1402,13 @@ pub struct BridgeRemove {
 pub struct BridgeGet {
     pub space: SpaceId,
     pub registration: rtk_types::RegistrationId,
+    /// The registrant's device that declared it, as the space's state names it.
+    pub device: DeviceId,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BridgeStatus {
     pub registrant: PrincipalId,
+    /// It was removed, or its registrant or the device that declared it is revoked.
     pub removed: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

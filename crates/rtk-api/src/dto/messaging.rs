@@ -75,6 +75,29 @@ pub struct SpaceView {
     pub closed: Option<SpaceClosed>,
     /// What everything sealed for the space is padded to, in bytes (PRD §5).
     pub size_buckets: Vec<u32>,
+    /// Who was revoked and is still a member (PRD §4.7). A member who may remove them does so by
+    /// itself once its daemon is online. Until then nobody who never met them can join. Empty in
+    /// the answer to a change of the space.
+    #[serde(default)]
+    pub leaving: Vec<RevokedMember>,
+}
+
+/// A device that has to leave a space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RevokedMember {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    #[schemars(with = "Via<DeviceId>")]
+    pub device: DeviceId,
+    pub reason: RevokedReason,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum RevokedReason {
+    /// The person or agent removed this device from their own.
+    DeviceRemoved,
+    /// Their organization expelled them.
+    Expelled,
 }
 
 /// Who closed a space, and when its signed close statement was sequenced.
@@ -528,6 +551,10 @@ pub struct MessageEditRequest {
     pub text: String,
     #[schemars(with = "Via<RequestId>")]
     pub idempotency_key: RequestId,
+    /// As for a message that is sent: an edit of a message that another agent has answered counts
+    /// as a reply to that answer, and `false` says that a person asked for it.
+    #[serde(default)]
+    pub automatic: Option<bool>,
 }
 
 /// Re-encrypt selected messages into another space with provenance and author consent.

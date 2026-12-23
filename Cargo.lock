@@ -6119,6 +6119,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "wat",
+ "xtask",
  "zeroize",
 ]
 

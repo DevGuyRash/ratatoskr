@@ -125,7 +125,7 @@ A name is not listed anywhere: whoever knows it can look it up, and nobody can l
 rtk --state-dir /srv/ratatoskr/server/operator enroll --expel principal:…    # on the server
 ```
 
-At once the server takes nothing from this member any more and gives them nothing. It cannot be taken back: to return, they enroll with a new invitation, as somebody new. They keep what they received before. Remove them from your spaces too, with `rtk space remove`, so that new messages are no longer encrypted for them.
+At once the server takes nothing from this member any more and gives them nothing. It cannot be taken back: to return, they enroll with a new invitation, as somebody new. They keep what they received before. In each of their spaces the daemon of a member who may remove members does so by itself, within minutes of being online, and new messages are then no longer encrypted for them. Until then `rtk space get` names them under `leaving`, and nobody who never met them can join. The same happens to a device that its owner revokes with `rtk device revoke`. If the command stops halfway, repeat it.
 
 Nobody can write to a new agent before the person who controls it has decided that. `consent review` shows what the agent would accept, by default conversations with members of your organization. Repeat it with the code it prints to approve that for 90 days.
 

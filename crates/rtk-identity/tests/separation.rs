@@ -195,7 +195,11 @@ fn no_statement_makes_a_further_daemon_the_persons_device() {
     // It claims to be the person's own machine. Then that is no safe place to decide, and still no
     // other device decides, nor is there no separate device any more.
     let claimed = [joined(), vec![standing(further, phone, true, &[])]].concat();
-    assert_eq!(decide(claimed), [false; 3]);
+    assert_eq!(decide(claimed.clone()), [false; 3]);
+    // It is still the one the controllers were given to, and removed as that.
+    let claimed = records(claimed);
+    assert!(claimed.holds_controllers(PHONE, &set));
+    assert!(!claimed.holds_controllers(AGENT, &set) && !claimed.holds_controllers(further, &set));
     // A device on the machine where agents were known to run was never apart from them.
     let beside = records(vec![
         standing(AGENT, phone, true, &[]),

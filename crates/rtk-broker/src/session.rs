@@ -785,7 +785,10 @@ impl Sessions {
 }
 
 /// How long a session lasts that a device opened with a lapsed credential its identity authority
-/// has renewed in the log: enough to read the renewal from the principal's journal.
+/// has renewed in the log: enough to read the renewal from the principal's journal. Only its length
+/// is limited: it may do what any session of the device may, and may be opened again. The authority
+/// has certified the principal beyond this time, and the device is listed and not revoked, so it
+/// gains nothing it would not have with the renewal in hand.
 const RENEWAL_SESSION: DurationMs = DurationMs::from_mins(10);
 
 /// How long a session rests on `verified`, what [`verify_credential`] made of `presented`. Where the
@@ -824,10 +827,14 @@ where
     run_compute(shared, move || {
         let held = &credential.statement;
         let listed = kt
-            .entry(held.principal_id)
+            .entry(held.principal_id)?
             .into_iter()
             .flat_map(|entry| entry.credentials)
-            .find(|listed| listed == held || rtk_identity::renews(held, listed));
+            .find(|listed| {
+                listed == held
+                    || rtk_identity::renews(held, listed)
+                    || rtk_identity::replaces(held, listed, now)
+            });
         let (root, authorities) = trust.known(listed.is_some())?;
         for authority in authorities {
             if let Ok(verified) =
@@ -2600,14 +2607,25 @@ where
             else {
                 return Err(BrokerError::not_found());
             };
+            // An attachment does not outlive its registrant's standing, and a revocation is here
+            // before the Remove that tells the space.
+            let device = rtk_proto::RevocationTarget::Device {
+                principal: registrant,
+                device: input.device,
+            };
+            let removed = authority
+                .registration_removed(input.space, input.registration)
+                .await?
+                .is_some()
+                || authority
+                    .revoked(rtk_proto::RevocationTarget::Principal(registrant))
+                    .await?
+                || authority.revoked(device).await?;
             Ok(vec![Frame::wrap(
                 0,
                 &wire::BridgeStatus {
                     registrant,
-                    removed: authority
-                        .registration_removed(input.space, input.registration)
-                        .await?
-                        .is_some(),
+                    removed,
                 },
             )?])
         }
@@ -3153,7 +3171,8 @@ where
     let now = shared.now();
     let certificate = relayed.certificate.statement.clone();
     let credential = verify_credential(shared, &relayed.credential, now).await?;
-    // A lapsed credential opens a session to read its renewal and sends nothing.
+    // What another broker relays is taken with the present credential only: its sender's own session
+    // is where a renewal is read.
     if credential.principal_id != certificate.principal
         || credential != relayed.credential.statement
         || credential.expiry <= now

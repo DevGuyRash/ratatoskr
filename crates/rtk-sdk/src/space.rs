@@ -4467,6 +4467,26 @@ fn admit_device(
     })
 }
 
+/// The right that a removal of the device `target` by `remover` rests on, or `None` where it takes
+/// none. Refused where `remover` may not remove it.
+pub(crate) fn removal_right(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    remover: PrincipalId,
+    (principal, device): (PrincipalId, DeviceId),
+) -> Result<Option<&'static str>> {
+    if principal == remover
+        || crate::join_link::may_remove(&record.policy, remover, principal)
+        || crate::space_management::self_remove_requested(ctx.tx, record.space, principal, device)?
+    {
+        Ok(None)
+    } else if record.policy.holds_at(remover, "space:admin", ctx.now) {
+        Ok(Some("space:admin"))
+    } else {
+        Err(SdkError::Outcome(Outcome::PolicyDenied))
+    }
+}
+
 pub(crate) fn remove_device(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
@@ -4490,17 +4510,7 @@ pub(crate) fn remove_device(
             .map(|m| m.principal))
     })?
     .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-    // The right it rests on, if it takes one.
-    let right = if target_principal == me
-        || crate::join_link::may_remove(&record.policy, me, target_principal)
-        || crate::space_management::self_remove_requested(ctx.tx, space, target_principal, device)?
-    {
-        None
-    } else if record.policy.holds_at(me, "space:admin", ctx.now) {
-        Some("space:admin")
-    } else {
-        return Err(SdkError::Outcome(Outcome::PolicyDenied));
-    };
+    let right = removal_right(ctx, &record, me, (target_principal, device))?;
     if let Some(right) = right {
         outbox::require_lasting(ctx, &record, right)?;
     }
@@ -4736,6 +4746,8 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
     let record = load(ctx.tx, space)?;
     if rejoined {
         crate::rejoin::readmitted(ctx.tx, space, ctx.now)?;
+        // Whether its right went and came back meanwhile, the state it was handed does not say.
+        crate::links::left(ctx, space)?;
     }
     crate::label_state::accept_snapshot(ctx, space, &labels)?;
     let members = crate::endpoint::with_mls_read(ctx, |p, v| {

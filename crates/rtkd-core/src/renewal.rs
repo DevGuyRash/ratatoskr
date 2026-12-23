@@ -46,10 +46,7 @@ pub async fn renew_own(runtime: &EndpointRuntime) -> Result<bool> {
 /// session, so a daemon that was off until its credential lapsed gets back in by itself.
 pub(crate) async fn ask(runtime: &EndpointRuntime) -> Result<()> {
     let endpoint = runtime.endpoint();
-    let Ok(expiry) = endpoint.credential_expiry().await else {
-        return Ok(());
-    };
-    if !rtk_identity::renewal_due(expiry, endpoint.now()) || founded_here(runtime).await {
+    if !endpoint.wants_renewal().await.unwrap_or(false) || founded_here(runtime).await {
         return Ok(());
     }
     if let Some(renewal) = crate::roles::enrollment::credential(runtime).await?
@@ -67,8 +64,7 @@ pub(crate) async fn catch_up(
     client: &rtk_sdk::BrokerClient,
 ) -> Result<()> {
     let endpoint = runtime.endpoint();
-    let expiry = endpoint.credential_expiry().await.map_err(domain)?;
-    if rtk_identity::renewal_due(expiry, endpoint.now()) {
+    if endpoint.wants_renewal().await.map_err(domain)? {
         endpoint.sync_identity(client).await.map_err(domain)?;
     }
     Ok(())
@@ -80,6 +76,7 @@ const VISIBLE: rtk_types::DurationMs = rtk_types::DurationMs::from_days(8);
 
 const OWN_LAPSED: &str = "the credential of this installation has expired and it could not renew it: the root key of its organization is missing here, was replaced, or was declared compromised";
 const MEMBER_LAPSED: &str = "the credential of this identity has expired: the identity authority of its organization has to renew it, so ask whoever runs that to start it, and then run `rtk up` again. Nothing has to be enrolled again";
+const NOT_BEGUN: &str = "the credential of this identity begins on a day that has not come: it was issued while a clock was ahead. If the clock of this machine is behind, set it right. Otherwise the identity authority of its organization issues it again, once its own clock is right, and `rtk up` then works";
 const OWN_OVERDUE: &str = "this installation has not been able to renew its own credential: the root key of its organization is missing here, was replaced, or was declared compromised";
 const MEMBER_OVERDUE: &str = "the identity authority of its organization has not renewed it: ask whoever runs that to start it";
 
@@ -142,6 +139,10 @@ pub(crate) async fn session_refusal(
     error: rtk_sdk::SdkError,
     context: &'static str,
 ) -> Error {
+    let begins = runtime.endpoint().credential_begins().await;
+    if begins.is_ok_and(|begins| begins > runtime.endpoint().now()) {
+        return Error::refused(Outcome::PolicyInputStale, NOT_BEGUN);
+    }
     let lapsed = runtime
         .endpoint()
         .credential_expiry()

@@ -1740,6 +1740,34 @@ fn api_attacks(api: &CredentialApi, handle: &SecretHandleId, stranger: &Release)
         ]),
         "policy-denied",
     );
+    // The person's own device, so that nobody decides about the agent any more.
+    let up = result(ask(&["up"]));
+    let listed = result(ask(&[
+        "device",
+        "list",
+        "--args",
+        &json!({ "principal": up["principal"], "limit": 16 }).to_string(),
+    ]));
+    let persons = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|view| {
+            let certificate: rtk_api::dto::Rce<rtk_proto::Signed<rtk_proto::DeviceCertificate>> =
+                serde_json::from_value(view["certificate"].clone()).unwrap();
+            json!(certificate.decode().unwrap().statement.device)
+        })
+        .find(|device| *device != up["device"])
+        .unwrap();
+    refused(
+        &ask(&[
+            "device",
+            "revoke",
+            "--args",
+            &json!({ "device": persons }).to_string(),
+        ]),
+        "ceremony-required",
+    );
     // A device of its own, linked in the shell it controls.
     refused(&ask(&["enroll", "--add-device"]), "separation-required");
     // The value itself, sealed to its key: the proposal waits for the person's device, and

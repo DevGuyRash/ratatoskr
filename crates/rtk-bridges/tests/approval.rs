@@ -394,7 +394,25 @@ async fn a_bridge_carries_nothing_the_space_did_not_approve() {
             ))
             .await
             .unwrap();
-        s.a.wait_accepted(sent, sdk::WAIT).await.unwrap();
+        // Every member judges it where it is sequenced, its sender among them.
+        let refused = s.a.wait_accepted(sent, sdk::WAIT).await.unwrap_err();
+        let position = s.alice.endpoint.space_position(space).await.unwrap().cursor;
+        for member in [&s.bob, &s.member] {
+            sdk::eventually(&member.endpoint, || async {
+                member.endpoint.space_position(space).await.unwrap().cursor >= position
+            })
+            .await;
+            assert!(
+                member
+                    .endpoint
+                    .bridge_attachments(space)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        assert!(s.bridge.adopt().await.unwrap().is_empty());
+        refused.outcome()
     };
     let verdict = || async {
         world::until(&s.member.endpoint, || async {
@@ -403,23 +421,21 @@ async fn a_bridge_carries_nothing_the_space_did_not_approve() {
         .await
     };
     // A registrant who announces without the approval is not believed.
-    announce(s.attacher.attachment(bridge, None).unwrap()).await;
     assert_eq!(
-        verdict().await,
-        Adoption::Rejected(s.id, Outcome::CeremonyRequired)
+        announce(s.attacher.attachment(bridge, None).unwrap()).await,
+        Outcome::CeremonyRequired
     );
     // Nor one who announces more than was approved.
     let mut wider = s.attacher.approved().await.unwrap().unwrap();
     wider.reach_bound *= 2;
-    announce(s.attacher.attachment(bridge, Some(wider)).unwrap()).await;
     assert_eq!(
-        verdict().await,
-        Adoption::Rejected(s.id, Outcome::PolicyDenied)
+        announce(s.attacher.attachment(bridge, Some(wider)).unwrap()).await,
+        Outcome::PolicyDenied
     );
     // Nor one that outlives what was approved.
     let mut longer = s.attacher.declaration().unwrap();
     longer.expires = longer.expires.saturating_add(DurationMs::from_hours(1));
-    announce(rtk_proto::ControlPayload::Domain {
+    let longer = announce(rtk_proto::ControlPayload::Domain {
         name: rtk_bridges::registration::ATTACHMENT.into(),
         body: rtk_codec::to_vec(&rtk_bridges::registration::Attachment {
             declaration: longer,
@@ -429,10 +445,7 @@ async fn a_bridge_carries_nothing_the_space_did_not_approve() {
         .unwrap(),
     })
     .await;
-    assert_eq!(
-        verdict().await,
-        Adoption::Rejected(s.id, Outcome::PolicyDenied)
-    );
+    assert_eq!(longer, Outcome::PolicyDenied);
     // Authors are shown neither as an attachment they could opt in to.
     assert!(
         rtk_bridges::principal::attachments(&s.bob.endpoint, &s.b, space)
@@ -622,4 +635,29 @@ async fn a_github_attachment_is_adopted_only_for_a_private_repository() {
     })
     .await;
     assert_eq!(verdict, Adoption::Rejected(s.id, Outcome::PolicyDenied));
+}
+
+/// The bridge is a member before its attachment is announced. What it seals in its own format until
+/// then is that member's claim, and stays that once it is attached.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_came_before_stays_the_members() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::invited(Arc::new(rtk_env::SystemClock)).await;
+    let (space, bridges) = (s.space, world::bridges_word(s.platform));
+    s.bridge.serve_handoffs(space).await.unwrap();
+    attach::admit_offers(&s.alice.endpoint, &s.a, None, &s.attacher_store, space)
+        .await
+        .unwrap();
+    assert!(s.bridge.serve_handoffs(space).await.unwrap().joined);
+    let says = async |text| {
+        world::seals_as_bridge(&s.member, &s.m, space, s.platform, text).await;
+    };
+    says("too early").await;
+    world::vouched_as(&s.bob, space, "too early", world::MEMBERS_WORD).await;
+    s.settled().await;
+    says("in time").await;
+    for reader in [&s.bob, &s.carol] {
+        world::vouched_as(reader, space, "in time", &bridges).await;
+        world::vouched_as(reader, space, "too early", world::MEMBERS_WORD).await;
+    }
 }

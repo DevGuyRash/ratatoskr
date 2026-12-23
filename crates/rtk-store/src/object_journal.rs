@@ -3,6 +3,14 @@
 //! constructs no outbound connections and stores no credentials. C3 deployment/retention
 //! facts come from the installation verifier; the qualified constructor checks C3 resource
 //! separation and durability, probes CAS and verifies compliance locks on every write.
+//!
+//! **The store is somebody else's machine (§4.1, §19).** The journal's hash chain takes no secret,
+//! so a chain that is whole does not show who wrote it. Every object therefore starts with a MAC
+//! over its own key and its content, under a key the store never sees, and nothing is read
+//! without it. An object's key names its scope, and an entry's also its position and hash; its
+//! content names the hash before it. So an object that was changed, moved to another place or
+//! taken from another journal is refused as [`StoreError::Forged`]. An older version put back in
+//! its own place still carries its MAC: the witnessed heads and the primary show that.
 use crate::{
     AppendOutcome, DedupKey, EntryHash, JournalEntry, JournalHead, JournalStore, Qualification,
     Scope, SequencerLease, StoreError, StoreResult, encode_scope,
@@ -17,7 +25,40 @@ use std::sync::{Arc, Mutex};
 
 /// The largest object the journal writes or reads; a transport may refuse anything larger.
 pub const MAX_OBJECT_BYTES: usize = 16 * 1024 * 1024;
+/// Objects that only test the store. They say nothing about the journal and carry no MAC.
+const PROBE: &str = "_rtk_";
+const MAC_BYTES: usize = 32;
 const REQUESTED_RETENTION: &str = "x-amz-meta-rtk-retain-until";
+/// The secret a journal's objects are authenticated with. The authority and the evidence journal
+/// have one each; the brokers of a cluster, which share their journals, share it.
+#[derive(Clone)]
+pub struct ObjectKey(Arc<zeroize::Zeroizing<[u8; 32]>>);
+impl ObjectKey {
+    pub fn new(key: zeroize::Zeroizing<[u8; 32]>) -> Self {
+        Self(Arc::new(key))
+    }
+    fn covered(name: &str, content: &[u8]) -> Vec<u8> {
+        [
+            &b"ratatoskr.object-journal/1\0"[..],
+            name.as_bytes(),
+            &b"\0"[..],
+            content,
+        ]
+        .concat()
+    }
+    fn seal(&self, name: &str, content: &[u8]) -> Vec<u8> {
+        let mac = rtk_crypto::hmac_sha256(self.0.as_slice(), &Self::covered(name, content));
+        [&mac[..], content].concat()
+    }
+    fn open(&self, name: &str, object: &[u8]) -> StoreResult<Vec<u8>> {
+        let forged = || StoreError::Forged(name.to_owned());
+        let (mac, content) = object.split_at_checked(MAC_BYTES).ok_or_else(forged)?;
+        rtk_crypto::verify_hmac_sha256(self.0.as_slice(), &Self::covered(name, content), mac)
+            .map_err(|_| forged())?;
+        Ok(content.to_vec())
+    }
+}
+
 /// For independent journals, readers need conditional write access to the head object.
 /// A previously unverified retention lock must be repaired and verified before returning
 /// the head, including during a dedup retry that may never reach append_cas. The repair
@@ -30,6 +71,7 @@ const REQUESTED_RETENTION: &str = "x-amz-meta-rtk-retain-until";
 pub struct ObjectJournalStore<T> {
     transport: T,
     endpoint: String,
+    key: ObjectKey,
     retention_days: Option<u64>,
     clock: Arc<dyn rtk_env::Clock>,
     known: Arc<Mutex<Known>>,
@@ -73,7 +115,7 @@ where
 {
     /// HTTPS and a real stale-ETag CAS probe are mandatory. Without deployment evidence
     /// this constructor remains LocalOnly; use `new_independent` for a C3 journal.
-    pub async fn new(endpoint: &str, transport: T) -> StoreResult<Self> {
+    pub async fn new(endpoint: &str, transport: T, key: ObjectKey) -> StoreResult<Self> {
         let uri: http::Uri = endpoint
             .parse()
             .map_err(|_| StoreError::Invalid("object journal endpoint".into()))?;
@@ -89,6 +131,7 @@ where
         let store = Self {
             transport,
             endpoint: endpoint.trim_end_matches('/').into(),
+            key,
             retention_days: None,
             clock: Arc::new(rtk_env::SystemClock),
             known: Arc::default(),
@@ -172,11 +215,12 @@ where
     pub async fn new_independent(
         endpoint: &str,
         transport: T,
+        key: ObjectKey,
         deployment: crate::ObjectJournalDeployment,
         clock: Arc<dyn rtk_env::Clock>,
     ) -> StoreResult<Self> {
         deployment.validate()?;
-        let mut store = Self::new(endpoint, transport).await?;
+        let mut store = Self::new(endpoint, transport, key).await?;
         store.retention_days = Some(deployment.compliance_retention_days);
         store.clock = clock;
         let old = store
@@ -209,7 +253,7 @@ where
     fn known(&self) -> std::sync::MutexGuard<'_, Known> {
         self.known.lock().unwrap_or_else(|e| e.into_inner())
     }
-    fn key(&self, scope: Scope, suffix: &str) -> StoreResult<String> {
+    fn object(&self, scope: Scope, suffix: &str) -> StoreResult<String> {
         Ok(format!("{}/{}", hex(&encode_scope(scope)?), suffix))
     }
     async fn request(
@@ -219,6 +263,11 @@ where
         body: Option<Vec<u8>>,
         condition: Option<(&str, String)>,
     ) -> StoreResult<Object> {
+        let authenticated = !key.starts_with(PROBE);
+        let body = match body {
+            Some(content) if authenticated => Some(self.key.seal(key, &content)),
+            body => body,
+        };
         if body.as_ref().is_some_and(|b| b.len() > MAX_OBJECT_BYTES) {
             return Err(StoreError::Invalid(
                 "object body exceeds journal limit".into(),
@@ -268,6 +317,7 @@ where
             .body(body)
             .map_err(|e| StoreError::Invalid(e.to_string()))?;
         let commit_write = method == Method::PUT && key.ends_with("/head");
+        let read = method == Method::GET;
         let response = (self.transport)(request)
             .await
             .map_err(|error| match error {
@@ -290,11 +340,14 @@ where
             .get("x-amz-version-id")
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
-        let body = response.into_body();
+        let mut body = response.into_body();
         if body.len() > MAX_OBJECT_BYTES {
             return Err(StoreError::Invalid(
                 "object response exceeds journal limit".into(),
             ));
+        }
+        if read && authenticated && status.is_success() {
+            body = self.key.open(key, &body)?;
         }
         if status.is_success()
             && let Some(until) = retain_until
@@ -376,7 +429,7 @@ where
 
     async fn load_head(&self, scope: Scope) -> StoreResult<(HeadDocument, Option<String>)> {
         let object = self
-            .request(Method::GET, &self.key(scope, "head")?, None, None)
+            .request(Method::GET, &self.object(scope, "head")?, None, None)
             .await?;
         let mut sound = !self.known().unresolved.contains(&scope);
         let document = if object.status == StatusCode::NOT_FOUND {
@@ -412,7 +465,7 @@ where
         Ok((document, object.tag))
     }
     async fn entry(&self, head: JournalHead) -> StoreResult<JournalEntry> {
-        let key = self.key(
+        let key = self.object(
             head.scope,
             &format!("{}-{}", head.position, hex(&head.hash.0)),
         )?;
@@ -436,7 +489,7 @@ where
         Ok(entry)
     }
     async fn dedup_index(&self, scope: Scope, key: DedupKey) -> StoreResult<Option<JournalHead>> {
-        let index_key = self.key(scope, &format!("dedup/{}", hex(&key.0)))?;
+        let index_key = self.object(scope, &format!("dedup/{}", hex(&key.0)))?;
         let index = self.request(Method::GET, &index_key, None, None).await?;
         if index.status == StatusCode::NOT_FOUND {
             return Ok(None);
@@ -540,7 +593,7 @@ where
         let response = self
             .request(
                 Method::PUT,
-                &self.key(document.head.scope, "head")?,
+                &self.object(document.head.scope, "head")?,
                 Some(encode(&document)?),
                 Some(condition),
             )
@@ -703,7 +756,7 @@ where
         if document.head.generation != lease.generation || document.holder != lease.holder {
             return Err(StoreError::Fenced);
         }
-        let index_key = self.key(scope, &format!("dedup/{}", hex(&key.0)))?;
+        let index_key = self.object(scope, &format!("dedup/{}", hex(&key.0)))?;
         let prior = self.dedup_index(scope, key).await?;
         if let Some(index) = prior
             && let Some(entry) = self
@@ -735,7 +788,7 @@ where
                 return Err(StoreError::Unavailable);
             }
         }
-        let object_key = self.key(scope, &format!("{position}-{}", hex(&entry.hash().0)))?;
+        let object_key = self.object(scope, &format!("{position}-{}", hex(&entry.hash().0)))?;
         let response = self
             .request(
                 Method::PUT,

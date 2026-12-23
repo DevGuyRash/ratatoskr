@@ -99,9 +99,10 @@ impl Config {
             (None, None) => "an undeclared operator, counted as the host".into(),
             (operator, infrastructure) => {
                 let party = |party: &Option<OperatingParty>| {
-                    party
-                        .as_ref()
-                        .map_or_else(|| "undeclared".to_owned(), |party| format!("{party:?}"))
+                    party.as_ref().map_or_else(
+                        || "undeclared".to_owned(),
+                        |party| format!("{:?}", party.as_str()),
+                    )
                 };
                 format!(
                     "operator {}, infrastructure {}, as its registrant declares",
@@ -178,6 +179,9 @@ pub struct Registration {
     rotation_due: bool,
     internal_exception: Option<String>,
 }
+/// The layout of a stored registration, one past the shared record version since a sink names who
+/// runs it. An earlier one is refused as such, and registered again.
+const LAYOUT: u32 = rtk_codec::RECORD_VERSION + 1;
 // PRD §4.2 / §22.8: this changed record has an explicit version. RCE defaults cannot
 // migrate a signed field layout; legacy records are refused before decoding the payload.
 #[derive(Serialize, Deserialize)]
@@ -203,7 +207,7 @@ impl Serialize for Registration {
     ) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::SerializeTuple;
         let mut tuple = serializer.serialize_tuple(2)?;
-        tuple.serialize_element(&rtk_codec::RECORD_VERSION)?;
+        tuple.serialize_element(&LAYOUT)?;
         tuple.serialize_element(&RegistrationRef(self))?;
         tuple.end()
     }
@@ -225,7 +229,7 @@ impl<'de> Deserialize<'de> for Registration {
                 let version: u32 = sequence
                     .next_element()?
                     .ok_or_else(|| serde::de::Error::custom("missing record version"))?;
-                if version != rtk_codec::RECORD_VERSION {
+                if version != LAYOUT {
                     return Err(serde::de::Error::custom(
                         rtk_codec::UNSUPPORTED_RECORD_VERSION,
                     ));

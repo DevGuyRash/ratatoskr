@@ -2125,15 +2125,7 @@ async fn nothing_an_agent_changes_in_a_carried_text_is_taken() {
     // The daemon's controllers are destroyed by now. A spoiled or withheld result leaves nobody
     // without control: the device keeps to its answer, whatever else it is asked, and the same
     // admission gives the result again.
-    assert_eq!(
-        second_device::answer(&person, later, elsewhere(principal))
-            .await
-            .unwrap_err()
-            .outcome(),
-        Outcome::PolicyDenied
-    );
-    let genuine = second_device::invitation(&shown).unwrap();
-    let again = second_device::answer(&person, genuine, elsewhere(principal))
+    let again = second_device::answer(&person, later, elsewhere(principal))
         .await
         .unwrap();
     assert_eq!(again, (answered.clone(), code.clone()));
@@ -2149,8 +2141,76 @@ async fn nothing_an_agent_changes_in_a_carried_text_is_taken() {
             .outcome(),
         Outcome::PolicyDenied
     );
-    second_device::take_on(&person, &handover).await.unwrap();
+    // A device that was cut off while it took the result on takes it on again.
+    for _ in 0..2 {
+        second_device::take_on(&person, &handover).await.unwrap();
+    }
     assert_eq!(person.endpoint().controller_set().await.unwrap(), after.0);
+}
+
+/// Moving the controllers replaces the keys the daemon holds. One that an agent put into the set
+/// before stays in force, so the person is told of it by name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_an_agent_left_among_the_controllers_is_named() {
+    use rtk_crypto::KeyStore;
+    use rtk_proto::{
+        ControllerSetChange, ControllerStatement, ControllerStatementBody, KeyMaterial,
+        SignedControllerStatement,
+    };
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let (dir, runtime, d) = enroll_by_ticket(&f, &a).await;
+    let principal = runtime.principal();
+    d.close().await;
+    drop(runtime);
+    let controllers = {
+        let keys = support::keys(dir.path()).await;
+        ["daemon-working-controller", "daemon-recovery-controller"]
+            .map(|name| keys.signing_key(name).unwrap().unwrap())
+    };
+    let runtime = std::sync::Arc::new(support::open_runtime(dir.path()).await);
+    runtime.start_remote_broker(&f.address).await.unwrap();
+    let d = api::Api::start(dir.path(), runtime.clone()).await;
+    let left = KeyMaterial::Ed25519(
+        rtk_crypto::SigningKey::generate(
+            &mut rtk_crypto::SeededRng::from_u64(77),
+            rtk_crypto::KeyClass::Controller,
+        )
+        .verifying_key(),
+    );
+    let endpoint = runtime.endpoint();
+    let now = endpoint.now();
+    let added = SignedControllerStatement::sign_ed25519(
+        ControllerStatement {
+            principal,
+            body: ControllerStatementBody::ControllerChange {
+                base_version: endpoint.controller_set().await.unwrap().version(),
+                change: ControllerSetChange::AddKey(left.clone()),
+                proposed_at: now,
+            },
+            signed_at: now,
+        },
+        &controllers.iter().collect::<Vec<_>>(),
+    )
+    .unwrap();
+    endpoint
+        .submit_controller_statement(&runtime.sequencer().await.unwrap(), added)
+        .await
+        .unwrap();
+    assert_eq!(endpoint.controller_set().await.unwrap().keys().len(), 3);
+    let (_second_dir, _second, admitted) = move_controllers(&f, &d, elsewhere(principal)).await;
+    let note = admitted.note.unwrap();
+    let named = rtk_policy::render_key(&left).unwrap();
+    assert!(
+        note.contains("stay in force") && note.contains(&named),
+        "{note}"
+    );
+    // Nothing is said where nothing is left.
+    let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
+    let member = f.members[1].principal();
+    let (_third_dir, _third, admitted) = move_controllers(&f, &b, elsewhere(member)).await;
+    let note = admitted.note.unwrap();
+    assert!(!note.contains("stay in force"), "{note}");
 }
 
 /// The other member of a shared space reads the change of the set and the declaration from the
@@ -2181,7 +2241,7 @@ async fn a_peer_accepts_a_member_by_the_declaration_it_reads_in_the_members_jour
             .await
             .unwrap();
     }
-    let (_second_dir, second, _) = move_controllers(&f, &b, elsewhere(member)).await;
+    let (second_dir, second, admitted) = move_controllers(&f, &b, elsewhere(member)).await;
     rtkd_core::identity::maintain(&f.members[1]).await.unwrap();
     let peer = f.members[0].endpoint();
     let known = async |device| {
@@ -2228,19 +2288,50 @@ async fn a_peer_accepts_a_member_by_the_declaration_it_reads_in_the_members_jour
     })
     .await;
 
-    // The separate device confirms secrets. Whoever holds this daemon's token can remove it, and
-    // still cannot link one of their own in the shell instead (§20.1).
+    // The separate device confirms secrets. Whoever holds this daemon's token can ask to remove it,
+    // and only it can agree (§4.6): an agent could otherwise take away the one device that decides.
     f.members[1]
         .endpoint()
         .secret_confirming_device(second.device())
         .await
         .unwrap();
-    api::completed(
-        b.call::<ops::DeviceRevoke>(&DeviceRequest {
-            device: second.device(),
-        })
-        .await,
+    let removal = DeviceRequest {
+        device: second.device(),
+    };
+    let asked = proposed(
+        b.call::<ops::DeviceRevoke>(&removal).await,
+        Outcome::CeremonyRequired,
     );
+    let agree = async |endpoint: &rtk_sdk::Endpoint, key: &rtk_crypto::SigningKey| {
+        let confirmation = Some(confirmation(&b, endpoint, key, asked).await);
+        b.call::<ops::Confirm>(&ConfirmRequest {
+            secret_grants: vec![],
+            confirmation,
+            proposal: asked,
+        })
+        .await
+    };
+    reported(
+        agree(f.members[1].endpoint(), &f.devices[1]).await,
+        Outcome::SeparationRequired,
+    );
+    f.members[1]
+        .endpoint()
+        .secret_confirming_device(second.device())
+        .await
+        .unwrap();
+    rtkd_core::second_device::take_on(&second, &admitted.handover.unwrap())
+        .await
+        .unwrap();
+    drop(second);
+    let key = rtk_crypto::KeyStore::signing_key(
+        support::keys(second_dir.path()).await.as_ref(),
+        rtk_sdk::DEVICE_KEY,
+    )
+    .unwrap()
+    .unwrap();
+    let second = support::open_runtime(second_dir.path()).await;
+    reported(agree(second.endpoint(), &key).await, Outcome::DurablyQueued);
     assert!(
         f.members[1]
             .endpoint()
@@ -2248,6 +2339,7 @@ async fn a_peer_accepts_a_member_by_the_declaration_it_reads_in_the_members_jour
             .await
             .is_err()
     );
+    // Nor does its absence let anybody link one of their own in the shell instead (§20.1).
     reported(
         b.call::<ops::Enroll>(&enroll(EnrollLink::InviteDevice))
             .await,

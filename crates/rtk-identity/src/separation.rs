@@ -343,14 +343,24 @@ impl CustodyRecords {
         set: &ControllerSet,
         active: &BTreeSet<DeviceId>,
     ) -> bool {
+        self.holds_controllers(device, set)
+            && controller_custody(set, device, active, self)
+                .iter()
+                .any(|key| key.basis == CustodyBasis::OwnDevice)
+    }
+
+    /// Whether `device` is the one its person was given the controllers on: apart from the agents
+    /// when it said so, never one that served them, and holding a key of `set`. Unlike
+    /// [`Self::decides`] this does not end when another device claims the same machine.
+    pub fn holds_controllers(&self, device: DeviceId, set: &ControllerSet) -> bool {
         self.apart.contains(&device)
             && self
                 .standings
                 .get(&device)
                 .is_some_and(|said| said.iter().all(|standing| !standing.serves_agents))
-            && controller_custody(set, device, active, self)
-                .iter()
-                .any(|key| key.basis == CustodyBasis::OwnDevice)
+            && self
+                .latest(device)
+                .is_some_and(|said| set.keys().iter().any(|key| said.holds(key)))
     }
 
     /// The standing in force for `device`.

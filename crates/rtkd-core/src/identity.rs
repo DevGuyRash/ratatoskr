@@ -283,6 +283,11 @@ async fn publish_with(
         .sync_member_identities(client)
         .await
         .map_err(domain)?;
+    // A member that those journals say was revoked leaves the spaces this device may remove it from
+    // (§4.7). What stops that now is tried again next round.
+    if let Err(error) = endpoint.remove_departed(client).await {
+        tracing::warn!(target: "rtk_service", outcome = %rtk_types::HasOutcome::outcome(&error), "revoked members were not looked for");
+    }
     let Some(authority) = authority else {
         return Ok(None);
     };
@@ -368,9 +373,12 @@ async fn authority_for(
             .await
             .map_err(domain)?;
     }
-    // A principal a re-issuance ended is replaced by a new one: nothing is done for it any more.
+    // A principal its org expelled, or that a new one replaced: nothing is done for it any more.
     if endpoint.identity_ended(principal).await.map_err(domain)? {
-        return Err(Error::refused(Outcome::PolicyDenied, "re-issued identity"));
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "an identity that ended",
+        ));
     }
     Ok((authority, client, access))
 }
@@ -583,6 +591,10 @@ pub(crate) async fn confirm(
         .confirm_identity(&client, proposal, confirmation)
         .await
         .map_err(domain)?;
+    if let IdentityOutcome::RemovalDecided(device) = outcome {
+        // The one way every removal takes. If it is cut off here, `device.revoke` goes on with it.
+        crate::identity_authority::revoke(runtime, runtime.state_directory(), device).await?;
+    }
     // Publish the grown or shrunk device set, or the binding, at once; a failed publication is
     // retried by the next maintenance round, so it does not undo the completed decision.
     let _ = maintain(runtime).await;
@@ -597,6 +609,7 @@ pub(crate) async fn confirm(
             reported(OperationId::Confirm, Outcome::PolicyDenied, None, None)
         }
         IdentityOutcome::Linked(_)
+        | IdentityOutcome::RemovalDecided(_)
         | IdentityOutcome::Recovered { .. }
         | IdentityOutcome::Bound(ControllerWrite::Applied)
         | IdentityOutcome::Revoked
@@ -1153,7 +1166,11 @@ pub(crate) async fn settle_enrollment_links(runtime: &EndpointRuntime) -> Result
                 .map_err(domain)
         };
         if let Err(error) = settled.await {
-            tracing::debug!(link = %enrollment.link, outcome = %rtk_types::HasOutcome::outcome(&error), "link enrollment deferred");
+            let outcome = rtk_types::HasOutcome::outcome(&error);
+            client
+                .note_problem(enrollment.link, &rtk_sdk::SdkError::from(outcome))
+                .await
+                .map_err(domain)?;
         }
     }
     Ok(())
@@ -1766,11 +1783,37 @@ pub(crate) async fn enroll_link(
                 )
                 .await
                 .map_err(domain)?;
+            // The signed word on which the members of its spaces remove it, then the log. Whoever
+            // repeats a command that stopped in between finishes it.
+            let identity = endpoint.identity().await.map_err(domain)?;
+            let expulsion = Signed::sign(
+                rtk_identity::Expulsion {
+                    principal,
+                    org: identity.credential.statement.org,
+                    at: endpoint.now(),
+                },
+                &authority,
+            )
+            .map_err(domain)?;
+            endpoint
+                .authority_submit(
+                    &client,
+                    authority_access(endpoint, &authority, principal).await?,
+                    rtk_identity::IdentityRecord::Expulsion {
+                        expulsion,
+                        authority: identity.authority,
+                    },
+                )
+                .await
+                .map_err(domain)?;
+            if let Err(error) = publish_principal(endpoint, &client, &authority, principal).await {
+                tracing::warn!(target: "rtk_service", %principal, %error, "the log says of an expulsion in the next round");
+            }
             completed(
                 operation,
                 EnrollmentResult {
                     note: Some(format!(
-                        "{principal} is expelled: the server takes nothing from it and gives it nothing any more. It keeps what it received before. Its spaces still list it until somebody who may runs `rtk space remove` there."
+                        "{principal} is expelled: the server takes nothing from it and gives it nothing any more. It keeps what it received before. In each of its spaces a member who may remove it does so by itself, within minutes of being online. `rtk space get` lists who still has to leave."
                     )),
                     ..result(runtime)
                 },

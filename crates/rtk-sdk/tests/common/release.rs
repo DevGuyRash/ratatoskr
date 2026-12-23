@@ -104,8 +104,8 @@ pub fn update(version: u64, now: Timestamp, witnesses: &[u8]) -> ReleaseUpdate {
     }
     ReleaseUpdate {
         signatures: vec![
-            sign_release(&signer(80, KeyClass::ReleaseSigner), &artifact).unwrap(),
-            sign_release(&signer(81, KeyClass::ReleaseSigner), &artifact).unwrap(),
+            sign_release(&signer(80, KeyClass::ReleaseSigner), ORIGIN, 0, &artifact).unwrap(),
+            sign_release(&signer(81, KeyClass::ReleaseSigner), ORIGIN, 0, &artifact).unwrap(),
         ],
         artifact,
         log_leaf: leaf,

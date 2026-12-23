@@ -4,6 +4,9 @@
 //! files. The sender's text is one JSON string under `text_from_sender`, so it cannot close
 //! its field or add another. How far its origin is established stands beside it, in fields the
 //! writer takes from the verified message.
+//!
+//! The directory may hold files of others. The writer counts, reads and removes only files with
+//! the names it makes, and removes only the records it wrote for its own agent.
 
 use std::fs::File;
 use std::fs::{self, OpenOptions};
@@ -31,6 +34,8 @@ const MAX_QUEUE_BYTES: u64 = 64 * 1024 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DropContents {
     pub message: MessageRef,
+    /// The agent this copy is for.
+    pub to: Option<PrincipalId>,
     pub sender: DeviceId,
     /// The verified sender principal, where the sidecar supplied it.
     pub from: Option<PrincipalId>,
@@ -100,6 +105,7 @@ pub struct DropWritten {
 #[derive(Debug)]
 pub struct FileDrop {
     root: PathBuf,
+    agent: Option<PrincipalId>,
     #[cfg(windows)]
     _pins: Vec<File>,
 }
@@ -143,9 +149,16 @@ impl FileDrop {
         ensure_directory_protected(&root)?;
         Ok(Self {
             root,
+            agent: None,
             #[cfg(windows)]
             _pins: pins,
         })
+    }
+
+    /// This drop as `agent`'s: its records name the agent.
+    pub fn for_agent(mut self, agent: PrincipalId) -> Self {
+        self.agent = Some(agent);
+        self
     }
 
     /// The sidecar-owned directory.
@@ -209,10 +222,8 @@ impl FileDrop {
         let mut cleaned = false;
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
-            if entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.starts_with(".rtk-drop-"))
+            if entry.file_type()?.is_file()
+                && entry.file_name().to_str().is_some_and(is_temporary_name)
             {
                 fs::remove_file(entry.path())?;
                 cleaned = true;
@@ -224,6 +235,7 @@ impl FileDrop {
         }
         let mut record = DropContents {
             message: message.message().annotation().statement.message_ref(),
+            to: self.agent,
             sender: message.message().header().statement.sender_device,
             from,
             kind: message.message().header().statement.kind.clone(),
@@ -262,7 +274,7 @@ impl FileDrop {
         }
         self.check_capacity(encoded.len() as u64)?;
         let mut builder = tempfile::Builder::new();
-        builder.prefix(".rtk-drop-");
+        builder.prefix(TEMPORARY).rand_bytes(TEMPORARY_RANDOM);
         #[cfg(windows)]
         let mut temporary =
             builder.make_in(&self.root, |path| rtk_crypto::private_fs::create(path))?;
@@ -314,14 +326,17 @@ impl FileDrop {
         }
     }
 
-    /// Remove a file of [`records`](Self::records) that is not a record this writer made. Only
-    /// the sidecar's own account can have put it there.
-    pub fn discard(&self, path: &Path) -> Result<(), AdapterError> {
-        ensure_directory_protected(&self.root)?;
-        if path.parent() != Some(&self.root) {
-            return Err(AdapterError::PermissionDenied);
+    /// The record in `path`, one of [`records`](Self::records), if this writer made it for its
+    /// own agent: it is addressed to that agent and its name is the one of its message.
+    pub fn own_record(&self, path: &Path) -> Result<Option<DropContents>, AdapterError> {
+        match Self::read(path) {
+            Ok(record) => Ok(Some(record).filter(|record| {
+                record.to == self.agent
+                    && path.file_name() == Some(file_name(&record.message).as_ref())
+            })),
+            Err(AdapterError::InvalidInput(_) | AdapterError::RecordTooLarge) => Ok(None),
+            Err(error) => Err(error),
         }
-        Ok(fs::remove_file(path)?)
     }
 
     /// Reads one file after checking the same record and size limits.
@@ -355,7 +370,8 @@ impl FileDrop {
         Ok(record)
     }
 
-    /// Lists the message files in stable filename order.
+    /// Lists the files with names this writer makes, in stable filename order. Any other file in
+    /// the directory is somebody else's.
     pub fn records(&self) -> Result<Vec<PathBuf>, AdapterError> {
         ensure_directory_protected(&self.root)?;
         let mut paths = Vec::new();
@@ -363,7 +379,7 @@ impl FileDrop {
             let entry = entry?;
             let path = entry.path();
             if entry.file_type()?.is_file()
-                && path.extension().and_then(|extension| extension.to_str()) == Some("json")
+                && entry.file_name().to_str().is_some_and(is_record_name)
             {
                 if paths.len() >= MAX_FILES {
                     return Err(AdapterError::Overloaded);
@@ -380,8 +396,7 @@ impl FileDrop {
         let mut bytes = incoming;
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
-            #[cfg(windows)]
-            if entry.file_name() == LOCK {
+            if !entry.file_name().to_str().is_some_and(is_record_name) {
                 continue;
             }
             count += 1;
@@ -392,6 +407,29 @@ impl FileDrop {
         }
         Ok(())
     }
+}
+
+const TEMPORARY: &str = ".rtk-drop-";
+const TEMPORARY_RANDOM: usize = 12;
+
+fn is_temporary_name(name: &str) -> bool {
+    name.strip_prefix(TEMPORARY).is_some_and(|random| {
+        random.len() == TEMPORARY_RANDOM && random.bytes().all(|b| b.is_ascii_alphanumeric())
+    })
+}
+
+/// Whether [`file_name`] makes this name for some message.
+fn is_record_name(name: &str) -> bool {
+    name.strip_suffix(".json")
+        .and_then(|stem| stem.split_once('-'))
+        .is_some_and(|(seq, digest)| {
+            seq.len() == 20
+                && seq.bytes().all(|b| b.is_ascii_digit())
+                && digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
 }
 
 fn file_name(message: &MessageRef) -> String {

@@ -6,6 +6,7 @@ mod world;
 use std::sync::Arc;
 
 use common::Member;
+use rtk_broker::wire::{AuthorityAck, QuietHoursSubmit};
 use rtk_env::{Clock, ManualClock, SystemClock};
 use rtk_proto::PrincipalKind;
 use rtk_sdk::{BrokerQuietHours, QuietHoursReach};
@@ -58,5 +59,25 @@ async fn a_corrected_clock_gives_the_broker_the_hours_again() {
     clock.set(SystemClock.now());
     endpoint.publish_quiet_hours(client).await.unwrap();
     assert_eq!(shown().await, (None, applied(None)));
+
+    // Not over a choice that another device made meanwhile, whichever came first.
+    ahead();
+    let set = endpoint.set_and_publish_quiet_hours(client, until(4)).await;
+    assert_eq!(set.unwrap(), QuietHoursReach::ClockAhead);
+    let elsewhere = QuietHoursSubmit {
+        at: SystemClock.now().saturating_add(DurationMs::from_secs(1)),
+        hours: until(5),
+        tighten: false,
+    };
+    let _: AuthorityAck = client.request(&elsewhere, common::WAIT).await.unwrap();
+    clock.set(SystemClock.now());
+    for _ in 0..2 {
+        endpoint.publish_quiet_hours(client).await.unwrap();
+        assert_eq!(shown().await, (until(4), applied(until(5))));
+    }
+    // The next one is dated by the right clock and counts.
+    let set = endpoint.set_and_publish_quiet_hours(client, until(6)).await;
+    assert_eq!(set.unwrap(), QuietHoursReach::Broker);
+    assert_eq!(shown().await, (until(6), applied(until(6))));
     world::shutdown(world).await;
 }

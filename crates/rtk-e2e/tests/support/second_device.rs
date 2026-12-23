@@ -202,5 +202,6 @@ impl SecondDevice {
         );
         let finished = self.step(rtkd, "finish", admitted["handover"].as_str().unwrap());
         assert_eq!(finished["controllers"].as_array().unwrap().len(), 2);
+        assert_eq!(finished["other_controllers"], serde_json::json!([]));
     }
 }
