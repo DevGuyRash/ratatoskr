@@ -604,7 +604,9 @@ async fn introduced(
         operation,
         Outcome::CeremonyRequired,
         Some(proposal),
-        Some("PRD §6.11 and §20.1: recipient contact consent precedes admission"),
+        Some(
+            "they are asked first, and nothing tells their silence from a no. The conversation opens by itself once they accept: `rtk airlock list` shows whether they did, and repeating this command opens it or goes on waiting",
+        ),
     )
 }
 

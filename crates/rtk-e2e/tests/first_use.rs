@@ -1015,6 +1015,33 @@ fn leftovers_and_a_damaged_agent_do_not_stop_the_daemon() {
     machine.stop_daemon();
 }
 
+/// A daemon that dies under a command is named as what it is, with what to do next, and the first
+/// command goes on where it stopped.
+#[cfg(unix)]
+#[test]
+fn a_person_hears_that_the_daemon_died_and_repeats_the_command() {
+    use std::os::unix::fs::PermissionsExt;
+    let machine = Installation::new();
+    // This daemon is killed once `rtk up` has begun to set up its broker.
+    let dying = machine.work.path().join("dying-rtkd");
+    let script = format!(
+        "#!/bin/sh\nexec 3<&0\n'{}' \"$@\" <&3 &\nwhile [ ! -e '{}' ]; do sleep 0.01; done\nkill -9 $!\nwait\n",
+        rtk_testkit::bin_path("rtkd", "rtkd").display(),
+        machine.state.path().join("broker").display(),
+    );
+    std::fs::write(&dying, script).unwrap();
+    std::fs::set_permissions(&dying, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut up = machine.command(None, &["up"]);
+    let output = up.env("RTKD_BIN", &dying).output().unwrap();
+    let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let reply = &answer["reply"];
+    assert_eq!(reply["outcome"], "outcome-unknown", "{reply}");
+    let reason = text(reply, "reason");
+    assert!(reason.contains("ended before it answered"), "{reason}");
+    assert!(reason.contains("rtk daemon run"), "{reason}");
+    machine.done(None, &["up"]);
+}
+
 /// An agent with an identity is never removed and never replaced, whatever is left of its
 /// directory; a person hears which directory it is about.
 #[cfg(unix)]
@@ -1073,6 +1100,7 @@ fn an_agent_keeps_its_name_whatever_happens_to_its_directory() {
     std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o000)).unwrap();
     machine.run_daemon();
     off(&machine, "kim", &["up"], &home);
+    off(&machine, "kim", &["inbox"], &home);
     off(&machine, "new", &["up"], &home);
     assert_eq!(count(), 1);
     machine.stop_daemon();
@@ -1095,6 +1123,16 @@ fn an_agent_keeps_its_name_whatever_happens_to_its_directory() {
     machine.run_daemon();
     assert_eq!(machine.done(Some("kim"), &["up"])["principal"], kim);
 
+    // A full disk stopped the making of an agent before anything was in its directory.
+    let empty = agents.join(rtk_types::PrincipalId::from_bytes([7; 16]).to_string());
+    std::fs::create_dir(&empty).unwrap();
+    restart(&mut machine);
+    let nobody = machine.rtk(Some("nobody"), &["inbox"]);
+    assert_eq!(nobody["outcome"], "not-found", "{nobody}");
+    machine.done(Some("ann"), &["up"]);
+    std::fs::remove_dir(&empty).unwrap();
+    let ann = directory("ann");
+
     // Two directories with one name: neither is picked.
     machine.done(Some("zoe"), &["up"]);
     let other = directory("zoe");
@@ -1102,7 +1140,8 @@ fn an_agent_keeps_its_name_whatever_happens_to_its_directory() {
     restart(&mut machine);
     off(&machine, "kim", &["inbox"], &home);
     off(&machine, "kim", &["inbox"], &other);
-    assert_eq!(count(), 2);
+    assert!(ann.exists());
+    assert_eq!(count(), 3);
 }
 
 /// An agent holds its own token and no other. With it, it does not extend what its person once

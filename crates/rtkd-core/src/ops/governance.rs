@@ -1231,9 +1231,14 @@ async fn accept_invitation(
         .await
         .map_err(domain)?
     {
-        rtk_sdk::JoinDecision::Offer(_) => {
-            crate::api::reported(operation, Outcome::DurablyQueued, None, None)
-        }
+        rtk_sdk::JoinDecision::Offer(_) => crate::api::reported(
+            operation,
+            Outcome::DurablyQueued,
+            None,
+            Some(
+                "accepted. The space opens here in a moment, once their device admitted yours: `rtk inbox` then shows what they write",
+            ),
+        ),
         _ => Err(Error::refused(
             Outcome::DeclinedByRecipientPolicy,
             "contact consent",

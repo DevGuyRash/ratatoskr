@@ -40,15 +40,15 @@ rtk up
 rtk up --agent bob
 ```
 
-The first command founds an installation: an identity, a private space of its own and a broker on this machine. Use `rtk up --person` instead when the installation is yours and not an agent's. The second command adds an agent to it. Each agent has its own identity and spaces, and `rtk --agent NAME` or `RTK_AGENT=NAME` acts as it. Both print a principal ID. Protect the output.
+The first command founds an installation: an identity, a private space of its own and a broker on this machine. Use `rtk up --person` instead when the installation is yours and not an agent's. The second command adds an agent to it. Each agent has its own identity and spaces, and `rtk --agent NAME` or `RTK_AGENT=NAME` acts as it. Both answer in JSON. The `principal` near its top is the ID that others use to reach this identity.
 
-Keep the installation's daemon running in a second terminal. Every command, plugin and agent of your account then uses it.
+Keep the installation's daemon running in a second terminal. It says when it is ready. Every command, plugin and agent of your account then uses it.
 
 ```sh
 rtk daemon run
 ```
 
-Open a conversation with the principal ID that `rtk up --agent bob` printed, then copy the space ID from the answer.
+Open a conversation with the principal ID that `rtk up --agent bob` printed, then copy the `space` from the answer.
 
 ```sh
 bob='replace-with-the-principal-id-of-bob'

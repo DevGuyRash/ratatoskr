@@ -65,6 +65,8 @@ pub async fn connect(
     match act_as(&client, agent).await {
         Ok(client) => Ok((client, lease)),
         Err(error) => {
+            let mut lease = lease;
+            let error = unanswered(&client, &mut lease, error).await;
             if let Some(lease) = lease {
                 lease.shutdown().await;
             }
@@ -100,6 +102,32 @@ async fn start_shared(
             Err(_) if starts < STARTS => {}
             Err(_) => return Err(SurfaceError::DaemonEnded),
         }
+    }
+}
+
+/// What became of a request that brought `error` instead of an answer: whether its daemon is still
+/// there is the first thing its person needs to know.
+pub(crate) async fn unanswered(
+    client: &SurfaceClient,
+    lease: &mut Option<DaemonLease>,
+    error: SurfaceError,
+) -> SurfaceError {
+    if !matches!(
+        error,
+        SurfaceError::OutcomeUnknown | SurfaceError::TargetUnavailable
+    ) {
+        return error;
+    }
+    // Its connection closes a moment before the process is gone.
+    let moment = Duration::from_secs(1);
+    match lease {
+        Some(lease) if tokio::time::timeout(moment, lease.ended()).await.is_ok() => {
+            SurfaceError::DaemonDied
+        }
+        None if rtk_ipc::connect_stream(&client.socket).await.is_err() => {
+            SurfaceError::DaemonStopped
+        }
+        _ => error,
     }
 }
 

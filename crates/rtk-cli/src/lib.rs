@@ -115,6 +115,14 @@ pub enum SurfaceError {
     Startup,
     #[error("the daemon ended while it started")]
     DaemonEnded,
+    #[error(
+        "the daemon this command started ended before it answered; what it wrote is above. Your request may have been carried out, so look before you repeat it. `rtk up` can always be repeated and goes on where it stopped. If it ends again, run `rtk daemon run` in a second terminal and repeat the command: what the daemon writes there is what a defect report needs"
+    )]
+    DaemonDied,
+    #[error(
+        "the daemon stopped before it answered. Your request may have been carried out, so look before you repeat it. What the daemon wrote last is in the terminal that runs `rtk daemon run`, or in the log of the service if you installed one (on Linux `journalctl --user`). Start it again with `rtk daemon run`"
+    )]
+    DaemonStopped,
     #[error("the configured credential already names the agent this command acts as")]
     TwoAgents,
     #[error(
@@ -156,7 +164,9 @@ impl HasOutcome for SurfaceError {
             Self::Authentication | Self::PrivateState | Self::NoDaemon => Outcome::PolicyDenied,
             Self::NoAgent => Outcome::NotFound,
             Self::NotFounder | Self::Invitation => Outcome::NotAdmitted,
-            Self::OutcomeUnknown => Outcome::OutcomeUnknown { reason: None },
+            Self::OutcomeUnknown | Self::DaemonDied | Self::DaemonStopped => {
+                Outcome::OutcomeUnknown { reason: None }
+            }
             Self::TimedOut => Outcome::TimedOut,
         }
     }
@@ -971,7 +981,10 @@ pub fn render(value: &serde_json::Value, json_mode: bool) -> String {
             None => outcome.to_owned(),
         };
         if let Some(proposal_id) = reply.get("proposal_id").filter(|value| !value.is_null()) {
-            rendered.push_str(&format!(" proposal_id={proposal_id}"));
+            // Below a text of several lines, whose last one may be a code to type.
+            let apart = if rendered.contains('\n') { '\n' } else { ' ' };
+            rendered.push(apart);
+            rendered.push_str(&format!("proposal_id={proposal_id}"));
         }
         if let Some(retry_after) = reply.get("retry_after").filter(|value| !value.is_null()) {
             rendered.push_str(&format!(" retry_after={retry_after}"));

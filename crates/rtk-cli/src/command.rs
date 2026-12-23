@@ -78,12 +78,17 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// Create your identity on this machine, or add an agent with `--agent NAME`. Repeating it is
+    /// safe.
     Up(UpArgs),
     /// Join this machine to somebody else's server with the connection file its operator gave
     /// you. Compare the fingerprint with the operator over another channel first.
     Connect(ConnectArgs),
+    /// Run the daemon as a service of your account, or `--system` for the whole machine.
     Install(InstallArgs),
+    /// Send a message to a space.
     Send(SendArgs),
+    /// Tell the sender that a message was received.
     Ack(JsonArgs),
     /// Acquire, renew or release a claim for a request.
     #[command(args_conflicts_with_subcommands = true)]
@@ -93,6 +98,7 @@ pub enum Command {
         #[command(subcommand)]
         command: Option<ClaimCommand>,
     },
+    /// Read what others sent you.
     #[command(args_conflicts_with_subcommands = true)]
     Inbox {
         #[command(flatten)]
@@ -115,6 +121,7 @@ pub enum Command {
         #[command(subcommand)]
         command: Option<JoinCommand>,
     },
+    /// Ask somebody to stop at the next safe point, by a deadline.
     #[command(args_conflicts_with_subcommands = true)]
     Interrupt {
         #[command(flatten)]
@@ -122,74 +129,92 @@ pub enum Command {
         #[command(subcommand)]
         command: Option<InterruptCommand>,
     },
+    /// Ask a member to run an operation, and follow, cancel or dispute it.
     Request {
         #[command(subcommand)]
         command: RequestCommand,
     },
+    /// Create, list, follow and leave threads of a space.
     Thread {
         #[command(subcommand)]
         command: ThreadCommand,
     },
+    /// Read, search, edit and share messages.
     Message {
         #[command(subcommand)]
         command: MessageCommand,
     },
+    /// Read a file attached to a message.
     Attachment {
         #[command(subcommand)]
         command: AttachmentCommand,
     },
+    /// Decisions that others asked for and that wait for you as an approver.
     Approval {
         #[command(subcommand)]
         command: ApprovalCommand,
     },
+    /// Read a decision that waits for a person.
     Proposal {
         #[command(subcommand)]
         command: ProposalCommand,
     },
+    /// Offers to follow a thread.
     Subscription {
         #[command(subcommand)]
         command: SubscriptionCommand,
     },
+    /// What became of your mentions, and who may pull you into a thread with one.
     Mention {
         #[command(subcommand)]
         command: MentionCommand,
     },
+    /// Wake somebody once enough members acknowledged a message or claimed a request.
     Quorum {
         #[command(subcommand)]
         command: QuorumCommand,
     },
+    /// Open or rotate references to messages, threads and spaces.
     Locator {
         #[command(subcommand)]
         command: LocatorCommand,
     },
+    /// Quiet hours, in which wakes are held back.
     Wake {
         #[command(subcommand)]
         command: WakeCommand,
     },
+    /// Work on a request you claimed: begin it, and report how it ended.
     Handling {
         #[command(subcommand)]
         command: HandlingCommand,
     },
+    /// Cancel work in progress and see what was cleaned up.
     Safety {
         #[command(subcommand)]
         command: SafetyCommand,
     },
+    /// Rounds and workflows that several members take part in.
     Coordination {
         #[command(subcommand)]
         command: CoordinationCommand,
     },
+    /// What work may cost, and what was spent.
     Budget {
         #[command(subcommand)]
         command: BudgetCommand,
     },
+    /// Report how far work on a request is.
     Progress {
         #[command(subcommand)]
         command: ProgressCommand,
     },
+    /// React to a message.
     Reaction {
         #[command(subcommand)]
         command: ReactionCommand,
     },
+    /// Send a message again that could not be delivered.
     Outbox {
         #[command(subcommand)]
         command: OutboxCommand,
@@ -209,6 +234,7 @@ pub enum Command {
         #[command(subcommand)]
         command: ExtCommand,
     },
+    /// Introduce two principals you know to each other.
     Introduction {
         #[command(subcommand)]
         command: IntroductionCommand,
@@ -228,26 +254,32 @@ pub enum Command {
         #[command(subcommand)]
         command: BackupCommand,
     },
+    /// Issue, rename and look up handles.
     Handle {
         #[command(subcommand)]
         command: HandleCommand,
     },
+    /// What this device noticed about others, and what others noticed about you.
     Reputation {
         #[command(subcommand)]
         command: ReputationCommand,
     },
+    /// Read and change the daemon's configuration.
     Config {
         #[command(subcommand)]
         command: ConfigCommand,
     },
+    /// What left a space, and where it went.
     Disclosure {
         #[command(subcommand)]
         command: DisclosureCommand,
     },
+    /// Confirm again how you verified somebody you invited.
     Admission {
         #[command(subcommand)]
         command: AdmissionCommand,
     },
+    /// Declare where you send what you read, and confirm what others declare.
     Egress {
         #[command(subcommand)]
         command: EgressCommand,
@@ -257,25 +289,36 @@ pub enum Command {
         #[command(subcommand)]
         command: crate::delegate::DelegateCommand,
     },
+    /// Transfer large content to and from the daemon in parts.
     Blob {
         #[command(subcommand)]
         command: BlobCommand,
     },
+    /// What was tested in this build, and what was not.
     Evidence(JsonArgs),
+    /// Send a summary that names the messages it was made from.
     Summarize(JsonArgs),
+    /// Ask for, grant or give up the right to speak in a space that rotates it.
     Floor(JsonArgs),
+    /// Hold a message back until those it depends on have arrived.
     WaitFor(JsonArgs),
+    /// Return the result of a request you claimed.
     Result(JsonArgs),
+    /// Accept a result.
     Accept(JsonArgs),
+    /// Approve something as a named approver.
     Approve(JsonArgs),
     /// Read a decision that waits for you, then confirm it with the code printed under it.
     Confirm(ConfirmArgs),
     /// Resolve an effect whose outcome is unknown. Without `--args`, list every such effect.
     Reconcile(JsonArgs),
+    /// Explain why something was allowed, refused or held back.
     Explain(ExplainArgs),
     /// Answer one security question of PRD §20 from the endpoint's real state.
     Security(SecurityArgs),
+    /// Try an action against the rules without doing it.
     Preflight(JsonArgs),
+    /// Run scenarios of the test harness.
     Rehearse(RehearseArgs),
     /// What members of shared spaces see of declared availability.
     Availability {
@@ -287,42 +330,53 @@ pub enum Command {
         #[command(subcommand)]
         command: DirectoryCommand,
     },
+    /// Create, list, change and leave spaces.
     Space {
         #[command(subcommand)]
         command: SpaceCommand,
     },
+    /// The kinds of space you can create.
     Template {
         #[command(subcommand)]
         command: TemplateCommand,
     },
+    /// Open a conversation with one principal, by ID or handle.
     Dm(DmArgs),
     /// Invite a principal to a group space, by ID or handle.
     Invite(InviteArgs),
+    /// Not available in this build.
     Pair(JsonArgs),
+    /// Named roles in a space, and who holds them.
     Role {
         #[command(subcommand)]
         command: RoleCommand,
     },
+    /// Give a member rights in a space, and take them back.
     Grant {
         #[command(subcommand)]
         command: GrantCommand,
     },
+    /// What a member may do in a space, and why.
     Authority {
         #[command(subcommand)]
         command: AuthorityCommand,
     },
+    /// Withdraw a broken mechanism, as its release signer decided.
     Capability {
         #[command(subcommand)]
         command: CapabilityCommand,
     },
+    /// Who may reach you and with what: review it, block somebody, loosen or tighten it.
     Consent {
         #[command(subcommand)]
         command: ConsentCommand,
     },
+    /// The keys that control a principal, and changes that wait for an objection.
     Controller {
         #[command(subcommand)]
         command: ControllerCommand,
     },
+    /// Create, list and revoke links into spaces.
     Link {
         #[command(subcommand)]
         command: LinkCommand,
@@ -331,43 +385,54 @@ pub enum Command {
     Open(OpenArgs),
     /// Share stdin as a one-off link (§13.10); prints the URL with its key in the fragment.
     Paste(PasteArgs),
+    /// Make a reference to a message, thread or space. It grants no access.
     Locate(JsonArgs),
+    /// Shared values of a space, with their history.
     State {
         #[command(subcommand)]
         command: StateCommand,
     },
+    /// Hand over and use secrets without showing them.
     Secret {
         #[command(subcommand)]
         command: SecretCommand,
     },
+    /// Events that enter a space from other services, and leave it for them.
     Webhook {
         #[command(subcommand)]
         command: WebhookCommand,
     },
+    /// Connect a space to another messenger.
     Bridge {
         #[command(subcommand)]
         command: BridgeCommand,
     },
+    /// Your own names for principals.
     Contact {
         #[command(subcommand)]
         command: ContactCommand,
     },
+    /// Where this device sends notifications.
     Notify {
         #[command(subcommand)]
         command: NotifyCommand,
     },
+    /// The gateway that lets hosted assistants take part.
     Gateway {
         #[command(subcommand)]
         command: GatewayCommand,
     },
+    /// Voice calls in a space.
     Call {
         #[command(subcommand)]
         command: CallCommand,
     },
+    /// Carry messages by file or QR code where there is no network.
     Bundle {
         #[command(subcommand)]
         command: BundleCommand,
     },
+    /// Notices pinned in a space until they expire.
     Notice {
         #[command(subcommand)]
         command: NoticeCommand,
@@ -377,6 +442,7 @@ pub enum Command {
         #[command(subcommand)]
         command: ReminderCommand,
     },
+    /// Pause a space, a thread or an agent, and resume it.
     #[command(args_conflicts_with_subcommands = true)]
     Andon {
         #[command(flatten)]
@@ -384,10 +450,13 @@ pub enum Command {
         #[command(subcommand)]
         command: Option<AndonCommand>,
     },
+    /// Ask for a message to be deleted everywhere it can be.
     Burn(JsonArgs),
     /// Delete this endpoint's own copy of a message; other members keep theirs.
     BurnOwnCopy(JsonArgs),
+    /// Sign what you have seen of a space so far, to compare with others.
     Checkpoint(JsonArgs),
+    /// Join an organization, invite somebody, and keep or use a recovery code.
     Enroll(EnrollArgs),
     /// Devices of a principal. Without a subcommand: what is gone if every device and the
     /// recovery code are lost.
@@ -395,6 +464,7 @@ pub enum Command {
         #[command(subcommand)]
         command: Option<DeviceCommand>,
     },
+    /// External keys bound to a principal.
     Key {
         #[command(subcommand)]
         command: KeyCommand,
@@ -409,7 +479,9 @@ pub enum Command {
         #[command(subcommand)]
         command: OrgRootCommand,
     },
+    /// Prepare a recovery on a separate channel.
     Recover(JsonArgs),
+    /// Report a message to a space's moderator.
     #[command(args_conflicts_with_subcommands = true)]
     Report {
         #[command(flatten)]
@@ -417,11 +489,14 @@ pub enum Command {
         #[command(subcommand)]
         command: Option<ReportCommand>,
     },
+    /// Run, stop and inspect the daemon.
     Daemon {
         #[command(subcommand)]
         command: DaemonCommand,
     },
+    /// Run a program confined, with secrets it may use and not keep.
     Run(RunArgs),
+    /// Print completions for your shell.
     Completion(CompletionArgs),
 }
 
@@ -4364,7 +4439,7 @@ where
                         operation,
                         Outcome::TargetUnavailable,
                         Some(
-                            "no daemon is running, and one started here would end with this command and take the delegate along: keep `rtk up` running, or use `rtk delegate run`",
+                            "no daemon is running, and one started here would end with this command and take the delegate along: keep one running with `rtk daemon run`, or use `rtk delegate run`",
                         ),
                     );
                     emit_line(render(&value, cli.json));
@@ -4383,9 +4458,13 @@ where
         warn_expiring(&client).await;
     }
     if let Some(decision) = invocation.decision.take() {
-        let value = crate::session::decide(&client, decision)
-            .await
-            .unwrap_or_else(|error| reported(operation, error.outcome(), Some(&error.to_string())));
+        let value = match crate::session::decide(&client, decision).await {
+            Ok(value) => value,
+            Err(error) => {
+                let error = crate::session::unanswered(&client, &mut lease, error).await;
+                reported(operation, error.outcome(), Some(&error.to_string()))
+            }
+        };
         emit_line(render(&value, cli.json));
         if let Some(lease) = lease {
             lease.shutdown().await;
@@ -4424,7 +4503,8 @@ where
             Err(()) => return 130,
         };
         if let Err(error) = result {
-            let value = reported(operation, error.outcome(), Some("local client"));
+            let error = crate::session::unanswered(&client, &mut lease, error).await;
+            let value = reported(operation, error.outcome(), Some(&error.to_string()));
             emit_line(render(&value, cli.json));
             exit_code = response_exit_code(&value);
         }
@@ -4490,7 +4570,8 @@ where
     let bodies = match bodies {
         Ok(bodies) => bodies,
         Err(error) => {
-            let value = reported(operation, error.outcome(), Some("local client"));
+            let error = crate::session::unanswered(&client, &mut lease, error).await;
+            let value = reported(operation, error.outcome(), Some(&error.to_string()));
             emit_line(render(&value, cli.json));
             if let Some(lease) = lease {
                 lease.shutdown().await;
@@ -4777,7 +4858,10 @@ async fn run_daemon(cli: &Cli) -> i32 {
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
         () = terminated => {}
-        () = lease.ended() => return 4,
+        () = lease.ended() => {
+            eprintln!("the daemon ended by itself; what it wrote is above. Start it again with `rtk daemon run`");
+            return 4;
+        }
     }
     lease.shutdown().await;
     0

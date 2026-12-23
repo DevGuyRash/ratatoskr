@@ -320,6 +320,7 @@ impl AgentState {
     /// | gone (keys, state or identity) | readable | no | closed: it had one | refuses that name |
     /// | gone | readable | yes | left alone: it never had one | goes on in that directory |
     /// | gone | missing | yes | left alone: making it stopped before its name | makes a new one |
+    /// | the directory is empty | | | left alone: nothing was begun | makes a new one |
     ///
     /// An empty `name` is an agent that was made without one. Two directories with one name are
     /// both opened, and the name is refused. A name file is on disk before any key is made, and the
@@ -331,6 +332,9 @@ impl AgentState {
         directory: &FsPath,
         installation: &Arc<crate::endpoint::EndpointRuntime>,
     ) {
+        if std::fs::read_dir(directory).is_ok_and(|mut entries| entries.next().is_none()) {
+            return;
+        }
         let name = match std::fs::read_to_string(directory.join(AGENT_NAME)) {
             Ok(name) => Some(name),
             Err(error) => {
@@ -406,12 +410,15 @@ impl AgentState {
 /// Take the marker away: the agent in `directory` is complete. If this fails or does not reach the
 /// disk, the next start completes it again.
 fn finished(directory: &FsPath) {
-    let removed = match std::fs::remove_file(directory.join(UNFINISHED)) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
-        removed => removed.and_then(|()| rtk_crypto::private_fs::sync_directory(directory)),
-    };
-    if let Err(error) = removed {
+    if let Err(error) = unmark(directory) {
         tracing::warn!(directory = %directory.display(), %error, "a complete agent is still marked as unfinished");
+    }
+}
+
+fn unmark(directory: &FsPath) -> std::io::Result<()> {
+    match std::fs::remove_file(directory.join(UNFINISHED)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        removed => removed.and_then(|()| rtk_crypto::private_fs::sync_directory(directory)),
     }
 }
 
@@ -692,7 +699,11 @@ impl AgentDirectory {
                     .map_err(|_| Error::malformed("agent invitation"))?;
                 Self::add(&mut state, context, Some(&name), ticket).await?
             }
-            None => return Err(Error::refused(Outcome::NotFound, "agent name")),
+            None => {
+                // One whose name cannot be read could be the one that is meant.
+                state.may_add()?;
+                return Err(Error::refused(Outcome::NotFound, "agent name"));
+            }
         };
         Ok(AgentCredential {
             principal: agent.principal,
@@ -730,8 +741,9 @@ impl AgentDirectory {
             crate::identity::require_founder(&owner).await?;
         }
         let root = context.state_dir.join("agents");
-        let begun = name.and_then(|name| state.unfinished.get(name).cloned());
-        let directory = match begun {
+        let earlier = name.and_then(|name| state.unfinished.get(name).cloned());
+        let begun = earlier.is_some();
+        let directory = match earlier {
             Some(directory) => directory,
             None => {
                 state.may_add()?;
@@ -757,7 +769,15 @@ impl AgentDirectory {
         if let Some(name) = name {
             state.unfinished.insert(name.to_owned(), directory.clone());
         }
-        let (endpoint, token) = Self::make(&directory, &owner, context, ticket).await?;
+        let made = Self::make(&directory, &owner, context, ticket).await;
+        let (endpoint, token) = made.map_err(|error| match (name, error.outcome()) {
+            // A power cut left a file of it half written. It has no identity to lose.
+            (Some(name), Outcome::Malformed) if begun => Error::Agents(format!(
+                "making the agent {name} stopped earlier and cannot go on: a file in {} is damaged. That agent never had an identity, so move the directory out of `agents` and repeat the command",
+                directory.display()
+            )),
+            _ => error,
+        })?;
         let principal = endpoint.principal();
         let device = endpoint.device();
         // Known here before anything else is awaited: a caller that hangs up from now on finds
@@ -809,7 +829,9 @@ impl AgentDirectory {
         if state.owner != Some(caller.token) || !context.tokens.is_active(caller.token) {
             return Err(Error::denied("agent token administration"));
         }
-        if let Some((token, endpoint, _)) = state.agents.get_mut(&principal) {
+        if let Some((token, endpoint, directory)) = state.agents.get_mut(&principal) {
+            // With the marker of an unfinished agent, the next start would issue it a new one.
+            unmark(directory)?;
             endpoint
                 .endpoint()
                 .store_local_api_credential(None)

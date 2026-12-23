@@ -53,7 +53,7 @@ pub(super) async fn dispatch(
     // than at the next maintenance round: S2 waits for the one (§25 F2) and a multi-party space
     // for the other (§12.1).
     if let Err(error) = crate::identity::maintain(&endpoint).await {
-        tracing::warn!(target: "rtk_service", %error, "publication waits for the next maintenance round");
+        tracing::info!(target: "rtk_service", %error, "publication waits for the next maintenance round");
     }
     // A bridge's own space is a general one, which its controllers' place can refuse (§25 F1).
     let (_space, info) = match endpoint.own_space().await {
