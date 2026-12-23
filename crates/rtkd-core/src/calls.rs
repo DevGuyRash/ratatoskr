@@ -135,7 +135,7 @@ impl CallDriver {
         let (stop, mut stopped) = watch::channel(false);
         let mut changes = runtime.endpoint().changes();
         let mut worker = Worker {
-            recording_root: runtime.state_dir().join("call-recordings"),
+            recording_root: runtime.state_directory().join("call-recordings"),
             runtime: runtime.clone(),
             config,
             directory,
