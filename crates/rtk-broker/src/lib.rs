@@ -70,6 +70,7 @@ pub mod gateway;
 mod hub;
 mod identity;
 pub mod identity_admission;
+mod ingest_hook;
 mod journal;
 mod keys;
 mod kt;

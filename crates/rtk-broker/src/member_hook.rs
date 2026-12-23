@@ -27,6 +27,8 @@ pub(crate) struct Service {
     workers: Workers,
     active: Mutex<BTreeSet<(SpaceId, DeviceId)>>,
     pinging: Mutex<BTreeSet<(SpaceId, rtk_types::RegistrationId)>>,
+    /// The space of each host-terminated ingest registration: a provider's URL names no space.
+    ingesting: Mutex<std::collections::BTreeMap<rtk_types::RegistrationId, SpaceId>>,
     visits: tokio::sync::Semaphore,
 }
 
@@ -52,6 +54,7 @@ impl Service {
             workers,
             active: Default::default(),
             pinging: Default::default(),
+            ingesting: Default::default(),
             visits: tokio::sync::Semaphore::new(limits.pool_workers),
         })
     }
@@ -71,6 +74,26 @@ impl Service {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&(space, id));
+    }
+
+    pub(crate) fn open_ingest(&self, id: rtk_types::RegistrationId, space: SpaceId) {
+        self.ingesting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, space);
+    }
+    pub(crate) fn close_ingest(&self, id: rtk_types::RegistrationId) {
+        self.ingesting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
+    }
+    pub(crate) fn ingest_space(&self, id: rtk_types::RegistrationId) -> Option<SpaceId> {
+        self.ingesting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .copied()
     }
 
     pub(crate) fn network(
@@ -145,6 +168,16 @@ pub(crate) enum Operation {
         live_until: Option<rtk_types::Timestamp>,
         declare: bool,
     },
+    /// A host-terminated ingest registration's state, with the one event it took in or let go.
+    Ingest {
+        id: rtk_types::RegistrationId,
+        registrant: rtk_types::PrincipalId,
+        prior: Option<Vec<u8>>,
+        updated: Option<Vec<u8>>,
+        live_until: Option<rtk_types::Timestamp>,
+        declare: bool,
+        event: Option<(rtk_proto::DedupKey, Option<Vec<u8>>)>,
+    },
 }
 
 type Index = std::collections::BTreeMap<DeviceId, rtk_types::Timestamp>;
@@ -186,6 +219,12 @@ impl Operation {
         J: JournalStore + Clone + 'static,
     {
         if let Self::Ping {
+            id,
+            registrant,
+            declare: true,
+            ..
+        }
+        | Self::Ingest {
             id,
             registrant,
             declare: true,
@@ -275,34 +314,49 @@ impl Operation {
                 if tx.get(StateTable::Registers, ping_hook::key(id)).await? != prior {
                     return Err(BrokerError::refused(Outcome::CasConflict));
                 }
-                let mut live: ping_hook::Index = tx
-                    .get(StateTable::Registers, ping_hook::index())
-                    .await?
-                    .as_deref()
-                    .map(wire::decode)
-                    .transpose()?
-                    .unwrap_or_default();
-                live.retain(|held, (_, expires)| *expires > now && *held != id);
-                if let Some(until) = live_until {
-                    if live.len() >= limit
-                        || live
-                            .values()
-                            .filter(|(owner, _)| *owner == registrant)
-                            .count()
-                            >= ping_hook::PER_REGISTRANT
-                    {
-                        return Err(BrokerError::refused(Outcome::Overloaded));
-                    }
-                    live.insert(id, (registrant, until));
-                }
-                tx.put(
-                    StateTable::Registers,
+                list(
+                    &mut tx,
                     ping_hook::index(),
-                    wire::encode(&live)?,
+                    id,
+                    live_until.map(|until| (registrant, until)),
+                    now,
+                    limit,
                 )
                 .await?;
                 tx.put(StateTable::Registers, ping_hook::key(id), updated)
                     .await?;
+                tx.commit().await?;
+                Ok(rtk_types::Seq(0))
+            }
+            Self::Ingest {
+                id,
+                registrant,
+                prior,
+                updated,
+                live_until,
+                event,
+                ..
+            } => {
+                use crate::ingest_hook;
+                let table = StateTable::Registers;
+                if tx.get(table, ingest_hook::key(id)).await? != prior {
+                    return Err(BrokerError::refused(Outcome::CasConflict));
+                }
+                list(
+                    &mut tx,
+                    ingest_hook::index(),
+                    id,
+                    live_until.map(|until| (registrant, until)),
+                    now,
+                    limit,
+                )
+                .await?;
+                for (key, value) in std::iter::once((ingest_hook::key(id), updated)).chain(event) {
+                    match value {
+                        Some(value) => tx.put(table, key, value).await?,
+                        None => tx.delete(table, key).await?,
+                    }
+                }
                 tx.commit().await?;
                 Ok(rtk_types::Seq(0))
             }
@@ -339,6 +393,40 @@ impl Operation {
             }
         }
     }
+}
+
+/// Keep the live registrations of one mechanism in a space, bounded per space and per registrant.
+async fn list<T: SequencedTxn>(
+    tx: &mut T,
+    index: rtk_proto::DedupKey,
+    id: rtk_types::RegistrationId,
+    live: Option<(rtk_types::PrincipalId, rtk_types::Timestamp)>,
+    now: rtk_types::Timestamp,
+    limit: usize,
+) -> BrokerResult<()> {
+    let mut listed: crate::ping_hook::Index = tx
+        .get(StateTable::Registers, index)
+        .await?
+        .as_deref()
+        .map(wire::decode)
+        .transpose()?
+        .unwrap_or_default();
+    listed.retain(|held, (_, expires)| *expires > now && *held != id);
+    if let Some((registrant, until)) = live {
+        if listed.len() >= limit
+            || listed
+                .values()
+                .filter(|(owner, _)| *owner == registrant)
+                .count()
+                >= crate::ping_hook::PER_REGISTRANT
+        {
+            return Err(BrokerError::refused(Outcome::Overloaded));
+        }
+        listed.insert(id, (registrant, until));
+    }
+    tx.put(StateTable::Registers, index, wire::encode(&listed)?)
+        .await?;
+    Ok(())
 }
 
 impl Binding {

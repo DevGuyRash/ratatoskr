@@ -2179,6 +2179,15 @@ where
             let status = crate::ping_hook::request(shared, &caller, input).await?;
             Ok(vec![Frame::wrap(0, &status)?])
         }
+        (AUTHORITY_CAP, wire::ops::INGEST_HOOK) => {
+            let input: wire::IngestHook = frame.open()?;
+            member_of(shared, &caller, input.space).await?;
+            if session.origin.is_some() || caller.probationary {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
+            let status = crate::ingest_hook::request(shared, &caller, input).await?;
+            Ok(vec![Frame::wrap(0, &status)?])
+        }
         (AUTHORITY_CAP, wire::ops::WEBHOOK_DECLARE) => {
             let input: wire::WebhookDeclare = frame.open()?;
             let rights = member_of(shared, &caller, input.space).await?;
@@ -2290,6 +2299,9 @@ where
             let ack = authority
                 .remove_registration(space, registration, kind)
                 .await?;
+            if kind == RegistrationKind::Webhook {
+                crate::ingest_hook::forget(shared, space, registration).await?;
+            }
             let committed = authority
                 .committed(
                     rtk_proto::Scope::Space(space),
@@ -2725,6 +2737,7 @@ where
         }
         (AUTHORITY_CAP, wire::ops::MEMBER_HOOK) => frame.open::<wire::MemberHook>().ok()?.space,
         (AUTHORITY_CAP, wire::ops::PING_HOOK) => frame.open::<wire::PingHook>().ok()?.space,
+        (AUTHORITY_CAP, wire::ops::INGEST_HOOK) => frame.open::<wire::IngestHook>().ok()?.space,
         (AUTHORITY_CAP, wire::ops::WEBHOOK_GET) => frame.open::<wire::WebhookGet>().ok()?.space,
         (AUTHORITY_CAP, wire::ops::WEBHOOK_DECLARE) => {
             frame.open::<wire::WebhookDeclare>().ok()?.space

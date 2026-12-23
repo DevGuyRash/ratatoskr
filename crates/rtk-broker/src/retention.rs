@@ -33,6 +33,9 @@ where
         if let Err(error) = crate::member_hook::recover(shared, space).await {
             tracing::warn!(%space,%error,"member transport recovery deferred");
         }
+        if let Err(error) = crate::ingest_hook::recover(shared, space).await {
+            tracing::warn!(%space,%error,"ingest recovery deferred");
+        }
         if let Err(error) = crate::ping_hook::recover(shared, space).await {
             tracing::warn!(%space,%error,"ping recovery deferred");
         }
