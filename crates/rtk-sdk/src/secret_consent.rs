@@ -9,7 +9,7 @@
 //! The recipient's endpoint applies its manifest again when the secret arrives.
 use crate::endpoint::Ctx;
 use crate::space::SpaceRecord;
-use crate::store::{kind, seq_key};
+use crate::store::seq_key;
 use crate::{BrokerClient, Compose, Endpoint, KtSource, Result, SdkError};
 use rtk_crypto::{VerifyingKey, X25519Public};
 use rtk_kt::{KtAttribute, KtEntry};
