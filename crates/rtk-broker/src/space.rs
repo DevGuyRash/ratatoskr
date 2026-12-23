@@ -1358,17 +1358,14 @@ where
         caller: &Caller,
         header: &rtk_proto::PublicHeader,
     ) -> rtk_policy::ConsentWorld {
-        let roles = self
-            .policy
-            .assignments
-            .get(&caller.principal)
-            .unwrap_or(&self.policy.default_roles);
         rtk_policy::ConsentWorld {
             sender: Some(caller.principal),
             sender_org: Some(caller.org),
-            sender_roles: roles
-                .iter()
-                .map(|role| (self.space, role.clone()))
+            sender_roles: self
+                .policy
+                .roles_of(caller.principal)
+                .into_iter()
+                .map(|role| (self.space, role))
                 .collect(),
             space: Some(self.space),
             thread: Some(header.thread),

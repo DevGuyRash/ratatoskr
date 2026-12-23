@@ -64,7 +64,57 @@ pub mod rights {
     pub const BRIDGE_ATTACH: &str = "bridge:attach";
     /// Record reconciler resolutions (§10.2).
     pub const RECONCILE: &str = "reconcile";
+    /// Edit named roles (§12.2): here, bring the rights below in line with what they confer.
+    pub const ROLE_EDIT: &str = "role:edit";
+    /// Submit abuse reports (§9.4).
+    pub const REPORT: &str = "report";
+
+    /// Every right in this module.
+    pub const ALL: [&str; 19] = [
+        SEND,
+        READ,
+        SPEND,
+        REQUEST_ROOT,
+        CLAIM,
+        WAKE_NORMAL,
+        WAKE_URGENT,
+        WAKE_INTERRUPT,
+        WAKE_MULTICAST,
+        INVITE,
+        ADMIT,
+        REMOVE,
+        BURN,
+        LIST,
+        ADMIN,
+        BRIDGE_ATTACH,
+        RECONCILE,
+        ROLE_EDIT,
+        REPORT,
+    ];
 }
+
+/// Whether the broker enforces `right`, or a part of it, from the header. Every other right is the
+/// endpoints' alone to judge.
+pub fn enforces(right: &Right) -> bool {
+    rights::ALL.iter().any(|name| {
+        Right::new(*name).is_ok_and(|enforced| enforced.covers(right) || right.covers(&enforced))
+    })
+}
+
+/// How a space's sealed policy departs from its broker roles for one member (§11.3, §12.2): what
+/// named roles, grants and authority revisions add, and what they take away.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Departure {
+    pub conferred: BTreeSet<Right>,
+    pub withheld: BTreeSet<Right>,
+}
+
+// A member whose rights depart from its assigned roles holds one role of its own with the result.
+// The roles it was assigned stay named, without conferring anything, so that a later change to
+// them, or the end of the departure, still finds them.
+const OWN: &str = "rights-of:";
+const ASSIGNED: &str = "assigned:";
+const DEFAULTS: &str = "assigned-defaults";
 
 /// The broker-enforced policy of one space.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,6 +207,70 @@ impl SpacePolicy {
             .collect()
     }
 
+    /// The roles `principal` was assigned, by name: what a role-addressed rule is about, however
+    /// the space's sealed policy departs from their rights.
+    pub fn roles_of(&self, principal: PrincipalId) -> BTreeSet<String> {
+        let named = self
+            .assignments
+            .get(&principal)
+            .unwrap_or(&self.default_roles);
+        if named.contains(DEFAULTS) {
+            return self.default_roles.clone();
+        }
+        named
+            .iter()
+            .filter(|name| !name.starts_with(OWN))
+            .map(|name| name.strip_prefix(ASSIGNED).unwrap_or(name).to_owned())
+            .collect()
+    }
+
+    /// This policy without any member's departure from its assigned roles.
+    pub fn assigned(&self) -> Self {
+        let mut policy = self.clone();
+        policy.assignments = self
+            .assignments
+            .iter()
+            .filter(|(_, named)| !named.contains(DEFAULTS))
+            .map(|(principal, _)| (*principal, self.roles_of(*principal)))
+            .collect();
+        policy.roles.retain(|name, _| {
+            name != DEFAULTS && !name.starts_with(OWN) && !name.starts_with(ASSIGNED)
+        });
+        policy
+    }
+
+    /// This policy with exactly `departures` from the members' assigned roles, replacing any it
+    /// had. The host learns only the rights it enforces, never a role, a grant or a reason.
+    pub fn with_departures(&self, departures: &BTreeMap<PrincipalId, Departure>) -> Self {
+        let assigned = self.assigned();
+        let mut policy = assigned.clone();
+        for (principal, departure) in departures {
+            let mut rights = assigned.rights_of(*principal);
+            rights.retain(|right| {
+                !departure
+                    .withheld
+                    .iter()
+                    .any(|gone| gone.covers(right) || right.covers(gone))
+            });
+            rights.extend(departure.conferred.iter().cloned());
+            if rights == assigned.rights_of(*principal) {
+                continue;
+            }
+            let own = format!("{OWN}{principal}");
+            policy.roles.insert(own.clone(), rights);
+            let mut named: BTreeSet<String> = match assigned.assignments.get(principal) {
+                Some(roles) => roles.iter().map(|r| format!("{ASSIGNED}{r}")).collect(),
+                None => BTreeSet::from([DEFAULTS.to_owned()]),
+            };
+            for name in &named {
+                policy.roles.entry(name.clone()).or_default();
+            }
+            named.insert(own);
+            policy.assignments.insert(*principal, named);
+        }
+        policy
+    }
+
     /// Whether `principal` may be a member under the membership lock.
     pub fn lock_permits(&self, principal: PrincipalId) -> bool {
         self.lock.permits(principal)
@@ -214,7 +328,12 @@ impl SpacePolicy {
         if self.lock != current.lock {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
-        if !holds(&held, rights::ADMIN) {
+        // An editor of named roles decides who holds which right in the space's sealed policy; it
+        // may bring the rights enforced here in line, and nothing else.
+        let mut realigned = current.assigned();
+        realigned.generation = self.generation;
+        let realigns = holds(&held, rights::ROLE_EDIT) && self.assigned() == realigned;
+        if !holds(&held, rights::ADMIN) && !realigns {
             // Request/yield may update only the separately authenticated floor state,
             // never a role, budget, lock or other administrator-owned policy field.
             let mut expected = current.clone();
