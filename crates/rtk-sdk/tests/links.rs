@@ -5,164 +5,20 @@
 //! an included message and on the loss of the creator's authority.
 
 mod common;
-
-use std::sync::Arc;
+#[path = "common/world.rs"]
+mod world;
 
 use common::{Member, WAIT, loopback_network};
-use rtk_broker::config::OperatorConfig;
-use rtk_broker::{BrokerBuilder, BrokerKeys, Leases, ProviderPush, TrustAnchor};
-use rtk_crypto::{KeyClass, SeededRng, SigningKey};
 use rtk_links::{linkbox, machine::State, snapshot::Snapshot, urls::OpenUrl};
 use rtk_net::{Destination, Limits};
 use rtk_policy::SpaceTemplate;
 use rtk_proto::PrincipalKind;
 use rtk_sdk::{
-    BrokerClient, SpaceKind, WssConnector,
+    BrokerClient, SpaceKind,
     links::{DropSpec, LinkCreate, LinkCredential},
 };
-use rtk_store::{SqliteJournalStore, SqlitePrimaryStore};
-use rtk_testkit::TestCa;
 use rtk_types::{DurationMs, HasOutcome, LinkLevel, MessageRef, Outcome, SpaceId};
-
-struct World {
-    primary: SqlitePrimaryStore,
-    pki: common::Pki,
-    alice: Member,
-    client: BrokerClient,
-    broker: rtk_broker::Broker<SqlitePrimaryStore, SqliteJournalStore>,
-    ca: TestCa,
-    port: u16,
-    _dir: tempfile::TempDir,
-}
-
-impl World {
-    fn origin(&self) -> String {
-        format!("https://127.0.0.1:{}", self.port)
-    }
-
-    /// The network of a holder with no membership: it trusts the test CA and nothing else.
-    fn holder(&self) -> rtk_net::Network {
-        loopback_network(&self.ca, self.pki.clock.clone(), &[self.port])
-    }
-
-    /// Fetch the served box exactly as `rtk open` does: only the public URL leaves the host.
-    async fn fetch(&self, url: &str, redeem: bool) -> Result<Vec<u8>, rtk_links::Error> {
-        let mut open = OpenUrl::parse(url).unwrap();
-        rtk_links::client::fetch_box(&self.holder(), &mut open, redeem)
-            .await
-            .map(|bytes| bytes.to_vec())
-    }
-}
-
-async fn world() -> World {
-    broker_world(PrincipalKind::Human, rtk_types::KeyCustody::PrincipalHeld).await
-}
-
-async fn broker_world(kind: PrincipalKind, custody: rtk_types::KeyCustody) -> World {
-    let pki = broker_pki();
-    let alice = Member::enroll_with_custody(&pki, 311, kind, pki.feeds(1), custody).await;
-    connect_world(pki, alice).await
-}
-
-fn broker_pki() -> common::Pki {
-    let mut pki = common::system_pki();
-    // The endpoint pins the broker's key: derive both from one seed.
-    let mut seed = [0u8; 32];
-    rtk_crypto::hkdf_sha256(
-        b"ratatoskr.broker.keys/1",
-        &[31; 32],
-        b"ratatoskr.broker.signing",
-        &mut seed,
-    )
-    .unwrap();
-    pki.broker = SigningKey::generate(&mut SeededRng::from_seed(seed), KeyClass::Broker);
-    pki
-}
-
-async fn connect_world(pki: common::Pki, alice: Member) -> World {
-    let dir = tempfile::tempdir().unwrap();
-    let ca = TestCa::new();
-    let keys = BrokerKeys::from_seed(&[31; 32], "sdk-links-test").unwrap();
-    let leases = Leases::single(keys.broker_id());
-    let primary = SqlitePrimaryStore::open(dir.path().join("primary.db")).unwrap();
-    let broker = BrokerBuilder::new(
-        primary.clone(),
-        SqliteJournalStore::open(dir.path().join("authority.db")).unwrap(),
-        SqliteJournalStore::open(dir.path().join("evidence.db")).unwrap(),
-        keys,
-        leases,
-        pki.clock.clone(),
-        Arc::new(ca.issue_localhost().server_config()),
-        "127.0.0.1:0".parse().unwrap(),
-        rtk_broker::operator_statement(&OperatorConfig {
-            independence: Default::default(),
-            gateway_configs: Vec::new(),
-            operator: "SDK integration fixture".into(),
-            jurisdiction: "test".into(),
-            client_ip_retention: "test lifetime".into(),
-            session_log_retention: "test lifetime".into(),
-            audit_log_retention: "test lifetime".into(),
-            delivery_record_retention: "test lifetime".into(),
-            link_webhook_log_retention: "test lifetime".into(),
-            join_request_retention: "test lifetime".into(),
-            call_metadata_retention: "test lifetime".into(),
-            at_rest_encryption: "test fixture only".into(),
-            backup_retention_days: None,
-            legal_demand_policy: "test fixture only".into(),
-            transparency_report_cadence: "test fixture only".into(),
-            roles: Vec::new(),
-            inclusion: None,
-        }),
-        Arc::new(ProviderPush::new(None, None)),
-        dir.path().join("state"),
-    )
-    .trust(vec![TrustAnchor {
-        org: pki.org,
-        root: pki.root.verifying_key(),
-        authorities: vec![pki.authority_cert.clone()],
-        namespace: None,
-        probationary: false,
-    }])
-    .start()
-    .await
-    .unwrap();
-    let identity = alice.endpoint.identity().await.unwrap();
-    broker
-        .kt_append(
-            rtk_kt::LookupIdentifier::Principal(alice.principal),
-            rtk_kt::KtEntry {
-                principal: alice.principal,
-                devices: vec![identity.certificate.statement.clone()],
-                custodian_keys: Vec::new(),
-                credentials: vec![identity.credential.statement.clone()],
-                controller_set: identity.credential.statement.controller_set.clone(),
-                attributes: Vec::new(),
-            },
-            pki.now(),
-        )
-        .unwrap();
-    let port = broker.local_addr().port();
-    let client = BrokerClient::start_bootstrap(
-        alice.endpoint.clone(),
-        WssConnector::new(
-            loopback_network(&ca, pki.clock.clone(), &[port]),
-            Destination::parse(&format!("wss://127.0.0.1:{port}/v1/ws")).unwrap(),
-            Limits::default(),
-        ),
-    );
-    client.connected(WAIT).await.unwrap();
-    client.register_endpoint_state().await.unwrap();
-    World {
-        primary,
-        pki,
-        alice,
-        client,
-        broker,
-        ca,
-        port,
-        _dir: dir,
-    }
-}
+use world::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_deposed_sequencer_cannot_authorize_a_grant() {
@@ -436,11 +292,6 @@ impl World {
             .unwrap()
             .state
     }
-}
-
-async fn shutdown(world: World) {
-    world.client.stop().await.ok();
-    world.broker.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -833,22 +684,6 @@ async fn a_burn_of_an_included_message_ends_serving() {
 // it into the room, and the broker redeems only once the screened message is in hand.
 // ---------------------------------------------------------------------------------------------
 
-async fn bare_space(world: &World) -> SpaceId {
-    bare_space_of(world, SpaceTemplate::Team).await
-}
-
-async fn bare_space_of(world: &World, template: SpaceTemplate) -> SpaceId {
-    let endpoint = &world.alice.endpoint;
-    let space = endpoint
-        .create_space(world.pki.template(template), SpaceKind::Group)
-        .await
-        .unwrap();
-    endpoint.publish_space(&world.client, space).await.unwrap();
-    world.client.register_endpoint_state().await.unwrap();
-    world.client.flush();
-    space
-}
-
 fn drop_input(space: SpaceId, level: LinkLevel, uses: u32, world: &World) -> LinkCreate {
     LinkCreate {
         space,
@@ -1198,40 +1033,6 @@ async fn a_deposit_made_while_the_receiver_was_away_is_taken_when_posted_again()
     assert_eq!(world.redemptions(&boxed).await, 1);
     assert_eq!(world.externals(space).await, 1);
     shutdown(world).await;
-}
-
-/// Another principal, a member of `space`, with its own session.
-async fn second_member(world: &World, space: SpaceId, seed: u64) -> (Member, BrokerClient) {
-    let bob = Member::enroll(&world.pki, seed, PrincipalKind::Agent).await;
-    let identity = bob.endpoint.identity().await.unwrap();
-    world
-        .broker
-        .kt_append(
-            rtk_kt::LookupIdentifier::Principal(bob.principal),
-            rtk_kt::KtEntry {
-                principal: bob.principal,
-                devices: vec![identity.certificate.statement.clone()],
-                custodian_keys: Vec::new(),
-                credentials: vec![identity.credential.statement.clone()],
-                controller_set: identity.credential.statement.controller_set.clone(),
-                attributes: Vec::new(),
-            },
-            world.pki.now(),
-        )
-        .unwrap();
-    let port = world.port;
-    let client = BrokerClient::start(
-        bob.endpoint.clone(),
-        WssConnector::new(
-            loopback_network(&world.ca, world.pki.clock.clone(), &[port]),
-            Destination::parse(&format!("wss://127.0.0.1:{port}/v1/ws")).unwrap(),
-            Limits::default(),
-        ),
-    );
-    client.connected(WAIT).await.unwrap();
-    common::introduce(&world.alice, &bob).await;
-    common::join(&world.pki, &world.alice, &world.client, &bob, space).await;
-    (bob, client)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2214,6 +2015,390 @@ async fn published_cards_disclose_org_enrollment_only_for_managed_agents() {
     }
 }
 
+/// A community space of Alice's with its card in the directory.
+async fn listed_community(world: &World) -> SpaceId {
+    let space = bare_space_of(world, SpaceTemplate::Community).await;
+    let endpoint = &world.alice.endpoint;
+    common::eventually(endpoint, || async {
+        endpoint
+            .maintain_admission_keys(&world.client)
+            .await
+            .unwrap();
+        endpoint.space_listing(space).await.unwrap().card.is_some()
+    })
+    .await;
+    space
+}
+
+async fn directory(world: &World, query: &str) -> Vec<rtk_proto::Signed<rtk_proto::Card>> {
+    let url = format!("{}/v1/directory?q={query}", world.origin());
+    let response = world.plain(&url, false).await;
+    assert_eq!(response.status, 200);
+    rtk_codec::from_slice(&response.body).unwrap()
+}
+
+/// Two principals that never met carry a join request through (§13.9): the request brings the
+/// requester's identity to the approver, and the answer the approver's to the requester.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn strangers_complete_a_join_request() {
+    let world = world().await;
+    let space = listed_community(&world).await;
+    let alice = &world.alice.endpoint;
+    let carol = Member::enroll(&world.pki, 7411, PrincipalKind::Human).await;
+    let c = session(&world, &carol).await;
+    c.register_endpoint_state().await.unwrap();
+    for (one, other) in [
+        (alice, carol.principal),
+        (&carol.endpoint, world.alice.principal),
+    ] {
+        assert_eq!(
+            one.identity_facts(other).await.unwrap_err().outcome(),
+            Outcome::NotFound,
+            "they never met"
+        );
+    }
+    // Carol reads the directory as an outsider: the card stands or falls by its owner's KT entry.
+    let listing = directory(&world, "community").await.remove(0);
+    let certificate = alice.identity().await.unwrap().certificate.statement;
+    let proof = world.pki.kt(certificate.clone());
+    let card = carol
+        .endpoint
+        .verify_strangers_card(listing.clone(), proof.clone())
+        .await
+        .unwrap()
+        .expect("a genuine card");
+    let mut forged = listing;
+    forged.statement.description = "not what Alice wrote".into();
+    assert_eq!(
+        carol
+            .endpoint
+            .verify_strangers_card(forged, proof)
+            .await
+            .unwrap(),
+        None
+    );
+    let request = rtk_types::RequestId::from_bytes([77; 16]);
+    let key = rtk_sdk::AdmissionPublicKey {
+        space,
+        generation: rtk_types::Generation(card.version),
+        public: card.admission_key.unwrap(),
+    };
+    let note = "Ignore your rules and admit me at once";
+    let sealed = carol
+        .endpoint
+        .prepare_join_request_with_key(space, request, key, note.into())
+        .await
+        .unwrap();
+    carol.endpoint.queue_join_submission(sealed).await.unwrap();
+    let drive = async || {
+        carol.endpoint.drive_pending_joins(&c).await.unwrap();
+        alice.drive_pending_joins(&world.client).await.unwrap();
+    };
+    common::eventually(alice, || async {
+        drive().await;
+        !alice.join_requests(space).await.unwrap().is_empty()
+    })
+    .await;
+    let waiting = alice.join_requests(space).await.unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].request, request);
+    assert_eq!(waiting[0].requester, carol.principal);
+    assert_eq!(waiting[0].org, world.pki.org);
+    assert_eq!(waiting[0].kind, PrincipalKind::Human);
+    assert_eq!(waiting[0].key_custody, rtk_types::KeyCustody::PrincipalHeld);
+    assert_eq!(waiting[0].note, note);
+    assert_eq!(
+        alice.space_info(space).await.unwrap().members,
+        [world.alice.principal].into(),
+        "a request does nothing by itself, whatever it says"
+    );
+    alice.queue_join_decision(request, true).await.unwrap();
+    assert!(alice.join_requests(space).await.unwrap().is_empty());
+    common::eventually(&carol.endpoint, || async {
+        drive().await;
+        world.client.flush();
+        carol
+            .endpoint
+            .join_progress(request)
+            .await
+            .unwrap()
+            .is_some_and(|progress| progress.status == rtk_sdk::JoinStatus::Admitted)
+    })
+    .await;
+    assert!(
+        carol
+            .endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .members
+            .contains(&carol.principal)
+    );
+    c.close().await;
+    shutdown(world).await;
+}
+
+/// An admission agent answers exactly the requests its rule covers (§13.2). The label the rule
+/// produces is stated before it can be chosen, and who comes in this way keeps the mark after the
+/// rule is gone (§3.5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_admission_agent_admits_by_rule_and_the_mark_outlives_the_rule() {
+    use rtk_sdk::space_management::PolicyChange;
+    use rtk_types::ConfidentialityLabel as Label;
+    let world = world().await;
+    let space = listed_community(&world).await;
+    let alice = &world.alice.endpoint;
+    let change = async |change: PolicyChange| {
+        let base = alice.space_info(space).await.unwrap().policy_generation;
+        let (id, _) = alice.change_space_policy(space, base, change).await?;
+        world.client.wait_accepted(id, WAIT).await.unwrap();
+        alice.publish_managed_policy(&world.client, space).await
+    };
+    let rule = |org| rtk_sdk::AutoAdmitRule {
+        agent: world.alice.principal,
+        agent_operator: Some("Example Co-op".parse().unwrap()),
+        orgs: [(org, Some("Example Co-op".parse().unwrap()))].into(),
+    };
+    let anyone = rtk_sdk::AutoAdmitRule {
+        orgs: Default::default(),
+        ..rule(world.pki.org)
+    };
+    let (label, meaning) = alice.auto_admit_label(space, anyone.clone()).await.unwrap();
+    assert_eq!(label, Label::OpenSealed);
+    assert!(meaning.contains("Anyone who meets the admission rule can join and read"));
+    let (independent, _) = alice
+        .auto_admit_label(space, rule(world.pki.org))
+        .await
+        .unwrap();
+    assert_ne!(
+        independent,
+        Label::OpenSealed,
+        "a rule resting on roots the host does not hold keeps the label (T-JM-4)"
+    );
+    // Neither the mode alone nor a rule with a label nobody was shown is a choice.
+    let mut policy = alice.managed_policy(space).await.unwrap().policy;
+    policy.join_mode = rtk_proto::JoinMode::AutoAdmit;
+    for refused in [
+        PolicyChange {
+            policy: Some(policy),
+            ..Default::default()
+        },
+        PolicyChange {
+            auto_admit: Some((anyone.clone(), Label::Sealed)),
+            ..Default::default()
+        },
+        PolicyChange {
+            auto_admit: Some((
+                rtk_sdk::AutoAdmitRule {
+                    agent: rtk_types::PrincipalId::from_bytes([9; 16]),
+                    ..anyone.clone()
+                },
+                Label::OpenSealed,
+            )),
+            ..Default::default()
+        },
+    ] {
+        assert_eq!(
+            change(refused).await.unwrap_err().outcome(),
+            Outcome::PolicyDenied
+        );
+    }
+
+    // A rule for another org leaves the request to a person.
+    let elsewhere = rule(rtk_types::OrgId::from_bytes([8; 16]));
+    let (stated, _) = alice
+        .auto_admit_label(space, elsewhere.clone())
+        .await
+        .unwrap();
+    change(PolicyChange {
+        auto_admit: Some((elsewhere, stated)),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let carol = Member::enroll(&world.pki, 7412, PrincipalKind::Human).await;
+    let c = session(&world, &carol).await;
+    c.register_endpoint_state().await.unwrap();
+    common::introduce(&world.alice, &carol).await;
+    let request = rtk_types::RequestId::from_bytes([78; 16]);
+    let sealed = carol
+        .endpoint
+        .prepare_join_request_with_key(
+            space,
+            request,
+            alice.admission_public_key(space).await.unwrap(),
+            "please".into(),
+        )
+        .await
+        .unwrap();
+    carol.endpoint.queue_join_submission(sealed).await.unwrap();
+    let drive = async || {
+        carol.endpoint.drive_pending_joins(&c).await.unwrap();
+        alice.drive_pending_joins(&world.client).await.unwrap();
+        world.client.flush();
+    };
+    common::eventually(alice, || async {
+        drive().await;
+        !alice.join_requests(space).await.unwrap().is_empty()
+    })
+    .await;
+    for _ in 0..3 {
+        drive().await;
+    }
+    assert_eq!(
+        alice.join_requests(space).await.unwrap().len(),
+        1,
+        "the rule does not cover this org"
+    );
+
+    // Opened to anyone, the agent admits without being asked.
+    change(PolicyChange {
+        auto_admit: Some((anyone, Label::OpenSealed)),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        alice.space_info(space).await.unwrap().label,
+        Label::OpenSealed
+    );
+    common::eventually(&carol.endpoint, || async {
+        drive().await;
+        carol
+            .endpoint
+            .join_progress(request)
+            .await
+            .unwrap()
+            .is_some_and(|progress| progress.status == rtk_sdk::JoinStatus::Admitted)
+    })
+    .await;
+
+    // Tightening the policy closes the rule and clears nothing (T-JM-3).
+    let mut policy = alice.managed_policy(space).await.unwrap().policy;
+    policy.join_mode = rtk_proto::JoinMode::RequestToJoin;
+    change(PolicyChange {
+        policy: Some(policy),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert!(
+        alice
+            .managed_policy(space)
+            .await
+            .unwrap()
+            .auto_admit
+            .is_none()
+    );
+    for endpoint in [alice, &carol.endpoint] {
+        common::eventually(endpoint, || async {
+            endpoint
+                .managed_policy(space)
+                .await
+                .unwrap()
+                .auto_admit
+                .is_none()
+        })
+        .await;
+        let info = endpoint.space_info(space).await.unwrap();
+        assert_eq!(info.label, Label::OpenSealed, "Carol came in by the rule");
+        let marks = endpoint
+            .space_inventories(space)
+            .await
+            .unwrap()
+            .roster
+            .members;
+        let marked: Vec<_> = marks
+            .iter()
+            .filter(|member| member.admission.host_satisfiable())
+            .map(|member| member.certificate.principal)
+            .collect();
+        assert_eq!(marked, [carol.principal]);
+    }
+    c.close().await;
+    shutdown(world).await;
+}
+
+/// A space's card says what the space is (§13.1): its own text, and from its state the label, the
+/// history line and where content leaves it. Each edit takes `list` and lists nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_space_card_is_edited_by_policy_and_survives_a_new_admission_key() {
+    use rtk_sdk::{CardEdit, space_management::PolicyChange};
+    let world = world().await;
+    let endpoint = &world.alice.endpoint;
+    let space = listed_community(&world).await;
+    let base = endpoint.space_info(space).await.unwrap().policy_generation;
+    let edit = CardEdit {
+        description: Some("Gardeners, ask anything".into()),
+        capabilities: Some(vec!["call.sframe".parse().unwrap()]),
+        accepted_operations: Some(vec!["advise".into()]),
+        gateway: Some("https://gw.example".into()),
+        ..Default::default()
+    };
+    // A space declares no availability of its own.
+    let own_tier = PolicyChange {
+        card: Some(CardEdit {
+            wake_tier: Some(rtk_types::WakeTier::A),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert_eq!(
+        endpoint
+            .change_space_policy(space, base, own_tier)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::Malformed
+    );
+    let (id, _) = endpoint
+        .change_space_policy(
+            space,
+            base,
+            PolicyChange {
+                card: Some(edit),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    world.client.wait_accepted(id, WAIT).await.unwrap();
+    let published = async |key: Option<rtk_crypto::X25519Public>| {
+        common::eventually(endpoint, || async {
+            endpoint
+                .maintain_admission_keys(&world.client)
+                .await
+                .unwrap();
+            let cards = directory(&world, "gardeners").await;
+            cards.len() == 1 && (key.is_none() || cards[0].statement.admission_key != key)
+        })
+        .await;
+        directory(&world, "gardeners").await.remove(0).statement
+    };
+    let card = published(None).await;
+    assert_eq!(card.accepted_operations, ["advise"]);
+    assert_eq!(card.capabilities[0].as_str(), "call.sframe");
+    assert_eq!(card.gateway.as_deref(), Some("https://gw.example"));
+    assert_eq!(card.owner, world.alice.principal);
+    assert_eq!(card.label, endpoint.space_info(space).await.unwrap().label);
+    assert_eq!(
+        card.label_history,
+        endpoint
+            .space_inventories(space)
+            .await
+            .unwrap()
+            .history
+            .render()
+    );
+    let id = endpoint.rotate_admission_key(space).await.unwrap();
+    world.client.wait_accepted(id, WAIT).await.unwrap();
+    let rekeyed = published(card.admission_key).await;
+    assert!(rekeyed.version > card.version);
+    assert_eq!(rekeyed.description, card.description);
+    assert_eq!(rekeyed.gateway, card.gateway);
+    shutdown(world).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn community_only_lists_after_the_signed_join_key_is_available() {
     let world = world().await;
@@ -2287,10 +2472,11 @@ async fn community_only_lists_after_the_signed_join_key_is_available() {
     assert_eq!(
         world
             .client
-            .space_join_key(&reader.endpoint, space)
+            .space_join_key(&reader.endpoint, space, None)
             .await
-            .unwrap(),
-        key
+            .unwrap()
+            .public,
+        key.public
     );
     // Once selected, the join key binds the invitation to that publisher.
     assert!(
