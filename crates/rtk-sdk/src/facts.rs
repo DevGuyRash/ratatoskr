@@ -538,12 +538,8 @@ impl PrincipalFacts {
             .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
         match (&self.recovery_key, &self.recovery_binding) {
             (None, None) => {}
-            (Some(key), Some(binding))
-                if binding.statement.key == *key
-                    && binding.statement.principal == self.principal()
-                    && binding.statement.bound_at >= first.certificate.statement.issued_at =>
-            {
-                binding.verify(&first.certificate.statement.device_key)?;
+            (Some(key), Some(binding)) if binding.statement.key == *key => {
+                check_binding(binding, self.principal(), &first.certificate.statement)?;
             }
             _ => return Err(SdkError::Outcome(Outcome::NotAdmitted)),
         }
@@ -1045,6 +1041,20 @@ pub(crate) fn handles_of(entry: &rtk_kt::KtEntry) -> impl Iterator<Item = &str> 
 const PRINCIPAL_LOOKUPS_KEPT: usize = 8;
 /// The longest `kt-max-staleness` a space may set (§3.9).
 const LONGEST_STALENESS: rtk_types::DurationMs = rtk_types::DurationMs::from_hours(24);
+
+/// Whether `principal`'s first device, certified by `first`, bound this recovery signer (§4.6): it
+/// signed it, and not before it was a device.
+pub(crate) fn check_binding(
+    binding: &Signed<RecoveryBinding>,
+    principal: PrincipalId,
+    first: &rtk_proto::DeviceCertificate,
+) -> Result<()> {
+    if binding.statement.principal != principal || binding.statement.bound_at < first.issued_at {
+        return Err(Outcome::NotAdmitted.into());
+    }
+    binding.verify(&first.device_key)?;
+    Ok(())
+}
 
 /// Verify and record `facts`, refusing a chain that does not extend the recorded one.
 pub(crate) fn record(

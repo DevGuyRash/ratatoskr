@@ -749,6 +749,12 @@ fn ask_enrollment(
     let ahead = confirmed
         .map(|ceremony| ceremony.confirmation.statement.confirmed_at)
         .into_iter()
+        .chain(
+            presented
+                .recovery
+                .as_ref()
+                .map(|recovery| recovery.bound_at),
+        )
         .chain([presented.certificate.statement.issued_at])
         .any(|dated| dated > now && dated <= now.saturating_add(CLOCK_AHEAD));
     if ahead && judged.is_err() {
