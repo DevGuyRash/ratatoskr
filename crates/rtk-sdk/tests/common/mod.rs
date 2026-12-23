@@ -235,6 +235,10 @@ impl Pki {
     pub fn kt_entry(&self, entry: rtk_kt::KtEntry) -> rtk_sdk::KtProof {
         self.kt_log.lock().unwrap().record_entry(entry, self.now())
     }
+    /// [`kt_entry`](Self::kt_entry), as its witnesses signed it at `at`.
+    pub fn kt_entry_at(&self, entry: rtk_kt::KtEntry, at: Timestamp) -> rtk_sdk::KtProof {
+        self.kt_log.lock().unwrap().record_entry(entry, at)
+    }
     /// What the log says of `principal` now, freshly witnessed. Nothing is written to it.
     pub fn kt_current(&self, principal: PrincipalId) -> rtk_sdk::KtProof {
         self.kt_log.lock().unwrap().current(principal, self.now())
