@@ -3169,6 +3169,7 @@ fn admission_world(
     let credential = facts::load(ctx.tx, inviter)?.map(|f| f.credential.statement);
     let world = rtk_policy::ConsentWorld {
         sender: Some(inviter),
+        sender_roles: crate::consent::named_roles(ctx, inviter)?,
         sender_org: credential.as_ref().map(|c| c.org),
         sender_kind: credential.as_ref().map(|c| c.kind),
         space: Some(space),
@@ -3555,6 +3556,46 @@ pub(crate) fn standing_offer(
     }
 }
 
+/// A direct conversation `peer` started with this principal that is not open here yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IncomingDirect {
+    /// Its introduction waits for this principal's controller, who decides about this proposal.
+    Held(rtk_types::ProposalId),
+    /// This principal accepted, and the space opens when its Welcome arrives.
+    Opening(SpaceId),
+}
+
+impl Endpoint {
+    /// The direct conversation `peer` started and that this principal would double by starting
+    /// one of its own (§6.11: the pair reuses its direct space).
+    pub async fn incoming_direct(&self, peer: PrincipalId) -> Result<Option<IncomingDirect>> {
+        self.run_changed(move |ctx| {
+            burn_lapsed_airlock(ctx)?;
+            let from_peer = |invitation: &Signed<Invitation>| {
+                let statement = &invitation.statement;
+                statement.inviter == peer
+                    && matches!(statement.group.membership, MembershipLock::Pair(..))
+                    && statement.expires > ctx.now
+            };
+            // A consent whose introduction ended opens nothing any more.
+            let joins = ctx.tx.scan::<PendingJoin>(kind::JOIN, &[])?;
+            for invitation in joins.into_iter().filter_map(|(_, join)| join.invitation) {
+                if from_peer(&invitation)
+                    && crate::contact::carries(ctx, &invitation_digest(&invitation)?)?
+                {
+                    return Ok(Some(IncomingDirect::Opening(invitation.statement.space)));
+                }
+            }
+            let held = ctx.tx.scan::<AirlockEntry>(kind::AIRLOCK, &[])?;
+            Ok(held
+                .into_iter()
+                .find(|(_, entry)| from_peer(&entry.invitation))
+                .map(|(_, entry)| IncomingDirect::Held(entry.proposal)))
+        })
+        .await
+    }
+}
+
 /// What names one signed invitation, whoever else invites to the same space.
 pub(crate) type InvitationDigest = [u8; 32];
 pub(crate) fn invitation_digest(invitation: &Signed<Invitation>) -> Result<InvitationDigest> {
@@ -3657,6 +3698,41 @@ fn burn_lapsed_airlock(ctx: &mut Ctx<'_>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Decide again what waits in the airlock, by the consent in force now: what it allows joins, and
+/// what it denies burns. What still asks goes on waiting under the proposal it was shown as.
+pub(crate) fn reconsider_airlock(ctx: &mut Ctx<'_>) -> Result<()> {
+    burn_lapsed_airlock(ctx)?;
+    for (_, entry) in ctx.tx.scan::<AirlockEntry>(kind::AIRLOCK, &[])? {
+        let (decision, _) = admission_consent(ctx, &entry.invitation.statement)?;
+        if decision == rtk_proto::ConsentDecision::Ask {
+            continue;
+        }
+        let space = entry.invitation.statement.space;
+        // A decision that fails halfway leaves the invitation as it was: it goes on waiting, and
+        // neither it nor what it had begun is lost. The others are decided all the same.
+        ctx.tx.raw().execute_batch("SAVEPOINT airlock_item")?;
+        let decided = consider(ctx, entry.invitation);
+        if decided.is_err() {
+            ctx.tx.raw().execute_batch("ROLLBACK TO airlock_item")?;
+        }
+        ctx.tx.raw().execute_batch("RELEASE airlock_item")?;
+        if let Err(error) = decided {
+            if !crate::receive::item_error(&error) {
+                return Err(error);
+            }
+            tracing::debug!(target: "rtk_sdk", %space, outcome = %rtk_types::HasOutcome::outcome(&error), "a held invitation could not be decided again");
+        }
+    }
+    Ok(())
+}
+
+impl Endpoint {
+    /// Decide again what waits in the airlock after the consent in force changed.
+    pub async fn reconsider_airlock(&self) -> Result<()> {
+        self.run_changed(reconsider_airlock).await
+    }
 }
 
 fn accept_from_airlock(

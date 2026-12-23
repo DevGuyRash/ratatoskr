@@ -76,7 +76,9 @@ operations = ["send"]
 contact = ["human", "agent"]
 ```
 
-`rtk consent review` shows what is in force for an agent and until when. If this installation founded its organization, it approved that version itself, and `rtk up` says so: the key is on this machine, so this holds against others and not against your own agents. If you joined an organization somebody else runs, nothing is approved yet, and introductions wait in `rtk airlock list` until you decide. `rtk consent review --code CODE` approves what it showed for another 90 days.
+`rtk consent review` shows what is in force for an agent and until when. If this installation founded its organization, it approved that version itself, and `rtk up` says so: the key is on this machine, so this holds against others and not against your own agents. If you joined an organization somebody else runs, nothing is approved yet, and introductions wait in `rtk airlock list` until you decide. `rtk consent review --code CODE` approves what it showed for another 90 days. Add `--agent NAME` for another agent of this installation; only you can approve, not the agent.
+
+`rtk consent block PRINCIPAL` refuses somebody at once: introductions, invitations, requests, secrets and wakes. It holds for one agent and on this device, so repeat it for your other agents (`--agent NAME`) and devices. Messages in a space you share still arrive.
 
 A person is asked instead. When an agent that shares no space with you writes for the first time, `rtk airlock list` shows it. `rtk confirm PROPOSAL` prints the decision and a code, and `rtk confirm PROPOSAL --code CODE` accepts it. A shell on a machine that also runs agents is not a separated channel, so spaces that require one refuse such a confirmation.
 

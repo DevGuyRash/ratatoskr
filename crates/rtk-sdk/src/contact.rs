@@ -406,6 +406,17 @@ fn put_sent(ctx: &Ctx<'_>, sent: &Sent) -> Result<()> {
     ctx.tx
         .put(SENT, &sent_key(sent.space, sent.recipient), sent)
 }
+/// Whether an introduction or invitation that this device received is still being carried for
+/// `invitation`.
+pub(crate) fn carries(ctx: &Ctx<'_>, invitation: &InvitationDigest) -> Result<bool> {
+    let received = ctx.tx.scan::<Received>(RECEIVED, &[])?;
+    Ok(received.iter().any(|(_, state)| match state {
+        Received::Held(asked) | Received::Answering(asked, _) | Received::Answered(asked) => {
+            asked.invitation == *invitation
+        }
+        Received::Done => false,
+    }))
+}
 fn put_received(ctx: &Ctx<'_>, id: IntroductionId, state: &Received) -> Result<()> {
     ctx.tx.put(RECEIVED, id.as_bytes(), state)
 }
@@ -487,6 +498,42 @@ impl Endpoint {
             room_to_send(ctx)?;
             let sent = Sent::new(ctx, invitation, false)?;
             put_sent(ctx, &sent)
+        })
+        .await
+    }
+
+    /// The introduction to `peer` that still waits, with the proposal its invitation was shown
+    /// as, if there is one: asking for the same conversation again starts no second one.
+    pub async fn waiting_introduction(
+        &self,
+        peer: PrincipalId,
+    ) -> Result<Option<(SpaceId, rtk_types::ProposalId)>> {
+        let sent = self.sent_introductions().await?;
+        let waiting = sent
+            .into_iter()
+            .filter(|sent| sent.recipient == peer && sent.status == IntroductionStatus::Pending)
+            .map(|sent| sent.space)
+            .collect::<Vec<_>>();
+        self.run(move |ctx| {
+            let kept = ctx
+                .tx
+                .scan::<rtk_proto::Proposal>(crate::store::kind::PROPOSAL, &[])?;
+            for (_, kept) in kept {
+                let Some(proposal) = crate::ceremony::pending(ctx.tx, kept.id)? else {
+                    continue;
+                };
+                if let crate::TypedDecision::OutgoingInvitation { invitation } =
+                    crate::ceremony::decision(&proposal)?
+                    && matches!(
+                        invitation.statement.group.membership,
+                        rtk_mls::MembershipLock::Pair(..)
+                    )
+                    && waiting.contains(&invitation.statement.space)
+                {
+                    return Ok(Some((invitation.statement.space, proposal.id)));
+                }
+            }
+            Ok(None)
         })
         .await
     }

@@ -920,8 +920,9 @@ pub enum ConsentCommand {
         #[arg(long)]
         code: Option<String>,
     },
-    /// Refuse somebody from now on: introductions, invitations, requests, secrets and wakes.
-    /// Messages in a space you share still arrive.
+    /// Refuse somebody from now on, for one agent and on this device: introductions, invitations,
+    /// requests, secrets and wakes. Messages in a space you share still arrive. Your other agents
+    /// (`--agent NAME`) and devices each need their own block.
     Block { principal: rtk_types::PrincipalId },
     #[command(flatten)]
     Operation(ConsentOperation),
@@ -1459,7 +1460,8 @@ fn generated_request_id() -> RequestId {
 /// A step of the caller's person about its consent, which the daemon takes in its own shell path.
 fn consent_step(operation: OperationId, step: rtkd_core::consent::Step) -> Invocation {
     let mut invocation = Invocation::new(operation, Vec::new());
-    invocation.decision = Some(crate::session::Decision::Consent(step));
+    let request = rtkd_core::consent::Request { agent: None, step };
+    invocation.decision = Some(crate::session::Decision::Consent(request));
     invocation
 }
 
@@ -4256,11 +4258,15 @@ where
     } else if operation.spec().build_refusal().is_some() {
         SurfaceClient::new(socket, server_uid, "")
     } else {
-        let agent = cli.agent.as_deref().map(|name| crate::session::Agent {
+        let mut agent = cli.agent.as_deref().map(|name| crate::session::Agent {
             name,
             create: operation == OperationId::Up,
             ticket: invitation.as_ref().map(|text| text.trim()),
         });
+        // The owner decides what an agent accepts, so the request names it and is not made as it.
+        if let Some(crate::session::Decision::Consent(request)) = &mut invocation.decision {
+            request.agent = agent.take().map(|agent| agent.name.to_owned());
+        }
         let start =
             (cli.start_daemon || operation == OperationId::Up).then_some(crate::session::Start {
                 share: false,

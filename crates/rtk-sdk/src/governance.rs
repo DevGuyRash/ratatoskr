@@ -614,7 +614,10 @@ impl Endpoint {
             rtk_policy::validate_narrowing(&old, &manifest)?;
             publish_narrowing(ctx, Some(&old), &manifest)?;
             crate::identity_bindings::retain_manifest(ctx, &old)?;
-            ctx.tx.put(kind::SINGLETON, b"consent-manifest", &manifest)
+            crate::consent_review::denied_here(ctx, Some(&old), &manifest)?;
+            ctx.tx
+                .put(kind::SINGLETON, b"consent-manifest", &manifest)?;
+            crate::space::reconsider_airlock(ctx)
         })
         .await
     }
@@ -883,7 +886,11 @@ fn audit_key(space: SpaceId, role: &str, version: Generation) -> Vec<u8> {
 }
 
 /// A role's current version.
-fn current_role(ctx: &Ctx<'_>, record: &SpaceRecord, role: &str) -> Result<Option<RoleRecord>> {
+pub(crate) fn current_role(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    role: &str,
+) -> Result<Option<RoleRecord>> {
     record
         .policy
         .roles
@@ -1843,12 +1850,17 @@ fn in_force(ctx: &Ctx<'_>) -> Result<ConsentManifest> {
 
 /// Refuse a statement whose local effect could not apply now: a loosening or replacement that
 /// was made from another decision than the one in force fails its compare-and-set before it is
-/// journaled (§12.9).
+/// journaled (§12.9), and an agent's allowance or opt-in that lasts too long is no version at all.
 pub(crate) fn check_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement) -> Result<()> {
-    if let ControllerStatementBody::ConsentLoosen(manifest)
-    | ControllerStatementBody::ConsentReplace(manifest) = &statement.statement.body
-    {
-        crate::consent_review::replacement(ctx, manifest)?;
+    match &statement.statement.body {
+        ControllerStatementBody::ConsentLoosen(manifest)
+        | ControllerStatementBody::ConsentReplace(manifest) => {
+            crate::consent_review::replacement(ctx, manifest)?;
+        }
+        ControllerStatementBody::BridgeOptIn { target, expiry, .. } => {
+            crate::consent_review::bounded_opt_in(ctx, target, *expiry)?;
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -1868,6 +1880,7 @@ pub(crate) fn apply_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
         ControllerStatementBody::ConsentLoosen(manifest)
         | ControllerStatementBody::ConsentReplace(manifest) => {
             let next = crate::consent_review::replacement(ctx, manifest)?;
+            let next = crate::consent_review::keep_denials(ctx, statement, next)?;
             if let Some(old) = crate::ops::consent_config(ctx.tx)?.0 {
                 crate::identity_bindings::retain_manifest(ctx, &old)?;
             }
@@ -1879,6 +1892,7 @@ pub(crate) fn apply_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
             space,
             expiry,
         } => {
+            crate::consent_review::bounded_opt_in(ctx, target, *expiry)?;
             let manifest = in_force(ctx)?;
             let rule = rtk_proto::ConsentRule::new(
                 rtk_proto::ConsentSubject::ViaBridge,

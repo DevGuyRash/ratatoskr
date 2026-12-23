@@ -1381,9 +1381,9 @@ impl rtkd_core::api::ApiExecutor for Control {
     async fn consent_step(
         &self,
         caller: rtkd_core::api::ApiCaller,
-        step: rtkd_core::consent::Step,
+        request: rtkd_core::consent::Request,
     ) -> Result<serde_json::Value> {
-        self.context.consent_step(caller, step).await
+        self.context.consent_step(caller, request).await
     }
     async fn decide_in_shell(
         &self,

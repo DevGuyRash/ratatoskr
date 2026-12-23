@@ -1323,6 +1323,42 @@ async fn a_secret_deposit_is_held_by_the_custodian_hand_off_authenticated_by_its
     };
     assert_eq!(refused.outcome(), Outcome::NotFound);
     assert_eq!(world.redemptions(&boxed).await, 1);
+
+    // §12.9: a principal the creator blocked deposits no secret, though the box invited strangers
+    // and the custodian would take it.
+    let held = endpoint.consent_manifest(world.alice.principal).await;
+    let mut blocked = held.unwrap().unwrap().statement;
+    blocked.base_version = Some(blocked.version);
+    blocked.version += 1;
+    blocked.rules.push(
+        rtk_proto::ConsentRule::new(
+            rtk_proto::ConsentSubject::Principal(world.alice.principal),
+            rtk_proto::ConsentAction::Secrets,
+            rtk_proto::ConsentDecision::Deny,
+            None,
+            rtk_proto::ConsentScope::Global,
+            None,
+            false,
+            None,
+            None,
+        )
+        .unwrap(),
+    );
+    endpoint.narrow_consent(blocked).await.unwrap();
+    let sealed = age::encrypt(&custodian.to_public(), b"a secret from somebody blocked").unwrap();
+    let post = endpoint.post_deposit(boxed.link, sealed, &network);
+    let screening = async {
+        loop {
+            // The custodian is never offered it.
+            assert!(world.client.secret_deposits().await.unwrap().is_empty());
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    tokio::select! {
+        refused = post => assert!(refused.is_err()),
+        () = screening => unreachable!("the box is screened until the deposit is answered"),
+    }
+    assert_eq!(world.redemptions(&boxed).await, 1);
     shutdown(world).await;
 }
 

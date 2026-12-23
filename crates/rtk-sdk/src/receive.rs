@@ -572,20 +572,11 @@ pub(crate) fn dispatch_consent(
     op: &str,
 ) -> Result<ConsentResult> {
     let identity = ctx.identity()?;
-    let credential = facts::load(ctx.tx, sender)?.map(|f| f.credential.statement);
     let descriptor = ctx.inner.registry.resolve(op);
     let mut world = rtk_policy::ConsentWorld {
-        sender: Some(sender),
-        sender_org: credential.as_ref().map(|c| c.org),
-        sender_kind: credential.as_ref().map(|c| c.kind),
-        space: Some(record.space),
-        thread: Some(header.thread),
         operation: Some(op.to_owned()),
         operation_effect_class: Some(descriptor.effect_class),
-        shared_space: true,
-        sender_rights: record.policy.rights_at(sender, ctx.now),
-        space_confidentiality: Some(record.policy.policy.confidentiality),
-        ..Default::default()
+        ..crate::consent::world(ctx, record, sender, Some(header.thread))?
     };
     let (manifest, mut policy) = crate::ops::consent_config(ctx.tx)?;
     // Consent is what a principal accepts from others (§12.9), and the operator's allow-list says

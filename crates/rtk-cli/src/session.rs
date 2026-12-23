@@ -111,7 +111,7 @@ pub(crate) enum Decision {
         answer: rtkd_core::ceremony::ShellDecision,
     },
     /// About what the principal accepts (`rtk consent review`, `rtk consent block`).
-    Consent(rtkd_core::consent::Step),
+    Consent(rtkd_core::consent::Request),
 }
 
 /// Show the pending decision, or carry out the answer (§20.1).
@@ -126,8 +126,8 @@ pub(crate) async fn decide(
         Decision::Proposal { proposal, answer } => {
             rtkd_core::api::decide_locally(socket, uid, &token, proposal, &answer).await
         }
-        Decision::Consent(step) => {
-            rtkd_core::api::consent_locally(socket, uid, &token, &step).await
+        Decision::Consent(request) => {
+            rtkd_core::api::consent_locally(socket, uid, &token, &request).await
         }
     }
     .map_err(|error| match error.outcome() {
@@ -150,14 +150,19 @@ async fn act_as(owner: &SurfaceClient, agent: Agent<'_>) -> Result<SurfaceClient
         agent.ticket,
     )
     .await
-    .map_err(|error| match error.outcome() {
-        Outcome::NotFound => SurfaceError::NoAgent,
-        Outcome::NotAdmitted if agent.ticket.is_some() => SurfaceError::Invitation,
-        Outcome::NotAdmitted => SurfaceError::NotFounder,
-        Outcome::Malformed => SurfaceError::Malformed,
-        Outcome::PolicyDenied => SurfaceError::Authentication,
-        _ if agent.ticket.is_some() => SurfaceError::Unanswered,
-        _ => SurfaceError::TargetUnavailable,
+    .map_err(|error| match (error.agents(), error.outcome()) {
+        (Some(reason), _) => SurfaceError::AgentsOff(reason.to_owned()),
+        (None, outcome) => match outcome {
+            Outcome::NotFound => SurfaceError::NoAgent,
+            Outcome::NotAdmitted if agent.ticket.is_some() => SurfaceError::Invitation,
+            Outcome::NotAdmitted => SurfaceError::NotFounder,
+            Outcome::Malformed => SurfaceError::Malformed,
+            Outcome::PolicyDenied => SurfaceError::Authentication,
+            _ if agent.ticket.is_some() => SurfaceError::Unanswered,
+            // It goes on where it stopped when it is asked again.
+            Outcome::TimedOut => SurfaceError::TimedOut,
+            _ => SurfaceError::TargetUnavailable,
+        },
     })?;
     Ok(SurfaceClient::new(
         path,
