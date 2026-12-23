@@ -298,7 +298,8 @@ async fn cursor_domain(env: Env) {
     );
     fresh.close().await;
 
-    for after in [last - 1, sent.annotation.statement.seq.0 + 1_000] {
+    let mut last_sent = sent.annotation.statement.seq.0;
+    for after in [last - 1, last_sent + 1_000] {
         let mut ahead = Client::connect(broker.addr, &env.ca, &bob_id).await;
         resume(&mut ahead, space, after).await;
         let read = ahead
@@ -309,8 +310,13 @@ async fn cursor_domain(env: Env) {
             })
             .await;
         let end: rtk_proto::CursorEnd = open_or_refusal(&read).unwrap();
-        assert_eq!(end.through, Seq(after), "nothing is past the cursor yet");
-        send_text(&mut alice, space, 1, b"behind the cursor").await;
+        assert_eq!(
+            end.through,
+            Seq(last_sent),
+            "the end names where the space stands, not where the reader does"
+        );
+        let behind = send_text(&mut alice, space, 1, b"behind the cursor").await;
+        last_sent = behind.annotation.statement.seq.0;
         assert!(
             items(&mut ahead, 1, QUIET).await.is_empty(),
             "a cursor at {after} is past everything sequenced"

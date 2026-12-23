@@ -250,6 +250,12 @@ fn regression_key(space: Option<SpaceId>) -> Vec<u8> {
 pub(crate) fn lost(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
     tx.exists(REGRESSION, &regression_key(Some(space)))
 }
+/// Where the broker's record of `space` was found to end, while that is short.
+pub(crate) fn lost_from(tx: &Tx<'_>, space: SpaceId) -> Result<Option<u64>> {
+    Ok(tx
+        .get::<Regressed>(REGRESSION, &regression_key(Some(space)))?
+        .map(|regressed| regressed.of.broker))
+}
 /// Whether work through the broker is held: a regression nobody acknowledged is left.
 pub(crate) fn held(tx: &Tx<'_>) -> Result<bool> {
     Ok(tx
@@ -258,14 +264,24 @@ pub(crate) fn held(tx: &Tx<'_>) -> Result<bool> {
         .any(|(_, regressed)| regressed.acknowledged.is_none()))
 }
 /// The broker's record is older than this device's own. Whether that holds this device's work: it
-/// does until its human acknowledges exactly this loss.
+/// does until its human acknowledges the loss.
 pub(crate) fn regressed(ctx: &Ctx<'_>, of: Regression) -> Result<bool> {
     let key = regression_key(of.space);
-    let known = ctx.tx.get::<Regressed>(REGRESSION, &key)?;
-    if known.is_some_and(|known| {
-        known.acknowledged.is_some() && of.held == known.of.held && of.broker >= known.of.broker
-    }) {
+    // A space that stopped already says more than this would.
+    if let Some(space) = of.space
+        && space::load(ctx.tx, space)?.state != SpaceState::Active
+    {
         return Ok(false);
+    }
+    let known = ctx.tx.get::<Regressed>(REGRESSION, &key)?;
+    // Nothing more is missing than was known. What others wrote since is no part of what was lost,
+    // so the entry keeps where the record ended. A space stands still meanwhile; this device's own
+    // generation does not.
+    if let Some(known) = known
+        && of.broker >= known.of.broker
+        && (of.space.is_none() || of.held == known.of.held)
+    {
+        return Ok(known.acknowledged.is_none());
     }
     ctx.tx.put(
         REGRESSION,

@@ -1057,6 +1057,11 @@ pub(crate) fn take(ctx: &mut Ctx<'_>, item: Sequenced) -> Result<Taken> {
         }
         return Ok(Taken::Already);
     }
+    // While the broker's record is short, what it sequences next follows a history this device may
+    // not share. It is read once the two are found to be one.
+    if crate::contradiction::lost(ctx.tx, statement.space)? {
+        return Ok(Taken::Held);
+    }
     if statement.seq.0 - record.cursor.0 > MAX_AHEAD {
         return Ok(Taken::Held);
     }
@@ -1076,10 +1081,12 @@ fn equivocation(
     second: &SignedAnnotation,
 ) -> Result<()> {
     let statement = &first.statement;
-    let record = space::load(ctx.tx, statement.space)?;
-    if record.state == SpaceState::Contradicted {
+    let state = space::load(ctx.tx, statement.space)?.state;
+    if matches!(state, SpaceState::Leaving | SpaceState::Removed) {
         return Ok(());
     }
+    // Kept also where the space stopped for something else: on a broker that signed two histories
+    // no other way out holds.
     tracing::warn!(target: "rtk_sdk", "two sequenced items at one position: equivocation");
     ctx.tx.put(
         kind::EQUIVOCATION,
