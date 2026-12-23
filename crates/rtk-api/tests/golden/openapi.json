@@ -364,6 +364,132 @@
         ],
         "type": "object"
       },
+      "AuthorityDecisionView": {
+        "description": "The effective-authority decision for one operation at a dispatch boundary now: allowed, or\nthe typed denial.",
+        "properties": {
+          "allowed": {
+            "type": "boolean"
+          },
+          "operation": {
+            "type": "string"
+          },
+          "outcome": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "thread": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ThreadId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "operation",
+          "allowed"
+        ],
+        "type": "object"
+      },
+      "AuthorityRequest": {
+        "additionalProperties": false,
+        "description": "Read a member's effective authority in a space now, optionally with the decision for one\nregistry operation, in the space or in one thread of it (§12.1, §12.3).",
+        "properties": {
+          "operation": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "principal": {
+            "$ref": "#/components/schemas/PrincipalId"
+          },
+          "space": {
+            "$ref": "#/components/schemas/SpaceId"
+          },
+          "thread": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ThreadId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "required": [
+          "space",
+          "principal"
+        ],
+        "type": "object"
+      },
+      "AuthorityView": {
+        "description": "A member's effective authority now (§12.1): its rights through member rights and held roles,\nthe role versions and authority generation governing it (§12.2), the scoped grants that count\n(§12.3), and for a named operation the evaluator's decision. Never a capability token.",
+        "properties": {
+          "authority_generation": {
+            "$ref": "#/components/schemas/Generation"
+          },
+          "decision": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AuthorityDecisionView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "grants": {
+            "items": {
+              "$ref": "#/components/schemas/ScopedGrantView"
+            },
+            "type": "array"
+          },
+          "policy_generation": {
+            "$ref": "#/components/schemas/Generation"
+          },
+          "principal": {
+            "$ref": "#/components/schemas/PrincipalId"
+          },
+          "rights": {
+            "items": {
+              "$ref": "#/components/schemas/Right"
+            },
+            "type": "array"
+          },
+          "roles": {
+            "items": {
+              "$ref": "#/components/schemas/HeldRoleView"
+            },
+            "type": "array"
+          },
+          "space": {
+            "$ref": "#/components/schemas/SpaceId"
+          }
+        },
+        "required": [
+          "space",
+          "principal",
+          "policy_generation",
+          "authority_generation",
+          "rights",
+          "roles",
+          "grants"
+        ],
+        "type": "object"
+      },
       "BlobReadRequest": {
         "additionalProperties": false,
         "properties": {
@@ -703,6 +829,95 @@
         ],
         "type": "object"
       },
+      "BrokerConsentRate": {
+        "additionalProperties": false,
+        "description": "A rate limit the broker counts for the opted-in actions.",
+        "properties": {
+          "maximum": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "window": {
+            "$ref": "#/components/schemas/DurationMs"
+          }
+        },
+        "required": [
+          "maximum",
+          "window"
+        ],
+        "type": "object"
+      },
+      "BrokerConsentRequest": {
+        "additionalProperties": false,
+        "description": "Opt chosen rules of the caller's consent manifest into the broker-enforced subset (§12.9),\nreplacing any earlier selection; an empty selection removes it. Rules are named by their\nposition in the current manifest.",
+        "properties": {
+          "rate_limit": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BrokerConsentRate"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "rules": {
+            "items": {
+              "format": "uint32",
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "rules"
+        ],
+        "type": "object"
+      },
+      "BrokerConsentView": {
+        "description": "What the broker now enforces and therefore knows: every listed rule is disclosed to host.",
+        "properties": {
+          "disclosed_to_host": {
+            "description": "Canonical RCE artifacts: RuleRef, each a rule disclosed to host.",
+            "items": {
+              "$ref": "#/components/schemas/Rce"
+            },
+            "type": "array"
+          },
+          "manifest_version": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rate_limit": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BrokerConsentRate"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "version": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "manifest_version",
+          "disclosed_to_host"
+        ],
+        "type": "object"
+      },
       "BudgetBindingRequest": {
         "additionalProperties": false,
         "properties": {
@@ -969,6 +1184,75 @@
         ],
         "type": "string"
       },
+      "CallAudioBatch": {
+        "description": "The bounded playback queue, drained.",
+        "properties": {
+          "frames": {
+            "items": {
+              "$ref": "#/components/schemas/CallAudioFrame"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "frames"
+        ],
+        "type": "object"
+      },
+      "CallAudioFrame": {
+        "description": "One decoded 20 ms frame of a remote participant, with its RTP time for mixing.",
+        "properties": {
+          "samples": {
+            "items": {
+              "format": "int16",
+              "maximum": 32767,
+              "minimum": -32768,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "sender": {
+            "$ref": "#/components/schemas/DeviceId"
+          },
+          "timestamp": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "sender",
+          "timestamp",
+          "samples"
+        ],
+        "type": "object"
+      },
+      "CallAudioInput": {
+        "additionalProperties": false,
+        "description": "One 20 ms mono PCM16 capture frame at 48 kHz for this endpoint's media process.",
+        "properties": {
+          "announcement": {
+            "$ref": "#/components/schemas/MessageRef"
+          },
+          "samples": {
+            "items": {
+              "format": "int16",
+              "maximum": 32767,
+              "minimum": -32768,
+              "type": "integer"
+            },
+            "maxItems": 960,
+            "minItems": 960,
+            "type": "array"
+          }
+        },
+        "required": [
+          "announcement",
+          "samples"
+        ],
+        "type": "object"
+      },
       "CallControlRequest": {
         "additionalProperties": false,
         "description": "Authorized participant moderation; no caller-provided authority proof booleans.",
@@ -987,6 +1271,69 @@
           "announcement",
           "device",
           "muted"
+        ],
+        "type": "object"
+      },
+      "CallMediaView": {
+        "description": "Call membership plus the state of this endpoint's media.",
+        "properties": {
+          "call": {
+            "$ref": "#/components/schemas/CallView"
+          },
+          "connected": {
+            "description": "Whether this endpoint's media process holds a connection to the forwarder.",
+            "type": "boolean"
+          },
+          "held": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why this endpoint's media is not working, when it is not."
+          },
+          "participant_cap": {
+            "description": "Joins above this many participants are refused; the speaking mode never changes.",
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "recorders": {
+            "description": "Devices recording the call. A recording is announced to every participant when it\nstarts, and names a ledgered plaintext destination.",
+            "items": {
+              "$ref": "#/components/schemas/DeviceId"
+            },
+            "type": "array"
+          },
+          "recording_directory": {
+            "description": "Where this endpoint's own recording is written, once it has started.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "recording_frames": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "speaking_policy_generation": {
+            "$ref": "#/components/schemas/Generation",
+            "description": "The generation `call.set_speaking_mode` compares against."
+          }
+        },
+        "required": [
+          "call",
+          "connected",
+          "participant_cap",
+          "speaking_policy_generation",
+          "recorders",
+          "recording_frames"
         ],
         "type": "object"
       },
@@ -1148,6 +1495,36 @@
         "minLength": 1,
         "pattern": "^[a-z](?:[a-z0-9_/-]|\\.[a-z0-9_/-])*\\.?[a-z0-9]$|^[a-z]$",
         "type": "string"
+      },
+      "CapabilityWithdrawRequest": {
+        "additionalProperties": false,
+        "description": "Apply a release signer's signed withdrawal of a broken mechanism (§23.4).",
+        "properties": {
+          "statement": {
+            "$ref": "#/components/schemas/Rce",
+            "description": "Canonical RCE artifact: Signed<CapabilityWithdrawal>. The release signer's signature is verified by the executor."
+          }
+        },
+        "required": [
+          "statement"
+        ],
+        "type": "object"
+      },
+      "CapabilityWithdrawView": {
+        "description": "The mechanism a withdrawal names, and whether it was not withdrawn here before. Either way it\nis refused from now on, with `capability-withdrawn:<id>`.",
+        "properties": {
+          "capability": {
+            "$ref": "#/components/schemas/CapabilityId"
+          },
+          "newly_withdrawn": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "capability",
+          "newly_withdrawn"
+        ],
+        "type": "object"
       },
       "CardResult": {
         "description": "Published card, using the canonical wire record.",
@@ -1764,6 +2141,149 @@
           "manifest"
         ],
         "type": "object"
+      },
+      "Constraint": {
+        "oneOf": [
+          {
+            "enum": [
+              "NoExternalEffects"
+            ],
+            "type": "string"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "Space": {
+                "$ref": "#/components/schemas/SpaceId"
+              }
+            },
+            "required": [
+              "Space"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "Thread": {
+                "maxItems": 2,
+                "minItems": 2,
+                "prefixItems": [
+                  {
+                    "$ref": "#/components/schemas/SpaceId"
+                  },
+                  {
+                    "$ref": "#/components/schemas/ThreadId"
+                  }
+                ],
+                "type": "array"
+              }
+            },
+            "required": [
+              "Thread"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "Operation": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "Operation"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "Target": {
+                "$ref": "#/components/schemas/PrincipalId"
+              }
+            },
+            "required": [
+              "Target"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "WakeCeiling": {
+                "$ref": "#/components/schemas/WakeLevel"
+              }
+            },
+            "required": [
+              "WakeCeiling"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "RateLimit": {
+                "properties": {
+                  "maximum": {
+                    "format": "uint64",
+                    "maximum": 18446744073709551615,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "window": {
+                    "$ref": "#/components/schemas/DurationMs"
+                  }
+                },
+                "required": [
+                  "maximum",
+                  "window"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "RateLimit"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "MinimumEnforcement": {
+                "$ref": "#/components/schemas/EnforcementClass"
+              }
+            },
+            "required": [
+              "MinimumEnforcement"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "MinimumControllerSeparation": {
+                "$ref": "#/components/schemas/ControllerSeparation"
+              }
+            },
+            "required": [
+              "MinimumControllerSeparation"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "Named": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "Named"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "ConstraintAddRequest": {
         "additionalProperties": false,
@@ -4593,16 +5113,6 @@
           "principal": {
             "$ref": "#/components/schemas/PrincipalId"
           },
-          "request": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/RequestId"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "rights": {
             "items": {
               "$ref": "#/components/schemas/Right"
@@ -4907,6 +5417,22 @@
             "type": "object"
           }
         ]
+      },
+      "HeldRoleView": {
+        "description": "A named role a member holds and the version in force.",
+        "properties": {
+          "role": {
+            "type": "string"
+          },
+          "version": {
+            "$ref": "#/components/schemas/Generation"
+          }
+        },
+        "required": [
+          "role",
+          "version"
+        ],
+        "type": "object"
       },
       "HistoryPolicy": {
         "enum": [
@@ -6423,6 +6949,7 @@
               "durably-queued",
               "policy-denied",
               "policy-input-stale",
+              "verification-stale",
               "budget-denied",
               "budget-unboundable",
               "declined-by-recipient-policy",
@@ -8574,6 +9101,79 @@
           }
         ]
       },
+      "Reply_AuthorityView": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/AuthorityView"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/AuthorityView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "Reply_BlobStatus": {
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
@@ -8720,6 +9320,79 @@
           }
         ]
       },
+      "Reply_BrokerConsentView": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/BrokerConsentView"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/BrokerConsentView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "Reply_BundleResult": {
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
@@ -8793,6 +9466,152 @@
           }
         ]
       },
+      "Reply_CallAudioBatch": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/CallAudioBatch"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/CallAudioBatch"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Reply_CallMediaView": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/CallMediaView"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/CallMediaView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "Reply_CallView": {
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
@@ -8837,6 +9656,79 @@
                 "anyOf": [
                   {
                     "$ref": "#/components/schemas/CallView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Reply_CapabilityWithdrawView": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/CapabilityWithdrawView"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/CapabilityWithdrawView"
                   },
                   {
                     "type": "null"
@@ -14123,6 +15015,26 @@
         ],
         "type": "object"
       },
+      "Response_AuthorityView": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_AuthorityView"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
       "Response_BlobStatus": {
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
@@ -14163,6 +15075,26 @@
         ],
         "type": "object"
       },
+      "Response_BrokerConsentView": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_BrokerConsentView"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
       "Response_BundleResult": {
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
@@ -14183,6 +15115,46 @@
         ],
         "type": "object"
       },
+      "Response_CallAudioBatch": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_CallAudioBatch"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
+      "Response_CallMediaView": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_CallMediaView"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
       "Response_CallView": {
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
@@ -14191,6 +15163,26 @@
           },
           "reply": {
             "$ref": "#/components/schemas/Reply_CallView"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
+      "Response_CapabilityWithdrawView": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_CapabilityWithdrawView"
           },
           "schema": {
             "$ref": "#/components/schemas/CapabilityId"
@@ -15829,8 +16821,44 @@
         "type": "object"
       },
       "RoleView": {
-        "description": "Effective role document and version.",
+        "description": "Effective role document and version, with who holds it, the audited edit record and the\nauthority generation of that version.",
         "properties": {
+          "authority_generation": {
+            "$ref": "#/components/schemas/Generation"
+          },
+          "constraints": {
+            "items": {
+              "$ref": "#/components/schemas/Constraint"
+            },
+            "type": "array"
+          },
+          "edit": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Rce"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Canonical RCE artifact: RoleEditRecord, the editor, diff and reason of this version."
+          },
+          "expires": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "holders": {
+            "items": {
+              "$ref": "#/components/schemas/PrincipalId"
+            },
+            "type": "array"
+          },
           "parents": {
             "items": {
               "type": "string"
@@ -15858,14 +16886,24 @@
           "role",
           "version",
           "rights",
-          "parents"
+          "constraints",
+          "parents",
+          "holders",
+          "authority_generation"
         ],
         "type": "object"
       },
       "RoleWriteRequest": {
         "additionalProperties": false,
-        "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.",
+        "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.\nThe write names the role's complete next state: its rights, the restrictions its holders act\nunder, the members that hold it, and the mandatory reason recorded with the editor and the\ndiff (§12.2). A replacement-authority\nwrite may name in-flight requests to stop at their next safe point; every other in-flight\nrequest continues under its original limits.",
         "properties": {
+          "constraints": {
+            "description": "Restrictions on everything a holder does in the space. Leaving one out of an edit removes\nit.",
+            "items": {
+              "$ref": "#/components/schemas/Constraint"
+            },
+            "type": "array"
+          },
           "expires": {
             "anyOf": [
               {
@@ -15876,6 +16914,12 @@
               }
             ]
           },
+          "holders": {
+            "items": {
+              "$ref": "#/components/schemas/PrincipalId"
+            },
+            "type": "array"
+          },
           "if_generation": {
             "$ref": "#/components/schemas/Generation"
           },
@@ -15884,6 +16928,9 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "reason": {
+            "type": "string"
           },
           "rights": {
             "items": {
@@ -15896,6 +16943,13 @@
           },
           "space": {
             "$ref": "#/components/schemas/SpaceId"
+          },
+          "stop": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/RequestId"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -15903,7 +16957,10 @@
           "role",
           "if_generation",
           "rights",
-          "parents"
+          "constraints",
+          "holders",
+          "parents",
+          "reason"
         ],
         "type": "object"
       },
@@ -16072,6 +17129,46 @@
           "scenario",
           "seed",
           "passed"
+        ],
+        "type": "object"
+      },
+      "ScopedGrantView": {
+        "description": "One scoped grant that counts for a member now; its credential is never shown here.",
+        "properties": {
+          "authority_generation": {
+            "$ref": "#/components/schemas/Generation"
+          },
+          "expiry": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "issued_at": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "operation": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "right": {
+            "$ref": "#/components/schemas/Right"
+          },
+          "thread": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ThreadId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "right",
+          "issued_at",
+          "expiry",
+          "authority_generation"
         ],
         "type": "object"
       },
@@ -17303,6 +18400,44 @@
         ],
         "type": "object"
       },
+      "SpaceConfirmation": {
+        "description": "How sure this endpoint is that it holds the space's roles, grants, restrictions and call state\nas the members do (PRD §7.7). Work continues either way.",
+        "oneOf": [
+          {
+            "properties": {
+              "state": {
+                "const": "confirmed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The member that admitted this device handed it the state, and no other member has\nconfirmed it yet.",
+            "properties": {
+              "since": {
+                "$ref": "#/components/schemas/Seq"
+              },
+              "source": {
+                "$ref": "#/components/schemas/PrincipalId"
+              },
+              "state": {
+                "const": "unchecked",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state",
+              "source",
+              "since"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "SpaceCreateRequest": {
         "additionalProperties": false,
         "description": "Create a space from a capability-identified template; policy is evaluated by the daemon.",
@@ -17370,6 +18505,17 @@
           },
           "template": {
             "$ref": "#/components/schemas/CapabilityId"
+          },
+          "verified_within": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/VerifiedWithinPolicy"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "witnesses": {
             "anyOf": [
@@ -17563,6 +18709,17 @@
           "space": {
             "$ref": "#/components/schemas/SpaceId"
           },
+          "verified_within": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/VerifiedWithinPolicy"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "witnesses": {
             "anyOf": [
               {
@@ -17580,11 +18737,53 @@
         ],
         "type": "object"
       },
+      "SpaceVerification": {
+        "description": "What this endpoint's comparison with other members says about the space (PRD §7.7), and what\nthe space's `verified_within` makes of it.",
+        "properties": {
+          "content_held": {
+            "description": "Content waits, `verification-stale`, until a comparison agrees again.",
+            "type": "boolean"
+          },
+          "required_within": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DurationMs"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The time within which this device must have verified the space to send content there."
+          },
+          "state": {
+            "$ref": "#/components/schemas/VerificationView"
+          },
+          "verified_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When the last comparison agreed."
+          }
+        },
+        "required": [
+          "state",
+          "content_held"
+        ],
+        "type": "object"
+      },
       "SpaceView": {
         "description": "Current visible space and its earned label.",
         "properties": {
           "confidentiality": {
             "$ref": "#/components/schemas/Confidentiality"
+          },
+          "confirmation": {
+            "$ref": "#/components/schemas/SpaceConfirmation"
           },
           "discoverability": {
             "$ref": "#/components/schemas/Discoverability"
@@ -17611,6 +18810,9 @@
           },
           "space": {
             "$ref": "#/components/schemas/SpaceId"
+          },
+          "verification": {
+            "$ref": "#/components/schemas/SpaceVerification"
           }
         },
         "required": [
@@ -17620,7 +18822,9 @@
           "discoverability",
           "label",
           "policy_generation",
-          "required_capabilities"
+          "required_capabilities",
+          "confirmation",
+          "verification"
         ],
         "type": "object"
       },
@@ -18347,6 +19551,43 @@
         ],
         "type": "object"
       },
+      "VerificationView": {
+        "enum": [
+          "verified",
+          "unchecked",
+          "stale",
+          "contradicted"
+        ],
+        "type": "string"
+      },
+      "VerifiedWithinPolicy": {
+        "description": "How recently a member must have verified the space with another member before it sends content\nthere (PRD §7.7).",
+        "oneOf": [
+          {
+            "const": "by-label",
+            "description": "Within `kt_max_staleness` in a host-confidential space, and no requirement elsewhere.",
+            "type": "string"
+          },
+          {
+            "const": "off",
+            "description": "No requirement.",
+            "type": "string"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Within this many milliseconds.",
+            "properties": {
+              "within": {
+                "$ref": "#/components/schemas/DurationMs"
+              }
+            },
+            "required": [
+              "within"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "WaitForRequest": {
         "additionalProperties": false,
         "properties": {
@@ -18945,6 +20186,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -19096,7 +20338,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -19248,7 +20491,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -19397,7 +20641,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -19545,7 +20790,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -19693,7 +20939,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -19842,6 +21089,150 @@
           "unsupported-for-reach-class",
           "unsupported-requirement",
           "view-consumed-unconfirmed"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
+    "/v1/operations/authority.get": {
+      "post": {
+        "operationId": "authority.get",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AuthorityRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_AuthorityView"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "authority.get"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.authority.get/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Read a member's effective authority, the role versions and authority generation governing it, and the decision for a named operation.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.authority.get/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "capability-absent",
+          "capability-withdrawn",
+          "failed",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "not-visible",
+          "offline-stale",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "quote-hidden",
+          "target-mismatch",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "unknown",
+          "unsupported-for-reach-class",
+          "unsupported-requirement"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -20133,7 +21524,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -20281,7 +21673,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -20430,6 +21823,7 @@
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
           "unsupported-requirement",
+          "verification-stale",
           "withheld"
         ],
         "x-rtk-peer-credentials-required": true
@@ -20582,7 +21976,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -20731,6 +22126,7 @@
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
           "unsupported-requirement",
+          "verification-stale",
           "withheld"
         ],
         "x-rtk-peer-credentials-required": true
@@ -20883,7 +22279,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -21211,6 +22608,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -21653,7 +23051,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -21805,7 +23204,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -21973,8 +23373,313 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
+    "/v1/operations/call.audio_read": {
+      "post": {
+        "operationId": "call.audio_read",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CallRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_CallAudioBatch"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "call.audio_read"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.call.audio_read/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Drain the bounded playback queue of decoded frames from the other participants.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.call.audio_read/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "capability-absent",
+          "capability-withdrawn",
+          "cas-conflict",
+          "ceremony-required",
+          "declined-by-recipient-policy",
+          "epoch-stale",
+          "failed",
+          "fenced",
+          "journal-unavailable",
+          "leave-pending",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "not-visible",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "prohibited-combination",
+          "separation-required",
+          "signature-invalid",
+          "target-mismatch",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "unsupported-for-reach-class",
+          "unsupported-requirement",
+          "verification-stale"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
+    "/v1/operations/call.audio_write": {
+      "post": {
+        "operationId": "call.audio_write",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CallAudioInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_Empty"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "call.audio_write"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.call.audio_write/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Queue one 20 ms PCM16 capture frame for this endpoint's media process; a full queue is overloaded.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.call.audio_write/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "capability-absent",
+          "capability-withdrawn",
+          "cas-conflict",
+          "ceremony-required",
+          "declined-by-recipient-policy",
+          "epoch-stale",
+          "failed",
+          "fenced",
+          "journal-unavailable",
+          "leave-pending",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "not-visible",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "prohibited-combination",
+          "separation-required",
+          "signature-invalid",
+          "target-mismatch",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "unsupported-for-reach-class",
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -22071,7 +23776,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.end/4"
+                          "const": "cli.json.call.end/5"
                         }
                       }
                     }
@@ -22096,7 +23801,7 @@
         },
         "summary": "End the announced call for its participants under call policy; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.end/4",
+        "x-rtk-json-capability": "cli.json.call.end/5",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -22104,6 +23809,7 @@
           "cas-conflict",
           "ceremony-required",
           "declined-by-recipient-policy",
+          "epoch-stale",
           "failed",
           "fenced",
           "journal-unavailable",
@@ -22111,6 +23817,7 @@
           "malformed",
           "not-admitted",
           "not-found",
+          "not-visible",
           "outcome-unknown",
           "overloaded",
           "policy-denied",
@@ -22119,10 +23826,12 @@
           "prohibited-combination",
           "separation-required",
           "signature-invalid",
+          "target-mismatch",
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -22219,7 +23928,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.join/4"
+                          "const": "cli.json.call.join/5"
                         }
                       }
                     }
@@ -22244,7 +23953,7 @@
         },
         "summary": "Join the announced call as an authorized participant; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.join/4",
+        "x-rtk-json-capability": "cli.json.call.join/5",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -22252,6 +23961,7 @@
           "cas-conflict",
           "ceremony-required",
           "declined-by-recipient-policy",
+          "epoch-stale",
           "failed",
           "fenced",
           "journal-unavailable",
@@ -22259,6 +23969,7 @@
           "malformed",
           "not-admitted",
           "not-found",
+          "not-visible",
           "outcome-unknown",
           "overloaded",
           "policy-denied",
@@ -22267,10 +23978,12 @@
           "prohibited-combination",
           "separation-required",
           "signature-invalid",
+          "target-mismatch",
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -22367,7 +24080,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.leave/4"
+                          "const": "cli.json.call.leave/5"
                         }
                       }
                     }
@@ -22392,7 +24105,7 @@
         },
         "summary": "Leave the announced call and stop receiving media; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.leave/4",
+        "x-rtk-json-capability": "cli.json.call.leave/5",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -22400,6 +24113,7 @@
           "cas-conflict",
           "ceremony-required",
           "declined-by-recipient-policy",
+          "epoch-stale",
           "failed",
           "fenced",
           "journal-unavailable",
@@ -22407,6 +24121,7 @@
           "malformed",
           "not-admitted",
           "not-found",
+          "not-visible",
           "outcome-unknown",
           "overloaded",
           "policy-denied",
@@ -22415,8 +24130,154 @@
           "prohibited-combination",
           "separation-required",
           "signature-invalid",
+          "target-mismatch",
           "target-unavailable",
           "timed-out (state unknown)",
+          "unsupported-for-reach-class",
+          "unsupported-requirement",
+          "verification-stale"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
+    "/v1/operations/call.media_status": {
+      "post": {
+        "operationId": "call.media_status",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CallRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_CallMediaView"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "call.media_status"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.call.media_status/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Read call membership, this endpoint's media connection, the recorders and the participant cap; media assurance is unproven until reviewed.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.call.media_status/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "capability-absent",
+          "capability-withdrawn",
+          "failed",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "not-visible",
+          "offline-stale",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "quote-hidden",
+          "target-mismatch",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "unknown",
           "unsupported-for-reach-class",
           "unsupported-requirement"
         ],
@@ -22515,7 +24376,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.mute/4"
+                          "const": "cli.json.call.mute/5"
                         }
                       }
                     }
@@ -22540,7 +24401,7 @@
         },
         "summary": "Change the named participant mute state under moderation policy; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.mute/4",
+        "x-rtk-json-capability": "cli.json.call.mute/5",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -22548,6 +24409,7 @@
           "cas-conflict",
           "ceremony-required",
           "declined-by-recipient-policy",
+          "epoch-stale",
           "failed",
           "fenced",
           "journal-unavailable",
@@ -22555,6 +24417,7 @@
           "malformed",
           "not-admitted",
           "not-found",
+          "not-visible",
           "outcome-unknown",
           "overloaded",
           "policy-denied",
@@ -22563,10 +24426,12 @@
           "prohibited-combination",
           "separation-required",
           "signature-invalid",
+          "target-mismatch",
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -22663,7 +24528,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.record/2"
+                          "const": "cli.json.call.record/3"
                         }
                       }
                     }
@@ -22688,7 +24553,7 @@
         },
         "summary": "Propose recording the call through the required consent ceremony; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.record/2",
+        "x-rtk-json-capability": "cli.json.call.record/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -22696,6 +24561,7 @@
           "cas-conflict",
           "ceremony-required",
           "declined-by-recipient-policy",
+          "epoch-stale",
           "failed",
           "fenced",
           "journal-unavailable",
@@ -22703,6 +24569,7 @@
           "malformed",
           "not-admitted",
           "not-found",
+          "not-visible",
           "outcome-unknown",
           "overloaded",
           "policy-denied",
@@ -22711,10 +24578,12 @@
           "prohibited-combination",
           "separation-required",
           "signature-invalid",
+          "target-mismatch",
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -22862,7 +24731,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -22959,7 +24829,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.call.start/4"
+                          "const": "cli.json.call.start/5"
                         }
                       }
                     }
@@ -22984,7 +24854,7 @@
         },
         "summary": "Start an MLS-keyed call with the selected speaking policy; media assurance is unproven until reviewed.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.call.start/4",
+        "x-rtk-json-capability": "cli.json.call.start/5",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -22992,8 +24862,164 @@
           "cas-conflict",
           "ceremony-required",
           "declined-by-recipient-policy",
+          "epoch-stale",
           "failed",
           "fenced",
+          "journal-unavailable",
+          "leave-pending",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "not-visible",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "prohibited-combination",
+          "separation-required",
+          "signature-invalid",
+          "target-mismatch",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "unsupported-for-reach-class",
+          "unsupported-requirement",
+          "verification-stale"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
+    "/v1/operations/capability.withdraw": {
+      "post": {
+        "operationId": "capability.withdraw",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CapabilityWithdrawRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_CapabilityWithdrawView"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "capability.withdraw"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.capability.withdraw/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Apply a release signer's signed withdrawal of a broken mechanism; the endpoint refuses the mechanism from then on and passes the withdrawal to its spaces.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.capability.withdraw/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "broker-record-regressed",
+          "capability-absent",
+          "capability-withdrawn",
+          "cas-conflict",
+          "ceremony-required",
+          "declined-by-recipient-policy",
+          "device-duplicate",
+          "failed",
+          "fenced",
+          "handle-retired",
+          "handle-unavailable",
           "journal-unavailable",
           "leave-pending",
           "malformed",
@@ -23010,7 +25036,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -23158,7 +25185,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -23341,6 +25369,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -23526,6 +25555,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -23711,6 +25741,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -24009,7 +26040,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -24162,7 +26194,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -24315,7 +26348,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -24468,7 +26502,161 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
+        ],
+        "x-rtk-peer-credentials-required": true
+      }
+    },
+    "/v1/operations/consent.broker-filter": {
+      "post": {
+        "operationId": "consent.broker-filter",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BrokerConsentRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Response_BrokerConsentView"
+                    },
+                    {
+                      "properties": {
+                        "operation": {
+                          "const": "consent.broker-filter"
+                        },
+                        "reply": {
+                          "if": {
+                            "properties": {
+                              "status": {
+                                "const": "reported"
+                              }
+                            },
+                            "required": [
+                              "status"
+                            ]
+                          },
+                          "then": {
+                            "allOf": [
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "ceremony-required"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "proposal_id": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "proposal_id"
+                                  ]
+                                }
+                              },
+                              {
+                                "if": {
+                                  "properties": {
+                                    "outcome": {
+                                      "const": "overloaded"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome"
+                                  ]
+                                },
+                                "then": {
+                                  "properties": {
+                                    "retry_after": {
+                                      "not": {
+                                        "type": "null"
+                                      }
+                                    }
+                                  },
+                                  "required": [
+                                    "retry_after"
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        "schema": {
+                          "const": "cli.json.consent.broker-filter/1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Typed result or domain outcome. Streams require an explicit end event."
+          },
+          "400": {
+            "description": "Malformed HTTP framing or JSON arguments; operation not submitted. Decode-time bound-violated outcomes instead use a typed HTTP 200 reply."
+          },
+          "401": {
+            "description": "Missing or invalid per-client authentication."
+          },
+          "403": {
+            "description": "Peer or client not authorized."
+          },
+          "413": {
+            "description": "JSON envelope exceeds 8 MiB; operation not submitted."
+          }
+        },
+        "summary": "Opt chosen manifest rules into the broker-enforced subset, each disclosed to host; an empty selection removes it.",
+        "x-rtk-build-refusal": null,
+        "x-rtk-json-capability": "cli.json.consent.broker-filter/1",
+        "x-rtk-outcome-families": [
+          "bound-violated",
+          "broker-record-regressed",
+          "capability-absent",
+          "capability-withdrawn",
+          "cas-conflict",
+          "ceremony-required",
+          "declined-by-recipient-policy",
+          "device-duplicate",
+          "failed",
+          "fenced",
+          "handle-retired",
+          "handle-unavailable",
+          "journal-unavailable",
+          "leave-pending",
+          "malformed",
+          "not-admitted",
+          "not-found",
+          "outcome-unknown",
+          "overloaded",
+          "policy-denied",
+          "policy-input-stale",
+          "policy-stale",
+          "prohibited-combination",
+          "separation-required",
+          "signature-invalid",
+          "target-unavailable",
+          "timed-out (state unknown)",
+          "unsupported-for-reach-class",
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -24621,7 +26809,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -24918,7 +27107,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -25071,7 +27261,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -25239,6 +27430,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded"
         ],
@@ -25393,7 +27585,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -25546,7 +27739,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -25699,7 +27893,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -25996,7 +28191,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -26149,7 +28345,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -26332,6 +28529,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -26630,7 +28828,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -26922,7 +29121,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -27074,7 +29274,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -27226,7 +29427,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -27666,7 +29868,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -27818,7 +30021,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -28205,7 +30409,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.dm/4"
+                          "const": "cli.json.dm/6"
                         }
                       }
                     }
@@ -28230,7 +30434,7 @@
         },
         "summary": "Open a direct space with contact consent using a target or a linked bridged pair.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.dm/4",
+        "x-rtk-json-capability": "cli.json.dm/6",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -28260,7 +30464,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -28412,7 +30617,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -28560,7 +30766,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -28708,7 +30915,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -28856,7 +31064,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -29008,7 +31217,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -29452,7 +31662,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -29635,6 +31846,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -29786,6 +31998,7 @@
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
           "unsupported-requirement",
+          "verification-stale",
           "withheld"
         ],
         "x-rtk-peer-credentials-required": true
@@ -29969,6 +32182,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -30120,6 +32334,7 @@
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
           "unsupported-requirement",
+          "verification-stale",
           "withheld"
         ],
         "x-rtk-peer-credentials-required": true
@@ -30303,6 +32518,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -30454,6 +32670,7 @@
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
           "unsupported-requirement",
+          "verification-stale",
           "withheld"
         ],
         "x-rtk-peer-credentials-required": true
@@ -30746,7 +32963,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -30843,7 +33061,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.grant.issue/2"
+                          "const": "cli.json.grant.issue/3"
                         }
                       }
                     }
@@ -30868,7 +33086,7 @@
         },
         "summary": "Issue a scoped grant; credentials never appear in JSON.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.grant.issue/2",
+        "x-rtk-json-capability": "cli.json.grant.issue/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -30898,7 +33116,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -31195,7 +33414,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -31347,7 +33567,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -31499,7 +33720,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -31827,6 +34049,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -32156,6 +34379,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -32311,7 +34535,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -32764,7 +34989,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -32932,6 +35158,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded"
         ],
@@ -33246,6 +35473,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded"
         ],
@@ -33399,7 +35627,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -33552,7 +35781,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -33704,7 +35934,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -34000,7 +36231,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -34151,7 +36383,8 @@
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -34593,6 +36826,7 @@
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
           "unsupported-requirement",
+          "verification-stale",
           "view-consumed-unconfirmed"
         ],
         "x-rtk-peer-credentials-required": true
@@ -34744,7 +36978,8 @@
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -34898,6 +37133,7 @@
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
           "unsupported-requirement",
+          "verification-stale",
           "view-consumed-unconfirmed"
         ],
         "x-rtk-peer-credentials-required": true
@@ -35049,7 +37285,8 @@
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -35511,6 +37748,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded"
         ],
@@ -35683,6 +37921,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded"
         ],
@@ -35855,6 +38094,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded"
         ],
@@ -36469,6 +38709,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded"
         ],
@@ -36785,6 +39026,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded"
         ],
@@ -36935,6 +39177,7 @@
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
           "unsupported-requirement",
+          "verification-stale",
           "withheld"
         ],
         "x-rtk-peer-credentials-required": true
@@ -37228,6 +39471,7 @@
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
           "unsupported-requirement",
+          "verification-stale",
           "withheld"
         ],
         "x-rtk-peer-credentials-required": true
@@ -37411,6 +39655,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -37646,7 +39891,8 @@
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -37958,6 +40204,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded"
         ],
@@ -38271,6 +40518,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded"
         ],
@@ -38455,6 +40703,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -38609,7 +40858,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -39045,7 +41295,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -39213,6 +41464,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded"
         ],
@@ -39526,6 +41778,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded"
         ],
@@ -39710,6 +41963,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -39895,6 +42149,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -40224,6 +42479,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -40409,6 +42665,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -40882,6 +43139,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -41067,6 +43325,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -41252,6 +43511,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -41437,6 +43697,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -41536,7 +43797,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.role.create/3"
+                          "const": "cli.json.role.create/5"
                         }
                       }
                     }
@@ -41559,9 +43820,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Create a sequenced role document.",
+        "summary": "Create a sequenced role document naming its rights, holders and reason.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.role.create/3",
+        "x-rtk-json-capability": "cli.json.role.create/5",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -41592,7 +43853,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -41689,7 +43951,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.role.edit/3"
+                          "const": "cli.json.role.edit/5"
                         }
                       }
                     }
@@ -41712,9 +43974,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Replace a role at the expected generation.",
+        "summary": "Replace a role at the expected generation; a tightening reaches outstanding grants at their next boundary.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.role.edit/3",
+        "x-rtk-json-capability": "cli.json.role.edit/5",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -41745,7 +44007,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -41842,7 +44105,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.role.get/2"
+                          "const": "cli.json.role.get/4"
                         }
                       }
                     }
@@ -41865,9 +44128,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Read a role and version.",
+        "summary": "Read a role, its version and holders.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.role.get/2",
+        "x-rtk-json-capability": "cli.json.role.get/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -41986,7 +44249,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.role.list/2"
+                          "const": "cli.json.role.list/4"
                         }
                       }
                     }
@@ -42011,7 +44274,7 @@
         },
         "summary": "List visible role documents.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.role.list/2",
+        "x-rtk-json-capability": "cli.json.role.list/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -42130,7 +44393,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.role.replace-authority/3"
+                          "const": "cli.json.role.replace-authority/5"
                         }
                       }
                     }
@@ -42153,9 +44416,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Replace effective authority under governance checks.",
+        "summary": "Issue replacement authority under a new authority generation; in-flight requests continue unless named to stop.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.role.replace-authority/3",
+        "x-rtk-json-capability": "cli.json.role.replace-authority/5",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -42186,7 +44449,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -42345,7 +44609,8 @@
           "twin-not-independent",
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -42528,6 +44793,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -42831,7 +45097,8 @@
           "twin-not-independent",
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -42989,7 +45256,8 @@
           "twin-not-independent",
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -43434,7 +45702,8 @@
           "twin-not-independent",
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -43591,7 +45860,8 @@
           "twin-not-independent",
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -43749,7 +46019,8 @@
           "twin-not-independent",
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -43906,7 +46177,8 @@
           "twin-not-independent",
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -44063,7 +46335,8 @@
           "twin-not-independent",
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -44220,7 +46493,8 @@
           "twin-not-independent",
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -44377,7 +46651,8 @@
           "twin-not-independent",
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -44535,7 +46810,8 @@
           "twin-not-independent",
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -44632,7 +46908,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.create/4"
+                          "const": "cli.json.space.create/6"
                         }
                       }
                     }
@@ -44657,7 +46933,7 @@
         },
         "summary": "Create a space from a template and explicit policy.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.create/4",
+        "x-rtk-json-capability": "cli.json.space.create/6",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -44687,7 +46963,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -44784,7 +47061,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.fork/5"
+                          "const": "cli.json.space.fork/7"
                         }
                       }
                     }
@@ -44809,7 +47086,7 @@
         },
         "summary": "Create a derived space with re-encrypted, attributed history.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.fork/5",
+        "x-rtk-json-capability": "cli.json.space.fork/7",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -44858,6 +47135,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded"
         ],
@@ -44956,7 +47234,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.get/3"
+                          "const": "cli.json.space.get/5"
                         }
                       }
                     }
@@ -44981,7 +47259,7 @@
         },
         "summary": "Read a visible space and its earned label.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.get/3",
+        "x-rtk-json-capability": "cli.json.space.get/5",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -45301,7 +47579,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -45453,7 +47732,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -45605,7 +47885,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -45757,7 +48038,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -45854,7 +48136,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.list/3"
+                          "const": "cli.json.space.list/5"
                         }
                       }
                     }
@@ -45879,7 +48161,7 @@
         },
         "summary": "List spaces visible to the caller.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.list/3",
+        "x-rtk-json-capability": "cli.json.space.list/5",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -46053,7 +48335,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -46205,7 +48488,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -46302,7 +48586,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.update/4"
+                          "const": "cli.json.space.update/6"
                         }
                       }
                     }
@@ -46327,7 +48611,7 @@
         },
         "summary": "Sequence a space policy change under its generation.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.update/4",
+        "x-rtk-json-capability": "cli.json.space.update/6",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -46357,7 +48641,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -46946,7 +49231,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -47114,6 +49400,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded"
         ],
@@ -47286,6 +49573,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded"
         ],
@@ -47384,7 +49672,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.template.apply/4"
+                          "const": "cli.json.template.apply/6"
                         }
                       }
                     }
@@ -47409,7 +49697,7 @@
         },
         "summary": "Instantiate a space template after policy checks.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.template.apply/4",
+        "x-rtk-json-capability": "cli.json.template.apply/6",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -47439,7 +49727,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -47876,7 +50165,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -48024,7 +50314,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -48316,7 +50607,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -48413,7 +50705,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.up/3"
+                          "const": "cli.json.up/5"
                         }
                       }
                     }
@@ -48438,7 +50730,7 @@
         },
         "summary": "Bootstrap identity, recovery ceremony and a solo space.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.up/3",
+        "x-rtk-json-capability": "cli.json.up/5",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -48468,7 +50760,8 @@
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",
-          "unsupported-requirement"
+          "unsupported-requirement",
+          "verification-stale"
         ],
         "x-rtk-peer-credentials-required": true
       }
@@ -48651,6 +50944,7 @@
           "unsupported-for-recipient",
           "unsupported-requirement",
           "valid, not delivered",
+          "verification-stale",
           "wake-denied",
           "wake-downgraded",
           "withheld"
@@ -49090,6 +51384,7 @@
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
           "unsupported-requirement",
+          "verification-stale",
           "withheld"
         ],
         "x-rtk-peer-credentials-required": true
@@ -49240,6 +51535,7 @@
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
           "unsupported-requirement",
+          "verification-stale",
           "withheld"
         ],
         "x-rtk-peer-credentials-required": true
@@ -49389,6 +51685,7 @@
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
           "unsupported-requirement",
+          "verification-stale",
           "withheld"
         ],
         "x-rtk-peer-credentials-required": true
@@ -49538,6 +51835,7 @@
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
           "unsupported-requirement",
+          "verification-stale",
           "withheld"
         ],
         "x-rtk-peer-credentials-required": true
@@ -49688,6 +51986,7 @@
           "unsupported-for-reach-class",
           "unsupported-for-recipient",
           "unsupported-requirement",
+          "verification-stale",
           "withheld"
         ],
         "x-rtk-peer-credentials-required": true

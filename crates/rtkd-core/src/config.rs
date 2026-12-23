@@ -100,6 +100,7 @@ pub struct DaemonConfig(RawConfig);
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct RawConfig {
+    calls: CallConfig,
     install: InstallType,
     socket_directory: Option<PathBuf>,
     broker_endpoint: Option<String>,
@@ -198,6 +199,46 @@ fn operational_settings<'de, D: serde::Deserializer<'de>>(
     }
     serde_json::from_value(full)
         .map_err(|_| serde::de::Error::custom("invalid operational setting"))
+}
+/// The downlink the fixed audio profile reserves for each incoming stream, including UDP/IP
+/// and RTCP overhead (B4); a measured downlink below it cannot carry even a two-party call.
+pub(crate) const CALL_STREAM_BPS: u64 = 80_000;
+
+/// Call-component network provisioning (PRD §6.14, B4). The bandwidth is the operator's
+/// measured usable downlink, never a participant's conformance claim; there is no default.
+/// Components are found beside `rtkd` unless `component_directory` names another install.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CallConfig {
+    pub bind_ip: std::net::IpAddr,
+    pub measured_downlink_bps: Option<u64>,
+    pub component_directory: Option<PathBuf>,
+}
+impl Default for CallConfig {
+    fn default() -> Self {
+        Self {
+            bind_ip: std::net::Ipv4Addr::LOCALHOST.into(),
+            measured_downlink_bps: None,
+            component_directory: None,
+        }
+    }
+}
+impl CallConfig {
+    fn validate(&self) -> Result<()> {
+        if self.bind_ip.is_unspecified()
+            || self.bind_ip.is_multicast()
+            || self
+                .measured_downlink_bps
+                .is_some_and(|b| b < CALL_STREAM_BPS)
+            || self
+                .component_directory
+                .as_ref()
+                .is_some_and(|p| !p.is_absolute())
+        {
+            return Err(Error::malformed("call network provisioning"));
+        }
+        Ok(())
+    }
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -328,6 +369,9 @@ impl DaemonConfig {
     pub fn remote_custodian(&self) -> Option<&RemoteCustodian> {
         self.0.custodian.as_ref()
     }
+    pub fn calls(&self) -> &CallConfig {
+        &self.0.calls
+    }
     pub fn loopback(&self) -> &LoopbackConfig {
         &self.0.loopback
     }
@@ -356,6 +400,7 @@ impl DaemonConfig {
     }
     pub fn validate(&self) -> Result<()> {
         self.0.loopback.validate()?;
+        self.0.calls.validate()?;
         self.0
             .operational
             .validate()
@@ -599,6 +644,9 @@ impl ConfigStore {
             current: std::sync::Arc::new(std::sync::Mutex::new(current)),
             pool,
         })
+    }
+    pub fn active_calls(&self) -> Result<CallConfig> {
+        Ok(DaemonConfig::from_toml(&self.active)?.calls().clone())
     }
     /// The deployment values in force for this running daemon, including newly minted agents.
     /// A pending replacement becomes active only after the advertised restart.

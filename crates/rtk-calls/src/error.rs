@@ -3,8 +3,6 @@ use rtk_types::{HasOutcome, Outcome};
 /// Local reasons preserve distinctions absent from the shared outcome vocabulary.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("unproven in this build")]
-    Unproven,
     #[error("call-hidden-mode-nonconforming")]
     Nonconforming,
     #[error("call-participant-cap")]
@@ -29,6 +27,9 @@ pub enum Error {
     Transport,
     #[error("media counter exhausted")]
     CounterExhausted,
+    /// A component refused a command; its typed outcome passes through unchanged.
+    #[error("component refused: {0}")]
+    Peer(Outcome),
     #[error("call I/O failed: {0}")]
     Io(#[from] std::io::Error),
     #[error("call IPC failed: {0}")]
@@ -40,7 +41,7 @@ pub enum Error {
 impl HasOutcome for Error {
     fn outcome(&self) -> Outcome {
         match self {
-            Self::Unproven | Self::VideoUnavailable => Outcome::CapabilityAbsent,
+            Self::VideoUnavailable => Outcome::CapabilityAbsent,
             Self::Nonconforming | Self::PolicyDenied | Self::Conflict => Outcome::PolicyDenied,
             Self::ParticipantCap | Self::AudioQueueFull => Outcome::Overloaded,
             Self::Inactive => Outcome::TargetUnavailable,
@@ -48,6 +49,7 @@ impl HasOutcome for Error {
             Self::EpochStale => Outcome::EpochStale,
             Self::DecryptFailed => Outcome::DecryptFailed,
             Self::Transport | Self::CounterExhausted | Self::Io(_) => Outcome::Failed,
+            Self::Peer(outcome) => outcome.clone(),
             Self::Ipc(error) => error.outcome(),
             Self::Mls(error) => error.outcome(),
         }

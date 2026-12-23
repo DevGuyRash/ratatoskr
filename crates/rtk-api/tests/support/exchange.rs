@@ -135,6 +135,13 @@ pub fn exchange(
         Request::GrantIssue(args) => Box::pin(unary::<ops::GrantIssue>(client, args)),
         Request::GrantRevoke(args) => Box::pin(unary::<ops::GrantRevoke>(client, args)),
         Request::GrantList(args) => Box::pin(unary::<ops::GrantList>(client, args)),
+        Request::AuthorityGet(args) => Box::pin(unary::<ops::AuthorityGet>(client, args)),
+        Request::ConsentBrokerFilter(args) => {
+            Box::pin(unary::<ops::ConsentBrokerFilter>(client, args))
+        }
+        Request::CapabilityWithdraw(args) => {
+            Box::pin(unary::<ops::CapabilityWithdraw>(client, args))
+        }
         Request::ConsentList(args) => Box::pin(unary::<ops::ConsentList>(client, args)),
         Request::ConsentNarrow(args) => Box::pin(unary::<ops::ConsentNarrow>(client, args)),
         Request::ConsentLoosen(args) => Box::pin(unary::<ops::ConsentLoosen>(client, args)),
@@ -204,6 +211,9 @@ pub fn exchange(
         Request::CallEnd(args) => Box::pin(unary::<ops::CallEnd>(client, args)),
         Request::CallMute(args) => Box::pin(unary::<ops::CallMute>(client, args)),
         Request::CallRecord(args) => Box::pin(unary::<ops::CallRecord>(client, args)),
+        Request::CallMediaStatus(args) => Box::pin(unary::<ops::CallMediaStatus>(client, args)),
+        Request::CallAudioWrite(args) => Box::pin(unary::<ops::CallAudioWrite>(client, args)),
+        Request::CallAudioRead(args) => Box::pin(unary::<ops::CallAudioRead>(client, args)),
         Request::BlobWrite(args) => Box::pin(unary::<ops::BlobWrite>(client, args)),
         Request::BlobRead(args) => Box::pin(unary::<ops::BlobRead>(client, args)),
         Request::BlobRemove(args) => Box::pin(unary::<ops::BlobRemove>(client, args)),

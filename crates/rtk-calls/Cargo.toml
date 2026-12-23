@@ -37,11 +37,11 @@ opus-pure.workspace = true
 sframe.workspace = true
 str0m.workspace = true
 tokio.workspace = true
+tempfile.workspace = true
 
 [dev-dependencies]
 rtk-mls = { workspace = true, features = ["test-support"] }
 proptest.workspace = true
-tempfile.workspace = true
 
 [lints]
 workspace = true

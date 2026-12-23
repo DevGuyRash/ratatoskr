@@ -3,7 +3,7 @@ mod common;
 use common::{Member, WAIT, eventually, introduce, join};
 use rtk_policy::{Right, SpaceTemplate};
 use rtk_proto::{AndonControl, ControlPayload, Payload, PrincipalKind};
-use rtk_sdk::{Andon, AndonScope, BrokerClient, Compose, RoleMutation, SpaceKind};
+use rtk_sdk::{Andon, AndonScope, BrokerClient, Compose, RoleMutation, RoleWrite, SpaceKind};
 use rtk_types::{DurationMs, Generation, HasOutcome};
 use std::collections::BTreeSet;
 
@@ -203,16 +203,22 @@ async fn named_roles_are_durable_and_do_not_replace_the_editor_authority() {
         .endpoint
         .write_role(
             space,
-            "worker".into(),
-            Generation(0),
-            rights.clone(),
-            Vec::new(),
-            Some(
-                alice
-                    .endpoint
-                    .now()
-                    .saturating_add(DurationMs::from_hours(1)),
-            ),
+            RoleWrite {
+                role: "worker".into(),
+                expected: Generation(0),
+                rights: rights.clone(),
+                constraints: BTreeSet::new(),
+                holders: BTreeSet::new(),
+                parents: Vec::new(),
+                expires: Some(
+                    alice
+                        .endpoint
+                        .now()
+                        .saturating_add(DurationMs::from_hours(1)),
+                ),
+                reason: "named role".into(),
+                stop: BTreeSet::new(),
+            },
             RoleMutation::Create,
         )
         .await
@@ -256,11 +262,17 @@ async fn named_roles_are_durable_and_do_not_replace_the_editor_authority() {
         .endpoint
         .write_role(
             space,
-            "auditor".into(),
-            Generation(0),
-            BTreeSet::from([Right::new("inspect").unwrap()]),
-            vec!["worker".into()],
-            None,
+            RoleWrite {
+                role: "auditor".into(),
+                expected: Generation(0),
+                rights: BTreeSet::from([Right::new("inspect").unwrap()]),
+                constraints: BTreeSet::new(),
+                holders: BTreeSet::new(),
+                parents: vec!["worker".into()],
+                expires: None,
+                reason: "named role".into(),
+                stop: BTreeSet::new(),
+            },
             RoleMutation::Create,
         )
         .await
@@ -313,11 +325,17 @@ async fn a_role_write_does_not_block_a_later_member_join() {
         .endpoint
         .write_role(
             space,
-            "worker".into(),
-            Generation(0),
-            BTreeSet::from([Right::new("send").unwrap()]),
-            Vec::new(),
-            None,
+            RoleWrite {
+                role: "worker".into(),
+                expected: Generation(0),
+                rights: BTreeSet::from([Right::new("send").unwrap()]),
+                constraints: BTreeSet::new(),
+                holders: BTreeSet::new(),
+                parents: Vec::new(),
+                expires: None,
+                reason: "named role".into(),
+                stop: BTreeSet::new(),
+            },
             RoleMutation::Create,
         )
         .await
@@ -387,11 +405,17 @@ async fn a_late_member_applies_the_same_role_after_its_expiry() {
         .endpoint
         .write_role(
             space,
-            "short-lived".into(),
-            Generation(0),
-            [Right::new("send").unwrap()].into(),
-            vec![],
-            Some(clock.now().saturating_add(DurationMs::from_secs(1))),
+            RoleWrite {
+                role: "short-lived".into(),
+                expected: Generation(0),
+                rights: [Right::new("send").unwrap()].into(),
+                constraints: BTreeSet::new(),
+                holders: BTreeSet::new(),
+                parents: vec![],
+                expires: Some(clock.now().saturating_add(DurationMs::from_secs(1))),
+                reason: "named role".into(),
+                stop: BTreeSet::new(),
+            },
             RoleMutation::Create,
         )
         .await
@@ -443,11 +467,17 @@ async fn a_rejected_queued_role_never_becomes_a_phantom_document() {
         .endpoint
         .write_role(
             space,
-            "racer".into(),
-            Generation(0),
-            rights,
-            vec![],
-            None,
+            RoleWrite {
+                role: "racer".into(),
+                expected: Generation(0),
+                rights,
+                constraints: BTreeSet::new(),
+                holders: BTreeSet::new(),
+                parents: vec![],
+                expires: None,
+                reason: "named role".into(),
+                stop: BTreeSet::new(),
+            },
             RoleMutation::Create,
         )
         .await
@@ -456,11 +486,17 @@ async fn a_rejected_queued_role_never_becomes_a_phantom_document() {
         .endpoint
         .write_role(
             space,
-            "racer".into(),
-            Generation(0),
-            [Right::new("claim").unwrap()].into(),
-            vec![],
-            None,
+            RoleWrite {
+                role: "racer".into(),
+                expected: Generation(0),
+                rights: [Right::new("claim").unwrap()].into(),
+                constraints: BTreeSet::new(),
+                holders: BTreeSet::new(),
+                parents: vec![],
+                expires: None,
+                reason: "named role".into(),
+                stop: BTreeSet::new(),
+            },
             RoleMutation::Create,
         )
         .await
@@ -507,11 +543,17 @@ async fn a_rejected_queued_role_never_becomes_a_phantom_document() {
         .endpoint
         .write_role(
             space,
-            "racer".into(),
-            Generation(1),
-            [Right::new("claim").unwrap()].into(),
-            vec![],
-            None,
+            RoleWrite {
+                role: "racer".into(),
+                expected: Generation(1),
+                rights: [Right::new("claim").unwrap()].into(),
+                constraints: BTreeSet::new(),
+                holders: BTreeSet::new(),
+                parents: vec![],
+                expires: None,
+                reason: "named role".into(),
+                stop: BTreeSet::new(),
+            },
             RoleMutation::Edit,
         )
         .await

@@ -52,11 +52,11 @@ pub const TIERS: [(&str, &[&str]); 6] = [
             "rtk-broker",
             "rtk-authority",
             "rtk-custodian",
+            "rtk-calls",
             "rtk-sdk",
             "rtk-wasm",
             "rtk-bridges",
             "rtk-adapters",
-            "rtk-calls",
         ],
     ),
     (

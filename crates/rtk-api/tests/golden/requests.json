@@ -38,6 +38,12 @@
     },
     "offset": 0
   },
+  "authority.get": {
+    "operation": "call:start",
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "thread": null
+  },
   "blob.read": {
     "length": 1,
     "offset": 0,
@@ -300,7 +306,6 @@
     "delegable": false,
     "expiry": 0,
     "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "request": null,
     "rights": [],
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "thread": null
@@ -662,7 +667,10 @@
     "parents": [],
     "rights": [],
     "role": "",
-    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "holders": [],
+    "reason": "review rights",
+    "constraints": []
   },
   "role.edit": {
     "expires": null,
@@ -670,7 +678,10 @@
     "parents": [],
     "rights": [],
     "role": "",
-    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "holders": [],
+    "reason": "review rights",
+    "constraints": []
   },
   "role.get": {
     "role": "",
@@ -687,7 +698,10 @@
     "parents": [],
     "rights": [],
     "role": "",
-    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "holders": [],
+    "reason": "review rights",
+    "constraints": []
   },
   "run": {
     "command": [],
@@ -797,6 +811,7 @@
     "discoverability": "listed",
     "history_policy": "none",
     "kt_max_staleness": null,
+    "verified_within": null,
     "name": "",
     "policy": null,
     "profile": "standard",
@@ -812,6 +827,7 @@
       "discoverability": "listed",
       "history_policy": "none",
       "kt_max_staleness": null,
+      "verified_within": null,
       "name": "",
       "policy": null,
       "profile": "standard",
@@ -868,6 +884,7 @@
     "history_policy": null,
     "if_generation": 0,
     "kt_max_staleness": null,
+    "verified_within": null,
     "policy": null,
     "profile": null,
     "required_capabilities": null,
@@ -913,6 +930,7 @@
       "discoverability": "listed",
       "history_policy": "none",
       "kt_max_staleness": null,
+      "verified_within": null,
       "name": "",
       "policy": null,
       "profile": "standard",

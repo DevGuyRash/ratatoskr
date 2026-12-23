@@ -282,13 +282,17 @@ pub(crate) fn required(record: &SpaceRecord, descriptor: &rtk_policy::OperationD
 
 /// The approvers a request's approval is counted against: the space members holding
 /// `approval:sign`, never the requester itself.
-fn named_approvers(record: &SpaceRecord, requester: PrincipalId) -> BTreeSet<PrincipalId> {
+fn named_approvers(
+    record: &SpaceRecord,
+    requester: PrincipalId,
+    now: Timestamp,
+) -> BTreeSet<PrincipalId> {
     record
         .policy
         .rights
         .keys()
         .filter(|principal| **principal != requester)
-        .filter(|principal| record.policy.holds(**principal, "approval:sign"))
+        .filter(|principal| record.policy.holds_at(**principal, "approval:sign", now))
         .copied()
         .collect()
 }
@@ -365,7 +369,7 @@ fn evaluate(
         schema: &descriptor.args_schema_id,
         scope: ceremony::operation_scope(op, args, held.message())?,
         request,
-        named: named_approvers(record, held.requester),
+        named: named_approvers(record, held.requester, ctx.now),
         threshold: record.policy.approval_threshold.max(1),
         human_required: descriptor.ceremony_required,
         at: ctx.now,

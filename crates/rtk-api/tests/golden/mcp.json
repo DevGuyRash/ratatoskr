@@ -1941,7 +1941,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.up/3:request",
+      "$id": "urn:ratatoskr:cli.json.up/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Bootstrap a local identity and solo space. Recovery material is delivered on a separated channel.",
@@ -2433,6 +2433,17 @@
             "template": {
               "$ref": "#/$defs/CapabilityId"
             },
+            "verified_within": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/VerifiedWithinPolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
             "witnesses": {
               "anyOf": [
                 {
@@ -2630,13 +2641,41 @@
           ],
           "type": "object"
         },
+        "VerifiedWithinPolicy": {
+          "description": "How recently a member must have verified the space with another member before it sends content\nthere (PRD §7.7).",
+          "oneOf": [
+            {
+              "const": "by-label",
+              "description": "Within `kt_max_staleness` in a host-confidential space, and no requirement elsewhere.",
+              "type": "string"
+            },
+            {
+              "const": "off",
+              "description": "No requirement.",
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Within this many milliseconds.",
+              "properties": {
+                "within": {
+                  "$ref": "#/$defs/DurationMs"
+                }
+              },
+              "required": [
+                "within"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "WitnessKeyId": {
           "description": "A witness signing-key reference in the authenticated witness registry (§7.6).\nThis is not a controller-key digest and is resolved only against that registry.",
           "pattern": "^[0-9a-f]{64}$",
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.create/4:request",
+      "$id": "urn:ratatoskr:cli.json.space.create/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Create a space from a capability-identified template; policy is evaluated by the daemon.",
@@ -2705,6 +2744,17 @@
         "template": {
           "$ref": "#/$defs/CapabilityId"
         },
+        "verified_within": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VerifiedWithinPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "witnesses": {
           "anyOf": [
             {
@@ -2771,7 +2821,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.list/3:request",
+      "$id": "urn:ratatoskr:cli.json.space.list/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -2830,7 +2880,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.get/3:request",
+      "$id": "urn:ratatoskr:cli.json.space.get/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -3070,6 +3120,17 @@
             "space": {
               "$ref": "#/$defs/SpaceId"
             },
+            "verified_within": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/VerifiedWithinPolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
             "witnesses": {
               "anyOf": [
                 {
@@ -3264,13 +3325,41 @@
           ],
           "type": "object"
         },
+        "VerifiedWithinPolicy": {
+          "description": "How recently a member must have verified the space with another member before it sends content\nthere (PRD §7.7).",
+          "oneOf": [
+            {
+              "const": "by-label",
+              "description": "Within `kt_max_staleness` in a host-confidential space, and no requirement elsewhere.",
+              "type": "string"
+            },
+            {
+              "const": "off",
+              "description": "No requirement.",
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Within this many milliseconds.",
+              "properties": {
+                "within": {
+                  "$ref": "#/$defs/DurationMs"
+                }
+              },
+              "required": [
+                "within"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "WitnessKeyId": {
           "description": "A witness signing-key reference in the authenticated witness registry (§7.6).\nThis is not a controller-key digest and is resolved only against that registry.",
           "pattern": "^[0-9a-f]{64}$",
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.update/4:request",
+      "$id": "urn:ratatoskr:cli.json.space.update/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Sequenced policy change; locked memberships cannot be unlocked here.",
@@ -3368,6 +3457,17 @@
         },
         "space": {
           "$ref": "#/$defs/SpaceId"
+        },
+        "verified_within": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VerifiedWithinPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "witnesses": {
           "anyOf": [
@@ -3767,6 +3867,17 @@
             "template": {
               "$ref": "#/$defs/CapabilityId"
             },
+            "verified_within": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/VerifiedWithinPolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
             "witnesses": {
               "anyOf": [
                 {
@@ -3968,13 +4079,41 @@
           ],
           "type": "object"
         },
+        "VerifiedWithinPolicy": {
+          "description": "How recently a member must have verified the space with another member before it sends content\nthere (PRD §7.7).",
+          "oneOf": [
+            {
+              "const": "by-label",
+              "description": "Within `kt_max_staleness` in a host-confidential space, and no requirement elsewhere.",
+              "type": "string"
+            },
+            {
+              "const": "off",
+              "description": "No requirement.",
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Within this many milliseconds.",
+              "properties": {
+                "within": {
+                  "$ref": "#/$defs/DurationMs"
+                }
+              },
+              "required": [
+                "within"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "WitnessKeyId": {
           "description": "A witness signing-key reference in the authenticated witness registry (§7.6).\nThis is not a controller-key digest and is resolved only against that registry.",
           "pattern": "^[0-9a-f]{64}$",
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.fork/5:request",
+      "$id": "urn:ratatoskr:cli.json.space.fork/7:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Create a derived space and re-encrypt selected source messages.",
@@ -4583,6 +4722,17 @@
             "template": {
               "$ref": "#/$defs/CapabilityId"
             },
+            "verified_within": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/VerifiedWithinPolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
             "witnesses": {
               "anyOf": [
                 {
@@ -4793,13 +4943,41 @@
           ],
           "type": "object"
         },
+        "VerifiedWithinPolicy": {
+          "description": "How recently a member must have verified the space with another member before it sends content\nthere (PRD §7.7).",
+          "oneOf": [
+            {
+              "const": "by-label",
+              "description": "Within `kt_max_staleness` in a host-confidential space, and no requirement elsewhere.",
+              "type": "string"
+            },
+            {
+              "const": "off",
+              "description": "No requirement.",
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Within this many milliseconds.",
+              "properties": {
+                "within": {
+                  "$ref": "#/$defs/DurationMs"
+                }
+              },
+              "required": [
+                "within"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "WitnessKeyId": {
           "description": "A witness signing-key reference in the authenticated witness registry (§7.6).\nThis is not a controller-key digest and is resolved only against that registry.",
           "pattern": "^[0-9a-f]{64}$",
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.template.apply/4:request",
+      "$id": "urn:ratatoskr:cli.json.template.apply/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Instantiate a template using the same create DTO as direct creation.",
@@ -4903,7 +5081,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.dm/4:request",
+      "$id": "urn:ratatoskr:cli.json.dm/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "anyOf": [
         {
@@ -7838,6 +8016,7 @@
                 "durably-queued",
                 "policy-denied",
                 "policy-input-stale",
+                "verification-stale",
                 "budget-denied",
                 "budget-unboundable",
                 "declined-by-recipient-policy",
@@ -9171,6 +9350,7 @@
                 "durably-queued",
                 "policy-denied",
                 "policy-input-stale",
+                "verification-stale",
                 "budget-denied",
                 "budget-unboundable",
                 "declined-by-recipient-policy",
@@ -12714,6 +12894,17 @@
             "template": {
               "$ref": "#/$defs/CapabilityId"
             },
+            "verified_within": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/VerifiedWithinPolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
             "witnesses": {
               "anyOf": [
                 {
@@ -13027,6 +13218,34 @@
           ],
           "type": "object"
         },
+        "VerifiedWithinPolicy": {
+          "description": "How recently a member must have verified the space with another member before it sends content\nthere (PRD §7.7).",
+          "oneOf": [
+            {
+              "const": "by-label",
+              "description": "Within `kt_max_staleness` in a host-confidential space, and no requirement elsewhere.",
+              "type": "string"
+            },
+            {
+              "const": "off",
+              "description": "No requirement.",
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Within this many milliseconds.",
+              "properties": {
+                "within": {
+                  "$ref": "#/$defs/DurationMs"
+                }
+              },
+              "required": [
+                "within"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "WakeLevel": {
           "enum": [
             "none",
@@ -13338,7 +13557,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.role.list/2:request",
+      "$id": "urn:ratatoskr:cli.json.role.list/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -13377,7 +13596,7 @@
   },
   {
     "name": "role_get",
-    "description": "Read a role and version.",
+    "description": "Read a role, its version and holders.",
     "inputSchema": {
       "$defs": {
         "RoleRequest": {
@@ -13402,7 +13621,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.role.get/2:request",
+      "$id": "urn:ratatoskr:cli.json.role.get/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read one role document.",
@@ -13426,14 +13645,187 @@
   },
   {
     "name": "role_create",
-    "description": "Create a sequenced role document.",
+    "description": "Create a sequenced role document naming its rights, holders and reason.",
     "inputSchema": {
       "$defs": {
+        "Constraint": {
+          "oneOf": [
+            {
+              "enum": [
+                "NoExternalEffects"
+              ],
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "Space": {
+                  "$ref": "#/$defs/SpaceId"
+                }
+              },
+              "required": [
+                "Space"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "Thread": {
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "prefixItems": [
+                    {
+                      "$ref": "#/$defs/SpaceId"
+                    },
+                    {
+                      "$ref": "#/$defs/ThreadId"
+                    }
+                  ],
+                  "type": "array"
+                }
+              },
+              "required": [
+                "Thread"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "Operation": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "Operation"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "Target": {
+                  "$ref": "#/$defs/PrincipalId"
+                }
+              },
+              "required": [
+                "Target"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "WakeCeiling": {
+                  "$ref": "#/$defs/WakeLevel"
+                }
+              },
+              "required": [
+                "WakeCeiling"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "RateLimit": {
+                  "properties": {
+                    "maximum": {
+                      "format": "uint64",
+                      "maximum": 18446744073709551615,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "window": {
+                      "$ref": "#/$defs/DurationMs"
+                    }
+                  },
+                  "required": [
+                    "maximum",
+                    "window"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "RateLimit"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "MinimumEnforcement": {
+                  "$ref": "#/$defs/EnforcementClass"
+                }
+              },
+              "required": [
+                "MinimumEnforcement"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "MinimumControllerSeparation": {
+                  "$ref": "#/$defs/ControllerSeparation"
+                }
+              },
+              "required": [
+                "MinimumControllerSeparation"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "Named": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "Named"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "ControllerSeparation": {
+          "enum": [
+            "CC-1",
+            "CC-2",
+            "CC-3"
+          ],
+          "type": "string"
+        },
+        "DurationMs": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "EnforcementClass": {
+          "enum": [
+            "X0",
+            "X1",
+            "X2"
+          ],
+          "type": "string"
+        },
         "Generation": {
           "format": "uint64",
           "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "RequestId": {
+          "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
         },
         "Right": {
           "maxLength": 128,
@@ -13443,8 +13835,15 @@
         },
         "RoleWriteRequest": {
           "additionalProperties": false,
-          "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.",
+          "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.\nThe write names the role's complete next state: its rights, the restrictions its holders act\nunder, the members that hold it, and the mandatory reason recorded with the editor and the\ndiff (§12.2). A replacement-authority\nwrite may name in-flight requests to stop at their next safe point; every other in-flight\nrequest continues under its original limits.",
           "properties": {
+            "constraints": {
+              "description": "Restrictions on everything a holder does in the space. Leaving one out of an edit removes\nit.",
+              "items": {
+                "$ref": "#/$defs/Constraint"
+              },
+              "type": "array"
+            },
             "expires": {
               "anyOf": [
                 {
@@ -13455,6 +13854,12 @@
                 }
               ]
             },
+            "holders": {
+              "items": {
+                "$ref": "#/$defs/PrincipalId"
+              },
+              "type": "array"
+            },
             "if_generation": {
               "$ref": "#/$defs/Generation"
             },
@@ -13463,6 +13868,9 @@
                 "type": "string"
               },
               "type": "array"
+            },
+            "reason": {
+              "type": "string"
             },
             "rights": {
               "items": {
@@ -13475,6 +13883,13 @@
             },
             "space": {
               "$ref": "#/$defs/SpaceId"
+            },
+            "stop": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/RequestId"
+              },
+              "type": "array"
             }
           },
           "required": [
@@ -13482,7 +13897,10 @@
             "role",
             "if_generation",
             "rights",
-            "parents"
+            "constraints",
+            "holders",
+            "parents",
+            "reason"
           ],
           "type": "object"
         },
@@ -13490,18 +13908,38 @@
           "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         },
+        "ThreadId": {
+          "pattern": "^thread:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
         "Timestamp": {
           "format": "uint64",
           "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
+        },
+        "WakeLevel": {
+          "enum": [
+            "none",
+            "normal",
+            "urgent",
+            "interrupt"
+          ],
+          "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.role.create/3:request",
+      "$id": "urn:ratatoskr:cli.json.role.create/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.",
+      "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.\nThe write names the role's complete next state: its rights, the restrictions its holders act\nunder, the members that hold it, and the mandatory reason recorded with the editor and the\ndiff (§12.2). A replacement-authority\nwrite may name in-flight requests to stop at their next safe point; every other in-flight\nrequest continues under its original limits.",
       "properties": {
+        "constraints": {
+          "description": "Restrictions on everything a holder does in the space. Leaving one out of an edit removes\nit.",
+          "items": {
+            "$ref": "#/$defs/Constraint"
+          },
+          "type": "array"
+        },
         "expires": {
           "anyOf": [
             {
@@ -13512,6 +13950,12 @@
             }
           ]
         },
+        "holders": {
+          "items": {
+            "$ref": "#/$defs/PrincipalId"
+          },
+          "type": "array"
+        },
         "if_generation": {
           "$ref": "#/$defs/Generation"
         },
@@ -13520,6 +13964,9 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "reason": {
+          "type": "string"
         },
         "rights": {
           "items": {
@@ -13532,6 +13979,13 @@
         },
         "space": {
           "$ref": "#/$defs/SpaceId"
+        },
+        "stop": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/RequestId"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -13539,7 +13993,10 @@
         "role",
         "if_generation",
         "rights",
-        "parents"
+        "constraints",
+        "holders",
+        "parents",
+        "reason"
       ],
       "type": "object"
     },
@@ -13549,14 +14006,187 @@
   },
   {
     "name": "role_edit",
-    "description": "Replace a role at the expected generation.",
+    "description": "Replace a role at the expected generation; a tightening reaches outstanding grants at their next boundary.",
     "inputSchema": {
       "$defs": {
+        "Constraint": {
+          "oneOf": [
+            {
+              "enum": [
+                "NoExternalEffects"
+              ],
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "Space": {
+                  "$ref": "#/$defs/SpaceId"
+                }
+              },
+              "required": [
+                "Space"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "Thread": {
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "prefixItems": [
+                    {
+                      "$ref": "#/$defs/SpaceId"
+                    },
+                    {
+                      "$ref": "#/$defs/ThreadId"
+                    }
+                  ],
+                  "type": "array"
+                }
+              },
+              "required": [
+                "Thread"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "Operation": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "Operation"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "Target": {
+                  "$ref": "#/$defs/PrincipalId"
+                }
+              },
+              "required": [
+                "Target"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "WakeCeiling": {
+                  "$ref": "#/$defs/WakeLevel"
+                }
+              },
+              "required": [
+                "WakeCeiling"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "RateLimit": {
+                  "properties": {
+                    "maximum": {
+                      "format": "uint64",
+                      "maximum": 18446744073709551615,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "window": {
+                      "$ref": "#/$defs/DurationMs"
+                    }
+                  },
+                  "required": [
+                    "maximum",
+                    "window"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "RateLimit"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "MinimumEnforcement": {
+                  "$ref": "#/$defs/EnforcementClass"
+                }
+              },
+              "required": [
+                "MinimumEnforcement"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "MinimumControllerSeparation": {
+                  "$ref": "#/$defs/ControllerSeparation"
+                }
+              },
+              "required": [
+                "MinimumControllerSeparation"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "Named": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "Named"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "ControllerSeparation": {
+          "enum": [
+            "CC-1",
+            "CC-2",
+            "CC-3"
+          ],
+          "type": "string"
+        },
+        "DurationMs": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "EnforcementClass": {
+          "enum": [
+            "X0",
+            "X1",
+            "X2"
+          ],
+          "type": "string"
+        },
         "Generation": {
           "format": "uint64",
           "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "RequestId": {
+          "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
         },
         "Right": {
           "maxLength": 128,
@@ -13566,8 +14196,15 @@
         },
         "RoleWriteRequest": {
           "additionalProperties": false,
-          "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.",
+          "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.\nThe write names the role's complete next state: its rights, the restrictions its holders act\nunder, the members that hold it, and the mandatory reason recorded with the editor and the\ndiff (§12.2). A replacement-authority\nwrite may name in-flight requests to stop at their next safe point; every other in-flight\nrequest continues under its original limits.",
           "properties": {
+            "constraints": {
+              "description": "Restrictions on everything a holder does in the space. Leaving one out of an edit removes\nit.",
+              "items": {
+                "$ref": "#/$defs/Constraint"
+              },
+              "type": "array"
+            },
             "expires": {
               "anyOf": [
                 {
@@ -13578,6 +14215,12 @@
                 }
               ]
             },
+            "holders": {
+              "items": {
+                "$ref": "#/$defs/PrincipalId"
+              },
+              "type": "array"
+            },
             "if_generation": {
               "$ref": "#/$defs/Generation"
             },
@@ -13586,6 +14229,9 @@
                 "type": "string"
               },
               "type": "array"
+            },
+            "reason": {
+              "type": "string"
             },
             "rights": {
               "items": {
@@ -13598,6 +14244,13 @@
             },
             "space": {
               "$ref": "#/$defs/SpaceId"
+            },
+            "stop": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/RequestId"
+              },
+              "type": "array"
             }
           },
           "required": [
@@ -13605,7 +14258,10 @@
             "role",
             "if_generation",
             "rights",
-            "parents"
+            "constraints",
+            "holders",
+            "parents",
+            "reason"
           ],
           "type": "object"
         },
@@ -13613,18 +14269,38 @@
           "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         },
+        "ThreadId": {
+          "pattern": "^thread:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
         "Timestamp": {
           "format": "uint64",
           "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
+        },
+        "WakeLevel": {
+          "enum": [
+            "none",
+            "normal",
+            "urgent",
+            "interrupt"
+          ],
+          "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.role.edit/3:request",
+      "$id": "urn:ratatoskr:cli.json.role.edit/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.",
+      "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.\nThe write names the role's complete next state: its rights, the restrictions its holders act\nunder, the members that hold it, and the mandatory reason recorded with the editor and the\ndiff (§12.2). A replacement-authority\nwrite may name in-flight requests to stop at their next safe point; every other in-flight\nrequest continues under its original limits.",
       "properties": {
+        "constraints": {
+          "description": "Restrictions on everything a holder does in the space. Leaving one out of an edit removes\nit.",
+          "items": {
+            "$ref": "#/$defs/Constraint"
+          },
+          "type": "array"
+        },
         "expires": {
           "anyOf": [
             {
@@ -13635,6 +14311,12 @@
             }
           ]
         },
+        "holders": {
+          "items": {
+            "$ref": "#/$defs/PrincipalId"
+          },
+          "type": "array"
+        },
         "if_generation": {
           "$ref": "#/$defs/Generation"
         },
@@ -13643,6 +14325,9 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "reason": {
+          "type": "string"
         },
         "rights": {
           "items": {
@@ -13655,6 +14340,13 @@
         },
         "space": {
           "$ref": "#/$defs/SpaceId"
+        },
+        "stop": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/RequestId"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -13662,7 +14354,10 @@
         "role",
         "if_generation",
         "rights",
-        "parents"
+        "constraints",
+        "holders",
+        "parents",
+        "reason"
       ],
       "type": "object"
     },
@@ -13672,14 +14367,187 @@
   },
   {
     "name": "role_replace_authority",
-    "description": "Replace effective authority under governance checks.",
+    "description": "Issue replacement authority under a new authority generation; in-flight requests continue unless named to stop.",
     "inputSchema": {
       "$defs": {
+        "Constraint": {
+          "oneOf": [
+            {
+              "enum": [
+                "NoExternalEffects"
+              ],
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "Space": {
+                  "$ref": "#/$defs/SpaceId"
+                }
+              },
+              "required": [
+                "Space"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "Thread": {
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "prefixItems": [
+                    {
+                      "$ref": "#/$defs/SpaceId"
+                    },
+                    {
+                      "$ref": "#/$defs/ThreadId"
+                    }
+                  ],
+                  "type": "array"
+                }
+              },
+              "required": [
+                "Thread"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "Operation": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "Operation"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "Target": {
+                  "$ref": "#/$defs/PrincipalId"
+                }
+              },
+              "required": [
+                "Target"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "WakeCeiling": {
+                  "$ref": "#/$defs/WakeLevel"
+                }
+              },
+              "required": [
+                "WakeCeiling"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "RateLimit": {
+                  "properties": {
+                    "maximum": {
+                      "format": "uint64",
+                      "maximum": 18446744073709551615,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "window": {
+                      "$ref": "#/$defs/DurationMs"
+                    }
+                  },
+                  "required": [
+                    "maximum",
+                    "window"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "RateLimit"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "MinimumEnforcement": {
+                  "$ref": "#/$defs/EnforcementClass"
+                }
+              },
+              "required": [
+                "MinimumEnforcement"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "MinimumControllerSeparation": {
+                  "$ref": "#/$defs/ControllerSeparation"
+                }
+              },
+              "required": [
+                "MinimumControllerSeparation"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "Named": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "Named"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "ControllerSeparation": {
+          "enum": [
+            "CC-1",
+            "CC-2",
+            "CC-3"
+          ],
+          "type": "string"
+        },
+        "DurationMs": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "EnforcementClass": {
+          "enum": [
+            "X0",
+            "X1",
+            "X2"
+          ],
+          "type": "string"
+        },
         "Generation": {
           "format": "uint64",
           "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "RequestId": {
+          "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
         },
         "Right": {
           "maxLength": 128,
@@ -13689,8 +14557,15 @@
         },
         "RoleWriteRequest": {
           "additionalProperties": false,
-          "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.",
+          "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.\nThe write names the role's complete next state: its rights, the restrictions its holders act\nunder, the members that hold it, and the mandatory reason recorded with the editor and the\ndiff (§12.2). A replacement-authority\nwrite may name in-flight requests to stop at their next safe point; every other in-flight\nrequest continues under its original limits.",
           "properties": {
+            "constraints": {
+              "description": "Restrictions on everything a holder does in the space. Leaving one out of an edit removes\nit.",
+              "items": {
+                "$ref": "#/$defs/Constraint"
+              },
+              "type": "array"
+            },
             "expires": {
               "anyOf": [
                 {
@@ -13701,6 +14576,12 @@
                 }
               ]
             },
+            "holders": {
+              "items": {
+                "$ref": "#/$defs/PrincipalId"
+              },
+              "type": "array"
+            },
             "if_generation": {
               "$ref": "#/$defs/Generation"
             },
@@ -13709,6 +14590,9 @@
                 "type": "string"
               },
               "type": "array"
+            },
+            "reason": {
+              "type": "string"
             },
             "rights": {
               "items": {
@@ -13721,6 +14605,13 @@
             },
             "space": {
               "$ref": "#/$defs/SpaceId"
+            },
+            "stop": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/RequestId"
+              },
+              "type": "array"
             }
           },
           "required": [
@@ -13728,7 +14619,10 @@
             "role",
             "if_generation",
             "rights",
-            "parents"
+            "constraints",
+            "holders",
+            "parents",
+            "reason"
           ],
           "type": "object"
         },
@@ -13736,18 +14630,38 @@
           "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         },
+        "ThreadId": {
+          "pattern": "^thread:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
         "Timestamp": {
           "format": "uint64",
           "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
+        },
+        "WakeLevel": {
+          "enum": [
+            "none",
+            "normal",
+            "urgent",
+            "interrupt"
+          ],
+          "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.role.replace-authority/3:request",
+      "$id": "urn:ratatoskr:cli.json.role.replace-authority/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.",
+      "description": "Role changes are sequenced against a generation; right strings are validated by rtk-policy.\nThe write names the role's complete next state: its rights, the restrictions its holders act\nunder, the members that hold it, and the mandatory reason recorded with the editor and the\ndiff (§12.2). A replacement-authority\nwrite may name in-flight requests to stop at their next safe point; every other in-flight\nrequest continues under its original limits.",
       "properties": {
+        "constraints": {
+          "description": "Restrictions on everything a holder does in the space. Leaving one out of an edit removes\nit.",
+          "items": {
+            "$ref": "#/$defs/Constraint"
+          },
+          "type": "array"
+        },
         "expires": {
           "anyOf": [
             {
@@ -13758,6 +14672,12 @@
             }
           ]
         },
+        "holders": {
+          "items": {
+            "$ref": "#/$defs/PrincipalId"
+          },
+          "type": "array"
+        },
         "if_generation": {
           "$ref": "#/$defs/Generation"
         },
@@ -13766,6 +14686,9 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "reason": {
+          "type": "string"
         },
         "rights": {
           "items": {
@@ -13778,6 +14701,13 @@
         },
         "space": {
           "$ref": "#/$defs/SpaceId"
+        },
+        "stop": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/RequestId"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -13785,7 +14715,10 @@
         "role",
         "if_generation",
         "rights",
-        "parents"
+        "constraints",
+        "holders",
+        "parents",
+        "reason"
       ],
       "type": "object"
     },
@@ -13810,16 +14743,6 @@
             },
             "principal": {
               "$ref": "#/$defs/PrincipalId"
-            },
-            "request": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/RequestId"
-                },
-                {
-                  "type": "null"
-                }
-              ]
             },
             "rights": {
               "items": {
@@ -13854,10 +14777,6 @@
           "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         },
-        "RequestId": {
-          "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
-          "type": "string"
-        },
         "Right": {
           "maxLength": 128,
           "minLength": 1,
@@ -13879,7 +14798,7 @@
           "type": "integer"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.grant.issue/2:request",
+      "$id": "urn:ratatoskr:cli.json.grant.issue/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Issue a scoped grant; returned tokens use the credential channel and never JSON.",
@@ -13892,16 +14811,6 @@
         },
         "principal": {
           "$ref": "#/$defs/PrincipalId"
-        },
-        "request": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/RequestId"
-            },
-            {
-              "type": "null"
-            }
-          ]
         },
         "rights": {
           "items": {
@@ -14071,6 +14980,145 @@
     },
     "annotations": {
       "readOnlyHint": true
+    }
+  },
+  {
+    "name": "authority_get",
+    "description": "Read a member's effective authority, the role versions and authority generation governing it, and the decision for a named operation.",
+    "inputSchema": {
+      "$defs": {
+        "AuthorityRequest": {
+          "additionalProperties": false,
+          "description": "Read a member's effective authority in a space now, optionally with the decision for one\nregistry operation, in the space or in one thread of it (§12.1, §12.3).",
+          "properties": {
+            "operation": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "principal": {
+              "$ref": "#/$defs/PrincipalId"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            },
+            "thread": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ThreadId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            }
+          },
+          "required": [
+            "space",
+            "principal"
+          ],
+          "type": "object"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "ThreadId": {
+          "pattern": "^thread:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.authority.get/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Read a member's effective authority in a space now, optionally with the decision for one\nregistry operation, in the space or in one thread of it (§12.1, §12.3).",
+      "properties": {
+        "operation": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "principal": {
+          "$ref": "#/$defs/PrincipalId"
+        },
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        },
+        "thread": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThreadId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "space",
+        "principal"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "capability_withdraw",
+    "description": "Apply a release signer's signed withdrawal of a broken mechanism; the endpoint refuses the mechanism from then on and passes the withdrawal to its spaces.",
+    "inputSchema": {
+      "$defs": {
+        "CapabilityWithdrawRequest": {
+          "additionalProperties": false,
+          "description": "Apply a release signer's signed withdrawal of a broken mechanism (§23.4).",
+          "properties": {
+            "statement": {
+              "$ref": "#/$defs/Rce",
+              "description": "Canonical RCE artifact: Signed<CapabilityWithdrawal>. The release signer's signature is verified by the executor."
+            }
+          },
+          "required": [
+            "statement"
+          ],
+          "type": "object"
+        },
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.capability.withdraw/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Apply a release signer's signed withdrawal of a broken mechanism (§23.4).",
+      "properties": {
+        "statement": {
+          "$ref": "#/$defs/Rce",
+          "description": "Canonical RCE artifact: Signed<CapabilityWithdrawal>. The release signer's signature is verified by the executor."
+        }
+      },
+      "required": [
+        "statement"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
     }
   },
   {
@@ -14561,6 +15609,101 @@
       "required": [
         "base_version",
         "changes"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "consent_broker_filter",
+    "description": "Opt chosen manifest rules into the broker-enforced subset, each disclosed to host; an empty selection removes it.",
+    "inputSchema": {
+      "$defs": {
+        "BrokerConsentRate": {
+          "additionalProperties": false,
+          "description": "A rate limit the broker counts for the opted-in actions.",
+          "properties": {
+            "maximum": {
+              "format": "uint64",
+              "maximum": 18446744073709551615,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "window": {
+              "$ref": "#/$defs/DurationMs"
+            }
+          },
+          "required": [
+            "maximum",
+            "window"
+          ],
+          "type": "object"
+        },
+        "BrokerConsentRequest": {
+          "additionalProperties": false,
+          "description": "Opt chosen rules of the caller's consent manifest into the broker-enforced subset (§12.9),\nreplacing any earlier selection; an empty selection removes it. Rules are named by their\nposition in the current manifest.",
+          "properties": {
+            "rate_limit": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BrokerConsentRate"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "rules": {
+              "items": {
+                "format": "uint32",
+                "maximum": 4294967295,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "rules"
+          ],
+          "type": "object"
+        },
+        "DurationMs": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.consent.broker-filter/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Opt chosen rules of the caller's consent manifest into the broker-enforced subset (§12.9),\nreplacing any earlier selection; an empty selection removes it. Rules are named by their\nposition in the current manifest.",
+      "properties": {
+        "rate_limit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BrokerConsentRate"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rules": {
+          "items": {
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "rules"
       ],
       "type": "object"
     },
@@ -22064,7 +23207,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.start/4:request",
+      "$id": "urn:ratatoskr:cli.json.call.start/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Start a call in a space; production availability is governed by call.sframe.",
@@ -22142,7 +23285,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.join/4:request",
+      "$id": "urn:ratatoskr:cli.json.call.join/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
@@ -22212,7 +23355,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.leave/4:request",
+      "$id": "urn:ratatoskr:cli.json.call.leave/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
@@ -22282,7 +23425,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.end/4:request",
+      "$id": "urn:ratatoskr:cli.json.call.end/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
@@ -22364,7 +23507,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.mute/4:request",
+      "$id": "urn:ratatoskr:cli.json.call.mute/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Authorized participant moderation; no caller-provided authority proof booleans.",
@@ -22468,7 +23611,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.record/2:request",
+      "$id": "urn:ratatoskr:cli.json.call.record/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Propose recording/transcription as declared plaintext reception.",
@@ -22497,6 +23640,240 @@
         "announcement",
         "recorder",
         "transcribe"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "call_media_status",
+    "description": "Read call membership, this endpoint's media connection, the recorders and the participant cap; media assurance is unproven until reviewed.",
+    "inputSchema": {
+      "$defs": {
+        "CallRequest": {
+          "additionalProperties": false,
+          "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
+          "properties": {
+            "announcement": {
+              "$ref": "#/$defs/MessageRef"
+            }
+          },
+          "required": [
+            "announcement"
+          ],
+          "type": "object"
+        },
+        "HeaderDigest": {
+          "pattern": "^header:[a-z2-7]{51}[aq]$",
+          "type": "string"
+        },
+        "MessageRef": {
+          "properties": {
+            "header_digest": {
+              "$ref": "#/$defs/HeaderDigest"
+            },
+            "seq": {
+              "$ref": "#/$defs/Seq"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "seq",
+            "header_digest"
+          ],
+          "type": "object"
+        },
+        "Seq": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.call.media_status/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
+      "properties": {
+        "announcement": {
+          "$ref": "#/$defs/MessageRef"
+        }
+      },
+      "required": [
+        "announcement"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "call_audio_write",
+    "description": "Queue one 20 ms PCM16 capture frame for this endpoint's media process; a full queue is overloaded.",
+    "inputSchema": {
+      "$defs": {
+        "CallAudioInput": {
+          "additionalProperties": false,
+          "description": "One 20 ms mono PCM16 capture frame at 48 kHz for this endpoint's media process.",
+          "properties": {
+            "announcement": {
+              "$ref": "#/$defs/MessageRef"
+            },
+            "samples": {
+              "items": {
+                "format": "int16",
+                "maximum": 32767,
+                "minimum": -32768,
+                "type": "integer"
+              },
+              "maxItems": 960,
+              "minItems": 960,
+              "type": "array"
+            }
+          },
+          "required": [
+            "announcement",
+            "samples"
+          ],
+          "type": "object"
+        },
+        "HeaderDigest": {
+          "pattern": "^header:[a-z2-7]{51}[aq]$",
+          "type": "string"
+        },
+        "MessageRef": {
+          "properties": {
+            "header_digest": {
+              "$ref": "#/$defs/HeaderDigest"
+            },
+            "seq": {
+              "$ref": "#/$defs/Seq"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "seq",
+            "header_digest"
+          ],
+          "type": "object"
+        },
+        "Seq": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.call.audio_write/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "One 20 ms mono PCM16 capture frame at 48 kHz for this endpoint's media process.",
+      "properties": {
+        "announcement": {
+          "$ref": "#/$defs/MessageRef"
+        },
+        "samples": {
+          "items": {
+            "format": "int16",
+            "maximum": 32767,
+            "minimum": -32768,
+            "type": "integer"
+          },
+          "maxItems": 960,
+          "minItems": 960,
+          "type": "array"
+        }
+      },
+      "required": [
+        "announcement",
+        "samples"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "call_audio_read",
+    "description": "Drain the bounded playback queue of decoded frames from the other participants.",
+    "inputSchema": {
+      "$defs": {
+        "CallRequest": {
+          "additionalProperties": false,
+          "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
+          "properties": {
+            "announcement": {
+              "$ref": "#/$defs/MessageRef"
+            }
+          },
+          "required": [
+            "announcement"
+          ],
+          "type": "object"
+        },
+        "HeaderDigest": {
+          "pattern": "^header:[a-z2-7]{51}[aq]$",
+          "type": "string"
+        },
+        "MessageRef": {
+          "properties": {
+            "header_digest": {
+              "$ref": "#/$defs/HeaderDigest"
+            },
+            "seq": {
+              "$ref": "#/$defs/Seq"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "seq",
+            "header_digest"
+          ],
+          "type": "object"
+        },
+        "Seq": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.call.audio_read/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
+      "properties": {
+        "announcement": {
+          "$ref": "#/$defs/MessageRef"
+        }
+      },
+      "required": [
+        "announcement"
       ],
       "type": "object"
     },

@@ -52,7 +52,7 @@ mod common;
 #[cfg(feature = "test-support")]
 fn signaling_context_is_bound_to_the_authenticated_call_epoch_and_forwarder() {
     use rtk_calls::{
-        BuildGate, Error,
+        Error,
         machine::SpeakingMode,
         media::{Endpoint, Forwarder},
     };
@@ -60,16 +60,8 @@ fn signaling_context_is_bound_to_the_authenticated_call_epoch_and_forwarder() {
     let now = std::time::Instant::now();
     let local = "127.0.0.1:43001".parse().unwrap();
     let remote = "127.0.0.1:43000".parse().unwrap();
-    let (mut endpoint, sdp, _) = Endpoint::new(
-        BuildGate::for_test(),
-        f.keys(0),
-        3,
-        SpeakingMode::Hidden,
-        local,
-        remote,
-        now,
-    )
-    .unwrap();
+    let (mut endpoint, sdp, _) =
+        Endpoint::new(f.keys(0), 3, SpeakingMode::Hidden, local, remote, now).unwrap();
     let offer = Offer {
         call: f.call.id(),
         space: f.call.space(),
@@ -77,7 +69,7 @@ fn signaling_context_is_bound_to_the_authenticated_call_epoch_and_forwarder() {
         sdp: Sdp::new(sdp).unwrap(),
     };
     let offer = Offer::from_frame(&Frame::wrap(1, &offer).unwrap()).unwrap();
-    let mut sf = Forwarder::new(BuildGate::for_test(), &f.call, remote, now).unwrap();
+    let mut sf = Forwarder::new(&f.call, remote, now).unwrap();
     let mut wrong = offer.clone();
     wrong.epoch += 1;
     assert!(matches!(

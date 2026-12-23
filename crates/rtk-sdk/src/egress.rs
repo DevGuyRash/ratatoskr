@@ -364,7 +364,7 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
             let record = crate::space::load(ctx.tx, space)?;
-            if !record.policy.holds(ctx.principal()?, "invite") {
+            if !record.policy.holds_at(ctx.principal()?, "invite", ctx.now) {
                 return Err(Outcome::PolicyDenied.into());
             }
             let snapshot = crate::endpoint::with_mls_read(ctx, |p, v| {
@@ -440,7 +440,7 @@ pub(crate) fn apply_reattestation(
         .reattest(
             signed.clone(),
             &key,
-            record.policy.holds(sender, "invite"),
+            record.policy.holds_at(sender, "invite", ctx.now),
             space,
             r.device,
         )

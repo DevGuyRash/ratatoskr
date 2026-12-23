@@ -184,10 +184,14 @@ async fn a_deposed_sequencer_cannot_authorize_a_grant() {
             rights(),
             expiry,
             None,
-            None,
         )
     };
     grant().await.unwrap();
+    // A grant takes effect where it is sequenced (§12.3).
+    common::eventually(endpoint, || async {
+        endpoint.grant_records(space).await.unwrap().len() == 1
+    })
+    .await;
     let before = endpoint.grant_records(space).await.unwrap();
     assert_eq!(before.len(), 1);
     let stale = world
@@ -261,7 +265,6 @@ async fn a_deposed_sequencer_cannot_authorize_a_grant() {
                 rights(),
                 expiry,
                 None,
-                None
             )
             .await
             .unwrap_err()

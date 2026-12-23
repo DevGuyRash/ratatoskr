@@ -1,6 +1,7 @@
-//! Pure call operations. The daemon authenticates rights/roster, persists decisions,
-//! commits disclosure intents, and publishes announcements before executing media effects.
-use crate::{BuildGate, Error};
+//! Pure call operations (PRD §6.14, §25 B4). The daemon authenticates rights/roster, persists
+//! decisions, commits disclosure intents, and publishes announcements before executing media
+//! effects.
+use crate::Error;
 use rtk_proto::{DisclosedObject, DisclosureIntent, DisclosurePath, LedgerId, RecipientClass};
 use rtk_types::{AttemptId, DeviceId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -47,6 +48,14 @@ pub struct SendProfile {
     pub(crate) voice_metadata: bool,
 }
 impl SendProfile {
+    /// The encoder and SDP profile constructed by this component, never a remote claim.
+    pub const fn endpoint_audio() -> Self {
+        Self {
+            constant_bitrate: true,
+            dtx: false,
+            voice_metadata: false,
+        }
+    }
     /// Synthetic fixture only; production profiles must come from SDP validation.
     #[cfg(feature = "test-support")]
     pub const HIDDEN_AUDIO: Self = Self {
@@ -77,6 +86,17 @@ pub struct Authority {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamInstance(pub(crate) u32);
 impl StreamInstance {
+    /// Reserve a strictly newer send-counter range, persisted before key handoff.
+    pub fn next(previous: u32) -> Result<Self, Error> {
+        previous
+            .checked_add(1)
+            .filter(|n| *n < (1 << 24))
+            .map(Self)
+            .ok_or(Error::CounterExhausted)
+    }
+    pub fn generation(self) -> u32 {
+        self.0
+    }
     pub(crate) fn counters(self) -> (u64, u64) {
         let first = (1u64 << 56) + u64::from(self.0) * (1u64 << 32);
         (first, first + u64::from(u32::MAX))
@@ -117,12 +137,11 @@ impl Call {
     /// authenticated audience, and apply §11's rights, consent, budgets and coalescing
     /// through `rtk_wake`. A request is not a wake grant or a dispatched model run.
     pub fn start_with_wake(
-        gate: BuildGate,
         authority: Authority,
         request: StartCall,
         wake: rtk_wake::WakeRequest,
     ) -> Result<CallStarted, Error> {
-        let call = Self::start(gate, authority, request)?;
+        let call = Self::start(authority, request)?;
         let wake = CallStartWake {
             call: call.id,
             space: call.space,
@@ -132,7 +151,7 @@ impl Call {
         Ok(CallStarted { call, wake })
     }
 
-    pub fn start(gate: BuildGate, authority: Authority, request: StartCall) -> Result<Self, Error> {
+    pub fn start(authority: Authority, request: StartCall) -> Result<Self, Error> {
         let StartCall {
             id,
             space,
@@ -141,7 +160,6 @@ impl Call {
             bandwidth,
             mode,
         } = request;
-        gate.check()?;
         if !authority.start || !roster.contains(&authority.device) {
             return Err(Error::PolicyDenied);
         }
@@ -165,11 +183,25 @@ impl Call {
 
     pub fn join(
         &mut self,
-        gate: BuildGate,
         authority: Authority,
         profile: SendProfile,
     ) -> Result<StreamInstance, Error> {
-        gate.check()?;
+        let generation = self
+            .generations
+            .get(&authority.device)
+            .copied()
+            .unwrap_or(0);
+        self.join_reserved(authority, profile, StreamInstance::next(generation)?)
+    }
+
+    /// Accept only a freshly reserved range. Failed negotiations may burn ranges;
+    /// a restarted endpoint must never reuse a range handed to an earlier process.
+    pub fn join_reserved(
+        &mut self,
+        authority: Authority,
+        profile: SendProfile,
+        stream: StreamInstance,
+    ) -> Result<StreamInstance, Error> {
         self.require_active()?;
         if !authority.join || !self.roster.contains(&authority.device) {
             return Err(Error::PolicyDenied);
@@ -181,15 +213,18 @@ impl Call {
         if self.participants.len() >= self.cap {
             return Err(Error::ParticipantCap);
         }
-        let generation = self
-            .generations
-            .get(&authority.device)
-            .copied()
-            .unwrap_or(0)
-            .checked_add(1)
-            .filter(|n| *n < (1 << 24))
-            .ok_or(Error::CounterExhausted)?;
-        let stream = StreamInstance(generation);
+        let generation = stream.0;
+        if generation == 0
+            || generation >= (1 << 24)
+            || generation
+                <= self
+                    .generations
+                    .get(&authority.device)
+                    .copied()
+                    .unwrap_or(0)
+        {
+            return Err(Error::PolicyDenied);
+        }
         self.revision = self.next_revision()?;
         self.generations.insert(authority.device, generation);
         self.participants.insert(authority.device, stream);
@@ -226,11 +261,9 @@ impl Call {
     /// The driver also updates the space policy/label used for subsequent calls.
     pub fn set_speaking_mode(
         &mut self,
-        gate: BuildGate,
         authority: Authority,
         mode: SpeakingMode,
     ) -> Result<SpeakingModeChange, Error> {
-        gate.check()?;
         self.require_active()?;
         if !authority.administer || !self.roster.contains(&authority.device) {
             return Err(Error::PolicyDenied);
@@ -260,6 +293,12 @@ impl Call {
     }
     pub fn space(&self) -> SpaceId {
         self.space
+    }
+    pub fn owner(&self) -> DeviceId {
+        self.owner
+    }
+    pub fn roster(&self) -> &BTreeSet<DeviceId> {
+        &self.roster
     }
     pub fn cap(&self) -> usize {
         self.cap

@@ -68,6 +68,8 @@ mod label_runtime;
 #[cfg(any(unix, windows))]
 pub use label_runtime::wait_for_label_maintenance_tick;
 
+#[cfg(all(unix, feature = "calls"))]
+pub mod calls;
 /// Read and validate independently installed KT pins (§7.6) for native clients and daemons.
 pub fn read_trust_bundle(
     path: &std::path::Path,

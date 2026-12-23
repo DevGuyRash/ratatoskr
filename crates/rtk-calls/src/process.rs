@@ -1,8 +1,8 @@
-//! Process drivers. A single bounded ComputePool job owns the RTC state at a time;
-//! all codec/DTLS/SFrame work runs there, off the Tokio executor. A pending IPC read
-//! is pinned across UDP and timer events, so partial key frames cannot be cancelled.
+//! Process drivers (PRD §6.14, §25 B4). A single bounded ComputePool job owns the RTC state
+//! at a time; all codec/DTLS/SFrame work runs there, off the Tokio executor. A pending IPC
+//! read is pinned across UDP and timer events, so partial key frames cannot be cancelled.
 use crate::{
-    BuildGate, Error,
+    Error,
     audio::{MAX_PLAYBACK_FRAMES, ReceivedAudio},
     ipc::{Bootstrap, Command, Control, Response, Stats},
     keys::EpochKeys,
@@ -41,11 +41,19 @@ struct State {
     audio: VecDeque<ReceivedAudio>,
     stats: Stats,
     role: Role,
-    gate: BuildGate,
+    recording: Option<crate::recording::Recording>,
 }
 impl State {
     fn collect_media(&mut self, out: EndpointOutput) -> Vec<Datagram> {
+        if let Some(recording) = self.recording.as_mut() {
+            for audio in &out.captured {
+                recording.write(audio);
+            }
+        }
         for frame in out.media {
+            if let Some(recording) = self.recording.as_mut() {
+                recording.write(&frame.audio);
+            }
             let n = self.stats.received.entry(frame.sender).or_default();
             *n = n.saturating_add(1);
             // Live playback favors fresh audio when its consumer stalls.
@@ -140,7 +148,7 @@ impl State {
                     let keys = self.keys.take().ok_or(Error::Inactive)?;
                     let local = local.ok_or(Error::Inactive)?;
                     let (endpoint, offer, out) =
-                        Endpoint::new(self.gate, keys, cap, mode, local, forwarder, now)?;
+                        Endpoint::new(keys, cap, mode, local, forwarder, now)?;
                     packets = self.collect_media(out);
                     self.engine = Engine::Media(Box::new(endpoint));
                     Response::Ready {
@@ -148,12 +156,21 @@ impl State {
                         offer: Some(offer),
                     }
                 }
+                Control::BindForwarder { .. } => {
+                    if self.role != Role::Forwarder || !matches!(self.engine, Engine::Empty) {
+                        return Err(Error::PolicyDenied);
+                    }
+                    Response::Ready {
+                        local: local.ok_or(Error::Inactive)?,
+                        offer: None,
+                    }
+                }
                 Control::StartForwarder { call, .. } => {
                     if self.role != Role::Forwarder || !matches!(self.engine, Engine::Empty) {
                         return Err(Error::PolicyDenied);
                     }
                     let local = local.ok_or(Error::Inactive)?;
-                    self.engine = Engine::Forwarder(Forwarder::new(self.gate, &call, local, now)?);
+                    self.engine = Engine::Forwarder(Forwarder::new(&call, local, now)?);
                     Response::Ready { local, offer: None }
                 }
                 Control::AcceptAnswer { sdp } => {
@@ -172,6 +189,16 @@ impl State {
                     self.voice = Some(voice);
                     Response::Ack
                 }
+                Control::StartRecording { directory } => {
+                    if !matches!(self.engine, Engine::Media(_)) || self.recording.is_some() {
+                        return Err(Error::PolicyDenied);
+                    }
+                    self.recording = Some(crate::recording::Recording::start(directory)?);
+                    Response::Ack
+                }
+                Control::RecordingStatus => Response::Recording {
+                    frames: self.recording.as_ref().ok_or(Error::Inactive)?.status()?,
+                },
                 Control::SetMuted(muted) => {
                     let Engine::Media(endpoint) = &mut self.engine else {
                         return Err(Error::PolicyDenied);
@@ -215,6 +242,7 @@ impl State {
                 Control::Stop => {
                     self.engine = Engine::Empty;
                     self.keys = None;
+                    self.recording = None;
                     self.audio.clear();
                     Response::Ack
                 }
@@ -234,12 +262,7 @@ impl State {
 /// Run a component using an already authenticated daemon connection. The connection
 /// owns its lifetime: EOF/malformed command stops media and drops all keys. The caller
 /// must discard the stream on cancellation. No detached tasks or channels are created.
-pub async fn run(
-    role: Role,
-    gate: BuildGate,
-    mut control: rtk_ipc::AuthenticatedUnixStream,
-) -> Result<(), Error> {
-    gate.check()?;
+pub async fn run(role: Role, mut control: rtk_ipc::AuthenticatedUnixStream) -> Result<(), Error> {
     let pool =
         ComputePool::new(NonZeroUsize::MIN, NonZeroUsize::MIN).map_err(|_| Error::Transport)?;
     let mut state = State {
@@ -249,7 +272,7 @@ pub async fn run(
         audio: VecDeque::new(),
         stats: Stats::default(),
         role,
-        gate,
+        recording: None,
     };
     let mut socket: Option<UdpSocket> = None;
     let origin = Instant::now();
@@ -324,15 +347,18 @@ pub async fn run(
         let stop = matches!(command, Command::Control(Control::Stop));
         let bind = match &command {
             Command::Control(
-                Control::StartMedia { bind, .. } | Control::StartForwarder { bind, .. },
+                Control::StartMedia { bind, .. }
+                | Control::StartForwarder { bind, .. }
+                | Control::BindForwarder { bind },
             ) => Some(*bind),
             _ => None,
         };
         if let Some(bind) = bind {
-            if socket.is_some() {
+            if socket.is_none() {
+                socket = Some(UdpSocket::bind(bind).await?);
+            } else if !matches!(&command, Command::Control(Control::StartForwarder { .. })) {
                 return Err(Error::Conflict);
             }
-            socket = Some(UdpSocket::bind(bind).await?);
         }
         let local = socket.as_ref().map(UdpSocket::local_addr).transpose()?;
         let current = now(&mut last);
@@ -404,19 +430,14 @@ async fn transmit(
     Ok(())
 }
 
-/// Binaries accept `--media-test SOCKET EXPECTED_DAEMON_UID` only in a build
-/// explicitly compiled with test-support.
-/// Normal invocation always preserves the gate.
+/// Binaries accept `--control SOCKET EXPECTED_DAEMON_UID`. A fresh bootstrap
+/// token arrives only on stdin; both peer credentials and the token are required.
 pub fn main_for(role: Role) -> std::process::ExitCode {
     let result = (|| {
         let mut args = std::env::args().skip(1);
-        let test = args.next().as_deref() == Some("--media-test");
-        let gate = match test {
-            #[cfg(feature = "test-support")]
-            true => BuildGate::for_test(),
-            _ => BuildGate::current(),
-        };
-        gate.check()?;
+        if args.next().as_deref() != Some("--control") {
+            return Err(Error::Malformed);
+        }
         let path = args.next().ok_or(Error::Malformed)?;
         let uid = args
             .next()
@@ -434,7 +455,7 @@ pub fn main_for(role: Role) -> std::process::ExitCode {
             .build()?
             .block_on(async {
                 let stream = rtk_ipc::connect_unix_with_server_uid(path, &token, uid).await?;
-                run(role, gate, stream).await
+                run(role, stream).await
             })
     })();
     match result {

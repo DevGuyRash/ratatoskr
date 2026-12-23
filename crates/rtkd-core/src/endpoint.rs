@@ -61,6 +61,8 @@ pub struct EndpointRuntime {
     keystore: Option<Arc<FileKeyStore>>,
     /// The operator-provisioned WASM extensions of this endpoint, if any (PRD §16).
     extensions: Option<Arc<crate::extension::Extensions>>,
+    #[cfg(feature = "calls")]
+    calls: Arc<tokio::sync::OnceCell<crate::calls::CallDriver>>,
     policy_keys: Arc<Mutex<Option<Arc<FileKeyStore>>>>,
     pub(crate) identity_authority: Arc<
         tokio::sync::OnceCell<(
@@ -450,6 +452,8 @@ impl EndpointRuntime {
             broker: Arc::new(Mutex::new(session)),
             keystore: None,
             extensions: None,
+            #[cfg(feature = "calls")]
+            calls: Default::default(),
             policy_keys: Default::default(),
             monitor: Default::default(),
             identity_authority: Default::default(),
@@ -518,10 +522,29 @@ impl EndpointRuntime {
             )
         })
     }
+    /// The call driver, started on the first call operation with the deployment's call
+    /// provisioning. It runs until [`stop_monitoring`](Self::stop_monitoring).
+    #[cfg(feature = "calls")]
+    pub async fn calls(
+        &self,
+        config: crate::config::CallConfig,
+    ) -> Result<&crate::calls::CallDriver> {
+        self.calls
+            .get_or_try_init(|| async { crate::calls::CallDriver::start(self.clone(), config) })
+            .await
+    }
+    #[cfg(feature = "calls")]
+    pub(crate) fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
     pub async fn stop_monitoring(&self) {
         if let Some(extensions) = &self.extensions {
             let client = self.sequencer().await.ok();
             extensions.shutdown(&self.endpoint, client.as_deref()).await;
+        }
+        #[cfg(feature = "calls")]
+        if let Some(calls) = self.calls.get() {
+            calls.shutdown().await;
         }
         if let Some(monitor) = self.monitor.lock().await.take() {
             monitor.shutdown().await;
