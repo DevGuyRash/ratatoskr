@@ -254,8 +254,9 @@ impl PrincipalFacts {
     }
 
     /// The last state of this history, as its number of certificates and the time of its last
-    /// change after them, whose active devices the newest lookup lists and include `devices`. The
-    /// signatures were checked when the facts were recorded.
+    /// change after them, whose active devices the newest lookup lists and include `devices`. One
+    /// from before a removal held here would call a device active that is not (§4.7). The signatures
+    /// were checked when the facts were recorded.
     fn longest_shown(&self, devices: &[DeviceCertificate]) -> Option<(usize, Option<Timestamp>)> {
         let listed = &self.newest_lookup()?.lookup.entry.devices;
         let removals = self.removals.iter().map(|change| {
@@ -273,8 +274,15 @@ impl PrincipalFacts {
         let mut changes = changes.into_iter().peekable();
         let mut active: std::collections::BTreeMap<DeviceId, DeviceCertificate> =
             std::collections::BTreeMap::new();
+        let removed: BTreeSet<DeviceId> = self
+            .removals
+            .iter()
+            .map(|change| change.removal.statement.device)
+            .collect();
         let shown = |active: &std::collections::BTreeMap<DeviceId, DeviceCertificate>| {
-            active.values().all(|device| listed.contains(device))
+            active
+                .values()
+                .all(|device| listed.contains(device) && !removed.contains(&device.device))
                 && devices
                     .iter()
                     .all(|device| active.get(&device.device) == Some(device))
