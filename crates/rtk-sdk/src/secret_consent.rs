@@ -209,25 +209,22 @@ pub(crate) fn receive(
     consents(ctx, record, sender, Some(thread), sealed_to_me, &uses)
 }
 
-/// Keep a secret sealed to this device's custodian for its driver to hand over, and one its
-/// creator sent to others under a handle that is held here: a newer generation ends the older.
-pub(crate) fn hold(
-    ctx: &Ctx<'_>,
-    message: MessageRef,
-    sender: PrincipalId,
-    payload: &SecretPayload,
-) -> Result<()> {
-    let held: Option<Held> = ctx.tx.get(HELD, payload.handle.id().as_bytes())?;
-    if payload
-        .envelopes
-        .iter()
-        .any(|envelope| envelope.device == ctx.inner.device)
-        || held.is_some_and(|held| held.creator == sender)
-    {
-        ctx.tx
-            .put(RECEIVED, &seq_key(message.space, message.seq), &message)?;
-    }
-    Ok(())
+/// Keep every secret somebody else's device sent for its driver to look at: one sealed to this
+/// device's custodian is handed over, and any one of them tells which generation of a handle is
+/// its creator's newest, whether or not the older one is here yet.
+pub(crate) fn hold(ctx: &Ctx<'_>, message: MessageRef) -> Result<()> {
+    ctx.tx
+        .put(RECEIVED, &seq_key(message.space, message.seq), &message)
+}
+
+/// A `secret` message as its driver reads it: who sent it, and the policy its creator signed.
+#[derive(Clone, Debug)]
+pub struct SecretNotice {
+    pub sender: PrincipalId,
+    /// It has an envelope for this device.
+    pub sealed_here: bool,
+    /// The encoded policy bundle.
+    pub policy: Vec<u8>,
 }
 
 /// Answer `sender`'s offer, where it names this principal and still waits.
@@ -541,6 +538,41 @@ impl Endpoint {
     pub async fn secret_burned(&self, message: MessageRef) -> Result<bool> {
         self.run(move |ctx| {
             Ok(crate::dispatch::retention_gate(ctx, message)? == Err(Outcome::TargetBurned))
+        })
+        .await
+    }
+
+    /// What `message`, a held `secret` message, says and to whom. Reading it changes nothing.
+    pub async fn secret_notice(&self, message: MessageRef) -> Result<SecretNotice> {
+        self.run(move |ctx| {
+            let held = crate::receive::message(ctx.tx, message.space, message.seq)?
+                .filter(|held| held.reference() == message && held.has_content())
+                .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+            let Payload::Secret(payload) = crate::receive::held_body(ctx.tx, &held)?.payload else {
+                return Err(Outcome::NotVisible.into());
+            };
+            Ok(SecretNotice {
+                sender: held.sender,
+                sealed_here: payload
+                    .envelopes
+                    .iter()
+                    .any(|envelope| envelope.device == ctx.inner.device),
+                policy: payload.policy,
+            })
+        })
+        .await
+    }
+    /// The whole sealed payload of `message`, which every member holds: what a member that keeps
+    /// to no rule could post again.
+    #[cfg(feature = "test-support")]
+    pub async fn sealed_secret(&self, message: MessageRef) -> Result<SecretPayload> {
+        self.run(move |ctx| {
+            let held = crate::receive::message(ctx.tx, message.space, message.seq)?
+                .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+            match crate::receive::held_body(ctx.tx, &held)?.payload {
+                Payload::Secret(payload) => Ok(payload),
+                _ => Err(Outcome::NotVisible.into()),
+            }
         })
         .await
     }

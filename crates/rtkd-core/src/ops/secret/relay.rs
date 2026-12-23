@@ -303,6 +303,7 @@ pub(super) async fn relay(
     input: rtk_api::dto::RelayInput,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
+    crate::secret_sharing::with_others()?;
     let endpoint = context.endpoint()?;
     let (me, sdk) = (endpoint.principal(), endpoint.endpoint());
     // One relay of a secret at a time, across the calls that build and send it.

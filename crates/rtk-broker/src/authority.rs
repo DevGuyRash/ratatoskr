@@ -255,20 +255,10 @@ where
     let AuthorityEvent::Revocation { target, .. } = &event else {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     };
-    if let RevocationTarget::Secret { space, .. } = target {
-        let (reply, response) = tokio::sync::oneshot::channel();
-        crate::space::handle(shared, *space).submit(
-            crate::space::Command::SecretRevocation {
-                credential: Box::new(credential.clone()),
-                event,
-                local: false,
-                reply,
-            },
-            DurationMs::from_millis(shared.limits.retry_after_ms),
-        )?;
-        response
-            .await
-            .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))??;
+    // A secret's revocation is for the members of its space, who read it from the broker that
+    // sequences that space. This one cannot place it, which is no fault of the link's.
+    if matches!(target, RevocationTarget::Secret { .. }) {
+        tracing::debug!("a peer's revocation of a secret is not kept here");
         return Ok(());
     }
     let principal = match target {
@@ -312,13 +302,13 @@ where
 
 /// A secret revocation runs in the space actor. Whoever is in the space may have one journaled
 /// there with their name on it; whether it ends anything is for each holder to judge, who alone
-/// can read whose secret it is ([`crate::endpoint_feeds::RevokedSecret`]).
+/// can read whose secret it is ([`crate::endpoint_feeds::RevokedSecret`]). It never crosses to a
+/// peer: no other broker sequences the space.
 pub(crate) async fn commit_secret<P, J>(
     shared: &Arc<Shared<P, J>>,
     lease: SequencerLease,
     credential: &rtk_proto::Signed<rtk_proto::PrincipalCredential>,
     event: AuthorityEvent,
-    local: bool,
 ) -> BrokerResult<AuthorityAck>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -370,9 +360,6 @@ where
             |_| Box::pin(async { Ok(()) }),
         )
         .await?;
-    if local && let Some(federation) = &shared.federation {
-        federation.broadcast(credential, &event);
-    }
     Ok(ack(&outcome))
 }
 
@@ -423,7 +410,10 @@ where
                     continue;
                 }
                 let (event, data) = crate::journal::authority_record(entry.body())?;
-                if !matches!(event, AuthorityEvent::Revocation { .. }) {
+                let AuthorityEvent::Revocation { target, .. } = &event else {
+                    continue;
+                };
+                if matches!(target, RevocationTarget::Secret { .. }) {
                     continue;
                 }
                 let credential = match data.credential {

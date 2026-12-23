@@ -67,6 +67,8 @@ pub(crate) mod secret_register;
 #[cfg(any(unix, windows))]
 pub(crate) mod secret_run;
 #[cfg(any(unix, windows))]
+pub mod secret_sharing;
+#[cfg(any(unix, windows))]
 pub(crate) mod secret_state;
 pub mod service;
 pub mod supervisor;

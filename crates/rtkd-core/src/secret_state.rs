@@ -116,6 +116,10 @@ pub(crate) struct Received {
 
 const RECORDS: &str = "secret-policies";
 const RECEIVED: &str = "secret-received";
+/// The newest generation of each handle that its creator's messages named, by creator.
+const NEWEST: &str = "secret-generations";
+/// Secrets of other principals this version did not take in.
+const DECLINED: &str = "secret-declined";
 /// Rotations awaiting their activation (§7.11 "rotate"): the active generation's record stays
 /// in place until the next one activates.
 const ROTATIONS: &str = "secret-rotations";
@@ -147,6 +151,47 @@ pub(crate) fn all_created(state: &Path) -> Result<Vec<Record>> {
         all.extend(load_from(state, RECORDS, handle)?);
     }
     Ok(all)
+}
+/// Note that `creator` sent generation `generation` of `handle`, whoever it was sealed to.
+pub(crate) fn note_generation(
+    state: &Path,
+    handle: SecretHandleId,
+    creator: rtk_types::PrincipalId,
+    generation: rtk_types::Generation,
+) -> Result<()> {
+    let mut newest: std::collections::BTreeMap<_, _> =
+        load_from(state, NEWEST, handle)?.unwrap_or_default();
+    let known = newest.entry(creator).or_insert(generation);
+    if *known > generation {
+        return Ok(());
+    }
+    *known = generation;
+    save_in(state, NEWEST, handle, &newest)
+}
+/// Whether `creator` sent a newer generation of `handle` than `generation`.
+pub(crate) fn is_replaced(
+    state: &Path,
+    handle: SecretHandleId,
+    creator: rtk_types::PrincipalId,
+    generation: rtk_types::Generation,
+) -> Result<bool> {
+    let newest: Option<std::collections::BTreeMap<rtk_types::PrincipalId, rtk_types::Generation>> =
+        load_from(state, NEWEST, handle)?;
+    Ok(newest.is_some_and(|newest| {
+        newest
+            .get(&creator)
+            .is_some_and(|known| *known > generation)
+    }))
+}
+pub(crate) fn decline(state: &Path, handle: SecretHandleId) -> Result<()> {
+    save_in(state, DECLINED, handle, &true)
+}
+/// Say why there is no secret `handle` here, where somebody else sent one.
+pub(crate) fn require_not_declined(state: &Path, handle: SecretHandleId) -> Result<()> {
+    match load_from::<bool>(state, DECLINED, handle)? {
+        Some(_) => crate::secret_sharing::with_others(),
+        None => Ok(()),
+    }
 }
 /// Every secret received here, in custody or on its way there.
 pub(crate) fn all_received(state: &Path) -> Result<Vec<Received>> {
@@ -461,8 +506,9 @@ impl Usable {
                 issuer: received.issuer,
             });
         }
+        require_not_declined(state, handle)?;
         let record = load(state, handle)?;
-        if record.ended {
+        if record.ended || record.revoking {
             return Err(over());
         }
         if !record.policy.recipients.iter().any(|r| r.principal == me) {
@@ -529,7 +575,7 @@ impl Usable {
     }
 }
 /// A secret its creator took back, whatever a restored custodian still holds of it.
-fn over() -> Error {
+pub(crate) fn over() -> Error {
     Error::refused(
         Outcome::SecretUseDenied { reason: None },
         "the secret is revoked or burned",

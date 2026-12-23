@@ -141,6 +141,7 @@ async fn forward(
     input: rtk_api::dto::SecretForwardRequest,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
+    crate::secret_sharing::with_others()?;
     let endpoint = context.endpoint()?;
     endpoint
         .sequencer()
@@ -468,6 +469,9 @@ async fn prepare_put(
             ));
         }
     };
+    if others.iter().any(|recipient| *recipient != principal) {
+        crate::secret_sharing::with_others()?;
+    }
     if !others.is_empty() {
         peer(&context)?.releases_to_named_keys()?;
     }
@@ -1446,6 +1450,18 @@ async fn explain(
                     view(&context.state_dir, &payload.handle)?,
                 );
             }
+            // One another device of this person's sent here waits for its first use the same way.
+            if let Some(received) = crate::secret_state::load_received(&context.state_dir, handle)?
+                && received.accepted
+                && !received.ended
+                && let Some(payload) = &received.payload
+            {
+                return crate::api::completed(
+                    operation,
+                    view(&context.state_dir, &payload.handle)?,
+                );
+            }
+            crate::secret_state::require_not_declined(&context.state_dir, handle)?;
             return crate::api::reported(operation, Outcome::NotFound, None, None);
         }
         rtk_custodian::protocol::GateAnswer::Refused(outcome) => {
@@ -1897,6 +1913,12 @@ async fn install(
     )>,
     grants: Vec<rtk_custodian::protocol::GrantFacts>,
 ) -> Result<(crate::secret_state::Record, rtk_types::MessageRef)> {
+    // A rotation that waited while its secret was revoked does not bring it back.
+    match crate::secret_state::load(&context.state_dir, record.policy.handle) {
+        Ok(held) if held.revoking || held.ended => return Err(crate::secret_state::over()),
+        Err(error) if error.outcome() != Outcome::NotFound => return Err(error),
+        _ => {}
+    }
     let mut payload = match answer {
         rtk_custodian::protocol::IngestAnswer::Sealed {
             payload, public, ..
@@ -2031,35 +2053,68 @@ async fn revoke(handle: SecretHandleId, context: Arc<DispatchContext>) -> Result
             "secret revoke creator",
         ));
     }
-    // This device's own custodian stops first, whatever becomes of the rest. It may never have
-    // held a secret that went to others alone.
-    match peer(&context)?
-        .gate(rtk_custodian::protocol::GateCall::Revoke { handle })
-        .await?
-    {
-        rtk_custodian::protocol::GateAnswer::Done
-        | rtk_custodian::protocol::GateAnswer::Refused(Outcome::NotFound) => {}
-        rtk_custodian::protocol::GateAnswer::Refused(outcome) => {
-            return crate::api::reported(OperationId::SecretRevoke, outcome, None, None);
-        }
-        _ => return Err(Error::malformed("custodian revocation reply")),
-    }
-    // From here on it is over, also where the journal cannot be reached now: the daemon goes on
-    // asking until the space's journal carries it (`crate::secret_reception`).
+    // From here on it is over on this device, and the daemon goes on asking until the space's
+    // journal says so to everybody else (`crate::secret_reception`).
     record.revoking = true;
     crate::secret_state::save(&context.state_dir, &record)?;
-    let client = endpoint.sequencer().await?;
-    let position = client
-        .revoke_secret(record.space, handle)
-        .await
-        .map_err(|error| Error::refused(error.outcome(), "the space's authority journal"))?;
-    crate::api::completed(
-        OperationId::SecretRevoke,
-        rtk_api::dto::Committed {
-            generation: record.policy.generation,
-            seq: rtk_types::Seq(position),
-        },
-    )
+    crate::secret_state::remove_rotation(&context.state_dir, handle)?;
+    // The custodian may never have held it, where it went to another device alone.
+    let stopped = async {
+        match peer(&context)?
+            .gate(rtk_custodian::protocol::GateCall::Revoke { handle })
+            .await?
+        {
+            rtk_custodian::protocol::GateAnswer::Done
+            | rtk_custodian::protocol::GateAnswer::Refused(Outcome::NotFound) => Ok(()),
+            rtk_custodian::protocol::GateAnswer::Refused(outcome) => {
+                Err(Error::refused(outcome, "custodian revocation"))
+            }
+            _ => Err(Error::malformed("custodian revocation reply")),
+        }
+    }
+    .await;
+    let published = async {
+        endpoint
+            .sequencer()
+            .await?
+            .revoke_secret(record.space, handle)
+            .await
+            .map_err(domain)
+    }
+    .await;
+    context
+        .changes
+        .send_modify(|value| *value = value.wrapping_add(1));
+    if let Err(error) = &stopped {
+        tracing::warn!(target: "rtk_service", %error, "this device's custodian was not told of a revocation");
+    }
+    match published {
+        Ok(position) if stopped.is_ok() => crate::api::completed(
+            OperationId::SecretRevoke,
+            rtk_api::dto::Committed {
+                generation: record.policy.generation,
+                seq: rtk_types::Seq(position),
+            },
+        ),
+        published => {
+            let here = if stopped.is_ok() {
+                "It is stopped on this device."
+            } else {
+                "This daemon uses it no more, but its custodian could not be told yet."
+            };
+            let elsewhere = if published.is_ok() {
+                "The revocation is published to every other device."
+            } else {
+                "It is not published yet, so other devices can still use it; the daemon goes on publishing it. Ask again to see whether it is."
+            };
+            crate::api::reported(
+                OperationId::SecretRevoke,
+                Outcome::DurablyQueued,
+                None,
+                Some(&format!("{here} {elsewhere}")),
+            )
+        }
+    }
 }
 
 /// The typed decision of a reveal proposal, rendered by the confirming device: the creator's

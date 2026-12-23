@@ -69,7 +69,6 @@ pub(crate) enum Command {
     SecretRevocation {
         credential: Box<rtk_proto::Signed<rtk_proto::PrincipalCredential>>,
         event: rtk_proto::AuthorityEvent,
-        local: bool,
         reply: oneshot::Sender<BrokerResult<AuthorityAck>>,
     },
     ForceClose {
@@ -1063,19 +1062,12 @@ where
             Command::SecretRevocation {
                 credential,
                 event,
-                local,
                 reply,
             } => {
                 let result = match self.writable().await {
                     Ok(lease) => {
-                        crate::authority::commit_secret(
-                            &self.shared,
-                            lease,
-                            &credential,
-                            event,
-                            local,
-                        )
-                        .await
+                        crate::authority::commit_secret(&self.shared, lease, &credential, event)
+                            .await
                     }
                     Err(error) => Err(error),
                 };

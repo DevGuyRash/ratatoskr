@@ -162,12 +162,13 @@ fn standing(
     // Nobody outside the space can have a revocation journaled in it: once its creator is gone,
     // nothing could end the secret any more.
     let roster = crate::space::roster(ctx, space)?;
-    let creator_left =
-        !roster.is_empty() && !roster.iter().any(|member| member.principal == creator);
-    Ok(if creator_left {
-        SecretStanding::Ended
-    } else {
+    Ok(if roster.is_empty() {
+        // The group could not be read; that says nothing of the creator.
+        SecretStanding::Unknown
+    } else if roster.iter().any(|member| member.principal == creator) {
         SecretStanding::Stands
+    } else {
+        SecretStanding::Ended
     })
 }
 
@@ -364,7 +365,7 @@ impl Endpoint {
             .ok_or(SdkError::Outcome(Outcome::CeremonyRequired))?;
         Ok((key, controllers))
     }
-    /// How many secrets of `creator`'s that went to somebody else in `space` still stand, by the
+    /// How many secrets of `creator`'s went to somebody else in `space` and were not revoked, by the
     /// messages this device holds: what ends for everybody when its creator is no longer there.
     pub async fn shared_secrets(&self, space: SpaceId, creator: PrincipalId) -> Result<u32> {
         self.run(move |ctx| {
@@ -394,13 +395,16 @@ impl Endpoint {
                     handles.insert(handle);
                 }
             }
-            let mut standing_now = 0;
+            let mut shared = 0;
             for handle in handles {
-                if standing(ctx, space, handle, creator)? != SecretStanding::Ended {
-                    standing_now += 1;
-                }
+                // Asked again while the departure is on its way, the answer is the same.
+                let revoked = ctx
+                    .tx
+                    .get::<bool>(REVOKED, &revocation_key(space, handle, creator))?
+                    .unwrap_or(false);
+                shared += u32::from(!revoked);
             }
-            Ok(standing_now)
+            Ok(shared)
         })
         .await
     }

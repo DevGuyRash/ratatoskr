@@ -406,7 +406,7 @@ async fn a_secret_ends_with_its_creators_membership() {
         standing(&agent).await == SecretStanding::Ended
     })
     .await;
-    assert_eq!(shared().await, 0, "over already");
+    assert_eq!(shared().await, 1, "what the departure ended");
     for client in [owners, creators, agents] {
         client.close().await;
     }

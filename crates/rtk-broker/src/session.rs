@@ -2513,7 +2513,6 @@ where
                 let ack = ask_session(session, retry, target, |reply| Command::SecretRevocation {
                     credential: Box::new(caller.credential),
                     event,
-                    local: true,
                     reply,
                 })
                 .await?;

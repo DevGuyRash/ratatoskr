@@ -587,6 +587,8 @@ async fn burn(party: &Party, message: MessageRef) {
 /// another machine; and that agent's daemon puts nothing into such a custodian's custody.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_credential_goes_to_no_recipient_whose_custody_does_not_allow_it() {
+    // What is built behind the gate that this version keeps closed.
+    rtkd_core::secret_sharing::open();
     let rtkd = support::binary("rtkd", "rtkd").await;
     let world = deployment::Deployment::start().await;
     let member = async |seed, kind| world.member(seed, kind, KeyCustody::PrincipalHeld).await;
@@ -718,6 +720,8 @@ async fn a_credential_goes_to_no_recipient_whose_custody_does_not_allow_it() {
 /// space; and the value is in nothing an endpoint or the broker stored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_person_gives_agents_a_credential_that_one_of_them_relays() {
+    // What is built behind the gate that this version keeps closed.
+    rtkd_core::secret_sharing::open();
     let rtkd = support::binary("rtkd", "rtkd").await;
     let world = deployment::Deployment::start().await;
     let agent = async |seed| {
@@ -845,7 +849,7 @@ async fn a_person_gives_agents_a_credential_that_one_of_them_relays() {
         .send(Compose::new(
             space,
             c.endpoint().space_info(space).await.unwrap().main_thread,
-            c.endpoint().visible_message(first).await.unwrap().payload,
+            Payload::Secret(c.endpoint().sealed_secret(first).await.unwrap()),
         ))
         .await
         .unwrap();

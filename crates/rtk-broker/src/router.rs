@@ -57,7 +57,7 @@ pub struct DeviceCodeReply {
     )>,
 }
 
-/// A deployment's own narrowing of which secret revocations its broker journals (§7.11, §18.6).
+/// A deployment's own narrowing of which secret revocations its broker journals (§7.11).
 /// Without one, any current member of the space of creation may ask for one, within its rate. The
 /// broker cannot know whose secret a handle names, since the policy is sealed: it journals who
 /// asked, and each device that holds the secret counts only its creator's word.

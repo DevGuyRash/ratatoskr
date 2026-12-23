@@ -600,7 +600,8 @@ async fn remove(
                 rtk_api::dto::Departure {
                     generation: info.policy_generation,
                     seq: info.cursor,
-                    ended_secrets,
+                    // Its old leaf stays in the group, so to everybody else it is still there.
+                    ended_secrets: 0,
                 },
             );
         }
