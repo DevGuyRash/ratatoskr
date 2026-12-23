@@ -43,4 +43,4 @@ A change of the MLS implementation, the storage backend or the WASM runtime also
 
 ### Rehearsal
 
-On 23 December 2026 steps 2, 3 and 6 were run on a copy of the tree for `rustls-webpki` 0.103.16 to 0.103.17, a parser of certificates from the network. They took two minutes, most of it waiting for other builds. `Cargo.lock` changed in the version and checksum of that one package, `cargo vet` refused the new version until its exemption was recorded, and the license, ban and source checks passed. The rehearsal did not compile the result, run its tests or make a release.
+On 23 December 2026 steps 2, 3 and 6 were run on a copy of the tree for `rustls-webpki` 0.103.16 to 0.103.17, a parser of certificates from the network. They took two minutes. `Cargo.lock` changed in the version and checksum of that one package, `cargo vet` refused the new version until its exemption was recorded, and the license, ban and source checks passed. The rehearsal did not compile the result, run its tests or make a release.
