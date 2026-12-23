@@ -16,6 +16,10 @@
     "out_of_band_verified": true,
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
+  "airlock.decline": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "airlock.list": {},
   "andon": {
     "control": "pause-dispatch",
     "raised": false,
@@ -40,6 +44,14 @@
     "approval": null,
     "proposal": "proposal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
+  "archive.read": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "after": null,
+    "limit": 1
+  },
+  "archive.rotate": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
   "attachment.read": {
     "index": 0,
     "length": 1,
@@ -55,6 +67,23 @@
     "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "thread": null
+  },
+  "backup.create": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "recovery_key": "abababababababababababababababababababababababababababababababab",
+    "passphrase": null,
+    "expires": 5000
+  },
+  "backup.read": {
+    "after": null,
+    "limit": 1
+  },
+  "backup.restore": {
+    "backup": "00000000000000000000000000000000",
+    "key": {
+      "kind": "recovery",
+      "upload": "00000000000000000000000000000000"
+    }
   },
   "blob.read": {
     "length": 1,
@@ -504,6 +533,14 @@
     },
     "text": ""
   },
+  "message.moderate": {
+    "message": {
+      "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "seq": 7,
+      "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "hidden": true
+  },
   "message.read": {
     "message": {
       "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -938,6 +975,13 @@
   "space.remove": {
     "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "space.search": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "query": "",
+    "order": "newest",
+    "limit": 1,
+    "cursor": null
   },
   "space.update": {
     "archive_custodians": null,

@@ -35,6 +35,9 @@ fn published_registry_is_unique_and_excludes_forbidden_primitives() {
             assert!(
                 search_name.starts_with("message")
                     || search_name.starts_with("directory")
+                    // The posts of a transparent space (PRD §6.2, §6.10).
+                    || words.ends_with(&["space", "search"])
+                    || search_name == "space.search/1"
                     || name == "local-search",
                 "people search: {name}"
             );

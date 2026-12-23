@@ -7738,7 +7738,7 @@
         "secret": null,
         "text": "completed surface response",
         "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "provenance": "verified by the host, not by a member; forgeable by the host"
+        "host_readable": true, "provenance": "verified by the host, not by a member; forgeable by the host"
       },
       "status": "completed"
     },
@@ -9390,7 +9390,7 @@
             "sender": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
             "org": null,
             "introduction": true,
-            "direct": true,
+            "direct": true, "confidentiality": "sealed",
             "note": "hello",
             "until": 5000,
             "proposal": "proposal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -9550,5 +9550,40 @@
       "status": "completed"
     },
     "schema": "cli.json.backup.read/1"
+  },
+  "space.search": {
+    "operation": "space.search",
+    "reply": {
+      "result": {
+        "items": [
+          {
+            "message": {
+              "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "seq": 7,
+              "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "device": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "author": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "text": "completed surface response",
+            "at": 1000,
+            "reactions": {
+              "thanks": 2
+            }
+          }
+        ],
+        "next_cursor": "7"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.space.search/1"
+  },
+  "message.moderate": {
+    "operation": "message.moderate",
+    "reply": {
+      "result": {},
+      "status": "completed"
+    },
+    "schema": "cli.json.message.moderate/1"
   }
 }

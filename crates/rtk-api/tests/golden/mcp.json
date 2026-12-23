@@ -4207,6 +4207,108 @@
     }
   },
   {
+    "name": "space_search",
+    "description": "Search a transparent space's posts at its broker, which reads the query; order them by time or by reactions.",
+    "inputSchema": {
+      "$defs": {
+        "PostOrderView": {
+          "description": "The order a search at the broker answers in.",
+          "oneOf": [
+            {
+              "const": "newest",
+              "description": "Newest first.",
+              "type": "string"
+            },
+            {
+              "const": "reactions",
+              "description": "Most reactions first, over the posts with a reaction, in a Listed space (PRD §6.9).",
+              "type": "string"
+            }
+          ]
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "SpaceSearchRequest": {
+          "additionalProperties": false,
+          "description": "Search the posts of a transparent space at its broker (PRD §6.10, §13.1). The broker reads the\nquery. A sealed space is never searched there.",
+          "properties": {
+            "cursor": {
+              "description": "`next_cursor` of the page before.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "limit": {
+              "format": "uint32",
+              "maximum": 50,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "order": {
+              "$ref": "#/$defs/PostOrderView",
+              "default": "newest"
+            },
+            "query": {
+              "description": "Every word of it occurs in a post found; empty finds every post.",
+              "type": "string"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "query",
+            "limit"
+          ],
+          "type": "object"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.space.search/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Search the posts of a transparent space at its broker (PRD §6.10, §13.1). The broker reads the\nquery. A sealed space is never searched there.",
+      "properties": {
+        "cursor": {
+          "description": "`next_cursor` of the page before.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "format": "uint32",
+          "maximum": 50,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "order": {
+          "$ref": "#/$defs/PostOrderView",
+          "default": "newest"
+        },
+        "query": {
+          "description": "Every word of it occurs in a post found; empty finds every post.",
+          "type": "string"
+        },
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        }
+      },
+      "required": [
+        "space",
+        "query",
+        "limit"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
     "name": "thread_create",
     "description": "Create a thread with a sealed title.",
     "inputSchema": {
@@ -5157,7 +5259,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.dm/6:request",
+      "$id": "urn:ratatoskr:cli.json.dm/7:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "anyOf": [
         {
@@ -7004,6 +7106,84 @@
       "required": [
         "query",
         "page"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "message_moderate",
+    "description": "As a moderator the broker's operator named, hide a post of a transparent space from its search and feed, or show it again.",
+    "inputSchema": {
+      "$defs": {
+        "HeaderDigest": {
+          "pattern": "^header:[a-z2-7]{51}[aq]$",
+          "type": "string"
+        },
+        "MessageModerateRequest": {
+          "additionalProperties": false,
+          "description": "Hide a post of a transparent space from the broker's search and feed, or show it again, as a\nmoderator the broker's operator named (PRD §13.1). A member who holds `burn` removes a post\neverywhere with `burn` instead.",
+          "properties": {
+            "hidden": {
+              "type": "boolean"
+            },
+            "message": {
+              "$ref": "#/$defs/MessageRef"
+            }
+          },
+          "required": [
+            "message",
+            "hidden"
+          ],
+          "type": "object"
+        },
+        "MessageRef": {
+          "properties": {
+            "header_digest": {
+              "$ref": "#/$defs/HeaderDigest"
+            },
+            "seq": {
+              "$ref": "#/$defs/Seq"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "seq",
+            "header_digest"
+          ],
+          "type": "object"
+        },
+        "Seq": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.message.moderate/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Hide a post of a transparent space from the broker's search and feed, or show it again, as a\nmoderator the broker's operator named (PRD §13.1). A member who holds `burn` removes a post\neverywhere with `burn` instead.",
+      "properties": {
+        "hidden": {
+          "type": "boolean"
+        },
+        "message": {
+          "$ref": "#/$defs/MessageRef"
+        }
+      },
+      "required": [
+        "message",
+        "hidden"
       ],
       "type": "object"
     },
