@@ -11,7 +11,8 @@ publish.workspace = true
 [features]
 default = ["openpgp"]
 calls = ["dep:rtk-calls"]
-# Hooks that let a test play a dishonest member (a committer that lies in its call handoff).
+# Hooks that let a test play a dishonest member (a committer that lies in the state it hands over).
+# The tests that need them run with this feature, which rtk-e2e enables in a workspace-wide run.
 test-support = []
 acme = ["rtk-net/acme"]
 ohttp = ["rtk-net/ohttp", "dep:rustls"]
@@ -61,7 +62,6 @@ data-encoding.workspace = true
 tempfile.workspace = true
 
 [dev-dependencies]
-rtk-sdk = { path = ".", default-features = false, features = ["test-support"] }
 age.workspace = true
 rtk-custodian = { workspace = true, features = ["adapter-http"] }
 rtk-secrets.workspace = true
@@ -85,3 +85,11 @@ http-body-util.workspace = true
 
 [lints]
 workspace = true
+
+[[test]]
+name = "newcomer"
+required-features = ["test-support"]
+
+[[test]]
+name = "calls"
+required-features = ["calls", "test-support"]

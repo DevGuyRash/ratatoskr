@@ -314,6 +314,15 @@ impl Team {
     }
 }
 
+/// A handoff that lies about `roles` only. The speaking policy exists in builds with calls.
+#[allow(clippy::needless_update)]
+fn false_roles(roles: BTreeMap<String, Signed<RoleEdit>>) -> FalseState {
+    FalseState {
+        roles,
+        ..Default::default()
+    }
+}
+
 /// A person who knows every one of `others`, with a broker connection, not yet a member.
 async fn person(t: &Team, seed: u64, others: &[&Member]) -> (Member, BrokerClient) {
     let member = Member::enroll(&t.pki, seed, PrincipalKind::Human).await;
@@ -756,10 +765,7 @@ async fn a_committer_that_lies_consistently_is_found_out() {
         .endpoint
         .falsify_state(
             t.space,
-            FalseState {
-                roles: BTreeMap::from([("caller".to_owned(), before)]),
-                ..Default::default()
-            },
+            false_roles(BTreeMap::from([("caller".to_owned(), before)])),
         )
         .await
         .unwrap();
@@ -828,10 +834,7 @@ async fn two_colluding_members_do_not_outvote_an_honest_one() {
     let (carol, c) = person(&t, 9883, &[&t.alice, &t.bob, &dave]).await;
     let before = t.tightened_caller(&carol).await;
     t.caught_up(&[&t.alice, &t.bob, &dave]).await;
-    let lie = || FalseState {
-        roles: BTreeMap::from([("caller".to_owned(), before.clone())]),
-        ..Default::default()
-    };
+    let lie = || false_roles(BTreeMap::from([("caller".to_owned(), before.clone())]));
     // Bob is honest and away. Alice hands over the lie and Dave swears to it.
     t.away().await;
     for liar in [&t.alice, &dave] {
@@ -870,10 +873,7 @@ async fn a_handed_document_that_does_not_verify_is_refused_with_the_welcome() {
             .endpoint
             .falsify_state(
                 t.space,
-                FalseState {
-                    roles: BTreeMap::from([("caller".to_owned(), forged)]),
-                    ..Default::default()
-                },
+                false_roles(BTreeMap::from([("caller".to_owned(), forged)])),
             )
             .await
             .unwrap();
