@@ -78,6 +78,7 @@ fn admission_fixture() -> (AdmissionRequest, EndpointAdmissionPolicy, SigningKey
             )
             .unwrap(),
         ),
+        sequenced_at: Timestamp::from_millis(2),
         certificate,
     };
     (request, policy, committer)

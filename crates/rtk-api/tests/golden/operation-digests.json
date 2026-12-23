@@ -17,6 +17,18 @@
     "response": "d9b378a4e4feb328489a73d2cd33f270b1ddd4e1a8f85ac2ae9da986f6cefea3",
     "schema": "cli.json.admission.reattest/1"
   },
+  "airlock.decline": {
+    "outcomes": "90ba27c9a5f86e2ce85f8201ce348343e93f32d9d3063e6975a0a4a1ac18a003",
+    "request": "94e9bb9007dfc7a3de200bf46846ebd32ce32f19ebfaba7cf4f28d50b78f6a72",
+    "response": "1c14e24a1a4d2d542bfbd6208d2491d24090ae600eb600aa408876f3f5337706",
+    "schema": "cli.json.airlock.decline/1"
+  },
+  "airlock.list": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "681e4c6456905a43a0cc6c7d83f3847c6d9452b4183f8a8aa2d46f6ab26163ca",
+    "response": "14731de11cc9be0e2c22b315ebec49fa5f299740c562f14ce711dcaa208cf85e",
+    "schema": "cli.json.airlock.list/1"
+  },
   "andon": {
     "outcomes": "494b9b4419351a85043522427ab4236c04e750a867e02c37b7af7b371dae1bf0",
     "request": "a036944ac9a3de695a294a9b69e58346c69439c70acfc1bb4c4af6ae8d02f7a9",
@@ -40,6 +52,18 @@
     "request": "732f76f5e701f5a336a18560184303cc3fc0d888a955d4961e55a33dd0fb1de3",
     "response": "00653bda622261e16666f16634cd5a90b6d76dbdf76ae64c84c8955ff9ed1364",
     "schema": "cli.json.approve/2"
+  },
+  "archive.read": {
+    "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
+    "request": "e8c1c0fe273b097b3410b2a652e69c1c700811e6acf5c7427f051cfb96639fab",
+    "response": "a02767faec5072eb52070e7dfabc42d62fb56483c71e96e9755c8c2ddd74654a",
+    "schema": "cli.json.archive.read/1"
+  },
+  "archive.rotate": {
+    "outcomes": "90ba27c9a5f86e2ce85f8201ce348343e93f32d9d3063e6975a0a4a1ac18a003",
+    "request": "3a347b61e49e2df7d75da2d732b0cb5179ae9e2d50b451f2540398b4a92742a0",
+    "response": "140782bfe2be996464eadd391eb9d4bae15e3685e5d3a8bdf3075985ba25bb21",
+    "schema": "cli.json.archive.rotate/1"
   },
   "attachment.read": {
     "outcomes": "4482168ec259eab5b9ab430d3243b939de9837c6319e23e8521f66b72f48b0bf",

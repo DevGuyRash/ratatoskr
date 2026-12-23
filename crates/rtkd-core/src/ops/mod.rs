@@ -11,6 +11,9 @@ use serde_json::Value;
 use std::{path::PathBuf, sync::Arc};
 use tokio::sync::watch;
 
+mod airlock;
+mod archive;
+mod backup;
 pub(crate) mod bridge;
 mod call;
 pub mod config;
@@ -131,7 +134,10 @@ pub fn unavailable(operation: OperationId, reason: &'static str) -> Result<Value
 }
 
 pub fn domain(error: impl HasOutcome) -> Error {
-    Error::refused(error.outcome(), "daemon operation")
+    match error.proposal() {
+        Some(proposal) => Error::Ceremony(proposal),
+        None => Error::refused(error.outcome(), "daemon operation"),
+    }
 }
 
 /// Route an exhaustive typed request to exactly one family module.
@@ -190,6 +196,9 @@ pub async fn dispatch_with_caller(
                 | OperationId::DelegateCreate
                 | OperationId::DelegateRevoke
                 | OperationId::SecretBackup
+                | OperationId::BackupCreate
+                | OperationId::BackupRestore
+                | OperationId::BackupRead
                 | OperationId::SecretRestore
         ) && !matches!(&request, Request::BudgetApply(input) if matches!(input.command.decode(), Ok(rtk_delivery::BudgetCommand::SelfReport { .. })))
             && context.agents.is_managed().await
@@ -391,6 +400,11 @@ pub async fn dispatch_with_caller(
         | AttachmentRead | Inbox | InboxWatch | Ack | ReactionSend | ProgressSend
         | IntroductionSend | Report | Burn | Checkpoint | ApprovalPropose | ApprovalRevoke => {
             Box::pin(message::dispatch(operation, request, context)).await
+        }
+        AirlockList | AirlockDecline => airlock::dispatch(operation, request, context).await,
+        ArchiveRead | ArchiveRotate => archive::dispatch(operation, request, context).await,
+        BackupCreate | BackupRestore | BackupRead => {
+            Box::pin(backup::dispatch(operation, request, context)).await
         }
         ReminderSet | ReminderList => reminder::dispatch(operation, request, context).await,
         NoticePost | NoticeList | SubscriptionRequest | ReputationInspect | ReputationRespond => {
