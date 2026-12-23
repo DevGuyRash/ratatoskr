@@ -30,11 +30,7 @@ fn enroll(organization: &Organization, gateway: &GatewayService) -> PrincipalId 
     let claim = gateway
         .ask("enroll", &[ticket["handoff"].as_str().unwrap()])
         .unwrap();
-    let redeemed = organization.operation(
-        "enroll",
-        &json!({"new_device": false, "display_name": "",
-                "link": {"step": "redeem-ticket", "claim": claim["claim"]}}),
-    );
+    let redeemed = organization.rtk(&["enroll", "--redeem", claim["claim"].as_str().unwrap()]);
     let installed = gateway
         .ask("install", &[&redeemed["approval"].to_string()])
         .unwrap();
