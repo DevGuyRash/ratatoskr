@@ -280,7 +280,8 @@ impl Endpoint {
     }
 
     /// Bring a statement about an org's root to the broker, which gives it to every device of the
-    /// org that asks, and then to this endpoint and its spaces. Repeating it changes nothing.
+    /// org that asks, and to this endpoint and its spaces, which need no broker's consent to
+    /// follow it. Repeating it changes nothing.
     pub async fn publish_org_root(
         &self,
         client: &BrokerClient,
@@ -293,15 +294,17 @@ impl Endpoint {
             Ok(())
         })
         .await?;
-        let _: AuthorityAck = client
+        let answer: Result<AuthorityAck> = client
             .request(
                 &OrgRootSubmit {
                     statement: statement.clone(),
                 },
                 REQUEST_TIMEOUT,
             )
-            .await?;
-        self.relay_org_root(statement).await
+            .await;
+        let changed = self.relay_org_root(statement).await?;
+        answer?;
+        Ok(changed)
     }
 
     /// Follow what the broker holds about the roots pinned here. Each statement proves itself;

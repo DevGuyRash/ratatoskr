@@ -41,8 +41,9 @@ use std::path::Path;
 const ROOT: &str = "org-root";
 const SIGNER: &str = "org-signer";
 const MAX_TEXT: usize = 2 * 1024 * 1024;
-/// How long an online authority certificate of a new org lasts.
-const AUTHORITY_LIFETIME: DurationMs = DurationMs::from_days(90);
+/// How long an online authority certificate lasts. Nothing renews one under the same root yet:
+/// rotating the root before it lapses does.
+const AUTHORITY_LIFETIME: DurationMs = DurationMs::from_days(365);
 
 /// What `certify` is told about a new org. All of it is public.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -274,7 +275,24 @@ pub async fn certify(directory: &Path) -> Result<()> {
             last_verified_journal_head: None,
         },
     };
-    print(&serde_json::json!({ "org": org, "trust": text(&trust)? }))
+    print(&serde_json::json!({
+        "org": org,
+        "trust": text(&trust)?,
+        "fingerprint": fingerprint(&trust.anchor.root),
+        "rotate_before": lapses(&trust),
+    }))
+}
+
+/// When the authority's certificate lapses. The org stops then, unless its root was rotated or
+/// replaced before, which certifies the authority again.
+fn lapses(trust: &OrgTrust) -> String {
+    trust
+        .configuration
+        .organization
+        .statement
+        .authority
+        .expiry
+        .rfc3339()
 }
 
 /// `current` under another root: the same org, authority and history. A key the org no longer uses
@@ -394,12 +412,12 @@ pub async fn rotate(
         generation: next.anchor.generation,
         issued_at: now(),
         signers,
+        authorities: next.anchor.authorities.clone(),
     };
     confirmed(&mut input, rendered(&rotation), &rotation).await?;
     let rotation = Rotation {
         statement: OrgRootStatement::Rotation {
-            rotation: SignedOrgRootRotation::sign(rotation, &old).map_err(domain)?,
-            authorities: next.anchor.authorities.clone(),
+            rotation: SignedOrgRootRotation::sign(rotation, &old, &new).map_err(domain)?,
         },
         next,
     };
@@ -449,6 +467,7 @@ fn progress(rotation: &Rotation, present: &OrgSigners) -> Result<()> {
         print(&serde_json::json!({
             "trust": text(&rotation.next)?,
             "fingerprint": fingerprint(&rotation.next.anchor.root),
+            "rotate_before": lapses(&rotation.next),
         }))?;
     }
     Ok(())
@@ -538,6 +557,7 @@ pub async fn replace(next: &Path, signers: Vec<VerifyingKey>, threshold: Option<
     print(&serde_json::json!({
         "trust": text(&next)?,
         "fingerprint": fingerprint(&new.verifying_key()),
+        "rotate_before": lapses(&next),
     }))
 }
 
@@ -558,16 +578,24 @@ fn write(path: &Path, bytes: &[u8]) -> Result<()> {
 pub async fn install(state: Option<&Path>, anchor: Option<&Path>) -> Result<()> {
     let mut input = DeviceInput::stdin();
     let trust: OrgTrust = carried(&mut input, "trust", "org trust").await?;
+    // Nothing is written that the authority or a broker would refuse to start with.
+    trust.anchor.org_root().map_err(domain)?;
+    trust
+        .configuration
+        .organization
+        .verify(&trust.anchor.root)
+        .map_err(domain)?;
     if let Some(state) = state {
         let mut configuration = trust.configuration.clone();
         if let Some(present) = crate::roles::authority_provisioning(state)? {
-            if present.organization.statement.org != trust.anchor.org
-                || present.organization.statement.version
-                    > configuration.organization.statement.version
+            let (held, new) = (&present.organization, &configuration.organization);
+            if held.statement.org != trust.anchor.org
+                || held.statement.version > new.statement.version
+                || (held.statement.version == new.statement.version && held != new)
             {
                 return Err(Error::refused(
                     Outcome::PolicyDenied,
-                    "the authority here runs another org, or a newer configuration",
+                    "the authority here runs another org, or a configuration this one does not follow",
                 ));
             }
             configuration.postgres = present.postgres;
@@ -588,9 +616,18 @@ pub async fn install(state: Option<&Path>, anchor: Option<&Path>) -> Result<()> 
     }))
 }
 
-/// Pin the org's root on a stopped client (§18.6 "re-pinning out of band"): the person typed the
-/// fingerprint they were told over another channel, and it has to be the one brought here.
-pub async fn repin(state: &Path, told: &str) -> Result<()> {
+/// What a client pins the org's root in.
+pub enum Pinned<'a> {
+    /// The state of a stopped daemon.
+    State(&'a Path),
+    /// The file an administrator hands to `rtk install --system --broker`. An installed service
+    /// takes its pin from there at every start, so changing its state alone would not last.
+    Provision(&'a Path),
+}
+
+/// Pin the org's root by hand (§18.6 "re-pinning out of band"): the person typed the fingerprint
+/// they were told over another channel, and it has to be the one brought here.
+pub async fn repin(place: Pinned<'_>, told: &str) -> Result<()> {
     let mut input = DeviceInput::stdin();
     let trust: OrgTrust = carried(&mut input, "trust", "org trust").await?;
     let digits = |text: &str| -> String {
@@ -606,8 +643,21 @@ pub async fn repin(state: &Path, told: &str) -> Result<()> {
         ));
     }
     // The key store admits one process: a daemon still running here keeps this from opening it.
-    let _stopped = key_store(&state.join("endpoint"))?;
-    let path = state.join("remote-broker.rce");
+    let mut _stopped = None;
+    let path = match place {
+        Pinned::Provision(file) => file.to_owned(),
+        Pinned::State(state) => {
+            #[cfg(target_os = "linux")]
+            if crate::service::administered(state)?.is_some() {
+                return Err(Error::refused(
+                    Outcome::PolicyDenied,
+                    "an installed service pins what its administrator set: copy its `broker-<service>.rce` from /etc/ratatoskr, run `rtkd org-root repin --provision <copy>`, then `rtk install --system --broker <service>=<copy>`",
+                ));
+            }
+            _stopped = Some(key_store(&state.join("endpoint"))?);
+            state.join("remote-broker.rce")
+        }
+    };
     let mut provision: RemoteBrokerProvision = crate::endpoint::decode_remote_provision(
         &std::fs::read(&path)
             .map_err(|_| Error::refused(Outcome::NotFound, "a pinned remote org here"))?,

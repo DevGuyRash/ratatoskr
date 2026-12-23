@@ -39,20 +39,6 @@ async fn a_rotated_root_is_relayed_and_a_compromised_one_makes_admissions_stale(
     // online key under the new root.
     let now = pki.now();
     let new_root = SigningKey::generate(&mut SeededRng::from_u64(9310), KeyClass::OrgRoot);
-    let mut rotation = SignedOrgRootRotation::sign(
-        OrgRootRotation {
-            org: pki.org,
-            old_root: pki.root.verifying_key(),
-            new_root: new_root.verifying_key(),
-            generation: 1,
-            issued_at: now,
-            signers: pki.signers(),
-        },
-        &pki.root,
-    )
-    .unwrap();
-    let unsigned = rotation.clone();
-    rotation.add_signer(&pki.authority).unwrap();
     let recertified = IdentityAuthorityKeyCertificate::sign(
         pki.org,
         pki.authority.verifying_key(),
@@ -61,15 +47,25 @@ async fn a_rotated_root_is_relayed_and_a_compromised_one_makes_admissions_stale(
         &new_root,
     )
     .unwrap();
-    let statement = OrgRootStatement::Rotation {
-        rotation,
-        authorities: vec![recertified],
-    };
+    let mut rotation = SignedOrgRootRotation::sign(
+        OrgRootRotation {
+            org: pki.org,
+            old_root: pki.root.verifying_key(),
+            new_root: new_root.verifying_key(),
+            generation: 1,
+            issued_at: now,
+            signers: pki.signers(),
+            authorities: vec![recertified],
+        },
+        &pki.root,
+        &new_root,
+    )
+    .unwrap();
+    let unsigned = rotation.clone();
+    rotation.add_signer(&pki.authority).unwrap();
+    let statement = OrgRootStatement::Rotation { rotation };
     // Without the org's signer it does not verify.
-    let unsigned = OrgRootStatement::Rotation {
-        rotation: unsigned,
-        authorities: Vec::new(),
-    };
+    let unsigned = OrgRootStatement::Rotation { rotation: unsigned };
     assert!(alice.endpoint.relay_org_root(unsigned).await.is_err());
     assert!(
         alice

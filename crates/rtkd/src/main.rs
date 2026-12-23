@@ -118,8 +118,12 @@ enum OrgRootStep {
     },
     /// Pin another root on this stopped client, once its fingerprint is the one you were told.
     Repin {
-        #[arg(long)]
-        state_dir: PathBuf,
+        #[arg(long, required_unless_present = "provision")]
+        state_dir: Option<PathBuf>,
+        /// In place of a state directory: the broker file of an installed service, to give to
+        /// `rtk install --system --broker` afterwards.
+        #[arg(long, conflicts_with = "state_dir")]
+        provision: Option<PathBuf>,
         #[arg(long)]
         fingerprint: String,
     },
@@ -563,8 +567,21 @@ fn entry() -> Result<()> {
                 }
                 OrgRootStep::Repin {
                     state_dir,
+                    provision,
                     fingerprint,
-                } => org_root::repin(&state_dir, &fingerprint).await,
+                } => {
+                    let place = match (&state_dir, &provision) {
+                        (_, Some(file)) => org_root::Pinned::Provision(file),
+                        (Some(state), None) => org_root::Pinned::State(state),
+                        (None, None) => {
+                            return Err(Error::refused(
+                                Outcome::Malformed,
+                                "--state-dir or --provision",
+                            ));
+                        }
+                    };
+                    org_root::repin(place, &fingerprint).await
+                }
             }
         }),
         #[cfg(any(unix, windows))]
