@@ -80,13 +80,13 @@ pub struct PolicyChange {
     pub verified_within: Option<crate::VerifiedWithin>,
     /// How many distinct named approvers an operation that needs approval requires (§6.9).
     pub approval_threshold: Option<usize>,
+    /// Who may write which register (§6.13): the complete table.
+    pub register_writers: Option<BTreeMap<String, crate::RegisterWriters>>,
     /// The auto-admit rule to set, with the label its author was shown for it (§13.2). It sets
     /// the join mode with it; any other join mode ends the rule.
     pub auto_admit: Option<(crate::AutoAdmitRule, rtk_types::ConfidentialityLabel)>,
     /// Directory card fields to change (§13.1).
     pub card: Option<crate::CardEdit>,
-    /// Who may write which register (§6.13): the complete table.
-    pub register_writers: Option<BTreeMap<String, crate::RegisterWriters>>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Change {
@@ -525,6 +525,17 @@ impl Endpoint {
                 }
                 next.approval_threshold = value;
             }
+            if let Some(value) = options.register_writers {
+                // Judged here alone: members apply the table as it was sequenced.
+                if value
+                    .values()
+                    .flat_map(|writers| &writers.roles)
+                    .any(|role| !next.roles.contains_key(role))
+                {
+                    return Err(Outcome::NotFound.into());
+                }
+                next.register_writers = value;
+            }
             let lists = |policy: &TemplatePolicy| {
                 policy.discoverability == rtk_types::Discoverability::Listed
             };
@@ -545,17 +556,6 @@ impl Endpoint {
                 next.auto_admit = Some(rule);
             } else if next.policy.join_mode != rtk_proto::JoinMode::AutoAdmit {
                 next.auto_admit = None;
-            }
-            if let Some(value) = options.register_writers {
-                // Judged here alone: members apply the table as it was sequenced.
-                if value
-                    .values()
-                    .flat_map(|writers| &writers.roles)
-                    .any(|role| !next.roles.contains_key(role))
-                {
-                    return Err(Outcome::NotFound.into());
-                }
-                next.register_writers = value;
             }
             let group = options.group.unwrap_or_else(|| record.group.clone());
             let mut before_hold = record.policy.clone();
@@ -658,6 +658,7 @@ impl Endpoint {
                     }),
                 ),
             )?;
+            crate::outbox::note_change(ctx, space, carrier)?;
             let outbox = if group != record.group {
                 crate::outbox::prepare_membership(ctx, space, Some(carrier))?;
                 record = space::load(ctx.tx, space)?;
@@ -798,6 +799,7 @@ impl Endpoint {
                 };
                 policy.visibility = record.policy.policy.discoverability;
                 policy.confidentiality = record.policy.policy.confidentiality;
+                policy.webhooks = record.policy.policy.webhooks_allowed;
                 let departures = crate::local_broker::departures(ctx, &record)?;
                 let mut policy = policy.with_departures(&departures);
                 crate::join::apply_listing(ctx, &record, stored.as_ref(), &mut policy)?;
@@ -1062,7 +1064,7 @@ pub(crate) fn replace_pending(
 
 /// A policy change replaces the policy bundle, never what changes only by its own sequenced,
 /// signed controls (§12.2): who is a member, the authority snapshots, named roles, grants,
-/// revocations, replacement authority and issuer keys. Its author's copy of those says nothing.
+/// revocations, replacement authority, issuer keys and the moderator. Its author's copy of those says nothing.
 fn keep_governance(
     current: &space::SpacePolicy,
     mut next: space::SpacePolicy,
@@ -1080,6 +1082,7 @@ fn keep_governance(
     next.unsequenced = current.unsequenced.clone();
     next.departed = current.departed.clone();
     next.issuers = current.issuers.clone();
+    next.reporting = current.reporting.clone();
     next
 }
 pub(crate) fn check_commit(

@@ -78,7 +78,7 @@ pub struct ListingView {
 /// up to but not including the second. Two equal hours are the whole day.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct QuietHoursShown {
+pub struct DeclaredQuietHours {
     #[schemars(range(max = 23))]
     pub from: u8,
     #[schemars(range(max = 23))]
@@ -107,7 +107,7 @@ pub struct AvailabilityView {
     pub principal: PrincipalId,
     pub dormant_capable: bool,
     /// Left out unless the member chose to show them.
-    pub quiet_hours: Option<QuietHoursShown>,
+    pub quiet_hours: Option<DeclaredQuietHours>,
     #[schemars(with = "Via<Timestamp>")]
     pub declared_at: Timestamp,
 }

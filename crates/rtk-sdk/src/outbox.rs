@@ -911,6 +911,24 @@ pub(crate) fn generation_in_flight(tx: &Tx<'_>, space: SpaceId) -> Result<bool> 
     Ok(false)
 }
 
+/// This device's newest change of a space's policy or of somebody's authority there, by space.
+const NEWEST_CHANGE: &str = "newest-policy-change";
+pub(crate) fn note_change(ctx: &Ctx<'_>, space: SpaceId, id: OutboxId) -> Result<()> {
+    ctx.tx.put(NEWEST_CHANGE, space.as_bytes(), &id)
+}
+/// Whether that change is not applied here yet, so that this device still judges by what it is
+/// about to replace.
+pub(crate) fn change_unapplied(tx: &Tx<'_>, record: &SpaceRecord) -> Result<bool> {
+    let Some(id) = tx.get::<OutboxId>(NEWEST_CHANGE, record.space.as_bytes())? else {
+        return Ok(false);
+    };
+    Ok(match load(tx, id)?.map(|entry| entry.state) {
+        None | Some(EntryState::Failed(_)) => false,
+        Some(EntryState::Accepted { seq, .. }) => record.cursor < seq,
+        Some(_) => true,
+    })
+}
+
 /// Queue an already prepared commit after everything queued before it.
 pub(crate) fn queue_commit(
     ctx: &mut Ctx<'_>,
@@ -1490,12 +1508,6 @@ pub(crate) fn sendable(
         }
         if let Some(entry) = &next
             && crate::space_management::native_commit(ctx.tx, entry.id)?
-        {
-            continue;
-        }
-        // A screened drop-box deposit waits for the broker's receipt (§13.5).
-        if let Some(entry) = &next
-            && crate::links::holds_deposit(ctx, entry.id)?
         {
             continue;
         }

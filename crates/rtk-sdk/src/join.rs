@@ -121,8 +121,11 @@ pub struct JoinRequestInfo {
     /// Where the device declares it sends what it reads, and whether the host operates it as far
     /// as this endpoint knows (§3.4 path 4).
     pub destinations: Vec<(rtk_labels::inventory::Destination, bool)>,
-    /// This endpoint approved it, and nobody came in by it yet: a decline still takes that back.
+    /// Somebody approved it, and nobody came in by it yet. A decline takes that back until
+    /// the requester's answer is being carried out.
     pub approved: bool,
+    /// Whose device approved it, this one or another: only that device takes it back.
+    pub approved_by: Option<(PrincipalId, DeviceId)>,
 }
 fn info(ctx: &Ctx<'_>, pending: PendingJoinRequest) -> Result<JoinRequestInfo> {
     let facts = crate::facts::load(ctx.tx, pending.requester)?
@@ -131,6 +134,11 @@ fn info(ctx: &Ctx<'_>, pending: PendingJoinRequest) -> Result<JoinRequestInfo> {
         .entry(pending.device)
         .ok_or_else(|| crate::store::missing("join requester's device"))?;
     let credential = &facts.credential.statement;
+    let approved_by = match crate::join_flow::decision(ctx, pending.request)? {
+        Decision::Approved | Decision::Admitting => Some((ctx.principal()?, ctx.inner.device)),
+        Decision::Elsewhere(principal, device) => Some((principal, device)),
+        Decision::None | Decision::Final => None,
+    };
     // The requester does not know yet who the host of the space is.
     let host = match crate::space::find(ctx.tx, pending.space)? {
         Some(record) => crate::label_state::host_parties(ctx, pending.space, &record.policy)?,
@@ -157,7 +165,8 @@ fn info(ctx: &Ctx<'_>, pending: PendingJoinRequest) -> Result<JoinRequestInfo> {
         client_class: pending.client_class,
         note: pending.note,
         expires: pending.expires,
-        approved: crate::join_flow::decision(ctx, pending.request)? == Decision::Approved,
+        approved: approved_by.is_some(),
+        approved_by,
     })
 }
 
@@ -290,8 +299,12 @@ impl Endpoint {
                 {
                     continue;
                 }
-                // One that lapsed, or that this principal may no longer decide, is not shown.
+                // One that lapsed, that this principal may no longer decide, or whose requester
+                // is in by now is not shown.
                 if let Ok(pending) = crate::receive::verdict(pending_request(ctx, pending.request))?
+                    && !crate::space::roster(ctx, pending.space)?
+                        .iter()
+                        .any(|member| member.principal == pending.requester)
                 {
                     requests.push(info(ctx, pending)?);
                 }
@@ -402,6 +415,10 @@ pub(crate) fn store_join_request(
     {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
+    // What was decided stays as it was when it was decided.
+    if crate::join_flow::decision(ctx, request)? != Decision::None {
+        return Ok(());
+    }
     ctx.tx.put(
         kind::JOIN_REQUEST,
         request.as_bytes(),
@@ -498,7 +515,8 @@ impl crate::BrokerClient {
         };
         let genuine = match (met, kt) {
             (Err(SdkError::Outcome(Outcome::TargetUnavailable)), Some(kt)) => {
-                let proof = crate::transparency::principal_lookup(kt, owner).await?;
+                let proof =
+                    crate::transparency::fetch_proof(&kt.network, &kt.broker, owner).await?;
                 endpoint
                     .run(move |ctx| verify_card_by_kt(ctx, &card, false, &proof))
                     .await?

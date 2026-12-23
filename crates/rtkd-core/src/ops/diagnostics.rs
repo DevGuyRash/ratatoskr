@@ -42,8 +42,7 @@ pub(super) async fn dispatch(
                 .space_info(input.space)
                 .await
                 .map_err(domain)?;
-            let value = rtk_codec::to_vec(&input.write.value)
-                .map_err(|_| Error::malformed("register value"))?;
+            let value = rtk_sdk::encode_json(&input.write.value).map_err(domain)?;
             endpoint
                 .endpoint()
                 .write_register(
@@ -1299,7 +1298,7 @@ fn state_value(
         register: write.register.clone(),
         seq: message.message.seq,
         author: message.author,
-        value: write.value.clone(),
+        value: rtk_sdk::decode_untyped(&write.value).into(),
     }))
 }
 
@@ -1628,7 +1627,10 @@ async fn preflight_other(
                 .map_err(|_| Error::malformed("request capability"))?;
             (
                 request.operation.clone(),
-                rtk_codec::to_vec(&request.args),
+                // Exactly the bytes the submission would seal.
+                Ok(endpoint
+                    .encode_arguments(&request.operation, &request.args)
+                    .map_err(domain)?),
                 ActionKind::Operation,
             )
         }

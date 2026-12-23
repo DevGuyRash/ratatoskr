@@ -85,6 +85,8 @@ pub use acceptance::{AcceptanceView, EvidenceCitation};
 mod andon;
 mod approval;
 mod archive;
+mod arguments;
+pub use arguments::{DecodedValue, canonical_json, decode_json, decode_untyped, encode_json};
 mod attachment;
 mod auto_admit;
 pub use auto_admit::AutoAdmitRule;
@@ -99,7 +101,10 @@ mod bundle;
 mod burn;
 mod capability;
 pub use bridge_approval::{
-    BridgeAsk, BridgeAttachment, EgressWebhook, OP as BRIDGE_ATTACH_OP, StandingApproval,
+    ATTACHMENT as BRIDGE_ATTACHMENT_CONTROL, ApprovalAsk, BridgeAnnouncement, BridgeApproved,
+    BridgeAttachment, BridgeDeclaration, EgressWebhook, MIRROR_APPROVAL, OP as BRIDGE_ATTACH_OP,
+    RELAY_LABEL, StandingApproval, UNPROTECTED_FIELDS, attachment_of, platform_display,
+    platform_effect,
 };
 pub use bridge_support::{BridgeCandidate, BridgeMessage, ControlRecord, MessageFacts};
 mod burn_sync;
@@ -110,6 +115,8 @@ mod compaction;
 mod conformance;
 mod consent;
 mod consent_review;
+mod contacts;
+mod contradiction;
 mod coordination;
 mod delegate;
 mod derivation;
@@ -126,6 +133,7 @@ mod endpoint;
 mod error;
 mod evidence;
 mod extension;
+pub mod external;
 pub use egress::{EgressGrowth, StandingPath};
 mod facts;
 mod transparency;
@@ -203,6 +211,10 @@ mod request_lifecycle;
 mod safety;
 mod search;
 mod summary;
+#[cfg(feature = "surface")]
+mod surface;
+#[cfg(feature = "surface")]
+pub use surface::HistoricalMessage;
 mod transmission;
 pub use summary::{CONTROL as SUMMARY_CONTROL, SummaryContent};
 mod secret_carry;
@@ -245,6 +257,7 @@ pub use client::{
     SessionStep,
 };
 pub use conformance::{ReleaseTrust, VerifiedRelease};
+pub use contradiction::{Acknowledge, Fork, Regression, Trouble};
 pub use delegate::{DelegateAttribution, DelegateContext, DelegateRequestInfo, DelegatedEndpoint};
 pub use derivation::{
     DerivedContent, ExportSelection, ExportSystem, ProjectionCopy, ProjectionManifest,
@@ -252,8 +265,8 @@ pub use derivation::{
 pub use dispatch::{Dispatched, InboxEntry, InboxState, SealedBodyView, WakeLimits};
 pub use effect::{
     CLAIM_LEASE, CallResult, Disclosure, DisclosureEvidence, EffectOutcome, EffectPermit,
-    EffectRunner, EffectTarget, ExternalDeclaration, ExternalResponse, ExternalSystem, HttpSystem,
-    LookupAnswer,
+    EffectRunner, EffectStanding, EffectTarget, ExternalDeclaration, ExternalResponse,
+    ExternalSystem, HttpSystem, LookupAnswer,
 };
 pub use endpoint::{Endpoint, EndpointConfig, Identity, TrustAnchors};
 pub use error::{Result, SdkError};
@@ -297,11 +310,14 @@ pub use recovery_evidence::{
     DeviceState, EpochObservation, PeerGeneration, StartupChallenge, StartupEvidence,
 };
 pub use reinitialize::{
-    RecoveryAgreement, RecoveryMembership, ReinitializationDecision, ReinitializationPlan,
+    RecoveryAgreement, RecoveryAnswer, RecoveryInvitation, RecoveryMembership, RecoveryProposal,
+    ReinitializationDecision, ReinitializationPlan,
 };
 pub use rejoin::{RejoinRequest, RejoinState, StartupState};
 pub use reporting::{
-    EncryptedReport, REPORT_OPERATION, ReportPlan, ReportRecipient, ReportSystem, ReportingPolicy,
+    EncryptedReport, MAX_REASON, MAX_REPORTED, REPORT_OPERATION, ReceivedReport, ReportBundle,
+    ReportPlan, ReportRecipient, ReportSystem, ReportedMessage, Reporting, ReportingPolicy,
+    VerifiedMessage,
 };
 pub use reputation::{
     REPUTATION_HALF_LIFE, REPUTATION_RESPONSE_CONTROL, ReputationResponse, ReputationSignal,
@@ -309,6 +325,8 @@ pub use reputation::{
 };
 pub use rtk_broker::quorum::QuorumTarget;
 pub use rtk_identity::{BindingEvidence, BindingRevocationProof};
+pub use rtk_kt::ForkResponse;
+pub use rtk_retention::report::REPORTING_LIMITS;
 pub use space::{
     AirlockItem, DirectSpace, Invitation, JoinDecision, JoinOffer, MembershipChanges,
     PendingAdmission, PolicyStatement, RegisterWriters, SpaceInfo, SpaceKind, SpacePolicy,

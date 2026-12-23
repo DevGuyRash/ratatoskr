@@ -85,7 +85,7 @@ pub(super) async fn availability(
         dormant_capable: declared.dormant_capable,
         quiet_hours: declared
             .quiet_hours
-            .map(|hours| rtk_api::dto::QuietHoursShown {
+            .map(|hours| rtk_api::dto::DeclaredQuietHours {
                 from: hours.from,
                 until: hours.until,
             }),

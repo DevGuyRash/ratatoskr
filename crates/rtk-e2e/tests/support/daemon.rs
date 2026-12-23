@@ -462,6 +462,7 @@ async fn canonical(backend: super::common::Backend) {
     request_lifecycle(&a, space, message.thread).await;
     let burned = completed(
         a.call::<ops::Burn>(&BurnRequest {
+            preserve_for_report: None,
             message: message.message,
         })
         .await,
@@ -542,14 +543,12 @@ async fn request_lifecycle(
     assert_eq!(result.state, RequestStateView::OperationallyClosed);
     assert!(result.result.is_some());
     assert!(!result.accepted, "a completed result is not acceptance");
-    assert_eq!(
-        completed(
-            daemon
-                .call::<ops::RequestGet>(&RequestRef { space, request })
-                .await
-        ),
-        result
+    let read = completed(
+        daemon
+            .call::<ops::RequestGet>(&RequestRef { space, request })
+            .await,
     );
+    assert_eq!(read.status, result);
 }
 async fn wait_message(daemon: &Daemon, space: rtk_types::SpaceId, query: &str) -> MessageView {
     tokio::time::timeout(WAIT, async {

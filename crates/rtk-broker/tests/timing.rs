@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use common::*;
 use rtk_broker::config::{Rate, RateLimits};
-use rtk_broker::{LinkRequest, LinkResponse, LinkService};
+use rtk_broker::{LinkAnswer, LinkRequest, LinkService};
 use rtk_proto::{CursorRead, Frame};
 use rtk_types::{Outcome, Seq, SpaceId};
 
@@ -60,17 +60,14 @@ struct Expiring {
 }
 
 impl LinkService for Expiring {
-    fn serve(
-        &self,
-        request: LinkRequest,
-    ) -> Pin<Box<dyn Future<Output = Option<LinkResponse>> + Send + '_>> {
+    fn serve(&self, request: LinkRequest) -> Pin<Box<dyn Future<Output = LinkAnswer> + Send + '_>> {
         Box::pin(async move {
             self.entered.notify_one();
             if request.id == "expired" {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             self.finished.notify_one();
-            None
+            LinkAnswer::NotFound
         })
     }
 }

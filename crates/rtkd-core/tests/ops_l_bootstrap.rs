@@ -375,5 +375,5 @@ async fn request_result_honors_the_supplied_fence_and_does_not_claim_acceptance(
             .call::<ops::RequestGet>(&RequestRef { space, request })
             .await,
     );
-    assert_eq!(reopened, closed);
+    assert_eq!(reopened.status, closed);
 }

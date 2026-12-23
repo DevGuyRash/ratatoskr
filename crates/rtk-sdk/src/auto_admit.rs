@@ -84,18 +84,56 @@ pub(crate) fn permits(policy: &SpacePolicy, agent: PrincipalId, org: OrgId) -> b
             .is_some_and(|rule| rule.admits(org))
 }
 
-/// Judge a join request by what the space demands now, whoever approved it under `approved` and
-/// whatever held then: when it is approved, and again when its offer is about to be admitted.
+/// Judge the join request of `intent` by what holds now, whoever approved it under `approved` and
+/// whatever held then: when it is approved, and again in the transaction that admits.
+///
+/// An approval can wait at its requester for two weeks. It lets somebody in only if it could be
+/// given again now. This is everything that ends one, and where that is asked at admission:
+///
+/// - The requester is removed or leaves: `governance::follow_roster` ends its requests and every
+///   invitation to it at each member that applies the commit, and `space::accept_welcome` ends
+///   all of them at a device that was away. There is no ban that outlasts a removal.
+/// - The requester came in another way: here.
+/// - The approver takes it back: here. Only the device that approved can, because it alone holds
+///   the invitation.
+/// - A rule ends, names another agent, or no longer covers the requester's org: here.
+/// - The space becomes invite-only: here.
+/// - The space becomes host-confidential, by its least label or by the one it earned: here.
+/// - A change of the policy or of somebody's authority by this device is on its way: here. It
+///   counts from when it was made, so nobody slips in before it is sequenced. One by another
+///   member counts from its sequencing: an Add made without it is refused for its generation.
+/// - The members go on in another space without the requester, or any other policy, such as the
+///   approved destinations and the limit of newcomers: `space::check_admission`, from the policy
+///   of now. The template's floor for the approver: `space::admit_device`.
+/// - The approver loses the right, its device or its place in the space, is in a recovery window,
+///   or the space is held: `space::admit_device`, before this.
+/// - Time: the request, the invitation and the requester's consent each run out on their own.
+///
+/// Taking a space out of the directory ends nothing: it stops new requests at the broker.
 pub(crate) fn judge_request(
     ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
-    requester: PrincipalId,
+    intent: &crate::JoinIntent,
     approved: &SpacePolicy,
 ) -> Result<()> {
+    // The driver of the exchange asks again once the change is sequenced.
+    if crate::outbox::change_unapplied(ctx.tx, record)? {
+        return Err(Outcome::CasConflict.into());
+    }
     let me = ctx.principal()?;
-    let by_rule = is_agent(&record.policy, me);
+    let requester = intent.requester;
+    let inside = space::roster(ctx, record.space)?
+        .iter()
+        .any(|member| member.principal == requester);
+    if inside
+        || crate::join_flow::withdrawn(ctx, intent.request)?
+        || record.policy.policy.join_mode == rtk_proto::JoinMode::InviteOnly
+    {
+        return Err(Outcome::NotAdmitted.into());
+    }
     // What was approved by a rule rests on it: once it is gone or no longer covers the requester,
     // no person ever approved the request.
+    let by_rule = is_agent(&record.policy, me);
     if by_rule || is_agent(approved, me) {
         let org = crate::facts::load(ctx.tx, requester)?
             .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?
@@ -187,6 +225,21 @@ impl Endpoint {
             next.auto_admit = Some(rule);
             let decision = earned(ctx, &record, &next)?;
             Ok((decision.label, decision.render()))
+        })
+        .await
+    }
+
+    /// Whether the space's rule would let `principal` in again after a removal. A rule names orgs
+    /// and there is no ban, so whoever removes somebody has to end or narrow the rule as well.
+    pub async fn rule_readmits(&self, space: SpaceId, principal: PrincipalId) -> Result<bool> {
+        self.run(move |ctx| {
+            let record = space::load(ctx.tx, space)?;
+            let Some(facts) = crate::facts::load(ctx.tx, principal)? else {
+                return Ok(false);
+            };
+            let org = facts.credential.statement.org;
+            let rule = record.policy.auto_admit.as_ref();
+            Ok(rule.is_some_and(|rule| rule.agent != principal && rule.admits(org)))
         })
         .await
     }

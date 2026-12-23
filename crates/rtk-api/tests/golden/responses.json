@@ -52,6 +52,28 @@
     },
     "schema": "cli.json.andon/2"
   },
+  "approval.list": {
+    "operation": "approval.list",
+    "reply": {
+      "result": {
+        "items": [
+          {
+            "message": {
+              "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "seq": 0,
+              "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "operation": "bridge:attach",
+            "rendered": "Attach bridge.",
+            "requester": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ],
+        "next_cursor": "page-2"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.approval.list/1"
+  },
   "approval.propose": {
     "operation": "approval.propose",
     "reply": {
@@ -304,6 +326,51 @@
     },
     "schema": "cli.json.bridge.list/2"
   },
+  "bridge.proposals": {
+    "operation": "bridge.proposals",
+    "reply": {
+      "result": {
+        "items": [
+          {
+            "proposal": "BgJpZCNwcm9wb3NhbDpoaTVkdW9yMmhpNWR1b3IyaGk1ZHVvcjJoaQVjbGFzcw5odW1hbi1hcHByb3ZhbAZleHBpcnnAp+aijDQIZGVjaXNpb27+AgwFb3BfaWQNYnJpZGdlLmF0dGFjaAZleHBpcnmAtZ2kjDQIZGVjaXNpb24HYXBwcm92ZQhzcGFjZV9pZCBzcGFjZTphZWFxY2FpYmFlYXFjYWliYWVhcWNhaWJhZQlvcF9kaWdlc3SSIf5Y4FyCpjLCxz2OEA5hBPncPAnKuRaM4k/lJJ+ocApub3RfYmVmb3JlgNjBoow0CnJlcXVlc3RfaWQicmVxdWVzdDphNGRxb2J5aGE0ZHFvYnloYTRkcW9ieWhhNAthcmdzX2RpZ2VzdILYoCS5Ur6EbxzsWxOlUsk6qfhh0ldS6zbCn5pRH9QvDHNjb3BlX2RpZ2VzdIvAl/J3qhOA/iOE9bm97HUxGgEJvV6Yeq+9dTG7DXmiEXBvbGljeV9nZW5lcmF0aW9uAxJhcHByb3Zlcl9wcmluY2lwYWwkcHJpbmNpcGFsOmF5ZGFtYnFnYXlkYW1icWdheWRhbWJxZ2F5EnJlcXVlc3RfZ2VuZXJhdGlvbgEJcHJpbmNpcGFsJHByaW5jaXBhbDphdWNxa2JpZmF1Y3FrYmlmYXVjcWtiaWZhdQpjcmVhdGVkX2F0gNjBoow0",
+            "registration": "registration:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "rendered": "Confirm bridge-proposed operation deploy.",
+            "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ],
+        "next_cursor": "page-2"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.bridge.proposals/1"
+  },
+  "contact.set": {
+    "operation": "contact.set",
+    "reply": {
+      "result": {
+        "alias": "Ally",
+        "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.contact.set/1"
+  },
+  "contact.list": {
+    "operation": "contact.list",
+    "reply": {
+      "result": {
+        "items": [
+          {
+            "alias": "Ally",
+            "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ],
+        "next_cursor": "page-2"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.contact.list/1"
+  },
   "bundle.export": {
     "operation": "bundle.export",
     "reply": {
@@ -347,7 +414,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.burn/2"
+    "schema": "cli.json.burn/3"
   },
   "call.end": {
     "operation": "call.end",
@@ -925,6 +992,7 @@
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
         "principal_kind": "service",
         "approved": false,
+        "approved_by": null,
         "key_custody": "operated-by Example Org",
         "destinations": [
           {
@@ -956,6 +1024,7 @@
             "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
             "principal_kind": "service",
             "approved": false,
+            "approved_by": null,
             "key_custody": "operated-by Example Org",
             "destinations": [
               {
@@ -7534,14 +7603,121 @@
             },
             "secret": null,
             "text": "completed surface response",
-            "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "state": "validated",
+            "trust": "member-verified",
+            "content": null,
+            "reply": {
+              "target": "resolved",
+              "quote": {
+                "status": "unverified-quote",
+                "text": "as quoted"
+              },
+              "cross_thread": false,
+              "depth": 2,
+              "depth_verified": true
+            },
+            "mentions": [
+              {
+                "target": {
+                  "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+                },
+                "start": 0,
+                "end": 9,
+                "state": "valid"
+              },
+              {
+                "target": {
+                  "role": {
+                    "role": "reviewers",
+                    "membership_epoch": 57
+                  }
+                },
+                "start": 10,
+                "end": 20,
+                "state": "mention-unresolved"
+              }
+            ],
+            "supersedes": {
+              "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "seq": 5,
+              "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "superseded_by": {
+              "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "seq": 9,
+              "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "provenance": null
+          },
+          {
+            "at": 1000,
+            "attachments": [],
+            "author": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "kind": "request",
+            "message": {
+              "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "seq": 7,
+              "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "refs": [],
+            "reply_to": null,
+            "secret": null,
+            "text": null,
+            "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "state": "validated",
+            "trust": "member-verified",
+            "content": {
+              "kind": "request",
+              "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "parent_request": null,
+              "operation": "example.review",
+              "arguments": {
+                "form": "unvalidated",
+                "value": {
+                  "path": "src/lib.rs",
+                  "depth": 2
+                }
+              },
+              "deadline": 5000,
+              "independently_reproducible_evidence": false
+            },
+            "reply": null,
+            "mentions": [],
+            "supersedes": null,
+            "superseded_by": null,
+            "provenance": null
+          },
+          {
+            "at": 1000,
+            "attachments": [],
+            "author": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "kind": "text",
+            "message": {
+              "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "seq": 7,
+              "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "refs": [],
+            "reply_to": null,
+            "secret": null,
+            "text": null,
+            "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "state": "awaiting-view",
+            "trust": "member-verified",
+            "content": null,
+            "reply": null,
+            "mentions": [],
+            "supersedes": null,
+            "superseded_by": null,
+            "provenance": null
           }
         ],
         "next_cursor": "page-2"
       },
       "status": "completed"
     },
-    "schema": "cli.json.inbox/3"
+    "schema": "cli.json.inbox/4"
   },
   "inbox.watch": {
     "operation": "inbox.watch",
@@ -7575,14 +7751,121 @@
             },
             "secret": null,
             "text": "completed surface response",
-            "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "state": "validated",
+            "trust": "member-verified",
+            "content": null,
+            "reply": {
+              "target": "resolved",
+              "quote": {
+                "status": "unverified-quote",
+                "text": "as quoted"
+              },
+              "cross_thread": false,
+              "depth": 2,
+              "depth_verified": true
+            },
+            "mentions": [
+              {
+                "target": {
+                  "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+                },
+                "start": 0,
+                "end": 9,
+                "state": "valid"
+              },
+              {
+                "target": {
+                  "role": {
+                    "role": "reviewers",
+                    "membership_epoch": 57
+                  }
+                },
+                "start": 10,
+                "end": 20,
+                "state": "mention-unresolved"
+              }
+            ],
+            "supersedes": {
+              "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "seq": 5,
+              "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "superseded_by": {
+              "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "seq": 9,
+              "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "provenance": null
+          },
+          {
+            "at": 1000,
+            "attachments": [],
+            "author": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "kind": "request",
+            "message": {
+              "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "seq": 7,
+              "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "refs": [],
+            "reply_to": null,
+            "secret": null,
+            "text": null,
+            "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "state": "validated",
+            "trust": "member-verified",
+            "content": {
+              "kind": "request",
+              "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "parent_request": null,
+              "operation": "example.review",
+              "arguments": {
+                "form": "unvalidated",
+                "value": {
+                  "path": "src/lib.rs",
+                  "depth": 2
+                }
+              },
+              "deadline": 5000,
+              "independently_reproducible_evidence": false
+            },
+            "reply": null,
+            "mentions": [],
+            "supersedes": null,
+            "superseded_by": null,
+            "provenance": null
+          },
+          {
+            "at": 1000,
+            "attachments": [],
+            "author": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "kind": "text",
+            "message": {
+              "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "seq": 7,
+              "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "refs": [],
+            "reply_to": null,
+            "secret": null,
+            "text": null,
+            "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "state": "awaiting-view",
+            "trust": "member-verified",
+            "content": null,
+            "reply": null,
+            "mentions": [],
+            "supersedes": null,
+            "superseded_by": null,
+            "provenance": null
           }
         ],
         "next_cursor": "page-2"
       },
       "status": "completed"
     },
-    "schema": "cli.json.inbox.watch/3"
+    "schema": "cli.json.inbox.watch/4"
   },
   "install": {
     "operation": "install",
@@ -7780,14 +8063,22 @@
             },
             "secret": null,
             "text": "completed surface response",
-            "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "state": "link-snapshot",
+            "trust": "external",
+            "content": null,
+            "reply": null,
+            "mentions": [],
+            "supersedes": null,
+            "superseded_by": null,
+            "provenance": null
           }
         ],
         "next_cursor": "page-2"
       },
       "status": "completed"
     },
-    "schema": "cli.json.link.open/4"
+    "schema": "cli.json.link.open/5"
   },
   "link.post": {
     "operation": "link.post",
@@ -7832,14 +8123,22 @@
             },
             "secret": null,
             "text": "completed surface response",
-            "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "state": "link-snapshot",
+            "trust": "external",
+            "content": null,
+            "reply": null,
+            "mentions": [],
+            "supersedes": null,
+            "superseded_by": null,
+            "provenance": null
           }
         ],
         "next_cursor": "page-2"
       },
       "status": "completed"
     },
-    "schema": "cli.json.link.redeem/4"
+    "schema": "cli.json.link.redeem/5"
   },
   "link.revoke": {
     "operation": "link.revoke",
@@ -7895,13 +8194,21 @@
           },
           "secret": null,
           "text": "completed surface response",
-          "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "state": "validated",
+          "trust": "member-verified",
+          "content": null,
+          "reply": null,
+          "mentions": [],
+          "supersedes": null,
+          "superseded_by": null,
+          "provenance": null
         },
         "edited": null
       },
       "status": "completed"
     },
-    "schema": "cli.json.locator.resolve/4"
+    "schema": "cli.json.locator.resolve/5"
   },
   "locator.rotate": {
     "operation": "locator.rotate",
@@ -8014,11 +8321,55 @@
         "secret": null,
         "text": "completed surface response",
         "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "provenance": "verified by the host, not by a member; forgeable by the host"
+        "state": "validated",
+        "trust": "member-verified",
+        "content": null,
+        "reply": {
+          "target": "resolved",
+          "quote": {
+            "status": "unverified-quote",
+            "text": "as quoted"
+          },
+          "cross_thread": false,
+          "depth": 2,
+          "depth_verified": true
+        },
+        "mentions": [
+          {
+            "target": {
+              "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "start": 0,
+            "end": 9,
+            "state": "valid"
+          },
+          {
+            "target": {
+              "role": {
+                "role": "reviewers",
+                "membership_epoch": 57
+              }
+            },
+            "start": 10,
+            "end": 20,
+            "state": "mention-unresolved"
+          }
+        ],
+        "supersedes": {
+          "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "seq": 5,
+          "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "superseded_by": {
+          "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "seq": 9,
+          "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "provenance": null
       },
       "status": "completed"
     },
-    "schema": "cli.json.message.read/3"
+    "schema": "cli.json.message.read/4"
   },
   "message.search": {
     "operation": "message.search",
@@ -8052,14 +8403,52 @@
             },
             "secret": null,
             "text": "completed surface response",
-            "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "state": "validated",
+            "trust": "member-verified",
+            "content": null,
+            "reply": null,
+            "mentions": [],
+            "supersedes": null,
+            "superseded_by": null,
+            "provenance": null
+          },
+          {
+            "at": 1000,
+            "attachments": [],
+            "author": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "kind": "external",
+            "message": {
+              "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "seq": 7,
+              "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "refs": [],
+            "reply_to": null,
+            "secret": null,
+            "text": "build is red",
+            "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "state": "validated",
+            "trust": "external",
+            "content": {
+              "kind": "external",
+              "source": "ci",
+              "event_id": "event-1",
+              "received_at": 900,
+              "value": null
+            },
+            "reply": null,
+            "mentions": [],
+            "supersedes": null,
+            "superseded_by": null,
+            "provenance": "asserted by the member that brought it in, not by its author"
           }
         ],
         "next_cursor": "page-2"
       },
       "status": "completed"
     },
-    "schema": "cli.json.message.search/3"
+    "schema": "cli.json.message.search/4"
   },
   "message.send": {
     "operation": "message.send",
@@ -8127,14 +8516,22 @@
             },
             "secret": null,
             "text": "completed surface response",
-            "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "state": "validated",
+            "trust": "member-verified",
+            "content": null,
+            "reply": null,
+            "mentions": [],
+            "supersedes": null,
+            "superseded_by": null,
+            "provenance": null
           }
         ],
         "next_cursor": "page-2"
       },
       "status": "completed"
     },
-    "schema": "cli.json.notice.list/3"
+    "schema": "cli.json.notice.list/4"
   },
   "notice.post": {
     "operation": "notice.post",
@@ -8569,7 +8966,126 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.report/2"
+    "schema": "cli.json.report/3"
+  },
+  "report.declare": {
+    "operation": "report.declare",
+    "reply": {
+      "result": {
+        "generation": 3,
+        "seq": 7
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.report.declare/1"
+  },
+  "report.list": {
+    "operation": "report.list",
+    "reply": {
+      "result": {
+        "items": [
+          {
+            "at": 1000,
+            "report": {
+              "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "seq": 7,
+              "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "reporter": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ],
+        "next_cursor": "page-2"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.report.list/1"
+  },
+  "report.offer": {
+    "operation": "report.offer",
+    "reply": {
+      "result": {
+        "generation": 3,
+        "seq": 7
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.report.offer/1"
+  },
+  "report.preserve": {
+    "operation": "report.preserve",
+    "reply": {
+      "result": {
+        "message": {
+          "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "seq": 7,
+          "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "until": 5000
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.report.preserve/1"
+  },
+  "report.read": {
+    "operation": "report.read",
+    "reply": {
+      "result": {
+        "limits": "The moderator sees only what is reported.",
+        "messages": [
+          {
+            "content": null,
+            "context": true,
+            "message": {
+              "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "seq": 6,
+              "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "refused": "signature-invalid",
+            "sender_device": null,
+            "verified": false
+          }
+        ],
+        "reason": "harassment",
+        "summary": {
+          "at": 1000,
+          "report": {
+            "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "seq": 7,
+            "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "reporter": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.report.read/1"
+  },
+  "report.recipients": {
+    "operation": "report.recipients",
+    "reply": {
+      "result": {
+        "moderator": {
+          "device": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "expires": 5000,
+          "host_operated": false,
+          "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "retention": 86400000
+        },
+        "offers": [
+          {
+            "device": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "expires": 5000,
+            "host_operated": false,
+            "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "retention": 86400000
+          }
+        ],
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "state": "on"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.report.recipients/1"
   },
   "reputation.inspect": {
     "operation": "reputation.inspect",
@@ -8662,21 +9178,73 @@
     "operation": "request.get",
     "reply": {
       "result": {
-        "accepted": false,
-        "deadline": 5000,
-        "outcome": null,
-        "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "result": {
-          "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "seq": 7,
-          "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        "status": {
+          "accepted": false,
+          "deadline": 5000,
+          "outcome": null,
+          "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "result": {
+            "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "seq": 7,
+            "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "state": "operationally-closed"
         },
-        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "state": "operationally-closed"
+        "request": {
+          "status": "readable",
+          "message": {
+            "at": 1000,
+            "attachments": [],
+            "author": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "kind": "request",
+            "message": {
+              "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "seq": 7,
+              "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "refs": [],
+            "reply_to": null,
+            "secret": null,
+            "text": null,
+            "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "state": "validated",
+            "trust": "member-verified",
+            "content": {
+              "kind": "request",
+              "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "parent_request": null,
+              "operation": "example.review",
+              "arguments": {
+                "form": "unvalidated",
+                "value": {
+                  "path": "src/lib.rs",
+                  "depth": 2
+                }
+              },
+              "deadline": 5000,
+              "independently_reproducible_evidence": false
+            },
+            "reply": null,
+            "mentions": [],
+            "supersedes": null,
+            "superseded_by": null,
+            "provenance": null
+          }
+        },
+        "result": {
+          "status": "unavailable",
+          "message": {
+            "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "seq": 7,
+            "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "outcome": "target-burned"
+        }
       },
       "status": "completed"
     },
-    "schema": "cli.json.request.get/2"
+    "schema": "cli.json.request.get/3"
   },
   "request.redrive": {
     "operation": "request.redrive",
@@ -9209,6 +9777,70 @@
     },
     "schema": "cli.json.space.policy.set_envelope/2"
   },
+  "space.recover": {
+    "operation": "space.recover",
+    "reply": {
+      "result": {
+        "handovers": [
+          {
+            "text": "AQID",
+            "to": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ],
+        "proposal": "proposal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.space.recover/1"
+  },
+  "space.recovery": {
+    "operation": "space.recovery",
+    "reply": {
+      "result": {
+        "broker_regressions": [
+          {
+            "acknowledged_at": null,
+            "broker": 4,
+            "held": 7,
+            "scope": "space"
+          }
+        ],
+        "contradiction": {
+          "acknowledged_at": 1000,
+          "evidence": "authenticated-peer-comparison",
+          "evidence_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+          "fault": {
+            "last_before": 6,
+            "party": "member",
+            "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "guidance": "The other members can go on in a new space without it."
+        },
+        "evidence_gaps": [
+          {
+            "acknowledged_at": null,
+            "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ],
+        "recovered_from": {
+          "agreed": 6,
+          "carried": [
+            {
+              "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "seq": 5,
+              "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+          ],
+          "excluded": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "source": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.space.recovery/1"
+  },
   "space.remove": {
     "operation": "space.remove",
     "reply": {
@@ -9218,7 +9850,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.space.remove/2"
+    "schema": "cli.json.space.remove/3"
   },
   "space.update": {
     "operation": "space.update",
@@ -9258,14 +9890,19 @@
             "register": "plan",
             "seq": 7,
             "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "value": "AAH/"
+            "value": {
+              "form": "unvalidated",
+              "value": {
+                "owner": "alice"
+              }
+            }
           }
         ],
         "next_cursor": "page-2"
       },
       "status": "completed"
     },
-    "schema": "cli.json.state.history/2"
+    "schema": "cli.json.state.history/3"
   },
   "state.read": {
     "operation": "state.read",
@@ -9275,11 +9912,16 @@
         "register": "plan",
         "seq": 7,
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "value": "AAH/"
+        "value": {
+          "form": "unvalidated",
+          "value": {
+            "owner": "alice"
+          }
+        }
       },
       "status": "completed"
     },
-    "schema": "cli.json.state.read/2"
+    "schema": "cli.json.state.read/3"
   },
   "state.watch": {
     "operation": "state.watch",
@@ -9289,11 +9931,16 @@
         "register": "plan",
         "seq": 7,
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "value": "AAH/"
+        "value": {
+          "form": "unvalidated",
+          "value": {
+            "owner": "alice"
+          }
+        }
       },
       "status": "completed"
     },
-    "schema": "cli.json.state.watch/2"
+    "schema": "cli.json.state.watch/3"
   },
   "state.write": {
     "operation": "state.write",
@@ -9303,11 +9950,16 @@
         "register": "plan",
         "seq": 7,
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "value": "AAH/"
+        "value": {
+          "form": "unvalidated",
+          "value": {
+            "owner": "alice"
+          }
+        }
       },
       "status": "completed"
     },
-    "schema": "cli.json.state.write/2"
+    "schema": "cli.json.state.write/3"
   },
   "state.writers": {
     "operation": "state.writers",
@@ -9682,129 +10334,6 @@
     },
     "schema": "cli.json.webhook.verify/5"
   },
-  "admission.reattest": {
-    "operation": "admission.reattest",
-    "reply": {
-      "result": {
-        "generation": 1,
-        "seq": 1
-      },
-      "status": "completed"
-    },
-    "schema": "cli.json.admission.reattest/1"
-  },
-  "disclosure.detail": {
-    "operation": "disclosure.detail",
-    "reply": {
-      "result": {
-        "detail": "B1JlZHVjZWQ="
-      },
-      "status": "completed"
-    },
-    "schema": "cli.json.disclosure.detail/1"
-  },
-  "egress.acknowledge": {
-    "operation": "egress.acknowledge",
-    "reply": {
-      "result": {
-        "proposal": "BgJpZCNwcm9wb3NhbDphYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQVjbGFzcxJkZXN0aW5hdGlvbi1ncm93dGgGZXhwaXJ56AcIZGVjaXNpb24ACXByaW5jaXBhbCRwcmluY2lwYWw6YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEKY3JlYXRlZF9hdAA="
-      },
-      "status": "completed"
-    },
-    "schema": "cli.json.egress.acknowledge/1"
-  },
-  "egress.prepare_join": {
-    "operation": "egress.prepare_join",
-    "reply": {
-      "result": {},
-      "status": "completed"
-    },
-    "schema": "cli.json.egress.prepare_join/1"
-  },
-  "egress.publish": {
-    "operation": "egress.publish",
-    "reply": {
-      "result": {
-        "generation": 1,
-        "seq": 1
-      },
-      "status": "completed"
-    },
-    "schema": "cli.json.egress.publish/1"
-  },
-  "egress.refresh": {
-    "operation": "egress.refresh",
-    "reply": {
-      "result": {
-        "generation": 1,
-        "seq": 1
-      },
-      "status": "completed"
-    },
-    "schema": "cli.json.egress.refresh/1"
-  },
-  "space.inventory": {
-    "operation": "space.inventory",
-    "reply": {
-      "result": {
-        "declarations": [],
-        "declared_destinations": "No member declaration in this fixture.",
-        "egress_changes": [],
-        "egress_declarations": [],
-        "exported_objects": "No disclosures in this fixture.",
-        "history": "BAZyYW5nZXMACWV4cG9zdXJlcwAMbGFzdF9hZHZhbmNlABJyZWdhaW5fYWZ0ZXJfZXBvY2gA",
-        "operator_statements": [],
-        "reductions": [],
-        "roster": "AgVlcG9jaAAHbWVtYmVycwA="
-      },
-      "status": "completed"
-    },
-    "schema": "cli.json.space.inventory/1"
-  },
-  "space.labels.set": {
-    "operation": "space.labels.set",
-    "reply": {
-      "result": {
-        "generation": 1,
-        "seq": 1
-      },
-      "status": "completed"
-    },
-    "schema": "cli.json.space.labels.set/1"
-  },
-  "reminder.set": {
-    "operation": "reminder.set",
-    "reply": {
-      "result": {
-        "at": 1000,
-        "fired_at": null,
-        "late": false,
-        "note": "stand-up",
-        "reminder": "000102030405060708090a0b0c0d0e0f"
-      },
-      "status": "completed"
-    },
-    "schema": "cli.json.reminder.set/1"
-  },
-  "reminder.list": {
-    "operation": "reminder.list",
-    "reply": {
-      "result": {
-        "items": [
-          {
-            "at": 1000,
-            "fired_at": 1001,
-            "late": false,
-            "note": "stand-up",
-            "reminder": "000102030405060708090a0b0c0d0e0f"
-          }
-        ],
-        "next_cursor": "page-2"
-      },
-      "status": "completed"
-    },
-    "schema": "cli.json.reminder.list/1"
-  },
   "airlock.list": {
     "operation": "airlock.list",
     "reply": {
@@ -9885,14 +10414,22 @@
             },
             "secret": null,
             "text": "completed surface response",
-            "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "state": "archived",
+            "trust": "member-verified",
+            "content": null,
+            "reply": null,
+            "mentions": [],
+            "supersedes": null,
+            "superseded_by": null,
+            "provenance": null
           }
         ],
         "next": null
       },
       "status": "completed"
     },
-    "schema": "cli.json.archive.read/1"
+    "schema": "cli.json.archive.read/2"
   },
   "archive.rotate": {
     "operation": "archive.rotate",
@@ -9967,13 +10504,21 @@
             },
             "secret": null,
             "text": "completed surface response",
-            "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "state": "archived",
+            "trust": "member-verified",
+            "content": null,
+            "reply": null,
+            "mentions": [],
+            "supersedes": null,
+            "superseded_by": null,
+            "provenance": null
           }
         ],
         "next": null
       },
       "status": "completed"
     },
-    "schema": "cli.json.backup.read/1"
+    "schema": "cli.json.backup.read/2"
   }
 }

@@ -114,13 +114,13 @@ fn requests(space: SpaceId) -> Value {
 
 async fn admitted(daemon: &Daemon, space: SpaceId, request: rtk_types::RequestId) {
     eventually(async || {
-        let view: RequestView = done(
+        let view: RequestDetail = done(
             daemon,
             &["request", "get"],
             json!({"space": space, "request": request}),
         )
         .await;
-        view.accepted.then_some(())
+        view.status.accepted.then_some(())
     })
     .await;
 }
@@ -209,7 +209,7 @@ async fn a_space_is_listed_joined_by_request_and_unlisted_from_the_cli() {
     .await;
     assert_eq!(
         declared.quiet_hours,
-        Some(QuietHoursShown { from: 22, until: 7 })
+        Some(DeclaredQuietHours { from: 22, until: 7 })
     );
     assert!(declared.dormant_capable);
 
@@ -272,6 +272,8 @@ async fn an_admission_agent_lets_a_requester_in_under_the_label_that_was_shown()
         json!({"space": space, "note": "hello", "introduction": null}),
     )
     .await;
+    let own = json!({"request": asked.request});
+    let own: JoinRequestView = done(outsider, &["join", "get"], own).await;
     admitted(outsider, space, asked.request).await;
 
     let info: SpaceView = done(owner, &["space", "get"], json!({"space": space})).await;
@@ -286,6 +288,14 @@ async fn an_admission_agent_lets_a_requester_in_under_the_label_that_was_shown()
         ConfidentialityLabel::OpenSealed,
         "the member it let in keeps its mark"
     );
+
+    // There is no ban: removing somebody whom a rule covers says what else it takes.
+    let member = json!({"space": space, "principal": own.requester});
+    let (outcome, _) = choose(Some("open-sealed")).await;
+    assert_eq!(outcome, None);
+    let removed: Removal = done(owner, &["space", "remove"], member).await;
+    let returns = removed.returns_by_rule.expect("the rule covers it");
+    assert!(returns.contains("space.auto_admit"), "{returns}");
     drop(daemons);
     broker.shutdown().await;
 }

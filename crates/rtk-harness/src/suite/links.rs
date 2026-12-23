@@ -110,7 +110,6 @@ pub(super) async fn run(
         clock: &clock,
         space: space(),
         lease,
-        pending_deposits: &Default::default(),
         restore: &RestoreDecision::Serve,
         apply: apply_authority::<<SqlitePrimaryStore as JournalApplier>::ApplyTxn>,
     };

@@ -109,12 +109,10 @@ where
         .prepare_read(message, recipients.clone())
         .await
         .unwrap();
-    assert!(
-        matches!(prepared.payload, Payload::Text(ref text) if text.text == "the authorized source")
-    );
-    assert_eq!(prepared.author, member.principal);
-    assert_eq!(prepared.thread, thread);
-    assert_eq!(prepared.reply_to, None);
+    assert_eq!(prepared.view.text.as_deref(), Some("the authorized source"));
+    assert_eq!(prepared.view.author, member.principal);
+    assert_eq!(prepared.view.thread, thread);
+    assert_eq!(prepared.view.reply_to, None);
     let key = [
         space.as_bytes().as_slice(),
         prepared.disclosure.intent.statement.ledger_id.as_bytes(),

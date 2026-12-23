@@ -223,6 +223,15 @@ pub(super) async fn dispatch(
                     .send_modify(|value| *value = value.wrapping_add(1));
                 return stands(operation, &endpoint, growth.space).await;
             }
+            if let Some(answer) =
+                super::recovery::confirm(operation, &endpoint, &held.proposal, &confirmation)
+                    .await?
+            {
+                context
+                    .changes
+                    .send_modify(|value| *value = value.wrapping_add(1));
+                return Ok(answer);
+            }
             let space = match rtk_codec::from_slice(&held.proposal.decision).map_err(domain)? {
                 rtk_sdk::TypedDecision::HumanApproval(decision) => Some(decision.approval.space_id),
                 rtk_sdk::TypedDecision::EgressExpansion { space, .. } => Some(space),
@@ -689,7 +698,7 @@ fn stated(rules: rtk_sdk::AuthorityRules) -> rtk_api::dto::MemberAuthority {
 /// Bring the rights the sequencer enforces in line with a change of authority once it is
 /// sequenced (PRD §11.3). The change is durable already: offline, or where this member may not
 /// do it, the next maintenance round of a member that may does.
-async fn align_sequencer(
+pub(super) async fn align_sequencer(
     endpoint: &EndpointRuntime,
     space: rtk_types::SpaceId,
     queued: Option<rtk_sdk::OutboxId>,
@@ -931,6 +940,9 @@ fn join_request_view(request: rtk_sdk::JoinRequestInfo) -> rtk_api::dto::JoinReq
         untrusted_note: request.note,
         expires: request.expires,
         approved: request.approved,
+        approved_by: request
+            .approved_by
+            .map(|(principal, device)| rtk_api::dto::JoinApprover { principal, device }),
     }
 }
 
@@ -973,7 +985,11 @@ pub async fn join_read(
     }
     Ok(Some(crate::api::completed(
         OperationId::RequestGet,
-        join_view(progress),
+        rtk_api::dto::RequestDetail {
+            status: join_view(progress),
+            request: None,
+            result: None,
+        },
     )?))
 }
 
@@ -1041,6 +1057,24 @@ async fn join_approve(
         .queue_join_decision(input.request, input.approve)
         .await
         .map_err(domain)?;
+    // Somebody else, or another device of this person, may have decided first: the broker knows,
+    // and a decline that changes nothing must not read as one that does.
+    if !input.approve {
+        let settled = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let progress = endpoint.endpoint().join_progress(input.request).await?;
+                match progress.map(|progress| progress.status) {
+                    Some(rtk_sdk::JoinStatus::Pending) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                    status => return Ok::<_, rtk_sdk::SdkError>(status),
+                }
+            }
+        });
+        if let Ok(Ok(Some(rtk_sdk::JoinStatus::Failed(outcome)))) = settled.await {
+            return Err(Error::refused(outcome, "decided elsewhere"));
+        }
+    }
     crate::api::reported(OperationId::JoinApprove, Outcome::DurablyQueued, None, None)
 }
 
