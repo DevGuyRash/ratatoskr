@@ -793,7 +793,7 @@ simple_group!(ClaimCommand { Renew => ClaimRenew, Release => ClaimRelease });
 simple_group!(BridgeCommand { Attach => BridgeAttach, Detach => BridgeDetach, List => BridgeList, Link => BridgeLink, Proposals => BridgeProposals, Confirm => BridgeConfirm });
 simple_group!(ContactCommand { Set => ContactSet, List => ContactList });
 simple_group!(NotifyCommand { Add => NotifyAdd, Remove => NotifyRemove, List => NotifyList });
-simple_group!(GatewayCommand { Start => GatewayStart, Status => GatewayStatus, Stop => GatewayStop });
+simple_group!(GatewayCommand { Install => GatewayInstall, Examine => GatewayExamine, Start => GatewayStart, Status => GatewayStatus, Stop => GatewayStop });
 simple_group!(CallCommand { List => CallList, Start => CallStart, Join => CallJoin, Leave => CallLeave, End => CallEnd, Mute => CallMute, Record => CallRecord, SetSpeakingMode => CallSetSpeakingMode, MediaStatus => CallMediaStatus, AudioWrite => CallAudioWrite, AudioRead => CallAudioRead });
 simple_group!(NoticeCommand { Post => NoticePost, Cancel => NoticeCancel, List => NoticeList });
 simple_group!(MentionCommand { Results => MentionResults, Pull => MentionPull });

@@ -2090,13 +2090,18 @@ where
             if register.token.len() > 4_096 {
                 return Err(BrokerError::refused(Outcome::Malformed));
             }
-            shared
-                .push
-                .register(caller.device, register.platform, &register.token)
-                .map_err(BrokerError::refused)?;
-            shared
-                .push_registrations
-                .insert(caller.device, register.platform);
+            if register.token.is_empty() {
+                shared.push_registrations.remove(caller.device);
+                shared.push.withdraw(caller.device, register.platform);
+            } else {
+                shared
+                    .push
+                    .register(caller.device, register.platform, &register.token)
+                    .map_err(BrokerError::refused)?;
+                shared
+                    .push_registrations
+                    .insert(caller.device, register.platform);
+            }
             Ok(vec![Frame::wrap(
                 0,
                 &wire::Accepted {

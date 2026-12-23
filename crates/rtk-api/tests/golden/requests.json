@@ -1348,5 +1348,10 @@
   },
   "webhook.verify": {
     "registration": "registration:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "gateway.install": {},
+  "gateway.examine": {
+    "assistant": "muse",
+    "record": null
   }
 }

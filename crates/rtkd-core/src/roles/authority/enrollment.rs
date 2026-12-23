@@ -393,6 +393,7 @@ impl Client {
             &destination,
             provision.ca.clone(),
             provision.addresses.clone(),
+            None,
         )?;
         Ok(Self {
             network,

@@ -228,6 +228,8 @@ pub async fn dispatch_with_caller(
                 | OperationId::Install
                 | OperationId::DaemonStart
                 | OperationId::DaemonStop
+                | OperationId::GatewayInstall
+                | OperationId::GatewayExamine
                 | OperationId::GatewayStart
                 | OperationId::GatewayStop
                 | OperationId::DelegateCreate
@@ -543,9 +545,8 @@ pub async fn dispatch_with_caller(
         }
         CapabilityWithdraw => withdrawal::dispatch(operation, request, context).await,
         ConsentBrokerFilter => governance::broker_consent(operation, request, context).await,
-        GatewayStart | GatewayStatus | GatewayStop | DelegateCreate | DelegateRevoke => {
-            gateway::dispatch(request, context).await
-        }
+        GatewayInstall | GatewayExamine | GatewayStart | GatewayStatus | GatewayStop
+        | DelegateCreate | DelegateRevoke => gateway::dispatch(request, context).await,
         WebhookRegister | WebhookGet | WebhookList | WebhookRemove | WebhookVerify
         | WebhookRotate | WebhookRedrive | BridgeAttach | BridgeDetach | BridgeList
         | BridgeLink | BridgeProposals | BridgeConfirm | DirectorySearch => {
