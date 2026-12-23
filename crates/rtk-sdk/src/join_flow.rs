@@ -80,6 +80,9 @@ struct Flow {
     introduced: BTreeSet<PrincipalId>,
     /// How often the space moved on under this side's Add.
     retries: u8,
+    /// Whether the approver's invitation may have left this device.
+    #[serde(default)]
+    sent: bool,
 }
 /// How often an Add is made again for that. Each time takes another commit in between.
 const MAX_RETRIES: u8 = 16;
@@ -88,21 +91,26 @@ fn store(ctx: &Ctx<'_>, flow: &Flow) -> Result<()> {
 }
 /// Marks an approval that was taken back before anybody came in by it.
 const WITHDRAWN: &str = "join-approval-withdrawn";
-fn withdrawn(ctx: &Ctx<'_>, request: RequestId) -> Result<bool> {
+pub(crate) fn withdrawn(ctx: &Ctx<'_>, request: RequestId) -> Result<bool> {
     ctx.tx.exists(WITHDRAWN, request.as_bytes())
 }
 /// What this endpoint decided about a request that others wait for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Decision {
     None,
-    /// Approved, and nobody came in by it yet: it can still be taken back.
+    /// Approved, and the requester's answer is not here yet: it can still be taken back.
     Approved,
+    /// The requester's answer is being carried out.
+    Admitting,
     Final,
 }
 pub(crate) fn decision(ctx: &Ctx<'_>, request: RequestId) -> Result<Decision> {
     let Some(flow) = ctx.tx.get::<Flow>(FLOW, request.as_bytes())? else {
         return Ok(Decision::None);
     };
+    if matches!(flow.phase, Phase::Commit { .. }) {
+        return Ok(Decision::Admitting);
+    }
     let open = matches!(
         flow.phase,
         Phase::Offer { .. }
@@ -116,6 +124,45 @@ pub(crate) fn decision(ctx: &Ctx<'_>, request: RequestId) -> Result<Decision> {
     } else {
         Decision::Final
     })
+}
+/// End the requests of `principal` into `space`, or of everybody, whether they wait for a decision
+/// or were approved. One that waits is kept as decided, so that it does not come in again.
+pub(crate) fn end_requests(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    principal: Option<PrincipalId>,
+) -> Result<()> {
+    let asked = ctx
+        .tx
+        .scan::<crate::join::PendingJoinRequest>(crate::store::kind::JOIN_REQUEST, &[])?;
+    for (_, asked) in asked {
+        if asked.space != space || principal.is_some_and(|gone| gone != asked.requester) {
+            continue;
+        }
+        match decision(ctx, asked.request)? {
+            Decision::Approved => ctx.tx.put(WITHDRAWN, asked.request.as_bytes(), &())?,
+            Decision::None => {
+                let mut flow = Flow {
+                    progress: JoinProgress {
+                        space,
+                        request: asked.request,
+                        expires: asked.expires,
+                        status: JoinStatus::NotAdmitted,
+                    },
+                    phase: Phase::Done,
+                    link: None,
+                    introduced: BTreeSet::new(),
+                    retries: 0,
+                    sent: false,
+                };
+                ctx.tx
+                    .put(SUBJECT, asked.request.as_bytes(), &(space, asked.requester))?;
+                terminal(ctx, &mut flow, JoinStatus::NotAdmitted)?;
+            }
+            Decision::Admitting | Decision::Final => {}
+        }
+    }
+    Ok(())
 }
 /// The handoff of an invitation, and whom it introduces to the newcomer.
 fn invitation_payload(
@@ -149,6 +196,20 @@ fn terminal(ctx: &Ctx<'_>, flow: &mut Flow, status: JoinStatus) -> Result<()> {
         flow.progress.request.as_bytes(),
     )?;
     store(ctx, flow)
+}
+
+/// Take an approval back. A requester that may hold the invitation is refused with its offer; one
+/// that cannot is declined instead of invited.
+fn take_back(ctx: &Ctx<'_>, request: RequestId) -> Result<()> {
+    if let Some(mut flow) = ctx.tx.get::<Flow>(FLOW, request.as_bytes())?
+        && !flow.sent
+        && let Phase::Send { payload, next, .. } = &mut flow.phase
+    {
+        *payload = DECLINED.to_vec();
+        *next = AfterSend::Declined;
+        return store(ctx, &flow);
+    }
+    ctx.tx.put(WITHDRAWN, request.as_bytes(), &())
 }
 
 /// The exchange ends without an admission. If it is a redemption of this device's own link whose
@@ -208,7 +269,6 @@ pub(crate) fn invite(
     let exchange = (link, space, request, expires);
     start(ctx, exchange, redeemer, phase, introduced)
 }
-/// Start it on the creator's side to refuse the redeemer.
 /// This device's yes in the exchange `request` is taken back. Once it made the Add, only removing
 /// the guest helps.
 pub(crate) fn withdraw(ctx: &Ctx<'_>, request: RequestId) -> Result<()> {
@@ -227,6 +287,7 @@ pub(crate) fn withdraw(ctx: &Ctx<'_>, request: RequestId) -> Result<()> {
         _ => give_up(ctx, &mut flow),
     }
 }
+/// Start it on the creator's side to refuse the redeemer.
 pub(crate) fn refuse(
     ctx: &Ctx<'_>,
     space: SpaceId,
@@ -260,6 +321,7 @@ fn start(
         link: Some(link),
         introduced,
         retries: 0,
+        sent: false,
     };
     store(ctx, &flow)?;
     Ok(flow.progress)
@@ -362,6 +424,7 @@ impl Endpoint {
                 link: None,
                 introduced: BTreeSet::new(),
                 retries: 0,
+                sent: false,
             };
             store(ctx, &flow)?;
             Ok(flow.progress)
@@ -370,15 +433,17 @@ impl Endpoint {
     }
     /// Persist a decision and its signed invitation before submitting it. Repeated approvals
     /// resume the existing exchange instead of making a second invitation or MLS commit. A
-    /// decline takes an earlier approval back for as long as nobody came in by it.
+    /// decline takes an earlier approval back until the requester's answer is being carried out,
+    /// when it is too late: `cas-conflict`.
     pub async fn queue_join_decision(&self, request: RequestId, approve: bool) -> Result<()> {
         self.run_changed(move |ctx| {
             let pending = crate::join::pending_request(ctx, request)?;
             match decision(ctx, request)? {
                 Decision::None => {}
                 Decision::Approved if approve => return Ok(()),
-                // The requester may hold the invitation already, and is refused with its offer.
-                Decision::Approved => return ctx.tx.put(WITHDRAWN, request.as_bytes(), &()),
+                Decision::Approved => return take_back(ctx, request),
+                Decision::Admitting if approve => return Ok(()),
+                Decision::Admitting => return Err(Outcome::CasConflict.into()),
                 Decision::Final => return Err(Outcome::NotAdmitted.into()),
             }
             let mut introduced = BTreeSet::new();
@@ -413,6 +478,7 @@ impl Endpoint {
                     link: None,
                     introduced,
                     retries: 0,
+                    sent: false,
                 },
             )
         })
@@ -568,6 +634,29 @@ impl Endpoint {
         }
         let space = flow.progress.space;
         let request = flow.progress.request;
+        let invites = matches!(
+            flow.phase,
+            Phase::Send {
+                next: AfterSend::Offer,
+                ..
+            }
+        );
+        if invites && !flow.sent {
+            flow.sent = true;
+            let sending = flow.clone();
+            let stands = self
+                .run(move |ctx| {
+                    let stands = decision(ctx, request)? == Decision::Approved;
+                    if stands {
+                        store(ctx, &sending)?;
+                    }
+                    Ok(stands)
+                })
+                .await?;
+            if !stands {
+                return Ok(());
+            }
+        }
         match &flow.phase {
             Phase::Redeem => {
                 let link = flow.link.ok_or(Outcome::Malformed)?;
@@ -733,9 +822,6 @@ impl Endpoint {
                                         consume: Box::new(consume),
                                     }
                                 } else {
-                                    if withdrawn(ctx, request)? {
-                                        return Err(Outcome::NotAdmitted.into());
-                                    }
                                     // What was approved is the KeyPackage the request named.
                                     let asked = crate::join::pending_request(ctx, request)?;
                                     if offer.consent.statement.key_package_ref != asked.key_package

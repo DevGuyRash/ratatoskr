@@ -1168,6 +1168,24 @@ async fn join_approve(
             .queue_join_decision(input.request, input.approve)
             .await
             .map_err(domain)?;
+        // Somebody else, or another device of this person, may have decided first: the broker knows,
+        // and a decline that changes nothing must not read as one that does.
+        if !input.approve {
+            let settled = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let progress = endpoint.endpoint().join_progress(input.request).await?;
+                    match progress.map(|progress| progress.status) {
+                        Some(rtk_sdk::JoinStatus::Pending) => {
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        }
+                        status => return Ok::<_, rtk_sdk::SdkError>(status),
+                    }
+                }
+            });
+            if let Ok(Ok(Some(rtk_sdk::JoinStatus::Failed(outcome)))) = settled.await {
+                return Err(Error::refused(outcome, "decided elsewhere"));
+            }
+        }
     }
     crate::api::reported(OperationId::JoinApprove, Outcome::DurablyQueued, None, None)
 }

@@ -2609,7 +2609,7 @@ pub(crate) fn invite_requested(
 ) -> Result<Signed<Invitation>> {
     crate::join::verify_intent(ctx.tx, ctx.now, &ctx.inner.trust, &intent, space, invitee)?;
     let record = load(ctx.tx, space)?;
-    crate::auto_admit::judge_request(ctx, &record, invitee, &record.policy)?;
+    crate::auto_admit::judge_request(ctx, &record, &intent.statement, &record.policy)?;
     invite_with_intent(ctx, space, invitee, Some(intent), None, false)
 }
 /// The right under which this device readmits a restored device of `returning` (§4.6 step 4).
@@ -2724,7 +2724,63 @@ fn invite_with_intent(
         join_intent,
         link,
     };
-    Ok(Signed::sign(invitation, ctx.inner.keys().signing())?)
+    let invitation = Signed::sign(invitation, ctx.inner.keys().signing())?;
+    keep_open(ctx, &invitation)?;
+    Ok(invitation)
+}
+
+/// The invitations of this device that still let somebody in, by space, invitee and digest.
+const OPEN_INVITATION: &str = "open-invitation";
+fn open_key(space: SpaceId, invitee: PrincipalId) -> Vec<u8> {
+    [space.as_bytes().as_slice(), invitee.as_bytes()].concat()
+}
+fn invitation_key(invitation: &Signed<Invitation>) -> Result<Vec<u8>> {
+    let statement = &invitation.statement;
+    let mut key = open_key(statement.space, statement.invitee);
+    key.extend(rtk_crypto::sha256(&rtk_codec::to_vec(invitation)?));
+    Ok(key)
+}
+fn keep_open(ctx: &Ctx<'_>, invitation: &Signed<Invitation>) -> Result<()> {
+    let statement = &invitation.statement;
+    let held = ctx.tx.scan::<Timestamp>(
+        OPEN_INVITATION,
+        &open_key(statement.space, statement.invitee),
+    )?;
+    for (key, expires) in held {
+        if expires <= ctx.now {
+            ctx.tx.delete(OPEN_INVITATION, &key)?;
+        }
+    }
+    ctx.tx.put(
+        OPEN_INVITATION,
+        &invitation_key(invitation)?,
+        &statement.expires,
+    )
+}
+/// An offer comes in by an invitation of this device's that nothing ended since.
+fn require_open(ctx: &Ctx<'_>, invitation: &Signed<Invitation>) -> Result<()> {
+    let expires: Option<Timestamp> = ctx.tx.get(OPEN_INVITATION, &invitation_key(invitation)?)?;
+    if expires.is_none_or(|expires| expires <= ctx.now) {
+        return Err(Outcome::NotAdmitted.into());
+    }
+    Ok(())
+}
+/// End every way into `space` this device still holds open: for `principal`, which lost a device
+/// or all of them there, or
+/// for everybody, when this device was away from the space and cannot tell who did.
+pub(crate) fn end_admissions(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    principal: Option<PrincipalId>,
+) -> Result<()> {
+    let prefix = match principal {
+        Some(principal) => open_key(space, principal),
+        None => space.as_bytes().to_vec(),
+    };
+    for (key, _) in ctx.tx.scan::<Timestamp>(OPEN_INVITATION, &prefix)? {
+        ctx.tx.delete(OPEN_INVITATION, &key)?;
+    }
+    crate::join_flow::end_requests(ctx, space, principal)
 }
 
 /// Propose a direct space to `peer` (§6.11): plan it and sign the invitation, but create no
@@ -3632,6 +3688,7 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
         offer.invitation.verify(&ctx.inner.keys().verifying_key())?;
         ctx.tx.delete(kind::DIRECT_PROPOSAL, space.as_bytes())?;
         materialize(ctx, planned)?;
+        keep_open(ctx, &offer.invitation)?;
     }
     if offer.invitation.statement.sequencer.is_some() && offer.permission.is_none() {
         return Err(Outcome::CapabilityAbsent.into());
@@ -3681,6 +3738,7 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
         return Err(SdkError::Outcome(Outcome::NotAdmitted));
     }
     offer.invitation.verify(&ctx.inner.keys().verifying_key())?;
+    require_open(ctx, &offer.invitation)?;
     let requested = offer.invitation.statement.join_intent.as_ref();
     let candidate = &offer.certificate.statement;
     let admission_right = if readmission {
@@ -3709,7 +3767,7 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
         crate::auto_admit::judge_request(
             ctx,
             &record,
-            candidate.principal,
+            &intent.statement,
             &offer.invitation.statement.policy,
         )?;
     }
@@ -4061,6 +4119,8 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
         if returns {
             outbox::abandon(ctx, statement.space)?;
         }
+        // Whoever left meanwhile did so without this device seeing it.
+        end_admissions(ctx, statement.space, None)?;
     }
     // A mechanism withdrawn since the invitation was considered stops the join here, before
     // the group is joined (§23.4).

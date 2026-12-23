@@ -528,7 +528,7 @@ pub struct Rate {
 }
 
 impl Rate {
-    const fn new(count: u32, per_ms: u64) -> Self {
+    pub(crate) const fn new(count: u32, per_ms: u64) -> Self {
         Self { count, per_ms }
     }
 }
