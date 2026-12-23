@@ -136,6 +136,8 @@ async fn a_member_creates_reads_lists_and_revokes_a_link_through_the_local_api()
         approval: None,
         gateway_endpoint: None,
         secret_intake: None,
+        join: None,
+        enroll: None,
     };
     // The author's published consent is applied when the broker's delivery reaches the endpoint.
     let mut created = None;
@@ -220,8 +222,11 @@ async fn a_member_creates_reads_lists_and_revokes_a_link_through_the_local_api()
     assert_eq!(page.items[0].link, created.link);
 
     let revoked = completed(
-        api.call::<ops::LinkRevoke>(&LinkRequest { link: created.link })
-            .await,
+        api.call::<ops::LinkRevoke>(&LinkRevokeRequest {
+            link: created.link,
+            remove_guests: false,
+        })
+        .await,
     );
     assert!(revoked.seq.0 > 0);
     assert_eq!(
@@ -371,6 +376,8 @@ async fn a_drop_box_takes_a_strangers_deposit_and_a_native_post_through_the_loca
             approval: None,
             gateway_endpoint: None,
             secret_intake: None,
+            join: None,
+            enroll: None,
         })
         .await,
     );
@@ -530,6 +537,8 @@ async fn an_l0_handle_is_refused_in_a_private_space_before_anything_is_published
         approval: None,
         gateway_endpoint: None,
         secret_intake: None,
+        join: None,
+        enroll: None,
     };
     // A handle exists only while its space is Unlisted or Listed (§13.9). The refusal is typed,
     // no admission key is published for the attempt, and nothing is created.
@@ -586,6 +595,8 @@ async fn a_shortener_is_refused_with_the_secret_use_outcome_and_nothing_is_creat
         approval: None,
         gateway_endpoint: None,
         secret_intake: None,
+        join: None,
+        enroll: None,
     };
     let shortener = |origin: &str| ShortenerInput {
         origin: origin.into(),
@@ -698,6 +709,8 @@ async fn an_l3_link_is_handed_to_its_gateway_through_the_local_api() {
             host_independent: true,
         }),
         secret_intake: None,
+        join: None,
+        enroll: None,
     };
     // Without the level's own right nothing is created.
     let refused = api.call::<ops::LinkCreate>(&request).await;

@@ -84,8 +84,38 @@ pub enum TypedDecision {
     RecoverySetup(RecoverySetupDecision),
     /// A human's first-device enrollment (§4.2, §20.1).
     FirstDeviceEnrollment(Box<crate::identity_ticket::FirstDeviceDecision>),
+    /// CER-3: admitting one device after comparing codes with it over a channel the host does not
+    /// control: a redeemed link's (§13.5, §13.8), or a join request's (§13.9). `rtk-links` owns
+    /// what is compared and its rendering, and every member checks the confirmation there.
+    Admission(rtk_links::admission::AdmissionContext),
     /// CER-7a: taking a restored broker's loss as it is (§4.6, §19).
     AcknowledgeRegression(crate::Regression),
+}
+
+/// A completed admission ceremony as the members who check the Add receive it: what was shown,
+/// and the committer's confirmation of exactly that.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdmissionApproval {
+    pub proposal: Proposal,
+    pub confirmation: Signed<CeremonyConfirmation>,
+}
+impl AdmissionApproval {
+    /// The ceremony this proves, for `context` and a human whose devices are `devices`.
+    pub(crate) fn verify(
+        &self,
+        devices: &DeviceSet,
+        context: &rtk_links::admission::AdmissionContext,
+        now: Timestamp,
+    ) -> Result<rtk_links::admission::VerifiedCeremony> {
+        rtk_links::admission::verify_ceremony(
+            &self.proposal,
+            Some(&self.confirmation),
+            devices,
+            context,
+            now,
+        )
+        .map_err(|_| Outcome::NotAdmitted.into())
+    }
 }
 
 /// What a recovery-setup proposal releases: the code of the recovery signer `key` and, when the
@@ -142,8 +172,41 @@ impl TypedDecision {
                 CeremonyClass::AcknowledgeContradiction
             }
             TypedDecision::AcknowledgeEvidenceGap(_) => CeremonyClass::AcknowledgeEvidenceGap,
+            TypedDecision::Admission(context) => match context {
+                rtk_links::admission::AdmissionContext::Ticket { .. } => {
+                    CeremonyClass::ApproveOnRedeem
+                }
+                rtk_links::admission::AdmissionContext::Request { .. } => {
+                    CeremonyClass::HostConfidentialJoin
+                }
+            },
             TypedDecision::AcknowledgeRegression(_) => CeremonyClass::AcknowledgeRecovery,
         }
+    }
+
+    /// The bytes a proposal carries. An admission's are its context alone, which is what
+    /// `rtk-links` checks a confirmation against.
+    fn encode(&self) -> Result<Vec<u8>> {
+        Ok(match self {
+            TypedDecision::Admission(context) => rtk_codec::to_vec(context)?,
+            _ => rtk_codec::to_vec(self)?,
+        })
+    }
+
+    fn decode(proposal: &Proposal) -> Result<Self> {
+        let limits = rtk_codec::Limits {
+            max_size: 1 << 20,
+            max_depth: 16,
+            max_seq_len: 4096,
+        };
+        let bytes = &proposal.decision;
+        match proposal.class {
+            CeremonyClass::ApproveOnRedeem | CeremonyClass::HostConfidentialJoin => {
+                rtk_codec::from_slice_with_limits(bytes, limits).map(TypedDecision::Admission)
+            }
+            _ => rtk_codec::from_slice_with_limits(bytes, limits),
+        }
+        .map_err(|_| SdkError::Outcome(Outcome::Malformed))
     }
 }
 
@@ -271,6 +334,11 @@ fn render_key(key: &rtk_proto::KeyMaterial) -> String {
 fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<String> {
     let mut text = String::new();
     match decision {
+        // Whole, without this module's ending: the members compare exactly this text.
+        TypedDecision::Admission(context) => {
+            return rtk_links::admission::render_ceremony(context)
+                .map_err(|error| rtk_types::HasOutcome::outcome(&error).into());
+        }
         #[cfg(feature = "calls")]
         TypedDecision::CallRecording(value) => {
             text.push_str(&format!("Record the call announced at sequence {} in space {}. Recorder: {}. Plaintext destination: {} (this endpoint's disk). Every participant is notified before recording starts. Call media is unproven in this build.\n", value.announcement.seq.0, value.announcement.space, value.recorder, value.destination.name));
@@ -465,16 +533,8 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
 }
 
 /// Decode a proposal's typed decision; the class must agree.
-pub(crate) fn decision(proposal: &Proposal) -> Result<TypedDecision> {
-    let decision: TypedDecision = rtk_codec::from_slice_with_limits(
-        &proposal.decision,
-        rtk_codec::Limits {
-            max_size: 1 << 20,
-            max_depth: 16,
-            max_seq_len: 4096,
-        },
-    )
-    .map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
+pub fn decision(proposal: &Proposal) -> Result<TypedDecision> {
+    let decision = TypedDecision::decode(proposal)?;
     if let TypedDecision::HumanApproval(value) = &decision
         && (value.args.len() > crate::receive::rtk_policy_args_limit()
             || rtk_proto::args_digest(&value.args)? != value.approval.args_digest
@@ -510,7 +570,7 @@ pub fn proposal(
     created_at: Timestamp,
     expiry: Timestamp,
 ) -> Result<Proposal> {
-    let bytes = rtk_codec::to_vec(decision)?;
+    let bytes = decision.encode()?;
     let id = rtk_policy::proposal_id(&rtk_codec::to_vec(&(decision.class(), &bytes))?);
     Ok(Proposal {
         id,

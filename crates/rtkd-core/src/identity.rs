@@ -592,7 +592,7 @@ pub(crate) fn result(runtime: &EndpointRuntime) -> EnrollmentResult {
 
 /// The org identity-authority key that certified this daemon's own credential: only a daemon
 /// holding it issues and redeems enrollment tickets for its org.
-async fn org_authority(runtime: &EndpointRuntime) -> Result<SigningKey> {
+pub(crate) async fn org_authority(runtime: &EndpointRuntime) -> Result<SigningKey> {
     let identity = runtime.endpoint().identity().await.map_err(domain)?;
     authority_key(runtime)?
         .filter(|key| key.verifying_key() == identity.authority.key)
@@ -785,12 +785,158 @@ fn artifact<T: serde::Serialize + serde::de::DeserializeOwned>(
     Rce::new(value).map_err(|_| Error::malformed(name))
 }
 
-/// One step of an out-of-band device link (§4.3).
-pub(crate) async fn enroll_link(
+pub(crate) fn kind_of(principal: &TicketPrincipal) -> rtk_proto::PrincipalKind {
+    match principal {
+        TicketPrincipal::Agent => rtk_proto::PrincipalKind::Agent,
+        TicketPrincipal::Human => rtk_proto::PrincipalKind::Human,
+    }
+}
+
+/// Enroll the redeemers of this endpoint's enrollment links that it approved (§13.5): redeem each
+/// claim as if it had been carried back by hand, publish the principal, and answer its device.
+pub(crate) async fn settle_enrollment_links(runtime: &EndpointRuntime) -> Result<()> {
+    let endpoint = runtime.endpoint();
+    let client = runtime.sequencer().await?;
+    let approved = client.approved_enrollments().await.map_err(domain)?;
+    if approved.is_empty() {
+        return Ok(());
+    }
+    let authority = org_authority(runtime).await?;
+    for enrollment in approved {
+        let settled = async {
+            let approval = endpoint
+                .redeem_enrollment_ticket(enrollment.claim, authority.clone())
+                .await
+                .map_err(domain)?;
+            let principal = approval.credential.statement.principal_id;
+            publish_principal(endpoint, &client, &authority, principal).await?;
+            client
+                .answer_enrollment(enrollment.link, approval, &authority)
+                .await
+                .map_err(domain)
+        };
+        if let Err(error) = settled.await {
+            tracing::debug!(link = %enrollment.link, outcome = %rtk_types::HasOutcome::outcome(&error), "link enrollment deferred");
+        }
+    }
+    Ok(())
+}
+
+/// What a human's first device shows and proves in its enrollment ceremony (§4.2, §20.1).
+struct FirstDevice {
+    recipient: Option<[u8; 32]>,
+    confirmation: Option<Rce<Signed<rtk_proto::CeremonyConfirmation>>>,
+    authentication: Option<Rce<rtk_identity::EnrollmentAuthentication>>,
+}
+
+/// Present `ticket` as this device's new identity, or say which ceremony that waits for.
+async fn present(
+    runtime: &EndpointRuntime,
+    ticket: rtk_identity::EnrollmentTicket,
+    first: FirstDevice,
+) -> Result<TicketPresented> {
+    let confirmation = first
+        .confirmation
+        .map(|confirmation| confirmation.decode())
+        .transpose()
+        .map_err(|_| Error::malformed("ceremony confirmation"))?;
+    let authentication = first
+        .authentication
+        .map(|authentication| authentication.decode())
+        .transpose()
+        .map_err(|_| Error::malformed("enrollment authentication"))?;
+    runtime
+        .endpoint()
+        .present_enrollment_ticket(
+            ticket,
+            controller_set(runtime.identity_keys()?.as_ref())?,
+            first.recipient.map(rtk_crypto::X25519Public::from_bytes),
+            confirmation,
+            authentication,
+        )
+        .await
+        .map_err(domain)
+}
+
+fn first_device_ceremony(proposal: ProposalId) -> Result<Value> {
+    reported(
+        OperationId::Enroll,
+        Outcome::CeremonyRequired,
+        Some(proposal),
+        Some(
+            "PRD §4.2, §20.1: confirm the first-device enrollment on a separated channel and authenticate",
+        ),
+    )
+}
+
+/// Redeem an enrollment link on the device it enrolls, as far as that goes now.
+async fn redeem_link(
+    runtime: &EndpointRuntime,
+    context: &crate::ops::DispatchContext,
+    input: rtk_api::dto::JoinLinkInput,
+    first: FirstDevice,
+) -> Result<Value> {
+    let endpoint = runtime.endpoint();
+    let link = input.link;
+    let (url, passphrase, network) = crate::ops::link::redeemable(&input, runtime, context).await?;
+    let ticket = endpoint
+        .open_enrollment_link(&url, passphrase, &network)
+        .await
+        .map_err(domain)?
+        .1;
+    let redeemed = endpoint
+        .enrollment_link_redemption(link)
+        .await
+        .map_err(domain)?;
+    let redemption = match redeemed {
+        Some(redemption) => redemption,
+        None => match present(runtime, ticket, first).await? {
+            TicketPresented::Ceremony(proposal) => return first_device_ceremony(proposal),
+            TicketPresented::Presentation(presentation) => endpoint
+                .redeem_enrollment_link(link, *presentation)
+                .await
+                .map_err(domain)?,
+        },
+    };
+    let mut reply = EnrollmentResult {
+        code: Some(redemption.code),
+        ..result(runtime)
+    };
+    let answer = endpoint
+        .enrollment_link_answer(link, &network)
+        .await
+        .map_err(domain)?;
+    if let Some(approval) = answer {
+        let credential = take_on(runtime, &context.lifecycle.shutdown, approval).await?;
+        reply.credential = Some(credential);
+    }
+    completed(OperationId::Enroll, reply)
+}
+
+/// Take on the identity `approval` admits this device to.
+async fn take_on(
     runtime: &EndpointRuntime,
     shutdown: &CancellationToken,
+    approval: rtk_identity::LinkApproval,
+) -> Result<Rce<Signed<rtk_proto::PrincipalCredential>>> {
+    let identity = runtime
+        .endpoint()
+        .install_link(approval)
+        .await
+        .map_err(domain)?;
+    // The running daemon was assembled around its first identity; it stops so that its
+    // next start serves the linked one.
+    shutdown.cancel();
+    artifact(&identity.credential, "credential")
+}
+
+/// One step of an out-of-band device link (§4.3), or of an enrollment by ticket or by link.
+pub(crate) async fn enroll_link(
+    runtime: &EndpointRuntime,
+    context: &crate::ops::DispatchContext,
     link: EnrollLink,
 ) -> Result<Value> {
+    let shutdown = &context.lifecycle.shutdown;
     let endpoint = runtime.endpoint();
     let operation = OperationId::Enroll;
     match link {
@@ -878,10 +1024,7 @@ pub(crate) async fn enroll_link(
             lifetime,
         } => {
             org_authority(runtime).await?;
-            let kind = match principal {
-                TicketPrincipal::Agent => rtk_proto::PrincipalKind::Agent,
-                TicketPrincipal::Human => rtk_proto::PrincipalKind::Human,
-            };
+            let kind = kind_of(&principal);
             let grant = endpoint
                 .issue_enrollment_ticket(
                     rtk_crypto::X25519Public::from_bytes(recipient),
@@ -907,33 +1050,13 @@ pub(crate) async fn enroll_link(
             let ticket = ticket
                 .decode()
                 .map_err(|_| Error::malformed("enrollment ticket"))?;
-            let confirmation = confirmation
-                .map(|confirmation| confirmation.decode())
-                .transpose()
-                .map_err(|_| Error::malformed("ceremony confirmation"))?;
-            let authentication = authentication
-                .map(|authentication| authentication.decode())
-                .transpose()
-                .map_err(|_| Error::malformed("enrollment authentication"))?;
-            match endpoint
-                .present_enrollment_ticket(
-                    ticket,
-                    controller_set(runtime.identity_keys()?.as_ref())?,
-                    recipient.map(rtk_crypto::X25519Public::from_bytes),
-                    confirmation,
-                    authentication,
-                )
-                .await
-                .map_err(domain)?
-            {
-                TicketPresented::Ceremony(proposal) => reported(
-                    operation,
-                    Outcome::CeremonyRequired,
-                    Some(proposal),
-                    Some(
-                        "PRD §4.2, §20.1: confirm the first-device enrollment on a separated channel and authenticate",
-                    ),
-                ),
+            let first = FirstDevice {
+                recipient,
+                confirmation,
+                authentication,
+            };
+            match present(runtime, ticket, first).await? {
+                TicketPresented::Ceremony(proposal) => first_device_ceremony(proposal),
                 TicketPresented::Presentation(presentation) => completed(
                     operation,
                     EnrollmentResult {
@@ -942,6 +1065,19 @@ pub(crate) async fn enroll_link(
                     },
                 ),
             }
+        }
+        EnrollLink::RedeemLink {
+            link,
+            recipient,
+            confirmation,
+            authentication,
+        } => {
+            let first = FirstDevice {
+                recipient,
+                confirmation,
+                authentication,
+            };
+            redeem_link(runtime, context, link, first).await
         }
         EnrollLink::RedeemTicket { claim } => {
             let claim = claim
@@ -1236,18 +1372,11 @@ async fn install(
     shutdown: &CancellationToken,
     approval: rtk_identity::LinkApproval,
 ) -> Result<Value> {
-    let identity = runtime
-        .endpoint()
-        .install_link(approval)
-        .await
-        .map_err(domain)?;
-    // The running daemon was assembled around its first identity; it stops so that its next start
-    // serves the linked one.
-    shutdown.cancel();
+    let credential = take_on(runtime, shutdown, approval).await?;
     completed(
         OperationId::Enroll,
         EnrollmentResult {
-            credential: Some(artifact(&identity.credential, "credential")?),
+            credential: Some(credential),
             ..result(runtime)
         },
     )

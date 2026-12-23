@@ -538,6 +538,7 @@ fn admission() -> rtk_identity::AdmissionRequest {
             key_package_ref: package,
             inviter_principal: principal(1),
             expiry: Timestamp::from_millis(9000),
+            redemption: None,
         },
         &key,
     )

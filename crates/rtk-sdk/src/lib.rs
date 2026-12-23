@@ -138,6 +138,9 @@ mod evidence;
 mod extension;
 pub mod external;
 pub use egress::{EgressGrowth, StandingPath};
+pub use join_link::{Guest, JoinLinks, MAX_JOIN_USES};
+pub use link_enroll::{EnrollSpec, LinkEnrollment};
+pub use link_join::{LinkRedemption, OpenedJoinTicket};
 mod facts;
 mod transparency;
 mod transparent;
@@ -169,12 +172,15 @@ mod join;
 mod join_flow;
 mod space_archive;
 pub use contact::{IntroductionKey, IntroductionStatus, SentIntroduction};
+mod join_link;
 pub use introduction::Introduction;
 pub use space_archive::{ArchivedMessage, SpaceArchive};
 mod keys;
 mod label_state;
 mod ledger_retention;
 mod lineage;
+mod link_enroll;
+mod link_join;
 pub mod links;
 pub use label_state::{LabelStateSnapshot, SpaceInventories};
 pub mod local_broker;
@@ -253,10 +259,11 @@ pub use budget::BudgetReservation;
 pub use bundle::{BundleImport, ImportedItem};
 pub use capability::IssuerKey;
 pub use ceremony::{
-    AddedDevice, AirlockDecision, CeremonyLabel, ContradictionDecision, EvidenceGapDecision,
-    GrowthDecision, HumanApprovalDecision, IntroductionDecision, RecoverySetupDecision,
-    RenderedProposal, Separation, TypedDecision, complete as verify_confirmation,
-    proposal as make_proposal, render as render_proposal,
+    AddedDevice, AdmissionApproval, AirlockDecision, CeremonyLabel, ContradictionDecision,
+    EvidenceGapDecision, GrowthDecision, HumanApprovalDecision, IntroductionDecision,
+    RecoverySetupDecision, RenderedProposal, Separation, TypedDecision,
+    complete as verify_confirmation, decision as proposal_decision, proposal as make_proposal,
+    render as render_proposal,
 };
 pub use client::{
     BrokerClient, ClientStatus, Connector, MAX_APPLY_ATTEMPTS, SESSION_BATCH_OP, SessionBatch,

@@ -124,41 +124,6 @@ fn present(
     })
 }
 
-impl Passkey {
-    /// The human's assertion over the first-device enrollment `proposal` shows, made at
-    /// `origin` with authenticator-data `flags`.
-    fn authenticate(
-        &self,
-        proposal: &rtk_proto::Proposal,
-        origin: &str,
-        flags: u8,
-    ) -> rtk_identity::EnrollmentAuthentication {
-        let rtk_sdk::TypedDecision::FirstDeviceEnrollment(decision) =
-            rtk_codec::from_slice(&proposal.decision).unwrap()
-        else {
-            panic!("not a first-device enrollment");
-        };
-        let challenge = rtk_identity::FirstDeviceAuthentication {
-            ticket: decision.ticket,
-            principal: proposal.principal,
-            device: decision.device,
-            device_key: decision.device_key,
-            controllers: decision.controllers.clone(),
-            recovery_key: decision.recovery_key,
-            proposal: proposal.id,
-        }
-        .challenge()
-        .unwrap();
-        rtk_identity::EnrollmentAuthentication {
-            assertion: self.assert(origin, &challenge, flags),
-            key: KeyMaterial::Passkey {
-                credential_id: self.credential_id.clone(),
-                cose_key: self.cose_key(),
-            },
-        }
-    }
-}
-
 /// The recovery code a native client opens from its sealed handoff.
 fn open_code(native: &X25519Secret, proposal: ProposalId, sealed: &HpkeEnvelope) -> RecoveryCode {
     RecoveryCode::from_bytes(

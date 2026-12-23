@@ -658,7 +658,7 @@ impl Endpoint {
                     commit,
                     space::CommitPurpose::Update,
                 )?;
-                crate::outbox::commit_rests_on(ctx, &record, id, Some("space:admin"))?;
+                crate::outbox::commit_rests_on(ctx, &record, id, Some("space:admin"), None)?;
                 ctx.tx.put(
                     NATIVE_COMMIT,
                     &id.0,

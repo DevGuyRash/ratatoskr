@@ -171,7 +171,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.authority.get/2"
+    "schema": "cli.json.authority.get/3"
   },
   "authority.set": {
     "operation": "authority.set",
@@ -1258,7 +1258,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.enroll/6"
+    "schema": "cli.json.enroll/7"
   },
   "evidence": {
     "operation": "evidence",
@@ -7949,20 +7949,16 @@
     "reply": {
       "result": {
         "accepted": false,
+        "code": "ABCD-EFGH-JKMN-PQRS",
         "deadline": 5000,
         "outcome": null,
         "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "result": {
-          "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "seq": 7,
-          "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
-        },
         "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
         "state": "operationally-closed"
       },
       "status": "completed"
     },
-    "schema": "cli.json.join/3"
+    "schema": "cli.json.join/4"
   },
   "join.approve": {
     "operation": "join.approve",
@@ -8031,7 +8027,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.link.create/4"
+    "schema": "cli.json.link.create/5"
   },
   "link.get": {
     "operation": "link.get",
@@ -8048,7 +8044,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.link.get/4"
+    "schema": "cli.json.link.get/5"
   },
   "link.list": {
     "operation": "link.list",
@@ -8070,7 +8066,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.link.list/4"
+    "schema": "cli.json.link.list/5"
   },
   "link.open": {
     "operation": "link.open",
@@ -8192,7 +8188,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.link.revoke/2"
+    "schema": "cli.json.link.revoke/3"
   },
   "locate": {
     "operation": "locate",
@@ -8716,7 +8712,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.paste/5"
+    "schema": "cli.json.paste/6"
   },
   "preflight": {
     "operation": "preflight",

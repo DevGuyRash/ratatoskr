@@ -255,6 +255,7 @@ fn exchange(
             key_package_ref: package.reference(),
             inviter_principal: a.principal,
             expiry: now.saturating_add(DurationMs::from_hours(1)),
+            redemption: None,
         })?;
         let proof =
             rtk_mls::VerifiedJoinConsent::verify(consent, &package, space(), a.principal, &v)?;

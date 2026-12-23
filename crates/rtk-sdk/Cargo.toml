@@ -94,6 +94,14 @@ name = "transparent"
 required-features = ["test-support"]
 
 [[test]]
+name = "join_link_ends"
+required-features = ["test-support"]
+
+[[test]]
+name = "join_links"
+required-features = ["test-support"]
+
+[[test]]
 name = "newcomer"
 required-features = ["test-support"]
 

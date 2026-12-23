@@ -57,7 +57,12 @@ pub async fn broker_world(kind: PrincipalKind, custody: rtk_types::KeyCustody) -
 }
 
 pub fn broker_pki() -> crate::common::Pki {
-    let mut pki = crate::common::system_pki();
+    broker_pki_at(Arc::new(rtk_env::SystemClock))
+}
+
+/// As [`broker_pki`], on `clock`.
+pub fn broker_pki_at(clock: Arc<dyn rtk_env::Clock>) -> crate::common::Pki {
+    let mut pki = crate::common::Pki::new(clock);
     // The endpoint pins the broker's key: derive both from one seed.
     let mut seed = [0u8; 32];
     rtk_crypto::hkdf_sha256(

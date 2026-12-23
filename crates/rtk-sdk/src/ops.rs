@@ -2024,7 +2024,7 @@ impl Endpoint {
                         space,
                         record.main_thread,
                         Payload::Control(ControlPayload::Domain {
-                            name: "rtk-sdk.egress-growth-acknowledged".into(),
+                            name: crate::egress::ACKNOWLEDGED_CONTROL.into(),
                             body: rtk_codec::to_vec(&confirmation)?,
                         }),
                     ),
