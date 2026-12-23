@@ -601,6 +601,15 @@ fn join_pending_key(request: RequestId) -> rtk_proto::DedupKey {
     state_key("join-pending", request.as_bytes())
 }
 
+/// Until when an `invite` holder may remove `device`: it asked for its readmission (§4.6).
+fn readmission_key(device: DeviceId) -> rtk_proto::DedupKey {
+    state_key("readmission", device.as_bytes())
+}
+
+/// How long a device's request to be readmitted lets an `invite` holder remove its old leaf: as
+/// long as the consent it signs with the request stands.
+const READMISSION_WINDOW: DurationMs = DurationMs::from_hours(1);
+
 fn join_pending_index_key() -> rtk_proto::DedupKey {
     state_key("join-pending-index", &[])
 }
@@ -2510,7 +2519,10 @@ where
         let recipients: Vec<_> = members
             .chain(newcomers)
             .filter(|recipient| {
-                crate::wire::classify(record, seq, *recipient) != crate::wire::ViewClass::Skip
+                !matches!(
+                    crate::wire::classify(record, seq, *recipient),
+                    crate::wire::ViewClass::Skip | crate::wire::ViewClass::Header
+                )
             })
             .map(|recipient| recipient.device)
             .collect();
@@ -2799,11 +2811,23 @@ where
                 return Err(BrokerError::not_found());
             };
             if entry.principal != caller.principal {
+                // A device that asked to be readmitted loses its old leaf to whoever may add
+                // its fresh one (§4.6): that takes `invite`, not `remove`.
+                let readmission = txn
+                    .get(StateTable::Registers, readmission_key(*device))
+                    .await?
+                    .map(|bytes| decode::<Timestamp>(&bytes))
+                    .transpose()?
+                    .is_some_and(|until| until > now);
                 authorize(
                     registry,
                     caller.principal,
                     &role_rights,
-                    rights::REMOVE,
+                    if readmission {
+                        rights::INVITE
+                    } else {
+                        rights::REMOVE
+                    },
                     self.space,
                     None,
                     now,
@@ -2923,6 +2947,10 @@ where
         }
         txn.put(StateTable::Registers, roster_key(), encode(&roster)?)
             .await?;
+        for device in &removed {
+            txn.delete(StateTable::Registers, readmission_key(*device))
+                .await?;
+        }
         txn.put(StateTable::Registers, space_state_key(), encode(&next)?)
             .await?;
         txn.put_dedup(dedup, encode(&acceptance)?).await?;
@@ -3418,10 +3446,13 @@ where
             };
             let mut changed = false;
             for (index, recipient) in recipients {
-                if crate::wire::classify(&record, seq, recipient) == crate::wire::ViewClass::Skip {
+                let class = crate::wire::classify(&record, seq, recipient);
+                if class == crate::wire::ViewClass::Skip {
                     continue;
                 }
-                if let Some(history) = &mut delivery {
+                if class != crate::wire::ViewClass::Header
+                    && let Some(history) = &mut delivery
+                {
                     changed |= history.delivered.insert(recipient.device);
                 }
                 results[index] = true;
@@ -3833,6 +3864,14 @@ where
             sealed: sealed.clone(),
         };
         txn.put(StateTable::Registers, key, encode(&value)?).await?;
+        if rejoining {
+            txn.put(
+                StateTable::Registers,
+                readmission_key(caller.device),
+                encode(&now.saturating_add(READMISSION_WINDOW))?,
+            )
+            .await?;
+        }
         active.insert(request, (value.expires, true));
         txn.put(StateTable::Registers, index_key, encode(&active)?)
             .await?;

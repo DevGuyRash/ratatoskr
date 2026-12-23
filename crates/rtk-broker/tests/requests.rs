@@ -42,6 +42,8 @@ on_both! {
     pings_reach_fcm_naming_only_the_broker => push_fcm;
     push_providers_come_from_the_configuration => push_configured;
     the_broker_enforces_header_claims_only => header_only;
+    a_member_outside_the_audience_gets_the_header_alone => outside_audience;
+    an_invite_holder_removes_only_a_device_that_asked_to_be_readmitted => readmission_removal;
     the_broker_orders_commits_and_routes_welcomes => delivery_service;
     a_rotation_commit_moves_only_its_committers_own_key => key_rotation;
 }
@@ -1055,6 +1057,99 @@ async fn push_absent(env: Env) {
 /// The broker enforces header claims only (SEC-24-T5): prose asking for an action creates none
 /// (no request exists to claim), there is no sealed-sender mode (a header naming another device
 /// is refused), and a commit that would break a direct space's membership lock is refused.
+/// Readmission starts with the removal of the old leaf (§4.6), which its `invite` holder may
+/// commit for a device that asked, once, and for no other.
+async fn readmission_removal(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let (owner_id, holder_id, bob_id) =
+        (env.org.identity(), env.org.identity(), env.org.identity());
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let mut holder = Client::connect(broker.addr, &env.ca, &holder_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let mut policy = SpacePolicy::new_private(owner_id.principal);
+    policy
+        .roles
+        .insert("inviter".into(), [right("invite"), right("send")].into());
+    policy
+        .assignments
+        .insert(holder_id.principal, ["inviter".to_owned()].into());
+    let (space, _) = space_with_policy(&mut owner, policy, &mut [&mut holder, &mut bob]).await;
+    let removal = |epoch| commit(&holder_id, space, epoch, Generation(1), &[], &[bob_id.device]);
+    assert_eq!(
+        refused(&holder.call(&removal(1)).await),
+        Outcome::PolicyDenied
+    );
+    let ask = rtk_broker::wire::JoinRequestSubmit {
+        space,
+        sealed: b"readmit me".to_vec(),
+        request: rtk_types::RequestId::from_bytes(random16()),
+        response: None,
+        recipient: None,
+    };
+    open_or_refusal::<rtk_broker::wire::Accepted>(&bob.call(&ask).await).unwrap();
+    open_or_refusal::<SendAccepted>(&holder.call(&removal(1)).await).expect("bob asked for it");
+    // Admitted again, it is a member like any other.
+    open_or_refusal::<SendAccepted>(
+        &owner
+            .call(&commit(&owner_id, space, 2, Generation(1), &[&bob_id], &[]))
+            .await,
+    )
+    .unwrap();
+    assert_eq!(
+        refused(&holder.call(&removal(3)).await),
+        Outcome::PolicyDenied
+    );
+    for client in [owner, holder, bob] {
+        client.close().await;
+    }
+    broker.stop().await;
+}
+
+/// A message for some members still reaches the others as its header (§6.3), live and on a cursor
+/// read, so their view of the log and of the sender's chain has no hole. The ciphertext does not,
+/// and it is no delivery to them.
+async fn outside_audience(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let (alice_id, bob_id, carol_id) = (env.org.identity(), env.org.identity(), env.org.identity());
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let mut carol = Client::connect(broker.addr, &env.ca, &carol_id).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob, &mut carol]).await;
+    let mut private = Spec::text();
+    private.audience = Audience::Principals([bob_id.principal].into());
+    let hidden: SendAccepted =
+        open_or_refusal(&send(&mut alice, space, &private, b"for bob").await).unwrap();
+    let shown: SendAccepted =
+        open_or_refusal(&send(&mut alice, space, &Spec::text(), b"for all").await).unwrap();
+    let hidden = hidden.annotation.statement.seq.0;
+    let shown = shown.annotation.statement.seq.0;
+
+    let check = |got: Vec<Item>, whole: bool| {
+        let got: Vec<_> = got
+            .into_iter()
+            .filter(|item| item.seq() >= hidden)
+            .collect();
+        assert_seqs(&got, &broker.key, &[hidden, shown]);
+        let Item::Message(first) = &got[0] else {
+            panic!("a message")
+        };
+        assert_eq!(first.mls.is_empty(), !whole);
+        assert_eq!(first.header.statement.audience, private.audience);
+        assert_eq!(got[1].body().unwrap(), b"for all");
+    };
+    check(items_through(&mut bob, shown, WAIT).await, true);
+    check(items_through(&mut carol, shown, WAIT).await, false);
+    carol.close().await;
+    let mut carol = Client::connect(broker.addr, &env.ca, &carol_id).await;
+    resume(&mut carol, space, hidden - 1).await;
+    check(items_through(&mut carol, shown, WAIT).await, false);
+
+    for client in [alice, bob, carol] {
+        client.close().await;
+    }
+    broker.stop().await;
+}
+
 async fn header_only(env: Env) {
     let broker = env.start(Start::default()).await;
     let alice_id = env.org.identity();

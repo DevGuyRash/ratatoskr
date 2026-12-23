@@ -1757,8 +1757,11 @@ impl Roster {
 /// fan-out and a catch-up read deliver exactly the same frames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ViewClass {
-    /// Not for this device (before it joined, or outside the message's audience).
+    /// Not for this device (before it joined).
     Skip,
+    /// A message outside this member's audience: its header alone (§6.3), which the member needs
+    /// to move its cursor and to continue the sender's chain. It is no delivery of the message.
+    Header,
     /// An application message, with the wake level granted to the recipient's principal.
     Message(WakeLevel),
     /// A commit, to an existing member.
@@ -1789,7 +1792,7 @@ pub(crate) fn classify(record: &LogRecord, seq: Seq, recipient: Recipient) -> Vi
                 Audience::Principals(set) => set.contains(&recipient.principal),
             };
             if !addressed {
-                return ViewClass::Skip;
+                return ViewClass::Header;
             }
             ViewClass::Message(
                 m.grants
@@ -1818,7 +1821,11 @@ pub(crate) fn classes(record: &LogRecord) -> Vec<ViewClass> {
         LogRecord::Message(m) => {
             let mut levels: BTreeSet<WakeLevel> = m.grants.values().copied().collect();
             levels.insert(WakeLevel::None);
-            levels.into_iter().map(ViewClass::Message).collect()
+            let mut classes: Vec<_> = levels.into_iter().map(ViewClass::Message).collect();
+            if matches!(m.header.statement.audience, Audience::Principals(_)) {
+                classes.push(ViewClass::Header);
+            }
+            classes
         }
         LogRecord::Commit(c) if c.adds.is_empty() => vec![ViewClass::Commit],
         LogRecord::Commit(_) => vec![ViewClass::Commit, ViewClass::Welcome],
@@ -1857,6 +1864,14 @@ pub(crate) fn frame(
                 },
             )?,
         },
+        (LogRecord::Message(m), ViewClass::Header) => rtk_proto::Frame::wrap(
+            0,
+            &rtk_proto::Deliver {
+                annotation: signer.annotation(space, seq, generation, record, WakeLevel::None)?,
+                header: m.header.clone(),
+                mls: Vec::new(),
+            },
+        )?,
         (LogRecord::Commit(c), ViewClass::Commit) => rtk_proto::Frame::wrap(
             0,
             &rtk_proto::Deliver {
