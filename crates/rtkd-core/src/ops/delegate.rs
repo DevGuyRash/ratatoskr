@@ -209,6 +209,7 @@ async fn act(live: &Live, request: Request) -> Result<Value> {
                 || !input.attachments.is_empty()
                 || !input.refs.is_empty()
                 || !input.mentions.is_empty()
+                || !input.role_mentions.is_empty()
                 || input.burn.is_some()
                 || input.retention.is_some()
                 || input.derivative_policy.is_some()
