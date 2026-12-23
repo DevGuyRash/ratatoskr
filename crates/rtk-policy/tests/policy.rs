@@ -2430,3 +2430,19 @@ fn an_unbound_mirror_is_withheld_even_if_an_attachment_has_the_zero_id() {
         DerivativeExportDecision::Withheld
     );
 }
+
+/// PRD §19: a policy stored before webhooks could be refused allowed them, and stays as it was.
+#[test]
+fn a_policy_names_webhooks_only_where_it_refuses_them() {
+    let mut policy = rtk_policy::TemplatePolicy::default();
+    let named = |bytes: &[u8]| bytes.windows(16).any(|part| part == b"webhooks_allowed");
+    for allowed in [true, false] {
+        policy.webhooks_allowed = allowed;
+        let bytes = rtk_codec::to_vec(&policy).unwrap();
+        assert_eq!(named(&bytes), !allowed);
+        assert_eq!(
+            rtk_codec::from_slice::<rtk_policy::TemplatePolicy>(&bytes).unwrap(),
+            policy
+        );
+    }
+}
