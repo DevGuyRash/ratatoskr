@@ -119,7 +119,8 @@ impl MemberPosture {
             held.declaration == declaration
                 && held.controllers == controllers
                 && held.issued.as_ref().is_some_and(|held| {
-                    held.controller_set == issued.controller_set
+                    held.authority.key == issued.authority.key
+                        && held.controller_set == issued.controller_set
                         && held.basis == issued.basis
                         && held.stated == issued.stated
                 })
@@ -217,6 +218,16 @@ pub(crate) fn may_replace(ctx: &Ctx<'_>, posture: &MemberPosture) -> Result<()> 
 fn root_declared(ctx: &Ctx<'_>, held: &Signed<MemberPosture>) -> Result<bool> {
     let posture = &held.statement;
     if posture.issued.is_some() || ctx.now >= posture.expires {
+        return Ok(false);
+    }
+    if let Some(facts) = crate::facts::load(ctx.tx, posture.principal)?
+        && behind(
+            ctx.tx,
+            &ctx.inner.trust,
+            facts.credential.statement.org,
+            held,
+        )? == SignedBy::Replaced
+    {
         return Ok(false);
     }
     let Some(set) = crate::identity_journal::set_in_force(ctx.tx, posture.principal)? else {
