@@ -644,6 +644,96 @@ async fn a_shortener_is_refused_with_the_secret_use_outcome_and_nothing_is_creat
     server.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_l3_link_is_handed_to_its_gateway_through_the_local_api() {
+    let (state, runtime, server, space, info) = support::broker_runtime().await;
+    let api = Api::start(state.path(), runtime.clone()).await;
+    let client = runtime.sequencer().await.unwrap();
+    let mut compose = rtk_sdk::Compose::new(
+        space,
+        info.main_thread,
+        rtk_proto::Payload::Text(rtk_proto::TextPayload {
+            text: "served by a gateway".into(),
+            supersedes: None,
+        }),
+    );
+    compose.derivative_policy.snapshot = rtk_proto::DerivativeValue::Allow;
+    let id = runtime.endpoint().send(compose).await.unwrap();
+    client
+        .wait_accepted(id, Duration::from_secs(20))
+        .await
+        .unwrap();
+    let sent = runtime.endpoint().sent_ref(id).await.unwrap();
+    runtime
+        .endpoint()
+        .publish_derivative_consent(space, rtk_proto::DerivativeValue::Allow)
+        .await
+        .unwrap();
+    let request = LinkCreateRequest {
+        passphrase_transfer: None,
+        uses: None,
+        shortener: None,
+        space,
+        level: LinkLevel::L3,
+        verb: rtk_policy::LinkVerb::View,
+        mode: rtk_policy::RetrievalMode::Repeatable,
+        messages: vec![sent],
+        expiry: runtime
+            .endpoint()
+            .now()
+            .saturating_add(rtk_types::DurationMs::from_hours(2)),
+        rights: vec![],
+        gateway: Some(runtime.principal()),
+        approval: None,
+        gateway_endpoint: Some(LinkGatewayInput {
+            origin: "https://gateway.example".into(),
+            operator: Some("gateway operator".into()),
+            infrastructure: Some("gateway account".into()),
+            host_independent: true,
+        }),
+        secret_intake: None,
+    };
+    // Without the level's own right nothing is created.
+    let refused = api.call::<ops::LinkCreate>(&request).await;
+    assert!(
+        matches!(
+            refused.reply,
+            Reply::Reported {
+                outcome: Outcome::PolicyDenied,
+                ..
+            }
+        ),
+        "{:?}",
+        refused.reply
+    );
+    let right = [rtk_policy::Right::new("link:create:L3").unwrap()].into();
+    let update = runtime
+        .endpoint()
+        .extend_authority(&client, space, runtime.principal(), right)
+        .await
+        .unwrap();
+    client
+        .wait_accepted(update, Duration::from_secs(20))
+        .await
+        .unwrap();
+    let created = completed(api.call::<ops::LinkCreate>(&request).await);
+    assert_eq!(created.level, LinkLevel::L3);
+    let bytes = take(
+        &api,
+        created.credential_transfer.unwrap(),
+        created.credential_size.unwrap(),
+    )
+    .await;
+    let handoff: LinkGatewayHandoff = serde_json::from_slice(&bytes).unwrap();
+    assert!(handoff.public_url.starts_with("https://gateway.example/l/"));
+    assert!(handoff.authorization.starts_with("Bearer "));
+    // The creation is the signed request the gateway's configuration takes.
+    let creation: rtk_proto::Signed<rtk_links::wire::CreateRequest> =
+        serde_json::from_value(handoff.creation).unwrap();
+    drop(creation);
+    server.shutdown().await;
+}
+
 /// The custodian's side of a shortener use in this test: the reviewed `shlink` adapter's plan and
 /// projection, sent to the fake shortener under one author's key. The daemon's own custodian
 /// does the same behind its gate, on a system install.
