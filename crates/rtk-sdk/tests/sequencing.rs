@@ -368,6 +368,7 @@ async fn a_message_not_addressed_here_arrives_as_its_header_and_never_blocks_the
     b.close().await;
 }
 
+#[cfg(feature = "test-support")]
 async fn a_commit_waiting_for_identity_facts_is_applied_once_they_arrive_case<P, J>(
     pki: &Pki,
     broker: &common::TestBroker<P, J>,
@@ -399,7 +400,9 @@ async fn a_commit_waiting_for_identity_facts_is_applied_once_they_arrive_case<P,
         .unwrap();
     common::join(pki, &alice, &a, &bob, space).await;
     let before = bob.endpoint.space_info(space).await.unwrap().epoch;
-    // Carol is added before Bob has her identity facts; the device claim travels with the Add.
+    // Carol is added before Bob has her identity facts: the Add carries the device claim, and no card
+    // that says who she is.
+    alice.endpoint.admit_without_card(space).await.unwrap();
     common::join(pki, &alice, &a, &carol, space).await;
     let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
     let id = alice
@@ -915,12 +918,14 @@ async fn a_message_not_addressed_here_arrives_as_its_header_and_never_blocks_the
     .await;
 }
 
+#[cfg(feature = "test-support")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_commit_waiting_for_identity_facts_is_applied_once_they_arrive() {
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
     a_commit_waiting_for_identity_facts_is_applied_once_they_arrive_case(&pki, &broker).await;
 }
+#[cfg(feature = "test-support")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_commit_waiting_for_identity_facts_is_applied_once_they_arrive_on_postgresql() {
     let pki = common::system_pki();
