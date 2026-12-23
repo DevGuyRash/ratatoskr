@@ -93,9 +93,13 @@ impl DispatchContext {
             }
         }
         let mut classes = self.classes.clone();
-        if let Some(reason) = self.custodian.as_ref().and_then(CustodianPeer::withheld) {
-            classes.custodian = rtk_types::CustodianClass::Sc3;
-            classes.s2_guidance = Some(reason.to_owned());
+        if let Some(custodian) = &self.custodian {
+            if let Some(class) = custodian.published_class() {
+                classes.custodian = class;
+            }
+            if let Some(reason) = custodian.withheld() {
+                classes.s2_guidance = Some(reason.to_owned());
+            }
         }
         classes
     }

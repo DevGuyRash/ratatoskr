@@ -82,7 +82,11 @@ impl Party {
         }
     }
     async fn open(env: &Env) -> Custodian {
+        Self::claiming(env, CustodianClass::Sc1).await
+    }
+    async fn claiming(env: &Env, class: CustodianClass) -> Custodian {
         let mut config = env.config();
+        config.conformance.facts.claimed = class;
         config.reviewed_adapters = [reviewed("jwt")].into();
         Custodian::open(config).await.unwrap()
     }
@@ -706,4 +710,66 @@ async fn a_crash_after_the_transfer_never_returns_the_uses() {
 #[tokio::test]
 async fn relay_child() {
     run_child().await;
+}
+
+/// §7.11 zero-trust table ("breached gate"): whom a value is sealed to is the endpoint's word, so a
+/// custodian installed to hold against its endpoint seals to nobody else, whether its class is
+/// in force or withheld. What it may still do for itself is unchanged.
+#[tokio::test]
+async fn an_installed_custodian_seals_to_no_other_on_its_endpoints_word() {
+    let creator = Creator::new(1);
+    let env = Env::new();
+    let installed = Party {
+        custodian: Party::claiming(&env, CustodianClass::Sc2).await,
+        env,
+        principal: principal(3),
+        seed: random32(),
+    };
+    let other = Party::new(4).await;
+    let policy = policy_for(&creator, &[(&installed, 2)], &[&other], 1);
+    let relay = installed.relay(&policy, &child_of(&policy, &other, 1), &other);
+    let generate = async |recipient: &Party| {
+        let policy = policy_for(&creator, &[(recipient, 2)], &[], 0);
+        let mut request = creator.request(
+            &policy,
+            IngestOrigin::Generate,
+            installed.custodian.identity().custodian_key,
+            0,
+            installed.env.now(),
+        );
+        request.recipients = vec![recipient.target()];
+        installed
+            .custodian
+            .generate(&creator.context(), request, GenerateSpec::Ed25519SigningKey)
+            .await
+    };
+    for established in [true, false] {
+        installed.custodian.establish_conformance(established);
+        assert_eq!(
+            installed
+                .custodian
+                .relay(relay.clone())
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::CapabilityAbsent
+        );
+        assert_eq!(
+            installed
+                .custodian
+                .reserve_relay(&relay)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::CapabilityAbsent
+        );
+        assert!(matches!(
+            generate(&other).await,
+            IngestAnswer::Refused(Outcome::CapabilityAbsent)
+        ));
+        assert!(matches!(
+            generate(&installed).await,
+            IngestAnswer::Sealed { .. }
+        ));
+    }
 }

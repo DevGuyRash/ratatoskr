@@ -748,6 +748,10 @@ impl Custodian {
                 "recipients differ from the policy's custodians",
             ));
         }
+        let own = self.inner.keys.custodian_key();
+        if request.recipients.iter().any(|r| r.custodian_key != own) {
+            self.seals_to_others()?;
+        }
         let version = version_id(policy.handle, policy.generation);
         let pending = |staged| PendingImport {
             version,

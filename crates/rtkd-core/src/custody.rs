@@ -567,6 +567,8 @@ impl CustodianPeer {
             #[cfg(target_os = "linux")]
             Self::Service(_) => None,
             #[cfg(feature = "remote-custodian")]
+            Self::Remote(remote) if remote.apart => Some(CustodianClass::Sc1),
+            #[cfg(feature = "remote-custodian")]
             Self::Remote(_) => Some(CustodianClass::Sc3),
         }
     }
@@ -579,10 +581,24 @@ impl CustodianPeer {
             #[cfg(target_os = "linux")]
             Self::Service(_) => None,
             #[cfg(feature = "remote-custodian")]
+            Self::Remote(remote) if remote.apart => None,
+            #[cfg(feature = "remote-custodian")]
             Self::Remote(_) => Some(
                 "SC-1 is not in force: nothing has checked that the remote custodian runs on another machine than this daemon",
             ),
         }
+    }
+    /// Whether this custodian seals a value to somebody else's custodian. An installed one does
+    /// not: it holds nothing it could check the other's key with itself, and this daemon's word
+    /// for it is what its separation exists not to rest on (`Custodian::seals_to_others`).
+    pub(crate) fn seals_to_others(&self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if matches!(self, Self::Service(_)) {
+            return Err(Error::absent(
+                "an installed custodian cannot check another custodian's key itself, so it seals to no other",
+            ));
+        }
+        Ok(())
     }
     /// One command to the custodian on this host, for what only it can do: ingest from a local
     /// creator, confined cells and the egress proxy. A remote custodian takes gate calls only.
@@ -927,6 +943,8 @@ impl CustodianPeer {
 pub struct RemoteCustodian {
     client: rtk_custodian::remote::RemoteClient,
     identity: CustodianIdentity,
+    /// Whether it is known to run on another machine than this daemon.
+    apart: bool,
 }
 #[cfg(feature = "remote-custodian")]
 impl RemoteCustodian {
@@ -987,9 +1005,16 @@ impl RemoteCustodian {
         let remote = Self {
             client,
             identity: expected,
+            apart: false,
         };
         remote.describe().await?;
         Ok(remote)
+    }
+    /// Take it to run on another machine, as a test's fixture stands for one that does.
+    #[cfg(feature = "test-support")]
+    pub fn assume_apart(mut self) -> Self {
+        self.apart = true;
+        self
     }
     /// The custodian's identity and its verified SC-1 statement. Veiled cells run beside a
     /// custodian on the agent's host; this daemon has none.
