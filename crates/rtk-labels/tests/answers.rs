@@ -169,3 +169,43 @@ fn a_guarantee_is_in_force_only_when_every_condition_was_checked() {
     assert_eq!(failed.in_force, Some(false));
     assert!(failed.unavailable.unwrap().contains(condition));
 }
+
+/// What a person reads is the text, so it says what the typed answer has.
+#[test]
+fn the_text_of_a_consent_answer_names_expiry_host_disclosure_and_bridges() {
+    let rule = |expiry, expired, disclosed_to_host| ConsentLine {
+        rule: 0,
+        who: "anyone".into(),
+        what: "waking me".into(),
+        decision: "allow".into(),
+        scope: "everywhere".into(),
+        expiry,
+        expired,
+        disclosed_to_host,
+        grows_with_membership: false,
+        older_than_30_days: None,
+    };
+    let answer = |rules, bridge_opt_ins| {
+        SecurityAnswer::consent(ConsentAnswer {
+            manifest_version: Some(3),
+            rules,
+            bridge_opt_ins,
+            controller_separation: None,
+        })
+        .text()
+        .to_owned()
+    };
+    // 2024-02-29T12:30:59Z and 2023-12-31T23:59:00Z.
+    let leap = Some(Timestamp::from_millis(1_709_209_859_000));
+    let eve = Some(Timestamp::from_millis(1_704_067_140_000));
+    assert_eq!(
+        answer(
+            vec![rule(leap, false, true), rule(eve, true, false)],
+            vec!["Slack bridges operated by Example".into()]
+        ),
+        "allow waking me for anyone everywhere (until 2024-02-29 12:30 UTC) (disclosed to host)\n\
+         allow waking me for anyone everywhere (expired 2023-12-31 23:59 UTC)\n\
+         Your messages may cross: Slack bridges operated by Example"
+    );
+    assert!(answer(vec![rule(None, false, false)], vec![]).ends_with("no bridge."));
+}

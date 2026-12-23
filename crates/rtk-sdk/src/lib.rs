@@ -181,7 +181,7 @@ mod operator_labels;
 mod ops;
 mod reminder;
 pub use reminder::{Reminder, ReminderId};
-pub use security_answers::HeldVisibility;
+pub use security_answers::{CheckedConditions, HeldVisibility};
 mod outbound;
 mod outbox;
 mod posture;

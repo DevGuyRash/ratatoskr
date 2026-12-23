@@ -29,7 +29,7 @@ async fn answer(question: SecurityQuestion, context: &DispatchContext) -> Result
     let endpoint = runtime.endpoint();
     Ok(match question {
         SecurityQuestion::DeviceOrigin { device } => {
-            SecurityAnswer::membership(endpoint.device_origin(device).await.map_err(domain)?)
+            device_origin(&runtime, device).await?
         }
         SecurityQuestion::Growth { space } => SecurityAnswer::pre_send(
             endpoint
@@ -167,11 +167,48 @@ async fn readers(runtime: &EndpointRuntime, space: rtk_types::SpaceId) -> Result
     .without(unknown))
 }
 
+/// Recoveries and re-issues are events of a principal's journal. This principal's own is read
+/// now; another's is known as far as it reached this device, so what may be missing is said.
+async fn device_origin(
+    runtime: &EndpointRuntime,
+    device: rtk_types::DeviceId,
+) -> Result<SecurityAnswer> {
+    let endpoint = runtime.endpoint();
+    let read = match runtime.sequencer().await {
+        Ok(client) => endpoint.sync_identity(&client).await.err().map(domain),
+        Err(error) => Some(error),
+    };
+    let answer = endpoint.device_origin(device).await.map_err(domain)?;
+    let unknown = if answer.principal != runtime.principal() {
+        Some(format!(
+            "a recovery or re-issue of {} that has not reached this device",
+            answer.principal
+        ))
+    } else {
+        read.map(|error| {
+            format!(
+                "a recovery or re-issue since your identity journal was last read ({})",
+                error.outcome()
+            )
+        })
+    };
+    Ok(SecurityAnswer::membership(answer).without(unknown))
+}
+
 async fn visibility(
     runtime: &EndpointRuntime,
     space: rtk_types::SpaceId,
 ) -> Result<SecurityAnswer> {
     use rtk_sdk::HeldVisibility;
+    let wider = runtime
+        .endpoint()
+        .published_visibility_differs(space)
+        .await
+        .map_err(domain)?
+        .then(|| {
+            "whether the broker still shows this space as it was: it has not been told of the change yet"
+                .to_owned()
+        });
     Ok(
         match runtime
             .endpoint()
@@ -194,7 +231,8 @@ async fn visibility(
                 }
                 SecurityAnswer::visibility(ux::Visibility::Unlisted { handles }).without(unknown)
             }
-        },
+        }
+        .without(wider),
     )
 }
 
@@ -837,7 +875,7 @@ async fn recovery_loss(
     match held {
         Some(0) => {}
         Some(count) => answer.lost.push(format!(
-            "{count} secret{} this custodian holds: a custody backup is sealed to the recovery key and is lost with it.",
+            "{count} secret{} this machine's custodian holds, unless you made a custody backup and still have the key it was sealed to: the recovery code does not open it.",
             if count == 1 { "" } else { "s" }
         )),
         None => unknown.push("how many secrets are in custody: no custodian answered".into()),
@@ -851,11 +889,12 @@ async fn guarantees(
     selected: Option<String>,
 ) -> Result<SecurityAnswer> {
     use rtk_labels::guarantees::{Bounds, catalog, evaluate, lookup};
-    let checked = runtime
+    let rtk_sdk::CheckedConditions { conditions, bounds } = runtime
         .endpoint()
         .checked_conditions(space)
         .await
         .map_err(domain)?;
+    let bounds = Bounds::violated(bounds);
     let ids: Vec<&'static str> = match &selected {
         Some(id) => vec![
             lookup(id)
@@ -867,18 +906,18 @@ async fn guarantees(
     let mut views = Vec::new();
     for id in ids {
         // No verified evidence manifest is consulted, so no assurance is claimed from one.
-        let view = evaluate(id, &Bounds::ok(), &BTreeSet::new(), None).map_err(domain)?;
+        let view = evaluate(id, &bounds, &BTreeSet::new(), None).map_err(domain)?;
         let unmet = view
             .record
             .conditions
             .iter()
-            .filter(|condition| checked.get(&condition.name) == Some(&false))
+            .filter(|condition| conditions.get(&condition.name) == Some(&false))
             .map(|condition| condition.id.clone())
             .collect();
-        views.push(evaluate(id, &Bounds::ok(), &unmet, None).map_err(domain)?);
+        views.push(evaluate(id, &bounds, &unmet, None).map_err(domain)?);
     }
     Ok(SecurityAnswer::guarantee(
         &views,
-        &checked.into_keys().collect(),
+        &conditions.into_keys().collect(),
     ))
 }

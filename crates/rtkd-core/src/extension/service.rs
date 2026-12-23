@@ -935,12 +935,15 @@ impl Extensions {
                 tracing::info!(target: "rtk_extension", extension = %instance.id, message = %log);
             }
         }
-        if live
-            .package
-            .package
-            .manifest
-            .output_destinations
-            .contains(super::defects::DESTINATION)
+        // Like the logs above: what the process hands over counts only under a grant this
+        // endpoint admitted.
+        if admitted.holds(&Capability::Output, endpoint.now())
+            && live
+                .package
+                .package
+                .manifest
+                .output_destinations
+                .contains(super::defects::DESTINATION)
         {
             for sent in
                 super::defects::dispatch(endpoint, &operation, space, held.thread, request, &result)
