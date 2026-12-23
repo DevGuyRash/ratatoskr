@@ -361,6 +361,15 @@ impl PrincipalFacts {
             .chain(self.rotations.iter().map(|entry| &entry.rotation.new_key))
     }
 
+    /// The handles the newest KT entry held here gives this principal (§13.9).
+    pub(crate) fn active_handles(&self) -> impl Iterator<Item = &str> {
+        self.kt
+            .iter()
+            .max_by_key(|proof| proof.lookup.head.size)
+            .into_iter()
+            .flat_map(|proof| handles_of(&proof.lookup.entry))
+    }
+
     /// The chain entry that certifies `device`.
     pub(crate) fn entry(&self, device: DeviceId) -> Option<&ChainEntry> {
         self.chain
@@ -509,6 +518,22 @@ pub(crate) fn put_marks(tx: &Tx<'_>, marks: &Marks) -> Result<()> {
 
 pub(crate) fn load(tx: &Tx<'_>, principal: PrincipalId) -> Result<Option<PrincipalFacts>> {
     tx.get(kind::PEER, principal.as_bytes())
+}
+
+/// The active handles a KT entry gives its principal (§13.9).
+pub(crate) fn handles_of(entry: &rtk_kt::KtEntry) -> impl Iterator<Item = &str> {
+    entry
+        .attributes
+        .iter()
+        .filter_map(|attribute| match attribute {
+            rtk_kt::KtAttribute::Handle(binding)
+                if binding.principal == entry.principal
+                    && binding.status == rtk_kt::HandleStatus::Active =>
+            {
+                Some(binding.handle.as_str())
+            }
+            _ => None,
+        })
 }
 
 /// Verify and record `facts`, refusing a chain that does not extend the recorded one.

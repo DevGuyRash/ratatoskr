@@ -66,6 +66,10 @@ struct Flow {
 fn store(ctx: &Ctx<'_>, flow: &Flow) -> Result<()> {
     ctx.tx.put(FLOW, flow.progress.request.as_bytes(), flow)
 }
+/// Whether this endpoint already decided `request`.
+pub(crate) fn decided(ctx: &Ctx<'_>, request: RequestId) -> Result<bool> {
+    ctx.tx.exists(FLOW, request.as_bytes())
+}
 /// The handoff of an invitation, and whom it introduces to the newcomer.
 fn invitation_payload(
     ctx: &mut Ctx<'_>,
@@ -79,6 +83,7 @@ fn invitation_payload(
 fn terminal(ctx: &Ctx<'_>, flow: &mut Flow, status: JoinStatus) -> Result<()> {
     flow.progress.status = status;
     flow.phase = Phase::Done;
+    crate::join::forget_own(ctx, flow.progress.request)?;
     ctx.tx.delete(
         crate::store::kind::JOIN_REQUEST,
         flow.progress.request.as_bytes(),
@@ -232,9 +237,57 @@ impl Endpoint {
         })
         .await
     }
+    /// Read from KT, again when what is held ages, the entries the pending exchanges are about to
+    /// be judged by: the requester's own, and at the approver that of whoever it admits (§4.3).
+    pub async fn refresh_join_evidence(&self, source: &crate::KtSource) -> Result<()> {
+        let stale = self
+            .run(|ctx| {
+                let mut stale = std::collections::BTreeSet::new();
+                for (_, flow) in ctx.tx.scan::<Flow>(FLOW, &[])? {
+                    if flow.progress.status != JoinStatus::Pending {
+                        continue;
+                    }
+                    let (principal, device) = match &flow.phase {
+                        Phase::Offer { requester } => {
+                            let asked = ctx.tx.get::<crate::join::PendingJoinRequest>(
+                                crate::store::kind::JOIN_REQUEST,
+                                flow.progress.request.as_bytes(),
+                            )?;
+                            let Some(asked) = asked else { continue };
+                            (*requester, asked.device)
+                        }
+                        Phase::Submit(_) | Phase::Invitation | Phase::Consent(_) => {
+                            (ctx.principal()?, ctx.inner.device)
+                        }
+                        _ => continue,
+                    };
+                    let trust = &ctx.inner.trust;
+                    let half = rtk_types::DurationMs::from_millis(
+                        rtk_types::defaults::KT_MAX_STALENESS.as_millis() / 2,
+                    );
+                    let Some(facts) = crate::facts::load(ctx.tx, principal)? else {
+                        continue;
+                    };
+                    if crate::receive::verdict(
+                        facts.kt_evidence(device, &trust.kt, trust, ctx.now, half),
+                    )?
+                    .is_err()
+                    {
+                        stale.insert(principal);
+                    }
+                }
+                Ok(stale)
+            })
+            .await?;
+        for principal in stale {
+            self.refresh_principal_kt(source, principal).await?;
+        }
+        Ok(())
+    }
     /// Advance the pending exchanges once. It is safe to call after reopening the endpoint or
     /// reconnecting its broker session; no phase depends on a process-local flag.
     pub async fn drive_pending_joins(&self, client: &BrokerClient) -> Result<()> {
+        self.admit_by_rule().await?;
         let flows = self
             .run(|ctx| {
                 Ok(ctx
@@ -397,6 +450,11 @@ impl Endpoint {
                                     && offer.invitation.statement.invitee == *requester =>
                             {
                                 let requester = *requester;
+                                // What was approved is the KeyPackage the request named.
+                                let asked = crate::join::pending_request(ctx, request)?;
+                                if offer.consent.statement.key_package_ref != asked.key_package {
+                                    return Err(Outcome::NotAdmitted.into());
+                                }
                                 let pending = space::admit(ctx, offer)?;
                                 flow.phase = Phase::Commit { requester, pending };
                             }
@@ -514,12 +572,14 @@ pub struct JoinDriver {
     tasks: JoinSet<()>,
 }
 impl JoinDriver {
-    /// Reacquire the service's current client on every tick. An unavailable session pauses
-    /// polling; replacing a session does not strand the endpoint's durable exchanges.
+    /// Reacquire the service's current client, and where it reads KT, on every tick. An
+    /// unavailable session pauses polling; replacing a session does not strand the endpoint's
+    /// durable exchanges.
     pub fn start<F, Fut>(endpoint: Endpoint, mut client: F) -> Self
     where
         F: FnMut() -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = Option<Arc<BrokerClient>>> + Send,
+        Fut: std::future::Future<Output = Option<(Arc<BrokerClient>, Option<crate::KtSource>)>>
+            + Send,
     {
         let (stop, mut receiver) = watch::channel(false);
         let mut tasks = JoinSet::new();
@@ -534,7 +594,16 @@ impl JoinDriver {
                             _ = receiver.changed() => break,
                             result = async {
                                 match client().await {
-                                    Some(client) => endpoint.drive_pending_joins(&client).await,
+                                    Some((client, kt)) => {
+                                        if let Some(kt) = kt
+                                            && let Err(error) =
+                                                endpoint.refresh_join_evidence(&kt).await
+                                        {
+                                            // The exchange waits with the evidence it lacks.
+                                            tracing::debug!(outcome = %error.outcome(), "join evidence not refreshed");
+                                        }
+                                        endpoint.drive_pending_joins(&client).await
+                                    }
                                     None => Ok(()),
                                 }
                             } => if let Err(error) = result {
