@@ -350,6 +350,21 @@ pub(crate) fn introductions(
     })
 }
 
+/// The members `welcome` introduces: in it, and at the broker as [`Endpoint::meet_members`] read them.
+pub(crate) fn introduced(ctx: &Ctx<'_>, welcome: &crate::Welcome) -> Result<BTreeSet<PrincipalId>> {
+    let mut introduced: BTreeSet<_> = welcome
+        .introductions
+        .iter()
+        .map(IdentityCard::principal)
+        .collect();
+    if let Some(place) = &welcome.stored {
+        let met: Vec<(PrincipalId, Vec<DeviceId>)> =
+            ctx.tx.get(MET, &place.hash)?.unwrap_or_default();
+        introduced.extend(met.into_iter().map(|(member, _)| member));
+    }
+    Ok(introduced)
+}
+
 /// Whether a Welcome with these introductions can be carried: `mls` is the size of its MLS part.
 /// Nobody is added who could not be sent it (§4.3).
 pub(crate) fn require_carried(

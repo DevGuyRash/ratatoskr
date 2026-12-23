@@ -4505,6 +4505,7 @@ pub(crate) fn remove_device(
 }
 
 pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<SpaceId> {
+    let introduced = crate::identity_card::introduced(ctx, &welcome)?;
     for card in std::mem::take(&mut welcome.introductions) {
         card.take_member(ctx)?;
     }
@@ -4633,6 +4634,18 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
     if let Err(error) = joined {
         tracing::warn!(target: "rtk_sdk", "Welcome discarded unprocessed");
         return Err(error);
+    }
+    // Whoever admits a newcomer introduces every member. One it leaves out would be judged by what
+    // this device happens to hold, however old. A device that returns met them before, and so did the
+    // survivors of a space (§7.7).
+    if previous.is_none() && statement.policy.recovery.is_none() {
+        let me = ctx.principal()?;
+        for member in roster(ctx, space)? {
+            if member.principal != me && !introduced.contains(&member.principal) {
+                tracing::warn!(target: "rtk_sdk", principal = %member.principal, "a Welcome does not introduce a member");
+                return Err(Outcome::NotAdmitted.into());
+            }
+        }
     }
     // The group joined is at the epoch the authenticated commit produced.
     let epoch = with_mls(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?.epoch))?;

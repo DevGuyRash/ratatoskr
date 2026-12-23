@@ -603,6 +603,20 @@ async fn a_newcomer_asks_the_log_itself_about_members_shown_by_an_old_lookup() {
     answered(bob.principal, pki.kt_current(bob.principal)).await;
     assert_eq!(meet().await, Ok(()));
 
+    // A Welcome that says nothing of a member, whom this device may know by old facts, is refused.
+    let mut silent_on_bob = welcome.clone();
+    silent_on_bob.introductions.clear();
+    let refused = carol
+        .endpoint
+        .accept_welcome(silent_on_bob)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        rtk_types::HasOutcome::outcome(&refused),
+        rtk_types::Outcome::NotAdmitted
+    );
+    assert!(carol.endpoint.space_info(space).await.is_err());
+
     // Since then Bob's device changed its key. Then it was taken out of the log.
     let listed = |devices| rtk_kt::KtEntry {
         principal: bob.principal,
