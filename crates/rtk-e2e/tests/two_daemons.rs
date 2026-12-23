@@ -166,8 +166,6 @@ impl Pair {
             retention: None,
             burn: None,
             derivative_policy: None,
-            automatic: None,
-            role_mentions: Vec::new(),
         };
         match self.alice.call::<ops::MessageSend>(&message).await.reply {
             Reply::Reported { outcome, .. } => outcome,
