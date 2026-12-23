@@ -321,7 +321,7 @@ async fn s3_object(
         (StatusCode::FORBIDDEN, b"signature-refused".to_vec())
     }
 }
-fn sigv4_valid(secret: &[u8], method: &Method, uri: &Uri, headers: &HeaderMap) -> bool {
+pub(crate) fn sigv4_valid(secret: &[u8], method: &Method, uri: &Uri, headers: &HeaderMap) -> bool {
     let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
     let Some(authorization) = header("authorization") else {
         return false;

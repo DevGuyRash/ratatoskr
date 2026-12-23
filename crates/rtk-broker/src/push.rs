@@ -59,6 +59,9 @@ pub trait PushDispatcher: Send + Sync {
         token: &[u8],
     ) -> Result<(), Outcome>;
 
+    /// Forget `device`'s token on `platform`.
+    fn withdraw(&self, device: DeviceId, platform: PushPlatform);
+
     /// Send a content-free ping to a registered device; `capability-absent` when it has no
     /// registration.
     fn ping(
@@ -485,6 +488,13 @@ impl PushDispatcher for ProviderPush {
         }
     }
 
+    fn withdraw(&self, device: DeviceId, platform: PushPlatform) {
+        self.registrations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(device, platform));
+    }
+
     fn ping(
         &self,
         ping: PushPing,
@@ -560,6 +570,13 @@ impl PushDispatcher for RecordingPush {
         Ok(())
     }
 
+    fn withdraw(&self, device: DeviceId, _: PushPlatform) {
+        self.registrations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&device);
+    }
+
     fn ping(
         &self,
         ping: PushPing,
@@ -598,6 +615,13 @@ impl Registrations {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(device, platform);
+    }
+
+    pub(crate) fn remove(&self, device: DeviceId) {
+        self.devices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&device);
     }
 
     pub(crate) fn platform(&self, device: DeviceId) -> Option<PushPlatform> {

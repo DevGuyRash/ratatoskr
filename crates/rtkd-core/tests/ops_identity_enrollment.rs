@@ -124,41 +124,6 @@ fn present(
     })
 }
 
-impl Passkey {
-    /// The human's assertion over the first-device enrollment `proposal` shows, made at
-    /// `origin` with authenticator-data `flags`.
-    fn authenticate(
-        &self,
-        proposal: &rtk_proto::Proposal,
-        origin: &str,
-        flags: u8,
-    ) -> rtk_identity::EnrollmentAuthentication {
-        let rtk_sdk::TypedDecision::FirstDeviceEnrollment(decision) =
-            rtk_codec::from_slice(&proposal.decision).unwrap()
-        else {
-            panic!("not a first-device enrollment");
-        };
-        let challenge = rtk_identity::FirstDeviceAuthentication {
-            ticket: decision.ticket,
-            principal: proposal.principal,
-            device: decision.device,
-            device_key: decision.device_key,
-            controllers: decision.controllers.clone(),
-            recovery_key: decision.recovery_key,
-            proposal: proposal.id,
-        }
-        .challenge()
-        .unwrap();
-        rtk_identity::EnrollmentAuthentication {
-            assertion: self.assert(origin, &challenge, flags),
-            key: KeyMaterial::Passkey {
-                credential_id: self.credential_id.clone(),
-                cose_key: self.cose_key(),
-            },
-        }
-    }
-}
-
 /// The recovery code a native client opens from its sealed handoff.
 fn open_code(native: &X25519Secret, proposal: ProposalId, sealed: &HpkeEnvelope) -> RecoveryCode {
     RecoveryCode::from_bytes(
@@ -667,6 +632,24 @@ async fn a_new_device_recovers_with_the_recovery_code_once_in_an_objection_windo
     .unwrap();
     assert!(kt_devices(&f, principal).await.contains(&recovered));
 
+    // The authority announced it before it published the device: a device that survived learns of
+    // the recovery although the new one never connected, as one a thief changed would not.
+    rtkd_core::identity::maintain(&d_runtime).await.unwrap();
+    let state = d_runtime.endpoint().identity_state().await.unwrap();
+    let announced = state.recoveries.last().unwrap();
+    assert!(matches!(announced.state, RecoveryState::WindowOpen { .. }));
+    assert_eq!(
+        announced.announcement.statement.device,
+        Some(recovered.device)
+    );
+    assert!(
+        d_runtime
+            .endpoint()
+            .high_risk_withheld(principal, recovered.device)
+            .await
+            .unwrap()
+    );
+
     // The code is consumed: a device it certifies now is refused.
     let thief = SigningKey::generate(&mut SeededRng::from_u64(84), KeyClass::Device);
     let stolen = DeviceCertificate {
@@ -682,6 +665,11 @@ async fn a_new_device_recovers_with_the_recovery_code_once_in_an_objection_windo
     reported(
         a.call::<ops::Enroll>(&enroll(EnrollLink::AdmitRecovery {
             admission: Rce::new(&rtk_identity::RecoveryAdmission {
+                announcement: Signed::sign(
+                    rtk_identity::RecoveryAnnouncement::recovered(&stolen),
+                    &thief,
+                )
+                .unwrap(),
                 certificate: Signed {
                     signature: code.sign(&stolen).unwrap(),
                     statement: stolen,
@@ -1606,10 +1594,10 @@ async fn controllers_on_the_agents_own_machine_are_refused_on_either_device() {
 async fn an_organization_declares_a_member_whose_controllers_are_on_another_machine() {
     let f = Fixture::new().await;
     let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
-    let (_dir, runtime, d) = enroll_by_ticket(&f, &a).await;
+    let (dir, runtime, d) = enroll_by_ticket(&f, &a).await;
     let principal = runtime.principal();
     rtkd_core::identity::maintain(&runtime).await.unwrap();
-    let (_second_dir, second, admitted) = move_controllers(&f, &d, elsewhere(principal)).await;
+    let (second_dir, second, admitted) = move_controllers(&f, &d, elsewhere(principal)).await;
     assert!(admitted.note.unwrap().contains("destroyed"));
     // Only the organization declares its members: until it has, nothing is claimed.
     reported(
@@ -1672,6 +1660,57 @@ async fn an_organization_declares_a_member_whose_controllers_are_on_another_mach
         runtime.endpoint().identity_journal_through().await.unwrap(),
         before
     );
+
+    // The daemon's own device is declared CC-1 as well, because the controllers are elsewhere.
+    // Its key is still where the agents run: what it signs is not the person's decision, whatever
+    // channel it names. The person's own device decides the same proposal.
+    d.close().await;
+    drop(runtime);
+    let key = |dir: std::path::PathBuf| async move {
+        rtk_crypto::KeyStore::signing_key(support::keys(&dir).await.as_ref(), rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap()
+    };
+    let agents = key(dir.path().to_owned()).await;
+    let runtime = std::sync::Arc::new(support::open_runtime(dir.path()).await);
+    runtime.start_remote_broker(&f.address).await.unwrap();
+    let d = api::Api::start(dir.path(), runtime.clone()).await;
+    drop(second);
+    let persons = key(second_dir.path().to_owned()).await;
+    let second = support::open_runtime(second_dir.path()).await;
+    let (third_dir, third) = new_device(&f).await;
+    let e = api::Api::start(third_dir.path(), third).await;
+    let invitation = api::completed(d.call::<ops::Enroll>(&enroll(EnrollLink::Invite)).await)
+        .invitation
+        .unwrap();
+    let offer = api::completed(
+        e.call::<ops::Enroll>(&enroll(EnrollLink::Offer {
+            invitation: invitation.clone(),
+        }))
+        .await,
+    )
+    .offer
+    .unwrap();
+    let proposal = proposed(
+        d.call::<ops::Enroll>(&enroll(EnrollLink::Approve { invitation, offer }))
+            .await,
+        Outcome::CeremonyRequired,
+    );
+    for (endpoint, key, outcome) in [
+        (runtime.endpoint(), &agents, Outcome::SeparationRequired),
+        (second.endpoint(), &persons, Outcome::DurablyQueued),
+    ] {
+        let confirmation = Some(confirmation(&d, endpoint, key, proposal).await);
+        reported(
+            d.call::<ops::Confirm>(&ConfirmRequest {
+                secret_grants: vec![],
+                confirmation,
+                proposal,
+            })
+            .await,
+            outcome,
+        );
+    }
 }
 
 /// The other member of a shared space reads the change of the set and the declaration from the

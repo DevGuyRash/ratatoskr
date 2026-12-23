@@ -161,7 +161,8 @@ pub mod ops {
 pub struct SendMessage {
     /// The signed header; its `idempotency_key` deduplicates retries of this send.
     pub header: SignedHeader,
-    /// The MLS message, its AAD the signed header.
+    /// The MLS message, its AAD the signed header. In a transparent space, for a kind that travels
+    /// in the clear, an encoded [`ClearMessage`](crate::ClearMessage).
     #[serde(with = "serde_bytes")]
     pub mls: Vec<u8>,
     /// The device's monotonic state generation.
@@ -191,7 +192,7 @@ pub struct Deliver {
     pub annotation: SignedAnnotation,
     /// The sender-signed header.
     pub header: SignedHeader,
-    /// The MLS message.
+    /// The MLS message, or an encoded [`ClearMessage`](crate::ClearMessage), as it was sent.
     #[serde(with = "serde_bytes")]
     pub mls: Vec<u8>,
 }

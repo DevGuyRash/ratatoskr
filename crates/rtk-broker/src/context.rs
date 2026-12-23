@@ -81,6 +81,8 @@ pub(crate) struct Shared<P, J> {
     pub(crate) secret_revocations: Option<Arc<dyn crate::router::SecretRevocations>>,
     /// An operator-installed policy over message headers (§16.1).
     pub(crate) metadata: Option<Arc<dyn crate::metadata::MetadataExtension>>,
+    /// Who moderates transparent spaces for the operator (§13.1).
+    pub(crate) moderators: std::collections::BTreeSet<PrincipalId>,
 }
 
 impl<P, J> Shared<P, J>

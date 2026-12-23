@@ -12,7 +12,10 @@ pub(super) async fn dispatch(
         (OperationId::ConfigSet, Request::ConfigSet(document)) => {
             #[cfg(target_os = "linux")]
             if let Some(crate::custody::CustodianPeer::Service(_)) = context.custodian {
-                crate::config::DaemonConfig::from_toml(&document.toml)?.require_installed()?;
+                use crate::config::DaemonConfig;
+                let next = DaemonConfig::from_toml(&document.toml)?;
+                next.require_installed()?;
+                next.require_reach_of(&DaemonConfig::from_toml(&context.config.get()?.toml)?)?;
             }
             crate::api::completed(operation, context.config.replace(document.toml).await?)
         }

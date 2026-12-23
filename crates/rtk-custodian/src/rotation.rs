@@ -99,6 +99,25 @@ impl Custodian {
                 "a secret is in use; rotate again once it is done",
             ));
         }
+        if durable
+            .state
+            .handles
+            .values()
+            .filter(|record| record.envelope.is_some())
+            .map(|record| &record.bundle.policy)
+            .chain(
+                durable
+                    .state
+                    .pending
+                    .values()
+                    .map(|import| &import.bundle.policy),
+            )
+            .any(|policy| keys.would_forget(policy))
+        {
+            return Err(Error::denied(
+                "a held secret was issued too many rotations ago to be kept through another: issue it again or burn it first",
+            ));
+        }
         let held = (
             durable.state.handles.clone(),
             durable.state.pending.clone(),
