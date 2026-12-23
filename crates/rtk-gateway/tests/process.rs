@@ -1591,6 +1591,8 @@ async fn scenario(mut env: Env) {
             threads: Vec::new(),
             secrets: Vec::new(),
             program: None,
+            services: Vec::new(),
+            assistant: None,
             rights: vec![rtk_policy::Right::new("read").unwrap()],
             expiry: pki.now().saturating_add(DurationMs::from_mins(5)),
         }),

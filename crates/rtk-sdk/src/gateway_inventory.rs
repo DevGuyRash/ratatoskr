@@ -12,6 +12,9 @@ const RECORD: &str = "gateway-inventory";
 /// What a gateway cannot control and therefore declares (§17.4).
 pub const GATEWAY_UNMEDIATED_PATH: &str =
     "delegate fetch/model providers and their logs are outside Ratatoskr control";
+/// What members are told while a gateway does not know who a delegate of its hands content to.
+pub const GATEWAY_UNNAMED_SERVICES: &str =
+    "fetch and model providers of a gateway delegate, which nobody named, and their logs";
 #[derive(Clone, Debug)]
 pub struct GatewayInventory {
     pub declaration: Signed<EgressDeclaration>,
@@ -242,6 +245,18 @@ impl Endpoint {
         destinations: Vec<Destination>,
         host_parties: BTreeSet<OperatingParty>,
     ) -> Result<OutboxId> {
+        self.publish_gateway_paths(space, destinations, Vec::new(), host_parties)
+            .await
+    }
+
+    /// [`Self::publish_gateway_inventory`] with the paths this gateway knows of and cannot name.
+    pub async fn publish_gateway_paths(
+        &self,
+        space: SpaceId,
+        destinations: Vec<Destination>,
+        unknown_paths: Vec<String>,
+        host_parties: BTreeSet<OperatingParty>,
+    ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
             crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
             let record = crate::space::load(ctx.tx, space)?;
@@ -269,7 +284,7 @@ impl Endpoint {
                     user_backup: false,
                     backup_includes_custodian_keys: false,
                     unmediated_paths: vec![GATEWAY_UNMEDIATED_PATH.into()],
-                    unknown_paths: Vec::new(),
+                    unknown_paths,
                 },
                 ctx.inner.keys().signing(),
             )?;

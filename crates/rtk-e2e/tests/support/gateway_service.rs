@@ -154,20 +154,36 @@ impl GatewayService {
         rights: &[&str],
         lifetime: rtk_types::DurationMs,
     ) -> zeroize::Zeroizing<String> {
+        self.delegate_of(principal, space, threads, rights, lifetime, &json!([]))
+            .unwrap()
+    }
+
+    /// [`Self::delegate`], naming who else receives what it reads.
+    pub fn delegate_of(
+        &self,
+        principal: PrincipalId,
+        space: SpaceId,
+        threads: &[rtk_types::ThreadId],
+        rights: &[&str],
+        lifetime: rtk_types::DurationMs,
+        services: &Value,
+    ) -> Result<zeroize::Zeroizing<String>, (String, String)> {
         let expiry = rtk_env::Clock::now(&rtk_env::SystemClock).saturating_add(lifetime);
-        let created = self.call(
-            "delegate.create",
-            &json!({
-                "principal": principal, "class": "GD", "space": space, "threads": threads,
-                "rights": rights, "secrets": [], "expiry": expiry, "program": null,
-            }),
-        );
+        let input = json!({
+            "principal": principal, "class": "GD", "space": space, "threads": threads,
+            "rights": rights, "expiry": expiry, "services": services,
+        });
+        let created = self.ask("call", &["delegate.create", &input.to_string()])?;
+        let created = &created["reply"]["result"];
         let file = self
             .dir
             .path()
             .join("state/delegate-handoffs")
             .join(created["credential_proposal"].as_str().unwrap());
-        zeroize::Zeroizing::new(format!("Bearer {}", std::fs::read_to_string(file).unwrap()))
+        Ok(zeroize::Zeroizing::new(format!(
+            "Bearer {}",
+            std::fs::read_to_string(file).unwrap()
+        )))
     }
 }
 

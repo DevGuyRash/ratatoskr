@@ -356,6 +356,12 @@ async fn serve(
         )
         .await?,
     );
+    // Before anything is served: what its members and approvers were told has to hold here (§3.5).
+    gateway
+        .endpoint
+        .end_outdated_joins(gateway.declaration.placement())
+        .await?;
+    gateway.leave_unfit_spaces().await?;
     install_links(config, &gateway, service.installation.trust.broker_key()).await;
     let shutdown = CancellationToken::new();
     let mut tasks = tokio::task::JoinSet::new();
@@ -472,11 +478,15 @@ async fn upkeep(gateway: Arc<Gateway>, handoffs: PathBuf, stop: CancellationToke
     loop {
         tokio::select! {
             () = stop.cancelled() => return Ok(()),
+            () = gateway.changed.notified() => {
+                note("members were not told of a change", gateway.publish_inventory().await);
+            }
             _ = feeds.tick() => {
                 note(
                     "revocations and burns were not refreshed",
                     gateway.broker.refresh_authority().await.map_err(Error::from),
                 );
+                note("spaces were not reviewed", gateway.leave_unfit_spaces().await);
                 note("delegates were not reviewed", gateway.end_orphans().await);
                 note("members were not told of a change", gateway.publish_inventory().await);
                 let directory = handoffs.clone();
