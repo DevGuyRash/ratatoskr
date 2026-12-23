@@ -1687,6 +1687,7 @@ impl SealedBodyView {
                 handle: secret.handle.clone(),
                 envelopes: Vec::new(),
                 policy: Vec::new(),
+                authority: None,
             }),
             other => other.clone(),
         };

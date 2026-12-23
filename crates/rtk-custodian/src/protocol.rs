@@ -14,8 +14,8 @@ use rtk_proto::{
 use rtk_secrets::CellId;
 use rtk_secrets::policy::{ControllerGrant, UsePolicy};
 use rtk_types::{
-    ControllerSeparation, EnforcementClass, LineageId, Outcome, PrincipalId, SecretHandle,
-    SecretHandleId, Seq, Timestamp,
+    ControllerSeparation, EnforcementClass, Generation, LineageId, Outcome, PrincipalId,
+    SecretHandle, SecretHandleId, Seq, Timestamp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -647,6 +647,14 @@ pub enum GateCall {
     Burn {
         /// The secret.
         handle: SecretHandleId,
+    },
+    /// A generation of a secret is over here while the secret itself may go on: delete the
+    /// envelope of that generation, or of an older one, and let only a later one in.
+    Retire {
+        /// The secret.
+        handle: SecretHandleId,
+        /// The generation that is over.
+        generation: Generation,
     },
     /// `rtk explain secret`.
     Explain {

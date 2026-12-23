@@ -1495,14 +1495,23 @@ async fn a_custody_backup_restores_the_held_secrets_but_never_a_partitioned_slic
     let recovery = rtk_custodian::backup::recovery_key(&seed).public_key();
     assert_eq!(
         custodian
-            .backup_custody(recovery, "back up my keys")
+            .backup_custody(recovery, "back up my keys", &Default::default())
             .await
             .unwrap_err()
             .outcome,
         Outcome::CeremonyRequired
     );
+    // One the daemon does not find to stand stays out, though nothing ended it here yet.
+    let standing = [&sliced, &uncounted, &revoked]
+        .map(|policy| policy.handle)
+        .into();
+    let (_, none) = custodian
+        .backup_custody(recovery, BACKUP_DECLARATION, &Default::default())
+        .await
+        .unwrap();
+    assert_eq!(none, []);
     let (backup, included) = custodian
-        .backup_custody(recovery, BACKUP_DECLARATION)
+        .backup_custody(recovery, BACKUP_DECLARATION, &standing)
         .await
         .unwrap();
     assert_eq!(

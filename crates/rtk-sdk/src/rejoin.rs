@@ -683,6 +683,11 @@ impl Endpoint {
             if record.state != SpaceState::Rejoining {
                 return Err(SdkError::Outcome(Outcome::CasConflict));
             }
+            // Its old leaf would stay in the group, and what it gave there would go on for every
+            // holder, with nobody left to end it.
+            if !stranded(ctx, &record)? {
+                return Err(Outcome::NotAdmitted.into());
+            }
             crate::outbox::cancel_space_sends(ctx, space)?;
             record.state = SpaceState::Removed;
             crate::links::left(ctx, space)?;

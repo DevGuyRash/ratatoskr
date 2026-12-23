@@ -382,6 +382,7 @@ pub fn secret_body(f: &mut Fixture, expiry: Timestamp) -> SealedBody {
             ),
             envelopes: vec![],
             policy: vec![],
+            authority: None,
         }),
         rtk_crypto::FrankingKey::generate(&mut SeededRng::from_u64(99)),
     );

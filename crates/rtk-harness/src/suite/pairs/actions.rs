@@ -215,6 +215,7 @@ pub(super) fn secret(payload: &[u8], now: Timestamp, rng: &mut SeededRng) -> Res
                 envelope,
             }],
             policy: payload.to_vec(),
+            authority: None,
         }),
         FrankingKey::generate(rng),
     );

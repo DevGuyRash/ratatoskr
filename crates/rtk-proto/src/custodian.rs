@@ -8,13 +8,15 @@
 
 use rtk_crypto::{HpkeEnvelope, StatementClass, VerifyingKey, X25519Public};
 use rtk_types::{
-    AttemptId, DeviceId, Outcome, PrincipalId, RequestId, SecretHandleId, SecretKind, Seq, SpaceId,
+    AttemptId, DeviceId, Generation, Outcome, PrincipalId, RequestId, SecretHandleId, SecretKind,
+    Seq, SpaceId,
 };
 use serde::{Deserialize, Serialize};
 
+use crate::ProtoError;
 use crate::body::SecretPayload;
 use crate::effect::ExtKey;
-use crate::sign::{Statement, classes};
+use crate::sign::{Statement, classes, tagged_digest};
 
 /// The effect class a secret use serves, with the journal evidence an external one needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,16 +120,40 @@ pub enum IngestOrigin {
 pub struct SecretAuthority {
     /// The creator.
     pub creator: PrincipalId,
-    /// Its device that made the secret.
+    /// Its device that made the secret and sends every generation of it.
     pub device: DeviceId,
-    /// The secret.
-    pub handle: SecretHandleId,
+    /// What the secret's handle is made of, with the creator ([`secret_handle_id`]).
+    pub nonce: [u8; 32],
+    /// The generation this statement goes out with.
+    pub generation: Generation,
+    /// How far that device had read the space's log when it signed. Each device that comes into
+    /// the space later, itself included, is new to this gift.
+    pub after: Seq,
     /// The space it was created in, whose sequencer orders a sequenced budget.
     pub space: SpaceId,
     /// How the value reached its first custodian.
     pub origin: IngestOrigin,
     /// The capability root every generation's policy is signed under.
     pub root: [u8; 32],
+}
+
+impl SecretAuthority {
+    /// The secret this states the issuer of.
+    pub fn handle(&self) -> Result<SecretHandleId, ProtoError> {
+        secret_handle_id(self.creator, &self.nonce)
+    }
+}
+
+/// The handle of the secret `creator` makes from `nonce`. It holds its creator, so nobody else can
+/// claim one, take it over or keep its creator from using it.
+pub fn secret_handle_id(
+    creator: PrincipalId,
+    nonce: &[u8; 32],
+) -> Result<SecretHandleId, ProtoError> {
+    let digest = tagged_digest("ratatoskr.secret.handle", &(creator, nonce))?;
+    let mut handle = [0; 16];
+    handle.copy_from_slice(&digest[..16]);
+    Ok(SecretHandleId::from_bytes(handle))
 }
 
 impl Statement for SecretAuthority {

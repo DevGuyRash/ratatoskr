@@ -15,6 +15,8 @@ mod enrollment {
         Member::enroll_with_custody(pki, seed, kind, pki.feeds(1), custody).await
     }
 }
+#[path = "common/gifts.rs"]
+mod gifts;
 #[path = "common/mod.rs"]
 mod sdk;
 use deployment::Deployment;
@@ -27,7 +29,7 @@ use rtk_proto::{
 };
 use rtk_sdk::{AuthorityRules, BrokerClient, RejoinRequest, SpaceKind, SpaceState};
 use rtk_types::{DurationMs, Generation, HasOutcome, Outcome, RequestId, SpaceId, Timestamp};
-use sdk::{Member, WAIT, close_broker_client, eventually, introduce};
+use sdk::{Member, Pki, WAIT, close_broker_client, confirm_growth, eventually, introduce};
 use std::sync::Arc;
 
 async fn member(world: &Deployment, seed: u64) -> Member {
@@ -790,4 +792,83 @@ async fn a_member_that_changes_its_spaces_still_refreshes_its_authority() {
     }
     close_broker_client(a).await;
     close_broker_client(b).await;
+}
+
+/// SEC-7.11-REVOKE-BURN, §4.6: a device that was restored and came back may have forgotten what it
+/// had ended, so what it gave before is over for every holder, also for one that was away all the
+/// while and finds it in the space as if it had never left. Its own secrets stay its own, and what
+/// it gives now stands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_device_gave_before_its_restore_is_over_for_everybody_else() {
+    use rtk_sdk::{SecretEnd, SecretStanding};
+    let world = Deployment::start().await;
+    let alice = member(&world, 7191).await;
+    let mut bob = member(&world, 7192).await;
+    let carol = member(&world, 7193).await;
+    for (one, other) in [(&alice, &bob), (&alice, &carol), (&bob, &carol)] {
+        introduce(one, other).await;
+    }
+    let a = world.client(&alice).await;
+    let b = world.client(&bob).await;
+    let c = world.client(&carol).await;
+    let space = space(&world, &alice, &a, &[(&bob, &b), (&carol, &c)], true).await;
+    let (_, given) = gifts::give((&bob, &b), space, 1, 1, &[&carol]).await;
+    let backup = bob.snapshot();
+    let (_, forgotten) = gifts::give((&bob, &b), space, 3, 1, &[&carol]).await;
+    gifts::read((&carol, &c), &bob, space).await;
+    for gift in [given, forgotten] {
+        assert!(matches!(
+            gifts::standing(&carol, gift).await,
+            SecretStanding::Stands { .. }
+        ));
+    }
+
+    close_broker_client(c).await;
+    close_broker_client(b).await;
+    bob.restore(&world.pki, &backup).await;
+    let b = world.client(&bob).await;
+    eventually(&bob.endpoint, || async {
+        state(&bob, space).await == SpaceState::Rejoining
+    })
+    .await;
+    // It cannot just walk away: its old leaf would stay, and with it a gift it knows nothing of.
+    b.connected(WAIT).await.unwrap();
+    assert_eq!(
+        bob.endpoint
+            .abandon_rejoin(space)
+            .await
+            .map_err(|error| error.outcome()),
+        Err(Outcome::NotAdmitted)
+    );
+    returned((&bob, &b), &[(&alice, &a)], &[space]).await;
+    let after = given.after;
+    assert!(
+        !bob.endpoint
+            .secret_maker_stayed(space, after)
+            .await
+            .unwrap(),
+        "it knows that its copies are over"
+    );
+    b.refresh_authority().await.unwrap();
+    assert!(matches!(
+        gifts::standing(&bob, given).await,
+        SecretStanding::Stands { .. }
+    ));
+    let (_, new) = gifts::give((&bob, &b), space, 2, 1, &[&carol]).await;
+
+    let c = world.client(&carol).await;
+    gifts::read((&carol, &c), &bob, space).await;
+    for gift in [given, forgotten] {
+        assert_eq!(
+            gifts::standing(&carol, gift).await,
+            SecretStanding::Ended(SecretEnd::CreatorAway)
+        );
+    }
+    assert!(matches!(
+        gifts::standing(&carol, new).await,
+        SecretStanding::Stands { .. }
+    ));
+    for client in [a, b, c] {
+        close_broker_client(client).await;
+    }
 }
