@@ -400,6 +400,13 @@ pub enum EnrollLink {
         )]
         offer: Rce<rtk_proto::Signed<rtk_identity::LinkOffer>>,
     },
+    /// At the org's identity authority: expel a principal it certified (§4.1, §4.7). Its sessions
+    /// end, nothing it sends is taken any more, and its credential is not renewed. What it already
+    /// received stays with it.
+    Expel {
+        #[schemars(with = "Via<PrincipalId>")]
+        principal: PrincipalId,
+    },
     /// On the issuing device: cancel an invitation nobody used yet, so that nobody can.
     CancelTicket {
         #[schemars(description = "Canonical RCE artifact: EnrollmentTicket.")]

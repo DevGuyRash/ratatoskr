@@ -1626,6 +1626,44 @@ pub(crate) async fn enroll_link(
                 },
             )
         }
+        EnrollLink::Expel { principal } => {
+            let authority = org_authority(runtime).await?;
+            if principal == runtime.principal() {
+                return Err(Error::refused(
+                    Outcome::PolicyDenied,
+                    "the operator's own identity runs this organization",
+                ));
+            }
+            let client = runtime.sequencer().await?;
+            let facts = endpoint.identity_facts(principal).await.map_err(domain)?;
+            let mut id = [0; 16];
+            rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut id);
+            let _: rtk_broker::wire::AuthorityAck = client
+                .request(
+                    &rtk_broker::wire::MemberRevoke {
+                        access: authority_access(endpoint, &authority, principal).await?,
+                        credential: facts.credential,
+                        revocation: rtk_broker::wire::RevokeSubmit {
+                            id: rtk_proto::RevocationId::from_bytes(id),
+                            target: rtk_proto::RevocationTarget::Principal(principal),
+                            compromised_since: None,
+                            requested_at: endpoint.now(),
+                        },
+                    },
+                    REQUEST_TIMEOUT,
+                )
+                .await
+                .map_err(domain)?;
+            completed(
+                operation,
+                EnrollmentResult {
+                    note: Some(format!(
+                        "{principal} is expelled: the server takes nothing from it and gives it nothing any more. It keeps what it received before. Its spaces still list it until somebody who may runs `rtk space remove` there."
+                    )),
+                    ..result(runtime)
+                },
+            )
+        }
         EnrollLink::CancelTicket { ticket } => {
             let ticket = ticket
                 .decode()
