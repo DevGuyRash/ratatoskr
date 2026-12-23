@@ -20,10 +20,10 @@ use rtk_custodian::{
     protocol::{AcceptFacts, GateAnswer, GateCall, GateFacts, UseCall},
 };
 use rtk_proto::{Signed, UseEffect, UseRequest};
-use rtk_secrets::policy::{Destination, ParameterRule, UseClause};
+use rtk_secrets::policy::{Destination, Parameter, ParameterRule, UseClause};
 use rtk_types::{DurationMs, HasOutcome, MraClass, Outcome, SecretHandleId, Timestamp, UseClass};
 use rtk_webhooks::workers::{WorkerLimits, Workers};
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{collections::BTreeSet, future::Future, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 /// How often registrations are visited. A due digest or an interrupted notice waits at most
@@ -334,8 +334,7 @@ impl<G: Gate> SecretUse<G> {
     async fn call(
         &self,
         handle: SecretHandleId,
-        profile: &Profile,
-        request: &Request,
+        wanted: &BoundUse,
         effect: UseEffect,
         space: Option<(rtk_types::SpaceId, rtk_types::RequestId)>,
     ) -> Result<(UseCall, secret_state::Record)> {
@@ -343,12 +342,11 @@ impl<G: Gate> SecretUse<G> {
         let endpoint = runtime.endpoint();
         let record = secret_state::load(&self.context.state_dir, handle)?;
         self.hold(handle, &record).await?;
-        let name = format!("{CLAUSE}{}", request.operation());
         let clause: &UseClause = record
             .policy
             .uses
             .iter()
-            .find(|clause| clause.name == name)
+            .find(|clause| clause.name == wanted.name)
             .ok_or_else(|| Error::denied("credential has no such use"))?;
         if endpoint
             .secret_is_revoked(handle)
@@ -373,14 +371,11 @@ impl<G: Gate> SecretUse<G> {
             rand_core::RngCore::fill_bytes(&mut OsRng, &mut id);
             (record.space, rtk_types::RequestId::from_bytes(id))
         });
-        let parameters = profile
-            .parameters(request)
-            .map_err(|error| Error::refused(error.outcome(), "credential parameters"))?;
         let passport = Signed::sign(
             UseRequest {
                 handle,
                 use_name: clause.name.clone(),
-                parameters: rtk_codec::to_vec(&parameters)
+                parameters: rtk_codec::to_vec(&wanted.parameters)
                     .map_err(|error| Error::refused(error.outcome(), "credential parameters"))?,
                 space,
                 request_id,
@@ -399,9 +394,6 @@ impl<G: Gate> SecretUse<G> {
             key.verifying_key().to_bytes(),
             now,
         )?;
-        let content = request
-            .encode()
-            .map_err(|error| Error::refused(error.outcome(), "credential content"))?;
         let call = UseCall {
             passport,
             token,
@@ -420,7 +412,7 @@ impl<G: Gate> SecretUse<G> {
                     .find(|grant| grant.grant.statement.use_name == clause.name)
                     .cloned(),
             },
-            content: Some(content.into()),
+            content: Some(wanted.content.clone().into()),
             register: None,
         };
         Ok((call, record))
@@ -428,16 +420,9 @@ impl<G: Gate> SecretUse<G> {
 
     /// A reveal-equivalent use needs the controller's grant on the custodian's record before
     /// its first use (PRD §7.11 D4); the record is published to the secret's space.
-    async fn grant(
-        &self,
-        handle: SecretHandleId,
-        profile: &Profile,
-        request: &Request,
-    ) -> Result<()> {
-        let name = format!("{CLAUSE}{}", request.operation());
-        let (call, record) = self
-            .call(handle, profile, request, UseEffect::Internal, None)
-            .await?;
+    async fn grant(&self, handle: SecretHandleId, wanted: &BoundUse) -> Result<()> {
+        let name = wanted.name.clone();
+        let (call, record) = self.call(handle, wanted, UseEffect::Internal, None).await?;
         let reveal_equivalent = record.policy.uses.iter().any(|clause| {
             clause.name == name && clause.class == UseClass::Mediated(MraClass::Mra4)
         });
@@ -489,6 +474,122 @@ impl<G: Gate> SecretUse<G> {
             .map(|_| ())
     }
 }
+/// One bound use as its adapter's grammar names it (PRD §7.11).
+pub(crate) struct BoundUse {
+    name: String,
+    parameters: rtk_custodian::adapter::ParamMap,
+    content: Vec<u8>,
+}
+impl BoundUse {
+    pub(crate) fn new(
+        adapter: &str,
+        operation: &str,
+        parameters: impl IntoIterator<Item = (&'static str, Parameter)>,
+        content: Vec<u8>,
+    ) -> Self {
+        let mut parameters: rtk_custodian::adapter::ParamMap = parameters
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value))
+            .collect();
+        parameters.insert(
+            "content_sha256".into(),
+            Parameter::Text(data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(&content))),
+        );
+        Self {
+            name: format!("bound:{adapter}:{operation}"),
+            parameters,
+            content,
+        }
+    }
+}
+/// The clause of `record` that permits `operation` of `adapter`.
+pub(crate) fn permitted<'a>(
+    record: &'a secret_state::Record,
+    adapter: &str,
+    operation: &str,
+) -> Result<&'a UseClause> {
+    let name = format!("bound:{adapter}:{operation}");
+    record
+        .policy
+        .uses
+        .iter()
+        .find(|clause| clause.name == name)
+        .ok_or_else(|| Error::denied("the secret's policy has no such use"))
+}
+/// How a bound use ended.
+pub(crate) enum Used {
+    Done(serde_json::Value),
+    /// The custodian refused it, or nothing left it.
+    Refused(Outcome),
+    /// It may have happened.
+    Unknown,
+}
+/// A custodian's gate for a caller that need not know which one it is.
+pub(crate) trait Custody: Send + Sync {
+    fn run<'a>(
+        &'a self,
+        handle: SecretHandleId,
+        wanted: BoundUse,
+        permit: Option<&'a rtk_sdk::EffectPermit>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Used> + Send + 'a>>;
+}
+impl<G: Gate> Custody for SecretUse<G> {
+    fn run<'a>(
+        &'a self,
+        handle: SecretHandleId,
+        wanted: BoundUse,
+        permit: Option<&'a rtk_sdk::EffectPermit>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Used> + Send + 'a>> {
+        Box::pin(async move {
+            let call = match self.authorize(handle, &wanted, permit).await {
+                Ok(call) => call,
+                Err(error) => return Used::Refused(error.outcome()),
+            };
+            let answer = tokio::time::timeout(
+                Duration::from_secs(30),
+                self.gate.call(GateCall::Use(Box::new(call))),
+            )
+            .await;
+            let answer = match answer {
+                Ok(Ok(GateAnswer::Use(answer))) => answer,
+                Ok(Ok(GateAnswer::Refused(outcome))) => return Used::Refused(outcome),
+                _ => return Used::Unknown,
+            };
+            // The use is on the custodian's record; unpublished, the space was not told of it.
+            if let Some(ledger) = &answer.ledger
+                && self.publish(ledger).await.is_err()
+            {
+                return Used::Unknown;
+            }
+            match answer.result {
+                rtk_proto::UseResult::Done { output, .. } => {
+                    serde_json::from_slice(&output).map_or(Used::Unknown, Used::Done)
+                }
+                rtk_proto::UseResult::Refused(Outcome::OutcomeUnknown { .. }) => Used::Unknown,
+                rtk_proto::UseResult::Refused(outcome) => Used::Refused(outcome),
+            }
+        })
+    }
+}
+impl<G: Gate> SecretUse<G> {
+    async fn authorize(
+        &self,
+        handle: SecretHandleId,
+        wanted: &BoundUse,
+        permit: Option<&rtk_sdk::EffectPermit>,
+    ) -> Result<UseCall> {
+        self.grant(handle, wanted).await?;
+        let effect = permit.map_or(UseEffect::Internal, rtk_sdk::EffectPermit::custodian_effect);
+        self.call(
+            handle,
+            wanted,
+            effect,
+            permit.map(|permit| (permit.space, permit.request)),
+        )
+        .await
+        .map(|(call, _)| call)
+    }
+}
 impl<G: Gate> BoundUseAuthorizer for SecretUse<G> {
     async fn authorize_bound(
         &self,
@@ -497,19 +598,18 @@ impl<G: Gate> BoundUseAuthorizer for SecretUse<G> {
         request: &Request,
         permit: Option<&rtk_sdk::EffectPermit>,
     ) -> rtk_bridges::Result<UseCall> {
-        let mapped = |error: Error| rtk_bridges::Error(error.outcome());
-        self.grant(handle, profile, request).await.map_err(mapped)?;
-        let effect = permit.map_or(UseEffect::Internal, rtk_sdk::EffectPermit::custodian_effect);
-        self.call(
-            handle,
-            profile,
-            request,
-            effect,
-            permit.map(|permit| (permit.space, permit.request)),
-        )
-        .await
-        .map(|(call, _)| call)
-        .map_err(mapped)
+        let wanted = BoundUse {
+            name: format!("{CLAUSE}{}", request.operation()),
+            parameters: profile
+                .parameters(request)
+                .map_err(|error| rtk_bridges::Error(error.outcome()))?,
+            content: request
+                .encode()
+                .map_err(|error| rtk_bridges::Error(error.outcome()))?,
+        };
+        self.authorize(handle, &wanted, permit)
+            .await
+            .map_err(|error| rtk_bridges::Error(error.outcome()))
     }
     async fn record_use(
         &self,

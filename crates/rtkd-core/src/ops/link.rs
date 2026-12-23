@@ -669,9 +669,15 @@ fn snapshot_view(
     message: rtk_links::snapshot::SnapshotMessage,
 ) -> Result<rtk_api::dto::MessageView> {
     let kind = message.payload.kind();
+    let mut provenance = None;
     let text = match message.payload {
         rtk_proto::Payload::Text(payload) => Some(payload.text),
-        rtk_proto::Payload::External(payload) => String::from_utf8(payload.content).ok(),
+        rtk_proto::Payload::External(payload) => {
+            super::message::outside(&payload).and_then(|(content, statement)| {
+                provenance = Some(statement);
+                String::from_utf8(content).ok()
+            })
+        }
         // A secret is never a snapshot's content (§13.5).
         rtk_proto::Payload::Secret(_) => {
             return Err(Error::refused(
@@ -687,6 +693,7 @@ fn snapshot_view(
         thread: message.thread,
         kind,
         text,
+        provenance,
         secret: None,
         reply_to: message.reply_to,
         refs: message

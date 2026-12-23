@@ -2,7 +2,10 @@
 //! Bot Framework offer no connection the bridge could open itself. TLS ends in the bridge process,
 //! on a name the operator controls, and each delivery is authenticated there before it is stored.
 use crate::{
-    Error, Result, bridge_role::InboundConfig, inbound_https::serve, notify_worker::SecretUse,
+    Error, Result,
+    bridge_role::InboundConfig,
+    inbound_https::serve,
+    notify_worker::{BoundUse, Custody, SecretUse, Used},
 };
 use axum::{
     Router,
@@ -28,6 +31,8 @@ pub(crate) type Taking<G> = Receiver<Arc<Transport<G>>, Arc<SecretUse<G>>, Arc<G
 /// The signing secret this bridge's platform shares with it, where it shares one.
 pub(crate) enum Secrets<G> {
     Github(GithubSecret<Arc<SecretUse<G>>, Arc<G>>),
+    /// A Standard Webhooks `v1` secret, judged by the `webhook-verify` adapter.
+    Standard(Arc<SecretUse<G>>),
     None(rtk_webhooks::signing::NoMac),
 }
 impl<G: Gate> rtk_webhooks::signing::MacAdapter for Secrets<G> {
@@ -37,10 +42,9 @@ impl<G: Gate> rtk_webhooks::signing::MacAdapter for Secrets<G> {
         id: &str,
         timestamp: &str,
         body: &[u8],
-        attempt: rtk_delivery::CallPermit,
     ) -> rtk_webhooks::Result<[u8; 32]> {
         rtk_webhooks::signing::NoMac
-            .sign_webhook(handle, id, timestamp, body, attempt)
+            .sign_webhook(handle, id, timestamp, body)
             .await
     }
     async fn verify(
@@ -51,8 +55,55 @@ impl<G: Gate> rtk_webhooks::signing::MacAdapter for Secrets<G> {
     ) -> rtk_webhooks::Result<bool> {
         match self {
             Self::Github(secret) => secret.verify(handle, input, tag).await,
+            Self::Standard(uses) => standard(uses.as_ref(), handle, input, tag).await,
             Self::None(none) => none.verify(handle, input, tag).await,
         }
+    }
+}
+
+/// The custodian's verdict on one Standard Webhooks `v1` signature (PRD §17.3, §7.11).
+async fn standard(
+    uses: &dyn Custody,
+    handle: rtk_types::SecretHandleId,
+    input: rtk_webhooks::signing::MacInput<'_>,
+    tag: &[u8],
+) -> rtk_webhooks::Result<bool> {
+    use rtk_secrets::policy::Parameter;
+    let failed = |outcome| rtk_webhooks::Error::new(outcome, "webhook secret verdict");
+    let rtk_webhooks::signing::MacInput::Standard {
+        id,
+        timestamp,
+        body,
+    } = input
+    else {
+        return Err(failed(Outcome::Malformed));
+    };
+    let wanted = BoundUse::new(
+        "webhook-verify",
+        "verify",
+        [
+            ("msg_id", Parameter::Text(id.to_owned())),
+            (
+                "timestamp",
+                Parameter::Integer(rtk_webhooks::signing::parse_timestamp(timestamp)?),
+            ),
+            (
+                "signature",
+                Parameter::Text(format!("v1,{}", data_encoding::BASE64.encode(tag))),
+            ),
+        ],
+        body.to_vec(),
+    );
+    match uses.run(handle, wanted, None).await {
+        Used::Done(output) => output
+            .get("valid")
+            .and_then(serde_json::Value::as_bool)
+            .ok_or_else(|| failed(Outcome::Malformed)),
+        Used::Refused(outcome) => {
+            tracing::warn!(%outcome, "custodian gave no signature verdict");
+            Err(failed(Outcome::TargetUnavailable))
+        }
+        Used::Unknown => Err(failed(Outcome::TargetUnavailable)),
     }
 }
 
@@ -167,6 +218,18 @@ async fn deliver<G: Gate + 'static>(
         )
             .into_response(),
         Answer::Accepted => StatusCode::OK.into_response(),
+        // The Bot Framework's answer to a card's button: a message its client shows the sender.
+        Answer::Proposed => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            serde_json::json!({
+                "statusCode": 200,
+                "type": "application/vnd.microsoft.activity.message",
+                "value": "This is now a proposal in the bridged space. Nothing has run. It runs only if the member your account is linked to confirms it on one of their own devices. If your account is linked to nobody, or nobody confirms, it lapses.",
+            })
+            .to_string(),
+        )
+            .into_response(),
         Answer::Refused(outcome) => {
             tracing::info!(%outcome, "platform delivery refused");
             match outcome {

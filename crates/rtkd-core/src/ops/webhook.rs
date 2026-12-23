@@ -170,6 +170,7 @@ async fn declarations(
             signing_keys: Vec::new(),
             callback_url: None,
             declaration: Some(declaration.approval_text),
+            secret: None,
             undelivered: Vec::new(),
         };
         let key = (config.space, config.id, sender);
@@ -313,6 +314,7 @@ fn transport(space: SpaceId, status: MemberHookStatus) -> Result<Observed> {
         signing_keys: Vec::new(),
         callback_url: None,
         declaration: None,
+        secret: None,
         undelivered: Vec::new(),
     };
     Ok(Observed {

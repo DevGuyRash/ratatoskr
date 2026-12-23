@@ -3,6 +3,9 @@
 //! signature before anything is kept. What passes is sealed into the space as kind `external`,
 //! with its provenance and who could forge it beside the words. It carries no operation and wakes
 //! nobody.
+//!
+//! An I-2 registration is the labeled downgrade: the broker ends TLS and judges the signature, and
+//! this endpoint seals what the broker hands it as the broker's word and nothing more.
 use super::{Hook, exclusive, load, registration_removed};
 use crate::{
     Error, Result,
@@ -25,14 +28,15 @@ use rtk_bridges::{
     callback::GithubSecret,
     transport::{CustodianPlatform, Gate},
 };
+use rtk_broker::wire::{IngestHook, IngestHookAction, IngestHookStatus};
 use rtk_types::{
     HasOutcome, Outcome, PrincipalId, RegistrationId, SecretHandleId, SpaceId, Timestamp, defaults,
 };
 use rtk_webhooks::{
     Ed25519VerifyingKey,
     ingest::{
-        Acceptance, DurableAccept, IngestConfig, IngestRegistration, Placement, VerifiedIngest,
-        VerifiedProfile,
+        Acceptance, DurableAccept, IngestConfig, IngestRegistration, Placement, Sender,
+        VerifiedIngest,
     },
     signing::{NoMac, TrustedKey},
 };
@@ -51,40 +55,14 @@ pub(crate) struct Ingest {
     pub registrant: PrincipalId,
     pub device: rtk_types::DeviceId,
     pub space: SpaceId,
-    pub provider: Provider,
+    pub provider: Sender,
+    /// Terminated and verified by the broker (I-2), which then also keeps the keys.
+    pub host: bool,
+    pub generation: rtk_types::Generation,
     pub origin: String,
     pub keys: Vec<ProviderKey>,
     pub expires: Timestamp,
     pub removed: bool,
-}
-/// The reviewed provider records shipped so far, in the order of §25 E4.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum Provider {
-    /// Any Standard Webhooks sender that signs with an asymmetric `v1a` key.
-    Standard,
-    Github,
-    Telnyx,
-}
-impl Provider {
-    pub(crate) fn from_capability(id: &str) -> Option<Self> {
-        match id {
-            "rtk.cap.webhook.ingest.standard-webhooks-v1a/1" => Some(Self::Standard),
-            "rtk.cap.webhook.ingest.github/1" => Some(Self::Github),
-            "rtk.cap.webhook.ingest.telnyx/1" => Some(Self::Telnyx),
-            _ => None,
-        }
-    }
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Standard => "standard-webhooks",
-            Self::Github => "github",
-            Self::Telnyx => "telnyx",
-        }
-    }
-    /// Whether the provider signs with a secret it shares, which only a custodian may hold.
-    pub(crate) const fn shares_secret(self) -> bool {
-        matches!(self, Self::Github)
-    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct ProviderKey {
@@ -96,22 +74,18 @@ pub(crate) struct ProviderKey {
 pub(crate) enum ProviderKeyKind {
     Ed25519([u8; 32]),
     Secret(SecretHandleId),
+    /// A secret the broker made and judges with (I-2), which this endpoint does not hold.
+    Host,
 }
 
 impl Ingest {
     /// The source every event of this registration is recorded under.
     pub(crate) fn source(&self) -> String {
-        format!("{}/{}", self.provider.name(), self.id)
+        self.provider.source(self.id)
     }
     /// The verifier as of `now`, with the keys still accepted.
     pub(crate) fn registration(&self, now: Timestamp) -> Result<IngestRegistration> {
-        let source = self.source();
-        let profile = match self.provider {
-            Provider::Standard => VerifiedProfile::standard(source),
-            Provider::Github => VerifiedProfile::github(source),
-            Provider::Telnyx => VerifiedProfile::telnyx(source),
-        }
-        .map_err(domain)?;
+        let profile = self.provider.profile(self.source()).map_err(domain)?;
         let keys = self
             .keys
             .iter()
@@ -124,6 +98,10 @@ impl Ingest {
                     Ed25519VerifyingKey::from_bytes(key).map(TrustedKey::Ed25519)
                 }
                 ProviderKeyKind::Secret(handle) => Ok(TrustedKey::CompatHmac(*handle)),
+                // Names nothing anyone here can use: only the broker judges with it.
+                ProviderKeyKind::Host => {
+                    Ok(TrustedKey::CompatHmac(SecretHandleId::from_bytes([0; 16])))
+                }
             })
             .collect::<rtk_webhooks::Result<Vec<_>>>()
             .map_err(domain)?;
@@ -137,11 +115,16 @@ impl Ingest {
                 origin: self.origin.clone(),
             },
             profile,
-            Placement::Member {
-                member_controlled_domain: true,
-                tls_passthrough: true,
-                host_holds_secret: false,
+            if self.host {
+                Placement::Host
+            } else {
+                Placement::Member {
+                    member_controlled_domain: true,
+                    tls_passthrough: true,
+                    host_holds_secret: false,
+                }
             },
+            // A host-confidential space refused an I-2 registration before it was made.
             false,
             Ok(()),
             defaults::DEDUP_RETENTION,
@@ -310,7 +293,7 @@ async fn accept<G: Gate + 'static>(
         return Err(Outcome::NotFound);
     };
     let now = runtime.endpoint().now();
-    if ingest.removed || now >= ingest.expires {
+    if ingest.host || ingest.removed || now >= ingest.expires {
         return Err(Outcome::NotFound);
     }
     let client = runtime.sequencer().await.map_err(failed)?;
@@ -321,6 +304,9 @@ async fn accept<G: Gate + 'static>(
         return Err(Outcome::NotFound);
     }
     let mac = match ingest.keys.first().map(|key| &key.key) {
+        Some(ProviderKeyKind::Secret(_)) if ingest.provider == Sender::StandardSymmetric => {
+            Secrets::Standard(serving.uses.clone())
+        }
         Some(ProviderKeyKind::Secret(handle)) => {
             let record = secret_state::load(&context.state_dir, *handle).map_err(failed)?;
             let (profile, origin) = profile(&record, "verify").map_err(failed)?;
@@ -349,6 +335,58 @@ async fn accept<G: Gate + 'static>(
     .await
     .map(drop)
     .map_err(|error| error.outcome())
+}
+
+/// Seal what the broker verified and holds for an I-2 registration, oldest first, and tell it which
+/// it may delete. The event is sealed before it is let go, and sealed once however often it comes.
+pub(super) async fn collect(
+    context: &DispatchContext,
+    ingest: &Ingest,
+    stop: &CancellationToken,
+) -> Result<()> {
+    let runtime = context.endpoint()?;
+    let client = runtime.sequencer().await?;
+    let ask = async |action| {
+        client
+            .request::<_, IngestHookStatus>(
+                &IngestHook {
+                    space: ingest.space,
+                    action,
+                },
+                std::time::Duration::from_secs(30),
+            )
+            .await
+            .map_err(domain)
+    };
+    while !stop.is_cancelled() {
+        let now = runtime.endpoint().now();
+        let Some(event) = ask(IngestHookAction::Take(ingest.id)).await?.event else {
+            return Ok(());
+        };
+        let key = event.key;
+        let asserted = ingest
+            .registration(now)?
+            .host_asserted(
+                event.event_id,
+                zeroize::Zeroizing::new(event.body),
+                event.received_at.min(now),
+            )
+            .map_err(domain)?;
+        Sealing {
+            context,
+            runtime: &runtime,
+            ingest,
+        }
+        .accept(asserted)
+        .await
+        .map_err(domain)?;
+        ask(IngestHookAction::Sealed {
+            registration: ingest.id,
+            event: key,
+        })
+        .await?;
+    }
+    Ok(())
 }
 
 /// Seals an authenticated event into the space, once. The deduplication record and the sealed

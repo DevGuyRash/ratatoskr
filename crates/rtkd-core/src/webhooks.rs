@@ -5,26 +5,35 @@
 //! attempt and disclosure are durable before the first byte, and everything the space and the
 //! author allow is decided again between connecting and sending. The broker never learns a sink.
 //!
+//! A `compat-hmac` registration's secret is a custodian's, which signs only what it sends itself
+//! (§7.11), so its deliveries leave from there, under the same effect and the same last check.
+//!
 //! What a registration needs across restarts is one private file. Its signing seeds are wrapped to
 //! the endpoint's key store, and a message's words stay in its sealed request, with the exact
 //! bytes of a delivery beside the record only from its first attempt until its last.
-use crate::{Error, Result, endpoint::EndpointRuntime, ops::DispatchContext, ops::domain};
+use crate::{
+    Error, Result,
+    endpoint::EndpointRuntime,
+    notify_worker::{BoundUse, Custody, Used},
+    ops::{DispatchContext, domain},
+};
 use rtk_delivery::{AuthorizationDecision, EgressAuthorization, RetryDecision, authorize_egress};
 use rtk_env::Clock;
 use rtk_policy::{DerivativeExportDecision, DerivativeKind, evaluate_derivative_export_kind};
-use rtk_proto::{DisclosedObject, DisclosurePath, LedgerId, Payload, RecipientClass};
+use rtk_proto::{DisclosedObject, DisclosurePath, LedgerId, RecipientClass};
 use rtk_sdk::{
     BrokerClient, CallResult, Disclosure, EffectOutcome, EffectPermit, EffectRunner, Endpoint,
     ExternalDeclaration, ExternalResponse, ExternalSystem, LookupAnswer, MessageFacts,
     OutboundEvent, SdkError,
 };
+use rtk_secrets::policy::Parameter;
 use rtk_types::{
     BurnClass, BurnTrigger, DurationMs, E3Stance, EffectClass, Generation, HasOutcome, Kind,
     MessageRef, Outcome, PrincipalId, RegistrationId, RequestId, SecretHandleId, Seq, SpaceId,
     Timestamp, defaults,
 };
 use rtk_webhooks::{
-    Ed25519SigningKey, WebhookSigner,
+    Ed25519SigningKey, SigningMode, WebhookSigner,
     event::{Content, Egress as EgressEvent, EventId, FrozenEvent},
     registration::{Registration, Stance, State},
     signing::NoMac,
@@ -33,12 +42,14 @@ use rtk_webhooks::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
+    future::Future,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, PoisonError, Weak},
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
 
+mod content;
 pub(crate) mod ingest;
 
 const TICK: Duration = Duration::from_secs(3);
@@ -70,6 +81,8 @@ pub(crate) struct Egress {
     pub declared: bool,
     pub removed: bool,
     pub keys: Vec<Key>,
+    /// The `compat-hmac` secret the space is asked about, before the registration is made.
+    pub signing_handle: Option<SecretHandleId>,
     pub age_recipient: Option<String>,
     pub cursor: Seq,
     /// Messages of the approval's reach already used.
@@ -81,9 +94,25 @@ pub(crate) struct Egress {
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Key {
     pub generation: Generation,
-    pub public: [u8; 32],
-    seed: rtk_crypto::HpkeEnvelope,
+    pub material: Material,
     pub retired: Option<Timestamp>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) enum Material {
+    Ed25519 {
+        public: [u8; 32],
+        seed: rtk_crypto::HpkeEnvelope,
+    },
+    /// `compat-hmac`: a secret the sink shares, which only the custodian that holds it signs with.
+    Shared(SecretHandleId),
+}
+impl Key {
+    pub(crate) fn public(&self) -> Option<[u8; 32]> {
+        match self.material {
+            Material::Ed25519 { public, .. } => Some(public),
+            Material::Shared(_) => None,
+        }
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Job {
@@ -116,19 +145,14 @@ struct Plan {
     event: EventId,
     created: Timestamp,
     author: PrincipalId,
-    text: Text,
+    kind: Kind,
+    text: content::Rendered,
     attachments: Vec<String>,
     burn: BurnClass,
 }
-#[derive(Serialize, Deserialize)]
-enum Text {
-    Words(String),
-    /// A secret is only ever its handle (§17.3, §7.11).
-    Secret(SecretHandleId),
-}
 
 /// The operations an egress delivery runs as, one per stance the space can approve.
-pub(crate) fn operation_descriptors() -> Result<Vec<rtk_policy::OperationDescriptor>> {
+pub fn operation_descriptors() -> Result<Vec<rtk_policy::OperationDescriptor>> {
     [
         ("once", EffectClass::E3, E3Stance::AtMostOnce),
         ("tolerant", EffectClass::E3, E3Stance::AtLeastOnce),
@@ -164,8 +188,8 @@ fn operation(stance: &Stance) -> &'static str {
 pub(crate) struct Selector {
     thread: Option<rtk_types::ThreadId>,
     from: Option<PrincipalId>,
-    secrets: bool,
-    texts: bool,
+    /// Any of these kinds, or everything a member says when none is named.
+    kinds: Vec<Kind>,
 }
 impl std::str::FromStr for Selector {
     type Err = Error;
@@ -173,12 +197,11 @@ impl std::str::FromStr for Selector {
         let mut selector = Self {
             thread: None,
             from: None,
-            secrets: true,
-            texts: true,
+            kinds: Vec::new(),
         };
         let malformed = || {
             Error::malformed(
-                "webhook selector: `all`, `thread:<id>`, `from:<principal>`, `kind:text` or `kind:secret`",
+                "webhook selector: `all`, `thread:<id>`, `from:<principal>` or `kind:<kind>` for something a member says",
             )
         };
         let mut terms = 0;
@@ -192,12 +215,17 @@ impl std::str::FromStr for Selector {
                 Some(("from", id)) if selector.from.is_none() => {
                     selector.from = Some(id.parse().map_err(|_| malformed())?);
                 }
-                Some(("kind", "text")) => selector.secrets = false,
-                Some(("kind", "secret")) => selector.texts = false,
+                Some(("kind", kind)) => {
+                    let kind: Kind = kind.parse().map_err(|_| malformed())?;
+                    if !content::said(&kind) {
+                        return Err(malformed());
+                    }
+                    selector.kinds.push(kind);
+                }
                 _ => return Err(malformed()),
             }
         }
-        if terms == 0 || !(selector.secrets || selector.texts) {
+        if terms == 0 {
             return Err(malformed());
         }
         Ok(selector)
@@ -208,11 +236,8 @@ impl Selector {
         !row.commit
             && self.thread.is_none_or(|thread| thread == row.thread)
             && self.from.is_none_or(|author| author == row.author)
-            && match row.kind {
-                Kind::Text => self.texts,
-                Kind::Secret => self.secrets,
-                _ => false,
-            }
+            && content::said(&row.kind)
+            && (self.kinds.is_empty() || self.kinds.contains(&row.kind))
     }
 }
 
@@ -341,20 +366,52 @@ impl Key {
         let keys = runtime.policy_keys(true).await?;
         Ok(Self {
             generation,
-            public,
-            seed: crate::secret_state::wrap_webhook(&keys, registration, &seed)?,
+            material: Material::Ed25519 {
+                public,
+                seed: crate::secret_state::wrap_webhook(&keys, registration, &seed)?,
+            },
             retired: None,
         })
+    }
+    /// The next key of `registration`: made here, or for `compat-hmac`, the secret its registrant
+    /// put in custody for exactly this sink.
+    pub(crate) async fn next(
+        context: &DispatchContext,
+        runtime: &EndpointRuntime,
+        config: &rtk_webhooks::registration::Config,
+        generation: Generation,
+        handle: Option<SecretHandleId>,
+    ) -> Result<Self> {
+        match (config.signing_mode, handle) {
+            (SigningMode::Ed25519, None) => Self::generate(runtime, config.id, generation).await,
+            (SigningMode::CompatHmac, Some(handle)) => {
+                shared_secret(context, config, handle)?;
+                Ok(Self {
+                    generation,
+                    material: Material::Shared(handle),
+                    retired: None,
+                })
+            }
+            (SigningMode::Ed25519, Some(_)) => Err(Error::malformed(
+                "a signing key is generated where it signs, never supplied",
+            )),
+            (SigningMode::CompatHmac, None) => Err(Error::malformed(
+                "compat-hmac signs with a secret in custody, named by its handle",
+            )),
+        }
     }
     async fn open(
         &self,
         runtime: &EndpointRuntime,
         registration: RegistrationId,
     ) -> Result<WebhookSigner> {
+        let Material::Ed25519 { public, seed } = &self.material else {
+            return Err(Error::denied("a shared secret signs in custody"));
+        };
         let keys = runtime.policy_keys(false).await?;
-        let seed = crate::secret_state::open_webhook(&keys, registration, &self.seed)?;
+        let seed = crate::secret_state::open_webhook(&keys, registration, seed)?;
         let key = signer(&seed);
-        if key.verifying_key().to_bytes() != self.public {
+        if key.verifying_key().to_bytes() != *public {
             return Err(Error::refused(
                 Outcome::SignatureInvalid,
                 "webhook signing key binding",
@@ -367,7 +424,65 @@ fn signer(seed: &[u8; 32]) -> Ed25519SigningKey {
     Ed25519SigningKey::generate(&mut rtk_crypto::SeededRng::from_seed(*seed))
 }
 
+/// The custodian operation a `compat-hmac` delivery is, under its stance's effect class.
+fn delivery_use(stance: &Stance) -> &'static str {
+    match stance {
+        Stance::E2 { .. } => "deliver_keyed_event",
+        _ => "deliver_event",
+    }
+}
+/// A `compat-hmac` secret must be fit for its one purpose before anyone is asked to approve it:
+/// bound to this sink's origin and path, and never to be shown again (§17.3, §7.11).
+pub(crate) fn shared_secret(
+    context: &DispatchContext,
+    config: &rtk_webhooks::registration::Config,
+    handle: SecretHandleId,
+) -> Result<()> {
+    use rtk_secrets::policy::{Destination, ParameterRule, Reveal};
+    let record = crate::secret_state::load(&context.state_dir, handle)?;
+    let clause =
+        crate::notify_worker::permitted(&record, "webhook-v1", delivery_use(&config.stance))?;
+    let sink = rtk_net::Destination::parse(&config.sink_url).map_err(domain)?;
+    let path = path(&sink);
+    let bound = matches!(&clause.destination, Destination::Origin { origin, .. }
+            if *origin == sink.origin().as_str())
+        && matches!(clause.parameters.get("path"), Some(ParameterRule::Enumeration(paths))
+            if paths.len() == 1 && paths.contains(path));
+    if !bound {
+        return Err(Error::denied("the secret signs for another sink"));
+    }
+    if record.policy.reveal != Reveal::Never {
+        return Err(Error::denied(
+            "a webhook secret is shown once, when it is made: its policy must be reveal never",
+        ));
+    }
+    Ok(())
+}
+/// What follows the origin in a sink's URL.
+fn path(sink: &rtk_net::Destination) -> &str {
+    sink.url()
+        .strip_prefix(sink.origin().as_str())
+        .filter(|path| !path.is_empty())
+        .unwrap_or("/")
+}
+
 impl Egress {
+    /// The key deliveries are signed with. A sink that verifies several signatures gets one of
+    /// each generation. A custodian signs with one secret at a time, so a rotated `compat-hmac`
+    /// secret takes over once the origin has proven itself again, which its owner does after the
+    /// sink accepts both.
+    fn shared(&self) -> Option<SecretHandleId> {
+        let earlier = self.registration.rotation_pending() && self.keys.len() > 1;
+        match self.keys.get(usize::from(earlier))?.material {
+            Material::Shared(handle) => Some(handle),
+            Material::Ed25519 { .. } => None,
+        }
+    }
+    pub(crate) fn signs_with(&self, handle: SecretHandleId) -> bool {
+        self.keys
+            .iter()
+            .any(|key| matches!(key.material, Material::Shared(held) if held == handle))
+    }
     fn id(&self) -> RegistrationId {
         self.registration.config().id
     }
@@ -440,6 +555,7 @@ async fn run<G: rtk_bridges::transport::Gate + 'static>(
             return;
         }
     };
+    let custody = crate::notify_worker::SecretUse::new(context.clone(), gate.clone());
     let mut listener = ingest::Listener::default();
     let mut ticker = tokio::time::interval(TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -462,11 +578,13 @@ async fn run<G: rtk_bridges::transport::Gate + 'static>(
         futures::stream::iter(ids)
             .for_each_concurrent(8, |id| {
                 let (context, workers, compute, stop) = (&context, &workers, &compute, &stop);
+                let custody: &dyn Custody = &custody;
                 async move {
                     if stop.is_cancelled() {
                         return;
                     }
-                    if let Err(error) = Box::pin(round(context, workers, compute, id, stop)).await {
+                    if let Err(error) = Box::pin(round(context, custody, workers, compute, id, stop)).await
+                    {
                         // No endpoint or broker yet is the normal state of a starting daemon.
                         tracing::debug!(registration = %id, outcome = %error.outcome(), "webhook round deferred");
                     }
@@ -480,6 +598,8 @@ async fn run<G: rtk_bridges::transport::Gate + 'static>(
 /// Everything one round of a registration works with.
 struct Round<'a> {
     context: &'a DispatchContext,
+    /// Where a `compat-hmac` secret signs. Only a delivery needs it.
+    custody: Option<&'a dyn Custody>,
     runtime: Arc<EndpointRuntime>,
     client: Arc<BrokerClient>,
     network: rtk_net::Network,
@@ -502,6 +622,7 @@ fn compute() -> Result<Arc<rtk_crypto::ComputePool>> {
 /// Send what is due, then what the space has said since.
 async fn round(
     context: &DispatchContext,
+    custody: &dyn Custody,
     workers: &Workers,
     compute: &Arc<rtk_crypto::ComputePool>,
     id: RegistrationId,
@@ -509,6 +630,13 @@ async fn round(
 ) -> Result<()> {
     let runtime = context.endpoint()?;
     let client = runtime.sequencer().await?;
+    // Sealing takes the record's guard for each event, as it does for the listener.
+    if let Some(Hook::Ingest(ingest)) = load(&context.state_dir, id)? {
+        if ingest.host && !ingest.removed && runtime.endpoint().now() < ingest.expires {
+            ingest::collect(context, &ingest, stop).await?;
+        }
+        return Ok(());
+    }
     {
         let _guard = exclusive(&context.state_dir, id).await;
         let Some(Hook::Egress(mut hook)) = load(&context.state_dir, id)? else {
@@ -555,6 +683,7 @@ async fn round(
     let (carrier, _) = runtime.ensure_solo().await?;
     let round = Round {
         context,
+        custody: Some(custody),
         network: network(context)?,
         runtime,
         client,
@@ -1051,11 +1180,9 @@ impl Round<'_> {
             event: job.event.clone(),
             created: view.facts.at,
             author: view.facts.author,
-            text: match view.payload {
-                Payload::Text(text) => Text::Words(text.text),
-                Payload::Secret(secret) => Text::Secret(secret.handle.id()),
-                _ => return Err(Error::malformed("webhook message kind")),
-            },
+            kind: view.facts.kind,
+            text: content::render(view.payload)
+                .ok_or_else(|| Error::malformed("webhook message kind"))?,
             attachments,
             burn: view.facts.burn,
         };
@@ -1116,9 +1243,10 @@ impl Plan {
                 message: self.message,
                 ledger,
                 provenance: &provenance,
+                kind: &self.kind,
                 content: match &self.text {
-                    Text::Words(text) => Content::Text(text),
-                    Text::Secret(handle) => Content::Secret(*handle),
+                    content::Rendered::Words(text) => Content::Text(text),
+                    content::Rendered::Secret(handle) => Content::Secret(*handle),
                 },
                 attachment_handles: &self.attachments,
                 burn: &self.burn,
@@ -1148,6 +1276,30 @@ fn burn_by(burn: &BurnClass, created: Timestamp) -> Option<Timestamp> {
 pub(crate) fn holds(rights: &std::collections::BTreeSet<rtk_policy::Right>, right: &str) -> bool {
     rtk_policy::Right::new(right)
         .is_ok_and(|required| rights.iter().any(|held| held.covers(&required)))
+}
+
+/// What a sink's status says happened (§17.3 "Egress delivery state machine").
+fn answered(status: u16) -> CallResult {
+    let response = ExternalResponse {
+        status: Some(status),
+        body: Vec::new(),
+    };
+    match status {
+        200..=299 => CallResult::Done(response),
+        // These say the sink did nothing.
+        400 | 401 | 403 | 404 | 410 | 413 | 422 => CallResult::Refused(response),
+        _ => CallResult::Ambiguous(response),
+    }
+}
+/// Nothing left this endpoint: for good when the message is `withheld`, or until the next try.
+fn not_sent(withheld: Option<Outcome>) -> CallResult {
+    match withheld {
+        Some(outcome) => CallResult::Refused(ExternalResponse {
+            status: None,
+            body: outcome.to_string().into_bytes(),
+        }),
+        None => CallResult::NotSent,
+    }
 }
 
 /// The sink as an external system of the effect machine.
@@ -1204,6 +1356,72 @@ impl Sink<'_> {
         )?;
         Ok(event)
     }
+    /// A `compat-hmac` delivery: the custodian signs the whole event with the shared secret and
+    /// sends it, and says only what the sink answered (§7.11 "Where the output goes").
+    async fn from_custody(
+        &self,
+        permit: &EffectPermit,
+        handle: SecretHandleId,
+        event: &FrozenEvent,
+        recheck: impl Future<Output = rtk_webhooks::Result<()>> + Send,
+        withheld: &Mutex<Option<Outcome>>,
+        slot: rtk_webhooks::workers::Permit,
+    ) -> CallResult {
+        let round = self.round;
+        let config = self.hook.registration.config();
+        let Some(custody) = round.custody else {
+            self.stopped(Outcome::CapabilityAbsent);
+            return CallResult::NotSent;
+        };
+        if let Err(error) = recheck.await {
+            self.stopped(error.outcome());
+            return not_sent(
+                withheld
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone(),
+            );
+        }
+        let Ok(sink) = rtk_net::Destination::parse(&config.sink_url) else {
+            self.stopped(Outcome::Malformed);
+            return CallResult::NotSent;
+        };
+        let mut parameters = vec![
+            ("path", Parameter::Text(path(&sink).to_owned())),
+            ("msg_id", Parameter::Text(event.id().as_str().to_owned())),
+        ];
+        let operation = delivery_use(&config.stance);
+        if operation == "deliver_event" {
+            let repeat = config.stance == Stance::DuplicateTolerant;
+            parameters.push(("repeat", Parameter::Boolean(repeat)));
+        }
+        let wanted = BoundUse::new("webhook-v1", operation, parameters, event.bytes().to_vec());
+        let used = custody.run(handle, wanted, Some(permit)).await;
+        let unknown = || {
+            CallResult::Ambiguous(ExternalResponse {
+                status: None,
+                body: Vec::new(),
+            })
+        };
+        let result = match used {
+            Used::Done(output) => output
+                .get("status")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|status| u16::try_from(status).ok())
+                .map_or_else(unknown, answered),
+            // The one answer that is not a status: a redirect, which nobody follows.
+            Used::Unknown | Used::Refused(Outcome::Failed) => unknown(),
+            Used::Refused(outcome) => {
+                self.stopped(outcome);
+                CallResult::NotSent
+            }
+        };
+        slot.complete(
+            matches!(result, CallResult::Done(_)),
+            round.endpoint().now(),
+        );
+        result
+    }
     async fn signers(&self) -> Result<Vec<WebhookSigner>> {
         let mut signers = Vec::new();
         for key in &self.hook.keys {
@@ -1243,9 +1461,14 @@ impl ExternalSystem for Sink<'_> {
     async fn call(&self, permit: &EffectPermit, _: &str, args: &[u8]) -> CallResult {
         let round = self.round;
         let config = self.hook.registration.config();
+        let shared = self.hook.shared();
         let prepared = async {
             let event = self.frozen(permit, args)?;
-            let signers = self.signers().await?;
+            let signers = if shared.is_some() {
+                Vec::new()
+            } else {
+                self.signers().await?
+            };
             let slot = round
                 .workers
                 .acquire(config.id, config.registrant, round.endpoint().now())
@@ -1262,39 +1485,45 @@ impl ExternalSystem for Sink<'_> {
         };
         let progress = rtk_net::SendProgress::default();
         let withheld = Mutex::new(None);
+        // The last moment a burn or a withdrawal still counts.
+        let recheck = async {
+            let refused = |outcome: Outcome| {
+                rtk_webhooks::Error::new(outcome, "authorization changed before send")
+            };
+            round
+                .client
+                .synchronize_burns()
+                .await
+                .map_err(|error| refused(error.outcome()))?;
+            match round.allowed(self.hook, self.job.message).await {
+                Ok(AuthorizationDecision::Authorized) => Ok(()),
+                Ok(AuthorizationDecision::Rejected(outcome)) => {
+                    *withheld.lock().unwrap_or_else(PoisonError::into_inner) =
+                        Some(outcome.clone());
+                    Err(refused(outcome))
+                }
+                Ok(AuthorizationDecision::Deferred(outcome)) => Err(refused(outcome)),
+                Err(error) => Err(refused(error.outcome())),
+            }
+        };
+        if let Some(handle) = shared {
+            return self
+                .from_custody(permit, handle, &event, recheck, &withheld, slot)
+                .await;
+        }
         let result = rtk_webhooks::send::Sender {
             network: &round.network,
             compute: &round.compute,
             clock: &EndpointClock(round.endpoint()),
             mac: &NoMac,
-            attempt: None,
         }
         .post(
             &self.hook.registration,
             &event,
             &signers.iter().collect::<Vec<_>>(),
             &progress,
-            async {
-                // Connected, nothing sent: the last moment a burn or a withdrawal still counts.
-                let refused = |outcome: Outcome| {
-                    rtk_webhooks::Error::new(outcome, "authorization changed before send")
-                };
-                round
-                    .client
-                    .synchronize_burns()
-                    .await
-                    .map_err(|error| refused(error.outcome()))?;
-                match round.allowed(self.hook, self.job.message).await {
-                    Ok(AuthorizationDecision::Authorized) => Ok(()),
-                    Ok(AuthorizationDecision::Rejected(outcome)) => {
-                        *withheld.lock().unwrap_or_else(PoisonError::into_inner) =
-                            Some(outcome.clone());
-                        Err(refused(outcome))
-                    }
-                    Ok(AuthorizationDecision::Deferred(outcome)) => Err(refused(outcome)),
-                    Err(error) => Err(refused(error.outcome())),
-                }
-            },
+            // Connected, nothing sent.
+            recheck,
         )
         .await;
         let now = round.endpoint().now();
@@ -1307,26 +1536,11 @@ impl ExternalSystem for Sink<'_> {
         if withheld.is_none() {
             slot.complete(healthy, now);
         }
-        let answered = |status: u16| ExternalResponse {
-            status: Some(status),
-            body: Vec::new(),
-        };
         match result {
-            Ok(status) if healthy => CallResult::Done(answered(status)),
-            // §17.3: these say the sink did nothing.
-            Ok(status @ (400 | 401 | 403 | 404 | 410 | 413 | 422)) => {
-                CallResult::Refused(answered(status))
-            }
-            Ok(status) => CallResult::Ambiguous(answered(status)),
+            Ok(status) => answered(status),
             Err(error) if !progress.first_byte_written() => {
                 self.stopped(error.outcome());
-                match withheld {
-                    Some(outcome) => CallResult::Refused(ExternalResponse {
-                        status: None,
-                        body: outcome.to_string().into_bytes(),
-                    }),
-                    None => CallResult::NotSent,
-                }
+                not_sent(withheld)
             }
             Err(_) => CallResult::Ambiguous(ExternalResponse {
                 status: progress.response_status(),
@@ -1410,6 +1624,7 @@ pub(crate) async fn redrive(
     let (carrier, _) = runtime.ensure_solo().await?;
     let round = Round {
         context,
+        custody: None,
         network: network(context)?,
         runtime,
         client,

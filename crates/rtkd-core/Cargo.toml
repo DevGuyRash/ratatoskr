@@ -20,6 +20,7 @@ lan = ["dep:mdns-sd"]
 postgres = ["rtk-broker/postgres", "rtk-custodian/postgres", "dep:deadpool-postgres", "dep:tokio-postgres", "dep:rtk-store-pg"]
 notify = [
     "dep:rtk-bridges",
+    "adapter-crypto",
     "rtk-bridges/email",
     "rtk-bridges/openpgp",
     "rtk-bridges/smime",
@@ -117,6 +118,8 @@ proptest.workspace = true
 rand_chacha.workspace = true
 rtk-testkit.workspace = true
 ed25519-dalek.workspace = true
+hmac.workspace = true
+sha2.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 rtk-store-pg.workspace = true
 rtk-delivery.workspace = true

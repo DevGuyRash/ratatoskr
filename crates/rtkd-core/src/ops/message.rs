@@ -920,6 +920,32 @@ async fn search(
     )
 }
 
+/// What an external message carries, and who vouches for it (PRD §17.3 "Who can forge each ingest
+/// mode", §17.6). `None` is content this build cannot read.
+pub(crate) fn outside(external: &rtk_proto::ExternalPayload) -> Option<(Vec<u8>, String)> {
+    if rtk_webhooks::ingest::Sender::records(&external.source) {
+        let sealed = rtk_webhooks::ingest::Sealed::open(&external.content).ok()?;
+        let statement = sealed.statement();
+        return Some((sealed.body, statement));
+    }
+    // A bridge seals what someone wrote with the account it came from.
+    if let Ok(said) = serde_json::from_slice::<serde_json::Value>(&external.content)
+        && let Some(text) = said.get("text").and_then(serde_json::Value::as_str)
+        && let Some(user) = said
+            .pointer("/account/user")
+            .and_then(serde_json::Value::as_str)
+    {
+        return Some((
+            text.as_bytes().to_vec(),
+            format!("asserted by its bridge: {user} on {}", external.source),
+        ));
+    }
+    Some((
+        external.content.clone(),
+        "asserted by the member that brought it in, not by its author".into(),
+    ))
+}
+
 fn message_view(entry: &HistoryEntry, body: SealedBodyView) -> Result<rtk_api::dto::MessageView> {
     let SealedBodyView {
         payload,
@@ -928,6 +954,7 @@ fn message_view(entry: &HistoryEntry, body: SealedBodyView) -> Result<rtk_api::d
         attachments,
         ..
     } = body;
+    let mut provenance = None;
     let (text, secret) = match payload {
         Payload::Text(text) => (Some(text.text), None),
         Payload::Notice(notice) => (Some(notice.text), None),
@@ -936,6 +963,13 @@ fn message_view(entry: &HistoryEntry, body: SealedBodyView) -> Result<rtk_api::d
             let content: rtk_sdk::DerivedContent = rtk_codec::from_slice(&value.content)
                 .map_err(|_| Error::malformed("derived content"))?;
             (content.text().map_err(domain)?, None)
+        }
+        Payload::External(value) => {
+            let text = outside(&value).and_then(|(content, statement)| {
+                provenance = Some(statement);
+                String::from_utf8(content).ok()
+            });
+            (text, None)
         }
         Payload::Control(rtk_proto::ControlPayload::Domain { name, body })
             if name == rtk_sdk::SUMMARY_CONTROL =>
@@ -980,6 +1014,7 @@ fn message_view(entry: &HistoryEntry, body: SealedBodyView) -> Result<rtk_api::d
         thread: entry.thread,
         kind: entry.kind.clone(),
         text,
+        provenance,
         secret,
         reply_to,
         refs: refs
