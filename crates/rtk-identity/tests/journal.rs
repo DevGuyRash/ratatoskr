@@ -2018,12 +2018,20 @@ struct Recovered {
     certificate: Signed<DeviceCertificate>,
     /// The device set with the device in it.
     devices: DeviceSet,
+    /// When everything here was signed.
+    signed_at: Timestamp,
 }
 
 impl Recovered {
     fn new(p: &Principal) -> Self {
-        let mut rng = SeededRng::from_u64(4600);
-        let device = DeviceId::from_bytes([60; 16]);
+        Self::with(p, &p.devices, &p.recovery, 60, 9)
+    }
+
+    /// The device `id` that `code` admits to `devices` at `hour`.
+    fn with(p: &Principal, devices: &DeviceSet, code: &SigningKey, id: u8, hour: u64) -> Self {
+        let mut rng = SeededRng::from_u64(4540 + u64::from(id));
+        let signed_at = at(hour * HOUR);
+        let device = DeviceId::from_bytes([id; 16]);
         let key = SigningKey::generate(&mut rng, KeyClass::Device);
         let certificate = Signed::sign(
             DeviceCertificate {
@@ -2033,18 +2041,14 @@ impl Recovered {
                 client_class: ClientClass::Native,
                 key_custody: KeyCustody::PrincipalHeld,
                 admitted_by: Admitter::RecoverySigner(p.id),
-                issued_at: at(9 * HOUR),
+                issued_at: signed_at,
             },
-            &p.recovery,
+            code,
         )
         .unwrap();
-        let mut devices = p.devices.clone();
+        let mut devices = devices.clone();
         devices
-            .admit_certificate(
-                certificate.clone(),
-                &p.recovery.verifying_key(),
-                at(10 * HOUR),
-            )
+            .admit_certificate(certificate.clone(), &code.verifying_key(), signed_at)
             .unwrap();
         Self {
             device,
@@ -2054,6 +2058,7 @@ impl Recovered {
                 .collect(),
             certificate,
             devices,
+            signed_at,
         }
     }
 
@@ -2085,7 +2090,7 @@ impl Recovered {
                     principal: p.id,
                     device: self.device,
                     set: self.set(),
-                    at: at(9 * HOUR),
+                    at: self.signed_at,
                 },
                 signer,
             )
@@ -2098,7 +2103,7 @@ impl Recovered {
                     serves_agents: false,
                     controllers: self.controllers.iter().map(holding).collect(),
                     classes: None,
-                    at: at(9 * HOUR),
+                    at: self.signed_at,
                 },
                 &self.key,
             )
@@ -2435,4 +2440,295 @@ fn a_recovered_device_decides_once_its_controllers_are_in_force() {
     let records = custody(&[announced, veto], 200 * HOUR);
     assert!(!records.had_separate_device());
     assert!(!records.decides(new.device, &new.set(), &active));
+}
+
+/// A change of the code from `old` to `new`, which the device with `key` agrees to.
+fn next_code(
+    p: &Principal,
+    old: &SigningKey,
+    new: &SigningKey,
+    key: &SigningKey,
+    rotated_at: u64,
+) -> (Signed<RecoveryKeyRotation>, rtk_crypto::Signature) {
+    let rotation = RecoveryKeyRotation {
+        principal: p.id,
+        new_key: new.verifying_key(),
+        rotated_at: at(rotated_at),
+    };
+    let agreed = key
+        .sign(DEVICE_SET_RECOVERY_KEY_ROTATION, &rotation)
+        .unwrap();
+    (Signed::sign(rotation, old).unwrap(), agreed)
+}
+
+/// A person whose phone decides, whose daemon serves their agents, and who recovered with their code
+/// on a new device: to that, somebody objected.
+struct Contested {
+    p: Principal,
+    set: ControllerSet,
+    phone: DeviceId,
+    phone_key: SigningKey,
+    new: Recovered,
+    /// The code in force since the recovery, and the one after it.
+    codes: [SigningKey; 2],
+    /// The set with all three devices and the change of the code.
+    devices: DeviceSet,
+    entries: Vec<(u64, IdentityEvent)>,
+}
+
+impl Contested {
+    /// `by` objects at hour 20: the phone, or the daemon.
+    fn new(by_phone: bool) -> Self {
+        let mut p = Principal::new();
+        let mut rng = SeededRng::from_u64(4610);
+        let phone = DeviceId::from_bytes([62; 16]);
+        let phone_key = SigningKey::generate(&mut rng, KeyClass::Device);
+        let link = Signed::sign(
+            DeviceCertificate {
+                principal: p.id,
+                device: phone,
+                device_key: phone_key.verifying_key(),
+                client_class: ClientClass::Native,
+                key_custody: KeyCustody::PrincipalHeld,
+                admitted_by: Admitter::Device(DeviceId::from_bytes([43; 16])),
+                issued_at: at(2),
+            },
+            &p.device,
+        )
+        .unwrap();
+        p.devices
+            .admit_certificate(link, &p.device.verifying_key(), at(3))
+            .unwrap();
+        let set = p.set(2);
+        let holding = |key: &SigningKey| {
+            let holding = ControllerHolding {
+                principal: p.id,
+                device: phone,
+                key: key.verifying_key(),
+            };
+            Signed::sign(holding, key).unwrap()
+        };
+        let standing = DeviceStanding {
+            principal: p.id,
+            device: phone,
+            host: HostMark::new(p.id, Some(b"the phone"), None),
+            serves_agents: false,
+            controllers: p.controllers.iter().map(holding).collect(),
+            classes: None,
+            at: at(4),
+        };
+        let standing = IdentityRecord::DeviceStanding(Signed::sign(standing, &phone_key).unwrap());
+
+        let codes = [(); 2].map(|()| SigningKey::generate(&mut rng, KeyClass::RecoverySigner));
+        let new = Recovered::new(&p);
+        let (rotation, agreed) = next_code(&p, &p.recovery, &codes[0], &new.key, 9 * HOUR);
+        let mut devices = new.devices.clone();
+        devices
+            .rotate_recovery_key(rotation.clone(), agreed, &new.key.verifying_key())
+            .unwrap();
+        let mut entries = vec![
+            (5, IdentityEvent::Record(standing)),
+            (10 * HOUR, new.announced(Some(new.named(&p, &p.recovery)))),
+            (
+                10 * HOUR,
+                IdentityEvent::Record(IdentityRecord::DeviceSet(
+                    DeviceSetChange::RecoveryRotated {
+                        rotation,
+                        device_signature: agreed,
+                        signer: new.key.verifying_key(),
+                    },
+                )),
+            ),
+        ];
+        let seen = p.replay_with(&devices, &set, &entries, &[], 11 * HOUR);
+        let digest = seen.recoveries[0].event.as_ref().unwrap().digest().unwrap();
+        let signer = if by_phone { &phone_key } else { &p.device };
+        entries.push((20 * HOUR, object(&p, digest, signer)));
+        Self {
+            p,
+            set,
+            phone,
+            phone_key,
+            new,
+            codes,
+            devices,
+            entries,
+        }
+    }
+
+    fn removal(&self, device: DeviceId, signer: &SigningKey) -> Signed<DeviceSetRemoval> {
+        let removal = DeviceSetRemoval {
+            principal: self.p.id,
+            device,
+            removed_at: at(30 * HOUR + 1),
+        };
+        Signed::sign(removal, signer).unwrap()
+    }
+
+    /// The device with `device` and whoever has `code` remove the phone together.
+    fn settlement(&self, device: &SigningKey, code: &SigningKey) -> RecoverySettlement {
+        let (rotation, device_signature) =
+            next_code(&self.p, code, &self.codes[1], device, 30 * HOUR);
+        RecoverySettlement {
+            removal: self.removal(self.phone, device),
+            signer: device.verifying_key(),
+            consent: Signed::sign(
+                DeviceSetRecoveryRemoval {
+                    principal: self.p.id,
+                    device: self.phone,
+                    removed_at: at(30 * HOUR),
+                },
+                code,
+            )
+            .unwrap(),
+            rotation,
+            device_signature,
+        }
+    }
+
+    /// Another recovery with `code` at hour 40, 72 hours and some later: whether it took over, and
+    /// what became of it.
+    fn recovered_again(
+        &self,
+        devices: &DeviceSet,
+        code: &SigningKey,
+        entries: &[(u64, IdentityEvent)],
+    ) -> (bool, RecoveryState) {
+        let again = Recovered::with(&self.p, devices, code, 63, 39);
+        let mut entries = entries.to_vec();
+        entries.push((40 * HOUR, again.announced(Some(again.named(&self.p, code)))));
+        let state = self
+            .p
+            .replay_with(&again.devices, &self.set, &entries, &[], 200 * HOUR);
+        (
+            state.controller_set.unwrap().keys() == again.set().keys(),
+            state.recoveries.last().unwrap().state.clone(),
+        )
+    }
+}
+
+/// While an objection is not settled no recovery takes the controllers over, so whoever has the code
+/// cannot simply start again. A device that no recovery brought and the code settle it together, and
+/// remove the phone that objected; the person then recovers again (§4.6, §4.11).
+#[test]
+fn a_device_and_the_code_together_settle_a_contested_recovery() {
+    let c = Contested::new(true);
+    let held =
+        c.p.replay_with(&c.devices, &c.set, &c.entries, &[], 200 * HOUR);
+    assert_eq!(held.controller_set.as_ref(), Some(&c.set));
+    assert_eq!(held.contested_recovery().unwrap().device, c.new.device);
+    let (took, state) = c.recovered_again(&c.devices, &c.codes[0], &c.entries);
+    assert!(!took && matches!(state, RecoveryState::Applied { .. }));
+
+    // Neither alone, and not whom the recovery brought.
+    let code = c.codes[0].verifying_key();
+    let check = |settlement: &RecoverySettlement| settlement.check(&c.devices, &code);
+    let stranger = SigningKey::generate(&mut SeededRng::from_u64(4611), KeyClass::Device);
+    assert!(check(&c.settlement(&c.p.device, &stranger)).is_err());
+    assert!(check(&c.settlement(&stranger, &c.codes[0])).is_err());
+    assert!(check(&c.settlement(&c.new.key, &c.codes[0])).is_err());
+    assert!(check(&c.settlement(&c.p.device, &c.p.recovery)).is_err());
+    // What the code agreed to for one device says nothing about another.
+    let whole = c.settlement(&c.p.device, &c.codes[0]);
+    let mut other = whole.clone();
+    other.removal = c.removal(c.new.device, &c.p.device);
+    assert!(check(&other).is_err());
+    assert_eq!(check(&whole), Ok(()));
+
+    let mut settled = c.devices.clone();
+    settled
+        .rotate_recovery_key(
+            whole.rotation.clone(),
+            whole.device_signature,
+            &whole.signer,
+        )
+        .unwrap();
+    settled
+        .remove(whole.removal.clone(), &whole.signer)
+        .unwrap();
+    let mut entries = c.entries.clone();
+    entries.push((
+        30 * HOUR,
+        IdentityEvent::Record(IdentityRecord::Settlement(Box::new(whole))),
+    ));
+    let after = c.p.replay_with(&settled, &c.set, &entries, &[], 31 * HOUR);
+    assert!(after.contested_recovery().is_none());
+    assert_eq!(after.controller_set.as_ref(), Some(&c.set));
+    // The recovery that was objected to stays without controllers. The next one brings them.
+    let (took, _) = c.recovered_again(&settled, &c.codes[1], &entries);
+    assert!(took);
+}
+
+/// The device that holds the controllers in force settles it by removing the recovered one. The code
+/// this recovery brought is void then, so a thief cannot start again with it.
+#[test]
+fn the_deciding_device_settles_a_contested_recovery() {
+    let c = Contested::new(false);
+    for (signer, settles) in [(&c.phone_key, true), (&c.p.device, false)] {
+        let removal = c.removal(c.new.device, signer);
+        let mut devices = c.devices.clone();
+        devices
+            .remove(removal.clone(), &signer.verifying_key())
+            .unwrap();
+        let mut entries = c.entries.clone();
+        entries.push((
+            30 * HOUR,
+            IdentityEvent::Record(IdentityRecord::DeviceSet(DeviceSetChange::Removed {
+                removal,
+                signer: signer.verifying_key(),
+            })),
+        ));
+        let state = c.p.replay_with(&devices, &c.set, &entries, &[], 200 * HOUR);
+        assert_eq!(state.contested_recovery().is_none(), settles);
+        assert_eq!(
+            state.void_codes.contains(&c.codes[0].verifying_key()),
+            settles
+        );
+        let (took, state) = c.recovered_again(&devices, &c.codes[0], &entries);
+        assert!(!took);
+        assert_eq!(matches!(state, RecoveryState::Refused(_)), settles);
+    }
+}
+
+/// From the objection on, whom the recovery brought removes, links and replaces nothing. What it did
+/// before stands (§4.6).
+#[test]
+fn a_contested_recovery_changes_no_device_any_more() {
+    let c = Contested::new(true);
+    let first = DeviceId::from_bytes([43; 16]);
+    let removed = |signer: &SigningKey| {
+        IdentityEvent::Record(IdentityRecord::DeviceSet(DeviceSetChange::Removed {
+            removal: c.removal(first, signer),
+            signer: signer.verifying_key(),
+        }))
+    };
+    let void = |entries: &[(u64, IdentityEvent)]| {
+        let entries: Vec<_> = entries
+            .iter()
+            .enumerate()
+            .map(|(index, (sequenced_at, event))| JournaledIdentity {
+                position: index as u64 + 1,
+                sequenced_at: at(*sequenced_at),
+                event: event.clone(),
+            })
+            .collect();
+        void_changes(
+            &entries,
+            c.p.id,
+            &c.devices,
+            Some(&c.p.root),
+            WINDOW,
+            at(30 * HOUR),
+        )
+        .unwrap()
+        .into_iter()
+        .collect::<Vec<_>>()
+    };
+    let mut after = c.entries.clone();
+    after.push((21 * HOUR, removed(&c.new.key)));
+    after.push((22 * HOUR, removed(&c.phone_key)));
+    assert_eq!(void(&after), [5]);
+    let mut before = c.entries.clone();
+    before.insert(3, (19 * HOUR, removed(&c.new.key)));
+    assert_eq!(void(&before), [] as [u64; 0]);
 }

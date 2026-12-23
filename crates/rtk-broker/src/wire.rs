@@ -799,6 +799,9 @@ pub enum RemovalGround {
     /// The administrator of an installed service, on the word of that service: the device whose
     /// statement of itself is the first in the principal's identity journal.
     Administrator,
+    /// A device that no recovery brought, together with the recovery code: the settlement that says
+    /// so is in the principal's identity journal (§4.6).
+    RecoveryCode,
 }
 
 /// Enrollment status certified by the principal's identity authority (§13.3, §13.5).

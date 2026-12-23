@@ -506,6 +506,13 @@ pub struct RecoveryArgs {
     /// device that takes its place and will decide for you.
     #[arg(long)]
     pub recover_device: bool,
+    /// Remove this device with your recovery code, also the one that decides for you or that objected
+    /// to a recovery: print the text for `rtkd recovery settle`.
+    #[arg(long, value_name = "DEVICE")]
+    pub remove_with_code: Option<rtk_types::DeviceId>,
+    /// Remove it with what `rtkd recovery settle` printed.
+    #[arg(long, value_name = "PROOF")]
+    pub settle: Option<String>,
     /// On a new device, when every other is lost: print the text for `rtkd recovery use`.
     #[arg(long, value_name = "PRINCIPAL")]
     pub recover: Option<rtk_types::PrincipalId>,
@@ -547,6 +554,12 @@ impl RecoveryArgs {
             }
         } else if self.recover_device {
             EnrollLink::ReplaceDevice
+        } else if let Some(device) = self.remove_with_code {
+            EnrollLink::AskSettlement { device }
+        } else if let Some(proof) = &self.settle {
+            EnrollLink::Settle {
+                proof: carried(proof)?,
+            }
         } else if let Some(principal) = self.recover {
             EnrollLink::RecoverDevice { principal }
         } else if let Some(proof) = &self.recovery_proof {

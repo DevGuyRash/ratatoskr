@@ -23,8 +23,9 @@ use crate::{
 };
 use rtk_crypto::{HpkeEnvelope, OsRng, VerifyingKey, X25519Secret};
 use rtk_identity::{
-    ControllerRecovery, LinkApproval, RecoveredControllers, RecoveryAdmission, RecoveryCode,
-    RecoveryKeyRotation, RecoveryProof, RecoveryRequest, RecoveryState,
+    ControllerRecovery, DeviceSetRecoveryRemoval, LinkApproval, RecoveredControllers,
+    RecoveryAdmission, RecoveryCode, RecoveryKeyRotation, RecoveryProof, RecoveryRequest,
+    RecoveryState, SettlementProof, SettlementRequest,
 };
 use rtk_proto::{Admitter, ControllerSet, DeviceCertificate, Signed};
 use rtk_sdk::{IdentityNotice, RecoverySetupDecision, TypedDecision};
@@ -197,6 +198,74 @@ pub async fn spend() -> Result<()> {
     print(&serde_json::json!({ "handover": text(&proof)? }))
 }
 
+/// The signer of the code the person types now.
+async fn asked(input: &mut DeviceInput) -> Result<RecoveryCode> {
+    let line = input.text_within(256, "recovery code", PERSON).await?;
+    let code = typed(std::str::from_utf8(&line).map_err(|_| Error::malformed("recovery code"))?)?;
+    signer(&code)
+}
+
+fn fresh() -> Zeroizing<[u8; CODE_BYTES]> {
+    let mut next = Zeroizing::new([0; CODE_BYTES]);
+    rtk_crypto::rand_core::RngCore::fill_bytes(&mut OsRng, next.as_mut());
+    next
+}
+
+/// Show the code that will replace the one typed, until the person has it on paper.
+async fn written_down(
+    input: &mut DeviceInput,
+    principal: PrincipalId,
+    next: &[u8; CODE_BYTES],
+) -> Result<()> {
+    print(&sheet(principal, next))?;
+    input
+        .confirmed_by_human(tokio::time::Instant::now() + PERSON, |code| {
+            print(&serde_json::json!({
+                "rendered": "Confirm once you have written down the new code. Keep the old one as well until the step on your daemon says that the new one counts: until then the old one does.",
+                "code": code,
+            }))
+        })
+        .await
+}
+
+/// Agree with the code to the removal of a device (§4.6, §4.11). The daemon's request comes first on
+/// the input, with the code typed after it.
+pub async fn settle() -> Result<()> {
+    let mut input = DeviceInput::stdin();
+    let request: SettlementRequest = carried(&mut input, "handover", "removal request").await?;
+    print(&serde_json::json!({
+        "rendered": format!(
+            "Remove device {} of principal {}, together with its device {}. It cannot object to that, also if it is the one that decides for you, and every objection to a recovery that was made so far is settled. Type the recovery code.",
+            request.removed, request.principal, request.device,
+        ),
+    }))?;
+    let old = asked(&mut input).await?;
+    let next = fresh();
+    written_down(&mut input, request.principal, &next).await?;
+    let at = rtk_env::Clock::now(&rtk_env::SystemClock).max(request.not_before);
+    let consent = DeviceSetRecoveryRemoval {
+        principal: request.principal,
+        device: request.removed,
+        removed_at: at,
+    };
+    let rotation = RecoveryKeyRotation {
+        principal: request.principal,
+        new_key: signer(&next)?.verifying_key(),
+        rotated_at: at,
+    };
+    let proof = SettlementProof {
+        consent: Signed {
+            signature: old.sign(&consent).map_err(domain)?,
+            statement: consent,
+        },
+        rotation: Signed {
+            signature: old.sign(&rotation).map_err(domain)?,
+            statement: rotation,
+        },
+    };
+    print(&serde_json::json!({ "handover": text(&proof)? }))
+}
+
 /// Have the person type the code and write down the next one, and sign with the old one what
 /// recovers the principal onto the device of `request`. `controllers` are the keys made there that
 /// take the place of the principal's controllers.
@@ -218,11 +287,8 @@ async fn authorize(
             fingerprint(&request.device_key),
         ),
     }))?;
-    let line = input.text_within(256, "recovery code", PERSON).await?;
-    let code = typed(std::str::from_utf8(&line).map_err(|_| Error::malformed("recovery code"))?)?;
-    let old = signer(&code)?;
-    let mut next = Zeroizing::new([0; CODE_BYTES]);
-    rtk_crypto::rand_core::RngCore::fill_bytes(&mut OsRng, next.as_mut());
+    let old = asked(input).await?;
+    let next = fresh();
     let at = rtk_env::Clock::now(&rtk_env::SystemClock);
     let certificate = DeviceCertificate {
         device: request.device,
@@ -238,15 +304,7 @@ async fn authorize(
         new_key: signer(&next)?.verifying_key(),
         rotated_at: at,
     };
-    print(&sheet(request.principal, &next))?;
-    input
-        .confirmed_by_human(tokio::time::Instant::now() + PERSON, |code| {
-            print(&serde_json::json!({
-                "rendered": "This uses the old code up. Confirm once you have written down the new one: without it the next loss of every device is final.",
-                "code": code,
-            }))
-        })
-        .await?;
+    written_down(input, request.principal, &next).await?;
     let controllers = controllers
         .map(|set| {
             let named = ControllerRecovery {
@@ -331,7 +389,7 @@ pub(crate) async fn admitted(
                 until.rfc3339()
             ),
             RecoveryState::Vetoed => {
-                note = "A device you had before objected. The controllers stay as they are.".into();
+                note = "A device you had before objected. The controllers stay as they are, and no other recovery changes them until that is settled: the device that decides removes this one, or `rtk enroll --remove-with-code <device>` removes the one that objected.".into();
                 break;
             }
             RecoveryState::Applied { .. } => {

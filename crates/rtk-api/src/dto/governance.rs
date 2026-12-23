@@ -514,6 +514,21 @@ pub enum EnrollLink {
     /// carry to the device that takes its place (`rtkd recovery use --state-dir`). The recovery code
     /// typed there makes the keys of that device this principal's controllers.
     ReplaceDevice,
+    /// On a device that no recovery brought: the text to carry to the person's recovery client
+    /// (`rtkd recovery settle`), so that the recovery code agrees to the removal of `device`, also
+    /// of the one that decides or that objected to a recovery (§4.6, §4.11).
+    AskSettlement {
+        #[schemars(with = "Via<DeviceId>")]
+        device: DeviceId,
+    },
+    /// On that device: remove it with what the recovery client signed. That settles a contested
+    /// recovery, and the next code is in force.
+    Settle {
+        #[schemars(
+            description = "Canonical RCE artifact: SettlementProof. The recovery code's agreement to the removal and the change to the next code; both signatures are checked against the recovery signer in force."
+        )]
+        proof: Rce<rtk_identity::SettlementProof>,
+    },
     /// On a new device, when every device of `principal` was lost (§4.6): the text to carry to the
     /// person's recovery client (`rtkd recovery use`), which certifies this device.
     RecoverDevice {

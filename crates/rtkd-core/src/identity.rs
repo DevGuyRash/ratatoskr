@@ -731,6 +731,10 @@ pub(crate) async fn redeem_remotely(
     approved_remotely(runtime, &step).await
 }
 
+/// What a person is told once a recovery is in the journal: only then is the code they typed used up.
+const ANNOUNCED: &str =
+    "The recovery is announced, and the new recovery code counts from now on: destroy the old one.";
+
 /// Have the org's own authority admit a recovered device, where the broker reaches it. `None` where
 /// it does not: the person carries the admission to whoever enrolled them.
 async fn admit_elsewhere(
@@ -1380,6 +1384,39 @@ pub(crate) async fn enroll_link(
                 ..result(runtime)
             },
         ),
+        EnrollLink::AskSettlement { device } => {
+            let client = runtime.sequencer().await?;
+            endpoint.sync_identity(&client).await.map_err(domain)?;
+            let request = endpoint.settlement_request(device).await.map_err(domain)?;
+            completed(
+                operation,
+                EnrollmentResult {
+                    handover: Some(
+                        data_encoding::BASE64.encode(&rtk_codec::to_vec(&request).map_err(domain)?),
+                    ),
+                    ..result(runtime)
+                },
+            )
+        }
+        EnrollLink::Settle { proof } => {
+            let proof = proof
+                .decode()
+                .map_err(|_| Error::malformed("removal with the recovery code"))?;
+            let client = runtime.sequencer().await?;
+            endpoint.sync_identity(&client).await.map_err(domain)?;
+            let device = endpoint
+                .settle_recovery(&client, proof)
+                .await
+                .map_err(domain)?;
+            crate::identity_authority::revoke(runtime, &context.state_dir, device).await?;
+            completed(
+                operation,
+                EnrollmentResult {
+                    note: Some("The device is removed, and what was objected to is settled. The new recovery code counts from now on: destroy the old one. If you were recovering, start that again with the new code; the 72 hours begin anew.".into()),
+                    ..result(runtime)
+                },
+            )
+        }
         EnrollLink::ReplaceDevice => completed(
             operation,
             EnrollmentResult {
@@ -1602,7 +1639,7 @@ pub(crate) async fn enroll_link(
                             operation,
                             EnrollmentResult {
                                 admission: Some(artifact(&admission, "recovery admission")?),
-                                note: Some("The recovery is announced. Whoever enrolled you runs `rtk enroll --admit-recovery` with this admission, and what that prints goes to the new device.".into()),
+                                note: Some("The recovery is announced, and the new recovery code counts from now on: destroy the old one. Whoever enrolled you runs `rtk enroll --admit-recovery` with this admission, and what that prints goes to the new device.".into()),
                                 ..result(runtime)
                             },
                         );
@@ -1624,16 +1661,16 @@ pub(crate) async fn enroll_link(
             };
             let (handover, note) = if own_device {
                 let (handover, note) = crate::recovery::admitted(runtime, &approval).await?;
-                (Some(handover), Some(note))
+                (Some(handover), format!("{ANNOUNCED} {note}"))
             } else {
-                (None, None)
+                (None, ANNOUNCED.to_owned())
             };
             completed(
                 operation,
                 EnrollmentResult {
                     approval: Some(artifact(&approval, "recovery approval")?),
                     handover,
-                    note,
+                    note: Some(note),
                     ..result(runtime)
                 },
             )
@@ -1676,7 +1713,10 @@ pub(crate) async fn enroll_link(
             let (authority, client, access) = authority_for(runtime, principal).await?;
             // Only a contested set is re-established, and only to a later version of it.
             let state = endpoint.identity_events(principal).await.map_err(domain)?;
-            if !state.contested() {
+            // An objection to a recovery is settled here only for somebody else: an agent on the
+            // machine of an org's founder could otherwise object and then establish keys of its own.
+            let settles = principal != runtime.principal() && state.contested_recovery().is_some();
+            if !state.contested() && !settles {
                 return reported(
                     operation,
                     Outcome::PolicyDenied,
