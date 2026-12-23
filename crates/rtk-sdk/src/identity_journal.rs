@@ -413,7 +413,7 @@ pub(crate) fn ended(
     now: Timestamp,
     principal: PrincipalId,
 ) -> Result<bool> {
-    if crate::departure::expelled(tx, trust, principal)? {
+    if crate::departure::expelled(tx, trust, now, principal)? {
         return Ok(true);
     }
     Ok(held_recoveries(tx, trust, now, principal)?

@@ -592,30 +592,43 @@ impl PrincipalFacts {
         // Each change in its position: a removal (0), a recovery-signer rotation (1) or a
         // device-key rotation (2). What is held here has happened, whatever date a clock that ran
         // ahead gave it; the dates only order the changes made between the same two certificates.
-        let mut changes: Vec<_> =
-            self.removals
-                .iter()
-                .enumerate()
-                .map(|(i, r)| (r.after_certificates, r.removal.statement.removed_at, 0u8, i))
-                .chain(
-                    self.recovery_changes.iter().enumerate().map(|(i, r)| {
-                        (r.after_certificates, r.rotation.statement.rotated_at, 1, i)
-                    }),
-                )
-                .chain(
-                    self.rotations
-                        .iter()
-                        .enumerate()
-                        .map(|(i, r)| (r.after_certificates, r.rotation.rotated_at, 2, i)),
-                )
-                .collect();
+        // Removals follow each other as the journal has them: one is no earlier than the one before
+        // it, so a removed device removes nobody by dating it back.
+        let mut last = None;
+        let removals: Vec<_> = self
+            .removals
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let dated = (r.after_certificates, r.removal.statement.removed_at);
+                let (position, at) = last.map_or(dated, |last| dated.max(last));
+                last = Some((position, at));
+                (position, at, 0u8, i)
+            })
+            .collect();
+        let mut changes: Vec<_> = removals
+            .into_iter()
+            .chain(
+                self.recovery_changes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| (r.after_certificates, r.rotation.statement.rotated_at, 1, i)),
+            )
+            .chain(
+                self.rotations
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| (r.after_certificates, r.rotation.rotated_at, 2, i)),
+            )
+            .collect();
         changes.sort_by_key(|(position, at, _, _)| (*position, *at));
         if changes
             .iter()
             .any(|(position, _, _, _)| *position == 0 || *position > self.chain.len())
             || changes
                 .windows(2)
-                .any(|pair| pair[0].0 == pair[1].0 && pair[0].1 == pair[1].1)
+                // Two removals of one date are in the order of the journal.
+                .any(|pair| (pair[0].0, pair[0].1) == (pair[1].0, pair[1].1) && pair[1].2 != 0)
         {
             return Err(Outcome::PolicyInputStale.into());
         }
@@ -1137,7 +1150,9 @@ fn record_verified(
         return Err(SdkError::Outcome(Outcome::NotAdmitted));
     }
     if let Some(old) = old {
-        // The position orders the changes, and the date those between the same two certificates.
+        // The position orders the changes, and the date those between the same two certificates. A
+        // removal may be dated before the last one, by a device that did not know of it or whose
+        // clock is behind: it follows that one all the same, and was checked there above.
         let last_change = old
             .removals
             .iter()
@@ -1148,21 +1163,21 @@ fn record_verified(
                     .map(|r| (r.after_certificates, r.rotation.statement.rotated_at)),
             )
             .max();
-        if facts.removals.iter().skip(old.removals.len()).any(|r| {
-            r.after_certificates < old.chain.len()
-                || last_change.is_some_and(|last| {
-                    (r.after_certificates, r.removal.statement.removed_at) <= last
-                })
-        }) || facts
-            .recovery_changes
+        if facts
+            .removals
             .iter()
-            .skip(old.recovery_changes.len())
-            .any(|r| {
-                r.after_certificates < old.chain.len()
-                    || last_change.is_some_and(|last| {
-                        (r.after_certificates, r.rotation.statement.rotated_at) <= last
-                    })
-            })
+            .skip(old.removals.len())
+            .any(|r| r.after_certificates < old.chain.len())
+            || facts
+                .recovery_changes
+                .iter()
+                .skip(old.recovery_changes.len())
+                .any(|r| {
+                    r.after_certificates < old.chain.len()
+                        || last_change.is_some_and(|last| {
+                            (r.after_certificates, r.rotation.statement.rotated_at) <= last
+                        })
+                })
         {
             return Err(Outcome::PolicyInputStale.into());
         }

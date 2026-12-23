@@ -1,7 +1,7 @@
 //! Public identity reads and value-free, operation-bound ceremony preparation (§4, §20.1).
 use crate::{Endpoint, Result, SdkError, TypedDecision};
 use rtk_proto::{CeremonyClass, DeviceCertificate, Signed};
-use rtk_types::{DeviceId, DurationMs, Outcome, PrincipalId, ProposalId};
+use rtk_types::{DeviceId, DurationMs, Outcome, PrincipalId, ProposalId, Timestamp};
 use serde::{Deserialize, Serialize};
 
 /// An identity decision contains exactly the requested target, never a recovery code or key.
@@ -236,7 +236,16 @@ impl Endpoint {
                 if removal.statement.principal != principal {
                     return Err(Outcome::PolicyDenied.into());
                 }
-                return Ok(removal);
+                // One that waited while the history went on is signed anew, dated after it.
+                let facts = crate::facts::load(ctx.tx, principal)?.ok_or(Outcome::NotFound)?;
+                let applied = facts
+                    .removals
+                    .iter()
+                    .any(|held| held.removal.statement.device == device);
+                let at = removal.statement.removed_at;
+                if applied || at >= facts.next_change_at(Timestamp::from_millis(0)) {
+                    return Ok(removal);
+                }
             }
             if device == ctx.inner.device
                 || crate::facts::principal_of(ctx.tx, device)? != Some(principal)

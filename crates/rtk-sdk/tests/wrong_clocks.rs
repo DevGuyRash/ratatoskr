@@ -213,3 +213,76 @@ async fn journal_entries_that_arrive_out_of_order_all_count() {
         .unwrap();
     assert_eq!((facts.chain.len(), facts.removals.len()), (3, 1));
 }
+
+/// Two devices of a person remove one each and know nothing of each other's, and the clock of the
+/// second is behind. Both removals count, in the order of the journal. A device that was removed
+/// before removes nobody, whatever date it puts on it.
+#[tokio::test]
+async fn a_removal_dated_before_the_last_one_counts_after_it() {
+    let (pki, clock) = pki();
+    let mut alice = Member::enroll(&pki, 9_441, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 9_442, PrincipalKind::Human).await;
+    let phone = alice.link_device(&pki, 9_443).await;
+    let stolen = alice.link_device(&pki, 9_444).await;
+    let old = alice.link_device(&pki, 9_445).await;
+    for device in [&phone, &stolen, &bob] {
+        device
+            .endpoint
+            .record_principal(alice.facts.clone())
+            .await
+            .unwrap();
+    }
+    let start = pki.now();
+    clock.advance(DurationMs::from_mins(2));
+    let later = phone
+        .endpoint
+        .sign_device_removal(old.device)
+        .await
+        .unwrap();
+    let thiefs = stolen
+        .endpoint
+        .sign_device_removal(alice.device)
+        .await
+        .unwrap();
+    clock.advance(DurationMs::from_mins(3));
+    let first = alice
+        .endpoint
+        .sign_device_removal(stolen.device)
+        .await
+        .unwrap();
+    assert!(later.statement.removed_at < first.statement.removed_at);
+    assert!(start < later.statement.removed_at);
+    let learn = async |removal: &Signed<rtk_identity::DeviceSetRemoval>, signer: &Member| {
+        bob.endpoint
+            .record_device_removal(removal.clone(), signer.endpoint.device_key())
+            .await
+    };
+    learn(&first, &alice).await.unwrap();
+    learn(&thiefs, &stolen).await.unwrap_err();
+    learn(&later, &phone).await.unwrap();
+    assert_eq!(
+        active(&bob, alice.principal).await,
+        [alice.device, phone.device]
+    );
+
+    // A removal that waited while the other one reached the phone is signed anew, after it.
+    phone
+        .endpoint
+        .record_device_removal(first.clone(), alice.endpoint.device_key())
+        .await
+        .unwrap();
+    let anew = phone
+        .endpoint
+        .sign_device_removal(old.device)
+        .await
+        .unwrap();
+    assert!(anew.statement.removed_at > first.statement.removed_at);
+    assert_eq!(
+        phone
+            .endpoint
+            .sign_device_removal(old.device)
+            .await
+            .unwrap(),
+        anew
+    );
+}
