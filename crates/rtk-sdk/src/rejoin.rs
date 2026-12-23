@@ -250,6 +250,8 @@ fn discard_restored_state(tx: &Tx<'_>) -> Result<()> {
     // A request from before the snapshot names a KeyPackage whose key was just erased.
     tx.delete_prefix(FLOW, &[])?;
     tx.delete_prefix(READMITTERS, &[])?;
+    // What this device permitted may have ended since.
+    crate::permission::forget(tx)?;
     for mut record in space::all(tx)? {
         if record.state == SpaceState::Active {
             record.state = SpaceState::Rejoining;

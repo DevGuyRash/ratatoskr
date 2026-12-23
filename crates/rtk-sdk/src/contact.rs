@@ -111,9 +111,9 @@ pub struct SentIntroduction {
 /// Where an invitation that was withdrawn ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Withdrawn {
-    /// At this device, which had sent it.
+    /// At this device, and no other one's is heard about it.
     Here,
-    /// At the devices that sent it, once the space's sequencer has the word.
+    /// At every device that may have sent one, once the space's sequencer has the word.
     OnItsWay,
 }
 
@@ -710,8 +710,8 @@ impl Endpoint {
 
     /// Withdraw what this device sent `recipient` about `space`: nothing it answers from now on is
     /// admitted. `cas-conflict` once its admission is under way.
-    /// Where this device sent nothing, it ends what this principal's other devices sent, and with
-    /// `space:admin` what anybody did, as soon as that is sequenced.
+    /// What this principal's other devices sent them ends with it, and with `space:admin` what
+    /// anybody did, as soon as that is sequenced.
     pub async fn withdraw_invitation(
         &self,
         space: SpaceId,
@@ -747,7 +747,15 @@ impl Endpoint {
             ctx.tx
                 .delete(crate::store::kind::DIRECT_PROPOSAL, space.as_bytes())?;
             put_sent(ctx, &sent.at(phase))?;
-            Ok(Withdrawn::Here)
+            // Others may have invited them too, and whoever may end that means all of it.
+            if !space::find(ctx.tx, space)?.is_some_and(|record| record.is_operational()) {
+                return Ok(Withdrawn::Here);
+            }
+            match permission::end_elsewhere(ctx, space, recipient) {
+                Ok(()) => Ok(Withdrawn::OnItsWay),
+                Err(error) if error.outcome() == Outcome::NotFound => Ok(Withdrawn::Here),
+                Err(error) => Err(error),
+            }
         })
         .await
     }

@@ -340,6 +340,11 @@ pub(crate) fn apply_ended(
     Ok(())
 }
 
+/// This device's disk is older than what it did since, so nothing it permitted counts any more.
+pub(crate) fn forget(tx: &crate::store::Tx<'_>) -> Result<()> {
+    tx.delete_prefix(PERMISSION, &[])
+}
+
 /// A commit was applied that took out the leaves in `removes`; `own` names it if this device made
 /// it. Nobody whose device was taken out comes back by a yes from before, and a yes the new state no
 /// longer allows ends.
