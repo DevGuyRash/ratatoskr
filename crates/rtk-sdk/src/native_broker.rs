@@ -131,7 +131,7 @@ pub(crate) fn apply_notice(
         let record = crate::space::load(ctx.tx, annotation.space)?;
         if record.cursor != rtk_types::Seq(0)
             || record.policy.generation != rtk_types::Generation(1)
-            || **policy != crate::local_broker::initial_policy(&record)?
+            || **policy != crate::local_broker::initial_policy(ctx, &record)?
         {
             return Err(Outcome::PolicyDenied.into());
         }

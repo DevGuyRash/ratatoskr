@@ -449,6 +449,19 @@ enum Command {
     },
     #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
     Proxy(crate::secret_proxy::ProxyRequest),
+    /// The age recipient deposits of one secret drop box are sealed to (§13.5).
+    DropBoxRecipient {
+        drop_box: [u8; 32],
+    },
+    /// Import one posted deposit; the value is opened only here.
+    ImportDeposit {
+        creator: rtk_custodian::protocol::CreatorContext,
+        request: rtk_proto::IngestRequest,
+        drop_box: [u8; 32],
+        depositor: PrincipalId,
+        #[serde(with = "serde_bytes")]
+        ciphertext: Vec<u8>,
+    },
     /// An opt-in custody backup sealed to this recovery key (§7.9, §7.11 "Backups").
     Backup {
         recovery: rtk_crypto::X25519Public,
@@ -486,6 +499,8 @@ enum Answer {
     Creator(PathBuf),
     Ingest(Box<rtk_custodian::protocol::IngestAnswer>),
     Refused(Outcome),
+    /// A secret drop box's age recipient.
+    Recipient(String),
 }
 pub(crate) fn domain(error: impl HasOutcome) -> Error {
     Error::refused(error.outcome(), "custodian service")
@@ -586,6 +601,46 @@ impl CustodianPeer {
             Answer::Ingest(answer) => Ok(*answer),
             Answer::Refused(outcome) => Err(Error::refused(outcome, "custodian exchange")),
             _ => Err(Error::malformed("custodian exchange reply")),
+        }
+    }
+    /// The age recipient of one secret drop box, whose identity only the custodian holds.
+    pub async fn drop_box_recipient(&self, drop_box: [u8; 32]) -> Result<String> {
+        match decode(
+            &self
+                .local()?
+                .call(encode(&Command::DropBoxRecipient { drop_box })?)
+                .await?,
+        )? {
+            Answer::Recipient(recipient) => Ok(recipient),
+            Answer::Refused(outcome) => Err(Error::refused(outcome, "custodian drop box")),
+            _ => Err(Error::malformed("custodian drop box reply")),
+        }
+    }
+    /// Import one deposit of a secret drop box (§13.5): the custodian opens it and holds it
+    /// pending the creator's activation.
+    pub async fn import_deposit(
+        &self,
+        creator: rtk_custodian::protocol::CreatorContext,
+        request: rtk_proto::IngestRequest,
+        drop_box: [u8; 32],
+        depositor: PrincipalId,
+        ciphertext: Vec<u8>,
+    ) -> Result<rtk_custodian::protocol::IngestAnswer> {
+        match decode(
+            &self
+                .local()?
+                .call(encode(&Command::ImportDeposit {
+                    creator,
+                    request,
+                    drop_box,
+                    depositor,
+                    ciphertext,
+                })?)
+                .await?,
+        )? {
+            Answer::Ingest(answer) => Ok(*answer),
+            Answer::Refused(outcome) => Err(Error::refused(outcome, "custodian import")),
+            _ => Err(Error::malformed("custodian import reply")),
         }
     }
     /// `generate` (§7.11): the custodian creates the value under the creator's signed policy
@@ -1152,6 +1207,23 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
                     }) => Answer::Ingest(Box::new(
                         custodian
                             .activate(&creator, handle, &confirmation, &device_key, &grants)
+                            .await,
+                    )),
+                    Ok(Command::DropBoxRecipient { drop_box }) => {
+                        match custodian.drop_box_recipient(&drop_box) {
+                            Ok(recipient) => Answer::Recipient(recipient),
+                            Err(error) => Answer::Refused(error.outcome),
+                        }
+                    }
+                    Ok(Command::ImportDeposit {
+                        creator,
+                        request,
+                        drop_box,
+                        depositor,
+                        ciphertext,
+                    }) => Answer::Ingest(Box::new(
+                        custodian
+                            .import_deposit(&creator, request, &drop_box, depositor, &ciphertext)
                             .await,
                     )),
                     Ok(Command::Generate {

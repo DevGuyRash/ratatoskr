@@ -62,7 +62,7 @@ fn owner(ctx: &Ctx<'_>, space: SpaceId, id: RequestId, principal: PrincipalId) -
     if owner != principal
         && !crate::space::load(ctx.tx, space)?
             .policy
-            .holds(principal, "space:admin")
+            .holds_at(principal, "space:admin", ctx.now)
     {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -103,7 +103,7 @@ pub(crate) fn apply(
     at: Timestamp,
 ) -> Result<()> {
     let record = crate::space::load(ctx.tx, space)?;
-    if !record.policy.holds(sender, "send") {
+    if !record.policy.holds_at(sender, "send", ctx.now) {
         return Err(Outcome::PolicyDenied.into());
     }
     match command {
@@ -295,7 +295,7 @@ pub(crate) fn apply(
             ctx.tx.put(WORKFLOW, &key(space, id), &graph)?;
         }
         Command::RegisterHistory { register, history } => {
-            if !record.policy.holds(sender, "space:admin")
+            if !record.policy.holds_at(sender, "space:admin", ctx.now)
                 || register.is_empty()
                 || register.len() > 256
             {
@@ -408,7 +408,7 @@ impl Endpoint {
     pub async fn coordination(&self, space: SpaceId, id: RequestId) -> Result<CoordinationView> {
         self.run(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
-            if !record.policy.holds(ctx.principal()?, "read") {
+            if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
                 return Err(Outcome::NotVisible.into());
             }
             if ctx.tx.exists(ROUND, &key(space, id))? {

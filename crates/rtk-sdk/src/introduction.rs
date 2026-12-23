@@ -33,7 +33,7 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
             let me = ctx.principal()?;
-            if !record.policy.holds(me, "send") {
+            if !record.policy.holds_at(me, "send", ctx.now) {
                 return Err(Outcome::PolicyDenied.into());
             }
             let members = crate::space::info(ctx, space)?.members;
@@ -90,7 +90,7 @@ impl Endpoint {
                     ctx.tx.delete(HELD, &key)?;
                 } else {
                     let record = crate::space::load(ctx.tx, item.message.space)?;
-                    if record.policy.holds(ctx.principal()?, "read") {
+                    if record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
                         // Read the note only from the protected message body; the index has no prose.
                         let held = crate::receive::held(ctx.tx, item.message)?;
                         let body = crate::receive::held_body(ctx.tx, &held)?;

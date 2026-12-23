@@ -102,7 +102,8 @@ impl HasOutcome for KtError {
                 parameter: *parameter,
             },
             Self::Stale | Self::NoQuorum => Outcome::PolicyInputStale,
-            Self::VerificationStale | Self::Contradicted => Outcome::PolicyDenied,
+            Self::VerificationStale => Outcome::VerificationStale,
+            Self::Contradicted => Outcome::PolicyDenied,
             Self::CeremonyRequired => Outcome::CeremonyRequired,
             Self::ReleaseSignatureInvalid | Self::GatewayKeyConfigInvalid => {
                 Outcome::SignatureInvalid

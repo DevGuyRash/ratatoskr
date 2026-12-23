@@ -35,6 +35,40 @@ pub struct LinkCreateRequest {
     pub gateway: Option<PrincipalId>,
     #[schemars(with = "Option<Via<ProposalId>>")]
     pub approval: Option<ProposalId>,
+    /// For an L3 link: where the named gateway serves, and who operates it (§13.8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_endpoint: Option<LinkGatewayInput>,
+    /// For a secret drop box (`verb = post`): the handle and use policy each deposit is imported
+    /// under (§13.5, §7.11). Its origin is `import` and it names no value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_intake: Option<Box<crate::dto::SecretMetadataInput>>,
+}
+
+/// The gateway an L3 link is served through, as the creator declares it. An operator and
+/// infrastructure independent of the host are what keep it from being host-operated (§13.6).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LinkGatewayInput {
+    /// The gateway's HTTPS origin.
+    pub origin: String,
+    pub operator: Option<String>,
+    pub infrastructure: Option<String>,
+    /// Whether the operator and infrastructure are independent of the space's host.
+    pub host_independent: bool,
+}
+
+/// What the gateway operator needs to serve a new L3 link: the creator-signed creation, and
+/// the reader's generated credential, which the creator also hands to its readers. It is
+/// delivered only in the caller's own staging namespace.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LinkGatewayHandoff {
+    /// The URL readers fetch with the credential.
+    pub public_url: String,
+    /// The `Authorization` header value, `Bearer …`.
+    pub authorization: String,
+    /// The signed creation the gateway imports, as its configuration file holds it.
+    pub creation: serde_json::Value,
 }
 
 /// Address a link by its public non-credential ID.
@@ -108,6 +142,14 @@ pub struct LinkView {
     #[schemars(with = "Option<Via<ProposalId>>")]
     pub credential_proposal: Option<ProposalId>,
     pub revoked: bool,
+    /// The short URL a shortener released for the link (§13.7). The key is appended to it as
+    /// its fragment, which the shortener never sees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_url: Option<String>,
+    /// Why a requested short URL is missing: the link itself is live without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<rtk_types::Outcome>>")]
+    pub shortener_outcome: Option<rtk_types::Outcome>,
 }
 
 /// An authenticated paste built from a transient space and snapshot link.
@@ -735,6 +777,24 @@ pub struct CallStartRequest {
     #[schemars(with = "Via<ThreadId>")]
     pub thread: ThreadId,
     pub hidden_speaking: bool,
+    /// The wake the announcement asks for (§11.1); the caller's wake rights and each recipient's
+    /// own policy decide what is granted.
+    #[serde(default)]
+    #[schemars(with = "Via<WakeLevel>")]
+    pub wake: WakeLevel,
+    /// Whom to wake; empty asks for everyone else in the space.
+    #[serde(default)]
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub wake_targets: Vec<PrincipalId>,
+}
+
+/// A started call, and the separately reported wake result.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CallStarted {
+    pub call: CallView,
+    /// Why the wake was not granted as asked; absent when it was, or none was asked for.
+    #[schemars(with = "Option<Via<Outcome>>")]
+    pub wake_outcome: Option<Outcome>,
 }
 
 /// The call announcement identifies the call without duplicating a tier-3 CallId.
@@ -745,13 +805,24 @@ pub struct CallRequest {
     pub announcement: MessageRef,
 }
 
-/// Public call state, not media keys.
+/// A call as the space's members hold it, not media keys.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CallView {
     #[schemars(with = "Via<MessageRef>")]
     pub announcement: MessageRef,
+    #[schemars(with = "Via<ThreadId>")]
+    pub thread: ThreadId,
+    /// The device that started the call; its daemon runs the forwarder.
+    #[schemars(with = "Via<DeviceId>")]
+    pub starter: DeviceId,
     #[schemars(with = "Vec<Via<DeviceId>>")]
     pub participants: Vec<DeviceId>,
+    /// Participants that muted themselves or were muted.
+    #[schemars(with = "Vec<Via<DeviceId>>")]
+    pub muted: Vec<DeviceId>,
+    /// Participants recording the call, each to a declared and ledgered plaintext destination.
+    #[schemars(with = "Vec<Via<DeviceId>>")]
+    pub recorders: Vec<DeviceId>,
     pub active: bool,
     pub hidden_speaking: bool,
     /// Media evidence status. Without the §22.4 review record, surfaces must display
@@ -759,6 +830,10 @@ pub struct CallView {
     #[serde(with = "call_assurance")]
     #[schemars(schema_with = "call_assurance::schema")]
     pub assurance: EvidenceStatus,
+    /// Set while this device has left, muted itself or stopped serving the call and the others
+    /// have not been told: why not yet. The device's own media has stopped or gone silent already.
+    #[schemars(with = "Option<Via<Outcome>>")]
+    pub awaiting: Option<Outcome>,
 }
 
 mod call_assurance {

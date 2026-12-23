@@ -125,7 +125,7 @@ pub(super) async fn dispatch(
                     _ => {}
                 }
             }
-            queued(operation, queued_send, &context)
+            queued(operation, queued_send, &context).await
         }
         (OperationId::MessageRead, Request::MessageRead(input)) => {
             crate::api::completed(operation, read(&endpoint, input.message).await?)
@@ -147,6 +147,7 @@ pub(super) async fn dispatch(
                     .await,
                 &context,
             )
+            .await
         }
         (OperationId::MessageCrossPost, Request::MessageCrossPost(input)) => {
             cross_post(operation, input, &endpoint, &context).await
@@ -204,18 +205,22 @@ pub(super) async fn dispatch(
                     .await,
                 &context,
             )
+            .await
         }
         (OperationId::ProgressSend, Request::ProgressSend(input)) => {
             progress_send(input, endpoint.endpoint(), &context.changes).await
         }
-        (OperationId::IntroductionSend, Request::IntroductionSend(input)) => queued(
-            operation,
-            endpoint
-                .endpoint()
-                .send_introduction(input.space, input.recipient, input.subject, input.text)
-                .await,
-            &context,
-        ),
+        (OperationId::IntroductionSend, Request::IntroductionSend(input)) => {
+            queued(
+                operation,
+                endpoint
+                    .endpoint()
+                    .send_introduction(input.space, input.recipient, input.subject, input.text)
+                    .await,
+                &context,
+            )
+            .await
+        }
         (OperationId::ApprovalPropose, Request::ApprovalPropose(input)) => {
             // The request's typed arguments decide what the human is shown; the ask itself may
             // have been written by anyone in the space.
@@ -682,8 +687,10 @@ async fn cross_post_endpoint(
                             .saturating_add(rtk_types::DurationMs::from_mins(10)),
                     )
                     .await,
+                endpoint,
                 changes,
             )
+            .await
         }
         Ok(rtk_sdk::EffectOutcome::OutcomeUnknown { reason }) => {
             crate::api::reported(operation, Outcome::OutcomeUnknown { reason }, None, None)
@@ -718,8 +725,10 @@ async fn progress_send(
         endpoint
             .progress_for_request(input.space, input.progress.request, input.progress.note)
             .await,
+        endpoint,
         changes,
     )
+    .await
 }
 
 pub(super) fn intent_digest<T: serde::Serialize>(
@@ -731,22 +740,36 @@ pub(super) fn intent_digest<T: serde::Serialize>(
     Ok(rtk_crypto::sha256(&bytes))
 }
 
-pub(super) fn queued(
+/// Report a queued send. One that waits for a comparison (§7.7) is queued like any other and says
+/// so: it leaves by itself once the space is verified again.
+pub(super) async fn queued(
     operation: OperationId,
     result: rtk_sdk::Result<rtk_sdk::OutboxId>,
     context: &DispatchContext,
 ) -> Result<Value> {
-    queued_changes(operation, result, &context.changes)
+    let endpoint = context.endpoint()?;
+    queued_changes(operation, result, endpoint.endpoint(), &context.changes).await
 }
 
-pub(super) fn queued_changes(
+pub(super) async fn queued_changes(
     operation: OperationId,
     result: rtk_sdk::Result<rtk_sdk::OutboxId>,
+    endpoint: &rtk_sdk::Endpoint,
     changes: &tokio::sync::watch::Sender<u64>,
 ) -> Result<Value> {
     match result {
-        Ok(_) => {
+        Ok(id) => {
             changes.send_modify(|value| *value = value.wrapping_add(1));
+            if let rtk_sdk::OutboxStatus::Held(outcome) =
+                endpoint.outbox_status(id).await.map_err(domain)?
+            {
+                return crate::api::reported(
+                    operation,
+                    outcome,
+                    None,
+                    Some("PRD §7.7: queued; it is sent once a comparison verifies the space"),
+                );
+            }
             crate::api::reported(operation, Outcome::DurablyQueued, None, None)
         }
         Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) => {
@@ -928,6 +951,14 @@ pub(crate) fn outside(external: &rtk_proto::ExternalPayload) -> Option<(Vec<u8>,
         let statement = sealed.statement();
         return Some((sealed.body, statement));
     }
+    // A deposit's bytes are its depositor's (§13.5), so an author named in them is no bridge's
+    // word.
+    if rtk_links::dropbox::deposited(&external.source) {
+        return Some((
+            external.content.clone(),
+            "left in a drop box by whoever held its link, not by a member".into(),
+        ));
+    }
     // A bridge seals what someone wrote with the account it came from.
     if let Ok(said) = serde_json::from_slice::<serde_json::Value>(&external.content)
         && let Some(text) = said.get("text").and_then(serde_json::Value::as_str)
@@ -988,6 +1019,12 @@ fn message_view(entry: &HistoryEntry, body: SealedBodyView) -> Result<rtk_api::d
                 .map_err(|_| Error::malformed("reputation response"))?;
             (Some(response.statement.text), None)
         }
+        // A call that starts and a recording of one are told to everyone in the space (§6.14).
+        #[cfg(feature = "calls")]
+        payload if rtk_sdk::calls::announcement(&payload).is_some() => (
+            rtk_sdk::calls::announcement(&payload).map(str::to_owned),
+            None,
+        ),
         // A device-key rotation is shown as a low-key event (§4.5).
         Payload::Control(rtk_proto::ControlPayload::Domain { name, body })
             if name == rtk_sdk::DEVICE_ROTATION_CONTROL =>

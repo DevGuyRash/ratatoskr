@@ -977,14 +977,19 @@ async fn run(
         if enrollment_enabled {
             peers.push((ProcessRole::Broker, supervised(ProcessRole::Broker)?));
         }
-        // Only up can bootstrap a local installation. Missing stores must not be recreated
-        // when a caller is just opening an existing endpoint for a single command.
-        let embedded_broker = if resume_embedded && config.broker_endpoint().is_none() {
+        // Every start reopens an installation's local broker: the links it serves live until
+        // their own expiry (PRD §13.4), not until the daemon stops. Only up can bootstrap one;
+        // resuming never recreates a missing store.
+        let resumed = if config.broker_endpoint().is_none() {
             endpoint.resume_embedded_broker().await.unwrap_or_else(|error| {
                 tracing::warn!(outcome = %error.outcome(), "local broker unavailable, endpoint remains offline");
                 false
             })
-        } else { false };
+        } else {
+            false
+        };
+        // Only a one-command session must see its broker accept a send before it ends.
+        let embedded_broker = resumed && resume_embedded;
         let (tokens, bootstrap) = rtkd_core::api::bootstrap_token(seed)?;
         let context = Arc::new(rtkd_core::ops::DispatchContext {
             endpoint: Some(Arc::new(endpoint)),
@@ -1009,6 +1014,7 @@ async fn run(
             .configure_operational_defaults(config.operational())
             .await?;
         context.resume_joins().await;
+        context.resume_calls().await;
         // A bridge process serves its platform's attachments through its custodian, and nothing
         // else: a bridge is no recipient of notices, attaches no bridges and has no note-to-self
         // space (PRD §6.11, §17.6). Every other daemon delivers its own notify registrations and

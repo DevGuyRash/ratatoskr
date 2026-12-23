@@ -78,6 +78,8 @@ pub struct CustodianKeys {
     verifier: SigningKey,
     fingerprint: Zeroizing<[u8; 32]>,
     state: AeadKey,
+    /// The secret drop boxes' receiver identities are derived from this (§13.5).
+    drop_box: Zeroizing<[u8; 32]>,
     seeds: Zeroizing<Vec<u8>>,
 }
 
@@ -191,6 +193,7 @@ impl CustodianKeys {
             verifier,
             fingerprint: derive(&seeds.fingerprint, b"fingerprint")?,
             state: AeadKey::from_bytes(derive(&seeds.state, b"state")?),
+            drop_box: derive(&seeds.hpke, b"drop-box")?,
             seeds: Zeroizing::new(rtk_codec::to_vec(&seeds)?),
         })
     }
@@ -295,6 +298,16 @@ impl CustodianKeys {
     }
 
     /// The keyed fingerprint fp(v) = HMAC(K_fp, v) (CI-3′). K_fp never leaves the custodian.
+    /// The receiver identity of one secret drop box.
+    pub(crate) fn drop_box(
+        &self,
+        drop_box: &[u8; 32],
+    ) -> Result<rtk_links::deposits::ReceiverIdentity> {
+        let seed = derive(&self.drop_box, drop_box)?;
+        rtk_links::deposits::ReceiverIdentity::from_secret(&seed)
+            .map_err(|_| Error::new(Outcome::Failed, "drop box identity"))
+    }
+
     pub(crate) fn fingerprint(&self, value: &[u8]) -> [u8; 32] {
         rtk_crypto::hmac_sha256(self.fingerprint.as_ref(), value)
     }

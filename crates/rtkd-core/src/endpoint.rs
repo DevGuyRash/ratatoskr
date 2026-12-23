@@ -61,6 +61,8 @@ pub struct EndpointRuntime {
     keystore: Option<Arc<FileKeyStore>>,
     /// The operator-provisioned WASM extensions of this endpoint, if any (PRD §16).
     extensions: Option<Arc<crate::extension::Extensions>>,
+    #[cfg(feature = "calls")]
+    calls: Arc<tokio::sync::OnceCell<crate::calls::CallDriver>>,
     policy_keys: Arc<Mutex<Option<Arc<FileKeyStore>>>>,
     pub(crate) identity_authority: Arc<
         tokio::sync::OnceCell<(
@@ -454,6 +456,8 @@ impl EndpointRuntime {
             broker: Arc::new(Mutex::new(session)),
             keystore: None,
             extensions: None,
+            #[cfg(feature = "calls")]
+            calls: Default::default(),
             policy_keys: Default::default(),
             monitor: Default::default(),
             identity_authority: Default::default(),
@@ -522,10 +526,40 @@ impl EndpointRuntime {
             )
         })
     }
+    /// The call driver, started with the daemon ([`resume_calls`]) or by the first call operation,
+    /// with the deployment's call provisioning. It runs until
+    /// [`stop_monitoring`](Self::stop_monitoring), or until the last handle of this endpoint goes,
+    /// which stops its processes without a word to anybody.
+    ///
+    /// [`resume_calls`]: crate::ops::DispatchContext::resume_calls
+    #[cfg(feature = "calls")]
+    pub async fn calls(
+        &self,
+        config: crate::config::CallConfig,
+    ) -> Result<&crate::calls::CallDriver> {
+        self.calls
+            .get_or_try_init(|| async {
+                // The driver lives in this endpoint's cell: its own handle must not hold the cell.
+                let runtime = Self {
+                    calls: Default::default(),
+                    ..self.clone()
+                };
+                crate::calls::CallDriver::start(runtime, config)
+            })
+            .await
+    }
+    #[cfg(feature = "calls")]
+    pub(crate) fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
     pub async fn stop_monitoring(&self) {
         if let Some(extensions) = &self.extensions {
             let client = self.sequencer().await.ok();
             extensions.shutdown(&self.endpoint, client.as_deref()).await;
+        }
+        #[cfg(feature = "calls")]
+        if let Some(calls) = self.calls.get() {
+            calls.shutdown().await;
         }
         if let Some(monitor) = self.monitor.lock().await.take() {
             monitor.shutdown().await;
@@ -817,8 +851,28 @@ impl EndpointRuntime {
         let identity = self.endpoint.identity().await.map_err(domain)?;
         let directory = self.state_dir.join("broker");
         rtk_ipc::ensure_secure_socket_dir(&directory)?;
-        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        // Link and locator URLs carry the broker's origin, so it keeps its port across restarts.
+        let saved = directory.join("port");
+        let previous = std::fs::read_to_string(&saved)
+            .ok()
+            .and_then(|text| text.trim().parse::<u16>().ok())
+            .filter(|port| *port != 0);
+        let listener = match previous.and_then(|port| {
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).ok()
+        }) {
+            Some(listener) => listener,
+            None => {
+                if let Some(port) = previous {
+                    tracing::warn!(
+                        port,
+                        "the broker port is taken: URLs that name it stop resolving"
+                    );
+                }
+                std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?
+            }
+        };
         let port = listener.local_addr()?.port();
+        std::fs::write(&saved, port.to_string())?;
         rtk_sdk::local_broker::prepare(
             &directory,
             rtk_sdk::local_broker::TrustAnchor {
