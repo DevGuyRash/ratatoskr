@@ -175,9 +175,15 @@ fn own_card(ctx: &mut Ctx<'_>) -> Result<IntroductionCard> {
         }
     };
     let facts = facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    let certificate = ctx.identity()?.certificate.statement;
+    // What the log does not show yet counts only for whoever knows this principal already.
+    let facts = match facts.clone().for_stranger(&[certificate]) {
+        Some(shown) => shown,
+        None => facts.with_newest_lookup(),
+    };
     Ok(IntroductionCard {
         key,
-        facts: facts.for_stranger(),
+        facts,
         posture: crate::posture::held(ctx, ctx.inner.device)?,
     })
 }
@@ -809,6 +815,9 @@ impl Endpoint {
                     let Some(answer) = content.answer else {
                         return Ok(());
                     };
+                    // The answer may be a day old, and so may what is held of who gave it.
+                    self.prepare_introductions(client, kt, space, recipient)
+                        .await?;
                     self.run_changed(move |ctx| {
                         let (device, key, handoff) = open(ctx, space, recipient, &answer)?;
                         match handoff {

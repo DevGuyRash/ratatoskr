@@ -147,6 +147,8 @@ pub mod ops {
     pub const BLOB_CHUNK: &str = "blob.chunk";
     /// [`BlobDelete`](crate::blob::BlobDelete).
     pub const BLOB_DELETE: &str = "blob.delete";
+    /// [`BlobExpire`](crate::blob::BlobExpire).
+    pub const BLOB_EXPIRE: &str = "blob.expire";
     pub const NOTIFY_DECLARE: &str = "authority.notify-declare";
     pub const MEMBER_HOOK: &str = "authority.member-hook";
     pub const MEMBER_HOOK_STATUS: &str = "authority.member-hook-status";

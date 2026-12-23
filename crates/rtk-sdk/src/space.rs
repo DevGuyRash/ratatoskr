@@ -3778,10 +3778,10 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
     };
     // Everybody has to be able to authenticate everybody once the Add is sequenced, so whatever
     // that takes is in hand before it. A readmitted device and the members met before.
-    let newcomer = candidate.principal;
-    let introduced = crate::identity_card::introductions(ctx, space, newcomer);
-    let card = IdentityCard::candidate(ctx, newcomer);
-    let (introduced, card) = if readmission {
+    // The survivors of a space (§7.7) did, too.
+    let introduced = crate::identity_card::introductions(ctx, space, candidate.principal);
+    let card = IdentityCard::candidate(ctx, candidate);
+    let (introduced, card) = if readmission || record.policy.recovery.is_some() {
         let introduced = crate::receive::verdict(introduced)?;
         let card = crate::receive::verdict(card)?;
         (introduced.unwrap_or_default(), card.ok())
@@ -4023,7 +4023,7 @@ pub(crate) fn remove_device(
 
 pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<SpaceId> {
     for card in std::mem::take(&mut welcome.introductions) {
-        card.take(ctx)?;
+        card.take_member(ctx)?;
     }
     let identity = ctx.identity()?;
     let invitation = welcome.invitation.clone();

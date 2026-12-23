@@ -227,6 +227,22 @@ pub(crate) fn record_conflict(
     Ok(status)
 }
 
+/// When the log was last asked for a principal whose lookup did not show what was needed.
+const ASKED: &str = "lookup-asked";
+/// How long an answer that did not help is left before the log is asked again: what waits for it is
+/// tried every few seconds.
+const ASK_AGAIN: rtk_types::DurationMs = rtk_types::DurationMs::from_secs(15);
+
+/// Whether to ask the log for `principal` now, noting that it is.
+fn ask_again(ctx: &crate::endpoint::Ctx<'_>, principal: rtk_types::PrincipalId) -> Result<bool> {
+    let asked: Option<Timestamp> = ctx.tx.get(ASKED, principal.as_bytes())?;
+    if asked.is_some_and(|at| ctx.now.saturating_since(at) < ASK_AGAIN) {
+        return Ok(false);
+    }
+    ctx.tx.put(ASKED, principal.as_bytes(), &ctx.now)?;
+    Ok(true)
+}
+
 /// Where this endpoint reads key-transparency lookups: the broker's public KT surface through
 /// the monitoring network the release channel or org provisioned (§7.6), never a broker response.
 #[derive(Clone)]
@@ -437,14 +453,15 @@ impl Endpoint {
         source: &KtSource,
         principal: rtk_types::PrincipalId,
     ) -> Result<()> {
-        let current = self
+        let due = self
             .run(move |ctx| {
-                crate::facts::load(ctx.tx, principal)?
+                let current = crate::facts::load(ctx.tx, principal)?
                     .ok_or(SdkError::Outcome(Outcome::NotFound))?
-                    .log_current(ctx.tx, ctx.now, &ctx.inner.trust)
+                    .log_current(ctx.tx, ctx.now, &ctx.inner.trust)?;
+                Ok(!current && ask_again(ctx, principal)?)
             })
             .await?;
-        if current {
+        if !due {
             return Ok(());
         }
         self.refresh_principal_kt(source, principal).await
@@ -484,7 +501,7 @@ impl Endpoint {
                     } else {
                         facts.in_log(ctx.tx, None, now, trust)?
                     };
-                    if !shown {
+                    if !shown && ask_again(ctx, member)? {
                         due.push(member);
                     }
                 }

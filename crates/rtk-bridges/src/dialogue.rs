@@ -363,7 +363,8 @@ impl<T: PlatformTransport> Bridge<T> {
         {
             return Err(Outcome::PolicyDenied.into());
         }
-        let welcome = crate::attach::admit(&self.endpoint, &self.client, offer).await?;
+        let welcome =
+            crate::attach::admit(&self.endpoint, &self.client, self.kt.as_ref(), offer).await?;
         send(
             &self.endpoint,
             &self.client,
