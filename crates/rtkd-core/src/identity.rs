@@ -1064,7 +1064,7 @@ pub(crate) async fn settle_enrollment_links(runtime: &EndpointRuntime) -> Result
     for enrollment in approved {
         let settled = async {
             let approval = endpoint
-                .redeem_enrollment_ticket(enrollment.claim, authority.clone())
+                .enroll_redeemer(&enrollment, authority.clone())
                 .await
                 .map_err(domain)?;
             let principal = approval.credential.statement.principal_id;

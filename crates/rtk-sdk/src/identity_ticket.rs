@@ -281,10 +281,11 @@ pub(crate) fn issue_bearer(
 }
 
 /// Everything a claim has to hold before the ticket it names makes a principal: the ticket, used up
-/// by it, whom it enrolls and with which device. Nothing is stored.
+/// by it, whom it enrolls and with which device, as judged at `at`. Nothing is stored.
 pub(crate) fn enrollable(
     ctx: &mut Ctx<'_>,
     claim: &TicketClaim,
+    at: Timestamp,
 ) -> Result<(EnrollmentTicket, PrincipalId, rtk_identity::EnrollmentClaim)> {
     let presentation = &claim.presentation;
     let id = presentation.proof.ticket;
@@ -304,7 +305,7 @@ pub(crate) fn enrollable(
             crate::identity_journal::recovery_state(
                 ctx.tx,
                 &ctx.inner.trust,
-                ctx.now,
+                at,
                 previous,
                 false,
                 &announcement,
@@ -352,7 +353,7 @@ pub(crate) fn enrollable(
         presentation,
         rendering.as_deref(),
         ctx.inner.webauthn(),
-        ctx.now,
+        at,
     )?;
     let principal = ticket.principal.ok_or_else(not_usable)?;
     if crate::facts::load(ctx.tx, principal)?.is_some()
@@ -524,6 +525,17 @@ impl Endpoint {
         claim: TicketClaim,
         authority: rtk_crypto::SigningKey,
     ) -> Result<LinkApproval> {
+        self.redeem_claim(claim, authority, None).await
+    }
+
+    /// As [`Self::redeem_enrollment_ticket`], with the ticket judged at `at` where its use was
+    /// decided then.
+    pub(crate) async fn redeem_claim(
+        &self,
+        claim: TicketClaim,
+        authority: rtk_crypto::SigningKey,
+        at: Option<Timestamp>,
+    ) -> Result<LinkApproval> {
         self.run_changed(move |ctx| {
             let identity = ctx.identity()?;
             if identity.authority.key != authority.verifying_key() {
@@ -543,7 +555,7 @@ impl Endpoint {
                     Err(not_usable())
                 };
             }
-            let (ticket, principal, enrolled) = enrollable(ctx, &claim)?;
+            let (ticket, principal, enrolled) = enrollable(ctx, &claim, at.unwrap_or(ctx.now))?;
             let credential = Signed::sign(
                 PrincipalCredential {
                     principal_id: principal,
