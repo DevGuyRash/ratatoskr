@@ -116,12 +116,25 @@ async fn a_use_sees_a_revocation_the_broker_holds_when_it_starts() {
     let _another = member(&world, 7312).await;
     let a = world.client(&alice).await;
     let space = solo(&world, &alice, &a).await;
-    let handle = rtk_types::SecretHandleId::from_bytes([73; 16]);
-    a.refresh_use_authority().await.unwrap();
-    let state = alice
+    let authority = alice
         .endpoint
-        .secret_use_state(space, handle, alice.principal)
-        .await;
+        .sign_secret_authority(
+            [73; 32],
+            rtk_types::Generation(1),
+            space,
+            rtk_proto::IngestOrigin::Import,
+            [0; 32],
+        )
+        .await
+        .unwrap();
+    let expires = alice
+        .endpoint
+        .now()
+        .saturating_add(rtk_types::DurationMs::from_days(1));
+    let gift = rtk_sdk::SecretGift::new(&authority.statement, expires).unwrap();
+    let handle = gift.handle;
+    a.refresh_use_authority().await.unwrap();
+    let state = alice.endpoint.secret_use_state(gift).await;
     assert!(state.unwrap().authority_allowed);
 
     // Revoked elsewhere: only the broker knows, and it tells nobody unasked.
@@ -131,17 +144,11 @@ async fn a_use_sees_a_revocation_the_broker_holds_when_it_starts() {
         compromised_since: None,
         requested_at: alice.endpoint.now(),
     };
-    let _: rtk_broker::wire::AuthorityAck = a.request(&revoke, WAIT).await.unwrap();
-    let unaware = alice
-        .endpoint
-        .secret_use_state(space, handle, alice.principal)
-        .await;
+    let _: rtk_broker::wire::SecretRevocationAck = a.request(&revoke, WAIT).await.unwrap();
+    let unaware = alice.endpoint.secret_use_state(gift).await;
     assert!(unaware.unwrap().authority_allowed);
     a.refresh_use_authority().await.unwrap();
-    let refused = alice
-        .endpoint
-        .secret_use_state(space, handle, alice.principal)
-        .await;
+    let refused = alice.endpoint.secret_use_state(gift).await;
     let Err(refused) = refused else {
         panic!("a revoked secret is not used");
     };
@@ -303,19 +310,19 @@ async fn a_session_works_on_changes_and_once_a_second_and_not_on_every_answer() 
     let space = solo(&world, &alice, &a).await;
     sent(&alice, &a, space).await;
 
-    // Answers change nothing in this endpoint, however many a caller asks for.
+    // Answers change nothing in this endpoint, however many a caller asks for. What is still due
+    // and the pass each second read the space a few times; a pass for each answer would read it
+    // at least as often as there are answers.
+    const ANSWERS: usize = 200;
     let question = rtk_broker::wire::ReadmittersRead { space };
-    let started = tokio::time::Instant::now();
     let before = READS.load(Ordering::Relaxed);
-    for _ in 0..200 {
+    for _ in 0..ANSWERS {
         let _: rtk_broker::wire::Readmitters = a.request(&question, WAIT).await.unwrap();
     }
     let reads = READS.load(Ordering::Relaxed) - before;
-    // A pass reads the space at most twice, and one may still have been due.
-    let passes = started.elapsed().as_secs() as usize + 2;
     assert!(
-        reads <= 2 * passes,
-        "{reads} reads of the space in {passes} passes' time"
+        reads < ANSWERS / 2,
+        "{reads} reads of the space for {ANSWERS} answers"
     );
 
     // Work that nothing announced: the index names a queued message again.

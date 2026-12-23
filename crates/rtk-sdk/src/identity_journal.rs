@@ -659,12 +659,26 @@ pub(crate) fn withholds_high_risk(
 }
 
 /// Refuse a high-risk action by this endpoint while its principal's recovery window is open,
-/// or after the recovery that admitted this device was vetoed.
+/// or after the recovery that admitted this device was vetoed. The refusal says which, and until
+/// when.
 pub(crate) fn require_high_risk(ctx: &Ctx<'_>) -> Result<()> {
-    if withholds_high_risk(ctx, ctx.principal()?, ctx.inner.device)? {
-        return Err(Outcome::PolicyDenied.into());
+    let principal = ctx.principal()?;
+    if !withholds_high_risk(ctx, principal, ctx.inner.device)? {
+        return Ok(());
     }
-    Ok(())
+    let until = held_recoveries(ctx.tx, &ctx.inner.trust, ctx.now, principal)?
+        .iter()
+        .filter_map(|record| match record.state {
+            RecoveryState::WindowOpen { until } => Some(until),
+            _ => None,
+        })
+        .max();
+    let why = match until {
+        Some(until) => crate::Withheld::Until(until),
+        None if crate::identity_recovery::unannounced(ctx)? => crate::Withheld::Unannounced,
+        None => crate::Withheld::Objected,
+    };
+    Err(SdkError::Withheld(why))
 }
 
 /// Refuse `right` while it is one of the high-risk rights §4.6 withholds from this device:

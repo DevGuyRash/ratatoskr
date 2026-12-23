@@ -795,7 +795,9 @@ pub(crate) fn operation_authority_constraints(
 )> {
     let gateway_registry;
     let registry = if intersect_member {
-        gateway_registry = crate::delegate::authority_registry(ctx, &operation.op)?;
+        let mut amended = crate::delegate::authority_registry(ctx, &operation.op)?;
+        crate::links::amend_registry(&mut amended, operation);
+        gateway_registry = amended;
         &gateway_registry
     } else {
         &ctx.inner.registry
@@ -2134,6 +2136,10 @@ pub(crate) fn accept_entry(
             outbox::forget_body(ctx.tx, header.statement.idempotency_key)?;
             if let Some(body) = body {
                 let body = crate::store::stored_body(&body)?;
+                if let Payload::Secret(secret) = &body.payload {
+                    let (me, device) = (identity.certificate.statement.principal, ctx.inner.device);
+                    crate::secret_standing::given(ctx, message, me, device, secret)?;
+                }
                 let record = space::load(ctx.tx, entry.space)?;
                 let outcome = at_sequenced_time(ctx, &annotation, &body, |ctx| {
                     crate::ops::apply_sequenced(
@@ -2450,6 +2456,11 @@ fn foreign_delivery(
         ReceiptKind::DeliveredToEndpoint,
         message,
     )?];
+    // Before this member's own rules judge the message: a generation they refuse still ends the
+    // one before it.
+    if let Payload::Secret(secret) = &opened.body().payload {
+        crate::secret_standing::given(ctx, message, sender.principal, sender.device, secret)?;
+    }
     let deadline = match &opened.body().payload {
         Payload::Request(request) => Some(request.deadline),
         _ => None,
@@ -2792,6 +2803,7 @@ impl Endpoint {
                     handle: secret.handle.clone(),
                     envelopes: Vec::new(),
                     policy: Vec::new(),
+                    authority: None,
                 }),
                 other => other.clone(),
             };

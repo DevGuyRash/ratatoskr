@@ -9,6 +9,15 @@ pub(super) async fn target(
     Ok(match target {
         rtk_api::dto::PrincipalTarget::Id { principal } => principal,
         rtk_api::dto::PrincipalTarget::Handle { handle } => {
+            // A name without an `@` is what its user calls an agent of this installation.
+            if crate::api::valid_agent_name(&handle) {
+                return context.agents.principal_named(&handle).await?.ok_or_else(|| {
+                    Error::refused(
+                        Outcome::NotFound,
+                        "no agent of this installation has that name: give a principal ID, a handle such as name@example.org, or the NAME of `rtk up --agent NAME`",
+                    )
+                });
+            }
             let canonical = rtk_identity::normalize_handle(&handle)
                 .map_err(domain)?
                 .as_str();

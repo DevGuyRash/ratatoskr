@@ -740,8 +740,15 @@ async fn revocation(
     let mut rotate = Vec::new();
     let mut unknown = Vec::new();
     match &record.target {
-        RevocationTarget::Secret { handle, .. } => {
-            stopped.push("new uses of the secret where this revocation has been read".into());
+        RevocationTarget::Secret { handle, .. }
+        | RevocationTarget::SecretThrough { handle, .. } => {
+            stopped.push(match &record.target {
+                RevocationTarget::SecretThrough { through, .. } => format!(
+                    "new uses of the secret's values up to generation {}, which its creator replaced, where this has been read",
+                    through.0
+                ),
+                _ => "new uses of the secret where this revocation has been read".to_owned(),
+            });
             match diagnostics::secret_panel(context, *handle).await {
                 Ok(panel) => {
                     let used = panel

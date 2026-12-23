@@ -142,7 +142,7 @@ fn a_directory_put_back_with_other_tools_brings_nobody_back() {
     cp(&server.directory, &aside);
 
     let running = server.run();
-    let expelled = server.machine.done(&["enroll", "--expel", &ada_id]);
+    let expelled = server.machine.expel(&ada_id);
     assert!(expelled["note"].as_str().unwrap().contains(&ada_id));
     running.stop();
 

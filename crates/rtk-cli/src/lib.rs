@@ -92,6 +92,7 @@ mod adapter;
 pub mod command;
 mod connect;
 mod delegate;
+mod invite_link;
 mod link;
 pub mod session;
 mod ticket;
@@ -104,6 +105,10 @@ pub mod workspace;
 pub enum SurfaceError {
     #[error("malformed local API request")]
     Malformed,
+    #[error(
+        "no command makes a recovery key for a backup yet: give --passphrase-file FILE, a passphrase in a private file"
+    )]
+    NoRecoveryKey,
     #[error("capability is unavailable in this build")]
     CapabilityAbsent,
     #[error("local API bound violated")]
@@ -122,6 +127,14 @@ pub enum SurfaceError {
     Startup,
     #[error("the daemon ended while it started")]
     DaemonEnded,
+    #[error(
+        "the daemon this command started ended before it answered; what it wrote is above. Your request may have been carried out, so look before you repeat it. `rtk up` can always be repeated and goes on where it stopped. If it ends again, run `rtk daemon run` in a second terminal and repeat the command: what the daemon writes there is what a defect report needs"
+    )]
+    DaemonDied,
+    #[error(
+        "the daemon stopped before it answered. Your request may have been carried out, so look before you repeat it. What the daemon wrote last is in the terminal that runs `rtk daemon run`, or in the log of the service if you installed one (on Linux `journalctl --user`). Start it again with `rtk daemon run`"
+    )]
+    DaemonStopped,
     #[error("the configured credential already names the agent this command acts as")]
     TwoAgents,
     #[error(
@@ -150,7 +163,7 @@ pub enum SurfaceError {
 impl HasOutcome for SurfaceError {
     fn outcome(&self) -> Outcome {
         match self {
-            Self::Malformed | Self::TwoAgents => Outcome::Malformed,
+            Self::Malformed | Self::TwoAgents | Self::NoRecoveryKey => Outcome::Malformed,
             Self::CapabilityAbsent => Outcome::CapabilityAbsent,
             Self::BoundViolated(parameter) => Outcome::BoundViolated {
                 parameter: *parameter,
@@ -163,7 +176,9 @@ impl HasOutcome for SurfaceError {
             Self::Authentication | Self::PrivateState | Self::NoDaemon => Outcome::PolicyDenied,
             Self::NoAgent => Outcome::NotFound,
             Self::NotFounder | Self::Invitation => Outcome::NotAdmitted,
-            Self::OutcomeUnknown => Outcome::OutcomeUnknown { reason: None },
+            Self::OutcomeUnknown | Self::DaemonDied | Self::DaemonStopped => {
+                Outcome::OutcomeUnknown { reason: None }
+            }
             Self::TimedOut => Outcome::TimedOut,
         }
     }
@@ -911,6 +926,8 @@ pub struct Invocation {
     pub(crate) decision: Option<session::Decision>,
     pub(crate) uploads: Vec<transfer::Upload>,
     pub(crate) passphrase: Option<rtk_crypto::Passphrase>,
+    /// The terms of `rtk invite SPACE --link`, told again with the link's URL.
+    pub(crate) invited: Option<invite_link::Told>,
     pub(crate) bundle_output: Option<PathBuf>,
     /// The program of a delegate this command stays with until it has ended.
     pub(crate) delegate_program: Option<Vec<String>>,
@@ -932,6 +949,7 @@ impl Invocation {
             decision: None,
             uploads: Vec::new(),
             passphrase: None,
+            invited: None,
             bundle_output: None,
             delegate_program: None,
         }
@@ -980,6 +998,44 @@ pub fn json_arguments(value: Option<&str>) -> Result<Vec<u8>, SurfaceError> {
     Ok(bytes)
 }
 
+/// What a backup holds of each space and why it holds no more, or what came back of it (§7.9).
+pub(crate) fn backup_contents(result: &serde_json::Value) -> Option<String> {
+    use rtk_api::dto::{BackupOmission, BackupSpaceView};
+    let spaces: Vec<BackupSpaceView> =
+        serde_json::from_value(result.get("spaces")?.clone()).ok()?;
+    let restored = result.get("contacts").is_some();
+    let mut text = String::from(if restored {
+        "Restored from the backup, by space (`rtk backup read` shows it):"
+    } else {
+        "In this backup, by space:"
+    });
+    for space in spaces {
+        // A name is another member's words: nothing in it may act on a terminal.
+        let name: String = space.name.chars().filter(|c| !c.is_control()).collect();
+        let id = serde_json::to_value(space.space).ok()?;
+        text.push_str(&format!(
+            "\n  {name} {}: {} message(s)",
+            id.as_str().unwrap_or_default(),
+            space.messages
+        ));
+        for omitted in space.omitted {
+            let why = match omitted.reason {
+                BackupOmission::NotRequested => "their history was not asked for (--with-history)",
+                BackupOmission::BurnClass => "they carry a burn class",
+                BackupOmission::Secret => "they are secrets",
+                BackupOmission::Gone => "burned, expired or not held here",
+                BackupOmission::NotMember => "you no longer read in this space",
+                BackupOmission::SizeLimit => "past what one backup takes",
+                BackupOmission::NotRestored => {
+                    "expired, burned since or not as their author signed"
+                }
+            };
+            text.push_str(&format!("; {} left out: {why}", omitted.messages));
+        }
+    }
+    Some(text)
+}
+
 /// Render a validated API value for a human caller. JSON callers receive the original envelope.
 pub fn render(value: &serde_json::Value, json_mode: bool) -> String {
     if json_mode {
@@ -999,7 +1055,10 @@ pub fn render(value: &serde_json::Value, json_mode: bool) -> String {
             None => outcome.to_owned(),
         };
         if let Some(proposal_id) = reply.get("proposal_id").filter(|value| !value.is_null()) {
-            rendered.push_str(&format!(" proposal_id={proposal_id}"));
+            // Below a text of several lines, whose last one may be a code to type.
+            let apart = if rendered.contains('\n') { '\n' } else { ' ' };
+            rendered.push(apart);
+            rendered.push_str(&format!("proposal_id={proposal_id}"));
         }
         if let Some(retry_after) = reply.get("retry_after").filter(|value| !value.is_null()) {
             rendered.push_str(&format!(" retry_after={retry_after}"));
@@ -1011,10 +1070,18 @@ pub fn render(value: &serde_json::Value, json_mode: bool) -> String {
         |result| {
             let text =
                 serde_json::to_string_pretty(result).unwrap_or_else(|_| "completed".to_owned());
-            match proposal_text(result).or_else(|| call_media_note(result).map(str::to_owned)) {
-                Some(note) => format!("{note}\n{text}"),
-                None => text,
-            }
+            let above = proposal_text(result)
+                .or_else(|| call_media_note(result).map(str::to_owned))
+                // A new backup's contents were read before its file was written.
+                .or_else(|| result.get("contacts").and_then(|_| backup_contents(result)));
+            // Under a long answer, where a terminal ends.
+            let below =
+                identity_note(result).or_else(|| invitation_note(result).map(str::to_owned));
+            [above, Some(text), below]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("\n")
         },
     )
 }
@@ -1029,6 +1096,24 @@ fn proposal_text(result: &serde_json::Value) -> Option<String> {
     .decode()
     .ok()?;
     Some(rtk_sdk::render_proposal(&proposal).ok()?.text)
+}
+
+/// What somebody needs of the answer to `rtk up`: the ID that others reach this identity by, and
+/// what is in force for it.
+fn identity_note(result: &serde_json::Value) -> Option<String> {
+    let principal = result.get("principal")?.as_str()?;
+    let consent = result.pointer("/consent/explanation")?.as_str()?;
+    Some(format!("{consent}\nYour ID: {principal}"))
+}
+
+/// An invitation that nobody has answered yet looks like one that failed.
+fn invitation_note(result: &serde_json::Value) -> Option<&'static str> {
+    let waits = result.get("recipient").is_some()
+        && result.get("accepted")? == &serde_json::json!(false)
+        && result.get("outcome")?.is_null();
+    waits.then_some(
+        "The invitation is on its way. Nothing tells whether they were asked or have not answered. `rtk airlock list` shows when they joined.",
+    )
 }
 
 /// PRD §6.14: until a call's media has a §22.4 review record, every human-facing view of the

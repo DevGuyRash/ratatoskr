@@ -7,7 +7,12 @@ use rtkd_core::endpoint::EndpointRuntime;
 async fn recovery_handoff_refuses_a_shared_shell_and_an_unverified_separate_channel() {
     let state = tempfile::tempdir().unwrap();
     let runtime = EndpointRuntime::open(state.path()).await.unwrap();
-    let id = runtime.endpoint().prepare_recovery_handoff().await.unwrap();
+    let id = runtime
+        .endpoint()
+        .prepare_recovery_handoff()
+        .await
+        .unwrap()
+        .unwrap();
     let proposal = runtime.endpoint().proposal(id).await.unwrap();
     assert!(
         proposal
@@ -55,6 +60,6 @@ async fn recovery_handoff_refuses_a_shared_shell_and_an_unverified_separate_chan
     }
     assert_eq!(
         runtime.endpoint().prepare_recovery_handoff().await.unwrap(),
-        id
+        Some(id)
     );
 }

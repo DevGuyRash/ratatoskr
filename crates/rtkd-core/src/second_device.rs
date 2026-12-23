@@ -484,6 +484,23 @@ pub async fn revoke_as_root(
     print(&serde_json::json!({ "removed": device }))
 }
 
+/// As root, expel `member` from the organization that the installed `service` runs.
+#[cfg(target_os = "linux")]
+pub async fn expel_as_root(
+    service: crate::service::Service,
+    member: rtk_types::PrincipalId,
+) -> Result<()> {
+    let request = rtk_api::dto::EnrollRequest {
+        new_device: false,
+        principal: None,
+        display_name: String::new(),
+        org: None,
+        link: Some(rtk_api::dto::EnrollLink::Expel { principal: member }),
+    };
+    let result = asked_as_root::<rtk_api::ops::Enroll>(service, &request).await?;
+    print(&serde_json::json!({ "expelled": member, "note": result.note }))
+}
+
 /// As root, object to the recovery of the installed `service`'s principal that is shown under
 /// `proposal` (§4.6). An objection stops whoever recovered from deciding for good, so on a system
 /// install it is root's or the person's own device's, and no agent's.

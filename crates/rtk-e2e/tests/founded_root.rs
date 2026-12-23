@@ -245,7 +245,7 @@ async fn a_team_whose_operators_keys_were_stolen_goes_on_under_another_root() {
     let shared = prompt.opens(&leaver.principal).await;
     assert_eq!(leaver.opens(&prompt.principal).await, shared);
     drop(prompt.daemon.process.take());
-    done(&operator, &["enroll", "--expel", &leaver.principal]).await;
+    operator.expel(&leaver.principal).await;
 
     // The operator declares the root stolen; the members who are connected learn of it.
     let state = operator.state.path().to_str().unwrap().to_owned();

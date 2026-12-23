@@ -1004,6 +1004,8 @@ async fn reveal_on_the_confirming_device(backend: common::Backend) {
     completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
     // F1: a reveal is a high-risk statement. Under the org default's use threshold of one, one
     // controller key's grant does not reveal at once.
+    // The device took both keys over when it was added; here it holds one of them.
+    fixture.confirming_device_holds_both_controllers(false);
     let mut device = tokio::task::block_in_place(|| secret::RevealDevice::start(&fixture));
     let reveal_key = tokio::task::block_in_place(|| device.reveal_key());
     let request = SecretRevealRequest {
@@ -1026,7 +1028,6 @@ async fn reveal_on_the_confirming_device(backend: common::Backend) {
     drop(device);
     // §12.9: from now on any use of the controller needs two keys of the set.
     fixture.require_two_controllers().await;
-    fixture.confirming_device_holds_both_controllers(false);
     // An activation granted by one controller key is refused...
     let other = Canary::generate(&mut rand_core::OsRng);
     let (_, pending) = fixture.import(&other).await;
@@ -2867,11 +2868,11 @@ async fn relay_stays_in_the_secrets_space(backend: common::Backend) {
         matches!(
             response.reply,
             Reply::Reported {
-                outcome: rtk_types::Outcome::NotAdmitted,
+                outcome: rtk_types::Outcome::CapabilityAbsent,
                 ..
             }
         ),
-        "relay past the relayer's checks: {:?}",
+        "this version relays to nobody: {:?}",
         response.reply
     );
     fixture.stop().await;

@@ -19,6 +19,8 @@ pub enum IdentityDecision {
     RotateDevice { device: DeviceId },
     /// Remove a device of this principal (§4.6, §4.7), where one of its devices decides.
     RemoveDevice { device: DeviceId },
+    /// As the org's identity authority, expel another member for good (§4.7).
+    Expel { member: PrincipalId },
     /// Replace lost devices of this principal with a device this device admitted (§4.6, first
     /// loss case): the lost devices are removed and the replacement is announced in an
     /// objection window.
@@ -46,7 +48,8 @@ impl IdentityDecision {
             Self::LinkDevice { .. }
             | Self::RotateDevice { .. }
             | Self::AcceptAlerts { .. }
-            | Self::RemoveDevice { .. } => CeremonyClass::DeviceLinking,
+            | Self::RemoveDevice { .. }
+            | Self::Expel { .. } => CeremonyClass::DeviceLinking,
             Self::Recover { .. } => CeremonyClass::AcknowledgeRecovery,
             Self::BindKey { .. } | Self::RevokeKey { .. } => CeremonyClass::ExternalKeyBinding,
         }
@@ -64,6 +67,9 @@ impl IdentityDecision {
                 "Rotate the key of device {device} of principal {owner}. Its current key signs the new one, which replaces it in every space the device belongs to and in key transparency. Members see the rotation: the old key's signature proves the same holder, not that the rotation is legitimate.\n"
             ),
             Self::RemoveDevice { device } => rtk_identity::render_device_removal(owner, *device),
+            Self::Expel { member } => format!(
+                "Expel {member} from the organization that {owner} runs. The server takes nothing from it and gives it nothing any more, and it leaves every space. This cannot be taken back: to return, it enrolls with a new invitation, as somebody new.\n"
+            ),
             Self::Recover {
                 principal,
                 lost_devices,
@@ -204,6 +210,18 @@ impl Endpoint {
                 || active
                     .iter()
                     .any(|other| records.decides(*other, &set, &active)))
+        })
+        .await
+    }
+
+    /// Whether somebody confirmed that `member` is expelled. What was confirmed and then cut off is
+    /// finished by asking again.
+    pub async fn expulsion_decided(&self, member: PrincipalId) -> Result<bool> {
+        self.run(move |ctx| {
+            Ok(ctx.tx.exists(
+                crate::identity_confirm::EXPULSION_DECIDED,
+                member.as_bytes(),
+            )?)
         })
         .await
     }
@@ -524,6 +542,12 @@ impl Endpoint {
                 IdentityDecision::RemoveDevice { device } => {
                     *device != ctx.inner.device
                         && crate::facts::principal_of(ctx.tx, *device)? == Some(principal)
+                }
+                IdentityDecision::Expel { member } => {
+                    if crate::facts::load(ctx.tx, *member)?.is_none() {
+                        return Err(Outcome::NotFound.into());
+                    }
+                    *member != principal
                 }
                 IdentityDecision::RotateDevice { device } => {
                     *device == ctx.inner.device

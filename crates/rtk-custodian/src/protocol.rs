@@ -14,8 +14,8 @@ use rtk_proto::{
 use rtk_secrets::CellId;
 use rtk_secrets::policy::{ControllerGrant, UsePolicy};
 use rtk_types::{
-    ControllerSeparation, EnforcementClass, LineageId, Outcome, PrincipalId, SecretHandle,
-    SecretHandleId, Seq, Timestamp,
+    ControllerSeparation, EnforcementClass, Generation, LineageId, Outcome, PrincipalId,
+    SecretHandle, SecretHandleId, Seq, Timestamp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -297,6 +297,10 @@ pub struct AcceptFacts {
     /// its own uses. `None` when the creator's own endpoint hands over its secret.
     #[serde(default)]
     pub recipient_root: Option<CapabilityRoot>,
+    /// This device's custodian had this generation before. One that does not hold it now lost what
+    /// it recorded of its uses, and gives none of them back (§7.11 "Restoration cannot re-spend").
+    #[serde(default)]
+    pub held_before: bool,
 }
 
 /// The activation ceremony that makes an import from another device usable.
@@ -647,6 +651,14 @@ pub enum GateCall {
     Burn {
         /// The secret.
         handle: SecretHandleId,
+    },
+    /// A generation of a secret is over here while the secret itself may go on: delete the
+    /// envelope of that generation, or of an older one, and let only a later one in.
+    Retire {
+        /// The secret.
+        handle: SecretHandleId,
+        /// The generation that is over.
+        generation: Generation,
     },
     /// `rtk explain secret`.
     Explain {

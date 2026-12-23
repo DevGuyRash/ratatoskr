@@ -78,6 +78,31 @@ impl World {
         self.space = space;
     }
 
+    /// Give Alice `more` rights in the team space she made.
+    async fn alice_may(&self, more: &[&str]) {
+        let alice = &self.alice;
+        let mut rights = alice
+            .endpoint
+            .authority_view(self.space, alice.principal)
+            .await
+            .unwrap()
+            .rights;
+        rights.extend(
+            more.iter()
+                .map(|right| rtk_policy::Right::new(*right).unwrap()),
+        );
+        let rules = rtk_sdk::AuthorityRules {
+            rights: Some(rights),
+            ..Default::default()
+        };
+        let id = alice
+            .endpoint
+            .publish_authority(self.space, alice.principal, rules)
+            .await
+            .unwrap();
+        self.a.wait_accepted(id, WAIT).await.unwrap();
+    }
+
     fn compose(&self, payload: Payload) -> Compose {
         Compose::new(self.space, self.thread, payload)
     }
@@ -191,25 +216,6 @@ async fn each_kind_is_shown_with_its_typed_content() {
         })
     );
 
-    let mut interrupt = w.compose(Payload::Interrupt(InterruptPayload {
-        request: Some(request),
-        reason: "stop at a safe point".into(),
-        deadline: later,
-    }));
-    interrupt.audience = rtk_proto::Audience::Principals([w.bob.principal].into());
-    interrupt.wake = rtk_types::WakeLevel::Interrupt;
-    interrupt.wake_targets.insert(w.bob.principal);
-    let interrupt = w.send(interrupt).await;
-    let view = w.bob.endpoint.message_view(interrupt).await.unwrap();
-    assert_eq!(
-        view.content,
-        Some(MessageContent::Interrupt {
-            request: Some(request),
-            reason: "stop at a safe point".into(),
-            deadline: later,
-        })
-    );
-
     let view = w
         .shown(Payload::State(RegisterWrite {
             register: "plan".into(),
@@ -265,6 +271,7 @@ async fn each_kind_is_shown_with_its_typed_content() {
             handle: handle.clone(),
             envelopes: Vec::new(),
             policy: policy.clone(),
+            authority: None,
         }))
         .await;
     assert_eq!(view.content, Some(MessageContent::Secret));
@@ -293,6 +300,37 @@ async fn each_kind_is_shown_with_its_typed_content() {
         .shown(Payload::Control(ControlPayload::Cancel { request }))
         .await;
     assert_eq!(view.content, Some(MessageContent::Unverified));
+    w.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_interrupt_is_shown_with_its_reason_and_deadline() {
+    let mut w = World::new(9531, PrincipalKind::Human).await;
+    w.into_team(false).await;
+    w.alice_may(&["interrupt"]).await;
+    let deadline = w
+        .alice
+        .endpoint
+        .now()
+        .saturating_add(DurationMs::from_mins(5));
+    let mut interrupt = w.compose(Payload::Interrupt(InterruptPayload {
+        request: None,
+        reason: "stop at a safe point".into(),
+        deadline,
+    }));
+    interrupt.audience = rtk_proto::Audience::Principals([w.bob.principal].into());
+    interrupt.wake = rtk_types::WakeLevel::Interrupt;
+    interrupt.wake_targets.insert(w.bob.principal);
+    let interrupt = w.send(interrupt).await;
+    let view = w.bob.endpoint.message_view(interrupt).await.unwrap();
+    assert_eq!(
+        view.content,
+        Some(MessageContent::Interrupt {
+            request: None,
+            reason: "stop at a safe point".into(),
+            deadline,
+        })
+    );
     w.close().await;
 }
 
@@ -781,25 +819,7 @@ async fn an_edit_or_a_cancellation_of_someone_elses_message_names_nothing() {
 async fn a_message_with_counted_views_is_not_forked_by_its_reader() {
     let mut w = World::new(9481, PrincipalKind::Human).await;
     w.move_into_team(false).await;
-    let mut rights = w
-        .alice
-        .endpoint
-        .authority_view(w.space, w.alice.principal)
-        .await
-        .unwrap()
-        .rights;
-    rights.extend(["project", "declassify"].map(|right| rtk_policy::Right::new(right).unwrap()));
-    let rules = rtk_sdk::AuthorityRules {
-        rights: Some(rights),
-        ..Default::default()
-    };
-    let id = w
-        .alice
-        .endpoint
-        .publish_authority(w.space, w.alice.principal, rules)
-        .await
-        .unwrap();
-    w.a.wait_accepted(id, WAIT).await.unwrap();
+    w.alice_may(&["project", "declassify"]).await;
     let id = w
         .bob
         .endpoint

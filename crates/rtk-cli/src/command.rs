@@ -82,12 +82,17 @@ pub struct Cli {
     reason = "a process parses one command from its command line"
 )]
 pub enum Command {
+    /// Create your identity on this machine, or add an agent with `--agent NAME`. Repeating it is
+    /// safe.
     Up(UpArgs),
     /// Join this machine to somebody else's server with the connection file its operator gave
     /// you. Compare the fingerprint with the operator over another channel first.
     Connect(ConnectArgs),
+    /// Run the daemon as a service of your account, or `--system` for the whole machine.
     Install(InstallArgs),
+    /// Send a message to a space.
     Send(SendArgs),
+    /// Tell the sender that a message was received.
     Ack(JsonArgs),
     /// Acquire, renew or release a claim for a request.
     #[command(args_conflicts_with_subcommands = true)]
@@ -97,6 +102,7 @@ pub enum Command {
         #[command(subcommand)]
         command: Option<ClaimCommand>,
     },
+    /// Read what others sent you.
     #[command(args_conflicts_with_subcommands = true)]
     Inbox {
         #[command(flatten)]
@@ -119,6 +125,7 @@ pub enum Command {
         #[command(subcommand)]
         command: Option<JoinCommand>,
     },
+    /// Ask somebody to stop at the next safe point, by a deadline.
     #[command(args_conflicts_with_subcommands = true)]
     Interrupt {
         #[command(flatten)]
@@ -126,74 +133,92 @@ pub enum Command {
         #[command(subcommand)]
         command: Option<InterruptCommand>,
     },
+    /// Ask a member to run an operation, and follow, cancel or dispute it.
     Request {
         #[command(subcommand)]
         command: RequestCommand,
     },
+    /// Create, list, follow and leave threads of a space.
     Thread {
         #[command(subcommand)]
         command: ThreadCommand,
     },
+    /// Read, search, edit and share messages.
     Message {
         #[command(subcommand)]
         command: MessageCommand,
     },
+    /// Read a file attached to a message.
     Attachment {
         #[command(subcommand)]
         command: AttachmentCommand,
     },
+    /// Decisions that others asked for and that wait for you as an approver.
     Approval {
         #[command(subcommand)]
         command: ApprovalCommand,
     },
+    /// Read a decision that waits for a person.
     Proposal {
         #[command(subcommand)]
         command: ProposalCommand,
     },
+    /// Offers to follow a thread.
     Subscription {
         #[command(subcommand)]
         command: SubscriptionCommand,
     },
+    /// What became of your mentions, and who may pull you into a thread with one.
     Mention {
         #[command(subcommand)]
         command: MentionCommand,
     },
+    /// Wake somebody once enough members acknowledged a message or claimed a request.
     Quorum {
         #[command(subcommand)]
         command: QuorumCommand,
     },
+    /// Open or rotate references to messages, threads and spaces.
     Locator {
         #[command(subcommand)]
         command: LocatorCommand,
     },
+    /// Quiet hours, in which wakes are held back.
     Wake {
         #[command(subcommand)]
         command: WakeCommand,
     },
+    /// Work on a request you claimed: begin it, and report how it ended.
     Handling {
         #[command(subcommand)]
         command: HandlingCommand,
     },
+    /// Cancel work in progress and see what was cleaned up.
     Safety {
         #[command(subcommand)]
         command: SafetyCommand,
     },
+    /// Rounds and workflows that several members take part in.
     Coordination {
         #[command(subcommand)]
         command: CoordinationCommand,
     },
+    /// What work may cost, and what was spent.
     Budget {
         #[command(subcommand)]
         command: BudgetCommand,
     },
+    /// Report how far work on a request is.
     Progress {
         #[command(subcommand)]
         command: ProgressCommand,
     },
+    /// React to a message.
     Reaction {
         #[command(subcommand)]
         command: ReactionCommand,
     },
+    /// Send a message again that could not be delivered.
     Outbox {
         #[command(subcommand)]
         command: OutboxCommand,
@@ -213,6 +238,7 @@ pub enum Command {
         #[command(subcommand)]
         command: ExtCommand,
     },
+    /// Introduce two principals you know to each other.
     Introduction {
         #[command(subcommand)]
         command: IntroductionCommand,
@@ -227,31 +253,37 @@ pub enum Command {
         #[command(subcommand)]
         command: ArchiveCommand,
     },
-    /// The user's endpoint backup, sealed to a recovery key.
+    /// The user's endpoint backup, sealed to a passphrase.
     Backup {
         #[command(subcommand)]
         command: BackupCommand,
     },
+    /// Issue, rename and look up handles.
     Handle {
         #[command(subcommand)]
         command: HandleCommand,
     },
+    /// What this device noticed about others, and what others noticed about you.
     Reputation {
         #[command(subcommand)]
         command: ReputationCommand,
     },
+    /// Read and change the daemon's configuration.
     Config {
         #[command(subcommand)]
         command: ConfigCommand,
     },
+    /// What left a space, and where it went.
     Disclosure {
         #[command(subcommand)]
         command: DisclosureCommand,
     },
+    /// Confirm again how you verified somebody you invited.
     Admission {
         #[command(subcommand)]
         command: AdmissionCommand,
     },
+    /// Declare where you send what you read, and confirm what others declare.
     Egress {
         #[command(subcommand)]
         command: EgressCommand,
@@ -261,25 +293,36 @@ pub enum Command {
         #[command(subcommand)]
         command: crate::delegate::DelegateCommand,
     },
+    /// Transfer large content to and from the daemon in parts.
     Blob {
         #[command(subcommand)]
         command: BlobCommand,
     },
+    /// What was tested in this build, and what was not.
     Evidence(JsonArgs),
+    /// Send a summary that names the messages it was made from.
     Summarize(JsonArgs),
+    /// Ask for, grant or give up the right to speak in a space that rotates it.
     Floor(JsonArgs),
+    /// Hold a message back until those it depends on have arrived.
     WaitFor(JsonArgs),
+    /// Return the result of a request you claimed.
     Result(JsonArgs),
+    /// Accept a result.
     Accept(JsonArgs),
+    /// Approve something as a named approver.
     Approve(JsonArgs),
     /// Read a decision that waits for you, then confirm it with the code printed under it.
     Confirm(ConfirmArgs),
     /// Resolve an effect whose outcome is unknown. Without `--args`, list every such effect.
     Reconcile(JsonArgs),
+    /// Explain why something was allowed, refused or held back.
     Explain(ExplainArgs),
     /// Answer one security question of PRD §20 from the endpoint's real state.
     Security(SecurityArgs),
+    /// Try an action against the rules without doing it.
     Preflight(JsonArgs),
+    /// Run scenarios of the test harness.
     Rehearse(RehearseArgs),
     /// What members of shared spaces see of declared availability.
     Availability {
@@ -291,42 +334,54 @@ pub enum Command {
         #[command(subcommand)]
         command: DirectoryCommand,
     },
+    /// Create, list, change and leave spaces.
     Space {
         #[command(subcommand)]
         command: SpaceCommand,
     },
+    /// The kinds of space you can create.
     Template {
         #[command(subcommand)]
         command: TemplateCommand,
     },
+    /// Open a conversation with one principal, by ID or handle.
     Dm(DmArgs),
-    /// Invite a principal to a group space, by ID or handle.
+    /// Invite a principal to a group space, by ID or handle, or with `--link` make a link somebody
+    /// can join by.
     Invite(InviteArgs),
+    /// Not available in this build.
     Pair(JsonArgs),
+    /// Named roles in a space, and who holds them.
     Role {
         #[command(subcommand)]
         command: RoleCommand,
     },
+    /// Give a member rights in a space, and take them back.
     Grant {
         #[command(subcommand)]
         command: GrantCommand,
     },
+    /// What a member may do in a space, and why.
     Authority {
         #[command(subcommand)]
         command: AuthorityCommand,
     },
+    /// Withdraw a broken mechanism, as its release signer decided.
     Capability {
         #[command(subcommand)]
         command: CapabilityCommand,
     },
+    /// Who may reach you and with what: review it, block somebody, loosen or tighten it.
     Consent {
         #[command(subcommand)]
         command: ConsentCommand,
     },
+    /// The keys that control a principal, and changes that wait for an objection.
     Controller {
         #[command(subcommand)]
         command: ControllerCommand,
     },
+    /// Create, list and revoke links into spaces.
     Link {
         #[command(subcommand)]
         command: LinkCommand,
@@ -335,43 +390,54 @@ pub enum Command {
     Open(OpenArgs),
     /// Share stdin as a one-off link (§13.10); prints the URL with its key in the fragment.
     Paste(PasteArgs),
+    /// Make a reference to a message, thread or space. It grants no access.
     Locate(JsonArgs),
+    /// Shared values of a space, with their history.
     State {
         #[command(subcommand)]
         command: StateCommand,
     },
+    /// Hand over and use secrets without showing them.
     Secret {
         #[command(subcommand)]
         command: SecretCommand,
     },
+    /// Events that enter a space from other services, and leave it for them.
     Webhook {
         #[command(subcommand)]
         command: WebhookCommand,
     },
+    /// Connect a space to another messenger.
     Bridge {
         #[command(subcommand)]
         command: BridgeCommand,
     },
+    /// Your own names for principals.
     Contact {
         #[command(subcommand)]
         command: ContactCommand,
     },
+    /// Where this device sends notifications.
     Notify {
         #[command(subcommand)]
         command: NotifyCommand,
     },
+    /// The gateway that lets hosted assistants take part.
     Gateway {
         #[command(subcommand)]
         command: GatewayCommand,
     },
+    /// Voice calls in a space.
     Call {
         #[command(subcommand)]
         command: CallCommand,
     },
+    /// Carry messages by file or QR code where there is no network.
     Bundle {
         #[command(subcommand)]
         command: BundleCommand,
     },
+    /// Notices pinned in a space until they expire.
     Notice {
         #[command(subcommand)]
         command: NoticeCommand,
@@ -381,6 +447,7 @@ pub enum Command {
         #[command(subcommand)]
         command: ReminderCommand,
     },
+    /// Pause a space, a thread or an agent, and resume it.
     #[command(args_conflicts_with_subcommands = true)]
     Andon {
         #[command(flatten)]
@@ -388,10 +455,13 @@ pub enum Command {
         #[command(subcommand)]
         command: Option<AndonCommand>,
     },
+    /// Ask for a message to be deleted everywhere it can be.
     Burn(JsonArgs),
     /// Delete this endpoint's own copy of a message; other members keep theirs.
     BurnOwnCopy(JsonArgs),
+    /// Sign what you have seen of a space so far, to compare with others.
     Checkpoint(JsonArgs),
+    /// Join an organization, invite somebody, and keep or use a recovery code.
     Enroll(EnrollArgs),
     /// Devices of a principal. Without a subcommand: what is gone if every device and the
     /// recovery code are lost.
@@ -399,6 +469,7 @@ pub enum Command {
         #[command(subcommand)]
         command: Option<DeviceCommand>,
     },
+    /// External keys bound to a principal.
     Key {
         #[command(subcommand)]
         command: KeyCommand,
@@ -413,7 +484,9 @@ pub enum Command {
         #[command(subcommand)]
         command: OrgRootCommand,
     },
+    /// Prepare a recovery on a separate channel.
     Recover(JsonArgs),
+    /// Report a message to a space's moderator.
     #[command(args_conflicts_with_subcommands = true)]
     Report {
         #[command(flatten)]
@@ -421,11 +494,14 @@ pub enum Command {
         #[command(subcommand)]
         command: Option<ReportCommand>,
     },
+    /// Run, stop and inspect the daemon.
     Daemon {
         #[command(subcommand)]
         command: DaemonCommand,
     },
+    /// Run a program confined, with secrets it may use and not keep.
     Run(RunArgs),
+    /// Print completions for your shell.
     Completion(CompletionArgs),
 }
 
@@ -638,7 +714,8 @@ pub struct EnrollArgs {
     #[arg(long, conflicts_with = "new_device")]
     pub ticket: Option<String>,
     /// Expel a member of the organization this installation runs. This cannot be taken back: to
-    /// return, they enroll anew with another invitation, as somebody new.
+    /// return, they enroll anew with another invitation, as somebody new. It is asked first, on the
+    /// device that decides for this installation or with `rtk confirm` here.
     #[arg(long, value_name = "PRINCIPAL", conflicts_with_all = ["new_device", "issue_ticket", "ticket", "args"])]
     pub expel: Option<rtk_types::PrincipalId>,
     /// Cancel an invitation that nobody used yet (`@FILE` reads it).
@@ -782,6 +859,12 @@ pub enum SpaceCommand {
     Create(SpaceCreateArgs),
     /// Remove somebody from a space: what is written from then on is not encrypted for them.
     Remove(SpaceRemoveArgs),
+    #[command(about = OperationId::SpaceGet.spec().description)]
+    Get(SpaceArgs),
+    #[command(about = OperationId::SpaceLeave.spec().description)]
+    Leave(SpaceArgs),
+    #[command(about = OperationId::SpaceRecovery.spec().description)]
+    Recovery(SpaceArgs),
     #[command(flatten)]
     Other(SpaceOperation),
 }
@@ -815,15 +898,32 @@ pub struct SpaceCreateArgs {
 }
 
 #[derive(Args, Debug)]
+#[command(group = clap::ArgGroup::new("which").required(true).args(["space", "args"]))]
+pub struct SpaceArgs {
+    /// The space's ID, as `rtk space list` shows it.
+    pub space: Option<String>,
+    /// The complete JSON request instead; `@FILE` reads caller-owned data.
+    #[arg(long = "args")]
+    pub args: Option<String>,
+}
+
+#[derive(Args, Debug)]
 pub struct InviteArgs {
     pub space: String,
-    pub target: String,
+    /// A principal ID, a handle, or the name of an agent of this installation.
+    #[arg(required_unless_present = "link", conflicts_with = "link")]
+    pub target: Option<String>,
     /// A short note for the invitee's controller; it is shown as untrusted text.
-    #[arg(long, conflicts_with = "withdraw")]
+    #[arg(long, conflicts_with_all = ["withdraw", "link"])]
     pub note: Option<String>,
     /// Withdraw the invitation instead, by the principal's ID.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "link")]
     pub withdraw: bool,
+    /// Make a join link for the space and print it, with what to do when somebody redeems it.
+    #[arg(long)]
+    pub link: bool,
+    #[command(flatten)]
+    pub terms: crate::invite_link::Terms,
 }
 
 #[derive(Args, Debug)]
@@ -965,7 +1065,7 @@ macro_rules! simple_group {
     };
 }
 
-simple_group!(SpaceOperation { List => SpaceList, Get => SpaceGet, Update => SpaceUpdate, Leave => SpaceLeave, Close => SpaceClose, Invite => SpaceInvite, InviteWithdraw => SpaceInviteWithdraw, Fork => SpaceFork, Inventory => SpaceInventory, LabelsSet => SpaceLabelsSet, AutoAdmit => SpaceAutoAdmit, PolicySetEnvelope => SpacePolicySetEnvelope, LegalHoldApply => SpaceLegalHoldApply, PolicySetPadding => SpacePolicySetPadding, Recovery => SpaceRecovery, Recover => SpaceRecover, Search => SpaceSearch });
+simple_group!(SpaceOperation { List => SpaceList, Update => SpaceUpdate, Close => SpaceClose, Invite => SpaceInvite, InviteWithdraw => SpaceInviteWithdraw, Fork => SpaceFork, Inventory => SpaceInventory, LabelsSet => SpaceLabelsSet, AutoAdmit => SpaceAutoAdmit, PolicySetEnvelope => SpacePolicySetEnvelope, LegalHoldApply => SpaceLegalHoldApply, PolicySetPadding => SpacePolicySetPadding, Recover => SpaceRecover, Search => SpaceSearch });
 simple_group!(TemplateCommand { List => TemplateList, Get => TemplateGet, Apply => TemplateApply });
 simple_group!(RoleCommand { List => RoleList, Get => RoleGet, Create => RoleCreate, Edit => RoleEdit, ReplaceAuthority => RoleReplaceAuthority });
 simple_group!(GrantCommand { Issue => GrantIssue, Revoke => GrantRevoke, List => GrantList });
@@ -1359,16 +1459,17 @@ simple_group!(BlobCommand { Write => BlobWrite, Read => BlobRead, Remove => Blob
 pub enum BackupCommand {
     /// Back up contacts, consent and verification state, and history when asked to.
     Create {
-        /// The X25519 public recovery key it is sealed to, in hexadecimal.
+        /// An X25519 public recovery key to seal it to, in hexadecimal. No command makes one
+        /// yet: use --passphrase-file.
         #[arg(long)]
-        recovery_key: String,
-        /// The space whose ledger records the backup; the solo space by default.
+        recovery_key: Option<String>,
+        /// Take history from this space only; its ledger records the backup.
         #[arg(long)]
         space: Option<rtk_types::SpaceId>,
-        /// Opt in to the space's plaintext history: its newest 1024 messages.
+        /// Opt in to plaintext history: the newest 1024 messages of every space, or of --space.
         #[arg(long)]
         with_history: bool,
-        /// A file holding a passphrase that also opens the backup.
+        /// A file holding the passphrase that opens the backup.
         #[arg(long)]
         passphrase_file: Option<PathBuf>,
         /// How long the backup stays readable.
@@ -1382,9 +1483,10 @@ pub enum BackupCommand {
     Restore {
         #[arg(long)]
         backup: PathBuf,
-        /// A file holding the 32-byte recovery key seed.
-        #[arg(long, required_unless_present = "passphrase_file")]
+        /// A file holding the 32-byte recovery key seed. No command makes one yet.
+        #[arg(long)]
         recovery_key_file: Option<PathBuf>,
+        /// A file holding the passphrase the backup was made with.
         #[arg(long, conflicts_with = "recovery_key_file")]
         passphrase_file: Option<PathBuf>,
     },
@@ -1422,6 +1524,9 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
         } => {
             let lifetime = crate::link::parse_expiry(&expire).ok_or(SurfaceError::Malformed)?;
             let passphrase = passphrase_file.as_deref().map(private).transpose()?;
+            if recovery_key.is_none() && passphrase.is_none() {
+                return Err(SurfaceError::NoRecoveryKey);
+            }
             let request = BackupCreateRequest {
                 space,
                 history: if with_history {
@@ -1445,6 +1550,12 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
             recovery_key_file,
             passphrase_file,
         } => {
+            // `create` writes into a new directory, so that directory names its file too.
+            let backup = if backup.is_dir() {
+                backup.join("000001.rtk")
+            } else {
+                backup
+            };
             let backup = stage(crate::transfer::Source::File(backup));
             let (key, upload) = match (recovery_key_file, passphrase_file) {
                 (Some(path), None) => {
@@ -1455,6 +1566,7 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
                     let upload = private(&path)?;
                     (BackupKey::Passphrase { upload: upload.id }, upload)
                 }
+                (None, None) => return Err(SurfaceError::NoRecoveryKey),
                 _ => return Err(SurfaceError::Malformed),
             };
             let request = BackupRestoreRequest {
@@ -1566,12 +1678,12 @@ pub enum DaemonCommand {
 #[derive(Subcommand)]
 pub enum LinkCommand {
     Create(LinkCreateArgs),
-    Get(JsonArgs),
+    Get(crate::invite_link::LinkArgs),
     List(JsonArgs),
     Open(OpenArgs),
     Redeem(JsonArgs),
     Post(LinkPostArgs),
-    Revoke(JsonArgs),
+    Revoke(crate::invite_link::RevokeArgs),
 }
 
 #[derive(Subcommand, Debug)]
@@ -1591,6 +1703,12 @@ pub enum SecretCommand {
 }
 
 fn generic(operation: OperationId, args: &JsonArgs) -> Result<Invocation, SurfaceError> {
+    // A list that needs nothing but how much of it to show is shown.
+    if args.args.is_none()
+        && operation.spec().request_schema()["required"] == serde_json::json!(["limit"])
+    {
+        return Ok(Invocation::new(operation, br#"{"limit":50}"#.to_vec()));
+    }
     Ok(Invocation::new(
         operation,
         json_arguments(args.args.as_deref())?,
@@ -1972,15 +2090,19 @@ fn space_create_invocation(args: &SpaceCreateArgs) -> Result<Invocation, Surface
 
 fn invite_invocation(args: &InviteArgs) -> Result<Invocation, SurfaceError> {
     let space = parse_id(&args.space)?;
+    if args.link {
+        return crate::invite_link::invitation(space, &args.terms);
+    }
+    let target = args.target.as_deref().ok_or(SurfaceError::Malformed)?;
     let request = if args.withdraw {
         serde_json::to_vec(&MemberRequest {
             space,
-            principal: parse_id(&args.target)?,
+            principal: parse_id(target)?,
         })
     } else {
         serde_json::to_vec(&InviteRequest {
             space,
-            target: principal_target(&args.target),
+            target: principal_target(target),
             note: args.note.clone(),
         })
     };
@@ -1990,7 +2112,9 @@ fn invite_invocation(args: &InviteArgs) -> Result<Invocation, SurfaceError> {
     ))
 }
 fn invite_operation(args: &InviteArgs) -> OperationId {
-    if args.withdraw {
+    if args.link {
+        OperationId::LinkCreate
+    } else if args.withdraw {
         OperationId::SpaceInviteWithdraw
     } else {
         OperationId::SpaceInvite
@@ -3196,6 +3320,20 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
                 }
                 _ => generic(operation, &args.json),
             },
+            SpaceCommand::Get(args) | SpaceCommand::Leave(args) | SpaceCommand::Recovery(args) => {
+                match args.space {
+                    Some(space) => Ok(Invocation::new(
+                        operation,
+                        serde_json::json!({ "space": parse_id::<rtk_types::SpaceId>(&space)? })
+                            .to_string()
+                            .into_bytes(),
+                    )),
+                    None => Ok(Invocation::new(
+                        operation,
+                        json_arguments(args.args.as_deref())?,
+                    )),
+                }
+            }
             SpaceCommand::Other(command) => generic(operation, command.request().1),
         }
         .map(Some),
@@ -3221,7 +3359,13 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Controller { command } => generic(operation, command.request().1).map(Some),
         Command::Link { command } => match command {
             LinkCommand::Create(a) => link_create_invocation(&a),
-            LinkCommand::Get(a) => generic(OperationId::LinkGet, &a),
+            LinkCommand::Get(a) => match a.link {
+                Some(link) => Ok(Invocation::new(
+                    OperationId::LinkGet,
+                    serde_json::json!({ "link": link }).to_string().into_bytes(),
+                )),
+                None => generic(OperationId::LinkGet, &JsonArgs { args: a.args }),
+            },
             LinkCommand::List(a) => generic(OperationId::LinkList, &a),
             LinkCommand::Open(a) => open_invocation(
                 &a,
@@ -3233,7 +3377,15 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
             ),
             LinkCommand::Redeem(a) => generic(OperationId::LinkRedeem, &a),
             LinkCommand::Post(a) => link_post_invocation(&a),
-            LinkCommand::Revoke(a) => generic(OperationId::LinkRevoke, &a),
+            LinkCommand::Revoke(a) => match a.link {
+                Some(link) => Ok(Invocation::new(
+                    OperationId::LinkRevoke,
+                    serde_json::json!({ "link": link, "remove_guests": a.remove_guests })
+                        .to_string()
+                        .into_bytes(),
+                )),
+                None => generic(OperationId::LinkRevoke, &JsonArgs { args: a.args }),
+            },
         }
         .map(Some),
         Command::Open(args) => {
@@ -3407,6 +3559,9 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Space { command } => match command {
             SpaceCommand::Create(_) => OperationId::SpaceCreate,
             SpaceCommand::Remove(_) => OperationId::SpaceRemove,
+            SpaceCommand::Get(_) => OperationId::SpaceGet,
+            SpaceCommand::Leave(_) => OperationId::SpaceLeave,
+            SpaceCommand::Recovery(_) => OperationId::SpaceRecovery,
             SpaceCommand::Other(command) => command.request().0,
         },
         Command::Template { command } => command.request().0,
@@ -3813,6 +3968,37 @@ async fn warn_expiring(client: &SurfaceClient) {
 fn emit_line(value: impl AsRef<str>) {
     let mut stdout = io::stdout().lock();
     let _ = writeln!(stdout, "{}", value.as_ref());
+}
+
+/// What `--args` of an operation takes, for somebody whose arguments the daemon refused.
+fn expected_arguments(operation: OperationId) -> String {
+    let schema = operation.spec().request_schema();
+    let required: Vec<&str> = schema["required"]
+        .as_array()
+        .map(|names| names.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let list = |names: Vec<&str>| {
+        names
+            .iter()
+            .map(|name| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut text = "the arguments do not fit this command".to_owned();
+    if let Some(properties) = schema["properties"].as_object() {
+        let optional = properties
+            .keys()
+            .map(String::as_str)
+            .filter(|name| !required.contains(name))
+            .collect::<Vec<_>>();
+        if !required.is_empty() {
+            text += &format!(": `--args` is a JSON object with {}", list(required));
+        }
+        if !optional.is_empty() {
+            text += &format!("; it may also have {}", list(optional));
+        }
+    }
+    text
 }
 
 async fn await_with_daemon_shutdown<T>(
@@ -4403,7 +4589,11 @@ where
         Ok(Some(invocation)) => invocation,
         Ok(None) => return 0,
         Err((operation, error)) => {
-            let value = reported(operation, error.outcome(), Some("command arguments"));
+            let why = match error {
+                SurfaceError::NoRecoveryKey => error.to_string(),
+                _ => "command arguments".into(),
+            };
+            let value = reported(operation, error.outcome(), Some(&why));
             emit_line(render(&value, cli.json));
             return response_exit_code(&value);
         }
@@ -4624,7 +4814,7 @@ where
                         operation,
                         Outcome::TargetUnavailable,
                         Some(
-                            "no daemon is running, and one started here would end with this command and take the delegate along: keep `rtk up` running, or use `rtk delegate run`",
+                            "no daemon is running, and one started here would end with this command and take the delegate along: keep one running with `rtk daemon run`, or use `rtk delegate run`",
                         ),
                     );
                     emit_line(render(&value, cli.json));
@@ -4643,9 +4833,13 @@ where
         warn_expiring(&client).await;
     }
     if let Some(decision) = invocation.decision.take() {
-        let value = crate::session::decide(&client, decision)
-            .await
-            .unwrap_or_else(|error| reported(operation, error.outcome(), Some(&error.to_string())));
+        let value = match crate::session::decide(&client, decision).await {
+            Ok(value) => value,
+            Err(error) => {
+                let error = crate::session::unanswered(&client, &mut lease, error).await;
+                reported(operation, error.outcome(), Some(&error.to_string()))
+            }
+        };
         emit_line(render(&value, cli.json));
         if let Some(lease) = lease {
             lease.shutdown().await;
@@ -4684,7 +4878,12 @@ where
             Err(()) => return 130,
         };
         if let Err(error) = result {
-            let value = reported(operation, error.outcome(), Some("local client"));
+            let error = crate::session::unanswered(&client, &mut lease, error).await;
+            let reason = match error {
+                SurfaceError::Malformed => expected_arguments(operation),
+                _ => error.to_string(),
+            };
+            let value = reported(operation, error.outcome(), Some(&reason));
             emit_line(render(&value, cli.json));
             exit_code = response_exit_code(&value);
         }
@@ -4765,13 +4964,16 @@ where
     let bodies = match bodies {
         Ok(bodies) => bodies,
         Err(error) => {
-            let reason = match operation {
-                OperationId::Up => {
-                    "the installation is not finished: `rtk up` goes on where it stopped"
+            let error = crate::session::unanswered(&client, &mut lease, error).await;
+            let reason = match error {
+                SurfaceError::Malformed => expected_arguments(operation),
+                SurfaceError::DaemonDied | SurfaceError::DaemonStopped => error.to_string(),
+                _ if operation == OperationId::Up => {
+                    "the installation is not finished: `rtk up` goes on where it stopped".into()
                 }
-                _ => "local client",
+                _ => error.to_string(),
             };
-            let value = reported(operation, error.outcome(), Some(reason));
+            let value = reported(operation, error.outcome(), Some(&reason));
             emit_line(render(&value, cli.json));
             if let Some(lease) = lease {
                 lease.shutdown().await;
@@ -4871,6 +5073,10 @@ where
             && value["reply"]["status"] == "completed"
             && let Err(outcome) = {
                 let result = &value["reply"]["result"];
+                // What the backup holds and what it does not is read before the file is there.
+                if let Some(contents) = crate::backup_contents(result) {
+                    eprintln!("{contents}");
+                }
                 let transfers = if operation == OperationId::BackupCreate {
                     serde_json::json!([result["backup"]])
                 } else {
@@ -4901,6 +5107,10 @@ where
                                 passphrase.expose_secret()
                             );
                         }
+                        shown = true;
+                    } else if let Some(told) = &invocation.invited {
+                        let link = value["reply"]["result"]["link"].as_str();
+                        emit_line(told.text(link.unwrap_or("LINK"), url.as_str()));
                         shown = true;
                     } else if let Some(passphrase) = &passphrase {
                         value["reply"]["result"]["passphrase"] =
@@ -5058,7 +5268,10 @@ async fn run_daemon(cli: &Cli) -> i32 {
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
         () = terminated => {}
-        () = lease.ended() => return 4,
+        () = lease.ended() => {
+            eprintln!("the daemon ended by itself; what it wrote is above. Start it again with `rtk daemon run`");
+            return 4;
+        }
     }
     lease.shutdown().await;
     0
@@ -5067,6 +5280,12 @@ async fn run_daemon(cli: &Cli) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// clap checks a command's arguments only when it is used, and some exist on one platform only.
+    #[test]
+    fn every_command_names_arguments_that_exist_here() {
+        Cli::command().debug_assert();
+    }
 
     #[cfg(feature = "rehearse")]
     #[test]
@@ -5125,6 +5344,7 @@ mod tests {
                     handle,
                     envelopes: Vec::new(),
                     policy: Vec::new(),
+                    authority: None,
                 },
                 exposure: vec!["the rtk process".to_owned()],
                 public: None,
