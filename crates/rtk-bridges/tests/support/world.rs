@@ -192,8 +192,9 @@ impl Base {
             sdk::introduce(member, &late).await;
         }
         let client = self.world.client(&late).await;
-        self.world.join(&self.alice, &self.a, &late, space).await;
+        // It reads nothing before this, and so never learns that it was admitted.
         client.flush();
+        self.world.join(&self.alice, &self.a, &late, space).await;
         (late, client)
     }
 }
