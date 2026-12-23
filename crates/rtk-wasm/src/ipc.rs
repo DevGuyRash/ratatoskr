@@ -362,15 +362,15 @@ async fn compile(
 
 /// The effects this process has asked its supervisor to perform, one per request: the attempt
 /// journal is per request, so a second external call in one invocation is refused.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[derive(Clone, Default)]
 struct Effects(std::sync::Arc<std::sync::Mutex<BTreeMap<RequestId, Waiting>>>);
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct Waiting {
     call: Option<EffectCall>,
     reply: Option<tokio::sync::oneshot::Sender<EffectAnswer>>,
 }
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Effects {
     fn map(&self) -> std::sync::MutexGuard<'_, BTreeMap<RequestId, Waiting>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
@@ -393,9 +393,9 @@ impl Effects {
         self.map().remove(&request);
     }
 }
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct SupervisorGateway(Effects);
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl HostGateway for SupervisorGateway {
     fn execute<'a>(
         &'a self,
