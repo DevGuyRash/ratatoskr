@@ -146,8 +146,9 @@ struct Anchor {
     digest: [u8; 32],
 }
 
-/// A control that arrived without its content. It may have been one of the space's own state, so
-/// this device may be behind the members in what it derived from `seq` on.
+/// A control that arrived without its content, or that this device could not judge. It may have been
+/// one of the space's own state, so this device may be behind the members in what it derived from
+/// `seq` on.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 struct Gap {
     seq: Seq,
@@ -215,8 +216,9 @@ pub(crate) fn confirmation(ctx: &Ctx<'_>, space: SpaceId) -> Result<StateConfirm
     })
 }
 
-/// A control of another member arrived without its content: the host withheld it, or it burned or
-/// passed the retention ceiling before this device read it.
+/// A control of another member arrived without its content (the host withheld it, or it burned or
+/// passed the retention ceiling before this device read it), or was signed with a key this device
+/// does not know and others may ([`Ctx::unjudged`]).
 pub(crate) fn missed(ctx: &mut Ctx<'_>, space: SpaceId, seq: Seq) -> Result<()> {
     let epoch = with_mls_read(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?.epoch))?;
     let asked_at = ctx

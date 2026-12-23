@@ -1949,6 +1949,7 @@ fn foreign_delivery(
             )?));
         }
     };
+    ctx.unjudged.set(false);
     ctx.tx.raw().execute_batch("SAVEPOINT received_apply")?;
     ctx.tx.put_with_secret(
         kind::MESSAGE,
@@ -1986,6 +1987,9 @@ fn foreign_delivery(
         ctx.tx
             .raw()
             .execute_batch("ROLLBACK TO received_apply; RELEASE received_apply")?;
+        if ctx.unjudged.take() {
+            crate::newcomer::missed(ctx, message.space, message.seq)?;
+        }
         return Ok(Processed::Done(deny(
             ctx,
             &annotation,

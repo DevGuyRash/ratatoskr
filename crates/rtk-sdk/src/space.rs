@@ -1336,6 +1336,9 @@ pub(crate) struct AdmissionData {
     pub committer: Signed<rtk_identity::CommitterAdmission>,
 
     pub join_intent: Option<Signed<crate::JoinIntent>>,
+    /// The committer's posture, where the space's template sets a floor for the right it admits
+    /// under (§25 F1).
+    pub admitter: Option<Signed<crate::MemberPosture>>,
 }
 // PRD §4.2 / §22.8: this changed record has an explicit version. RCE defaults cannot
 // migrate a signed field layout; legacy records are refused before decoding the payload.
@@ -1347,6 +1350,7 @@ struct AdmissionDataFieldsV2 {
     certificate: Signed<DeviceCertificate>,
     committer: Signed<rtk_identity::CommitterAdmission>,
     join_intent: Option<Signed<crate::JoinIntent>>,
+    admitter: Option<Signed<crate::MemberPosture>>,
 }
 #[derive(Serialize)]
 struct AdmissionDataRef<'a>(#[serde(with = "AdmissionDataFieldsV2")] &'a AdmissionData);
@@ -3155,14 +3159,14 @@ pub(crate) fn check_admission(
         record.policy.generation,
     )?
     .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
-    let right = match authorization.statement.right {
-        AdmissionRight::Invite => Some(("invite", &policy.invite_holders)),
-        AdmissionRight::Admit => Some(("admit", &policy.admit_holders)),
+    let holders = match authorization.statement.right {
+        AdmissionRight::Invite => Some(&policy.invite_holders),
+        AdmissionRight::Admit => Some(&policy.admit_holders),
         // The roster and the policy at this commit decide it, in `validate_add_commit`.
         AdmissionRight::StandIn => None,
         AdmissionRight::AutoAdmit => return Err(Outcome::PolicyDenied.into()),
     };
-    if right.is_some_and(|(_, holders)| !holders.contains(&committer.principal)) {
+    if holders.is_some_and(|holders| !holders.contains(&committer.principal)) {
         return Err(Outcome::PolicyDenied.into());
     }
     // A committer whose principal is inside a recovery window, or whose recovered device was
@@ -3180,19 +3184,6 @@ pub(crate) fn check_admission(
     // re-pinned out of band (§18.6); so does a credential its live root no longer certifies.
     for facts in [&candidate_facts, &committer_facts] {
         crate::trust::verify_credential(tx, trust, &facts.credential, &facts.authority, now)?;
-    }
-    if record.policy.kind == SpaceKind::Group
-        && let Some((right, _)) = right
-    {
-        crate::posture::floor(
-            tx,
-            now,
-            trust,
-            &record.policy.policy,
-            committer.principal,
-            committer.device,
-            &rights(&[right]),
-        )?;
     }
     let join_consent = rtk_identity::VerifiedJoinConsent::verify(
         consent,
@@ -3285,6 +3276,15 @@ fn admission_policy(
         admit_holders: holders("admit"),
         approved_joins: BTreeSet::new(),
         auto_admit: BTreeSet::new(),
+    }
+}
+
+/// The right an admission is made under. Whoever stands in for a missing holder uses none.
+fn right_name(right: AdmissionRight) -> Option<&'static str> {
+    match right {
+        AdmissionRight::Admit => Some("admit"),
+        AdmissionRight::Invite | AdmissionRight::AutoAdmit => Some("invite"),
+        AdmissionRight::StandIn => None,
     }
 }
 
@@ -3388,6 +3388,25 @@ fn admit_device(
             return Err(Outcome::PolicyDenied.into());
         }
     }
+    // The floor for that right (§25 F1): this device holds itself to it, and presents the posture the
+    // members judge it by.
+    let mut admitter = None;
+    if record.policy.kind == SpaceKind::Group
+        && let Some(right) = right_name(admission_right)
+    {
+        crate::posture::floor(
+            ctx.tx,
+            ctx.now,
+            &ctx.inner.trust,
+            &record.policy.policy,
+            me.principal,
+            me.device,
+            &rights(&[right]),
+        )?;
+        let conferred = BTreeMap::from([(me.principal, rights(&[right]))]);
+        let own = std::slice::from_ref(&me);
+        admitter = crate::authority::postures(ctx, &record, own, &conferred)?.pop();
+    }
     // The admission data reaches every current member before the commit that needs it.
     crate::egress::check_join_declaration(
         offer.egress.as_ref(),
@@ -3412,6 +3431,7 @@ fn admit_device(
         consent: offer.consent.clone(),
         certificate: offer.certificate.clone(),
         join_intent: offer.invitation.statement.join_intent.clone(),
+        admitter,
         committer: Signed::sign(
             rtk_identity::CommitterAdmission {
                 space,
@@ -4237,6 +4257,21 @@ pub(crate) fn check_admission_data(
         held.policy
             .invitation_right(claim.committer_principal, false, at)?;
     }
+    // Every member judges the committer by the posture it presents, at the sequenced time. One signed
+    // by a root of its org this device was not told of is an input it waits for.
+    ctx.unjudged.set(false);
+    let floor = crate::authority::check_device_floor(
+        ctx,
+        &held,
+        (claim.committer_principal, sender),
+        &rights(right_name(claim.right).as_slice()),
+        data.admitter.as_ref(),
+        at,
+    );
+    if ctx.unjudged.take() {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    floor?;
     data.consent.verify(&certificate.device_key)?;
     crate::egress::check_join_declaration(
         data.egress.as_ref(),
