@@ -121,13 +121,6 @@ impl Recipient {
             wrap,
         })
     }
-    /// The recipient key in force.
-    pub(crate) fn recipient(&self) -> Arc<Recipient> {
-        self.recipient
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
     pub(crate) fn public(&self) -> X25519Public {
         self.public
     }
@@ -275,6 +268,14 @@ impl CustodianKeys {
         store.remove(&wrap_name(index))?;
         let wrapped = Self::wrap(&seeds, index, store, rng)?;
         Ok((Recipient::new(&seeds, index)?, wrapped))
+    }
+
+    /// The recipient key in force.
+    pub(crate) fn recipient(&self) -> Arc<Recipient> {
+        self.recipient
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Put `next` in force. The store holds it, with every envelope sealed to it.
