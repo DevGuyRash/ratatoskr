@@ -117,6 +117,7 @@ impl Pair {
         .await;
         let request: RequestId = request.get().unwrap();
         let approval = JoinDecisionRequest {
+            space: None,
             request,
             approve: true,
             proposal: None,

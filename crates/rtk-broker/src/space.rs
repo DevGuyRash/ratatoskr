@@ -4061,8 +4061,10 @@ where
             let probationary = self.shared.probationary(org, principal).await?;
             let joiner = crate::limits::Subject::Principal(principal);
             checks.extend(rates.shares(joiner, org, probationary, rates.joins));
+            // No longer than a join counts: the joiner's device chose how long it is good for.
             let left = permission.statement.expires.saturating_since(now);
-            checks.push((once, crate::config::Rate::new(1, left.as_millis())));
+            let window = left.as_millis().min(rates.joins.per_ms);
+            checks.push((once, crate::config::Rate::new(1, window)));
         }
         if unsigned {
             let adder = crate::limits::Subject::Adder(caller.principal);

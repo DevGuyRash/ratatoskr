@@ -1069,24 +1069,21 @@ async fn join_approve(
 ) -> Result<Value> {
     endpoint
         .endpoint()
-        .queue_join_decision(input.request, input.approve)
+        .decide_join(input.space, input.request, input.approve)
         .await
         .map_err(domain)?;
-    // Somebody else, or another device of this person, may have decided first: the broker knows,
-    // and a decline that changes nothing must not read as one that does.
-    if !input.approve {
-        let settled = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    // Somebody else, or another device of this person, may have decided first. The broker knows,
+    // and a decision that changes nothing must not read as one that does.
+    if endpoint.sequencer().await.is_ok() {
+        let sent = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
-                let progress = endpoint.endpoint().join_progress(input.request).await?;
-                match progress.map(|progress| progress.status) {
-                    Some(rtk_sdk::JoinStatus::Pending) => {
-                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    }
-                    status => return Ok::<_, rtk_sdk::SdkError>(status),
+                match endpoint.endpoint().sent_join_decision(input.request).await {
+                    Ok(None) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+                    sent => return sent,
                 }
             }
         });
-        if let Ok(Ok(Some(rtk_sdk::JoinStatus::Failed(outcome)))) = settled.await {
+        if let Ok(Ok(Some(rtk_sdk::JoinStatus::Failed(outcome)))) = sent.await {
             return Err(Error::refused(outcome, "decided elsewhere"));
         }
     }

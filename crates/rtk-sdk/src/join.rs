@@ -78,11 +78,40 @@ pub(crate) fn forget_own(ctx: &Ctx<'_>, request: RequestId) -> Result<()> {
     ctx.tx.delete(REQUESTED_PACKAGE, request.as_bytes())
 }
 
-pub(crate) fn pending_request(ctx: &Ctx<'_>, request: RequestId) -> Result<PendingJoinRequest> {
-    let pending: PendingJoinRequest = ctx
+/// Where a request waits. Its requester chose the ID, and everybody in the space sees it, so the
+/// same one can name somebody else's request into another space.
+pub(crate) fn request_key(space: SpaceId, request: RequestId) -> Vec<u8> {
+    [space.as_bytes().as_slice(), request.as_bytes()].concat()
+}
+/// The stored request `request` names, in `space` if that is given. An ID that names several is
+/// not guessed at.
+pub(crate) fn find(
+    ctx: &Ctx<'_>,
+    space: Option<SpaceId>,
+    request: RequestId,
+) -> Result<Option<PendingJoinRequest>> {
+    if let Some(space) = space {
+        return ctx.tx.get(kind::JOIN_REQUEST, &request_key(space, request));
+    }
+    let mut named = ctx
         .tx
-        .get(kind::JOIN_REQUEST, request.as_bytes())?
-        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+        .scan::<PendingJoinRequest>(kind::JOIN_REQUEST, &[])?
+        .into_iter()
+        .map(|(_, asked)| asked)
+        .filter(|asked| asked.request == request);
+    let found = named.next();
+    if named.next().is_some() {
+        return Err(Outcome::CasConflict.into());
+    }
+    Ok(found)
+}
+
+pub(crate) fn pending_request(
+    ctx: &Ctx<'_>,
+    space: Option<SpaceId>,
+    request: RequestId,
+) -> Result<PendingJoinRequest> {
+    let pending = find(ctx, space, request)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
     let record = crate::space::load(ctx.tx, pending.space)?;
     if !record.policy.holds_at(ctx.principal()?, "admit", ctx.now)
         && !record.policy.holds_at(ctx.principal()?, "invite", ctx.now)
@@ -159,7 +188,7 @@ fn info(ctx: &Ctx<'_>, pending: PendingJoinRequest) -> Result<JoinRequestInfo> {
         note: pending.note,
         expires: pending.expires,
         approved: matches!(
-            crate::join_flow::decision(ctx, pending.request)?,
+            crate::join_flow::decision(ctx, pending.space, pending.request)?,
             Decision::Approved | Decision::Admitting
         ),
     })
@@ -271,9 +300,9 @@ impl Endpoint {
             if request.request == RequestId::from_bytes([0; 16]) {
                 return Err(SdkError::Outcome(Outcome::NotAdmitted));
             }
-            let id = request.request;
+            let (space, id) = (request.sealed.key.space, request.request);
             open_and_store_join_request(ctx, request)?;
-            let pending = pending_request(ctx, id)?;
+            let pending = pending_request(ctx, Some(space), id)?;
             info(ctx, pending)
         })
         .await
@@ -290,13 +319,17 @@ impl Endpoint {
             let mut requests = Vec::new();
             for (_key, pending) in ctx.tx.scan::<PendingJoinRequest>(kind::JOIN_REQUEST, &[])? {
                 if space.is_some_and(|space| space != pending.space)
-                    || crate::join_flow::decision(ctx, pending.request)? == Decision::Final
+                    || crate::join_flow::decision(ctx, pending.space, pending.request)?
+                        == Decision::Final
                 {
                     continue;
                 }
                 // One that lapsed, or that this principal may no longer decide, is not shown.
-                if let Ok(pending) = crate::receive::verdict(pending_request(ctx, pending.request))?
-                {
+                if let Ok(pending) = crate::receive::verdict(pending_request(
+                    ctx,
+                    Some(pending.space),
+                    pending.request,
+                ))? {
                     requests.push(info(ctx, pending)?);
                 }
             }
@@ -309,7 +342,7 @@ impl Endpoint {
     /// Read one pending request by its stable surface identity.
     pub async fn join_request_info(&self, request: RequestId) -> Result<JoinRequestInfo> {
         self.run(move |ctx| {
-            let pending = pending_request(ctx, request)?;
+            let pending = pending_request(ctx, None, request)?;
             info(ctx, pending)
         })
         .await
@@ -324,7 +357,7 @@ impl Endpoint {
             {
                 return info(ctx, own);
             }
-            let pending = pending_request(ctx, request)?;
+            let pending = pending_request(ctx, None, request)?;
             info(ctx, pending)
         })
         .await
@@ -333,14 +366,20 @@ impl Endpoint {
     /// Remove a request after the broker has durably accepted its decision. Until this point the
     /// airlock entry remains retryable across a daemon restart.
     pub async fn finish_join_request(&self, request: RequestId) -> Result<()> {
-        self.run_changed(move |ctx| ctx.tx.delete(kind::JOIN_REQUEST, request.as_bytes()))
-            .await
+        self.run_changed(move |ctx| {
+            let Some(asked) = find(ctx, None, request)? else {
+                return Ok(());
+            };
+            ctx.tx
+                .delete(kind::JOIN_REQUEST, &request_key(asked.space, request))
+        })
+        .await
     }
 
     /// Create the signed invitation that a controller sends back to the requester.
     pub async fn approve_join_request(&self, request: RequestId) -> Result<JoinHandoff> {
         self.run(move |ctx| {
-            let pending = pending_request(ctx, request)?;
+            let pending = pending_request(ctx, None, request)?;
             let invitation = crate::space::invite_requested(
                 ctx,
                 pending.space,
@@ -407,12 +446,18 @@ pub(crate) fn store_join_request(
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
     // What was decided stays as it was when it was decided.
-    if crate::join_flow::decision(ctx, request)? != Decision::None {
+    if crate::join_flow::decision(ctx, data.space, request)? != Decision::None {
         return Ok(());
+    }
+    // Nor does an ID that somebody else's request holds here name another one.
+    if find(ctx, Some(data.space), request)?
+        .is_some_and(|held| (held.requester, held.device) != (data.requester, data.device))
+    {
+        return Err(Outcome::NotAdmitted.into());
     }
     ctx.tx.put(
         kind::JOIN_REQUEST,
-        request.as_bytes(),
+        &request_key(data.space, request),
         &PendingJoinRequest {
             request,
             space: data.space,

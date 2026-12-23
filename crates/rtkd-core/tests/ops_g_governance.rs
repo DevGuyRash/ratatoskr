@@ -954,6 +954,7 @@ async fn an_approval_is_taken_back_through_the_local_api() {
     for (approve, listed) in [(true, Some(true)), (false, None)] {
         reported(
             a.call::<ops::JoinApprove>(&JoinDecisionRequest {
+                space: None,
                 request,
                 approve,
                 proposal: None,
@@ -990,6 +991,7 @@ async fn a_request_into_a_host_confidential_space_is_not_approved_without_a_comp
     };
     until(&waiting).await;
     let decide = |approve| JoinDecisionRequest {
+        space: None,
         request,
         approve,
         proposal: None,
@@ -1038,6 +1040,7 @@ async fn a_rejected_join_offer_notifies_the_requester() {
     c.close().await;
     reported(
         a.call::<ops::JoinApprove>(&JoinDecisionRequest {
+            space: None,
             request,
             approve: true,
             proposal: None,
@@ -1194,6 +1197,7 @@ async fn join_and_decline_are_sealed_guarded_and_resume_after_restart() {
     }
     reported(
         b.call::<ops::JoinApprove>(&JoinDecisionRequest {
+            space: None,
             request: first.request,
             approve: false,
             proposal: None,
@@ -1203,6 +1207,7 @@ async fn join_and_decline_are_sealed_guarded_and_resume_after_restart() {
     );
     reported(
         a.call::<ops::JoinApprove>(&JoinDecisionRequest {
+            space: None,
             request: first.request,
             approve: false,
             proposal: None,
@@ -1243,6 +1248,7 @@ async fn join_and_decline_are_sealed_guarded_and_resume_after_restart() {
     );
     reported(
         a.call::<ops::JoinApprove>(&JoinDecisionRequest {
+            space: None,
             request: first.request,
             approve: true,
             proposal: None,
@@ -1263,6 +1269,7 @@ async fn join_and_decline_are_sealed_guarded_and_resume_after_restart() {
     .await;
     reported(
         a.call::<ops::JoinApprove>(&JoinDecisionRequest {
+            space: None,
             request: second.request,
             approve: true,
             proposal: None,
@@ -1325,6 +1332,7 @@ async fn join_and_decline_are_sealed_guarded_and_resume_after_restart() {
     // requires the broker to go backwards to AwaitApproval.
     let _ = a
         .call::<ops::JoinApprove>(&JoinDecisionRequest {
+            space: None,
             request: second.request,
             approve: true,
             proposal: None,
@@ -2131,6 +2139,7 @@ async fn a_role_lets_a_member_admit_whom_it_approves_and_remove_whom_it_administ
         .await;
         reported(
             b.call::<ops::JoinApprove>(&JoinDecisionRequest {
+                space: None,
                 request,
                 approve: true,
                 proposal: None,
@@ -2155,6 +2164,16 @@ async fn a_role_lets_a_member_admit_whom_it_approves_and_remove_whom_it_administ
     };
     admitted().await;
     until(async || member(0).await).await;
+    let page = PageRequest {
+        space: Some(f.space),
+        cursor: None,
+        limit: 10,
+    };
+    let waiting = async |by: &api::Api| {
+        let page = api::completed(by.call::<ops::JoinList>(&page).await);
+        page.items.iter().map(|item| item.request).next()
+    };
+    until(async || waiting(&a).await.is_none()).await;
 
     // `admit` pulls in nobody that did not ask, and removes nobody.
     let target = MemberRequest {
@@ -2196,6 +2215,36 @@ async fn a_role_lets_a_member_admit_whom_it_approves_and_remove_whom_it_administ
         threads.iter().any(|(thread, _)| *thread == heard)
     })
     .await;
+
+    // A decision that comes after somebody else's says so, and the first one stands.
+    api::completed(b.call::<ops::SpaceRemove>(&target).await);
+    until(async || !member(0).await && !member(1).await).await;
+    until(async || {
+        let info = f.members[2].endpoint().space_info(f.space).await.unwrap();
+        info.state == rtk_sdk::SpaceState::Removed
+    })
+    .await;
+    let join = JoinRequest {
+        space: f.space,
+        note: "once more".into(),
+        introduction: None,
+    };
+    let request = api::completed(c.call::<ops::Join>(&join).await).request;
+    until(async || waiting(&a).await == Some(request) && waiting(&b).await == Some(request)).await;
+    let decline = JoinDecisionRequest {
+        space: None,
+        request,
+        approve: false,
+        proposal: None,
+    };
+    reported(
+        b.call::<ops::JoinApprove>(&decline).await,
+        Outcome::DurablyQueued,
+    );
+    reported(
+        a.call::<ops::JoinApprove>(&decline).await,
+        Outcome::CasConflict,
+    );
     a.close().await;
     b.close().await;
     c.close().await;

@@ -7967,7 +7967,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.join.approve/3"
+    "schema": "cli.json.join.approve/4"
   },
   "key.bind": {
     "operation": "key.bind",
