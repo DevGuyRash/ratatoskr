@@ -156,7 +156,7 @@ impl IdentityCard {
             return Err(Outcome::NotAdmitted.into());
         }
         let facts = match &held {
-            Some(held) => self.facts.joined(held, ctx.now),
+            Some(held) => self.facts.joined(held),
             None => self.facts,
         };
         match record(facts) {

@@ -38,7 +38,9 @@ pub async fn gate<P: RestoreStore + JournalApplier, J: JournalStore>(primary: &P
     let closed = decide_restore(
         &health,
         &health,
-        Qualification::LocalOnly,
+        Qualification::Independent {
+            kind: rtk_store::IndependentKind::PostgresSynchronous,
+        },
         Qualification::LocalOnly,
         vec![],
     );

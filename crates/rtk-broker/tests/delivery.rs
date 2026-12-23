@@ -2881,7 +2881,7 @@ async fn recovery_with_an_overdue_retention_deadline_does_not_advance_authority(
             ..Start::default()
         })
         .await;
-    assert_eq!(broker.mode, rtk_broker::ServingMode::EvidenceGap);
+    assert_eq!(broker.mode, rtk_broker::ServingMode::FailClosed);
     // No member connects to the recovered broker (PRD §19). HTTPS only supplies I/O barriers.
     let https = Https::new(broker.addr, &env.ca);
     rtk_testkit::with_paused_time(async {

@@ -119,6 +119,9 @@ impl Validation<'_> {
         key: &[u8],
     ) -> Result<DeviceCertificate, Error> {
         let cert = self.recorded_credential(credential, key)?;
+        if cert.issued_at > self.now.saturating_add(DurationMs::from_secs(60)) {
+            return Err(Error::Credential);
+        }
         (self.verify_certificate)(&cert)?;
         Ok(cert)
     }

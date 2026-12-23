@@ -20,9 +20,9 @@ on_both! {
     a_crash_between_append_and_apply_is_repaired_before_serving => crash_after_append;
     a_broken_authority_chain_starts_fail_closed_with_cursor_reads_only => broken_authority_chain;
     an_incomplete_evidence_journal_fails_closed_and_marks_evidence_gaps => evidence_gap;
-    a_restore_over_local_journals_keeps_e2_e3_and_authority_closed => local_restore;
+    a_restore_over_local_journals_only_lets_members_read => local_restore;
+    an_open_restore_stays_open_over_an_ordinary_restart => restore_stays_open;
     an_authority_expels_a_member_and_nobody_else_can => expelled;
-    a_server_restored_over_local_journals_only_lets_members_read => standalone_restore;
     an_unavailable_journal_refuses_e2_e3_and_refuses_a_start => journal_unavailable;
     a_journal_behind_its_witnessed_head_starts_fail_closed => behind_witness;
     a_lost_key_transparency_log_comes_back_from_its_journal => kt_log_lost;
@@ -561,65 +561,17 @@ async fn expelled(env: Env) {
     broker.stop().await;
 }
 
-/// A server of its own cannot prove what a backup lacks either, and serves others (§19 step 3): a
-/// member removed after the backup would be back, so nothing is written there any more.
-async fn standalone_restore(env: Env) {
-    let broker = env.start(Start::default()).await;
-    let alice_id = env.org.identity();
-    let bob_id = env.org.identity();
-    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
-    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
-    let (space, added) = space_with(&mut alice, &mut [&mut bob]).await;
-    alice.close().await;
-    bob.close().await;
-    broker.stop().await;
-
-    let broker = env
-        .start(Start {
-            restored: true,
-            standalone: true,
-            ..Start::default()
-        })
-        .await;
-    assert_eq!(broker.mode, ServingMode::FailClosed);
-    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
-    let reply = alice
-        .call(&message(&alice_id, space, 1, &Spec::text(), b"no"))
-        .await;
-    assert_eq!(
-        refused(&reply),
-        Outcome::OutcomeUnknown {
-            reason: Some(UnknownReason::EvidenceGap)
-        }
-    );
-    let read = alice
-        .call(&CursorRead {
-            space,
-            after: Seq(added),
-            max: 16,
-        })
-        .await;
-    assert!(
-        Item::from_frame(&read).is_some() || read.open::<CursorEnd>().is_ok(),
-        "cursor reads are served"
-    );
-    alice.close().await;
-    broker.stop().await;
-}
-
-/// A restore from a backup over journals that live in no independent store (§5.1: an embedded
-/// broker without one) cannot prove the journals complete, so E2/E3 work and authority changes
-/// stay closed while messages flow: the restored broker serves in `evidence-gap` mode, every
-/// open E2/E3 request is marked `outcome-unknown: evidence-gap` (and its attempt gets that
-/// outcome, so nothing re-executes it), a new attempt and every authority event (a space
-/// creation, a revocation) are refused `outcome-unknown: evidence-gap`, and members keep sending.
+/// A restore from a backup over journals that live in no independent store cannot show that the
+/// authority journal is complete (§19 step 3): a member removed after the backup would be back. So
+/// members read and nothing else is accepted, neither a message nor an authority event nor an
+/// attempt, and every open E2/E3 request is marked `outcome-unknown: evidence-gap`.
 async fn local_restore(env: Env) {
     let broker = env.start(Start::default()).await;
     let alice_id = env.org.identity();
     let bob_id = env.org.identity();
     let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
     let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
-    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let (space, added) = space_with(&mut alice, &mut [&mut bob]).await;
     let open = request_and_claim(&mut bob, space, EffectClass::E3).await;
     let e1 = request_and_claim(&mut bob, space, EffectClass::E1).await;
     alice.close().await;
@@ -632,7 +584,7 @@ async fn local_restore(env: Env) {
             ..Start::default()
         })
         .await;
-    assert_eq!(broker.mode, ServingMode::EvidenceGap);
+    assert_eq!(broker.mode, ServingMode::FailClosed);
     let marked: Vec<_> = broker
         .report
         .evidence_gaps
@@ -657,23 +609,6 @@ async fn local_restore(env: Env) {
             reason: Some(UnknownReason::EvidenceGap)
         },
         "never re-executed"
-    );
-    let fresh = request_and_claim(&mut bob, space, EffectClass::E3).await;
-    let reply = bob
-        .call(&attempt(
-            &bob_id,
-            space,
-            fresh,
-            Generation(1),
-            EffectClass::E3,
-        ))
-        .await;
-    assert_eq!(
-        refused(&reply),
-        Outcome::OutcomeUnknown {
-            reason: Some(UnknownReason::EvidenceGap)
-        },
-        "no new E2/E3"
     );
     let reply = alice
         .call(&SpaceCreate {
@@ -701,16 +636,44 @@ async fn local_restore(env: Env) {
             reason: Some(UnknownReason::EvidenceGap)
         }
     );
-    resume(&mut bob, space, 0).await;
-    let sent = send_text(&mut alice, space, 1, b"messages flow").await;
-    let got = items_through(&mut bob, sent.annotation.statement.seq.0, WAIT).await;
+    let reply = alice
+        .call(&message(&alice_id, space, 1, &Spec::text(), b"no"))
+        .await;
     assert_eq!(
-        got.last().and_then(Item::body),
-        Some(b"messages flow".to_vec())
+        refused(&reply),
+        Outcome::OutcomeUnknown {
+            reason: Some(UnknownReason::EvidenceGap)
+        },
+        "no message"
+    );
+    let read = bob
+        .call(&CursorRead {
+            space,
+            after: Seq(added),
+            max: 16,
+        })
+        .await;
+    assert!(
+        Item::from_frame(&read).is_some() || read.open::<CursorEnd>().is_ok(),
+        "cursor reads are served"
     );
     alice.close().await;
     bob.close().await;
     broker.stop().await;
+}
+
+/// Starting the broker again proves nothing that the restore did not, so a restart without the
+/// flag does not open what the restore left closed.
+async fn restore_stays_open(env: Env) {
+    let config = write_config(&env, &env.path("broker"), "");
+    let process = Process::spawn(&config, None, false).await;
+    assert_eq!(process.mode, "Serving");
+    process.stop().await;
+    for restored in [true, false, false] {
+        let process = Process::spawn(&config, None, restored).await;
+        assert_eq!(process.mode, "FailClosed", "started with {restored}");
+        process.stop().await;
+    }
 }
 
 /// The KT log is no more than a projection of its journaled publications (§19): an older copy of

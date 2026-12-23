@@ -205,6 +205,9 @@ impl Group {
         let cs = v.profiles.require(policy.profile)?;
         policy.check(v.supported)?;
         policy.membership.check(cert)?;
+        if cert.issued_at > v.now.saturating_add(DurationMs::from_secs(60)) {
+            return Err(Error::Credential);
+        }
         (v.verify_certificate)(cert)?;
         let handle = Self { space };
         if MlsGroup::load(p.storage(), &handle.id())?.is_some()

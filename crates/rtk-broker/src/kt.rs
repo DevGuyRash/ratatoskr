@@ -128,6 +128,19 @@ pub struct KtLog {
     restored: bool,
 }
 
+/// The handles an entry binds to its principal, retired ones too.
+fn handles(entry: &KtEntry) -> impl Iterator<Item = &rtk_kt::HandleBinding> {
+    entry
+        .attributes
+        .iter()
+        .filter_map(|attribute| match attribute {
+            rtk_kt::KtAttribute::Handle(binding) if binding.principal == entry.principal => {
+                Some(binding)
+            }
+            _ => None,
+        })
+}
+
 impl KtLog {
     /// Open (or create) the log `origin` stored at `path`.
     pub fn open(path: &Path, origin: &str, vrf: VrfKey, restored: bool) -> BrokerResult<Self> {
@@ -168,6 +181,24 @@ impl KtLog {
     /// An exact-match lookup.
     pub fn lookup(&self, identifier: LookupIdentifier) -> BrokerResult<LookupResult> {
         self.with(|log| Ok(log.lookup(identifier)?))
+    }
+
+    /// The handles of `entry` that the log does not hold under their own names as it says
+    /// (§13.9). One that ever was another principal's is refused: nobody gets it again.
+    fn unlisted_names(&self, entry: &KtEntry) -> BrokerResult<Vec<LookupIdentifier>> {
+        let mut unlisted = Vec::new();
+        for binding in handles(entry) {
+            let identifier = LookupIdentifier::Handle(binding.handle.clone());
+            match self.lookup(identifier.clone())? {
+                LookupResult::Found(found) if found.entry.principal != entry.principal => {
+                    return Err(BrokerError::refused(Outcome::HandleUnavailable));
+                }
+                LookupResult::Found(found) if handles(&found.entry).any(|held| held == binding) => {
+                }
+                _ => unlisted.push(identifier),
+            }
+        }
+        Ok(unlisted)
     }
 
     /// The principal's current entry, if there is one. A log that may lack a later entry answers
@@ -304,19 +335,31 @@ where
                 })
                 .await?;
             }
-            let head = owner.kt.head();
-            let update = LogUpdate {
-                identifier,
-                entry,
-                recorded_at: at,
+            // Each record is sealed for the place it takes, so it is made when its turn comes.
+            let add = async |identifier, entry| {
+                let head = owner.kt.head();
+                let update = LogUpdate {
+                    identifier,
+                    entry,
+                    recorded_at: at,
+                };
+                let record = KtRecord::seal(&owner.keys, scope, head.size + 1, head.root, update)?;
+                let published = commit(&owner, scope, record).await;
+                if published.is_err() {
+                    // Whatever the journal holds now is visible to the next attempt.
+                    let _ = catch_up(&owner, scope).await;
+                }
+                published
             };
-            let record = KtRecord::seal(&owner.keys, scope, head.size + 1, head.root, update)?;
-            let published = commit(&owner, scope, record).await;
-            if published.is_err() {
-                // Whatever the journal holds now is visible to the next attempt.
-                let _ = catch_up(&owner, scope).await;
+            if matches!(identifier, LookupIdentifier::Principal(_)) {
+                let (kt, named) = (owner.kt.clone(), entry.clone());
+                // The names go first: whoever repeats a publication that stopped in between
+                // still replaces the same entry.
+                for name in run_compute(&owner, move || kt.unlisted_names(&named)).await? {
+                    add(name, entry.clone()).await?;
+                }
             }
-            published
+            add(identifier, entry).await
         })
         .await
         .map_err(|_| BrokerError::Failed("KT publication"))?

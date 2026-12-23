@@ -160,17 +160,21 @@ async fn invited(world: &World) -> (Seat, Seat, SpaceId) {
     // A person: an agent accepts no inviter of another org, whatever its manifest allows.
     let bob = sdk::Member::enroll(&world.b_pki, 9102, rtk_proto::PrincipalKind::Human).await;
     let identity = bob.endpoint.identity().await.unwrap();
-    world.bobs().running.kt_append(
-        rtk_kt::LookupIdentifier::Principal(bob.principal),
-        rtk_kt::KtEntry {
-            principal: bob.principal,
-            devices: vec![identity.certificate.statement.clone()],
-            custodian_keys: vec![],
-            credentials: vec![identity.credential.statement.clone()],
-            controller_set: identity.credential.statement.controller_set.clone(),
-            attributes: vec![],
-        },
-    );
+    world
+        .bobs()
+        .running
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(bob.principal),
+            rtk_kt::KtEntry {
+                principal: bob.principal,
+                devices: vec![identity.certificate.statement.clone()],
+                custodian_keys: vec![],
+                credentials: vec![identity.credential.statement.clone()],
+                controller_set: identity.credential.statement.controller_set.clone(),
+                attributes: vec![],
+            },
+        )
+        .await;
     sdk::introduce(&alice, &bob).await;
     let alice_client = client(&world.env, &world.a_pki, &alice, world.a.addr);
     let bob_client = client(&world.env, &world.b_pki, &bob, world.bobs().addr);

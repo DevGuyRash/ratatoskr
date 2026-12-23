@@ -785,10 +785,7 @@ impl Sessions {
 }
 
 /// How long a session lasts that a device opened with a lapsed credential its identity authority
-/// has renewed in the log: enough to read the renewal from the principal's journal. Only its length
-/// is limited: it may do what any session of the device may, and may be opened again. The authority
-/// has certified the principal beyond this time, and the device is listed and not revoked, so it
-/// gains nothing it would not have with the renewal in hand.
+/// has renewed in the log: enough to read the renewal from the principal's journal.
 const RENEWAL_SESSION: DurationMs = DurationMs::from_mins(10);
 
 /// How long a session rests on `verified`, what [`verify_credential`] made of `presented`. Where the
@@ -830,11 +827,7 @@ where
             .entry(held.principal_id)
             .into_iter()
             .flat_map(|entry| entry.credentials)
-            .find(|listed| {
-                listed == held
-                    || rtk_identity::renews(held, listed)
-                    || rtk_identity::replaces(held, listed, now)
-            });
+            .find(|listed| listed == held || rtk_identity::renews(held, listed));
         let (root, authorities) = trust.known(listed.is_some())?;
         for authority in authorities {
             if let Ok(verified) =
@@ -3160,8 +3153,7 @@ where
     let now = shared.now();
     let certificate = relayed.certificate.statement.clone();
     let credential = verify_credential(shared, &relayed.credential, now).await?;
-    // What another broker relays is taken with the present credential only: its sender's own session
-    // is where a renewal is read.
+    // A lapsed credential opens a session to read its renewal and sends nothing.
     if credential.principal_id != certificate.principal
         || credential != relayed.credential.statement
         || credential.expiry <= now

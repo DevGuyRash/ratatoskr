@@ -10,9 +10,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Marks a directory that was put back from a copy: the broker has to prove its journals complete
-/// before it serves (§19).
-const RESTORED: &str = "restored";
 /// In a final backup: nobody restored it yet.
 const FINAL: &str = "final";
 /// Marks a server that moved away, whose directory must not run again.
@@ -51,19 +48,6 @@ impl Layout {
             ));
         }
         Ok(())
-    }
-
-    /// Whether the broker state in `directory` was put back from a copy and did not serve since.
-    pub fn restored(directory: &Path) -> Result<bool> {
-        Ok(directory.join(RESTORED).try_exists()?)
-    }
-
-    /// The restored broker proved its journals complete.
-    pub fn accept_restore(directory: &Path) -> Result<()> {
-        match std::fs::remove_file(directory.join(RESTORED)) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
-            _ => Ok(()),
-        }
     }
 
     pub fn read_connection(&self) -> Result<Connection> {
@@ -555,7 +539,7 @@ pub fn restore(backup: &Path, layout: &Layout, witnessed: Option<&Path>) -> Resu
         std::fs::remove_file(partial.join(FINAL))?;
     }
     // Until the backup is known to be used up, the new directory is a copy like any other.
-    let marker = partial.join("broker").join(RESTORED);
+    let marker = partial.join("broker").join(rtk_broker::RESTORE_MARKER);
     std::fs::write(&marker, b"")?;
     let witnessing = partial.join("broker/witnessing.rce");
     if witnessing.try_exists()? {
