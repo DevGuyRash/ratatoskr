@@ -1760,7 +1760,8 @@ async fn readmission(env: Env) {
     let both = [owner_id, stranger_id];
     let smuggled = commit(bob_id, space, 1, Generation(1), &both, &[owner_id.device]);
     assert_eq!(refused(&bob.call(&smuggled).await), Outcome::PolicyDenied);
-    open_or_refusal::<SendAccepted>(&bob.call(&swap(bob_id, owner_id, 1, 1)).await).unwrap();
+    let swapped = bob.call(&swap(bob_id, owner_id, 1, 1)).await;
+    let swapped: SendAccepted = open_or_refusal(&swapped).unwrap();
     let again = bob.call(&swap(bob_id, owner_id, 2, 1)).await;
     assert_eq!(
         refused(&again),
@@ -1780,6 +1781,26 @@ async fn readmission(env: Env) {
     let change = rtk_broker::wire::PolicyChange { space, policy };
     open_or_refusal::<AuthorityAck>(&owner.call(&change).await).unwrap();
     assert_eq!(named(&mut owner).await.unwrap(), [holder_id.principal]);
+    // One commit ended its old stay and began the new one. Asked from right before it, the space
+    // is the new stay: that commit, everything since, and where the record ends now.
+    let at = swapped.annotation.statement.seq;
+    let read = owner.frame(&rtk_proto::CursorRead {
+        space,
+        after: Seq(at.0 - 1),
+        max: 64,
+    });
+    let corr = read.corr;
+    owner.send_frames(vec![read]).await;
+    let first = owner.response(corr).await.expect("an answer");
+    let welcome: rtk_broker::wire::WelcomeDeliver = open_or_refusal(&first).unwrap();
+    assert_eq!(welcome.annotation.statement.seq, at);
+    let end = loop {
+        let frame = owner.response(corr).await.expect("the read completes");
+        if let Ok(end) = frame.open::<rtk_proto::CursorEnd>() {
+            break end;
+        }
+    };
+    assert!(end.through > at, "not the end of the old stay");
     open_or_refusal::<Accepted>(&owner.call(&ask(space)).await).unwrap();
     let denied = bob.call(&swap(bob_id, owner_id, 2, 2)).await;
     assert_eq!(refused(&denied), Outcome::PolicyDenied);

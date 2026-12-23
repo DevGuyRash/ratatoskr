@@ -1155,6 +1155,9 @@ struct Inflight {
     /// Whether the session sent its first resume.
     resumed: bool,
     explicit_cursor_reads: bool,
+    /// The positions of each space still catching up that this device had passed and whose item
+    /// came again. One that differs from what stood there stops the space.
+    again: BTreeMap<SpaceId, BTreeSet<Seq>>,
     /// Where the last read of each space still catching up began.
     read_after: BTreeMap<SpaceId, Seq>,
     read_next: BTreeMap<SpaceId, Seq>,
@@ -1186,6 +1189,17 @@ impl Inflight {
             {
                 self.read_next.entry(*space).or_insert(*after);
             }
+        }
+    }
+
+    /// The item at a position of a space came and was taken in.
+    fn came(&mut self, (space, seq): (SpaceId, Seq)) {
+        if self
+            .catching_up
+            .get(&space)
+            .is_some_and(|held| seq <= *held)
+        {
+            self.again.entry(space).or_default().insert(seq);
         }
     }
 
@@ -1428,12 +1442,13 @@ async fn run_session<T: FrameTransport>(
 /// The position after which a session reads a space again. The last item this device holds comes
 /// once more, and is compared: a broker whose record was lost and has grown past this cursor since
 /// is as long as before, and another one. Where the record was `lost` from some position on,
-/// everything since is compared, but nothing from before this stay in the space began: a device that
-/// was readmitted can't read what lies before that, and an answer about its earlier stay ends there.
+/// everything since is compared, but nothing from before the commit this stay in the space began
+/// with: a device that was readmitted can't read what lies before that, and an answer about its
+/// earlier stay ends there.
 fn read_from(cursor: Seq, joined_at: Seq, lost: Option<u64>) -> Seq {
     let last = cursor.0.saturating_sub(1);
     let from = lost.map_or(last, |end| last.min(end));
-    Seq(from.max(joined_at.0).min(cursor.0))
+    Seq(from.max(joined_at.0.saturating_sub(1)))
 }
 
 /// Resume every operational space this session has not resumed yet.
@@ -1728,8 +1743,31 @@ async fn handle_frame(
             notice.annotation.statement.seq,
         );
         match endpoint.apply_initial_broker_notice(notice).await {
-            Ok(()) => attempts.applied(at),
+            Ok(()) => {
+                attempts.applied(at);
+                inflight.came(at);
+            }
             Err(error) => return attempts.failed(at, error),
+        }
+    } else if frame.is::<rtk_broker::wire::WelcomeDeliver>() {
+        // The commit this device joined with. What it needs to join comes to it another way; here
+        // it only says that the position still holds that commit.
+        let welcome: rtk_broker::wire::WelcomeDeliver = frame.open()?;
+        let at = (
+            welcome.annotation.statement.space,
+            welcome.annotation.statement.seq,
+        );
+        if inflight.catching_up.contains_key(&at.0) {
+            match endpoint
+                .run_changed(move |ctx| receive::again(ctx, &welcome.annotation))
+                .await
+            {
+                Ok(()) => inflight.came(at),
+                Err(error) if !receive::item_error(&error) => return attempts.failed(at, error),
+                Err(error) => {
+                    tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), "Welcome not compared");
+                }
+            }
         }
     } else if frame.is::<Deliver>() {
         let deliver: Deliver = frame.open()?;
@@ -1739,7 +1777,10 @@ async fn handle_frame(
         );
         // Receipts and denials were queued with the item; the session sends them.
         match endpoint.process_delivery(deliver).await {
-            Ok(_) => attempts.applied(at),
+            Ok(_) => {
+                attempts.applied(at);
+                inflight.came(at);
+            }
             Err(SdkError::Outcome(Outcome::NotFound)) => {}
             // The endpoint's own storage or runtime failed and its transaction rolled back: the
             // item was not applied, and this session never sends it again, so every later item
@@ -1815,6 +1856,7 @@ async fn handle_frame(
             // from before.
             let held = inflight.catching_up.remove(&space);
             inflight.read_after.remove(&space);
+            inflight.again.remove(&space);
             if let Some(held) = held {
                 report_regression(endpoint, status, space, held, Seq(0)).await?;
             }
@@ -1836,14 +1878,18 @@ async fn handle_frame(
         let Some(held) = inflight.catching_up.get(&space).copied() else {
             return Ok(None);
         };
+        let lost = endpoint
+            .run(move |ctx| crate::contradiction::lost_from(ctx.tx, space))
+            .await?;
         // A page boundary is not where the space stands. An explicit reader reads until the broker
         // answers the same cursor before it releases the offline outbox. Any reader reads up to
-        // what it holds before it judges the broker's record.
+        // what it holds before it judges the broker's record, and after a loss to the end: a lost
+        // message may have burned since, and the notice of that comes last.
         if inflight
             .read_after
             .get(&space)
             .is_some_and(|after| end.through > *after)
-            && (inflight.explicit_cursor_reads || end.through < held)
+            && (inflight.explicit_cursor_reads || end.through < held || lost.is_some())
         {
             inflight.read_after.insert(space, end.through);
             inflight.read_next.insert(space, end.through);
@@ -1852,23 +1898,23 @@ async fn handle_frame(
         inflight.read_after.remove(&space);
         inflight.catching_up.remove(&space);
         endpoint.read_to_end().insert(space);
+        let again = inflight.again.remove(&space).unwrap_or_default();
         if end.through < held {
             report_regression(endpoint, status, space, held, end.through).await?;
-        } else if endpoint
-            .run(move |ctx| crate::contradiction::lost(ctx.tx, space))
-            .await?
-        {
-            // Everything up to what this device holds came again, and none of it differs, or the
-            // space is contradicted by now.
-            let holds = endpoint
+        } else if let Some(broker) = lost {
+            let (recovered, holds) = endpoint
                 .run_changed(move |ctx| {
-                    crate::contradiction::caught_up(ctx, Some(space))?;
-                    crate::contradiction::held(ctx.tx)
+                    let recovered = crate::contradiction::recovered(ctx, space, &again)?;
+                    Ok((recovered, crate::contradiction::held(ctx.tx)?))
                 })
                 .await?;
             endpoint.set_regressed(holds);
-            // A new session reads what came after, and sends what was held.
-            return Ok(Some(SessionEnd::Lost(None)));
+            if recovered {
+                // A new session reads what came after, and sends what was held.
+                return Ok(Some(SessionEnd::Lost(None)));
+            }
+            // As long as before, and not whole: the loss stands as it was found.
+            report_regression(endpoint, status, space, held, Seq(broker)).await?;
         }
     } else if frame.is::<Receipts>() {
         let receipts: Receipts = frame.open()?;

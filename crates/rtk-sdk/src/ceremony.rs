@@ -24,6 +24,7 @@ use rtk_types::{
     SpaceId, Timestamp,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 use crate::endpoint::{Ctx, Endpoint};
 use crate::error::{Result, SdkError};
@@ -286,6 +287,8 @@ pub struct ContradictionDecision {
     pub evidence: String,
     /// Its digest: evidence found later is another decision.
     pub digest: [u8; 32],
+    /// Where the evidence names nobody, whose statement or act this device disagreed with.
+    pub disputed: BTreeSet<PrincipalId>,
 }
 
 /// Acknowledging an `outcome-unknown: evidence-gap` decision.
@@ -348,6 +351,15 @@ fn hex(bytes: &[u8]) -> String {
 fn render_key(key: &rtk_proto::KeyMaterial) -> String {
     key.id()
         .map_or_else(|_| "unreadable".to_owned(), |id| hex(id.as_bytes()))
+}
+
+/// Whom this device's own evidence does not convict, and whom it disagreed with all the same (§7.7).
+fn render_disputed(members: &BTreeSet<PrincipalId>) -> String {
+    let mut text = String::new();
+    for member in members {
+        text.push_str(&format!("This device disagreed with a statement or a change of principal {member}. That proves nothing against them: the broker, another member or this device can be what is wrong.\n"));
+    }
+    text
 }
 
 fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<String> {
@@ -553,6 +565,7 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                 (None, false) => format!("The evidence this device holds ({}, {}) does not show who conflicted. Whether to go on with these members is your decision.\n", recovery.kind, hex(&recovery.evidence)),
                 (None, true) => "This device's own copy of the space was not stopped. Whether to go on with these members is your decision.\n".into(),
             });
+            text.push_str(&render_disputed(&recovery.disputed));
             if let Some(named) = recovery
                 .named
                 .filter(|named| plan.survivors.contains(named))
@@ -592,12 +605,15 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
         }
         TypedDecision::AcknowledgeContradiction(contradiction) => {
             text.push_str(&format!(
-                "Space {} is contradicted: {} (evidence {}).\nSending and agent automation there stay stopped. \
-                 Acknowledge the contradiction?\n",
+                "Space {} is contradicted: {} (evidence {}).\n",
                 contradiction.space,
                 contradiction.evidence,
                 hex(&contradiction.digest)
             ));
+            text.push_str(&render_disputed(&contradiction.disputed));
+            text.push_str(
+                "Sending and agent automation there stay stopped. Acknowledge the contradiction?\n",
+            );
         }
         TypedDecision::AcknowledgeRegression(lost) => {
             let since = "The broker was restored from an older state, or withholds part of its record. Since this was found, this device started no work with outside effects through it";

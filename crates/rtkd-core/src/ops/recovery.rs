@@ -143,7 +143,7 @@ fn respond(response: Option<rtk_sdk::ForkResponse>) -> (ForkFault, &'static str)
         ),
         None => (
             ForkFault::Unattributed,
-            "PRD §7.7: the evidence does not show who conflicted, so who goes on is your decision. Compare over another channel what the other members see. Then one of you runs `rtk space recover` with the step `propose` and names in `members` everybody who goes on.",
+            "PRD §7.7: the evidence does not show who conflicted, so who goes on is your decision. `disputed_with` lists whose statement or change this device disagreed with; that proves nothing against them. Compare over another channel what the other members see. Then one of you runs `rtk space recover` with the step `propose` and names in `members` everybody who goes on.",
         ),
     }
 }

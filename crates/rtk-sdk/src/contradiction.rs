@@ -1,14 +1,16 @@
 //! What stops this device's work in a space, whose evidence says so, and what a human
 //! acknowledges about it (§4.6, §7.7, §19, §20.1).
 //!
-//! * **Whose evidence conflicts.** [`fork`] names the party only where a signature of its own
-//!   shows it: two items the broker signed for one position, two checkpoints one device signed
-//!   that cannot both be true, or a commit that does what only an administrator may, by a member
-//!   that was none. A commit refused for anything a device was sent or knows locally names nobody:
-//!   the broker can damage or withhold that. Two
-//!   honest members can hold different views when a third misled one of them, a missing message
-//!   can be the broker's doing or its sender's, and a device that missed a control may be the one
-//!   that is behind. Those stop the space as well, and name nobody.
+//! * **Whose evidence conflicts.** [`fork`] names a party only on evidence that convicts it without
+//!   anybody else's word: two items the broker signed for one position, two checkpoints one device
+//!   signed that cannot both be true, or a commit that breaks the membership lock every member's
+//!   MLS state carries. That a committer had no right to its commit is no such evidence. A right is
+//!   known from controls the broker delivers and dates, so it, or a member who helps it, could
+//!   make everybody miss the grant an honest administrator acts on. Such a commit is refused and
+//!   stops the space, and its committer is shown as disputed ([`concerns`]), which proves
+//!   nothing. Two honest members can hold different views when a third misled one of them, a
+//!   missing message can be the broker's doing or its sender's, and a device that missed a control
+//!   may be the one that is behind. Those stop the space as well, and name nobody.
 //! * **What the response is.** For a member, a new space without it ([`crate::reinitialize`]);
 //!   for the broker, a new sequencer (§18.4). Where the evidence names nobody, a new space with
 //!   whom the person decides: one liar can stop a space in ways that never prove who lied, and
@@ -33,8 +35,6 @@ use std::collections::BTreeSet;
 
 /// A member's commit this device rejected, by space: the first one.
 const REJECTED: &str = "rejected-commit";
-/// Who administered a space at some time since its epoch began, by space.
-const ADMINISTERED: &str = "epoch-administrators";
 /// The last position before a space stopped and what this device held there, by space.
 const FORK_POINT: &str = "fork-point";
 /// Whose statement or act this device disagreed with when a space stopped, by space.
@@ -71,24 +71,14 @@ struct ForkPoint {
     named: bool,
 }
 
-/// What a rejected commit breaks that the commit and the sequenced state alone decide.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Breaks {
-    /// It does what only an administrator may ([`space::oversteps`]).
-    Authority,
-    /// The group's own membership lock, which every member's MLS state carries.
-    Lock,
-    /// Nothing that would show whose doing it is.
-    Nothing,
-}
-/// A commit of `space` was rejected. Its committer is named only for what it `breaks`, and only
-/// when this device misses nothing of the state that rests on. Anything else can be the broker's
-/// doing: it can damage or withhold what a member needs to judge an honest commit.
+/// A commit of `space` was rejected. Its committer is disputed. It is named only when the commit
+/// `breaks_lock`: the group's own state decides that, and the commit is signed. Anything else can be
+/// the broker's doing, which can withhold, damage or misdate what an honest commit rests on.
 pub(crate) fn reject_commit(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     (annotation, header): (&SignedAnnotation, &SignedHeader),
-    breaks: Breaks,
+    breaks_lock: bool,
 ) -> Result<()> {
     let roster = space::roster(ctx, space)?;
     let committer = roster
@@ -97,16 +87,10 @@ pub(crate) fn reject_commit(
     if let Some(member) = &committer {
         concerns(ctx, space, member.principal)?;
     }
-    // One that missed a control may be judging without what the commit rests on.
-    if crate::newcomer::misses_any(ctx.tx, space)? {
-        return space::contradict_with(ctx, space, "missing-control");
-    }
-    if breaks != Breaks::Nothing
-        && crate::newcomer::confirmation(ctx, space)? == crate::StateConfirmation::Confirmed
+    if breaks_lock
         && !ctx.tx.exists(REJECTED, space.as_bytes())?
         && let Some(member) = committer
         && header.verify(&member.device_key).is_ok()
-        && (breaks == Breaks::Lock || never_administered(ctx.tx, space, member.principal)?)
     {
         ctx.tx.put(
             REJECTED,
@@ -119,34 +103,11 @@ pub(crate) fn reject_commit(
         )?;
         mark(ctx, space, true)?;
     }
+    // One that missed a control may be judging without what the commit rests on.
+    if crate::newcomer::misses_any(ctx.tx, space)? {
+        return space::contradict_with(ctx, space, "missing-control");
+    }
     space::contradict_with(ctx, space, "invalid-commit")
-}
-/// Whom the policy of `space` gives `space:admin` at any time, added to whom it did since the epoch
-/// began, or alone when an epoch `begins`. A member commits on what it has read: one that lost the
-/// right on the way did nothing wrong. The times in an annotation are the broker's word, so none of
-/// them counts here: it could stamp an administrator's grant too early or their commit too late.
-pub(crate) fn administrators(ctx: &Ctx<'_>, space: SpaceId, begins: bool) -> Result<()> {
-    let policy = space::load(ctx.tx, space)?.policy;
-    let mut all: BTreeSet<PrincipalId> = match begins {
-        true => BTreeSet::new(),
-        false => match ctx.tx.get(ADMINISTERED, space.as_bytes())? {
-            Some(all) => all,
-            // Nobody knows who did before.
-            None => return Ok(()),
-        },
-    };
-    all.extend(
-        policy
-            .rights
-            .keys()
-            .filter(|member| policy.ever_administers(**member)),
-    );
-    ctx.tx.put(ADMINISTERED, space.as_bytes(), &all)
-}
-/// Whether `member` is known never to have administered `space` in this epoch.
-fn never_administered(tx: &Tx<'_>, space: SpaceId, member: PrincipalId) -> Result<bool> {
-    let all: Option<BTreeSet<PrincipalId>> = tx.get(ADMINISTERED, space.as_bytes())?;
-    Ok(all.is_some_and(|all| !all.contains(&member)))
 }
 /// `space` stops at the item being applied: everything before it is from before the fork, whatever
 /// position a member's own statements name. What this device holds is kept now, because the log
@@ -174,6 +135,17 @@ pub(crate) fn concerns(ctx: &Ctx<'_>, space: SpaceId, principal: PrincipalId) ->
 }
 fn concerned(tx: &Tx<'_>, space: SpaceId) -> Result<BTreeSet<PrincipalId>> {
     Ok(tx.get(CONCERNS, space.as_bytes())?.unwrap_or_default())
+}
+/// Whom a decision about `space` shows as disputed: nobody where the evidence names somebody.
+pub(crate) fn disputed(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    response: Option<&ForkResponse>,
+) -> Result<BTreeSet<PrincipalId>> {
+    match response {
+        Some(_) => Ok(BTreeSet::new()),
+        None => concerned(tx, space),
+    }
 }
 /// The last position before `space` stopped here.
 pub(crate) fn before(tx: &Tx<'_>, space: SpaceId) -> Result<Option<Seq>> {
@@ -348,6 +320,48 @@ pub(crate) fn regressed(ctx: &Ctx<'_>, of: Regression) -> Result<bool> {
     )?;
     Ok(true)
 }
+/// The broker's record of `space` was read to its end after a loss. Whether that settles the loss:
+/// every position from where the record had ended up to this device's cursor has to hold what this
+/// device was shown there. Either that item came `again`, or a notice says that it burned
+/// meanwhile. As long as one position is open the space stays held: a record that is only as long
+/// as before can be another one. A space that stopped waits for nothing.
+pub(crate) fn recovered(ctx: &mut Ctx<'_>, space: SpaceId, again: &BTreeSet<Seq>) -> Result<bool> {
+    if let Some(end) = lost_from(ctx.tx, space)?
+        && !settled_since(ctx, space, end, again)?
+        && space::load(ctx.tx, space)?.state == SpaceState::Active
+    {
+        return Ok(false);
+    }
+    caught_up(ctx, Some(space))?;
+    Ok(true)
+}
+fn settled_since(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    end: u64,
+    again: &BTreeSet<Seq>,
+) -> Result<bool> {
+    let record = space::load(ctx.tx, space)?;
+    // What came before this device's stay is none of its record.
+    let first = end.saturating_add(1).max(record.joined_at.0);
+    let burns = crate::receive::burns_from(ctx.tx, space, Seq(first))?;
+    for seq in (first..=record.cursor.0).map(Seq) {
+        let settled = if again.contains(&seq) {
+            crate::receive::shown(ctx.tx, space, seq)?.is_some()
+        } else if let Some((burn, notice)) = burns.get(&seq) {
+            matches!(
+                crate::receive::burned_item(ctx, notice, burn)?,
+                crate::receive::BurnedItem::Same
+            )
+        } else {
+            false
+        };
+        if !settled {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
 /// The broker's record reaches as far as this device's again.
 pub(crate) fn caught_up(ctx: &Ctx<'_>, space: Option<SpaceId>) -> Result<()> {
     ctx.tx.delete(REGRESSION, &regression_key(space))
@@ -388,6 +402,7 @@ fn decision(ctx: &mut Ctx<'_>, what: Acknowledge) -> Result<TypedDecision> {
                 space,
                 evidence: fork.kind,
                 digest: fork.evidence,
+                disputed: disputed(ctx.tx, space, fork.response.as_ref())?,
             })
         }
         Acknowledge::EvidenceGap(space, request) => {

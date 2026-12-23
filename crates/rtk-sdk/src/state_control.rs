@@ -232,9 +232,6 @@ pub(crate) fn apply(
         crate::permission::follow(ctx, space)?;
     }
     let before = crate::newcomer::state_size(ctx, space)?;
-    if changes_rights {
-        crate::contradiction::administrators(ctx, space, false)?;
-    }
     let effect = match name {
         crate::andon::ANDON_CONTROL | crate::andon::LEGACY_ANDON_CONTROL => {
             let message = annotation.statement.message_ref();
@@ -285,7 +282,6 @@ pub(crate) fn apply(
     if changes_rights {
         // A change that waited for its commit on an earlier generation waits in vain now.
         crate::space_management::drop_abandoned(ctx, space, &roster)?;
-        crate::contradiction::administrators(ctx, space, false)?;
         crate::join_link::close_fallen(ctx, space, annotation.statement.delivered_at)?;
         // A bridge stays attached only while its attacher may attach one.
         let at = annotation.statement.delivered_at;
