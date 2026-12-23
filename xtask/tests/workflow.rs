@@ -16,79 +16,127 @@ fn workflow(name: &str) -> Value {
     serde_json::from_str(&json).unwrap()
 }
 
+/// Starts by hand, or by a push to a branch the workflow names. Nobody else's change starts it, and
+/// no wildcard lets a new branch in.
 fn restricted_events(workflow: &Value) -> bool {
     workflow["on"].as_object().is_some_and(|events| {
-        events.keys().map(String::as_str).collect::<BTreeSet<_>>()
-            == BTreeSet::from(["workflow_dispatch"])
+        events.iter().all(|(event, filter)| match event.as_str() {
+            "workflow_dispatch" => true,
+            "push" => {
+                filter["branches"].as_array().is_some_and(|branches| {
+                    !branches.is_empty()
+                        && branches.iter().all(|b| {
+                            b.as_str()
+                                .is_some_and(|b| !b.contains(['*', '?', '!', '[']))
+                        })
+                }) && filter.as_object().is_some_and(|filter| filter.len() == 1)
+            }
+            _ => false,
+        })
     })
 }
 
 #[test]
-fn ci_runs_only_when_requested_and_uses_real_postgres_without_skips() {
+fn the_check_runs_in_parts_on_github_machines_without_rights_or_skips() {
     let workflow = workflow("ci.yml");
     assert!(restricted_events(&workflow));
-    assert_eq!(workflow["permissions"]["contents"], "read");
-    let job = &workflow["jobs"]["ci"];
+    for (event, filter) in [
+        ("pull_request", serde_json::json!({})),
+        ("pull_request_target", serde_json::json!({})),
+        ("schedule", serde_json::json!([])),
+        ("workflow_run", serde_json::json!({})),
+        ("push", serde_json::json!({})),
+        ("push", serde_json::json!({ "branches": ["**"] })),
+        (
+            "push",
+            serde_json::json!({ "branches": ["main"], "tags": ["v*"] }),
+        ),
+    ] {
+        let mut opened = workflow.clone();
+        opened["on"][event] = filter;
+        assert!(
+            !restricted_events(&opened),
+            "{event} lets others start a run"
+        );
+    }
+
+    // The repository is public: no right to write, no secret, and no machine of ours.
+    assert_eq!(
+        workflow["permissions"],
+        serde_json::json!({ "contents": "read" })
+    );
+    assert!(!workflow.to_string().contains("secrets."));
+    assert_eq!(workflow["env"]["RTK_ALLOW_SKIP_PG"], "0");
+    assert!(!workflow.to_string().contains("RTK_ALLOW_SKIP_KVM"));
+    assert!(!workflow.to_string().contains("RTK_ALLOW_SKIP_GUEST"));
+    for (name, job) in workflow["jobs"].as_object().unwrap() {
+        assert!(job.get("permissions").is_none(), "{name}");
+        assert!(
+            ["ubuntu-24.04", "windows-2025"].contains(&job["runs-on"].as_str().unwrap()),
+            "{name} must name a standard GitHub machine"
+        );
+        let steps = job["steps"].as_array().unwrap();
+        for action in steps.iter().filter_map(|step| step["uses"].as_str()) {
+            let (_, revision) = action.split_once('@').unwrap();
+            assert!(
+                revision.len() == 40 && revision.bytes().all(|b| b.is_ascii_hexdigit()),
+                "{name}: {action} is not pinned by its hash"
+            );
+        }
+        for step in steps.iter().filter(|step| step["uses"].is_string()) {
+            if step["uses"]
+                .as_str()
+                .unwrap()
+                .starts_with("actions/checkout@")
+            {
+                assert_eq!(step["with"]["persist-credentials"], false, "{name}");
+            }
+        }
+        scripts_parse(steps.iter().filter(|step| step["shell"] != "pwsh"));
+    }
+
+    let part = &workflow["jobs"]["part"];
+    let parts: Vec<String> = xtask::ci::shared()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        part["strategy"]["matrix"]["part"],
+        serde_json::json!(parts),
+        "the machines must run exactly the parts that `cargo xtask ci parts` lists"
+    );
+    assert_eq!(part["strategy"]["fail-fast"], false);
+    let steps = part["steps"].as_array().unwrap();
+    let position = |text: &str| {
+        steps
+            .iter()
+            .position(|step| step["run"].as_str().is_some_and(|run| run.contains(text)))
+            .unwrap_or_else(|| panic!("no step runs {text}"))
+    };
+    let run = position("cargo xtask ci ${{ matrix.part }}");
+    assert!(position("cargo fetch --locked") < run && position("cargo deny fetch db") < run);
+    assert_eq!(
+        steps[0]["with"]["fetch-depth"], 0,
+        "the DCO gate reads history"
+    );
+    let kept = steps.last().unwrap();
+    assert_eq!(kept["if"], "always()");
+    assert_eq!(kept["with"]["name"], "results-${{ matrix.part }}");
+
+    let verdict = &workflow["jobs"]["verdict"];
+    assert_eq!(verdict["needs"], "part");
+    assert!(verdict["if"].as_str().unwrap().contains("always()"));
     assert!(
-        job["runs-on"]
+        verdict["steps"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|label| label == "ratatoskr-ci-postgres18")
+            .any(|step| step["run"] == "cargo xtask ci verdict target/parts")
     );
-    assert_eq!(job["env"]["RTK_ALLOW_SKIP_PG"], "0");
-    assert!(job["env"].get("CARGO_NET_OFFLINE").is_none());
-    assert_eq!(
-        job["if"],
-        "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
-    );
-    let steps = job["steps"].as_array().unwrap();
-    let fetch = steps
-        .iter()
-        .position(|s| {
-            s["run"]
-                .as_str()
-                .is_some_and(|s| s.contains("cargo fetch --locked"))
-        })
-        .unwrap();
-    let gate = steps
-        .iter()
-        .position(|s| s["run"] == "cargo xtask ci")
-        .unwrap();
-    assert!(fetch < gate);
-    assert!(
-        steps[fetch]["run"]
-            .as_str()
-            .unwrap()
-            .contains("cargo deny fetch db")
-    );
-    assert!(
-        steps.last().unwrap()["with"]["path"]
-            .as_str()
-            .unwrap()
-            .contains("${{ env.CARGO_TARGET_DIR }}")
-    );
-    assert!(steps.iter().any(|s| s["run"] == "cargo xtask ci"));
-    assert_eq!(steps[0]["with"]["fetch-depth"], 0);
-    assert!(
-        steps[0]["with"]["ref"]
-            .as_str()
-            .unwrap()
-            .contains("pull_request.head.sha")
-    );
-    scripts_parse(steps);
-    for event in ["push", "pull_request", "schedule"] {
-        let mut automatic = workflow.clone();
-        automatic["on"][event] = serde_json::json!({});
-        assert!(
-            !restricted_events(&automatic),
-            "an automatic {event} trigger violates the manual-only cost constraint"
-        );
-    }
 }
 
-fn scripts_parse(steps: &[Value]) {
-    for script in steps.iter().filter_map(|s| s["run"].as_str()) {
+fn scripts_parse<'a>(steps: impl IntoIterator<Item = &'a Value>) {
+    for script in steps.into_iter().filter_map(|s| s["run"].as_str()) {
         let mut child = Command::new("bash")
             .arg("-n")
             .stdin(Stdio::piped())

@@ -7,13 +7,18 @@ set -euo pipefail
 sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift
 sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
 echo 'create_main_cluster = false' | sudo tee -a /etc/postgresql-common/createcluster.conf
-sudo apt-get install -y --no-install-recommends postgresql-18 qemu-system-x86 cpio bubblewrap age lld kmod "linux-modules-extra-$(uname -r)"
+sudo apt-get install -y --no-install-recommends postgresql-18 qemu-system-x86 cpio bubblewrap age lld kmod
 # Ubuntu keeps user namespaces from programs without an AppArmor profile; the sandbox tests make them.
 sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 # The cells and the guest boot this machine's kernel, and the guest its programs, all in /usr/bin and /usr/lib.
-sudo chmod a+rw /dev/kvm
+# GitHub has machines of two clouds; a kernel without its 9p modules in the image has them in a package.
+kernel="$(uname -r)"
+if ! compgen -G "/usr/lib/modules/$kernel/kernel/net/9p/9pnet_virtio.ko*" > /dev/null; then
+  sudo apt-get install -y --no-install-recommends "linux-modules-extra-$kernel" || echo "::warning::no 9p modules for $kernel: the guest cannot start here"
+fi
+if [[ -e /dev/kvm ]]; then sudo chmod a+rw /dev/kvm; else echo "::warning::this machine has no /dev/kvm: the cells and the guest cannot start here"; fi
 sudo chmod a+r /boot/vmlinuz-*
-sudo cp "/boot/vmlinuz-$(uname -r)" "/usr/lib/modules/$(uname -r)/vmlinuz"
+sudo cp "/boot/vmlinuz-$kernel" "/usr/lib/modules/$kernel/vmlinuz"
 for program in /usr/sbin/*; do
   [[ -e "/usr/bin/${program##*/}" ]] || sudo ln -s "$program" /usr/bin/
 done
@@ -25,4 +30,5 @@ for tool in postgres initdb pg_ctl pg_basebackup psql; do
 done
 printf '%s\n' "$pg_dir" >> "$GITHUB_PATH"
 printf 'RTK_PG_BIN=%s\n' "$pg_dir" >> "$GITHUB_ENV"
+echo "kernel $kernel, $(nproc) processors, /dev/kvm: $(ls -l /dev/kvm 2>&1)"
 df -h /
