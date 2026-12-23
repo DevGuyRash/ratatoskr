@@ -101,7 +101,7 @@ struct BrokerSession {
     client: Arc<rtk_sdk::BrokerClient>,
     child: Option<std::process::Child>,
     local: Option<LocalBroker>,
-    remote: Option<String>,
+    remote: Option<RemoteBrokerProvision>,
     /// The action-time checks of links and the screening of drop-box deposits (§13.8), which
     /// run for as long as the session does.
     _links: tokio_util::task::AbortOnDropHandle<()>,
@@ -112,7 +112,7 @@ impl BrokerSession {
         client: Arc<rtk_sdk::BrokerClient>,
         child: Option<std::process::Child>,
         local: Option<LocalBroker>,
-        remote: Option<String>,
+        remote: Option<RemoteBrokerProvision>,
     ) -> Self {
         let mut changes = endpoint.changes();
         let worker = Arc::downgrade(&client);
@@ -662,7 +662,8 @@ impl EndpointRuntime {
         Ok(None)
     }
 
-    /// HTTP origin and pinned trust from the attached broker's actual deployment.
+    /// HTTP origin and pinned trust from the attached broker's actual deployment. No certificate
+    /// means the public roots, and no addresses those the name resolves to.
     pub(crate) async fn broker_http_parameters(&self) -> Result<(String, Vec<u8>, Vec<IpAddr>)> {
         let mut broker = self.broker.lock().await;
         let session = broker.as_mut().ok_or_else(|| {
@@ -683,14 +684,15 @@ impl EndpointRuntime {
                 vec![std::net::Ipv4Addr::LOCALHOST.into()],
             ));
         }
-        let provision = load_remote_provision(&self.state_dir)?
+        let provision = session
+            .remote
+            .as_ref()
             .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "remote broker trust"))?;
-        let origin = rtk_net::Destination::parse(&provision.endpoint)
-            .map_err(domain)?
-            .origin()
-            .as_str()
-            .replacen("wss://", "https://", 1);
-        Ok((origin, provision.ca, provision.addresses))
+        Ok((
+            provision.origin(),
+            provision.ca.clone(),
+            provision.addresses.clone(),
+        ))
     }
 
     /// A network that reaches a link's origin (§13.4): the attached broker's own origin over its
@@ -711,13 +713,19 @@ impl EndpointRuntime {
                 if rtk_net::Destination::parse(&broker)
                     .is_ok_and(|broker| broker.origin() == destination.origin()) =>
             {
-                policy
-                    .internal_destinations
-                    .push(rtk_net::InternalDestination {
-                        origin: destination.origin().clone(),
-                        addresses: addresses.into_iter().collect(),
-                    });
-                rtk_net::tls::TrustRoots::Private(vec![certificate.into()])
+                if !addresses.is_empty() {
+                    policy
+                        .internal_destinations
+                        .push(rtk_net::InternalDestination {
+                            origin: destination.origin().clone(),
+                            addresses: addresses.into_iter().collect(),
+                        });
+                }
+                if certificate.is_empty() {
+                    rtk_net::tls::TrustRoots::Public
+                } else {
+                    rtk_net::tls::TrustRoots::Private(vec![certificate.into()])
+                }
             }
             _ => rtk_net::tls::TrustRoots::Public,
         };
@@ -1102,7 +1110,8 @@ impl EndpointRuntime {
             )
             .map_err(domain)?
         } else {
-            let provision = load_remote_provision(&owner.state_dir)?
+            let provision = remote
+                .clone()
                 .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "remote broker trust"))?;
             remote_connector(&provision.endpoint, provision.ca, provision.addresses)?
         };
@@ -1155,7 +1164,7 @@ impl EndpointRuntime {
                 Some(child) => child.try_wait()?.is_none(),
                 None => true,
             };
-            if running && (session.remote.is_none() || session.remote.as_deref() == Some(endpoint))
+            if running && (session.remote.as_ref().is_none_or(|remote| remote.endpoint == endpoint))
             {
                 return session
                     .client
@@ -1190,7 +1199,7 @@ impl EndpointRuntime {
             client,
             None,
             None,
-            Some(endpoint.to_owned()),
+            Some(provision),
         ));
         drop(slot);
         if let Err(error) = self.refresh_broker_operator_labels().await {

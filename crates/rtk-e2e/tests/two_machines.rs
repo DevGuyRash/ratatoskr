@@ -382,12 +382,20 @@ impl Passkey {
     }
 }
 
-/// Ask for a direct space until the other machine answered: its owner's rules accept members of
-/// their own organization, and nothing is created before they did.
+/// Ask for a direct space. The other machine answers by the consent its owner approved, and the
+/// space is there once it did.
 fn open_direct(from: &Machine, to: &str) -> String {
-    from.wait_for(&["dm", to], |opened| {
-        opened["space"].as_str().map(str::to_owned)
-    })
+    let asked = from.rtk(&["dm", to]);
+    if asked["reply"]["status"] != "completed" {
+        assert_eq!(asked["reply"]["outcome"], "ceremony-required", "{asked}");
+        from.wait_for(&["airlock", "list"], |airlock| {
+            airlock["sent"].as_array()?.iter().find_map(|sent| {
+                (sent["recipient"] == to && sent["accepted"] == true).then_some(())
+            })
+        });
+    }
+    let opened = from.done(&["dm", to]);
+    opened["space"].as_str().unwrap().to_owned()
 }
 
 fn say(from: &Machine, space: &str, text: &str) {
