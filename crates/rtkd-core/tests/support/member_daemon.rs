@@ -8,7 +8,6 @@ use rtk_api::{
 };
 use rtkd_core::{
     api::{ApiCaller, ApiExecutor, LocalApi},
-    custody::CustodianPeer,
     ops::DispatchContext,
 };
 use std::{sync::Arc, time::Duration};
@@ -49,20 +48,26 @@ impl Daemon {
     ) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let state = directory.path().to_owned();
-        let mut daemon = Self::start_in(base, member, client, state, None, None).await;
+        let mut daemon = Self::start_in(base, member, client, state, false, None).await;
         daemon._directory = Some(directory);
         daemon
     }
-    /// The daemon of `member` in `state`, with `custodian` as its managed custodian role and
-    /// `keys` as the key store its bridge signer lives in, when it has them.
+    /// The daemon of `member` in `state`. One that is `separated` stands for a system install
+    /// under separate service identities (PRD §17.5), whose custodian the test runs beside it;
+    /// `keys` is the key store its bridge signer lives in, when it has one.
     pub async fn start_in(
         base: &Base,
         member: &sdk::Member,
         client: Arc<rtk_sdk::BrokerClient>,
         state: std::path::PathBuf,
-        custodian: Option<CustodianPeer>,
+        separated: bool,
         keys: Option<Arc<rtk_crypto::FileKeyStore>>,
     ) -> Self {
+        // A failing test shows the daemon's log as `RUST_LOG` selects it.
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_test_writer()
+            .try_init();
         let path = state.join("api.sock");
         let pki = &base.world.pki;
         let tokens = rtk_ipc::TokenRegistry::new();
@@ -81,7 +86,7 @@ impl Daemon {
             runtime = runtime.with_key_store(keys);
         }
         let mut running = vec![DaemonRole::Endpoint];
-        if custodian.is_some() {
+        if separated {
             running.push(DaemonRole::Custodian);
         }
         let context = Arc::new(DispatchContext {
@@ -92,17 +97,14 @@ impl Daemon {
                 pki.pool.clone(),
             )
             .unwrap(),
-            // A daemon with a custodian role stands for a system install under separate service
-            // identities (PRD §17.5): the custodian is SC-2 and the daemon's own paths are
-            // confined. One without is the user install the other tests use.
             classes: ClassReport {
                 construction_id: None,
-                enforcement: if custodian.is_some() {
+                enforcement: if separated {
                     rtk_types::EnforcementClass::X2
                 } else {
                     rtk_types::EnforcementClass::X0
                 },
-                custodian: if custodian.is_some() {
+                custodian: if separated {
                     rtk_types::CustodianClass::Sc2
                 } else {
                     rtk_types::CustodianClass::Sc3
@@ -115,7 +117,7 @@ impl Daemon {
             },
             running,
             peers: vec![],
-            custodian,
+            custodian: None,
             state_dir: state,
             embedded_broker: false,
             gateway: Default::default(),
@@ -152,7 +154,7 @@ impl Daemon {
         self.client
             .call::<O>(input, Duration::from_secs(90))
             .await
-            .unwrap()
+            .unwrap_or_else(|error| panic!("{:?}: {error:?}", O::ID))
     }
     /// One pass of the daemon's bridge worker, which `rtkd run` repeats every few seconds.
     pub async fn worker_pass(&self) {

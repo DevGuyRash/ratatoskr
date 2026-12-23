@@ -274,6 +274,7 @@ impl<A: BoundUseAuthorizer, G: Gate> MacAdapter for GithubSecret<A, G> {
             .await
             // A refusal by the custodian decides nothing about the signature.
             .map_err(|error| {
+                tracing::warn!(outcome = %error.0, "custodian gave no signature verdict");
                 rtk_webhooks::Error::new(
                     match error.0 {
                         Outcome::Malformed => Outcome::Malformed,

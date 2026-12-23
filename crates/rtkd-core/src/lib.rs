@@ -9,6 +9,8 @@
 #[cfg(any(unix, windows))]
 pub mod api;
 #[cfg(all(unix, feature = "notify"))]
+mod bridge_callback;
+#[cfg(all(unix, feature = "notify"))]
 pub mod bridge_role;
 #[cfg(all(unix, feature = "notify"))]
 pub mod bridge_worker;
@@ -29,6 +31,8 @@ pub mod frontend;
 pub mod identity;
 #[cfg(any(unix, windows))]
 mod identity_authority;
+#[cfg(any(unix, windows))]
+pub mod inbound_https;
 #[cfg(feature = "lan")]
 pub mod lan;
 #[cfg(any(unix, windows))]
@@ -54,6 +58,8 @@ pub(crate) mod secret_run;
 pub(crate) mod secret_state;
 pub mod service;
 pub mod supervisor;
+#[cfg(all(unix, feature = "notify"))]
+pub mod webhooks;
 pub use error::{Error, Result};
 
 #[cfg(any(unix, windows))]

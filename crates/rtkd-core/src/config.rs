@@ -113,6 +113,39 @@ struct RawConfig {
     custodian: Option<RemoteCustodian>,
     #[serde(skip_serializing_if = "Option::is_none")]
     webauthn: Option<WebAuthnConfig>,
+    #[serde(skip_serializing_if = "WebhookConfig::is_empty")]
+    webhooks: WebhookConfig,
+}
+/// What this endpoint's own webhooks may reach and where their providers reach it (PRD §17.3).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WebhookConfig {
+    /// Internal sinks this operator allows, each an exact origin at exact addresses. No
+    /// registration can add one, and a match is named on the registration.
+    pub internal: Vec<InternalSink>,
+    /// CA certificates (DER files) sinks are verified against instead of the public roots.
+    pub ca: Vec<PathBuf>,
+    /// The I-1 listener: TLS ends in this process, on a name this member controls.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ingest: Option<IngestListener>,
+}
+impl WebhookConfig {
+    fn is_empty(&self) -> bool {
+        self.internal.is_empty() && self.ca.is_empty() && self.ingest.is_none()
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InternalSink {
+    pub origin: String,
+    pub addresses: Vec<std::net::IpAddr>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IngestListener {
+    /// The `https` origin providers call, which reaches `listener` without TLS ending on the way.
+    pub origin: String,
+    pub listener: crate::inbound_https::ListenerConfig,
 }
 /// The WebAuthn relying party this daemon verifies passkey assertions for (§4.2, §4.11): a
 /// human's at enrollment, as its org's identity authority, and a passkey's bound to a
@@ -354,8 +387,23 @@ impl DaemonConfig {
             })
             .transpose()
     }
+    pub fn webhooks(&self) -> &WebhookConfig {
+        &self.0.webhooks
+    }
     pub fn validate(&self) -> Result<()> {
         self.0.loopback.validate()?;
+        if self.0.webhooks.internal.len() > 128 || self.0.webhooks.ca.len() > 8 {
+            return Err(Error::malformed("webhook configuration bound"));
+        }
+        if let Some(ingest) = &self.0.webhooks.ingest {
+            let origin = rtk_net::Destination::parse(&ingest.origin)
+                .map_err(|_| Error::malformed("webhook ingest origin"))?;
+            if origin.protocol() != rtk_net::Protocol::Https
+                || ingest.origin.trim_end_matches('/') != origin.origin().as_str()
+            {
+                return Err(Error::malformed("webhook ingest origin"));
+            }
+        }
         self.0
             .operational
             .validate()
@@ -599,6 +647,15 @@ impl ConfigStore {
             current: std::sync::Arc::new(std::sync::Mutex::new(current)),
             pool,
         })
+    }
+    /// The webhook settings as last written. A new listener starts with the next daemon.
+    pub(crate) fn webhooks(&self) -> Result<WebhookConfig> {
+        Ok(self
+            .current
+            .lock()
+            .map_err(|_| Error::refused(rtk_types::Outcome::Failed, "configuration lock"))?
+            .webhooks()
+            .clone())
     }
     /// The deployment values in force for this running daemon, including newly minted agents.
     /// A pending replacement becomes active only after the advertised restart.

@@ -35,6 +35,7 @@ pub(super) async fn get(context: &DispatchContext, id: RegistrationId) -> Result
         frontend.require_space(info.label)?;
     }
     removals(&runtime, std::slice::from_mut(&mut entry)).await?;
+    own(context, &runtime, &mut entry).await?;
     Ok(entry)
 }
 
@@ -43,7 +44,8 @@ pub(super) async fn remove(
     registration: RegistrationId,
 ) -> Result<rtk_api::dto::Committed> {
     let entry = get(context, registration).await?;
-    let client = context.endpoint()?.sequencer().await?;
+    let runtime = context.endpoint()?;
+    let client = runtime.sequencer().await?;
     let committed: rtk_broker::wire::WebhookRemoved = client
         .request(
             &rtk_broker::wire::WebhookRemove {
@@ -54,6 +56,9 @@ pub(super) async fn remove(
         )
         .await
         .map_err(domain)?;
+    // The journal has ended it; what this endpoint keeps of it goes too, now or in the next round.
+    #[cfg(all(unix, feature = "notify"))]
+    own::retired(context, &runtime, &client, registration).await?;
     Ok(rtk_api::dto::Committed {
         generation: committed.head.generation,
         seq: rtk_types::Seq(committed.head.position),
@@ -61,12 +66,16 @@ pub(super) async fn remove(
 }
 
 pub(super) async fn list(
+    context: &DispatchContext,
     runtime: &EndpointRuntime,
     request: &PageRequest,
 ) -> Result<Page<WebhookView>> {
     super::thread::offset(request)?;
     let mut page = super::thread::page(declarations(runtime, request.space, None).await?, request)?;
     removals(runtime, &mut page.items).await?;
+    for entry in &mut page.items {
+        own(context, runtime, entry).await?;
+    }
     Ok(Page {
         items: page.items.into_iter().map(|entry| entry.view).collect(),
         next_cursor: page.next_cursor,
@@ -143,7 +152,7 @@ async fn declarations(
                 Kind::Ping => WebhookKind::Ping,
                 Kind::Ingest => WebhookKind::Ingest,
             },
-            sink_url: owner.then_some(config.sink_url),
+            sink_url: owner.then(|| config.sink_url.clone()),
             generation: config.sink_generation,
             state: if endpoint.now() >= config.expires {
                 WebhookState::Removed
@@ -158,6 +167,10 @@ async fn declarations(
                 EffectScope::Unknown => ExternalEffectScope::Unknown,
             },
             stance,
+            signing_keys: Vec::new(),
+            callback_url: None,
+            declaration: Some(declaration.approval_text),
+            undelivered: Vec::new(),
         };
         let key = (config.space, config.id, sender);
         if entries.get(&key).is_some_and(|old: &Observed| {
@@ -297,6 +310,10 @@ fn transport(space: SpaceId, status: MemberHookStatus) -> Result<Observed> {
         scope: ExternalEffectScope::Notify,
         stance: WebhookStance::E3AtMostOnce,
         internal_exception: status.internal_exception,
+        signing_keys: Vec::new(),
+        callback_url: None,
+        declaration: None,
+        undelivered: Vec::new(),
     };
     Ok(Observed {
         message: None,
@@ -372,9 +389,10 @@ fn member_destination(
 }
 
 pub(super) async fn register(
+    operation: OperationId,
     context: &DispatchContext,
     input: WebhookRegisterRequest,
-) -> Result<WebhookView> {
+) -> Result<Value> {
     let runtime = context.endpoint()?;
     let endpoint = runtime.endpoint();
     let view = endpoint
@@ -382,10 +400,15 @@ pub(super) async fn register(
         .await
         .map_err(domain)?;
     let Some(url) = check_registration(&input, &view.rights, endpoint)? else {
-        return Err(Error::refused(
-            Outcome::TargetUnavailable,
-            "webhook registration service assembly",
-        ));
+        #[cfg(all(unix, feature = "notify"))]
+        return own::register(operation, context, &runtime, input).await;
+        #[cfg(not(all(unix, feature = "notify")))]
+        return crate::api::reported(
+            operation,
+            Outcome::CapabilityAbsent,
+            None,
+            Some("notify feature disabled in this build (PRD §22.8)"),
+        );
     };
     let now = endpoint.now();
     let sink_url = url.to_owned();
@@ -410,16 +433,19 @@ pub(super) async fn register(
     if status.sink_url != sink_url || status.expires != expires {
         return Err(Error::malformed("member transport mismatch"));
     }
-    Ok(transport(space, status)?.view)
+    crate::api::completed(operation, transport(space, status)?.view)
 }
 
 pub(super) async fn verify(context: &DispatchContext, id: RegistrationId) -> Result<WebhookView> {
     let entry = get(context, id).await?;
-    if !entry.own_transport || entry.revoked || entry.view.state == WebhookState::Removed {
-        return Err(Error::refused(
-            Outcome::PolicyDenied,
-            "member transport owner",
-        ));
+    if entry.revoked || entry.view.state == WebhookState::Removed {
+        return Err(Error::refused(Outcome::PolicyDenied, "webhook removed"));
+    }
+    if !entry.own_transport {
+        #[cfg(all(unix, feature = "notify"))]
+        return own::verify(context, entry).await;
+        #[cfg(not(all(unix, feature = "notify")))]
+        return Err(Error::refused(Outcome::PolicyDenied, "webhook owner"));
     }
     let space = entry.view.space;
     let client = context.endpoint()?.sequencer().await?;
@@ -438,3 +464,63 @@ pub(super) async fn verify(context: &DispatchContext, id: RegistrationId) -> Res
     }
     Ok(transport(space, status)?.view)
 }
+
+pub(super) async fn rotate(
+    context: &DispatchContext,
+    input: rtk_api::dto::WebhookRotateRequest,
+) -> Result<WebhookView> {
+    let entry = get(context, input.registration).await?;
+    if entry.own_transport || entry.revoked || entry.view.state == WebhookState::Removed {
+        // A member transport is authenticated by the broker's own identity, which its device pins.
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "no signing key of this registration rotates",
+        ));
+    }
+    #[cfg(all(unix, feature = "notify"))]
+    {
+        own::rotate(context, entry, input).await
+    }
+    #[cfg(not(all(unix, feature = "notify")))]
+    {
+        let _ = input;
+        Err(Error::refused(Outcome::PolicyDenied, "webhook owner"))
+    }
+}
+
+pub(super) async fn redrive(
+    context: &DispatchContext,
+    input: rtk_api::dto::WebhookRedriveRequest,
+) -> Result<rtk_api::dto::Committed> {
+    let entry = get(context, input.registration).await?;
+    if entry.view.kind != WebhookKind::Egress || entry.revoked {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "only an egress event is redriven",
+        ));
+    }
+    #[cfg(all(unix, feature = "notify"))]
+    crate::webhooks::redrive(context, input.registration, input.message).await?;
+    Ok(rtk_api::dto::Committed {
+        generation: entry.view.generation,
+        seq: input.message.seq,
+    })
+}
+
+/// What only the endpoint or broker that serves a registration knows of it: its real state, the
+/// proof its owner is to serve, its keys and what did not arrive.
+async fn own(
+    context: &DispatchContext,
+    runtime: &EndpointRuntime,
+    entry: &mut Observed,
+) -> Result<()> {
+    #[cfg(all(unix, feature = "notify"))]
+    own::fill(context, runtime, entry).await?;
+    #[cfg(not(all(unix, feature = "notify")))]
+    let _ = (context, runtime, entry);
+    Ok(())
+}
+
+#[cfg(all(unix, feature = "notify"))]
+#[path = "webhook_own.rs"]
+mod own;

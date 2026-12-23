@@ -591,8 +591,9 @@ pub(crate) mod enabled {
     }
 
     fn account(view: &BridgeView, text: &str) -> Result<Account> {
+        // The user is the last part: a forge's workspace is itself `owner/repository`.
         let (workspace, user) = text
-            .split_once('/')
+            .rsplit_once('/')
             .ok_or_else(|| Error::malformed("platform account (workspace/user)"))?;
         Ok(Account {
             platform: super::super::notify::enabled::platform(view.platform),
@@ -615,6 +616,16 @@ pub(crate) mod enabled {
         }
         let attachment = find(runtime, input.registration).await?;
         let account = account(&attachment, &input.platform_account)?;
+        if !account.platform.reaches_accounts() {
+            return crate::api::reported(
+                operation,
+                Outcome::CapabilityAbsent,
+                None,
+                Some(
+                    "this platform cannot carry a link code to one account in private (PRD §17.6)",
+                ),
+            );
+        }
         let endpoint = runtime.endpoint();
         let client = runtime.sequencer().await?;
         let (space, bridge) = (attachment.space, attachment.principal);

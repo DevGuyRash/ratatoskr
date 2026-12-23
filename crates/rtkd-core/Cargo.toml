@@ -11,6 +11,7 @@ publish.workspace = true
 [features]
 default = []
 openpgp = ["rtk-authority/openpgp"]
+smime = ["rtk-authority/smime", "rtk-sdk/smime"]
 opaque = ["rtk-authority/opaque"]
 wasmtime = ["rtk-wasm/wasmtime"]
 acme = ["rtk-broker/acme"]
@@ -21,6 +22,8 @@ notify = [
     "dep:rtk-bridges",
     "rtk-bridges/email",
     "rtk-bridges/openpgp",
+    "rtk-bridges/smime",
+    "smime",
     "rtk-bridges/slack",
     "rtk-bridges/github",
     "rtk-bridges/discord",
@@ -113,6 +116,8 @@ rusqlite.workspace = true
 proptest.workspace = true
 rand_chacha.workspace = true
 rtk-testkit.workspace = true
+ed25519-dalek.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 rtk-store-pg.workspace = true
 rtk-delivery.workspace = true
 rtk-retention.workspace = true
