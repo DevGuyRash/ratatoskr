@@ -83,6 +83,23 @@ where
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
+/// What the member's listener decides of `callback`. It answers `503` to an event it has not
+/// decided within its three seconds, which a busy machine can spend at the custodian, and expects
+/// the same event again.
+async fn decided(
+    callback: &rtk_testkit::provider::Callback,
+    ca: &rtk_testkit::TestCa,
+    url: &str,
+) -> u16 {
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    loop {
+        let status = callback.deliver(ca, url).await;
+        if status != 503 || tokio::time::Instant::now() >= deadline {
+            return status;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
 #[track_caller]
 fn completed<T: std::fmt::Debug>(reply: Reply<T>) -> T {
     match reply {
@@ -681,18 +698,19 @@ async fn ping() {
         r.sink.deliveries().is_empty(),
         "an unproven origin is sent nothing"
     );
+    // What was said meanwhile is told once the origin is proven. The first attempt fails; the
+    // retry is the same event under a fresh timestamp.
+    r.sink.queue_reply(Answer::Fail(500));
     let view = r.prove(&view).await;
     assert_eq!(view.state, WebhookState::Verified);
-
-    // The first attempt fails; the retry is the same event under a fresh timestamp.
-    r.sink.queue_reply(Answer::Fail(500));
-    r.says("the launch code is swordfish", |_| {}).await;
     let seen = r.sink.wait_for(2, PATIENCE).await;
     assert_eq!(
         header(&seen[0], "webhook-id"),
         header(&seen[1], "webhook-id")
     );
     assert_eq!(seen[0].body, seen[1].body);
+    r.says("the launch code is swordfish", |_| {}).await;
+    let seen = r.sink.wait_for(3, PATIENCE).await;
     for delivery in &seen {
         assert_eq!(signed_by(delivery, &view.signing_keys), 1);
         let body = json(delivery);
@@ -1564,10 +1582,10 @@ async fn ingest() {
     );
     let github_url = view.callback_url.clone().unwrap();
     let comment = github.comment("created", known::ISSUE, 9, 42, "please look");
-    assert_eq!(comment.deliver(&ca, &github_url).await, 200);
+    assert_eq!(decided(&comment, &ca, &github_url).await, 200);
     let mut forged = comment.clone();
     forged.body.push(b' ');
-    assert_eq!(forged.deliver(&ca, &github_url).await, 401);
+    assert_eq!(decided(&forged, &ca, &github_url).await, 401);
     awaited("the comment", || async {
         external()
             .await
@@ -1617,14 +1635,14 @@ async fn ingest() {
     let standard_url = standard.callback_url.clone().unwrap();
     let alarm = standard_event(&raw, "evt-1", now(), "the freezer is warm");
     for _ in 0..2 {
-        assert_eq!(alarm.deliver(&ca, &standard_url).await, 200);
+        assert_eq!(decided(&alarm, &ca, &standard_url).await, 200);
     }
     let mut forged = alarm.clone();
     forged.body.push(b' ');
     let stranger = standard_event(&random(), "evt-2", now(), "not from them");
     let stale = standard_event(&raw, "evt-3", now() - 3600, "from an hour ago");
     for refused in [forged, stranger, stale] {
-        assert_eq!(refused.deliver(&ca, &standard_url).await, 401);
+        assert_eq!(decided(&refused, &ca, &standard_url).await, 401);
     }
     awaited("the alarm", || async {
         external().await.iter().any(|body| {

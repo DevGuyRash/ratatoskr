@@ -9,13 +9,16 @@ pub(super) async fn dispatch(
     let runtime = context.endpoint()?;
     let endpoint = runtime.endpoint();
     match (operation, request) {
-        (OperationId::SubscriptionRequest, Request::SubscriptionRequest(input)) => queued(
-            operation,
-            endpoint
-                .offer_subscription(input.space, input.thread, input.principal)
-                .await,
-            &context,
-        ),
+        (OperationId::SubscriptionRequest, Request::SubscriptionRequest(input)) => {
+            queued(
+                operation,
+                endpoint
+                    .offer_subscription(input.space, input.thread, input.principal)
+                    .await,
+                &context,
+            )
+            .await
+        }
         (OperationId::ReputationInspect, Request::ReputationInspect(input)) => {
             let signals = endpoint
                 .reputation_observations(input.space)
@@ -76,6 +79,7 @@ pub(super) async fn dispatch(
                 },
                 &context,
             )
+            .await
         }
         (OperationId::NoticeList, Request::NoticeList(input)) => {
             let spaces = match input.space {
@@ -95,13 +99,16 @@ pub(super) async fn dispatch(
             items.sort_by_key(|item| (item.at, item.message.space, item.message.seq));
             crate::api::completed(operation, super::thread::page(items, &input)?)
         }
-        (OperationId::ReputationRespond, Request::ReputationRespond(input)) => queued(
-            operation,
-            endpoint
-                .respond_reputation_evidence(input.evidence, input.response)
-                .await,
-            &context,
-        ),
+        (OperationId::ReputationRespond, Request::ReputationRespond(input)) => {
+            queued(
+                operation,
+                endpoint
+                    .respond_reputation_evidence(input.evidence, input.response)
+                    .await,
+                &context,
+            )
+            .await
+        }
         _ => Err(Error::malformed("notification operation mismatch")),
     }
 }

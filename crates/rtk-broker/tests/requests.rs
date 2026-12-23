@@ -32,6 +32,7 @@ on_both! {
     one_claim_generation_is_valid_and_stale_holders_are_fenced => claims;
     operator_force_close_is_journaled_idempotent_and_fences_new_attempts => force_close_requests;
     floor_changes_are_authorized_and_no_ops_keep_the_generation => floor_changes;
+    an_editor_of_named_roles_realigns_enforced_rights_and_nothing_else => realigned_rights;
     a_lapsed_or_given_up_claim_authorizes_no_attempt => lapsed_claims;
     wake_grants_never_exceed_the_request_and_are_signed_apart => wakes;
     an_interrupt_needs_its_own_right => interrupts;
@@ -226,6 +227,120 @@ async fn floor_changes(env: Env) {
     );
     owner.close().await;
     member.close().await;
+    broker.stop().await;
+}
+
+/// Named roles are sealed; their effect on the rights the broker enforces is published as one
+/// role per member (§11.3, §12.2). An editor of named roles may do that and change nothing else;
+/// a wake the departure adds is granted from the next send on, a right it withholds is refused,
+/// and rules addressed to a role still see the roles the members were assigned.
+async fn realigned_rights(env: Env) {
+    use rtk_broker::policy::Departure;
+    use rtk_broker::wire::{AuthorityAck, PolicyChange};
+    let broker = env.start(Start::default()).await;
+    let owner_id = env.org.identity();
+    let editor_id = env.org.identity();
+    let subject_id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let mut editor = Client::connect(broker.addr, &env.ca, &editor_id).await;
+    let mut subject = Client::connect(broker.addr, &env.ca, &subject_id).await;
+    let mut initial = SpacePolicy::new_private(owner_id.principal);
+    let mut edits = initial.rights_of(editor_id.principal);
+    edits.extend(["role:edit", "wake:urgent"].map(right));
+    initial.roles.insert("editor".into(), edits);
+    initial.assignments.insert(
+        editor_id.principal,
+        BTreeSet::from(["editor".to_owned(), "member".to_owned()]),
+    );
+    let assigned = initial.roles_of(subject_id.principal);
+    let (space, _) = space_with_policy(
+        &mut owner,
+        initial.clone(),
+        &mut [&mut editor, &mut subject],
+    )
+    .await;
+    let urgent = || Spec::text().wake(WakeLevel::Urgent, [owner_id.principal]);
+    let accepted: SendAccepted =
+        open_or_refusal(&send(&mut subject, space, &urgent(), b"before").await).unwrap();
+    assert!(accepted.wake.is_some(), "a member's ceiling is normal");
+
+    let next = |held: &SpacePolicy, departure: Departure| {
+        let mut policy = held.with_departures(&std::collections::BTreeMap::from([(
+            subject_id.principal,
+            departure,
+        )]));
+        policy.generation = held.generation.next().unwrap();
+        policy
+    };
+    let raised = next(
+        &initial,
+        Departure {
+            conferred: [right("wake:urgent")].into(),
+            ..Default::default()
+        },
+    );
+    let change = |policy: &SpacePolicy| PolicyChange {
+        space,
+        policy: policy.clone(),
+    };
+    assert_eq!(
+        refused(&subject.call(&change(&raised)).await),
+        Outcome::PolicyDenied,
+        "a plain member realigns nothing"
+    );
+    let mut wider = raised.clone();
+    wider.max_hops = 1;
+    let mut assigning = raised.clone();
+    assigning
+        .assignments
+        .insert(editor_id.principal, BTreeSet::from(["owner".to_owned()]));
+    // It neither passes on what it does not hold nor takes an assigned role's right away.
+    let beyond = next(
+        &initial,
+        Departure {
+            conferred: [right("space:admin")].into(),
+            ..Default::default()
+        },
+    );
+    let withholding = |held: &SpacePolicy| {
+        next(
+            held,
+            Departure {
+                withheld: [right("send")].into(),
+                ..Default::default()
+            },
+        )
+    };
+    for overreach in [wider, assigning, beyond, withholding(&initial)] {
+        assert_eq!(
+            refused(&editor.call(&change(&overreach)).await),
+            Outcome::PolicyDenied
+        );
+    }
+    open_or_refusal::<AuthorityAck>(&editor.call(&change(&raised)).await).unwrap();
+    assert_eq!(raised.roles_of(subject_id.principal), assigned);
+    let mut spec = urgent();
+    spec.policy_generation = raised.generation;
+    let accepted: SendAccepted =
+        open_or_refusal(&send(&mut subject, space, &spec, b"after").await).unwrap();
+    assert_eq!(accepted.wake, None, "granted as asked");
+
+    // The next alignment replaces the last one whole. An administrator publishes any.
+    let muted = withholding(&raised);
+    open_or_refusal::<AuthorityAck>(&owner.call(&change(&muted)).await).unwrap();
+    let mut spec = Spec::text();
+    spec.policy_generation = muted.generation;
+    assert_eq!(
+        refused(&send(&mut subject, space, &spec, b"muted").await),
+        Outcome::PolicyDenied
+    );
+    // Without a departure nothing of it is left.
+    let mut cleared = muted.with_departures(&Default::default());
+    cleared.generation = initial.generation;
+    assert_eq!(cleared, initial);
+    for client in [owner, editor, subject] {
+        client.close().await;
+    }
     broker.stop().await;
 }
 

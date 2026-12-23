@@ -61,6 +61,7 @@ pub const fn exit_code(outcome: &Outcome) -> u8 {
         Outcome::CeremonyRequired => 7,
         Outcome::DurablyQueued
         | Outcome::PolicyInputStale
+        | Outcome::VerificationStale
         | Outcome::Overloaded
         | Outcome::OfflineStale
         | Outcome::Withheld
@@ -91,6 +92,7 @@ pub fn samples() -> Vec<Outcome> {
         Outcome::DurablyQueued,
         Outcome::PolicyDenied,
         Outcome::PolicyInputStale,
+        Outcome::VerificationStale,
         Outcome::BudgetDenied,
         Outcome::BudgetUnboundable,
         Outcome::DeclinedByRecipientPolicy,

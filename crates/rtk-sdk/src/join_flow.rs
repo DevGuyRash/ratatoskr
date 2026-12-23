@@ -89,7 +89,9 @@ pub(crate) fn explain_request(
     let me = ctx.principal()?;
     if requester != me {
         let record = space::load(ctx.tx, space)?;
-        if !record.policy.holds(me, "admit") && !record.policy.holds(me, "invite") {
+        if !record.policy.holds_at(me, "admit", ctx.now)
+            && !record.policy.holds_at(me, "invite", ctx.now)
+        {
             return Err(Outcome::NotAdmitted.into());
         }
     }

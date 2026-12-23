@@ -1,4 +1,4 @@
-use rtk_types::{HasOutcome, Outcome};
+use rtk_types::{HasOutcome, Outcome, ProposalId};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -11,6 +11,9 @@ pub enum Error {
         outcome: Outcome,
         context: &'static str,
     },
+    /// A decision only a human may make, with the proposal their ceremony completes (§20.1).
+    #[error("ceremony-required: {0}")]
+    Ceremony(ProposalId),
     #[error("I/O: {0}")]
     Io(#[from] std::io::Error),
     #[error("IPC: {0}")]
@@ -32,7 +35,7 @@ impl Error {
     pub fn context(&self) -> Option<&'static str> {
         match self {
             Self::Refused { context, .. } => Some(context),
-            Self::Io(_) | Self::Ipc(_) => None,
+            Self::Ceremony(_) | Self::Io(_) | Self::Ipc(_) => None,
         }
     }
 }
@@ -40,8 +43,15 @@ impl HasOutcome for Error {
     fn outcome(&self) -> Outcome {
         match self {
             Self::Refused { outcome, .. } => outcome.clone(),
+            Self::Ceremony(_) => Outcome::CeremonyRequired,
             Self::Io(_) => Outcome::Failed,
             Self::Ipc(error) => error.outcome(),
+        }
+    }
+    fn proposal(&self) -> Option<ProposalId> {
+        match self {
+            Self::Ceremony(proposal) => Some(*proposal),
+            _ => None,
         }
     }
 }

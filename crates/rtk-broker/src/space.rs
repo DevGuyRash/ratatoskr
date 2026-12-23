@@ -1388,17 +1388,14 @@ where
         caller: &Caller,
         header: &rtk_proto::PublicHeader,
     ) -> rtk_policy::ConsentWorld {
-        let roles = self
-            .policy
-            .assignments
-            .get(&caller.principal)
-            .unwrap_or(&self.policy.default_roles);
         rtk_policy::ConsentWorld {
             sender: Some(caller.principal),
             sender_org: Some(caller.org),
-            sender_roles: roles
-                .iter()
-                .map(|role| (self.space, role.clone()))
+            sender_roles: self
+                .policy
+                .roles_of(caller.principal)
+                .into_iter()
+                .map(|role| (self.space, role))
                 .collect(),
             space: Some(self.space),
             thread: Some(header.thread),
@@ -2843,7 +2840,12 @@ where
             }
         }
         if !commit.adds.is_empty() {
-            if invited {
+            // A holder of `admit` alone admits whom it approved: a requester whose offer waits
+            // for its Welcome (§12.2, §13.9). Anybody else takes `invite`.
+            if invited
+                && !(holds(&role_rights, rights::ADMIT)
+                    && self.approved(&caller, &commit.adds).await?)
+            {
                 authorize(
                     registry,
                     caller.principal,
@@ -3716,6 +3718,44 @@ where
         Ok(ack(&outcome))
     }
 
+    /// Whether every device in `adds` belongs to a principal whose join request `caller` approved
+    /// and whose offer it has.
+    async fn approved(
+        &self,
+        caller: &Caller,
+        adds: &[Signed<rtk_proto::DeviceCertificate>],
+    ) -> BrokerResult<bool> {
+        let primary = &self.shared.journals.primary;
+        let Some(bytes) = primary
+            .read_register(self.space, join_pending_index_key())
+            .await?
+        else {
+            return Ok(false);
+        };
+        let now = self.now();
+        let mut waiting = BTreeSet::new();
+        for (request, (expires, live)) in decode::<BTreeMap<RequestId, (Timestamp, bool)>>(&bytes)?
+        {
+            if !live || expires <= now {
+                continue;
+            }
+            if let Some(bytes) = primary
+                .read_register(self.space, join_pending_key(request))
+                .await?
+            {
+                let pending: JoinPending = decode(&bytes)?;
+                if pending.approver == Some(caller.principal)
+                    && matches!(pending.phase, JoinPhase::AwaitWelcome)
+                {
+                    waiting.insert(pending.requester);
+                }
+            }
+        }
+        Ok(adds
+            .iter()
+            .all(|added| waiting.contains(&added.statement.principal)))
+    }
+
     /// A join request into a Listed or Unlisted space (§13.9), rate-limited per requester and
     /// per org (§13.3). It lands in the space's admission airlock as a notice; members never
     /// receive it as an instruction.
@@ -3795,7 +3835,11 @@ where
             pending = None;
         }
         if let Some(response) = response {
-            if response.is_empty() || response.len() > self.shared.limits.max_frame_bytes / 2 {
+            // The frame that carries it is bounded already; it has to fit the one that answers
+            // the recipient's poll, too.
+            if response.is_empty()
+                || response.len() > self.shared.limits.max_frame_bytes.saturating_sub(4096)
+            {
                 return Err(BrokerError::refused(Outcome::Malformed));
             }
             let Some(mut value) = pending else {

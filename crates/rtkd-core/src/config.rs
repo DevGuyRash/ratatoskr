@@ -100,6 +100,7 @@ pub struct DaemonConfig(RawConfig);
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct RawConfig {
+    calls: CallConfig,
     install: InstallType,
     socket_directory: Option<PathBuf>,
     broker_endpoint: Option<String>,
@@ -321,6 +322,40 @@ fn operational_settings<'de, D: serde::Deserializer<'de>>(
     serde_json::from_value(full)
         .map_err(|_| serde::de::Error::custom("invalid operational setting"))
 }
+/// The downlink the fixed audio profile reserves for each incoming stream, including UDP/IP
+/// and RTCP overhead (B4); a measured downlink below it cannot carry even a two-party call.
+pub(crate) const CALL_STREAM_BPS: u64 = 80_000;
+
+/// Call-component network provisioning (PRD §6.14, B4). The bandwidth is the operator's
+/// measured usable downlink, never a participant's conformance claim. The address is the one this
+/// host's call sockets bind and its calls announce: only the operator knows which one the other
+/// members reach, and loopback serves calls on this host alone. Neither has a default.
+/// Components are found beside `rtkd` unless `component_directory` names another install.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CallConfig {
+    pub bind_ip: Option<std::net::IpAddr>,
+    pub measured_downlink_bps: Option<u64>,
+    pub component_directory: Option<PathBuf>,
+}
+impl CallConfig {
+    fn validate(&self) -> Result<()> {
+        if self
+            .bind_ip
+            .is_some_and(|ip| ip.is_unspecified() || ip.is_multicast())
+            || self
+                .measured_downlink_bps
+                .is_some_and(|b| b < CALL_STREAM_BPS)
+            || self
+                .component_directory
+                .as_ref()
+                .is_some_and(|p| !p.is_absolute())
+        {
+            return Err(Error::malformed("call network provisioning"));
+        }
+        Ok(())
+    }
+}
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct TrustConfig {
@@ -456,6 +491,9 @@ impl DaemonConfig {
     pub fn remote_custodian(&self) -> Option<&RemoteCustodian> {
         self.0.custodian.as_ref()
     }
+    pub fn calls(&self) -> &CallConfig {
+        &self.0.calls
+    }
     pub fn loopback(&self) -> &LoopbackConfig {
         &self.0.loopback
     }
@@ -503,6 +541,7 @@ impl DaemonConfig {
                 return Err(Error::malformed("webhook ingest origin"));
             }
         }
+        self.0.calls.validate()?;
         self.0.consent.validate()?;
         self.0
             .operational
@@ -759,6 +798,9 @@ impl ConfigStore {
             .map_err(|_| Error::refused(rtk_types::Outcome::Failed, "configuration lock"))?
             .webhooks()
             .clone())
+    }
+    pub fn active_calls(&self) -> Result<CallConfig> {
+        Ok(DaemonConfig::from_toml(&self.active)?.calls().clone())
     }
     /// The deployment values in force for this running daemon, including newly minted agents.
     /// A pending replacement becomes active only after the advertised restart.
