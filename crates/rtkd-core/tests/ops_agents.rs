@@ -455,6 +455,32 @@ async fn an_agent_that_fails_or_never_finishes_is_reported_and_tried_again() {
     assert_eq!(inbox.messages[0].message, message);
 }
 
+/// PRD §10.1, §11.7: what counts against a wake is an agent that ran and failed. Five failures put
+/// a wake aside for good; five times the daemon itself could not start the agent do not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fault_of_the_daemon_costs_a_wake_nothing() {
+    let mut w = World::new().await;
+    // Something else is in the way of the directory that holds the runs.
+    let runs = w.state.as_ref().unwrap().path().join("activations");
+    std::fs::write(&runs, "").unwrap();
+    let config = w.tier_d("cat > briefing", "confined = false");
+    w.start(&config, None).await;
+    let message = w.send("work", WakeLevel::Normal).await;
+    for started in 1..=5 {
+        until(async || w.last_run().await.is_some()).await;
+        let fault = w.last_run().await.unwrap();
+        assert_eq!(fault.outcome, Some(Outcome::Failed));
+        assert!(fault.detail.contains("are tried again"), "{}", fault.detail);
+        if started == 5 {
+            std::fs::remove_file(&runs).unwrap();
+        }
+        w.restart().await;
+    }
+    until(async || w.last_run().await.is_some_and(|run| run.outcome.is_none())).await;
+    assert!(w.read("briefing").contains("  | work\n"));
+    assert_eq!(w.sender.endpoint().denial(message).await.unwrap(), None);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_agent_is_confined_unless_the_operator_says_otherwise() {
     let mut w = World::new().await;

@@ -40,6 +40,8 @@ use tokio_util::sync::CancellationToken;
 /// become due signals nothing.
 const TICK: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(100);
+/// The longest wait after faults of the daemon's own.
+const MAX_REST: Duration = Duration::from_secs(300);
 /// How long a stopping daemon waits for a run to end. The keeper ends the agent within its own
 /// grace period; a run that is not settled by then is settled by the next daemon.
 const STOP: Duration = Duration::from_secs(15);
@@ -333,8 +335,13 @@ async fn settle_earlier(runtime: &EndpointRuntime, state_dir: &Path, stop: &Canc
 }
 
 fn activation_end(end: &RunEnd) -> ActivationEnd {
-    end.failure()
-        .map_or(ActivationEnd::Completed, ActivationEnd::Failed)
+    match end {
+        // Without its confinement the command was never run.
+        RunEnd::ConfinementAbsent(_) => ActivationEnd::NotStarted,
+        end => end
+            .failure()
+            .map_or(ActivationEnd::Completed, ActivationEnd::Failed),
+    }
 }
 
 fn discard(directory: &Path) {
@@ -364,6 +371,7 @@ async fn activate(
             }
         });
     };
+    let mut faults = 0;
     while !stop.is_cancelled() {
         let waiting = endpoint.dispatch_waiting().await.unwrap_or_else(|error| {
             tracing::warn!(outcome = %error.outcome(), "an agent's inbox is not readable");
@@ -401,13 +409,18 @@ async fn activate(
         drop(slot);
         state(dto::ActivationState::Dormant);
         match ran {
-            Ok(true) => {}
+            Ok(Ran::Settled) => faults = 0,
             // Every waiting message is held by something that signals nothing when it ends.
-            Ok(false) => pause(&stop, &mut changes).await,
+            Ok(Ran::Nothing) => pause(&stop, &mut changes).await,
+            Ok(Ran::Fault) => {
+                faults += 1;
+                rest(&stop, faults).await;
+            }
             Err(error) => {
                 tracing::warn!(outcome = %error.outcome(), context = error.context(), "agent activation failed");
                 settle_earlier(&agent.runtime, &agent.state_dir, &stop).await;
-                pause(&stop, &mut changes).await;
+                faults += 1;
+                rest(&stop, faults).await;
             }
         }
     }
@@ -422,12 +435,35 @@ async fn pause(stop: &CancellationToken, changes: &mut tokio::sync::watch::Recei
     }
 }
 
-/// Take the wakes that are due and run the agent for them. `false` when none was.
+/// Wait after `faults` faults of the daemon in a row. No wake shortens it: each would meet the
+/// same fault.
+async fn rest(stop: &CancellationToken, faults: u32) {
+    let wait = TICK
+        .saturating_mul(1 << faults.saturating_sub(1).min(6))
+        .min(MAX_REST);
+    tokio::select! {
+        () = stop.cancelled() => {}
+        () = tokio::time::sleep(wait) => {}
+    }
+}
+
+/// What came of looking for due wakes.
+enum Ran {
+    /// None was due.
+    Nothing,
+    /// A run took them and is settled.
+    Settled,
+    /// The daemon could not start the agent. The wakes are due again and nothing counts
+    /// against them.
+    Fault,
+}
+
+/// Take the wakes that are due and run the agent for them.
 async fn run_once(
     context: &Arc<DispatchContext>,
     agent: &Agent,
     stop: &CancellationToken,
-) -> Result<bool> {
+) -> Result<Ran> {
     let endpoint = agent.runtime.endpoint();
     let principal = agent.runtime.principal();
     let adapters = &context.lifecycle.adapters;
@@ -436,7 +472,7 @@ async fn run_once(
         .await
         .map_err(domain)?
     else {
-        return Ok(false);
+        return Ok(Ran::Nothing);
     };
     adapters.update(principal, |view| {
         if let Some(activation) = &mut view.activation {
@@ -485,7 +521,7 @@ async fn run_once(
             }
         });
     }
-    Ok(true)
+    Ok(if end.fault { Ran::Fault } else { Ran::Settled })
 }
 
 /// What a run came to: for its wakes, and for the operator where the agent ran.
@@ -493,6 +529,31 @@ struct Ended {
     settlement: ActivationEnd,
     run: Option<RunEnd>,
     class: Option<RunClass>,
+    /// Whether the daemon, and neither the command nor a message, kept the agent from running.
+    fault: bool,
+}
+
+impl Ended {
+    /// The agent never ran, for a reason of the daemon's own. The operator sees it.
+    fn fault(reason: String) -> Self {
+        Self {
+            settlement: ActivationEnd::NotStarted,
+            run: Some(RunEnd::StartFailed(format!(
+                "{reason}; its wakes wait and are tried again"
+            ))),
+            class: None,
+            fault: true,
+        }
+    }
+
+    fn of(end: RunEnd, class: Option<RunClass>) -> Self {
+        Self {
+            settlement: activation_end(&end),
+            fault: matches!(end, RunEnd::ConfinementAbsent(_)),
+            run: Some(end),
+            class,
+        }
+    }
 }
 
 /// The briefing and the settings of a run, and the messages its briefing shows.
@@ -535,39 +596,32 @@ async fn launch_and_wait(
     let id = token.id();
     let (activation, shown) = match prepare(context, agent, run, wakes, &token).await {
         Ok(prepared) => prepared,
-        // An attempt like any other: counted, retried with growing delays, and shown.
-        Err(error) => {
-            return Ok(Ended {
-                settlement: ActivationEnd::Failed(error.outcome()),
-                run: Some(RunEnd::StartFailed(format!(
-                    "it could not be prepared: {error}"
-                ))),
-                class: None,
-            });
-        }
+        // A message that cannot be read is named as that in the briefing, so what fails here is
+        // the store, the custodian or the configuration.
+        Err(error) => return Ok(Ended::fault(format!("it could not be prepared: {error}"))),
     };
     drop(token);
+    let keeper = keeper()?;
     rtk_env::failpoint!("agent.prepared").map_err(domain)?;
     endpoint
         .start_activation(run, shown)
         .await
         .map_err(domain)?;
     rtk_env::failpoint!("agent.authorized").map_err(domain)?;
-    let keeper = keeper()?;
     let launched = tokio::task::spawn_blocking(move || activation.launch(keeper))
         .await
         .map_err(|_| Error::refused(Outcome::Failed, "agent launch task"))?;
     let mut process: Run = match launched {
         Ok(process) => process,
         Err(error) => {
-            // An attempt, whatever part of it failed: the operator sees it, and retries are
-            // bounded like any other failure.
-            let detail = RunEnd::StartFailed(error.to_string());
-            return Ok(Ended {
-                settlement: ActivationEnd::Failed(Outcome::Failed),
-                run: Some(detail),
-                class: None,
-            });
+            // The run's own record decides whether the agent can have run.
+            return match recover(&directory(&agent.state_dir, run)).map_err(domain)? {
+                Recovered::NotStarted => {
+                    Ok(Ended::fault(format!("its keeper could not start: {error}")))
+                }
+                Recovered::Ended(end) => Ok(Ended::of(end, None)),
+                Recovered::Ending => Err(domain(error)),
+            };
         }
     };
     rtk_env::failpoint!("agent.launched").map_err(domain)?;
@@ -576,11 +630,7 @@ async fn launch_and_wait(
     loop {
         match process.poll().map_err(domain)? {
             Recovered::Ended(end) => {
-                return Ok(Ended {
-                    settlement: activation_end(&end),
-                    class: class.or_else(|| process.class()),
-                    run: Some(end),
-                });
+                return Ok(Ended::of(end, class.or_else(|| process.class())));
             }
             // The keeper obeyed the order to stop before it started the agent.
             Recovered::NotStarted if stopping.is_some() => {
@@ -588,14 +638,11 @@ async fn launch_and_wait(
                     settlement: ActivationEnd::NotStarted,
                     run: None,
                     class: None,
+                    fault: false,
                 });
             }
             Recovered::NotStarted => {
-                return Ok(Ended {
-                    settlement: ActivationEnd::Failed(Outcome::Failed),
-                    run: Some(RunEnd::StartFailed("the keeper ended".into())),
-                    class: None,
-                });
+                return Ok(Ended::fault("its keeper ended first".into()));
             }
             Recovered::Ending => {}
         }

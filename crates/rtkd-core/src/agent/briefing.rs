@@ -93,11 +93,20 @@ pub(crate) async fn assemble(
     };
     let mut constraints: BTreeMap<Constraint, Own> = BTreeMap::new();
     let mut open_requests = Vec::new();
+    let mut unreadable_requests = 0;
     for request in endpoint.open_requests(MAX_ITEMS).await.map_err(domain)? {
-        let inherited = endpoint
+        // Shown without its restrictions it would ask for more than it may.
+        let inherited = match endpoint
             .inherited_constraints(request.space, request.request)
             .await
-            .map_err(domain)?;
+        {
+            Ok(inherited) => inherited,
+            Err(error) => {
+                unreadable(&domain(error));
+                unreadable_requests += 1;
+                continue;
+            }
+        };
         for constraint in inherited.as_set() {
             constraints.entry(constraint.clone()).or_insert_with(|| {
                 Own::new("with request ")
@@ -180,6 +189,7 @@ pub(crate) async fn assemble(
         unacknowledged: unread.presented,
         active_notices,
         open_requests,
+        unreadable_requests,
         followed_registers,
         secret_handles: secret_handles(context, runtime, state_dir).await,
         inherited_constraints: constraints

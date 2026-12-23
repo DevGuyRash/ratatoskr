@@ -245,6 +245,8 @@ pub struct Briefing {
     pub active_notices: Vec<Item>,
     /// Open requests.
     pub open_requests: Vec<Item>,
+    /// Open requests left out because the constraints on them could not be read.
+    pub unreadable_requests: usize,
     /// Current values of the registers the agent follows.
     pub followed_registers: Vec<Item>,
     /// Secret handles and use classes, never secret values.
@@ -453,6 +455,12 @@ impl Briefing {
                 .filter(|item| !page.add(&item.render(share), 0))
                 .count();
             page.count(omitted, "more, not shown for length");
+            if title.starts_with("Open requests") {
+                page.count(
+                    self.unreadable_requests,
+                    "more whose constraints could not be read; do not act on them",
+                );
+            }
         }
         Rendered {
             text: page.text,

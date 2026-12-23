@@ -51,6 +51,7 @@ fn briefing(theirs: &str) -> Briefing {
         unacknowledged: 0,
         active_notices: vec![quoted(theirs)],
         open_requests: vec![quoted(theirs)],
+        unreadable_requests: 0,
         followed_registers: vec![quoted(theirs)],
         secret_handles: vec![SecretHandleInfo {
             handle: rtk_types::SecretHandle::new(
@@ -209,6 +210,7 @@ fn what_does_not_fit_is_counted_and_stays_unread() {
         .extend((5..40).map(|seq| message(seq, false, text(&long))));
     input.more_unread = 5;
     input.unacknowledged = 7;
+    input.unreadable_requests = 2;
     let output = input.render(HOOK_LIMIT);
     assert!(output.text.len() <= HOOK_LIMIT, "{}", output.text.len());
     // Cut content is shown as cut; content nobody may show here is named and not reported.
@@ -228,4 +230,9 @@ fn what_does_not_fit_is_counted_and_stays_unread() {
         output.text
     );
     assert!(output.text.contains("- 7 shown in an earlier briefing"));
+    assert!(
+        output
+            .text
+            .contains("- 2 more whose constraints could not be read; do not act on them")
+    );
 }

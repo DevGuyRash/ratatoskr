@@ -318,7 +318,15 @@ pub enum Recovered {
 pub fn recover(directory: &Path) -> Result<Recovered, AdapterError> {
     match fs::symlink_metadata(directory) {
         Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Recovered::NotStarted),
+        // Nothing can have run from a directory that was never made.
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(Recovered::NotStarted);
+        }
         Err(error) => return Err(error.into()),
     }
     let lock = open_lock(directory)?;

@@ -80,6 +80,7 @@ pub(super) fn projections(
         unacknowledged: 0,
         active_notices: vec![quoted(format!("quote {text}"))],
         open_requests: vec![],
+        unreadable_requests: 0,
         followed_registers: vec![quoted(text.clone())],
         secret_handles: vec![SecretHandleInfo {
             handle: handle.clone(),
