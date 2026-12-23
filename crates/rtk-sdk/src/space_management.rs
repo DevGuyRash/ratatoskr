@@ -99,7 +99,9 @@ pub(crate) struct Change {
 /// The most registers one space restricts.
 const MAX_RESTRICTED_REGISTERS: usize = 256;
 
-fn policy_shape(policy: &SpacePolicy, group: &GroupPolicy) -> Result<()> {
+/// Whether a space can be what `policy` and `group` say, for whoever makes, changes or is asked to
+/// join it.
+pub(crate) fn policy_shape(policy: &SpacePolicy, group: &GroupPolicy) -> Result<()> {
     policy
         .labels
         .validate()
@@ -107,6 +109,12 @@ fn policy_shape(policy: &SpacePolicy, group: &GroupPolicy) -> Result<()> {
     policy.policy.floor.check()?;
     crate::auto_admit::check_shape(policy)?;
     crate::transparent::check_agreement(policy, group)?;
+    // The policy says what newcomers and later members see, and the group does it (§7.3).
+    if policy.kind == SpaceKind::Group
+        && policy.policy.history_none != matches!(group.history, rtk_mls::HistoryPolicy::None)
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
     if policy.name.trim().is_empty()
         || policy.name.len() > 256
         || policy.name.chars().any(char::is_control)

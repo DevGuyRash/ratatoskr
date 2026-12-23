@@ -428,7 +428,7 @@ fn template_view(template: &rtk_policy::TemplateDocument) -> Result<rtk_api::dto
 /// What a creator without controller separation is told: both ways to a group space (§25 F1).
 const SEPARATE_OR_ACCEPT: &str = "whoever administers this space needs a controller its agents \
     cannot reach: link a second device of yours, or create the space with `rtk space create --name \
-    NAME --without-separation`, which every member reads before joining";
+    NAME --without-separation`, which its label and every invitation to it then say";
 
 /// Search a transparent space's posts at its broker (PRD §6.10, §13.1).
 async fn search(

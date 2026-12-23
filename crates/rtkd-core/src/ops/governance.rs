@@ -1153,7 +1153,9 @@ async fn accept_invitation(
         .ok_or_else(|| Error::refused(Outcome::NotFound, "airlock"))?
         .space;
     if confirmation.statement.decision == rtk_proto::CeremonyDecision::Decline {
-        sdk.decline_from_airlock(space).await.map_err(domain)?;
+        sdk.decline_invitation(space, proposal)
+            .await
+            .map_err(domain)?;
         return crate::api::reported(operation, Outcome::NotAdmitted, None, None);
     }
     match sdk

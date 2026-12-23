@@ -153,6 +153,18 @@ pub(crate) fn declared(
 ) -> Result<Option<MemberPosture>> {
     Ok(signed(tx, trust, device, now)?.map(|value| value.statement))
 }
+/// Whether the principal has the controller keys `floor` asks for, counted from its credential: for
+/// a space without separation, where nobody has to declare a posture.
+pub(crate) fn enough_keys(
+    floor: &rtk_policy::TemplateFloor,
+    facts: &crate::facts::PrincipalFacts,
+) -> Result<()> {
+    let set = &facts.credential.statement.controller_set;
+    if set.as_ref().map_or(0, |set| set.keys().len()) < usize::from(floor.min_controller_keys) {
+        return Err(Outcome::SeparationRequired.into());
+    }
+    Ok(())
+}
 pub(crate) fn floor(
     tx: &Tx<'_>,
     now: Timestamp,
@@ -175,13 +187,7 @@ pub(crate) fn floor(
         crate::facts::load(tx, principal)?.ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
     if policy.floor.without_separation() {
         // The weakest class is enough here, and that is what an absent declaration stands for.
-        let set = &facts.credential.statement.controller_set;
-        let keys = set.as_ref().map_or(0, |set| set.keys().len());
-        return if keys < usize::from(policy.floor.min_controller_keys) {
-            Err(Outcome::SeparationRequired.into())
-        } else {
-            Ok(())
-        };
+        return enough_keys(&policy.floor, &facts);
     }
     // A root this endpoint learned of before the org's new posture leaves it without one for a
     // while. That is no word against the device: whatever needs the posture waits for it.
