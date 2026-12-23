@@ -202,9 +202,7 @@ impl Team {
             .rejoin_request(self.space, self.a.principal)
             .await
             .unwrap();
-        let removal = self.a.endpoint.readmit_remove(&request).await.unwrap();
-        self.ac.wait_accepted(removal, WAIT).await.unwrap();
-        let pending = self.a.endpoint.readmit_add(request).await.unwrap();
+        let pending = self.a.endpoint.readmit(request).await.unwrap();
         self.ac.wait_accepted(pending.commit, WAIT).await.unwrap();
         let welcome = self.a.endpoint.welcome(pending).await.unwrap();
         endpoint.accept_welcome(welcome).await.unwrap();

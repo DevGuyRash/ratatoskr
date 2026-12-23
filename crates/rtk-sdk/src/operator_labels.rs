@@ -85,6 +85,7 @@ pub(crate) fn record(
             if inclusion.origin != trust.origin {
                 return Err(Outcome::SignatureInvalid.into());
             }
+            trust.witnesses.validate()?;
             let freshness = rtk_kt::evaluate_freshness(
                 &inclusion.checkpoint,
                 None,

@@ -163,7 +163,12 @@ impl Trust {
             net::Destination::parse(&broker)
                 .map_err(|e| Error::new(e.outcome(), "broker endpoint"))?,
         ];
-        for witness in &self.kt.witnesses.witnesses {
+        // A log that only its own broker watches has no witness to ask (§7.6).
+        let witnesses = match self.kt.witnesses.is_member_operated() {
+            true => &[],
+            false => self.kt.witnesses.witnesses.as_slice(),
+        };
+        for witness in witnesses {
             destinations.push(
                 net::Destination::parse(&witness.cosigning_endpoint)
                     .map_err(|e| Error::new(e.outcome(), "witness endpoint"))?,
