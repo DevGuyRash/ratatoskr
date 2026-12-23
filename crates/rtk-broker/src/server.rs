@@ -492,6 +492,9 @@ where
     if path == "/v1/enrollment/device-code" {
         return device_code(&server, request, ip).await;
     }
+    if method == Method::POST && path == "/v1/enrollment/request" {
+        return enrollment_request(&server, request, ip).await;
+    }
     if method == Method::POST
         && let Some(registration) = path.strip_prefix("/ratatoskr-ingest/")
     {
@@ -521,7 +524,7 @@ where
         (Method::POST, "/v1/session/hello") => session_hello(server, request).await,
         (Method::POST, "/v1/session/prove") => {
             let binding = server.binding(browser, exporter);
-            session_prove(server, request, binding).await
+            session_prove(server, request, ip, binding).await
         }
         (Method::POST, "/v1/frames") => frames(server, request).await,
         (Method::GET, "/v1/poll") => poll(server, request).await,
@@ -581,6 +584,7 @@ where
 async fn session_prove<P, J>(
     server: Arc<Server<P, J>>,
     request: Request<Incoming>,
+    ip: IpAddr,
     binding: ChannelBinding,
 ) -> Response<Body>
 where
@@ -600,7 +604,7 @@ where
     let idle = Duration::from_millis(server.shared.limits.long_poll_ms);
     match server
         .sessions
-        .prove(&server.shared, prove, binding, Liveness::https(idle))
+        .prove(&server.shared, prove, ip, binding, Liveness::https(idle))
         .await
         .and_then(|session| ready_frame(&session))
     {
@@ -1130,7 +1134,7 @@ where
             .collect()
             .await
     else {
-        return not_found();
+        return unanswered();
     };
     let body = body.to_bytes();
     let Ok(encoded) = shared
@@ -1138,16 +1142,23 @@ where
         .compute()
         .submit(move || response.encapsulate(status, &body))
     else {
-        return respond(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "text/plain",
-            Bytes::from_static(b"overloaded"),
-        );
+        return unanswered();
     };
     match encoded.await {
         Ok(Ok(body)) => respond(StatusCode::OK, "message/ohttp-res", body.into()),
-        _ => not_found(),
+        _ => unanswered(),
     }
+}
+
+/// The relayed request was carried out and its answer cannot be sealed: neither a refusal nor a
+/// reason to believe that nothing happened.
+#[cfg(feature = "ohttp")]
+fn unanswered() -> Response<Body> {
+    respond(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "text/plain",
+        Bytes::from_static(b"outcome-unknown"),
+    )
 }
 
 fn percent_decode(text: &str) -> String {
@@ -1262,6 +1273,67 @@ where
                 _ => overloaded(StatusCode::SERVICE_UNAVAILABLE, later),
             }
         }
+    }
+}
+
+/// Relay a request of a device without an identity to its org's authority and answer with what
+/// that says (§4.2, §4.6). An org this broker does not serve is not found.
+async fn enrollment_request<P, J>(
+    server: &Server<P, J>,
+    request: Request<Incoming>,
+    ip: IpAddr,
+) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let shared = &server.shared;
+    if request.uri().query().is_some()
+        || request.headers().contains_key(header::ORIGIN)
+        || shared.journals.mode() != crate::ServingMode::Serving
+    {
+        return closing(not_found());
+    }
+    if !shared.limiter.allow(
+        "enrollment",
+        &[(Subject::Address(ip), shared.rates.sessions)],
+        shared.now(),
+    ) {
+        return closing(overloaded(
+            StatusCode::TOO_MANY_REQUESTS,
+            rtk_types::DurationMs::from_millis(shared.rates.sessions.per_ms),
+        ));
+    }
+    let limit = crate::enrollment_relay::MAX_BODY + 1024;
+    let body = match read_body(shared, request.into_body(), limit).await {
+        Ok(body) => body,
+        Err(error) => return error.response(),
+    };
+    let Ok(post) = crate::wire::decode::<crate::wire::EnrollmentPost>(&body) else {
+        return closing(not_found());
+    };
+    if shared.anchor(post.org).is_none() || post.body.len() > crate::enrollment_relay::MAX_BODY {
+        return closing(not_found());
+    }
+    let mut held = match shared.enrollment_relay.hold(post.org, post.body) {
+        Ok(held) => held,
+        Err(error) => return enrollment_failure(error),
+    };
+    let waited = tokio::time::timeout(
+        Duration::from_millis(shared.limits.long_poll_ms),
+        &mut held.answer,
+    );
+    tokio::select! {
+        () = shared.cancel.cancelled() => closing(not_found()),
+        answer = waited => match answer {
+            Ok(Ok(answer)) => respond(
+                StatusCode::OK,
+                "application/octet-stream",
+                Bytes::from(answer),
+            ),
+            // The authority is not attached now. Nothing was decided; the device may ask again.
+            _ => enrollment_failure(BrokerError::refused(Outcome::TargetUnavailable)),
+        },
     }
 }
 
@@ -1390,7 +1462,11 @@ where
         };
     }
     let kt = shared.kt.clone();
-    let result = crate::space::run_compute(&shared, move || kt.lookup(identifier.clone())).await;
+    let result = crate::space::run_compute(&shared, move || {
+        kt.require_complete()?;
+        kt.lookup(identifier.clone())
+    })
+    .await;
     match result {
         Ok(LookupResult::Found(found)) => match rtk_codec::to_vec(&*found) {
             Ok(bytes) => respond(
@@ -1529,6 +1605,7 @@ where
     } else {
         Bytes::new()
     };
+    let posted = !body.is_empty();
     let fetch = crate::router::LinkRequest {
         post,
         id: id.clone(),
@@ -1539,13 +1616,16 @@ where
         authority: crate::context::authority(&shared),
     };
     // A stalled link service, or an answer that is long in coming, never holds the request past
-    // shutdown.
+    // shutdown. What a `POST` brought may have been taken by then.
     let mut answer = tokio::select! {
         answer = shared
             .pools
             .get(crate::pool::PoolClass::Links)
             .run(id.as_bytes(), service.serve(fetch)) => answer,
-        () = shared.cancel.cancelled() => return closing(not_found()),
+        () = shared.cancel.cancelled() => Ok(match posted {
+            true => service.interrupted(),
+            false => LinkAnswer::NotFound,
+        }),
     };
     while let Ok(LinkAnswer::Later {
         answer: later,
@@ -1600,6 +1680,7 @@ where
     let member_operated = server.member_operated_log;
     let now = shared.now();
     let note = crate::space::run_compute(&shared, move || {
+        kt.require_complete()?;
         let note = kt.checkpoint(keys.kt_log())?;
         if !member_operated {
             return Ok(note);
@@ -1640,7 +1721,11 @@ where
         size,
         root,
     };
-    match shared.kt.consistency(&old) {
+    match shared
+        .kt
+        .require_complete()
+        .and_then(|()| shared.kt.consistency(&old))
+    {
         Ok(proof) => respond(StatusCode::OK, "application/octet-stream", proof.into()),
         Err(_) => not_found(),
     }
@@ -1677,7 +1762,7 @@ where
         return not_found();
     };
     let upgraded = hyper::upgrade::on(&mut request);
-    let shared = server.shared.clone();
+    let (shared, ip) = (server.shared.clone(), conn.ip);
     shared.tracker.spawn(async move {
         let _permit = permit;
         let deadline = Duration::from_millis(server.shared.limits.handshake_timeout_ms);
@@ -1696,7 +1781,7 @@ where
         let ws =
             WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config))
                 .await;
-        if let Err(error) = ws_session(server, ws, binding).await {
+        if let Err(error) = ws_session(server, ws, ip, binding).await {
             tracing::debug!(%error, "websocket session ended");
         }
     });
@@ -1732,6 +1817,7 @@ where
 async fn ws_session<P, J, S>(
     server: Arc<Server<P, J>>,
     mut ws: WebSocketStream<S>,
+    ip: IpAddr,
     binding: ChannelBinding,
 ) -> BrokerResult<()>
 where
@@ -1773,7 +1859,7 @@ where
                     let liveness = Liveness::wss(probes.clone());
                     match server
                         .sessions
-                        .prove(&shared, prove, binding, liveness)
+                        .prove(&shared, prove, ip, binding, liveness)
                         .await
                     {
                         Ok(session) => {

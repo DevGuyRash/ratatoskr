@@ -100,9 +100,9 @@ pub(super) async fn dispatch(
             compose.wake = input.wake;
             compose.wake_targets = input.wake_targets.into_iter().collect();
             compose.derivative_policy = input.derivative_policy.unwrap_or_default();
-            compose.burn = input.burn.map(|triggers| rtk_proto::HeaderBurnClass {
-                triggers: rtk_types::BurnClass::new(triggers),
-                hide_until_floor: false,
+            compose.burn = input.burn.map(|burn| rtk_proto::HeaderBurnClass {
+                triggers: rtk_types::BurnClass::new(burn.triggers),
+                hide_until_floor: burn.hide_until_floor,
             });
             let queued_send = endpoint
                 .endpoint()
@@ -209,6 +209,21 @@ pub(super) async fn dispatch(
         (OperationId::MessageCrossPost, Request::MessageCrossPost(input)) => {
             cross_post(operation, input, &endpoint, &context).await
         }
+        (OperationId::MessageReshare, Request::MessageReshare(input)) => {
+            reshare(operation, input, &endpoint, &context).await
+        }
+        (OperationId::BurnOwnCopy, Request::BurnOwnCopy(input)) => {
+            entry(&endpoint, input.message).await?;
+            endpoint
+                .endpoint()
+                .burn_own_copy(input.message)
+                .await
+                .map_err(domain)?;
+            context
+                .changes
+                .send_modify(|value| *value = value.wrapping_add(1));
+            crate::api::completed(operation, input)
+        }
         (OperationId::AttachmentRead, Request::AttachmentRead(input)) => {
             let blobs = endpoint.sequencer().await?;
             attachment_read(input, endpoint.endpoint(), blobs.as_ref()).await
@@ -308,6 +323,9 @@ pub(super) async fn dispatch(
             crate::api::completed(operation, super::thread::page(items, &page)?)
         }
         (OperationId::ApprovalPropose, Request::ApprovalPropose(input)) => {
+            if let Some(refusal) = super::needs_device(operation, &endpoint).await? {
+                return Ok(refusal);
+            }
             // The request's typed arguments decide what the human is shown; the ask itself may
             // have been written by anyone in the space.
             let ask = endpoint
@@ -393,9 +411,13 @@ pub(super) async fn dispatch(
             let accepted = client.burn(signed).await.map_err(domain)?;
             crate::api::completed(
                 operation,
-                rtk_api::dto::Committed {
+                rtk_api::dto::BurnResult {
                     generation: accepted.statement.generation,
                     seq: accepted.statement.seq,
+                    #[cfg(feature = "notify")]
+                    copies: super::bridge::enabled::copies(&endpoint, input.message).await,
+                    #[cfg(not(feature = "notify"))]
+                    copies: Vec::new(),
                 },
             )
         }
@@ -463,6 +485,59 @@ async fn require_attachment_read(
         return Err(Error::refused(Outcome::NotVisible, "attachment read right"));
     }
     Ok(())
+}
+
+/// Queue the copies for the newcomers and wait for the broker to sequence them.
+async fn reshare(
+    operation: OperationId,
+    input: rtk_api::dto::ReshareRequest,
+    endpoint: &EndpointRuntime,
+    context: &DispatchContext,
+) -> Result<Value> {
+    let intent = intent_digest(operation, &input)?;
+    let queued = endpoint
+        .endpoint()
+        .reshare(
+            input.messages,
+            input.to.into_iter().collect(),
+            input.idempotency_key,
+            intent,
+        )
+        .await
+        .map_err(domain)?;
+    context
+        .changes
+        .send_modify(|value| *value = value.wrapping_add(1));
+    let pending = || {
+        crate::api::reported(
+            operation,
+            Outcome::DurablyQueued,
+            None,
+            Some("the copies are queued; they are sent when the broker is reachable"),
+        )
+    };
+    let Ok(client) = endpoint.sequencer().await else {
+        return pending();
+    };
+    client.flush();
+    let mut results = Vec::new();
+    for id in queued {
+        match client
+            .wait_accepted(id, std::time::Duration::from_secs(20))
+            .await
+        {
+            Ok(_) => {}
+            Err(error) if error.outcome() == Outcome::DurablyQueued => return pending(),
+            Err(error) => return Err(domain(error)),
+        }
+        results.push(rtk_api::dto::SendResult {
+            message: endpoint.endpoint().sent_ref(id).await.map_err(domain)?,
+            requested: rtk_types::WakeLevel::None,
+            granted: rtk_types::WakeLevel::None,
+            wake_outcome: None,
+        });
+    }
+    crate::api::completed(operation, results)
 }
 
 async fn cross_post(
@@ -708,7 +783,7 @@ pub(super) async fn queued_changes(
 }
 
 /// What an agent is told when its automatic replies stop (§6.7 rule 6).
-const REPLIES_STOPPED: &str = "PRD §6.7: automatic replies in this conversation have reached \
+pub(super) const REPLIES_STOPPED: &str = "PRD §6.7: automatic replies in this conversation have reached \
     their limit. Ask your controller; send a reply a person asked for with `automatic: false` \
     (`rtk send --directed`)";
 
@@ -731,7 +806,7 @@ pub(super) async fn read(
     read_endpoint(endpoint.endpoint(), message).await
 }
 
-pub(super) async fn read_endpoint(
+pub(crate) async fn read_endpoint(
     endpoint: &rtk_sdk::Endpoint,
     message: rtk_types::MessageRef,
 ) -> Result<rtk_api::dto::MessageView> {
@@ -783,7 +858,7 @@ async fn inbox_page(
     })
 }
 
-pub(super) fn hidden(outcome: &Outcome) -> bool {
+pub(crate) fn hidden(outcome: &Outcome) -> bool {
     matches!(
         outcome,
         Outcome::NotVisible | Outcome::TargetBurned | Outcome::BurnedBeforeDelivery

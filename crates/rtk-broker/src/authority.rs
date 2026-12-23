@@ -156,6 +156,45 @@ where
     if principal != caller.principal || shared.is_revoked(caller.principal, caller.device).await? {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
+    commit_revocation(shared, sessions, &caller.credential, submit).await
+}
+
+/// Expel a principal on the word of the identity authority that certified it (§4.1, §4.7): its
+/// sessions end, nothing it sends is taken, and it is certified no more.
+pub(crate) async fn revoke_member<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    sessions: &Sessions,
+    submit: crate::wire::MemberRevoke,
+) -> BrokerResult<AuthorityAck>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let RevocationTarget::Principal(principal) = submit.revocation.target else {
+        return Err(BrokerError::refused(Outcome::PolicyDenied));
+    };
+    crate::identity::authority_access(shared, &submit.access, principal).await?;
+    // As of its issuance: one that lapsed since still says whose it is.
+    let credential = &submit.credential;
+    let verified =
+        crate::session::verify_credential(shared, credential, credential.statement.issued_at)
+            .await?;
+    if verified.principal_id != principal {
+        return Err(BrokerError::refused(Outcome::PolicyDenied));
+    }
+    commit_revocation(shared, sessions, credential, submit.revocation).await
+}
+
+async fn commit_revocation<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    sessions: &Sessions,
+    credential: &rtk_proto::Signed<rtk_proto::PrincipalCredential>,
+    submit: RevokeSubmit,
+) -> BrokerResult<AuthorityAck>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
     let now = shared.now();
     let skew = if submit.requested_at > now {
         submit.requested_at.saturating_since(now)
@@ -183,7 +222,7 @@ where
             &event,
             event.dedup_key()?,
             crate::journal::AuthorityData {
-                credential: Some(caller.credential.clone()),
+                credential: Some(credential.clone()),
                 ..Default::default()
             },
             |_| Box::pin(async { Ok(()) }),
@@ -193,9 +232,9 @@ where
     // members' MLS Removes land; then every peer hears of it ahead of other traffic (§18.6).
     enforce(shared, sessions, &submit.target);
     if let Some(federation) = &shared.federation {
-        federation.broadcast(&caller.credential, &event);
+        federation.broadcast(credential, &event);
     }
-    tracing::info!(%principal, "revocation committed and enforced");
+    tracing::info!(?scope, "revocation committed and enforced");
     Ok(ack(&outcome))
 }
 
@@ -252,20 +291,10 @@ where
     let AuthorityEvent::Revocation { target, .. } = &event else {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     };
-    if let RevocationTarget::Secret { space, .. } = target {
-        let (reply, response) = tokio::sync::oneshot::channel();
-        crate::space::handle(shared, *space).submit(
-            crate::space::Command::SecretRevocation {
-                credential: Box::new(credential.clone()),
-                event,
-                local: false,
-                reply,
-            },
-            DurationMs::from_millis(shared.limits.retry_after_ms),
-        )?;
-        response
-            .await
-            .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))??;
+    // A secret's revocation is for the members of its space, who read it from the broker that
+    // sequences that space. This one cannot place it, which is no fault of the link's.
+    if matches!(target, RevocationTarget::Secret { .. }) {
+        tracing::debug!("a peer's revocation of a secret is not kept here");
         return Ok(());
     }
     let principal = match target {
@@ -307,14 +336,15 @@ where
     Ok(())
 }
 
-/// A secret revocation runs in the space actor. The domain service verifies entitlement;
-/// pinned org trust by itself never authorizes revoking an arbitrary secret.
+/// A secret revocation runs in the space actor. Whoever is in the space may have one journaled
+/// there with their name on it; whether it ends anything is for each holder to judge, who alone
+/// can read whose secret it is ([`crate::endpoint_feeds::RevokedSecret`]). It never crosses to a
+/// peer: no other broker sequences the space.
 pub(crate) async fn commit_secret<P, J>(
     shared: &Arc<Shared<P, J>>,
     lease: SequencerLease,
     credential: &rtk_proto::Signed<rtk_proto::PrincipalCredential>,
     event: AuthorityEvent,
-    local: bool,
 ) -> BrokerResult<AuthorityAck>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -328,18 +358,27 @@ where
     else {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     };
-    let service = shared
-        .secret_revocations
-        .as_ref()
-        .ok_or_else(|| BrokerError::refused(Outcome::PolicyDenied))?;
     let issuer =
         crate::session::verify_credential(shared, credential, credential.statement.issued_at)
             .await?;
-    tokio::select! {
-        result = tokio::time::timeout(std::time::Duration::from_millis(shared.limits.idle_timeout_ms), service.authorize(issuer.principal_id, *space, *handle)) => {
-            result.map_err(|_| BrokerError::refused(Outcome::PolicyInputStale))??;
+    if let Some(service) = &shared.secret_revocations {
+        tokio::select! {
+            result = tokio::time::timeout(std::time::Duration::from_millis(shared.limits.idle_timeout_ms), service.authorize(issuer.principal_id, *space, *handle)) => {
+                result.map_err(|_| BrokerError::refused(Outcome::PolicyInputStale))??;
+            }
+            () = shared.cancel.cancelled() => return Err(BrokerError::refused(Outcome::TargetUnavailable)),
         }
-        () = shared.cancel.cancelled() => return Err(BrokerError::refused(Outcome::TargetUnavailable)),
+    } else {
+        let roster = shared
+            .journals
+            .primary
+            .read_register(*space, crate::space::roster_key())
+            .await?
+            .ok_or_else(BrokerError::not_found)?;
+        let roster: crate::wire::Roster = decode(&roster)?;
+        if roster.devices_of(issuer.principal_id).next().is_none() {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
     }
     if shared.leases.held(Scope::Space(*space)) != Some(lease) {
         return Err(BrokerError::refused(Outcome::Fenced));
@@ -357,9 +396,6 @@ where
             |_| Box::pin(async { Ok(()) }),
         )
         .await?;
-    if local && let Some(federation) = &shared.federation {
-        federation.broadcast(credential, &event);
-    }
     Ok(ack(&outcome))
 }
 
@@ -408,7 +444,10 @@ where
                 let Some((event, data)) = crate::journal::recorded_event(entry.body())? else {
                     continue;
                 };
-                if !matches!(event, AuthorityEvent::Revocation { .. }) {
+                let AuthorityEvent::Revocation { target, .. } = &event else {
+                    continue;
+                };
+                if matches!(target, RevocationTarget::Secret { .. }) {
                     continue;
                 }
                 let credential = match data.credential {

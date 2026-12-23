@@ -23,6 +23,8 @@ pub struct ExplainResult {
     pub detail: Option<serde_json::Value>,
     pub lifecycle: Vec<TraceStep>,
     pub wake: Option<WakeTrace>,
+    /// What each device reported about the message (PRD §9.2). No receipt implies another.
+    pub receipts: Vec<ReceiptTrace>,
     pub denials: Vec<DenialTrace>,
     pub budgets: Vec<BudgetTrace>,
     #[serde(deserialize_with = "attempt_traces")]
@@ -61,6 +63,21 @@ pub struct TraceStep {
     pub at: Timestamp,
     #[schemars(with = "Option<Via<Outcome>>")]
     pub outcome: Option<Outcome>,
+}
+
+/// One device's receipt: what it observed, through which wake tier, and no more than that.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ReceiptTrace {
+    /// The receipt kind as PRD §9.2 names it.
+    pub kind: String,
+    #[schemars(with = "Via<DeviceId>")]
+    pub device: DeviceId,
+    #[schemars(with = "Option<Via<WakeTier>>")]
+    pub tier: Option<WakeTier>,
+    #[schemars(with = "Via<Timestamp>")]
+    pub at: Timestamp,
+    /// What the receipt establishes.
+    pub meaning: String,
 }
 
 /// Requested and granted wake are never conflated.
@@ -215,6 +232,8 @@ pub struct PreflightResult {
     pub approval_required: bool,
     pub ceremony_required: bool,
     pub unavailable: Vec<UnavailableGuarantee>,
+    /// The andons in force in the action's space (§14.5), which consent does not lift.
+    pub andons: Vec<AndonView>,
     /// Full resulting template policy, previewed without creating a space.
     #[schemars(with = "Option<Via<rtk_policy::TemplatePolicy>>")]
     pub template_policy: Option<rtk_policy::TemplatePolicy>,

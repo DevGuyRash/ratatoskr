@@ -498,6 +498,12 @@ pub async fn detach(
         registration.config().id,
     );
     registration.remove(&journal).await?;
+    // The bridge is still a member: whoever reads it is told that it speaks for the platform no
+    // more. Detaching again says so again, should this not have been queued.
+    endpoint
+        .announce_detached(registration.config().space, registration.config().id)
+        .await
+        .map_err(mapped)?;
     journal.removal().ok_or(Error(Outcome::JournalUnavailable))
 }
 
@@ -509,6 +515,14 @@ pub async fn admit(
     client: &rtk_sdk::BrokerClient,
     offer: rtk_sdk::JoinOffer,
 ) -> Result<rtk_sdk::Welcome> {
+    let (space, bridge) = (
+        offer.invitation.statement.space,
+        offer.certificate.statement.principal,
+    );
+    endpoint
+        .prepare_introductions(client, None, space, bridge)
+        .await
+        .map_err(mapped)?;
     let pending = endpoint.admit(offer).await.map_err(mapped)?;
     endpoint
         .bind_native_admission(pending)

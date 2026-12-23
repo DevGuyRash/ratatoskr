@@ -422,6 +422,17 @@ impl Extensions {
         self.recover(endpoint, client).await;
         let instance = self.instance(endpoint.device(), space, namespace).await?;
         let _lifecycle = instance.lifecycle.lock().await;
+        let held = self.instances.lock().await;
+        if !held
+            .get(&(space, namespace.to_owned()))
+            .is_some_and(|kept| Arc::ptr_eq(kept, &instance))
+        {
+            return Err(Error::refused(
+                Outcome::CasConflict,
+                "the extension was removed meanwhile; install it again",
+            ));
+        }
+        drop(held);
         if let Some(live) = instance.running() {
             return Ok(Installation {
                 instance: instance.id,
@@ -930,6 +941,26 @@ impl Extensions {
                 tracing::info!(target: "rtk_extension", extension = %instance.id, message = %log);
             }
         }
+        // Like the logs above: what the process hands over counts only under a grant this
+        // endpoint admitted.
+        if admitted.holds(&Capability::Output, endpoint.now())
+            && live
+                .package
+                .package
+                .manifest
+                .output_destinations
+                .contains(super::defects::DESTINATION)
+        {
+            for sent in
+                super::defects::dispatch(endpoint, &operation, space, held.thread, request, &result)
+                    .await?
+            {
+                client
+                    .wait_accepted(sent, BROKER_WAIT)
+                    .await
+                    .map_err(domain)?;
+            }
+        }
         if !performed {
             let body = rtk_codec::to_vec(&(result.value, &result.output))
                 .map_err(|_| Error::malformed("extension output"))?;
@@ -1064,41 +1095,7 @@ impl Extensions {
         .await?;
         // Validated and declared. From here no new request may start under the generation being
         // replaced (§16.5 step 2); the guard lets them start again however this ends.
-        instance
-            .running
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .quiescing = true;
-        let _resume = Resume(&instance);
-        let quiesce = self
-            .catalog
-            .provision()
-            .budgets
-            .invocation
-            .wall_clock
-            .min(rtk_types::DurationMs::from_secs(10));
-        // Let the requests that are running finish: they may be waiting on this process for an
-        // effect, which the child cannot be told of while it is busy swapping.
-        let drain_until =
-            tokio::time::Instant::now() + std::time::Duration::from_millis(quiesce.as_millis());
-        while !instance
-            .running
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .requests
-            .is_empty()
-            && tokio::time::Instant::now() < drain_until
-        {
-            tokio::time::sleep(POLL).await;
-        }
-        // Then cancel the asynchronous host calls of what is still running (§16.5 step 2). An
-        // effect already journaled stays in the journal as it stood and is reported below.
-        instance
-            .running
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .cancel
-            .cancel();
+        let _resume = self.quiesce(&instance).await;
         let mut report = match instance
             .exchange(Command::Swap {
                 package: candidate.package.clone(),
@@ -1223,6 +1220,98 @@ impl Extensions {
         })
     }
 
+    /// Start no new request, let the running ones finish, then cancel what is left. An effect
+    /// already journaled stays in the journal as it stood. Requests start again when the guard
+    /// goes.
+    async fn quiesce<'a>(&self, instance: &'a Instance) -> Resume<'a> {
+        let running = || instance.running.lock().unwrap_or_else(|e| e.into_inner());
+        running().quiescing = true;
+        let resume = Resume(instance);
+        let allowed = self
+            .catalog
+            .provision()
+            .budgets
+            .invocation
+            .wall_clock
+            .min(rtk_types::DurationMs::from_secs(10));
+        // Let the requests that are running finish: they may be waiting on this process for an
+        // effect, which the child cannot be told of while it is busy.
+        let until =
+            tokio::time::Instant::now() + std::time::Duration::from_millis(allowed.as_millis());
+        while !running().requests.is_empty() && tokio::time::Instant::now() < until {
+            tokio::time::sleep(POLL).await;
+        }
+        running().cancel.cancel();
+        resume
+    }
+
+    /// Remove the extension of `namespace` from `space`: stop its process, take back what it
+    /// declared and forget the module and the state it kept there, so that a later installation
+    /// starts from the operator's catalog. The operator's module stays in the catalog, and an
+    /// effect it began stays in the journal and the reconciliation inbox. An extension that this
+    /// daemon has not started again since a restart is removed the same way.
+    ///
+    /// Whoever runs this endpoint may stop what runs on it: no right in the space is asked for,
+    /// and the process has ended before `client`, the broker session, is waited for. Without a
+    /// session what it declared stands until this is asked again.
+    pub async fn remove(
+        &self,
+        endpoint: &Endpoint,
+        client: impl Future<Output = Result<Arc<BrokerClient>>>,
+        space: SpaceId,
+        namespace: &str,
+    ) -> Result<RegistrationId> {
+        let id = Self::instance_id(endpoint.device(), space, namespace)?;
+        let key = (space, namespace.to_owned());
+        let instances = self.instances.lock().await;
+        let Some(instance) = instances.get(&key).cloned() else {
+            let held = Self::state(endpoint, space, id).await?;
+            if held.module_hash.is_none() && held.declared.is_empty() {
+                return Err(Error::refused(Outcome::NotFound, "extension installation"));
+            }
+            // Nothing of it runs. The map stays locked, so that no first installation starts
+            // while its declaration is taken back.
+            self.forget(endpoint, client, space, id).await?;
+            return Ok(id);
+        };
+        drop(instances);
+        let lifecycle = instance.lifecycle.lock().await;
+        let resume = self.quiesce(&instance).await;
+        instance.role.clone().stop().await?;
+        *instance.live.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.forget(endpoint, client, space, id).await?;
+        // Its place is free for another extension.
+        self.instances.lock().await.remove(&key);
+        if let Some(supervisor) = instance.supervisor.lock().await.take() {
+            let _ = supervisor.shutdown().await;
+        }
+        drop((resume, lifecycle));
+        Ok(id)
+    }
+
+    /// Forget an instance that no longer runs, so that no start of the daemon installs it again,
+    /// and take back what it declared.
+    async fn forget(
+        &self,
+        endpoint: &Endpoint,
+        client: impl Future<Output = Result<Arc<BrokerClient>>>,
+        space: SpaceId,
+        id: RegistrationId,
+    ) -> Result<()> {
+        self.update(endpoint, space, id, |state| {
+            state.module_hash = None;
+            state.checkpoint = None;
+        })
+        .await?;
+        let taken_back = async { self.settle(endpoint, &*client.await?, space, id, &[]).await };
+        taken_back.await.map_err(|error: Error| {
+            Error::refused(
+                error.outcome(),
+                "the extension is stopped and removed here; remove it again to take back what it declared",
+            )
+        })
+    }
+
     /// What the guest has committed, once no invocation is running.
     async fn take_checkpoint(instance: &Instance) -> Result<InstanceCheckpoint> {
         match instance.exchange(Command::Checkpoint).await? {
@@ -1278,7 +1367,10 @@ impl Extensions {
     async fn checkpoint(&self, endpoint: &Endpoint, instance: &Instance) -> Result<()> {
         let checkpoint = Self::settled_checkpoint(endpoint, instance).await?;
         self.update(endpoint, instance.space, instance.id, |state| {
-            state.checkpoint = Some(checkpoint)
+            // One that was removed while its last invocation ended keeps nothing.
+            if state.module_hash.is_some() {
+                state.checkpoint = Some(checkpoint)
+            }
         })
         .await
     }

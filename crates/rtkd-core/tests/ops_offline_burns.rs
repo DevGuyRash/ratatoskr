@@ -4,6 +4,8 @@
 
 #[path = "support/ops_l_api.rs"]
 mod api;
+#[path = "support/identity.rs"]
+mod identity;
 #[path = "support/governance.rs"]
 mod support;
 
@@ -22,6 +24,21 @@ impl Away {
         Self {
             f: Fixture::new().await,
         }
+    }
+    /// After the burn of `gone`: the member returns, gets what followed, and its space goes on.
+    async fn returns_past(&self, gone: MessageRef) {
+        let after = self.send(self.compose("after").await).await;
+        let client = self.come_back().await;
+        self.reads(1, after).await;
+        let state = self
+            .endpoint(1)
+            .space_info(self.f.space)
+            .await
+            .unwrap()
+            .state;
+        assert_eq!(state, rtk_sdk::SpaceState::Active);
+        assert_eq!(self.status(1, gone).await, Some(HistoryStatus::Burned));
+        client.close().await;
     }
     fn endpoint(&self, member: usize) -> &rtk_sdk::Endpoint {
         self.f.members[member].endpoint()
@@ -59,6 +76,12 @@ impl Away {
         self.connect(1).await
     }
     async fn connect(&self, member: usize) -> BrokerClient {
+        let client = self.connect_only(member).await;
+        // The daemon releases its cursors and its outbox once its broker session is set up.
+        client.flush();
+        client
+    }
+    async fn connect_only(&self, member: usize) -> BrokerClient {
         let provision: rtkd_core::endpoint::RemoteBrokerProvision = rtk_codec::from_slice(
             &std::fs::read(self.f.dirs[member].path().join("remote-broker.rce")).unwrap(),
         )
@@ -71,8 +94,6 @@ impl Away {
         .unwrap();
         let client = BrokerClient::start_bootstrap(self.endpoint(member).clone(), connector);
         client.connected(WAIT).await.unwrap();
-        // The daemon releases its cursors and its outbox once its broker session is set up.
-        client.flush();
         client
     }
     async fn reads(&self, member: usize, message: MessageRef) {
@@ -115,6 +136,7 @@ enum By {
 /// While the second member is away, `count` messages burn; then it comes back.
 async fn burned_while_away(by: By, count: usize) {
     let away = Away::new().await;
+    let member = api::Api::start(away.f.dirs[1].path(), away.f.members[1].clone()).await;
     let before = away.send(away.compose("before").await).await;
     away.reads(1, before).await;
     away.leave().await;
@@ -149,10 +171,18 @@ async fn burned_while_away(by: By, count: usize) {
             "{:?}",
             message.seq
         );
-        assert!(matches!(
-            rtk_types::HasOutcome::outcome(&away.endpoint(1).body(*message).await.unwrap_err()),
-            Outcome::TargetBurned | Outcome::BurnedBeforeDelivery
-        ));
+        let request = MessageRequest { message: *message };
+        let read = member.call::<ops::MessageRead>(&request).await.reply;
+        assert!(
+            matches!(
+                read,
+                Reply::Reported {
+                    outcome: Outcome::BurnedBeforeDelivery,
+                    ..
+                }
+            ),
+            "{read:?}"
+        );
     }
     assert_eq!(
         away.endpoint(1)
@@ -174,6 +204,7 @@ async fn burned_while_away(by: By, count: usize) {
     let live = away.send(away.compose("live again").await).await;
     away.reads(1, live).await;
     client.close().await;
+    member.close().await;
     away.f.close().await;
 }
 
@@ -381,5 +412,288 @@ async fn a_role_change_past_the_ceiling_is_missed_openly() {
     owner_client.close().await;
     client.close().await;
     owner.close().await;
+    away.f.close().await;
+}
+
+/// An endpoint of an earlier version stopped at the burned position, with the notice held behind
+/// it and nothing that ties the two together. It comes back by itself when it connects. Until
+/// then, and whenever the broker claims a burn without proving it, `daemon.status` names the space
+/// and the position (PRD §8.6, §21.3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_already_stopped_there_recovers_when_it_connects() {
+    let away = Away::new().await;
+    let space = away.f.space;
+    let member = api::Api::start(away.f.dirs[1].path(), away.f.members[1].clone()).await;
+    let before = away.send(away.compose("before").await).await;
+    away.reads(1, before).await;
+    away.leave().await;
+    let gone = away.send(away.compose("brief").await).await;
+    let request = away.endpoint(0).request_burn(gone).await.unwrap();
+    let annotation = away.f.members[0]
+        .sequencer()
+        .await
+        .unwrap()
+        .burn(request)
+        .await
+        .unwrap();
+    away.burned(gone).await;
+    let after = away.send(away.compose("after").await).await;
+    let stopped = away.endpoint(1).space_info(space).await.unwrap().cursor;
+    let proof = away.endpoint(0).message_tombstones(gone).await.unwrap();
+    let notice = rtk_broker::wire::Notice::Burn(proof[0].statement.notice().unwrap());
+    away.endpoint(1)
+        .apply_initial_broker_notice(rtk_broker::wire::NoticeDeliver::new(
+            annotation, notice, None,
+        ))
+        .await
+        .unwrap();
+    let held = async || api::completed(member.call::<ops::DaemonStatus>(&Empty {}).await).held;
+    assert_eq!(
+        held().await,
+        Some(Held::Delivery {
+            space,
+            seq: gone.seq,
+            outcome: Outcome::SignatureInvalid,
+        })
+    );
+    // The earlier version recorded no more than the held notice.
+    let database = rusqlite::Connection::open(away.f.dirs[1].path().join("endpoint.db")).unwrap();
+    database.busy_timeout(WAIT).unwrap();
+    assert_eq!(
+        database
+            .execute("DELETE FROM sdk_records WHERE kind='burned-ahead'", [])
+            .unwrap(),
+        1
+    );
+    drop(database);
+    assert_eq!(
+        away.endpoint(1).space_info(space).await.unwrap().cursor,
+        stopped
+    );
+    let client = away.come_back().await;
+    away.reads(1, after).await;
+    assert_eq!(away.status(1, gone).await, Some(HistoryStatus::Burned));
+    assert_eq!(held().await, None);
+    client.close().await;
+    member.close().await;
+    away.f.close().await;
+}
+
+/// PRD §4.5, §8.6: the sender replaced its device key after it sent, so the burned header and the
+/// burn's own signature are under different keys, neither of which the space may take for a
+/// forgery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_burn_after_the_senders_key_rotation_contradicts_nothing() {
+    let away = Away::new().await;
+    let owner = api::Api::start(away.f.dirs[0].path(), away.f.members[0].clone()).await;
+    // One message the member holds, one it never gets.
+    let held = away.send(away.compose("read before").await).await;
+    away.reads(1, held).await;
+    away.leave().await;
+    let gone = away.send(away.compose("under the old key").await).await;
+    let old_request = away.endpoint(0).request_burn(held).await.unwrap();
+    let old = away.endpoint(0).device_key();
+    let device = away.f.members[0].device();
+    let proposal = identity::proposed(
+        owner
+            .call::<ops::DeviceRotate>(&DeviceRequest { device })
+            .await,
+        Outcome::CeremonyRequired,
+    );
+    let confirmation =
+        identity::confirmation(&owner, away.endpoint(0), &away.f.devices[0], proposal).await;
+    owner
+        .call::<ops::Confirm>(&ConfirmRequest {
+            secret_grants: vec![],
+            confirmation: Some(confirmation),
+            proposal,
+        })
+        .await;
+    assert_ne!(away.endpoint(0).device_key(), old);
+    let client = away.f.members[0].sequencer().await.unwrap();
+    let request = away.endpoint(0).request_burn(gone).await.unwrap();
+    client.burn(request).await.unwrap();
+    // Signed before the rotation. When the broker still takes it, the member judges it by the key
+    // of then.
+    let taken = client.burn(old_request).await.is_ok();
+    away.returns_past(gone).await;
+    if taken {
+        until(async || away.status(1, held).await == Some(HistoryStatus::Burned)).await;
+    }
+    owner.close().await;
+    away.f.close().await;
+}
+
+/// PRD §8.5, §12.2: who may burn is judged at the time of the burn. A moderator whose role ran
+/// out before the member returned burned with every right.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_burn_under_a_right_that_ran_out_since_contradicts_nothing() {
+    let away = Away {
+        f: Fixture::with_members(3).await,
+    };
+    let space = away.f.space;
+    let owner = api::Api::start(away.f.dirs[0].path(), away.f.members[0].clone()).await;
+    let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+    let expires = now.saturating_add(DurationMs::from_secs(20));
+    let moderator = api::Api::start(away.f.dirs[2].path(), away.f.members[2].clone()).await;
+    let holder = away.f.members[2].principal();
+    moderate(&owner, &[&moderator], space, holder, Some(expires)).await;
+    until(async || away.endpoint(1).role_records(space).await.unwrap().len() == 1).await;
+    away.leave().await;
+    let gone = away.send(away.compose("against the rules").await).await;
+    away.reads(2, gone).await;
+    let request = away.endpoint(2).request_burn(gone).await.unwrap();
+    let client = away.f.members[2].sequencer().await.unwrap();
+    client.burn(request).await.unwrap();
+    until(async || rtk_env::Clock::now(&rtk_env::SystemClock) > expires).await;
+    away.returns_past(gone).await;
+    owner.close().await;
+    moderator.close().await;
+    away.f.close().await;
+}
+
+/// PRD §8.5: the daemon reads the burn feed before its spaces catch up. A burn by somebody who got
+/// the right meanwhile is judged once the member has applied what gave it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_burn_under_a_right_given_meanwhile_contradicts_nothing() {
+    let away = Away {
+        f: Fixture::with_members(3).await,
+    };
+    let space = away.f.space;
+    let owner = api::Api::start(away.f.dirs[0].path(), away.f.members[0].clone()).await;
+    let moderator = api::Api::start(away.f.dirs[2].path(), away.f.members[2].clone()).await;
+    let held = away.send(away.compose("everybody read this").await).await;
+    away.reads(1, held).await;
+    away.reads(2, held).await;
+    let own = away.send(away.compose("and this").await).await;
+    away.reads(1, own).await;
+    away.leave().await;
+    moderate(
+        &owner,
+        &[&moderator],
+        space,
+        away.f.members[2].principal(),
+        None,
+    )
+    .await;
+    let request = away.endpoint(2).request_burn(held).await.unwrap();
+    let client = away.f.members[2].sequencer().await.unwrap();
+    client.burn(request).await.unwrap();
+    // Its author burned the other one, which nothing has to wait for.
+    let request = away.endpoint(0).request_burn(own).await.unwrap();
+    let client = away.f.members[0].sequencer().await.unwrap();
+    client.burn(request).await.unwrap();
+    let after = away.send(away.compose("after").await).await;
+
+    // As the daemon does: the feed first, then the cursors.
+    let client = away.connect_only(1).await;
+    client.refresh_authority().await.unwrap();
+    assert_eq!(
+        away.endpoint(1).space_info(space).await.unwrap().state,
+        rtk_sdk::SpaceState::Active
+    );
+    assert_eq!(away.status(1, own).await, Some(HistoryStatus::Burned));
+    assert_ne!(away.status(1, held).await, Some(HistoryStatus::Burned));
+    client.flush();
+    away.reads(1, after).await;
+    until(async || away.status(1, held).await == Some(HistoryStatus::Burned)).await;
+    client.refresh_authority().await.unwrap();
+    assert_eq!(
+        away.endpoint(1).space_info(space).await.unwrap().state,
+        rtk_sdk::SpaceState::Active
+    );
+    client.close().await;
+    owner.close().await;
+    moderator.close().await;
+    away.f.close().await;
+}
+
+/// Give `holder` the right to burn, and wait until `others` know.
+async fn moderate(
+    owner: &api::Api,
+    others: &[&api::Api],
+    space: rtk_types::SpaceId,
+    holder: rtk_types::PrincipalId,
+    expires: Option<rtk_types::Timestamp>,
+) {
+    owner
+        .call::<ops::RoleCreate>(&RoleWriteRequest {
+            space,
+            role: "moderator".into(),
+            if_generation: rtk_types::Generation(0),
+            rights: vec![rtk_policy::Right::new("burn").unwrap()],
+            constraints: Vec::new(),
+            holders: vec![holder],
+            parents: Vec::new(),
+            expires,
+            reason: "to keep order".into(),
+            stop: Vec::new(),
+        })
+        .await;
+    let role = RoleRequest {
+        space,
+        role: "moderator".into(),
+    };
+    for api in std::iter::once(&owner).chain(others) {
+        until(async || {
+            matches!(
+                api.call::<ops::RoleGet>(&role).await.reply,
+                Reply::Completed { .. }
+            )
+        })
+        .await;
+    }
+}
+
+/// PRD §8.5: a very long absence. The member is back within seconds and its session holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "3,000 burned positions take minutes to make; run by name"]
+async fn three_thousand_burned_positions_hold_nothing_up() {
+    let away = Away::new().await;
+    away.leave().await;
+    let client = away.f.members[0].sequencer().await.unwrap();
+    let live = away.send(away.compose("still there").await).await;
+    let mut last = None;
+    for index in 0..3_000 {
+        let mut compose = away.compose(&format!("brief {index}")).await;
+        compose.burn = Some(rtk_proto::HeaderBurnClass {
+            triggers: BurnClass::new([BurnTrigger::AfterDuration {
+                after: DurationMs::from_secs(1),
+            }]),
+            hide_until_floor: false,
+        });
+        last = Some(away.endpoint(0).send(compose).await.unwrap());
+    }
+    let last = last.unwrap();
+    client
+        .wait_accepted(last, std::time::Duration::from_secs(1_800))
+        .await
+        .unwrap();
+    let last = away.endpoint(0).sent_ref(last).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(1_800), async {
+        while away.status(0, last).await != Some(HistoryStatus::Burned) {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let after = away.send(away.compose("after").await).await;
+    let started = std::time::Instant::now();
+    let back = away.come_back().await;
+    tokio::time::timeout(std::time::Duration::from_secs(300), async {
+        while away.endpoint(1).body(after).await.is_err() {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("everything after 3,000 burned positions");
+    println!("3,000 burned positions: back after {:?}", started.elapsed());
+    away.reads(1, live).await;
+    assert_eq!(away.status(1, last).await, Some(HistoryStatus::Burned));
+    assert!(matches!(
+        *back.status().borrow(),
+        rtk_sdk::ClientStatus::Connected { .. }
+    ));
+    back.close().await;
     away.f.close().await;
 }

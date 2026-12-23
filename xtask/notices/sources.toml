@@ -1,0 +1,219 @@
+# License texts and copyright lines for locked packages that publish none in their crate
+# (PRD §25 B1). `xtask/src/notices.rs` reads this; xtask/README.md says how to add one. Each file
+# is a copy of what `source` serves. A `#path` after a .crate address names the file inside it
+# whose comment the text was taken from. Nothing here was written for a package that states nothing.
+
+[[text]]
+file = "Apache-2.0.txt"
+source = "https://raw.githubusercontent.com/spdx/license-list-data/v3.27.0/text/Apache-2.0.txt"
+packages = ["cms@0.2.3", "io_tee@0.1.1", "objc2-core-foundation@0.3.2", "objc2-system-configuration@0.3.2", "russh-cryptovec@0.66.0"]
+
+[[text]]
+file = "BSD-3-Clause.txt"
+source = "https://raw.githubusercontent.com/spdx/license-list-data/v3.27.0/text/BSD-3-Clause.txt"
+packages = ["cx448@0.1.1"]
+
+[[text]]
+file = "MIT.txt"
+source = "https://raw.githubusercontent.com/spdx/license-list-data/v3.27.0/text/MIT.txt"
+packages = ["windows-permissions@0.2.4"]
+
+[[text]]
+file = "MPL-2.0.txt"
+source = "https://raw.githubusercontent.com/spdx/license-list-data/v3.27.0/text/MPL-2.0.txt"
+packages = ["hpke-rs-crypto@0.7.0", "hpke-rs-libcrux@0.7.0", "hpke-rs-rust-crypto@0.7.0", "hpke-rs@0.7.0"]
+
+[[text]]
+file = "android-ndk-rs-LICENSE-APACHE.txt"
+source = "https://raw.githubusercontent.com/rust-windowing/android-ndk-rs/10f2ba388fca20f7349996ebae26ccda7a6fda5c/LICENSE-APACHE"
+packages = ["ndk-context@0.1.1", "rustls-platform-verifier-android@0.2.0"]
+
+[[text]]
+file = "android-ndk-rs-LICENSE-MIT.txt"
+source = "https://raw.githubusercontent.com/rust-windowing/android-ndk-rs/10f2ba388fca20f7349996ebae26ccda7a6fda5c/LICENSE-MIT"
+packages = ["ndk-context@0.1.1", "wasite@1.0.2"]
+
+[[text]]
+file = "asn1-rs-LICENSE-APACHE.txt"
+source = "https://raw.githubusercontent.com/rusticata/asn1-rs/a20e5f7319c896737ad0f2557037817b91ad854f/LICENSE-APACHE"
+packages = ["asn1-rs-impl@0.2.0", "bhttp@0.8.0", "jni-macros@0.22.4", "jni@0.22.4", "ohttp@0.8.0", "openraft-macros@0.9.25", "openraft@0.9.25", "wasmparser@0.228.0"]
+
+[[text]]
+file = "asn1-rs-LICENSE-MIT.txt"
+source = "https://raw.githubusercontent.com/rusticata/asn1-rs/a20e5f7319c896737ad0f2557037817b91ad854f/LICENSE-MIT"
+packages = ["asn1-rs-impl@0.2.0"]
+
+[[text]]
+file = "bech32-header.txt"
+source = "https://static.crates.io/crates/bech32/bech32-0.9.1.crate#src/lib.rs"
+packages = ["bech32@0.9.1"]
+
+[[text]]
+file = "bitfields-rs-LICENSE.txt"
+source = "https://raw.githubusercontent.com/gregorygaines/bitfields-rs/a3c3d994c87c4f9cab566b3bbb5eb9bd1b2a9a98/LICENSE"
+packages = ["bitfields-impl@1.0.3", "bitfields@1.0.3"]
+
+[[text]]
+file = "cookie-factory-LICENSE-MIT.txt"
+source = "https://raw.githubusercontent.com/rust-bakery/cookie-factory/d36b805dbd7dd65f2df947235c5bcc573afe2c76/LICENSES/MIT.txt"
+packages = ["cookie-factory@0.3.3"]
+
+[[text]]
+file = "crc-catalog-LICENSE-Apache-2.0.txt"
+source = "https://raw.githubusercontent.com/akhilles/crc-catalog/ed4ad631f22b05055c21a3a4127eb7cf6d75bb62/LICENSES/Apache-2.0.txt"
+packages = ["crc-catalog@2.5.0"]
+
+[[text]]
+file = "crc-catalog-LICENSE-MIT.txt"
+source = "https://raw.githubusercontent.com/akhilles/crc-catalog/ed4ad631f22b05055c21a3a4127eb7cf6d75bb62/LICENSES/MIT.txt"
+packages = ["crc-catalog@2.5.0"]
+
+[[text]]
+file = "crc24-rs-LICENSE-APACHE.txt"
+source = "https://raw.githubusercontent.com/sellibitze/crc24-rs/f565288a93806a0202a9c5d194db80dc1dc5a7fd/LICENSE-APACHE"
+packages = ["crc24@0.1.6", "delegate@0.13.5", "fluent-langneg@0.13.1", "winapi-i686-pc-windows-gnu@0.4.0", "winapi-x86_64-pc-windows-gnu@0.4.0"]
+
+[[text]]
+file = "crc24-rs-LICENSE-MIT.txt"
+source = "https://raw.githubusercontent.com/sellibitze/crc24-rs/f565288a93806a0202a9c5d194db80dc1dc5a7fd/LICENSE-MIT"
+packages = ["crc24@0.1.6"]
+
+[[text]]
+file = "cx448-headers.txt"
+source = "https://static.crates.io/crates/cx448/cx448-0.1.1.crate#src/curve/montgomery.rs,src/macros.rs"
+packages = ["cx448@0.1.1"]
+
+[[text]]
+file = "fluent-langneg-rs-LICENSE-MIT.txt"
+source = "https://raw.githubusercontent.com/projectfluent/fluent-langneg-rs/7fdc590466ea63ca2367ac10fb1b881fe561f1a8/LICENSE-MIT"
+packages = ["fluent-langneg@0.13.1"]
+
+[[text]]
+file = "hax-LICENSE.txt"
+source = "https://raw.githubusercontent.com/hacspec/hax/d8b5b3d3b666fee8943a351445d2b680105e8ea3/LICENSE"
+packages = ["hax-lib-macros-types@0.3.7", "hax-lib-macros@0.3.7", "hax-lib@0.3.7"]
+
+[[text]]
+file = "jni-rs-LICENSE-MIT.txt"
+source = "https://raw.githubusercontent.com/jni-rs/jni-rs/5ae9458a4ec44c5318f37ddc7569c1d4ae8a69e7/LICENSE-MIT"
+packages = ["jni-macros@0.22.4", "jni@0.22.4"]
+
+[[text]]
+file = "jni-sys-LICENSE-APACHE.txt"
+source = "https://raw.githubusercontent.com/jni-rs/jni-sys/64d77b7a5f119d7b55b4e2c169a4668067ff59e6/LICENSE-APACHE"
+packages = ["jni-sys-macros@0.4.1"]
+
+[[text]]
+file = "jni-sys-LICENSE-MIT.txt"
+source = "https://raw.githubusercontent.com/jni-rs/jni-sys/64d77b7a5f119d7b55b4e2c169a4668067ff59e6/LICENSE-MIT"
+packages = ["jni-sys-macros@0.4.1"]
+
+[[text]]
+file = "jsonschema-LICENSE.txt"
+source = "https://raw.githubusercontent.com/Stranger6667/jsonschema/55ac1664384793c5d3b20745d3f9c169dfe2c06f/LICENSE"
+packages = ["jsonschema-regex@0.58.6", "jsonschema-value@0.58.6"]
+
+[[text]]
+file = "libcrux-LICENSE.txt"
+source = "https://raw.githubusercontent.com/cryspen/libcrux/c5fb80f37530ee9b2df9501ae5ff8cb4a973a4bd/LICENSE"
+packages = ["core-models@0.0.7", "libcrux-aead@0.0.9", "libcrux-aes@0.0.9", "libcrux-chacha20poly1305@0.0.9", "libcrux-curve25519@0.0.8", "libcrux-ecdh@0.0.8", "libcrux-hacl-rs@0.0.5", "libcrux-hkdf@0.0.8", "libcrux-hmac@0.0.8", "libcrux-intrinsics@0.0.8", "libcrux-kem@0.0.9", "libcrux-macros@0.0.3", "libcrux-ml-kem@0.0.10", "libcrux-p256@0.0.8", "libcrux-platform@0.0.3", "libcrux-poly1305@0.0.6", "libcrux-secrets@0.0.6", "libcrux-sha2@0.0.8", "libcrux-sha3@0.0.10", "libcrux-traits@0.0.8"]
+
+[[text]]
+file = "objc2-LICENSE.txt"
+source = "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+packages = ["objc2-core-foundation@0.3.2", "objc2-system-configuration@0.3.2"]
+
+[[text]]
+file = "ohttp-LICENSE-MIT.txt"
+source = "https://raw.githubusercontent.com/martinthomson/ohttp/84f59d09163a534eb39ac70b03f48558a78bd125/LICENSE-MIT"
+packages = ["bhttp@0.8.0", "ohttp@0.8.0"]
+
+[[text]]
+file = "openmls-LICENSE.txt"
+source = "https://raw.githubusercontent.com/openmls/openmls/1762090a4523cdd241f454b4058e91b64bbdc6de/LICENSE"
+packages = ["openmls@0.9.1", "openmls_memory_storage@0.6.0", "openmls_rust_crypto@0.6.0", "openmls_serialization_helpers@0.1.0", "openmls_traits@0.6.0"]
+
+[[text]]
+file = "pluralrules-LICENSE-APACHE.txt"
+source = "https://raw.githubusercontent.com/zbraniecki/pluralrules/d0715d5b7cca72e228d6e6c4de154bd30dfdd06a/intl_pluralrules/LICENSE-APACHE"
+packages = ["intl_pluralrules@7.0.2"]
+
+[[text]]
+file = "pluralrules-LICENSE-MIT.txt"
+source = "https://raw.githubusercontent.com/zbraniecki/pluralrules/d0715d5b7cca72e228d6e6c4de154bd30dfdd06a/intl_pluralrules/LICENSE-MIT"
+packages = ["intl_pluralrules@7.0.2", "openraft-macros@0.9.25", "openraft@0.9.25", "wasmparser@0.228.0"]
+
+[[text]]
+file = "precis-LICENSE.txt"
+source = "https://raw.githubusercontent.com/sancane/precis/3968d73ac6467ef3cadfc1cea721123a409b48ce/LICENSE"
+packages = ["precis-core@0.2.0", "precis-profiles@0.2.0", "precis-tools@0.1.10"]
+
+[[text]]
+file = "r-efi-AUTHORS.txt"
+source = "https://raw.githubusercontent.com/r-efi/r-efi/97b55bed1c2c91dcbf787674849f05337ff80b33/AUTHORS"
+packages = ["r-efi@5.3.0"]
+
+[[text]]
+file = "r-efi-AUTHORS-2.txt"
+source = "https://raw.githubusercontent.com/r-efi/r-efi/7e1b0322d31d625f81a5656096330934f9cd835d/AUTHORS"
+packages = ["r-efi@6.0.0"]
+
+[[text]]
+file = "rage-LICENSE-APACHE.txt"
+source = "https://raw.githubusercontent.com/str4d/rage/7f29934dc58e058e7a588ac3a9a7e946198a73a7/LICENSE-APACHE"
+packages = ["age-core@0.11.0", "age@0.11.5"]
+
+[[text]]
+file = "rage-LICENSE-MIT.txt"
+source = "https://raw.githubusercontent.com/str4d/rage/7f29934dc58e058e7a588ac3a9a7e946198a73a7/LICENSE-MIT"
+packages = ["age-core@0.11.0", "age@0.11.5"]
+
+[[text]]
+file = "russh-LICENSE.txt"
+source = "https://raw.githubusercontent.com/warp-tech/russh/c0fe3b1d32c8f6b6f4218dd4761cf03b55a4dced/LICENSE.txt"
+packages = ["pageant@0.2.4", "russh-util@0.66.0", "russh@0.66.1"]
+
+[[text]]
+file = "russh-cryptovec-header.txt"
+source = "https://static.crates.io/crates/russh-cryptovec/russh-cryptovec-0.66.0.crate#src/lib.rs"
+packages = ["russh-cryptovec@0.66.0"]
+
+[[text]]
+file = "rust-delegate-LICENSE-MIT.txt"
+source = "https://raw.githubusercontent.com/kobzol/rust-delegate/b129d4cbf4cc499eff7743365dcb0fe5d8d2e820/LICENSE-MIT"
+packages = ["delegate@0.13.5"]
+
+[[text]]
+file = "rustls-platform-verifier-LICENSE-MIT.txt"
+source = "https://raw.githubusercontent.com/rustls/rustls-platform-verifier/252e25161a91af476cbea620e29d277592d27ec7/LICENSE-MIT"
+packages = ["rustls-platform-verifier-android@0.2.0"]
+
+[[text]]
+file = "simd-LICENSE.txt"
+source = "https://raw.githubusercontent.com/Nugine/simd/d74c030d9dc4f3cae02146d1f497ff62726ef09a/LICENSE"
+packages = ["uuid-simd@0.8.0", "vsimd@0.8.0"]
+
+[[text]]
+file = "str0m-LICENSE-MIT.txt"
+source = "https://raw.githubusercontent.com/algesten/str0m/95e5038c6f45de6646d8e3f4c2bca6207a5bedde/LICENSE-MIT.txt"
+packages = ["is@0.11.1", "str0m-aws-lc-rs@0.6.0", "str0m-proto@0.7.0"]
+
+[[text]]
+file = "wasmi-LICENSE-APACHE.txt"
+source = "https://raw.githubusercontent.com/wasmi-labs/wasmi/73043945031ca07ab283bcad9d0d45c0c01cb4c7/LICENSE-APACHE"
+packages = ["wasmi@2.0.6", "wasmi_collections@2.0.6", "wasmi_core@2.0.6", "wasmi_ir@2.0.6"]
+
+[[text]]
+file = "wasmi-LICENSE-MIT.txt"
+source = "https://raw.githubusercontent.com/wasmi-labs/wasmi/73043945031ca07ab283bcad9d0d45c0c01cb4c7/LICENSE-MIT"
+packages = ["wasmi@2.0.6", "wasmi_collections@2.0.6", "wasmi_core@2.0.6", "wasmi_ir@2.0.6"]
+
+[[text]]
+file = "wasmtime-LICENSE.txt"
+source = "https://raw.githubusercontent.com/bytecodealliance/wasmtime/64d947f7a7e9d4f7e57514242653738f63d19dce/LICENSE"
+packages = ["cranelift-assembler-x64-meta@0.138.2", "cranelift-assembler-x64@0.138.2", "cranelift-bitset@0.138.2", "cranelift-isle@0.138.2", "cranelift-srcgen@0.138.2", "pulley-interpreter@51.0.2", "pulley-macros@51.0.2", "wasmparser@0.228.0", "wasmtime-internal-component-util@51.0.2", "wasmtime-internal-core@51.0.2", "wasmtime-internal-jit-debug@51.0.2", "wasmtime-internal-jit-icache-coherence@51.0.2", "wasmtime-internal-versioned-export-macros@51.0.2"]
+
+[[text]]
+file = "winapi-rs-LICENSE-MIT.txt"
+source = "https://raw.githubusercontent.com/retep998/winapi-rs/5b1829956ef645f3c2f8236ba18bb198ca4c2468/LICENSE-MIT"
+packages = ["winapi-i686-pc-windows-gnu@0.4.0", "winapi-x86_64-pc-windows-gnu@0.4.0"]

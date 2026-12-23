@@ -15,6 +15,12 @@ pub struct Package {
     pub name: String,
     pub version: String,
     pub manifest_path: PathBuf,
+    /// Absent for workspace members.
+    pub source: Option<String>,
+    pub license: Option<String>,
+    pub repository: Option<String>,
+    #[serde(default)]
+    pub authors: Vec<String>,
     pub links: Option<String>,
     pub targets: Vec<Target>,
     #[serde(default)]
@@ -248,7 +254,7 @@ pub fn generate(
         );
     }
     let reproducibility =
-        "unproven in this build: inventory is not a double clean-build comparison";
+        "unproven in this build: `cargo xtask reproduce` is the comparison that shows it";
     let postgres_scope = "Isolated CI baseline server, not a production deployment or rtk-testkit's deliberately non-durable process-crash profiles";
     Ok(Inventory {
         lock_sha256: supply::digest(

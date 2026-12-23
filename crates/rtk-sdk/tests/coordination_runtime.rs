@@ -1743,6 +1743,7 @@ async fn uncertain_workflow_effects_hold_compensation_until_journaled_reconcilia
     };
     let pki = system_pki();
     let broker = pki.sqlite_broker();
+    broker.serve_evidence();
     let member = Member::enroll(&pki, 895, PrincipalKind::Human).await;
     let space = member
         .endpoint
@@ -1887,6 +1888,7 @@ async fn uncertain_workflow_effects_hold_compensation_until_journaled_reconcilia
             space,
             request,
             rtk_proto::Resolution::ConfirmedDone,
+            String::new(),
         )
         .await
         .unwrap();

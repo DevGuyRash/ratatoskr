@@ -841,6 +841,48 @@ async fn edits_supersede_only_their_authors_text_and_locators_follow_them() {
         p.bob.endpoint.superseded_by(first).await.unwrap(),
         Some(edit.seq)
     );
+    // It burns when the message it replaces would have.
+    let mut compose = rtk_sdk::Compose::new(
+        p.space,
+        p.thread,
+        rtk_proto::Payload::Text(rtk_proto::TextPayload {
+            text: "gone in an houre".into(),
+            supersedes: None,
+        }),
+    );
+    compose.burn = Some(rtk_proto::HeaderBurnClass {
+        triggers: rtk_types::BurnClass::new([
+            rtk_types::BurnTrigger::AfterNReads { n: 3 },
+            rtk_types::BurnTrigger::AfterDuration {
+                after: DurationMs::from_hours(1),
+            },
+        ]),
+        hide_until_floor: false,
+    });
+    let id = p.alice.endpoint.send(compose).await.unwrap();
+    let timed = p.delivered(&p.alice, id, &p.bob).await;
+    let sent = p.bob.endpoint.history_entry(timed).await.unwrap().unwrap();
+    let id = p
+        .alice
+        .endpoint
+        .edit(timed, p.thread, "gone in an hour".into())
+        .await
+        .unwrap();
+    let edited = p.delivered(&p.alice, id, &p.bob).await;
+    let trace = p.bob.endpoint.message_trace(edited).await.unwrap();
+    let reads = rtk_types::BurnTrigger::AfterNReads { n: 3 };
+    assert!(trace.burn.triggers.triggers().contains(&reads));
+    let ends = sent.at.saturating_add(DurationMs::from_hours(1));
+    assert!(
+        trace
+            .burn
+            .triggers
+            .triggers()
+            .iter()
+            .any(|trigger| matches!(trigger, rtk_types::BurnTrigger::AtTime { at } if *at <= ends)),
+        "{:?}",
+        trace.burn
+    );
     // Only the author edits, and only text.
     assert_eq!(
         p.bob
@@ -1336,8 +1378,7 @@ async fn notices_reminders_burn_requests_and_defect_reports() {
         .endpoint
         .report_defect(
             p.space,
-            p.thread,
-            p.alice.principal,
+            Some(p.thread),
             DefectReport {
                 target: "build".into(),
                 steps: vec!["run it".into()],
@@ -1346,6 +1387,9 @@ async fn notices_reminders_burn_requests_and_defect_reports() {
                 severity: Severity::High,
                 fingerprint: "E0001".into(),
             },
+            false,
+            rtk_types::RequestId::from_bytes([77; 16]),
+            [77; 32],
         )
         .await
         .unwrap();

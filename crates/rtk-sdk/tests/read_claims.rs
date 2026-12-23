@@ -178,7 +178,7 @@ async fn principal_wide_claim_on_postgresql() {
 async fn a_shared_view_is_not_counted_for_a_refusal_known_beforehand() {
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
-    let alice = Member::enroll(&pki, 4201, PrincipalKind::Human).await;
+    let alice = Member::enroll(&pki, 4201, PrincipalKind::Agent).await;
     let mut bob = Member::enroll(&pki, 4202, PrincipalKind::Agent).await;
     introduce(&alice, &bob).await;
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
@@ -208,6 +208,13 @@ async fn a_shared_view_is_not_counted_for_a_refusal_known_beforehand() {
     let c = BrokerClient::start(phone.endpoint.clone(), broker.connector());
     c.connected(WAIT).await.unwrap();
     join(&pki, &alice, &a, &phone, space).await;
+    for member in [&alice, &bob, &phone] {
+        member
+            .endpoint
+            .acknowledge_membership(space, None)
+            .await
+            .unwrap();
+    }
     let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
     let mut compose = Compose::new(
         space,

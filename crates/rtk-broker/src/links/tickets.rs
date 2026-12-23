@@ -9,7 +9,10 @@ use rtk_links::{
     LinkVerb,
     machine::{IpClass, LinkRecord},
     serving::{BrokerSigner, LinkStore},
-    tickets::{CONSUME, POLL, REFUSE, TicketConsume, TicketPoll, TicketRefuse, TicketSubmission},
+    tickets::{
+        ANSWER, CONSUME, POLL, REFUSE, TicketConsume, TicketPoll, TicketRefuse, TicketReply,
+        TicketSubmission,
+    },
 };
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
 use rtk_types::{LinkId, Outcome, SpaceId};
@@ -47,8 +50,8 @@ where
             crate::space::handle(shared, declaration.space).submit(
                 crate::space::Command::OpenJoinExchange {
                     request: redemption.exchange().map_err(refused)?,
-                    requester: redemption.principal,
-                    approver: declaration.creator,
+                    requester: (redemption.principal, redemption.device),
+                    approver: (declaration.creator, declaration.device),
                     expires: declaration.expiry,
                     reply,
                 },
@@ -138,6 +141,15 @@ where
                         async { Ok(facts) },
                         signer,
                     )
+                    .await
+                    .map_err(refused)?;
+                Ok(rtk_codec::to_vec(&())?)
+            }
+            ANSWER => {
+                let answer = verified::<TicketReply>(request)?;
+                let store = open(answer.space).await?;
+                store
+                    .answer_ticket(answer, caller.device)
                     .await
                     .map_err(refused)?;
                 Ok(rtk_codec::to_vec(&())?)

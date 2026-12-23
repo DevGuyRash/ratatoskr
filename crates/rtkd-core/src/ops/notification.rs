@@ -169,6 +169,32 @@ pub(super) async fn dispatch(
             }
             crate::api::completed(operation, super::thread::page(items, &input)?)
         }
+        (OperationId::DefectReport, Request::DefectReport(input)) => {
+            let intent = super::message::intent_digest(operation, &input)?;
+            let report = defect_report(
+                input.target,
+                input.steps,
+                input.observed,
+                input.expected,
+                input.severity,
+                input.fingerprint,
+            )?;
+            queued(
+                operation,
+                endpoint
+                    .report_defect(
+                        input.space,
+                        input.thread,
+                        report,
+                        false,
+                        input.idempotency_key,
+                        intent,
+                    )
+                    .await,
+                &context,
+            )
+            .await
+        }
         (OperationId::NoticePost, Request::NoticePost(input)) => {
             let info = endpoint.space_info(input.space).await.map_err(domain)?;
             queued(
@@ -391,4 +417,44 @@ async fn quiet_hours_view(operation: OperationId, runtime: &EndpointRuntime) -> 
             },
         },
     )
+}
+
+/// The report a caller described, refused when it says too little to act on or is too long to
+/// read (§11.8: target, steps, observed against expected, severity).
+fn defect_report(
+    target: String,
+    steps: Vec<String>,
+    observed: String,
+    expected: String,
+    severity: rtk_proto::Severity,
+    fingerprint: Option<String>,
+) -> Result<rtk_proto::DefectReport> {
+    let named = |text: &str| !text.trim().is_empty() && text.len() <= 16 * 1024;
+    if !named(&target)
+        || !named(&observed)
+        || !named(&expected)
+        || steps.len() > 64
+        || !steps.iter().all(|step| named(step))
+        || fingerprint
+            .as_ref()
+            .is_some_and(|value| !named(value) || value.len() > 128)
+    {
+        return Err(Error::malformed("defect report"));
+    }
+    let fingerprint = match fingerprint {
+        Some(fingerprint) => fingerprint,
+        None => {
+            let digest = rtk_proto::tagged_digest("ratatoskr.defect", &(&target, &observed))
+                .map_err(domain)?;
+            data_encoding::HEXLOWER.encode(&digest[..8])
+        }
+    };
+    Ok(rtk_proto::DefectReport {
+        target,
+        steps,
+        observed,
+        expected,
+        severity,
+        fingerprint,
+    })
 }

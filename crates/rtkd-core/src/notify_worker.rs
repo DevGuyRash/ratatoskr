@@ -244,18 +244,45 @@ pub(crate) struct SecretUse<G> {
     uses: Arc<BoundUses>,
     rejected: std::sync::Mutex<BTreeMap<SecretHandleId, Rejections>>,
 }
-/// Verification uses that found no valid signature, waiting to be told of together. Anyone who
-/// knows a callback's URL can cause one, and each told by itself would let a stranger fill the
-/// secret's space.
+/// Verification uses that found no valid signature, since the space was last told of any. Anyone who
+/// knows a callback's URL can cause one, so the space gets one message of a fixed size for an
+/// interval, however many there were. The custodian keeps each by itself, and the sequence numbers
+/// say which (PRD §7.11).
 #[derive(Default)]
 struct Rejections {
     told: Option<tokio::time::Instant>,
-    waiting: Vec<Signed<rtk_custodian::UseLedgerEntry>>,
+    since: Option<RejectedUses>,
+}
+impl Rejections {
+    fn count(&mut self, more: RejectedUses) {
+        self.since = Some(match self.since.take() {
+            None => more,
+            Some(held) => RejectedUses {
+                count: held.count.saturating_add(more.count),
+                first: held.first.min(more.first),
+                last: held.last.max(more.last),
+                first_seq: held.first_seq.min(more.first_seq),
+                last_seq: held.last_seq.max(more.last_seq),
+                ..held
+            },
+        });
+    }
+}
+/// What a secret's space is told of the signatures refused under it.
+#[derive(serde::Serialize)]
+struct RejectedUses {
+    handle: SecretHandleId,
+    use_name: String,
+    count: u64,
+    first: rtk_types::Timestamp,
+    last: rtk_types::Timestamp,
+    /// The custodian's own ledger records from the first to the last of them. Other uses of the
+    /// secret may lie between.
+    first_seq: u64,
+    last_seq: u64,
 }
 /// The space is told of the first at once, and of what followed after this long.
 const REJECTIONS_TOLD: Duration = Duration::from_mins(10);
-/// The most records one message holds. None is left out: a full one is told of early.
-const REJECTIONS_HELD: usize = 256;
 
 struct BridgeGate<'a, G>(&'a G);
 impl<G: Gate> UseGate for BridgeGate<'_, G> {
@@ -268,11 +295,20 @@ impl<G: Gate> UseGate for BridgeGate<'_, G> {
 }
 
 impl<G: Gate> SecretUse<G> {
+    /// A worker's uses, in an execution cell of their own.
     pub(crate) fn new(context: Arc<DispatchContext>, gate: Arc<G>) -> Self {
+        Self::within(context, gate, Default::default())
+    }
+    /// Uses in the cell of `uses`, which one use's release can hold up for the others in it.
+    pub(crate) fn within(
+        context: Arc<DispatchContext>,
+        gate: Arc<G>,
+        uses: Arc<BoundUses>,
+    ) -> Self {
         Self {
-            uses: context.lifecycle.bound_uses.clone(),
             context,
             gate,
+            uses,
             rejected: Default::default(),
         }
     }
@@ -286,50 +322,55 @@ impl<G: Gate> SecretUse<G> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             rejected
-                .iter_mut()
-                .filter(|(_, held)| {
-                    !held.waiting.is_empty()
-                        && (all
-                            || held.waiting.len() >= REJECTIONS_HELD
-                            || held
-                                .told
-                                .is_none_or(|told| told.elapsed() >= REJECTIONS_TOLD))
+                .values_mut()
+                .filter(|held| {
+                    all || held
+                        .told
+                        .is_none_or(|told| told.elapsed() >= REJECTIONS_TOLD)
                 })
-                .map(|(handle, held)| {
+                .filter_map(|held| {
+                    let since = held.since.take()?;
                     held.told = Some(tokio::time::Instant::now());
-                    (*handle, std::mem::take(&mut held.waiting))
+                    Some(since)
                 })
                 .collect()
         };
         let mut result = Ok(());
-        for (handle, ledgers) in due {
+        for uses in due {
             let told = async {
                 let runtime = self.context.endpoint()?;
-                let record = usable(&self.context, handle)?;
-                crate::ops::secret::queue_ledgers(runtime.endpoint(), record.space, &ledgers).await
+                let record = usable(&self.context, uses.handle)?;
+                crate::ops::secret::queue_rejections(runtime.endpoint(), record.space, &uses).await
             };
             if let Err(error) = told.await {
-                // They are told of with the next ones.
+                // Not told, so still owed, with what was refused meanwhile.
                 self.rejected
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .entry(handle)
+                    .entry(uses.handle)
                     .or_default()
-                    .waiting
-                    .splice(0..0, ledgers);
+                    .count(uses);
                 result = Err(error);
             }
         }
         result
     }
     async fn reject(&self, ledger: Signed<rtk_custodian::UseLedgerEntry>) {
+        let entry = ledger.statement;
         self.rejected
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(ledger.statement.handle)
+            .entry(entry.handle)
             .or_default()
-            .waiting
-            .push(ledger);
+            .count(RejectedUses {
+                handle: entry.handle,
+                use_name: entry.use_name.clone(),
+                count: 1,
+                first: entry.at,
+                last: entry.at,
+                first_seq: entry.seq,
+                last_seq: entry.seq,
+            });
         // The signature is no better for the space not knowing yet.
         if let Err(error) = self.tell_rejections(false).await {
             tracing::warn!(outcome = %error.outcome(), "rejected signatures not yet on the space's record");

@@ -1,0 +1,339 @@
+//! Burns that wait for an event (PRD §8.4–§8.6): the sequencer sees the event in signed headers
+//! and receipts, burns what waited for it, and publishes what lets a member check the burn.
+mod common;
+use common::*;
+use rtk_broker::burn_feed::{Page, Query};
+use rtk_proto::{
+    BurnAuthorization, Frame, HeaderBurnClass, Issuer, Receipt, ReceiptKind, ReceiptSubject,
+    Receipts, SendAccepted, Signed, StateChange,
+};
+use rtk_retention::request::RequestTimeline;
+use rtk_types::{
+    BurnClass, BurnTrigger, DurationMs, EffectClass, Generation, Kind, MessageRef, OpClass,
+    Outcome, RequestId, SpaceId, Timestamp, defaults,
+};
+use std::sync::Arc;
+
+on_both! {
+    evidence_burns_only_after_the_dispute_window => dispute_close;
+    a_closed_space_takes_nothing_new_and_stays_closed => space_close;
+    acknowledgments_burn_when_the_last_recipient_gave_one => after_ack;
+}
+
+fn burns_on(header: &mut rtk_proto::PublicHeader, trigger: BurnTrigger) {
+    header.burn_class = HeaderBurnClass {
+        triggers: BurnClass::new([trigger]),
+        hide_until_floor: false,
+    };
+}
+
+async fn post(
+    client: &mut Client,
+    space: SpaceId,
+    epoch: u64,
+    spec: &Spec,
+    alter: impl FnOnce(&mut rtk_proto::PublicHeader),
+) -> Result<SendAccepted, Outcome> {
+    let id = client.id.clone();
+    let header = altered_header(&id, space, spec, b"event burn", alter);
+    open_or_refusal(
+        &client
+            .call(&message_with(header, space, epoch, b"event burn"))
+            .await,
+    )
+}
+
+fn sequenced(accepted: &SendAccepted) -> (MessageRef, Timestamp) {
+    let annotation = &accepted.annotation.statement;
+    (annotation.message_ref(), annotation.delivered_at)
+}
+
+/// The authorization `target` burned under, if it burned.
+async fn burned(
+    client: &mut Client,
+    broker: &rtk_crypto::VerifyingKey,
+    target: MessageRef,
+) -> Option<BurnAuthorization> {
+    let query = Query {
+        space: target.space,
+        after: 0,
+        nonce: random32(),
+    };
+    let frame = client.corr_frame(Frame {
+        cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+        op: "burn.sync".into(),
+        corr: 0,
+        body: rtk_codec::to_vec(&Signed::sign(query, &client.id.key).unwrap()).unwrap(),
+    });
+    let response = client.call_frame(frame).await;
+    let page: Signed<Page> = rtk_codec::from_slice(&response.body).unwrap();
+    page.verify(broker)
+        .unwrap()
+        .entries
+        .iter()
+        .find_map(|entry| {
+            let (tombstone, _) = entry.verify(broker).unwrap().proof.as_ref()?;
+            (tombstone.statement.seq == target.seq)
+                .then(|| tombstone.statement.burn_authorization.clone())
+        })
+}
+fn random32() -> [u8; 32] {
+    let mut bytes = [0; 32];
+    bytes[..16].copy_from_slice(&random16());
+    bytes[16..].copy_from_slice(&random16());
+    bytes
+}
+
+async fn burns(
+    client: &mut Client,
+    broker: &rtk_crypto::VerifyingKey,
+    target: MessageRef,
+) -> BurnAuthorization {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Some(authorization) = burned(client, broker, target).await {
+                break authorization;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the burn is published")
+}
+
+/// Long enough for the sequencer's maintenance to have run.
+async fn settle() {
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+}
+
+/// PRD §6.5, §8.4 `on-dispute-close`: evidence outlives the operational close. Its burn follows
+/// the acceptance and the dispute window, and an open dispute holds it.
+async fn dispute_close(env: Env) {
+    let clock = Arc::new(rtk_env::ManualClock::new(now()));
+    let broker = env
+        .start(Start {
+            clock: Some(clock.clone()),
+            ..Start::default()
+        })
+        .await;
+    let id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    let mut timelines = Vec::new();
+    for _ in 0..2 {
+        let spec = Spec::request(EffectClass::E1);
+        let sent = post(&mut owner, space, 0, &spec, |header| {
+            burns_on(header, BurnTrigger::OnDisputeClose)
+        })
+        .await
+        .unwrap();
+        let mut timeline = RequestTimeline::default();
+        for (change, generation) in [
+            (StateChange::Claim, 1),
+            (StateChange::Complete, 1),
+            (StateChange::Accept, 0),
+        ] {
+            let spec = Spec::claim(spec.request, change, Generation(generation));
+            let accepted = post(&mut owner, space, 0, &spec, |_| {}).await.unwrap();
+            let (statement, at) = sequenced(&accepted);
+            timeline.record(change, statement.header_digest, at);
+            clock.advance(DurationMs::from_secs(1));
+        }
+        timelines.push((spec.request, sequenced(&sent).0, timeline));
+    }
+    let [(calm, quiet, accepted), (contested, disputed, mut timeline)] =
+        <[_; 2]>::try_from(timelines).unwrap();
+    let dispute = Spec::claim(contested, StateChange::Dispute, Generation(0));
+    let statement = post(&mut owner, space, 0, &dispute, |_| {}).await.unwrap();
+    let (reference, at) = sequenced(&statement);
+    timeline.record(StateChange::Dispute, reference.header_digest, at);
+
+    // Within the window nothing burns.
+    clock.advance(DurationMs::from_millis(
+        defaults::DISPUTE_WINDOW.as_millis() - 60_000,
+    ));
+    owner.close().await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    settle().await;
+    for target in [quiet, disputed] {
+        assert_eq!(burned(&mut owner, &broker.key, target).await, None);
+    }
+    clock.advance(DurationMs::from_secs(120));
+    let authorization = burns(&mut owner, &broker.key, quiet).await;
+    let closure = accepted
+        .closure(calm, BurnTrigger::OnDisputeClose, clock_now(&clock))
+        .unwrap()
+        .unwrap();
+    assert_eq!(authorization, closure.authorization());
+    settle().await;
+    assert_eq!(burned(&mut owner, &broker.key, disputed).await, None);
+
+    // Resolving the dispute closes it.
+    let resolve = Spec::claim(contested, StateChange::ResolveDispute, Generation(0));
+    let statement = post(&mut owner, space, 0, &resolve, |_| {}).await.unwrap();
+    let (reference, at) = sequenced(&statement);
+    timeline.record(StateChange::ResolveDispute, reference.header_digest, at);
+    let authorization = burns(&mut owner, &broker.key, disputed).await;
+    let closure = timeline
+        .closure(contested, BurnTrigger::OnDisputeClose, clock_now(&clock))
+        .unwrap()
+        .unwrap();
+    assert_eq!(authorization, closure.authorization());
+    owner.close().await;
+    broker.stop().await;
+}
+fn clock_now(clock: &rtk_env::ManualClock) -> Timestamp {
+    rtk_env::Clock::now(clock)
+}
+
+fn close_statement() -> Spec {
+    Spec {
+        kind: Kind::Control,
+        op_class: OpClass::Control,
+        claim: Some((StateChange::CloseSpace, Generation(0))),
+        request: RequestId::from_bytes(random16()),
+        ..Spec::text()
+    }
+}
+
+/// PRD §8.4 `on-space-close`: the signed statement closes the space for good, whoever sends next
+/// and whatever becomes of the broker process.
+async fn space_close(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let (id, guest) = (env.org.identity(), env.org.identity());
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let mut member = Client::connect(broker.addr, &env.ca, &guest).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut member]).await;
+    let brief = post(&mut owner, space, 1, &Spec::text(), |header| {
+        burns_on(header, BurnTrigger::OnSpaceClose)
+    })
+    .await
+    .unwrap();
+    let kept = post(&mut owner, space, 1, &Spec::text(), |_| {})
+        .await
+        .unwrap();
+    // A member without `space:admin` closes nothing, and a statement that some members would not
+    // get is none.
+    assert_eq!(
+        post(&mut member, space, 1, &close_statement(), |_| {}).await,
+        Err(Outcome::PolicyDenied)
+    );
+    let mut partial = close_statement();
+    partial.audience = rtk_proto::Audience::Principals([id.principal].into());
+    assert_eq!(
+        post(&mut owner, space, 1, &partial, |_| {}).await,
+        Err(Outcome::HeaderMismatch)
+    );
+    let closed = post(&mut owner, space, 1, &close_statement(), |_| {})
+        .await
+        .unwrap();
+    assert_eq!(
+        burns(&mut member, &broker.key, sequenced(&brief).0).await,
+        BurnAuthorization::SpaceClose {
+            close_statement: *closed.annotation.statement.header_digest.as_bytes(),
+        }
+    );
+    assert_eq!(
+        burned(&mut member, &broker.key, sequenced(&kept).0).await,
+        None
+    );
+    owner.close().await;
+    member.close().await;
+    broker.stop().await;
+
+    let broker = env.start(Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    for spec in [Spec::text(), close_statement()] {
+        assert_eq!(
+            post(&mut owner, space, 1, &spec, |_| {}).await,
+            Err(Outcome::PolicyDenied)
+        );
+    }
+    let stranger = env.org.identity();
+    let reply = owner
+        .call(&commit(&id, space, 1, Generation(1), &[&stranger], &[]))
+        .await;
+    assert_eq!(refused(&reply), Outcome::PolicyDenied);
+    owner.close().await;
+    broker.stop().await;
+}
+
+/// PRD §8.4 `after-ack`: every recipient endpoint, and nobody else, decides. A recipient that
+/// leaves no longer holds the burn up.
+async fn after_ack(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let ids: Vec<Identity> = (0..3).map(|_| env.org.identity()).collect();
+    let mut owner = Client::connect(broker.addr, &env.ca, &ids[0]).await;
+    let mut one = Client::connect(broker.addr, &env.ca, &ids[1]).await;
+    let mut two = Client::connect(broker.addr, &env.ca, &ids[2]).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut one, &mut two]).await;
+    let mut targets = Vec::new();
+    for _ in 0..2 {
+        let sent = post(&mut owner, space, 1, &Spec::text(), |header| {
+            burns_on(header, BurnTrigger::AfterAck)
+        })
+        .await
+        .unwrap();
+        targets.push(sequenced(&sent).0);
+    }
+    let acknowledge = async |client: &mut Client, target: MessageRef| {
+        let receipt = Signed::sign(
+            Receipt::new(
+                ReceiptKind::AcknowledgedByAgent,
+                ReceiptSubject::Message(target),
+                Issuer::Device(client.id.device),
+                now(),
+            )
+            .unwrap(),
+            &client.id.key,
+        )
+        .unwrap();
+        client
+            .call(&Receipts {
+                receipts: vec![receipt.clone()],
+            })
+            .await;
+        receipt
+    };
+    // The sender's own acknowledgment counts for nothing.
+    acknowledge(&mut owner, targets[0]).await;
+    let first = acknowledge(&mut one, targets[0]).await;
+    acknowledge(&mut one, targets[1]).await;
+    settle().await;
+    for target in &targets {
+        assert_eq!(burned(&mut owner, &broker.key, *target).await, None);
+    }
+    let second = acknowledge(&mut two, targets[0]).await;
+    let BurnAuthorization::AcknowledgmentBased { acknowledgments } =
+        burns(&mut owner, &broker.key, targets[0]).await
+    else {
+        panic!("the acknowledgments authorize the burn");
+    };
+    let expected: std::collections::BTreeSet<_> = [first, second]
+        .iter()
+        .map(|receipt| rtk_retention::integrity::receipt_digest(receipt).unwrap())
+        .collect();
+    assert_eq!(
+        acknowledgments
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
+        expected
+    );
+    assert_eq!(burned(&mut owner, &broker.key, targets[1]).await, None);
+    let left = owner
+        .call(&commit(
+            &ids[0],
+            space,
+            1,
+            Generation(1),
+            &[],
+            &[ids[2].device],
+        ))
+        .await;
+    open_or_refusal::<SendAccepted>(&left).unwrap();
+    burns(&mut owner, &broker.key, targets[1]).await;
+    owner.close().await;
+    one.close().await;
+    two.close().await;
+    broker.stop().await;
+}

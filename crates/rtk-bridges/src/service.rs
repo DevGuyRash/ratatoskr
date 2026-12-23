@@ -43,6 +43,8 @@ pub struct AttachmentRound {
 pub struct Round {
     pub handoffs: Vec<(SpaceId, Result<Handoffs>)>,
     pub adopted: Result<Vec<Adoption>>,
+    /// Files kept for a provider to fetch, of which those that ended are dropped.
+    pub media: Result<()>,
     pub attachments: Vec<AttachmentRound>,
 }
 
@@ -69,6 +71,7 @@ impl<T: PlatformTransport, S: InboundSource, F: AttachmentSource> Service<T, S, 
         let mut round = Round {
             handoffs: Vec::new(),
             adopted: Ok(Vec::new()),
+            media: Ok(()),
             attachments: Vec::new(),
         };
         for space in &self.spaces {
@@ -77,6 +80,7 @@ impl<T: PlatformTransport, S: InboundSource, F: AttachmentSource> Service<T, S, 
                 .push((*space, self.bridge.serve_handoffs(*space).await));
         }
         round.adopted = self.bridge.adopt().await;
+        round.media = self.bridge.sweep_media().await;
         let attachments = match self.bridge.attachments().await {
             Ok(attachments) => attachments,
             Err(_) => return round,
