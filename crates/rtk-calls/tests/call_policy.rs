@@ -2,7 +2,7 @@
 mod common;
 use common::CallFixture;
 use rtk_calls::{Error, machine::*, media::*};
-use rtk_types::{DeviceId, HasOutcome, Outcome, PrincipalId, WakeLevel};
+use rtk_types::{DeviceId, HasOutcome, Outcome};
 use std::time::Instant;
 
 fn authority(device: DeviceId) -> Authority {
@@ -131,90 +131,25 @@ fn speaking_mode_change_retires_old_legs_and_requires_a_fresh_conforming_join() 
     ));
 }
 
+/// Only the starter's daemon runs the forwarder, so the commit that removes the starter's device
+/// ends the call; one that removes somebody else does not.
 #[test]
-fn call_start_wake_requires_start_authority_and_preserves_the_wake_request() {
+fn removing_the_starter_ends_the_call_and_removing_another_does_not() {
     let f = CallFixture::new();
-    let device = f.devices[0].certificate.device;
-    let target = PrincipalId::from_bytes([2; 16]);
-    let request = StartCall {
-        id: CallId([12; 16]),
-        space: f.call.space(),
-        epoch: f.call.epoch(),
-        roster: [device].into(),
-        bandwidth: Bandwidth {
-            downlink_bps: 80_000,
-            stream_bps: 80_000,
-        },
-        mode: SpeakingMode::Hidden,
-    };
-    let wake = rtk_wake::WakeRequest::new(WakeLevel::Urgent, [target]).unwrap();
-    for auth in [
-        Authority {
-            start: false,
-            ..authority(device)
-        },
-        authority(DeviceId::from_bytes([99; 16])),
-    ] {
-        assert!(matches!(
-            Call::start_with_wake(auth, request.clone(), wake.clone()),
-            Err(Error::PolicyDenied)
-        ));
-    }
-    let started = Call::start_with_wake(authority(device), request, wake.clone()).unwrap();
-    assert!(started.call.is_active());
-    assert_eq!(started.wake.call(), started.call.id());
-    assert_eq!(started.wake.space(), started.call.space());
-    assert_eq!(started.wake.actor(), device);
-    assert_eq!(started.wake.request(), &wake);
-    started
-        .wake
-        .request()
-        .validate_audience(&[target].into())
+    let [starter, second, third] = [0, 1, 2].map(|i| f.devices[i].certificate.device);
+    assert_eq!(f.call.owner(), starter);
+    let mut call = f.call.clone();
+    let epoch = call.epoch();
+    call.update_roster(epoch + 1, [starter, third].into())
         .unwrap();
-    assert!(
-        started
-            .wake
-            .request()
-            .validate_audience(&Default::default())
-            .is_err()
-    );
-    // The returned intent composes with the shared broker grant evaluator; call:start
-    // does not manufacture a grant or bypass recipient consent.
-    use rtk_types::{DurationMs, Timestamp};
-    use rtk_wake::*;
-    let rights = WakeRights {
-        ceiling: WakeLevel::Urgent,
-        interrupt: false,
-        multicast: false,
-        targets: WakeTargetScope::Any,
-        valid_from: None,
-        valid_until: None,
-    };
-    let mut budgets = WakeBudgetLedger::new(
-        WakeBudget::new(1, DurationMs::from_secs(60)),
-        WakeBudget::new(1, DurationMs::from_secs(60)),
-    );
-    let mut coalescer = WakeCoalescer::new(DurationMs::from_secs(1));
-    let grant = grant_wake(WakeGrantInput {
-        now: Timestamp::from_millis(1),
-        sender: PrincipalId::from_bytes([1; 16]),
-        recipient: target,
-        request: started.wake.request(),
-        rights: &rights,
-        consent_ceiling: WakeLevel::Normal,
-        quiet_hours_ceiling: WakeLevel::Urgent,
-        budgets: &mut budgets,
-        coalescer: &mut coalescer,
-        group: Some(started.wake.space()),
-        role: None,
-        message_seq: None,
-        cycles: &WakeCycleDetector::default(),
-    })
-    .unwrap();
-    assert_eq!(grant.granted, WakeLevel::Normal);
-    assert_eq!(
-        grant.outcome().unwrap().to_string(),
-        "wake-downgraded: recipient-policy"
-    );
-    assert_eq!(started.wake.request().wake_requested(), WakeLevel::Urgent);
+    assert!(call.is_active());
+    assert_eq!(call.participants().len(), 2);
+    let mut call = f.call.clone();
+    call.update_roster(epoch + 1, [second, third].into())
+        .unwrap();
+    assert!(!call.is_active() && call.participants().is_empty());
+    assert!(matches!(
+        call.join(authority(second), SendProfile::HIDDEN_AUDIO),
+        Err(Error::Inactive)
+    ));
 }

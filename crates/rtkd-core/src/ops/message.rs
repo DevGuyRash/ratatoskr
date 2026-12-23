@@ -940,6 +940,12 @@ fn message_view(entry: &HistoryEntry, body: SealedBodyView) -> Result<rtk_api::d
                 .map_err(|_| Error::malformed("reputation response"))?;
             (Some(response.statement.text), None)
         }
+        // A call that starts and a recording of one are told to everyone in the space (§6.14).
+        #[cfg(feature = "calls")]
+        payload if rtk_sdk::calls::announcement(&payload).is_some() => (
+            rtk_sdk::calls::announcement(&payload).map(str::to_owned),
+            None,
+        ),
         // A device-key rotation is shown as a low-key event (§4.5).
         Payload::Control(rtk_proto::ControlPayload::Domain { name, body })
             if name == rtk_sdk::DEVICE_ROTATION_CONTROL =>

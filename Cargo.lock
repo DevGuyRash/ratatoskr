@@ -5851,7 +5851,6 @@ dependencies = [
  "rtk-mls",
  "rtk-proto",
  "rtk-types",
- "rtk-wake",
  "serde",
  "sframe",
  "str0m",

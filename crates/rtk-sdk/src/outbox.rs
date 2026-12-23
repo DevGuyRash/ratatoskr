@@ -273,6 +273,16 @@ impl OutboxEntry {
     }
 }
 
+/// What the broker reported of an entry's wake, by outbox ID.
+const WAKE_OUTCOME: &str = "outbox-wake-outcome";
+/// Keep the broker's word on the wake of an entry it accepted (§11.2: nothing is reduced silently).
+pub(crate) fn note_wake(tx: &Tx<'_>, id: OutboxId, outcome: Option<Outcome>) -> Result<()> {
+    match outcome {
+        Some(outcome) => tx.put(WAKE_OUTCOME, &id.0, &outcome),
+        None => Ok(()),
+    }
+}
+
 fn entry_key(space: SpaceId, order: u64) -> Vec<u8> {
     let mut key = space.as_bytes().to_vec();
     key.extend_from_slice(&order.to_be_bytes());
@@ -767,7 +777,12 @@ fn admission_carrier(ctx: &mut Ctx<'_>, space: SpaceId, payload: &Payload) -> Re
         ))?
         .is_ok()
     } else {
-        // An anchor or a request for one says nothing a member of the group could not compute.
+        // An anchor or a request for one says nothing a member of the group could not compute, and
+        // leaving or still serving a call is no content.
+        #[cfg(feature = "calls")]
+        if crate::calls::without_content(name, body) {
+            return Ok(true);
+        }
         name == crate::newcomer::ANCHOR_CONTROL || name == crate::newcomer::REQUEST_CONTROL
     })
 }
@@ -1601,6 +1616,11 @@ impl Endpoint {
             Ok(status)
         })
         .await
+    }
+
+    /// Why the wake an accepted entry asked for was not granted as asked (§11.2), or `None`.
+    pub async fn wake_outcome(&self, id: OutboxId) -> Result<Option<Outcome>> {
+        self.run(move |ctx| ctx.tx.get(WAKE_OUTCOME, &id.0)).await
     }
 
     /// The sequenced reference of an accepted outbox entry.
