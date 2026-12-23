@@ -1827,6 +1827,7 @@ pub fn open_or_refusal<B: FrameBody>(frame: &Frame) -> Result<B, Outcome> {
 }
 
 /// The outcome a response refused with.
+#[track_caller]
 pub fn refused(frame: &Frame) -> Outcome {
     if let Ok(refused) = frame.open::<rtk_proto::Refused>() {
         return refused.outcome;
