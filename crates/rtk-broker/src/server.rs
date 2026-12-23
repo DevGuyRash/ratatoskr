@@ -1553,13 +1553,16 @@ where
         client,
         authority: crate::context::authority(&shared),
     };
+    // The share of the pool is each address's own for each link: nobody without the link's
+    // credential can use up what its holder needs, or tell from it that a link is in use.
+    let place = format!("{ip}/{id}");
     // A stalled link service, or an answer that is long in coming, never holds the request past
     // shutdown. What a `POST` brought may have been taken by then.
     let mut answer = tokio::select! {
         answer = shared
             .pools
             .get(crate::pool::PoolClass::Links)
-            .run(id.as_bytes(), service.serve(fetch)) => answer,
+            .run(place.as_bytes(), service.serve(fetch)) => answer,
         () = shared.cancel.cancelled() => Ok(match posted {
             true => service.interrupted(),
             false => LinkAnswer::NotFound,
