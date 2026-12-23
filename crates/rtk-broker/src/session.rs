@@ -827,7 +827,7 @@ where
     run_compute(shared, move || {
         let held = &credential.statement;
         let listed = kt
-            .entry(held.principal_id)
+            .entry(held.principal_id)?
             .into_iter()
             .flat_map(|entry| entry.credentials)
             .find(|listed| {

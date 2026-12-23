@@ -18,7 +18,9 @@ use rtk_proto::{
     Admitter, CeremonyConfirmation, ControllerSet, DeviceCertificate, PrincipalCredential,
     PrincipalKind, Signed, Statement,
 };
-use rtk_types::{ClientClass, DeviceId, DurationMs, KeyCustody, Outcome, PrincipalId, ProposalId};
+use rtk_types::{
+    ClientClass, DeviceId, DurationMs, KeyCustody, Outcome, PrincipalId, ProposalId, Timestamp,
+};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 

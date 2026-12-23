@@ -175,11 +175,11 @@ pub(crate) fn content(
         let (ticket, bearer) = org_ticket(ctx, id)?;
         private_put(ctx, ORG_BEARER, declaration.link, &bearer)?;
         let handed = HandedOver {
-            ticket: ticket.clone(),
+            ticket,
             until: declaration.expiry,
         };
         ctx.tx.put(ORG_LINK, declaration.link.as_bytes(), &handed)?;
-        (ticket, None, None)
+        (handed.ticket, None, None)
     } else {
         let lifetime = declaration.expiry.saturating_since(ctx.now);
         let (ticket, token, claim_key) = crate::identity_ticket::issue_bearer(

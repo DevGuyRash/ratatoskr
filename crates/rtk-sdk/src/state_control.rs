@@ -293,5 +293,6 @@ pub(crate) fn apply(
             return Err(Outcome::Overloaded.into());
         }
     }
-    Ok(())
+    // Whom this device said yes to under what the space was may not come in under what it is.
+    crate::permission::follow(ctx, space)
 }

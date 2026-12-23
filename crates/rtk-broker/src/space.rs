@@ -4585,7 +4585,7 @@ where
             let org = permission.statement.org;
             let once = crate::limits::Subject::Permission(rtk_crypto::sha256(&encode(permission)?));
             // A home answers only for principals that are its own.
-            let elsewhere = self.shared.kt.entry(principal).is_some_and(|entry| {
+            let elsewhere = self.shared.kt.entry(principal)?.is_some_and(|entry| {
                 entry
                     .credentials
                     .iter()
