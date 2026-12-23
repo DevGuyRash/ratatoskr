@@ -330,44 +330,16 @@ impl Delivery {
         request: RequestId,
         now: Timestamp,
     ) -> Result<()> {
-        const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
-        let op = self.operation(platform);
-        let right = rtk_policy::Right::new(&op).map_err(mapped)?;
         endpoint
-            .authorize_outbound_ops(client, carrier, vec![right.clone()])
-            .await
-            .map_err(mapped)?;
-        let info = endpoint.space_info(carrier).await.map_err(mapped)?;
-        let capability = endpoint
-            .grant_capability(
+            .submit_outbound(
+                client,
                 carrier,
-                endpoint.device_key(),
-                [right].into(),
-                DurationMs::from_mins(30),
-            )
-            .await
-            .map_err(mapped)?;
-        let (outbox, request) = endpoint
-            .request_with_id(
-                rtk_sdk::RequestSpec {
-                    space: carrier,
-                    thread: info.main_thread,
-                    op,
-                    args: self.arguments()?,
-                    capability,
-                    deadline: now.saturating_add(DurationMs::from_hours(1)),
-                    parent: None,
-                    audience: rtk_proto::Audience::Principals([executor].into()),
-                    wake: rtk_types::WakeLevel::None,
-                    wake_targets: Default::default(),
-                },
+                executor,
+                self.operation(platform),
+                self.arguments()?,
                 request,
+                now,
             )
-            .await
-            .map_err(mapped)?;
-        client.wait_accepted(outbox, WAIT).await.map_err(mapped)?;
-        EffectRunner::new(endpoint.clone())
-            .claim(client, carrier, request, rtk_types::Generation(1))
             .await
             .map_err(mapped)
     }
@@ -670,19 +642,29 @@ impl Delivery {
             || about.space != registration.config.space
             || text.is_empty()
             || text.len() > platform_text_limit(registration.config.platform)
-            || !matches!(
-                registration.config.platform,
-                Platform::Slack | Platform::Email | Platform::Sms
-            )
         {
             return Err(Outcome::PolicyDenied.into());
         }
+        if !registration.config.platform.reaches_accounts() {
+            return Err(Outcome::CapabilityAbsent.into());
+        }
+        // A pair is already addressed to its one user; anyone else is addressed by account.
+        let user = if user.starts_with('@') {
+            user.to_owned()
+        } else {
+            crate::identity::Account {
+                platform: registration.config.platform,
+                workspace: registration.config.namespace.clone(),
+                user: user.to_owned(),
+            }
+            .direct_target()
+        };
         Ok(Self::new(
             registration,
             about,
             now,
             Body::Direct {
-                user: user.into(),
+                user,
                 text: text.into(),
             },
         ))

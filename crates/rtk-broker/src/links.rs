@@ -37,7 +37,7 @@ use std::sync::{Arc, OnceLock, Weak};
 /// The capabilities ordinary links travel under (§4.1): one per level, so a session that did
 /// not negotiate a level cannot create or manage links of it.
 const CAPABILITIES: [&str; 3] = ["link.l0", "link.l1", "link.l2"];
-const OPS: [&str; 9] = [
+const OPS: [&str; 10] = [
     endpoint::CREATE,
     endpoint::GET,
     endpoint::LIST,
@@ -47,6 +47,7 @@ const OPS: [&str; 9] = [
     rtk_links::deposits::SCREEN,
     rtk_links::deposits::STATUS,
     rtk_links::deposits::LANDED,
+    rtk_links::deposits::REJECT,
 ];
 /// The most links one list reply carries.
 const MAX_PAGE: u16 = 256;
@@ -76,6 +77,21 @@ where
             if router.route(&capability, op).is_none() {
                 router.register(capability.clone(), op, handler.clone())?;
             }
+        }
+    }
+    // An L3 link is created and served through [`crate::gateway`], but inspected, listed and
+    // ended like any other link (§13.8).
+    let l3: rtk_types::CapabilityId = "link.l3"
+        .parse()
+        .map_err(|_| BrokerError::Failed("link capability"))?;
+    for op in [
+        endpoint::GET,
+        endpoint::LIST,
+        endpoint::REVOKE,
+        endpoint::INVALIDATE,
+    ] {
+        if router.route(&l3, op).is_none() {
+            router.register(l3.clone(), op, handler.clone())?;
         }
     }
     // A handle is created without an attempt to journal (§13.5): only under `link.l0`.
@@ -432,7 +448,8 @@ where
             rtk_links::deposits::POLL
             | rtk_links::deposits::SCREEN
             | rtk_links::deposits::STATUS
-            | rtk_links::deposits::LANDED => {
+            | rtk_links::deposits::LANDED
+            | rtk_links::deposits::REJECT => {
                 // Drop boxes are sealed boxes (L1, L2); an L0 handle takes no deposit.
                 if level == LinkLevel::L0 {
                     return Err(BrokerError::refused(Outcome::CapabilityAbsent));
@@ -571,6 +588,7 @@ fn level_of(capability: &str) -> BrokerResult<LinkLevel> {
         "link.l0" => LinkLevel::L0,
         "link.l1" => LinkLevel::L1,
         "link.l2" => LinkLevel::L2,
+        "link.l3" => LinkLevel::L3,
         _ => return Err(BrokerError::refused(Outcome::CapabilityAbsent)),
     })
 }

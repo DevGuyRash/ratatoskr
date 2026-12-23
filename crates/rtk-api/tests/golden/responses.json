@@ -52,6 +52,16 @@
     },
     "schema": "cli.json.andon/2"
   },
+  "approval.propose": {
+    "operation": "approval.propose",
+    "reply": {
+      "result": {
+        "proposal": "BgJpZCNwcm9wb3NhbDphYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQVjbGFzcxJkZXN0aW5hdGlvbi1ncm93dGgGZXhwaXJ56AcIZGVjaXNpb24ACXByaW5jaXBhbCRwcmluY2lwYWw6YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEKY3JlYXRlZF9hdAA="
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.approval.propose/1"
+  },
   "approval.revoke": {
     "operation": "approval.revoke",
     "reply": {
@@ -7289,7 +7299,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.inbox/2"
+    "schema": "cli.json.inbox/3"
   },
   "inbox.watch": {
     "operation": "inbox.watch",
@@ -7330,7 +7340,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.inbox.watch/2"
+    "schema": "cli.json.inbox.watch/3"
   },
   "install": {
     "operation": "install",
@@ -7455,7 +7465,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.link.create/3"
+    "schema": "cli.json.link.create/4"
   },
   "link.get": {
     "operation": "link.get",
@@ -7472,7 +7482,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.link.get/3"
+    "schema": "cli.json.link.get/4"
   },
   "link.list": {
     "operation": "link.list",
@@ -7494,7 +7504,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.link.list/3"
+    "schema": "cli.json.link.list/4"
   },
   "link.open": {
     "operation": "link.open",
@@ -7535,7 +7545,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.link.open/3"
+    "schema": "cli.json.link.open/4"
   },
   "link.post": {
     "operation": "link.post",
@@ -7587,7 +7597,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.link.redeem/3"
+    "schema": "cli.json.link.redeem/4"
   },
   "link.revoke": {
     "operation": "link.revoke",
@@ -7649,7 +7659,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.locator.resolve/3"
+    "schema": "cli.json.locator.resolve/4"
   },
   "message.cross-post": {
     "operation": "message.cross-post",
@@ -7727,11 +7737,12 @@
         },
         "secret": null,
         "text": "completed surface response",
-        "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "provenance": "verified by the host, not by a member; forgeable by the host"
       },
       "status": "completed"
     },
-    "schema": "cli.json.message.read/2"
+    "schema": "cli.json.message.read/3"
   },
   "message.search": {
     "operation": "message.search",
@@ -7772,7 +7783,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.message.search/2"
+    "schema": "cli.json.message.search/3"
   },
   "message.send": {
     "operation": "message.send",
@@ -7830,7 +7841,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.notice.list/2"
+    "schema": "cli.json.notice.list/3"
   },
   "notice.post": {
     "operation": "notice.post",
@@ -7934,7 +7945,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.paste/4"
+    "schema": "cli.json.paste/5"
   },
   "preflight": {
     "operation": "preflight",
@@ -9114,11 +9125,33 @@
         "stance": {
           "class": "e3-at-most-once"
         },
-        "state": "verified"
+        "state": "verified",
+        "signing_keys": [
+          {
+            "algorithm": "ed25519",
+            "hex": "5866666666666666666666666666666666666666666666666666666666666666"
+          }
+        ],
+        "callback_url": "https://events.example/ratatoskr-ingest/registration:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "declaration": "what it discloses",
+        "undelivered": [
+          {
+            "at": 0,
+            "event": "event-1",
+            "message": {
+              "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "seq": 0,
+              "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "reason": null,
+            "request": null,
+            "state": "dead-lettered"
+          }
+        ]
       },
       "status": "completed"
     },
-    "schema": "cli.json.webhook.get/3"
+    "schema": "cli.json.webhook.get/5"
   },
   "webhook.list": {
     "operation": "webhook.list",
@@ -9142,7 +9175,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.webhook.list/3"
+    "schema": "cli.json.webhook.list/5"
   },
   "webhook.redrive": {
     "operation": "webhook.redrive",
@@ -9172,7 +9205,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.webhook.register/3"
+    "schema": "cli.json.webhook.register/5"
   },
   "webhook.remove": {
     "operation": "webhook.remove",
@@ -9198,11 +9231,12 @@
         "stance": {
           "class": "e3-at-most-once"
         },
-        "state": "verified"
+        "state": "verified",
+        "secret": "shown once"
       },
       "status": "completed"
     },
-    "schema": "cli.json.webhook.rotate/4"
+    "schema": "cli.json.webhook.rotate/6"
   },
   "webhook.verify": {
     "operation": "webhook.verify",
@@ -9221,6 +9255,129 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.webhook.verify/3"
+    "schema": "cli.json.webhook.verify/5"
+  },
+  "admission.reattest": {
+    "operation": "admission.reattest",
+    "reply": {
+      "result": {
+        "generation": 1,
+        "seq": 1
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.admission.reattest/1"
+  },
+  "disclosure.detail": {
+    "operation": "disclosure.detail",
+    "reply": {
+      "result": {
+        "detail": "B1JlZHVjZWQ="
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.disclosure.detail/1"
+  },
+  "egress.acknowledge": {
+    "operation": "egress.acknowledge",
+    "reply": {
+      "result": {
+        "proposal": "BgJpZCNwcm9wb3NhbDphYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQVjbGFzcxJkZXN0aW5hdGlvbi1ncm93dGgGZXhwaXJ56AcIZGVjaXNpb24ACXByaW5jaXBhbCRwcmluY2lwYWw6YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEKY3JlYXRlZF9hdAA="
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.egress.acknowledge/1"
+  },
+  "egress.prepare_join": {
+    "operation": "egress.prepare_join",
+    "reply": {
+      "result": {},
+      "status": "completed"
+    },
+    "schema": "cli.json.egress.prepare_join/1"
+  },
+  "egress.publish": {
+    "operation": "egress.publish",
+    "reply": {
+      "result": {
+        "generation": 1,
+        "seq": 1
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.egress.publish/1"
+  },
+  "egress.refresh": {
+    "operation": "egress.refresh",
+    "reply": {
+      "result": {
+        "generation": 1,
+        "seq": 1
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.egress.refresh/1"
+  },
+  "space.inventory": {
+    "operation": "space.inventory",
+    "reply": {
+      "result": {
+        "declarations": [],
+        "declared_destinations": "No member declaration in this fixture.",
+        "egress_changes": [],
+        "egress_declarations": [],
+        "exported_objects": "No disclosures in this fixture.",
+        "history": "BAZyYW5nZXMACWV4cG9zdXJlcwAMbGFzdF9hZHZhbmNlABJyZWdhaW5fYWZ0ZXJfZXBvY2gA",
+        "operator_statements": [],
+        "reductions": [],
+        "roster": "AgVlcG9jaAAHbWVtYmVycwA="
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.space.inventory/1"
+  },
+  "space.labels.set": {
+    "operation": "space.labels.set",
+    "reply": {
+      "result": {
+        "generation": 1,
+        "seq": 1
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.space.labels.set/1"
+  },
+  "reminder.set": {
+    "operation": "reminder.set",
+    "reply": {
+      "result": {
+        "at": 1000,
+        "fired_at": null,
+        "late": false,
+        "note": "stand-up",
+        "reminder": "000102030405060708090a0b0c0d0e0f"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.reminder.set/1"
+  },
+  "reminder.list": {
+    "operation": "reminder.list",
+    "reply": {
+      "result": {
+        "items": [
+          {
+            "at": 1000,
+            "fired_at": 1001,
+            "late": false,
+            "note": "stand-up",
+            "reminder": "000102030405060708090a0b0c0d0e0f"
+          }
+        ],
+        "next_cursor": "page-2"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.reminder.list/1"
   }
 }

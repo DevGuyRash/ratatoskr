@@ -72,6 +72,7 @@ pub mod gateway;
 mod hub;
 mod identity;
 pub mod identity_admission;
+mod ingest_hook;
 mod journal;
 mod keys;
 mod kt;
@@ -86,6 +87,7 @@ pub mod mls;
 mod peer_trust;
 #[cfg(feature = "postgres")]
 pub mod pg;
+mod ping_hook;
 pub mod policy;
 mod pool;
 mod push;

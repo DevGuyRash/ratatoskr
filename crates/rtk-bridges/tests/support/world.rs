@@ -939,7 +939,6 @@ impl rtk_webhooks::signing::MacAdapter for ProviderMac {
         _: &str,
         _: &str,
         _: &[u8],
-        _: rtk_delivery::CallPermit,
     ) -> rtk_webhooks::Result<[u8; 32]> {
         Err(rtk_webhooks::Error::new(
             rtk_types::Outcome::CapabilityAbsent,

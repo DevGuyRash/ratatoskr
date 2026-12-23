@@ -977,14 +977,19 @@ async fn run(
         if enrollment_enabled {
             peers.push((ProcessRole::Broker, supervised(ProcessRole::Broker)?));
         }
-        // Only up can bootstrap a local installation. Missing stores must not be recreated
-        // when a caller is just opening an existing endpoint for a single command.
-        let embedded_broker = if resume_embedded && config.broker_endpoint().is_none() {
+        // Every start reopens an installation's local broker: the links it serves live until
+        // their own expiry (PRD §13.4), not until the daemon stops. Only up can bootstrap one;
+        // resuming never recreates a missing store.
+        let resumed = if config.broker_endpoint().is_none() {
             endpoint.resume_embedded_broker().await.unwrap_or_else(|error| {
                 tracing::warn!(outcome = %error.outcome(), "local broker unavailable, endpoint remains offline");
                 false
             })
-        } else { false };
+        } else {
+            false
+        };
+        // Only a one-command session must see its broker accept a send before it ends.
+        let embedded_broker = resumed && resume_embedded;
         let (tokens, bootstrap) = rtkd_core::api::bootstrap_token(seed)?;
         let context = Arc::new(rtkd_core::ops::DispatchContext {
             endpoint: Some(Arc::new(endpoint)),
@@ -1015,8 +1020,9 @@ async fn run(
         // space (PRD §6.11, §17.6). Every other daemon delivers its own notify registrations and
         // runs the attaching principal's side of its bridges.
         #[cfg(feature = "notify")]
-        let (notify, bridges, bridge_service) = match bridge {
+        let (notify, bridges, webhooks, bridge_service) = match bridge {
             Some(role) => (
+                None,
                 None,
                 None,
                 Some(rtkd_core::bridge_role::BridgeServiceWorker::start(
@@ -1028,9 +1034,13 @@ async fn run(
             None => (
                 Some(rtkd_core::notify_worker::NotifyWorker::start(
                     context.clone(),
-                    custodian_peer,
+                    custodian_peer.clone(),
                 )),
                 Some(rtkd_core::bridge_worker::BridgeWorker::start(context.clone())),
+                Some(rtkd_core::webhooks::WebhookWorker::start(
+                    context.clone(),
+                    custodian_peer,
+                )),
                 None,
             ),
         };
@@ -1118,6 +1128,9 @@ async fn run(
         {
             if let Some(notify) = notify {
                 notify.shutdown().await;
+            }
+            if let Some(webhooks) = webhooks {
+                webhooks.shutdown().await;
             }
             if let Some(bridges) = bridges {
                 bridges.shutdown().await;

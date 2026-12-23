@@ -40,6 +40,12 @@ pub mod up;
 mod webhook;
 pub mod withdrawal;
 
+/// The background owners of one endpoint: its join exchanges and its link duties.
+pub struct Drivers {
+    joins: rtk_sdk::JoinDriver,
+    _links: tokio_util::task::AbortOnDropHandle<()>,
+}
+
 /// Shared state made available to every family module.
 #[derive(Clone)]
 pub struct DispatchContext {
@@ -52,9 +58,8 @@ pub struct DispatchContext {
     pub state_dir: PathBuf,
     pub embedded_broker: bool,
     pub gateway: Arc<gateway::Manager>,
-    pub join_driver: Arc<
-        tokio::sync::Mutex<std::collections::BTreeMap<rtk_types::DeviceId, rtk_sdk::JoinDriver>>,
-    >,
+    pub join_driver:
+        Arc<tokio::sync::Mutex<std::collections::BTreeMap<rtk_types::DeviceId, Drivers>>>,
     pub changes: watch::Sender<u64>,
     /// The daemon-owned registry is retained for the lifetime of the local API.  Keeping the
     /// registry here lets operation code mint and revoke distinct agent credentials without
@@ -71,7 +76,16 @@ impl DispatchContext {
     pub async fn close_joins(&self) {
         let drivers = std::mem::take(&mut *self.join_driver.lock().await);
         for (_, driver) in drivers {
-            driver.close().await;
+            driver.joins.close().await;
+        }
+    }
+    /// This context as a background task of its own may hold it: a request's context is gone
+    /// with the request, and the map that owns the task must not be kept alive by it.
+    fn for_owned_task(&self) -> Self {
+        Self {
+            caller: None,
+            join_driver: Default::default(),
+            ..self.clone()
         }
     }
     pub async fn resume_joins(&self) {
@@ -87,7 +101,16 @@ impl DispatchContext {
             let endpoint = endpoint.clone();
             async move { endpoint.sequencer().await.ok() }
         });
-        drivers.insert(device, driver);
+        let links = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+            crate::link_duties::run(Arc::new(self.for_owned_task())),
+        ));
+        drivers.insert(
+            device,
+            Drivers {
+                joins: driver,
+                _links: links,
+            },
+        );
     }
     pub fn endpoint(&self) -> Result<Arc<EndpointRuntime>> {
         self.lifecycle.require_endpoint()?;
@@ -369,7 +392,9 @@ pub async fn dispatch_with_caller(
         MessageSend | MessageRead | MessageEdit | MessageCrossPost | MessageReshare
         | MessageSearch | AttachmentRead | Inbox | InboxWatch | Ack | ReactionSend
         | ProgressSend | IntroductionSend | Report | Burn | BurnOwnCopy | Checkpoint
-        | ApprovalRevoke => Box::pin(message::dispatch(operation, request, context)).await,
+        | ApprovalPropose | ApprovalRevoke => {
+            Box::pin(message::dispatch(operation, request, context)).await
+        }
         ReminderSet | ReminderList => reminder::dispatch(operation, request, context).await,
         NoticePost | NoticeList | SubscriptionRequest | ReputationInspect | ReputationRespond => {
             notification::dispatch(operation, request, context).await
