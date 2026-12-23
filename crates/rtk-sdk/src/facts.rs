@@ -225,9 +225,91 @@ impl PrincipalFacts {
             .max_by_key(|proof| proof.lookup.head.size)
     }
 
-    /// These facts as a stranger needs them: with the principal's devices as the log shows them
-    /// now, and not every older lookup that showed them.
-    pub(crate) fn for_stranger(mut self) -> Self {
+    /// These facts as a stranger needs them: as far as the log shows them now, and without every
+    /// older lookup that did. `None` when the log shows no state of them that has all of `devices`.
+    ///
+    /// A device nobody published yet is left out: whoever announced it, or an authority that is
+    /// away, would otherwise keep everybody from being introduced to the others.
+    pub(crate) fn for_stranger(self, devices: &[DeviceCertificate]) -> Option<Self> {
+        let (certificates, changed_at) = self.longest_shown(devices)?;
+        let mut facts = self;
+        let kept = |after: usize, at: Timestamp| (after, Some(at)) <= (certificates, changed_at);
+        facts.chain.truncate(certificates);
+        facts.removals.retain(|change| {
+            kept(
+                change.after_certificates,
+                change.removal.statement.removed_at,
+            )
+        });
+        facts
+            .rotations
+            .retain(|change| kept(change.after_certificates, change.rotation.rotated_at));
+        facts.recovery_changes.retain(|change| {
+            kept(
+                change.after_certificates,
+                change.rotation.statement.rotated_at,
+            )
+        });
+        Some(facts.with_newest_lookup())
+    }
+
+    /// The last state of this history, as its number of certificates and the time of its last
+    /// change after them, whose active devices the newest lookup lists and include `devices`. The
+    /// signatures were checked when the facts were recorded.
+    fn longest_shown(&self, devices: &[DeviceCertificate]) -> Option<(usize, Option<Timestamp>)> {
+        let listed = &self.newest_lookup()?.lookup.entry.devices;
+        let removals = self.removals.iter().map(|change| {
+            let removal = &change.removal.statement;
+            let at = (change.after_certificates, removal.removed_at);
+            (at, removal.device, None)
+        });
+        let rotations = self.rotations.iter().map(|change| {
+            let rotation = &change.rotation;
+            let at = (change.after_certificates, rotation.rotated_at);
+            (at, rotation.device, Some(rotation.new_key))
+        });
+        let mut changes: Vec<_> = removals.chain(rotations).collect();
+        changes.sort_by_key(|(at, ..)| *at);
+        let mut changes = changes.into_iter().peekable();
+        let mut active: std::collections::BTreeMap<DeviceId, DeviceCertificate> =
+            std::collections::BTreeMap::new();
+        let shown = |active: &std::collections::BTreeMap<DeviceId, DeviceCertificate>| {
+            active.values().all(|device| listed.contains(device))
+                && devices
+                    .iter()
+                    .all(|device| active.get(&device.device) == Some(device))
+        };
+        let mut last = None;
+        for (index, entry) in self.chain.iter().enumerate() {
+            let certificate = &entry.certificate.statement;
+            active.insert(certificate.device, certificate.clone());
+            if shown(&active) {
+                last = Some((index + 1, None));
+            }
+            while let Some(((_, at), device, key)) =
+                changes.next_if(|((after, _), ..)| *after == index + 1)
+            {
+                match key {
+                    None => {
+                        active.remove(&device);
+                    }
+                    Some(key) => {
+                        if let Some(certificate) = active.get_mut(&device) {
+                            certificate.device_key = key;
+                            certificate.admitted_by = rtk_proto::Admitter::Device(device);
+                        }
+                    }
+                }
+                if shown(&active) {
+                    last = Some((index + 1, Some(at)));
+                }
+            }
+        }
+        last
+    }
+
+    /// These facts without every lookup the newest one replaces.
+    pub(crate) fn with_newest_lookup(mut self) -> Self {
         let mut kt: Vec<KtProof> = self.newest_lookup().cloned().into_iter().collect();
         if let Some(sponsoring) = self.sponsoring_lookup()
             && !kt.contains(sponsoring)

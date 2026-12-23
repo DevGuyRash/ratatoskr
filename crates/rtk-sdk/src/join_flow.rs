@@ -661,14 +661,6 @@ impl Endpoint {
         client: &BrokerClient,
         kt: Option<&crate::KtSource>,
     ) -> Result<()> {
-        if let Some(kt) = kt
-            && let Err(error) = self.refresh_own_lookup(kt).await
-        {
-            tracing::debug!(outcome = %error.outcome(), "own lookup not refreshed");
-        }
-        if let Err(error) = self.discard_introductions(client).await {
-            tracing::debug!(outcome = %error.outcome(), "stored introductions not discarded");
-        }
         // A redemption of this device's own join links starts an exchange like any other.
         if let Err(error) = client.collect_redemptions().await {
             tracing::debug!(outcome = %error.outcome(), "join link redemptions deferred");
@@ -749,6 +741,15 @@ impl Endpoint {
                     .await?;
                 }
             }
+        }
+        // Nothing above waits for these.
+        if let Some(kt) = kt
+            && let Err(error) = self.refresh_own_lookup(kt).await
+        {
+            tracing::debug!(outcome = %error.outcome(), "own lookup not refreshed");
+        }
+        if let Err(error) = self.discard_introductions(client).await {
+            tracing::debug!(outcome = %error.outcome(), "stored introductions not discarded");
         }
         Ok(())
     }

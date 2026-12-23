@@ -369,7 +369,7 @@ async fn a_bridge_carries_nothing_the_space_did_not_approve() {
         s.bridge.serve_handoffs(space).await.unwrap().answered,
         [s.id]
     );
-    attach::admit_offers(&s.alice.endpoint, &s.a, &s.attacher_store, space)
+    attach::admit_offers(&s.alice.endpoint, &s.a, None, &s.attacher_store, space)
         .await
         .unwrap();
     assert!(s.bridge.serve_handoffs(space).await.unwrap().joined);

@@ -685,7 +685,7 @@ async fn the_admission_handoff_belongs_to_the_registrant_and_the_named_bridge_al
     let registration = s.adopted().await;
     // Admitted once: a repeated pass finds nothing left to admit.
     assert!(
-        attach::admit_offers(&s.alice.endpoint, &s.a, &s.attacher_store, s.space)
+        attach::admit_offers(&s.alice.endpoint, &s.a, None, &s.attacher_store, s.space)
             .await
             .unwrap()
             .is_empty()

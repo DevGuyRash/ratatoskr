@@ -16,7 +16,7 @@ use crate::attachment::BlobTransport;
 use crate::endpoint::Ctx;
 use crate::facts::{self, PrincipalFacts};
 use crate::{BrokerClient, Endpoint, KtSource, MemberPosture, Result};
-use rtk_proto::Signed;
+use rtk_proto::{DeviceCertificate, Signed};
 use rtk_types::{DurationMs, HasOutcome, Outcome, PrincipalId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -41,8 +41,11 @@ const MAX_WELCOME: usize = 768 * 1024;
 pub(crate) const TREE: usize = 1024;
 /// The most a newcomer takes in of cards left at the broker.
 const MAX_STORED: u64 = 64 * 1024 * 1024;
-/// How long cards wait at the broker: as long as an exchange can (§12.9).
-const KEPT: DurationMs = DurationMs::from_days(14);
+/// How long an exchange can take (§12.9), so how long a Welcome may wait for its reader.
+const EXCHANGE: DurationMs = DurationMs::from_days(14);
+/// How long cards stay at the broker: a Welcome of the first half of that time can name them.
+const KEPT: DurationMs = DurationMs::from_days(28);
+const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// The cards left at the broker for the newcomers of a space.
 const STORED: &str = "stored-introductions";
 /// The members a Welcome introduces, by its commit.
@@ -54,12 +57,20 @@ impl IdentityCard {
         Ok(Self::of(ctx, ctx.principal()?)?.ok_or(Outcome::NotAdmitted)?)
     }
 
-    /// What this endpoint knows of `principal`, as a stranger needs it.
+    /// What this endpoint knows of `principal`, as a stranger needs it. What the log does not show
+    /// yet stays out, unless nothing is left then: whoever knows the principal may still use it.
     pub(crate) fn of(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Option<Self>> {
         let Some(facts) = facts::load(ctx.tx, principal)? else {
             return Ok(None);
         };
-        let facts = facts.for_stranger();
+        let facts = match facts.clone().for_stranger(&[]) {
+            Some(shown) => shown,
+            None => facts.with_newest_lookup(),
+        };
+        Self::with_postures(ctx, facts).map(Some)
+    }
+
+    fn with_postures(ctx: &Ctx<'_>, facts: PrincipalFacts) -> Result<Self> {
         let mut postures = Vec::new();
         for entry in &facts.chain {
             let device = entry.certificate.statement.device;
@@ -70,18 +81,32 @@ impl IdentityCard {
                 ctx.now,
             )?);
         }
-        Ok(Some(Self { facts, postures }))
+        Ok(Self { facts, postures })
     }
 
-    /// [`of`](Self::of) a principal that has to be introduced: a stranger refuses a card whose
-    /// devices the log does not show, so it waits here for a lookup that shows them.
-    fn provable(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Self> {
-        let card = Self::of(ctx, principal)?.ok_or(Outcome::PolicyInputStale)?;
-        if !card.facts.in_log(ctx.tx, None, ctx.now, &ctx.inner.trust)? {
-            tracing::info!(target: "rtk_sdk", %principal, "the log does not show the devices of somebody to introduce");
-            return Err(Outcome::PolicyInputStale.into());
+    /// The card of a principal that has to be introduced, with all of `devices`: a stranger refuses
+    /// one whose devices the log does not show, so it waits here for a lookup that shows them.
+    fn provable(
+        ctx: &Ctx<'_>,
+        principal: PrincipalId,
+        devices: &[DeviceCertificate],
+    ) -> Result<Self> {
+        let (now, trust) = (ctx.now, &ctx.inner.trust);
+        let shown = facts::load(ctx.tx, principal)?.and_then(|facts| facts.for_stranger(devices));
+        let refused = |why: &str| {
+            tracing::warn!(target: "rtk_sdk", %principal, why, "nobody who never met this member can be introduced to it");
+            Outcome::PolicyInputStale
+        };
+        let facts = shown.ok_or_else(|| refused("the log does not show its devices"))?;
+        if !facts.in_log(ctx.tx, None, now, trust)? {
+            return Err(refused("the log does not show its devices").into());
         }
-        Ok(card)
+        let (credential, authority) = (&facts.credential, &facts.authority);
+        let signed = crate::trust::verify_departed(ctx.tx, trust, credential, authority, now);
+        if crate::receive::verdict(signed)?.is_err() {
+            return Err(refused("its org does not vouch for it").into());
+        }
+        Self::with_postures(ctx, facts)
     }
 
     pub(crate) fn principal(&self) -> PrincipalId {
@@ -101,6 +126,27 @@ impl IdentityCard {
     /// Check the card and keep what it proves. Its credential is judged at `at`: now, or when the
     /// item that presents it was sequenced, however late this endpoint reads that.
     fn learn_at(self, ctx: &Ctx<'_>, at: Timestamp) -> Result<()> {
+        self.learn_with(ctx, |facts| {
+            facts::record_at(ctx.tx, &ctx.inner.trust, ctx.now, at, facts)
+        })
+    }
+
+    /// [`take`](Self::take) of somebody who is a member already. Its card shows whose the leaves in
+    /// the group are, and a credential that has run out still says that. Whoever asks for more than
+    /// that checks the credential itself (§4.3).
+    pub(crate) fn take_member(self, ctx: &Ctx<'_>) -> Result<()> {
+        let principal = self.principal();
+        let learned = self.learn_with(ctx, |facts| {
+            facts::record_signer(ctx.tx, &ctx.inner.trust, ctx.now, facts)
+        });
+        Self::taken(principal, learned)
+    }
+
+    fn learn_with(
+        self,
+        ctx: &Ctx<'_>,
+        record: impl FnOnce(PrincipalFacts) -> Result<()>,
+    ) -> Result<()> {
         let principal = self.principal();
         let held = facts::load(ctx.tx, principal)?;
         if !self
@@ -113,7 +159,7 @@ impl IdentityCard {
             Some(held) => self.facts.joined(held, ctx.now),
             None => self.facts,
         };
-        match facts::record_at(ctx.tx, &ctx.inner.trust, ctx.now, at, facts) {
+        match record(facts) {
             // A history that parts from the one held proves nothing against it.
             Err(error) if held.is_some() && error.outcome() == Outcome::PolicyInputStale => {}
             result => result?,
@@ -129,7 +175,7 @@ impl IdentityCard {
         Ok(())
     }
 
-    /// [`learn_at`](Self::learn_at) of somebody the receiver can do without: a card that does not hold
+    /// [`learn`](Self::learn) of somebody the receiver can do without: a card that does not hold
     /// refuses nobody, and whoever needs those facts judges by what it has, or waits.
     pub(crate) fn take(self, ctx: &Ctx<'_>) -> Result<()> {
         self.take_at(ctx, ctx.now)
@@ -137,8 +183,11 @@ impl IdentityCard {
 
     /// [`take`](Self::take) a card presented in an item sequenced at `at`.
     pub(crate) fn take_at(self, ctx: &Ctx<'_>, at: Timestamp) -> Result<()> {
-        let principal = self.principal();
-        if let Err(outcome) = crate::receive::verdict(self.learn_at(ctx, at))? {
+        Self::taken(self.principal(), self.learn_at(ctx, at))
+    }
+
+    fn taken(principal: PrincipalId, learned: Result<()>) -> Result<()> {
+        if let Err(outcome) = crate::receive::verdict(learned)? {
             tracing::debug!(%principal, %outcome, "identity card not recorded");
         }
         Ok(())
@@ -146,8 +195,8 @@ impl IdentityCard {
 
     /// The card of a newcomer for the members its Add is sent to. A member that does not know the
     /// newcomer judges the Add by it, so without a card nobody is added.
-    pub(crate) fn candidate(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Self> {
-        let card = Self::provable(ctx, principal)?;
+    pub(crate) fn candidate(ctx: &Ctx<'_>, device: &DeviceCertificate) -> Result<Self> {
+        let card = Self::provable(ctx, device.principal, std::slice::from_ref(device))?;
         if rtk_codec::to_vec(&card)?.len() > MAX_CANDIDATE {
             return Err(TOO_LARGE.into());
         }
@@ -191,43 +240,44 @@ pub(crate) struct Introductions {
     pub stored: Option<StoredIntroductions>,
 }
 
-/// Cards left at the broker, and whose they are, for every newcomer from then on: whoever joined
-/// since, or changed its devices, is introduced beside them.
+/// Cards left at the broker, and what they say of whom, for every newcomer of the next weeks: whoever
+/// joined since, or has something new to show, is introduced beside them.
 #[derive(Clone, Serialize, Deserialize)]
 struct Stored {
     place: StoredIntroductions,
     members: BTreeMap<PrincipalId, [u8; 32]>,
     until: Timestamp,
 }
-fn devices_digest(card: &IdentityCard) -> Result<[u8; 32]> {
-    let facts = &card.facts;
-    Ok(rtk_crypto::sha256(&rtk_codec::to_vec(&(
-        &facts.chain,
-        &facts.removals,
-        &facts.rotations,
-    ))?))
+/// What a card says of its principal, however often the log repeated it since.
+fn digest(card: &IdentityCard) -> Result<[u8; 32]> {
+    let facts = PrincipalFacts {
+        kt: Vec::new(),
+        ..card.facts.clone()
+    };
+    Ok(rtk_crypto::sha256(&rtk_codec::to_vec(&facts)?))
 }
 
 /// The cards of all members of `space` but `newcomer`, which joins only if it can check the
 /// certificate of every device in the group. Fails with `policy-input-stale` while the log does
 /// not show the devices of one of them.
 fn members(ctx: &mut Ctx<'_>, space: SpaceId, newcomer: PrincipalId) -> Result<Vec<IdentityCard>> {
-    let members: BTreeSet<_> = crate::space::roster(ctx, space)?
-        .into_iter()
-        .map(|member| member.principal)
-        .filter(|member| *member != newcomer)
-        .collect();
+    let mut members: BTreeMap<PrincipalId, Vec<DeviceCertificate>> = BTreeMap::new();
+    for device in crate::space::roster(ctx, space)? {
+        if device.principal != newcomer {
+            members.entry(device.principal).or_default().push(device);
+        }
+    }
     members
         .into_iter()
-        .map(|member| IdentityCard::provable(ctx, member))
+        .map(|(member, devices)| IdentityCard::provable(ctx, member, &devices))
         .collect()
 }
 fn size(cards: &[IdentityCard]) -> Result<usize> {
     Ok(rtk_codec::to_vec(cards)?.len())
 }
 
-/// Who the Welcome of `newcomer` introduces, and how. Refused when the cards neither fit it nor are
-/// at the broker.
+/// Who the Welcome of `newcomer` introduces, and how. Refused when the cards do not fit it and none
+/// are at the broker; `cas-conflict` when those there are out of date, and have to be left again.
 pub(crate) fn introductions(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
@@ -240,24 +290,25 @@ pub(crate) fn introductions(
             stored: None,
         });
     }
-    let mut stored: Stored = ctx.tx.get(STORED, space.as_bytes())?.ok_or(TOO_LARGE)?;
+    let stored: Stored = ctx.tx.get(STORED, space.as_bytes())?.ok_or(TOO_LARGE)?;
+    if stored.until < ctx.now.saturating_add(EXCHANGE) {
+        return Err(Outcome::CasConflict.into());
+    }
     // A newcomer learns who the members are, and not who left.
     let current: BTreeSet<_> = cards.iter().map(IdentityCard::principal).collect();
     let mut kept = stored.members.keys();
     if kept.any(|member| *member != newcomer && !current.contains(member)) {
-        return Err(TOO_LARGE.into());
+        return Err(Outcome::CasConflict.into());
     }
     let mut rest = Vec::new();
     for card in cards {
-        if stored.members.get(&card.principal()) != Some(&devices_digest(&card)?) {
+        if stored.members.get(&card.principal()) != Some(&digest(&card)?) {
             rest.push(card);
         }
     }
     if size(&rest)? > MAX_INLINE {
-        return Err(TOO_LARGE.into());
+        return Err(Outcome::CasConflict.into());
     }
-    stored.until = ctx.now.saturating_add(KEPT);
-    ctx.tx.put(STORED, space.as_bytes(), &stored)?;
     Ok(Introductions {
         cards: rest,
         stored: Some(stored.place),
@@ -377,13 +428,13 @@ impl Endpoint {
                 }
                 match introductions(ctx, space, newcomer) {
                     Ok(_) => return Ok(None),
-                    Err(error) if error.outcome() == TOO_LARGE => {}
+                    Err(error) if matches!(error.outcome(), TOO_LARGE | Outcome::CasConflict) => {}
                     Err(error) => return Err(error),
                 }
                 let cards = members(ctx, space, newcomer)?;
                 let digests = cards
                     .iter()
-                    .map(|card| Ok((card.principal(), devices_digest(card)?)))
+                    .map(|card| Ok((card.principal(), digest(card)?)))
                     .collect::<Result<BTreeMap<_, _>>>()?;
                 Ok(Some((rtk_codec::to_vec(&cards)?, digests)))
             })
@@ -407,13 +458,24 @@ impl Endpoint {
             hash: blob.sealed.ciphertext_hash,
             size: blob.size,
         };
+        let until = self.now().saturating_add(KEPT);
+        // The broker deletes them then, whatever became of this device. An older one keeps them until
+        // this device takes them back.
+        let expiry = rtk_broker::blob::BlobExpire {
+            space,
+            blob: place.hash,
+            until,
+        };
+        let expiry: Result<rtk_broker::wire::Accepted> = client.request(&expiry, WAIT).await;
+        if let Err(error) = expiry {
+            tracing::debug!(outcome = %error.outcome(), "stored introductions have no expiry at the broker");
+        }
         self.run(move |ctx| {
             if let Some(older) = ctx.tx.get::<Stored>(STORED, space.as_bytes())? {
                 // A Welcome that names it may still be on its way.
                 let replaced = [space.as_bytes().as_slice(), &older.place.hash].concat();
                 ctx.tx.put(STORED, &replaced, &older)?;
             }
-            let until = ctx.now.saturating_add(KEPT);
             ctx.tx.put(
                 STORED,
                 space.as_bytes(),
@@ -440,29 +502,25 @@ impl Endpoint {
                     .collect::<Vec<_>>())
             })
             .await?;
+        let mut failure = None;
         for (key, hash) in lapsed {
             let space = SpaceId::from_bytes(crate::store::exact(
                 key.get(..16).unwrap_or_default(),
                 "stored introductions key",
             )?);
             let gone: Result<rtk_broker::wire::Accepted> = client
-                .request(
-                    &rtk_broker::blob::BlobDelete { space, blob: hash },
-                    std::time::Duration::from_secs(10),
-                )
+                .request(&rtk_broker::blob::BlobDelete { space, blob: hash }, WAIT)
                 .await;
-            match gone {
-                // This device may have left the space, whose blobs go with it.
-                Err(error)
-                    if !matches!(error.outcome(), Outcome::NotFound | Outcome::PolicyDenied) =>
-                {
-                    return Err(error);
-                }
-                _ => {}
+            // The broker may have deleted them itself, or no longer serve this device.
+            if let Err(error) = gone
+                && !matches!(error.outcome(), Outcome::NotFound | Outcome::PolicyDenied)
+            {
+                failure.get_or_insert(error);
+                continue;
             }
             self.run(move |ctx| ctx.tx.delete(STORED, &key)).await?;
         }
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
 
     /// Read who the members are where `welcome` says their cards are at the broker. Call it before
@@ -493,10 +551,7 @@ impl Endpoint {
                     max_seq_len: 1 << 16,
                 },
             )?;
-            for card in cards {
-                card.take(ctx)?;
-            }
-            Ok(())
+            cards.into_iter().try_for_each(|card| card.take_member(ctx))
         })
         .await
     }
