@@ -163,7 +163,8 @@ enum OrgRootStep {
         /// too, and the credentials it issued are signed again.
         #[arg(long, conflicts_with_all = ["new_key_dir", "signers", "threshold"])]
         state_dir: Option<PathBuf>,
-        /// With `--state-dir`: leave this principal out of the org; repeat it for each.
+        /// With `--state-dir`: leave this principal out of the org; repeat it for each. They leave
+        /// every space for good, and would need a new identity to come back.
         #[arg(long, requires = "state_dir")]
         without: Vec<rtk_types::PrincipalId>,
         #[command(flatten)]

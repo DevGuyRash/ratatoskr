@@ -237,6 +237,9 @@ async fn a_team_whose_operators_keys_were_stolen_goes_on_under_another_root() {
     assert_eq!(late.opens(&prompt.principal).await, space);
     hears(&prompt.daemon, &late.daemon, &space, "before the theft").await;
 
+    let with_intruder = prompt.opens(&intruder.principal).await;
+    assert_eq!(intruder.opens(&prompt.principal).await, with_intruder);
+
     // Somebody is expelled while a member they share a space with is away.
     let mut leaver = Member::enroll(&operator).await;
     let shared = prompt.opens(&leaver.principal).await;
@@ -341,6 +344,12 @@ async fn a_team_whose_operators_keys_were_stolen_goes_on_under_another_root() {
     let view = done(&prompt.daemon, &get).await;
     let leaving = &view["leaving"];
     assert_eq!(leaving[0]["principal"], *leaver.principal, "{leaving}");
+    assert_eq!(leaving[0]["reason"], "expelled", "{leaving}");
+    // So does whoever the operator left out by name: they have to leave as well.
+    let get = json!({ "space": with_intruder }).to_string();
+    let view = done(&prompt.daemon, &["space", "get", "--args", &get]).await;
+    let leaving = &view["leaving"];
+    assert_eq!(leaving[0]["principal"], *intruder.principal, "{leaving}");
     assert_eq!(leaving[0]["reason"], "expelled", "{leaving}");
     let _ = leaver.repin(&rtkd, pin, told).await;
     let up = leaver.up().await;

@@ -155,11 +155,12 @@ pub async fn replace(state: &Path, without: &[PrincipalId]) -> Result<()> {
             .issued
             .iter()
             .chain(&records.expelled)
+            .chain(&records.strangers)
             .all(|held| held.credential.principal_id != *principal)
     }) {
         return Err(Error::refused(
             Outcome::NotFound,
-            "a principal to leave out is not one this daemon issued",
+            "a principal to leave out is not one whose credential this org's key signed",
         ));
     }
     let now = endpoint.now();
@@ -208,10 +209,31 @@ pub async fn replace(state: &Path, without: &[PrincipalId]) -> Result<()> {
         .into_iter()
         .chain(records.strangers.iter().map(|held| {
             let mut line = line(held);
-            line["warning"] = "signed with the org's key, but not by this daemon".into();
+            line["warning"] = "signed with the org's key, but not by this daemon. They are out in any case. Name them with `--without` and they leave every space too, for good".into();
             line
         }))
         .collect();
+    // Whom the person named is somebody they do not want among the members, and the members' word
+    // to remove them on is an expulsion (§4.7).
+    let named: Vec<_> = left_out
+        .iter()
+        .chain(&records.strangers)
+        .map(|held| held.credential.principal_id)
+        .filter(|principal| without.contains(principal))
+        .collect();
+    let leaving = leave_for_good(
+        named.len(),
+        &named
+            .iter()
+            .filter_map(|principal| names.get(principal))
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+    );
+    let expulsions = named.iter().map(|principal| rtk_identity::Expulsion {
+        principal: *principal,
+        org: present.org,
+        at: now,
+    });
     let credentials = kept
         .into_iter()
         .map(|held| {
@@ -239,6 +261,7 @@ pub async fn replace(state: &Path, without: &[PrincipalId]) -> Result<()> {
         expulsions: records
             .expulsions
             .into_iter()
+            .chain(expulsions)
             .map(|expulsion| Signed::sign(expulsion, &authority).map_err(domain))
             .collect::<Result<Vec<_>>>()?,
     };
@@ -246,13 +269,13 @@ pub async fn replace(state: &Path, without: &[PrincipalId]) -> Result<()> {
         "members": members,
         "left_out": outside,
         "expelled": expelled,
-        "check": "Read the list. Everyone under `members` stays in the org. If you do not know one of them, stop here and run this again with `--without <principal>`: a thief who used your daemon can have enrolled somebody. Everyone under `left_out` is out, and so is anybody else the key transparency log names. Everyone under `expelled` was expelled before and stays out. If you did not expel one of them, a thief did: that cannot be taken back, so enroll them again as somebody new.",
+        "check": "Read the list. Everyone under `members` stays in the org. If you do not know one of them, stop here and run this again with `--without <principal>`: a thief who used your daemon can have enrolled somebody. Everyone under `left_out` is out, and so is anybody else the key transparency log names. Whoever you named with `--without` also leaves every space for good and would need a new identity to come back. Everyone under `expelled` was expelled before and stays out. If you did not expel one of them, a thief did: that cannot be taken back, so enroll them again as somebody new.",
     }))?;
     let mut input = DeviceInput::stdin();
     org_root::confirmed(
         &mut input,
         format!(
-            "Give org {} a new root and a new authority key.\nOld root: {}\nNew root: {}\n{} members stay, {} are left out, {} stay expelled.\nNobody else follows this by themselves: each member and broker pins it by hand, and is cut off until then.",
+            "Give org {} a new root and a new authority key.\nOld root: {}\nNew root: {}\n{} members stay, {} are left out, {} stay expelled.{leaving}\nNobody else follows this by themselves: each member and broker pins it by hand, and is cut off until then.",
             present.org,
             org_root::fingerprint(&present.root),
             org_root::fingerprint(&reissue.anchor.root),
@@ -280,6 +303,28 @@ pub async fn replace(state: &Path, without: &[PrincipalId]) -> Result<()> {
     }))
 }
 
+/// What the person who replaces the root confirms about the `count` principals they left out by name,
+/// `own` being those that are agents of this machine.
+fn leave_for_good(count: usize, own: &[&str]) -> String {
+    if count == 0 {
+        return String::new();
+    }
+    let own = match own {
+        [] => "None of them is an agent of yours on this machine.".to_owned(),
+        own => {
+            let names: Vec<_> = own.iter().map(|name| format!("{name:?}")).collect();
+            format!(
+                "YOUR OWN agents on this machine among them ({}): {}.",
+                own.len(),
+                names.join(", ")
+            )
+        }
+    };
+    format!(
+        "\nLeft out by name with --without: {count}. They leave every space for good. This cannot be taken back: to return, each needs a new identity. {own}"
+    )
+}
+
 /// Take `reissue` on at `endpoint`: its own credential and those it knows of others.
 pub(crate) async fn take_on(endpoint: &rtk_sdk::Endpoint, reissue: &Reissue) -> Result<()> {
     if reissue.credentials.is_empty() {
@@ -293,4 +338,20 @@ pub(crate) async fn take_on(endpoint: &rtk_sdk::Endpoint, reissue: &Reissue) -> 
         )
         .await
         .map_err(domain)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::leave_for_good;
+
+    #[test]
+    fn whoever_leaves_someone_out_reads_that_it_is_final_and_which_are_their_own() {
+        assert_eq!(leave_for_good(0, &[]), "");
+        let others = leave_for_good(2, &[]);
+        assert!(others.contains("--without: 2."), "{others}");
+        assert!(others.contains("cannot be taken back"), "{others}");
+        assert!(others.contains("None of them"), "{others}");
+        let own = leave_for_good(3, &["bob", "a\nb"]);
+        assert!(own.contains(r#"among them (2): "bob", "a\nb"."#), "{own}");
+    }
 }
