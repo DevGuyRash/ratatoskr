@@ -36,6 +36,18 @@ function Step([string[]]$Arguments, [int]$Expect = 0, [string]$Contains = '', [i
   $text
 }
 
+# Looks into an inbox until the message is there. `send` ends when the broker has the message; the
+# recipient's own view of the space follows, so a look in the same instant may come before it.
+function Wait-Inbox([string[]]$Arguments, [string]$Contains) {
+  $watch = [Diagnostics.Stopwatch]::StartNew()
+  while ($watch.Elapsed.TotalSeconds -lt 20) {
+    if ((& $rtk @Arguments 2>$null | Out-String).Contains($Contains)) { break }
+    Start-Sleep -Milliseconds 200
+  }
+  $null = Step $Arguments -Contains $Contains
+  Write-Host "       waited $([math]::Round($watch.Elapsed.TotalSeconds, 1)) s for '$Contains'"
+}
+
 # Starts `rtk daemon run` as in a second terminal and waits until it says that it runs.
 function Start-Daemon {
   $log = Join-Path $work "daemon-$([guid]::NewGuid().ToString('N'))"
@@ -70,14 +82,14 @@ try {
   $daemon = Start-Daemon
   $space = [regex]::Match((Step 'dm', $bob -Contains 'space:'), 'space:[a-z2-7]+').Value
   $null = Step 'send', '--space', $space, '--text', 'Hello bob'
-  $null = Step '--agent', 'bob', 'inbox' -Contains 'Hello bob'
+  Wait-Inbox '--agent', 'bob', 'inbox' -Contains 'Hello bob'
   $null = Step '--agent', 'bob', 'send', '--space', $space, '--text', 'Hello yourself'
-  $null = Step 'inbox' -Contains 'Hello yourself'
+  Wait-Inbox 'inbox' -Contains 'Hello yourself'
 
   Stop-Daemon $daemon
   $daemon = Start-Daemon
   $null = Step 'send', '--space', $space, '--text', 'After the restart'
-  $null = Step '--agent', 'bob', 'inbox' -Contains 'After the restart'
+  Wait-Inbox '--agent', 'bob', 'inbox' -Contains 'After the restart'
 } finally {
   if ($daemon) { Stop-Daemon $daemon }
   Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue

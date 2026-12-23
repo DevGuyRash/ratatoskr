@@ -86,7 +86,7 @@ pub fn shared() -> Vec<Part> {
     let mut parts = vec![Part::Gates];
     for (kind, of) in [
         (Part::Lint as fn(Share) -> Part, 2),
-        (Part::Programs, 2),
+        (Part::Programs, 5),
         (Part::Tests, 9),
         (Part::AllFeatures, 5),
     ] {
@@ -723,7 +723,7 @@ fn read_all<T: for<'a> Deserialize<'a>>(directory: &Path) -> Result<Vec<T>, Stri
 }
 
 /// Whether every part and every program in `expected` ran here and passed. Writes the table of
-/// all of them to `results/results.md`.
+/// all of them to `results/results.md`, and the time each took to `results/ci-seconds.toml`.
 pub fn judge(
     parts: &[Part],
     expected: &[Program],
@@ -828,6 +828,11 @@ pub fn judge(
         }
     }
     std::fs::write(results.join("results.md"), &table).map_err(|e| e.to_string())?;
+    let seconds: String = records
+        .values()
+        .map(|record| format!("\"{}\" = {}\n", record.program.id(), record.seconds.max(1)))
+        .collect();
+    std::fs::write(results.join("ci-seconds.toml"), seconds).map_err(|e| e.to_string())?;
     if problems.is_empty() {
         Ok(())
     } else {
