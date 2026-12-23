@@ -3782,6 +3782,87 @@ async fn a_failed_charged_commit_settles_without_leaving_a_cell_barrier() {
     );
 }
 
+/// §10.2: another holder takes the custodian's store over while the destination has the order.
+/// This custodian can no longer record how the use ended: that is `outcome-unknown`, and not the
+/// `fenced` of its store, which would say that nothing had happened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_effect_of_a_custodian_fenced_during_the_call_is_unknown() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let state = Arc::new(Mutex::new(Acme::default()));
+    let service = acme(state.clone());
+    let (entered, release) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let fake = Fake::start(&ca, {
+        let (entered, release) = (entered.clone(), release.clone());
+        move |seen| {
+            let reply = service(seen);
+            if seen.path == "/v1/orders" {
+                entered.notify_one();
+                return Reply::Wait(release.clone(), Box::new(reply));
+            }
+            reply
+        }
+    })
+    .await;
+    let open = || async {
+        let mut config = env.config();
+        config.network = Some(network(&ca, &[fake.origin.as_str()], env.clock.clone()));
+        config
+            .reviewed_adapters
+            .insert(common::reviewed("acme-http"));
+        Custodian::open(config).await.unwrap()
+    };
+    let custodian = open().await;
+    let creator = Creator::new(1);
+    let value = bearer();
+    state
+        .lock()
+        .unwrap()
+        .keys
+        .push(String::from_utf8(value.clone()).unwrap());
+    let p = policy(
+        &creator,
+        custodian.identity().custodian_key,
+        SecretKind::Token,
+        vec![create_order(fake.destination())],
+        None,
+        env.now(),
+    );
+    import(&custodian, &creator, &p, &value, env.now()).await;
+    let cell = Cell::register(&custodian, env.now()).await;
+    let order = cell.call(
+        &creator,
+        &p,
+        "bound:acme-http:create_order",
+        &order(1),
+        journaled(),
+        None,
+        env.now(),
+    );
+    let running = tokio::spawn({
+        let custodian = custodian.clone();
+        async move { custodian.use_secret(order).await }
+    });
+    // Bounded waits are hang guards only.
+    tokio::time::timeout(Duration::from_secs(120), entered.notified())
+        .await
+        .expect("the order reaches the destination");
+    let next = open().await;
+    next.take_over().await.unwrap();
+    release.notify_one();
+    let answer = running.await.unwrap();
+    assert_eq!(custodian.halted().await, Some(Outcome::Fenced));
+    assert!(
+        matches!(refusal(&answer), Outcome::OutcomeUnknown { .. }),
+        "{:?}",
+        answer.result
+    );
+    assert!(answer.in_doubt());
+}
+
 /// §10.2, CI-4′: while a charged use holds its cell's release open, nothing else enters the cell.
 /// An order in the same cell reaches the destination and its answer cannot be delivered: it is
 /// `outcome-unknown`, never a refusal that says that nothing happened.

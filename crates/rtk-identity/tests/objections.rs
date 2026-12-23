@@ -452,6 +452,7 @@ fn recovery_signer_veto_is_authenticated_and_timely_even_during_replay() {
         assert_eq!(
             evaluate_recovery(
                 event.clone(),
+                event.sequenced_at.into(),
                 at(now),
                 &[],
                 &[(veto.clone(), at(150).into())],
@@ -465,6 +466,7 @@ fn recovery_signer_veto_is_authenticated_and_timely_even_during_replay() {
         assert!(matches!(
             evaluate_recovery(
                 event.clone(),
+                event.sequenced_at.into(),
                 at(END + 1),
                 &[],
                 &[(veto.clone(), at(veto_at).into())],
@@ -480,7 +482,8 @@ fn recovery_signer_veto_is_authenticated_and_timely_even_during_replay() {
     };
     assert!(matches!(
         evaluate_recovery(
-            event,
+            event.clone(),
+            event.sequenced_at.into(),
             at(END + 1),
             &[],
             &[(forged.clone(), at(150).into())],

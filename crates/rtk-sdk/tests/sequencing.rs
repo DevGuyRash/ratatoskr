@@ -4,9 +4,10 @@
 
 mod common;
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 use common::{CHARGE_E2, Member, NOTIFY_E3, Pki, WAIT, direct_space, eventually, introduce};
+use rtk_env::{Clock, ManualClock, SystemClock};
 use rtk_policy::{Right, SpaceTemplate};
 use rtk_proto::{Audience, Deliver, Payload, PrincipalKind, Signed, TextPayload};
 use rtk_sdk::{BrokerClient, Compose, HistoryStatus, RequestSpec, SpaceKind, SpaceState};
@@ -731,6 +732,103 @@ async fn a_welcome_position_is_the_broker_signed_position_of_its_commit_on_postg
         return;
     };
     a_welcome_position_is_the_broker_signed_position_of_its_commit_case(&pki, &broker).await;
+}
+
+/// The declaration an org makes of a member's device reaches the others in a message of their space
+/// (§12.1, §12.9), and other items may wait for what it says. They are tried after that message, in
+/// every space, and never from inside it: applied twice, it would count twice in its sender's chain,
+/// and an honest space would end as contradicted (§8.6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_an_item_teaches_is_taken_up_after_it_and_never_applies_it_again() {
+    let clock = Arc::new(ManualClock::new(SystemClock.now()));
+    let pki = Pki::new(clock.clone());
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 551, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 552, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let one = direct_space(&pki, &alice, &a, &bob).await;
+    let two = direct_space(&pki, &alice, &a, &bob).await;
+    b.close().await;
+    let say = async |space, text: &str| {
+        let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+        let id = alice
+            .endpoint
+            .send_text(space, thread, text.into())
+            .await
+            .unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap();
+        alice.endpoint.sent_ref(id).await.unwrap()
+    };
+
+    // In the second space a message waits: the broker's clock ran ahead of Bob's.
+    let waiting = say(two, "waiting").await;
+    let mut early = logged(&broker, waiting).await;
+    let mut annotation = early.annotation.statement.clone();
+    annotation.delivered_at = clock.now().saturating_add(DurationMs::from_mins(61));
+    early.annotation = Signed::sign(annotation, &pki.broker).unwrap();
+    bob.endpoint.process_delivery(early).await.unwrap();
+    assert_eq!(status(&bob, two, waiting).await, None);
+    clock.advance(DurationMs::from_mins(2));
+    assert_eq!(status(&bob, two, waiting).await, None);
+
+    // Alice's org declares her device anew, and she tells her spaces before Bob reads her journal.
+    let declared = pki
+        .posture(&alice.endpoint, 2, rtk_types::EnforcementClass::X0)
+        .await;
+    let event = rtk_identity::IdentityEvent::Record(rtk_identity::IdentityRecord::Posture {
+        principal: alice.principal,
+        declaration: rtk_codec::to_vec(&declared).unwrap(),
+    })
+    .to_authority()
+    .unwrap();
+    let receipt = rtk_broker::wire::IdentitySequenced {
+        principal: alice.principal,
+        position: 1,
+        event: event.dedup_key().unwrap().0,
+        sequenced_at: clock.now(),
+    };
+    let receipt = Signed::sign(receipt, &pki.broker).unwrap();
+    let before = broker.log(one).await.len();
+    alice
+        .endpoint
+        .take_identity_notices(vec![rtk_sdk::IdentityNotice { receipt, event }])
+        .await
+        .unwrap();
+    let after = say(one, "and good morning").await;
+    let log = broker.log(one).await;
+    assert_eq!(log.len(), before + 2, "the notice went first");
+    let notice = log[before].annotation.statement.message_ref();
+
+    bob.endpoint
+        .process_delivery(log[before].clone())
+        .await
+        .unwrap();
+    let held = bob.endpoint.posture(alice.device).await.unwrap().unwrap();
+    assert_eq!(held.statement.generation, Generation(2));
+    assert_eq!(
+        status(&bob, one, notice).await,
+        Some(HistoryStatus::Validated)
+    );
+    assert!(status(&bob, two, waiting).await.is_some());
+    bob.endpoint
+        .process_delivery(logged(&broker, after).await)
+        .await
+        .unwrap();
+    assert_eq!(
+        status(&bob, one, after).await,
+        Some(HistoryStatus::Validated)
+    );
+    for space in [one, two] {
+        assert_eq!(
+            bob.endpoint.space_info(space).await.unwrap().state,
+            SpaceState::Active
+        );
+    }
+    a.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

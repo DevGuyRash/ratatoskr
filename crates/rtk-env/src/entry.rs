@@ -1,7 +1,9 @@
 //! The stack a program's `main` runs on, the same on every platform.
 
 /// The stack an unoptimized build of our programs needs: what Linux and macOS give a main thread.
-const MAIN_STACK: u64 = 8 * 1024 * 1024;
+/// Every thread that runs their code gets as much: tokio's workers have 2 MiB unless told, and the
+/// futures of a deep operation alone can take that in an unoptimized build.
+pub const STACK: usize = 8 * 1024 * 1024;
 
 /// Run a program's `main` with a stack of at least 8 MiB. Every shipped program starts through
 /// this.
@@ -16,13 +18,13 @@ const MAIN_STACK: u64 = 8 * 1024 * 1024;
 /// Passes on a panic of `main`, so the program ends with the usual status, and panics when the
 /// thread cannot be started.
 pub fn on_main_stack<T: Send>(main: impl FnOnce() -> T + Send) -> T {
-    if main_stack().is_none_or(|size| size >= MAIN_STACK) {
+    if main_stack().is_none_or(|size| size >= STACK as u64) {
         return main();
     }
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name("main".into())
-            .stack_size(MAIN_STACK as usize)
+            .stack_size(STACK)
             .spawn_scoped(scope, main)
             .expect("the main thread's stack")
             .join()

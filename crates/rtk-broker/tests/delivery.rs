@@ -1478,16 +1478,33 @@ async fn attachments(env: Env) {
     };
     open_or_refusal::<BlobChunk>(&alice.call(&read(blobs[0])).await).unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
-    let later = ends(blobs[1], now.saturating_add(DurationMs::from_days(1)));
-    open_or_refusal::<Accepted>(&alice.call(&later).await).unwrap();
     assert_eq!(
         refused(&alice.call(&read(blobs[0])).await),
-        Outcome::NotFound
+        Outcome::NotFound,
+        "ended"
     );
     open_or_refusal::<BlobChunk>(&alice.call(&read(blobs[1])).await).unwrap();
 
     outsider.close().await;
     alice.close().await;
+    broker.stop().await;
+
+    // Nobody asks for it again: the broker deletes it by itself.
+    let stored = |blob: [u8; 32]| {
+        let space = data_encoding::HEXLOWER.encode(space.as_bytes());
+        let blob = data_encoding::HEXLOWER.encode(&blob);
+        env.path("state").join("blobs").join(space).join(blob)
+    };
+    assert!(stored(blobs[0]).exists());
+    let broker = env.start(Start::default()).await;
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while stored(blobs[0]).exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("an ended blob is deleted");
+    assert!(stored(blobs[1]).exists());
     broker.stop().await;
 }
 

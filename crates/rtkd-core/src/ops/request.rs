@@ -916,5 +916,6 @@ pub(super) fn view(snapshot: RequestSnapshot) -> rtk_api::dto::RequestView {
         result,
         outcome,
         accepted,
+        waiting: None,
     }
 }

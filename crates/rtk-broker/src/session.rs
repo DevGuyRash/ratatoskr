@@ -448,7 +448,8 @@ impl Sessions {
             // requests here (§18.1).
             return Err(BrokerError::refused(Outcome::NotAdmitted));
         }
-        enlist(shared, address, &certificate).await?;
+        let asker = crate::limits::Subject::Address(address);
+        enlist(shared, asker, &certificate).await?;
         verify_certificate(shared, &prove.certificate, &credential, now, false).await?;
         if shared
             .is_revoked(certificate.principal, certificate.device)
@@ -857,28 +858,13 @@ where
     .await
 }
 
-/// Authenticate a device as one of its principal's admitted devices, with exactly the key its
-/// certificate names (§4.1, §4.3): a certificate is only as good as the authority behind its
-/// binding of device, key and principal, and a self-signed one alone proves nothing about whose
-/// device it is.
-///
-/// - When the hosted KT log has an entry for the principal, its device set is the authenticated
-///   state of which devices and keys exist (the identity authority publishes it, §7.6): the
-///   certificate must be listed there exactly, whoever admitted it (the device itself, another
-///   device, the recovery signer, or the org's enrollment service).
-/// - Without an entry, only a certificate the org's identity authority signed itself (org
-///   enrollment of an agent or service, §4.2) authenticates the binding.
-/// - A proxied session's device (`vouched`) was authenticated by its home broker, a pinned peer
-///   homing the device's org, against that org's KT, which this broker does not host (§18.1).
-///
-/// The certificate's signature is checked wherever the admitting key is known here.
 /// Have the log list the device `certificate` is of, where the org's own authority enrolled it and
 /// this broker did not see that: a person at the authority's machine, or a device a recovery code
-/// admitted. Whoever connects can claim to be such a device, so the authority is asked only so
-/// often for one address.
+/// admitted. Whoever connects or relays can claim that a device is such a one, so the authority is
+/// asked only so often on behalf of `asker`.
 async fn enlist<P, J>(
     shared: &Arc<Shared<P, J>>,
-    address: std::net::IpAddr,
+    asker: crate::limits::Subject,
     certificate: &rtk_proto::DeviceCertificate,
 ) -> BrokerResult<()>
 where
@@ -895,14 +881,10 @@ where
     if listed {
         return Ok(());
     }
-    if !shared.limiter.allow(
-        "listing",
-        &[(
-            crate::limits::Subject::Address(address),
-            shared.rates.lookups,
-        )],
-        shared.now(),
-    ) {
+    if !shared
+        .limiter
+        .allow("listing", &[(asker, shared.rates.lookups)], shared.now())
+    {
         return Err(BrokerError::Overloaded {
             retry_after: DurationMs::from_millis(shared.rates.lookups.per_ms),
         });
@@ -916,6 +898,21 @@ where
     }
 }
 
+/// Authenticate a device as one of its principal's admitted devices, with exactly the key its
+/// certificate names (§4.1, §4.3): a certificate is only as good as the authority behind its
+/// binding of device, key and principal, and a self-signed one alone proves nothing about whose
+/// device it is.
+///
+/// - When the hosted KT log has an entry for the principal, its device set is the authenticated
+///   state of which devices and keys exist (the identity authority publishes it, §7.6): the
+///   certificate must be listed there exactly, whoever admitted it (the device itself, another
+///   device, the recovery signer, or the org's enrollment service).
+/// - Without an entry, only a certificate the org's identity authority signed itself (org
+///   enrollment of an agent or service, §4.2) authenticates the binding.
+/// - A proxied session's device (`vouched`) was authenticated by its home broker, a pinned peer
+///   homing the device's org, against that org's KT, which this broker does not host (§18.1).
+///
+/// The certificate's signature is checked wherever the admitting key is known here.
 pub(crate) async fn verify_certificate<P, J>(
     shared: &Arc<Shared<P, J>>,
     certificate: &Signed<rtk_proto::DeviceCertificate>,
@@ -1008,7 +1005,6 @@ where
                                     proof,
                                     authority,
                                     root,
-                                    now,
                                     credential.kind,
                                     None,
                                 )
@@ -1844,7 +1840,7 @@ where
         (caps::SIGNATURE_BINDING, core_ops::SEND | wire::ops::SEND_RELAYED) => {
             let (caller, message) = if frame.is::<wire::RelayedSend>() {
                 let relayed: wire::RelayedSend = frame.open()?;
-                let sender = relayed_sender(shared, &relayed).await?;
+                let sender = relayed_sender(shared, &caller, &relayed).await?;
                 let key = sender.key;
                 // The signature binds the generation and MLS bytes as well as the header (§5.1).
                 let message = run_compute(shared, move || {
@@ -1998,6 +1994,10 @@ where
                     None => local.push(cursor),
                 }
             }
+            // A space that can't be resumed does not keep the session from the others: one whose
+            // sequencer is away, and one this broker does not know the caller in, as after a restore
+            // from before it joined. A read of that space is what tells the caller.
+            let (mut refused, mut resumed) = (None, false);
             for (peer, cursor) in remote {
                 // A remote resume opens a live stream. During recovery use explicit cursor
                 // reads; only local resumes can limit catch-up to stored data.
@@ -2009,29 +2009,31 @@ where
                         cursors: vec![cursor],
                     },
                 )?;
-                for answer in
-                    forward(shared, peer, space, session, frame, caller.probationary).await?
-                {
-                    if answer.open::<wire::Accepted>().is_err() {
-                        return Ok(vec![answer]);
+                match forward(shared, peer, space, session, frame, caller.probationary).await {
+                    Ok(answers) => {
+                        let unlike = |answer: &Frame| answer.open::<wire::Accepted>().is_err();
+                        match answers.into_iter().find(unlike) {
+                            Some(answer) => refused = Some(Ok(vec![answer])),
+                            None => resumed = true,
+                        }
                     }
+                    Err(error) => refused = Some(Err(error)),
                 }
             }
             let mut outbox = session.outbox.lock().await;
-            // A space this broker does not know the caller in, as after a restore from before it
-            // joined, does not keep it from the others. A read of that space is what tells it.
-            let (mut unknown, mut resumed) = (None, false);
             for cursor in local {
                 match outbox.subscribe(shared, session, cursor).await {
                     Ok(()) => resumed = true,
-                    Err(error) if error.outcome() == Outcome::NotFound => unknown = Some(error),
+                    Err(error) if error.outcome() == Outcome::NotFound => {
+                        refused = Some(Err(error));
+                    }
                     Err(error) => return Err(error),
                 }
             }
-            if let Some(error) = unknown
+            if let Some(refused) = refused
                 && !resumed
             {
-                return Err(error);
+                return refused;
             }
             Ok(vec![Frame::wrap(
                 0,
@@ -2235,7 +2237,7 @@ where
         (caps::SIGNATURE_BINDING, wire::ops::BLOB_GET) => {
             let get: crate::blob::BlobGet = frame.open()?;
             member_of(shared, &caller, get.space).await?;
-            let chunk = shared.blobs.get(&get).await?;
+            let chunk = shared.blobs.get(&get, shared.now()).await?;
             Ok(vec![Frame::wrap(0, &chunk)?])
         }
         (caps::SIGNATURE_BINDING, wire::ops::BLOB_EXPIRE) => {
@@ -2243,7 +2245,7 @@ where
             member_of(shared, &caller, expire.space).await?;
             shared
                 .blobs
-                .expire(caller.device, &expire, shared.now())
+                .expire(caller.device, &expire)
                 .await?;
             Ok(vec![Frame::wrap(
                 0,
@@ -2675,7 +2677,13 @@ where
                 .await?;
                 return Ok(vec![Frame::wrap(0, &ack)?]);
             }
-            let ack = crate::authority::revoke(shared, sessions, &caller, revoke).await?;
+            let ack = crate::authority::revoke(shared, sessions, &caller, revoke, None).await?;
+            Ok(vec![Frame::wrap(0, &ack)?])
+        }
+        (AUTHORITY_CAP, wire::ops::REMOVE_DECIDED) => {
+            let wire::DecidedRemoval { revocation, ground } = frame.open()?;
+            let ack = crate::authority::revoke(shared, sessions, &caller, revocation, Some(ground))
+                .await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
         (AUTHORITY_CAP, wire::ops::REVOKE_MEMBER) => {
@@ -3154,14 +3162,12 @@ where
     })
 }
 
-/// Parallel preparation of a submission (§15.1): the header must be the sender's own, signed by
-/// its device key (checked on the compute pool), and bound to the MLS ciphertext as its AAD;
-/// the cleartext MLS framing must name the header's space.
 /// The sender of a relayed send (§5.1), authenticated as its session would be: a current
 /// credential, a certificate it covers that is not revoked, and a principal this broker homes.
-/// Its signed header, checked next, is its proof of possession.
+/// Its signed header, checked next, is its proof of possession. `relay` is whoever brought it.
 async fn relayed_sender<P, J>(
     shared: &Arc<Shared<P, J>>,
+    relay: &Caller,
     relayed: &wire::RelayedSend,
 ) -> BrokerResult<Caller>
 where
@@ -3186,6 +3192,9 @@ where
     {
         return Err(BrokerError::refused(Outcome::NotAdmitted));
     }
+    // A device may be heard of here for the first time through somebody who carried its message.
+    let asker = crate::limits::Subject::Principal(relay.principal);
+    enlist(shared, asker, &certificate).await?;
     verify_certificate(shared, &relayed.certificate, &credential, now, false).await?;
     if shared
         .is_revoked(certificate.principal, certificate.device)
@@ -3246,6 +3255,9 @@ pub(crate) fn envelope_of(
     Ok(envelope)
 }
 
+/// Parallel preparation of a submission (§15.1): the header must be the sender's own, signed by
+/// its device key (checked on the compute pool), and bound to the MLS ciphertext as its AAD;
+/// the cleartext MLS framing must name the header's space.
 async fn prepare<P, J>(
     shared: &Arc<Shared<P, J>>,
     caller: &Caller,
@@ -3309,7 +3321,7 @@ where
     check_cursor(read.after)?;
     let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
     let caller_owned = caller.clone();
-    let (recipient, last) = ask(retry, handle(shared, read.space), |reply| Command::Member {
+    let recipient = ask(retry, handle(shared, read.space), |reply| Command::Member {
         caller: caller_owned,
         after: read.after,
         reply,
@@ -3344,7 +3356,7 @@ where
     // One read answers at most a response body's worth of records (always at least one); the
     // reader continues from `through`, so a read never amplifies into an unbounded response.
     let budget = shared.limits.max_body_bytes;
-    let mut through = read.after;
+    let mut last_read = None;
     let mut size = 0usize;
     let mut wanted = Vec::new();
     for item in items {
@@ -3353,7 +3365,7 @@ where
             break;
         }
         size = size.saturating_add(item.ciphertext.len());
-        through = item.seq;
+        last_read = Some(item.seq);
         let record = LogRecord::decode(&item.ciphertext)?;
         let class = classify(&record, item.seq, recipient);
         if class != ViewClass::Skip {
@@ -3368,14 +3380,22 @@ where
     }
     // At the end of the log the answer is where the space stands, also when that is before the
     // reader's cursor: a broker that was restored from an older record says so (§4.6, §19). The
-    // rows would not do, because a burned one is gone.
-    if whole {
-        through = if read.after > last {
-            last
-        } else {
-            through.max(last)
-        };
-    }
+    // rows would not do, because a burned one is gone. Nor would what this process holds of the
+    // space: where another holds the lease, the store alone has what was sequenced since.
+    let through = if whole {
+        let state = shared
+            .journals
+            .primary
+            .read_register(read.space, crate::journal::space_state_key())
+            .await?
+            .ok_or_else(BrokerError::not_found)?;
+        let state: crate::journal::SpaceState = wire::decode(&state)?;
+        let end = Seq(state.next_seq.0.saturating_sub(1));
+        let end = recipient.until.map_or(end, |until| until.min(end));
+        last_read.map_or(end, |last| last.max(end))
+    } else {
+        last_read.unwrap_or(read.after)
+    };
     if recovery_burns.is_none() && !wanted.is_empty() {
         let seqs = wanted.iter().map(|(seq, ..)| *seq).collect();
         let allowed = delivery_allowed(shared, read.space, seqs, recipient).await?;

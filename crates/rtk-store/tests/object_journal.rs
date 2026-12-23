@@ -440,6 +440,76 @@ async fn a_lost_head_answer_is_resolved_and_a_late_write_cannot_commit() {
     let _ = task.await;
 }
 
+/// A caller that gives up while the head is on its way to the store leaves a write that may still
+/// land. The next read of the head settles it, so what was read stays true.
+#[tokio::test]
+async fn an_abandoned_head_write_cannot_land_after_the_head_was_read() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let _serial = SERIAL.lock().await;
+    let (endpoint, _state, task, client) = fake_s3().await;
+    let scope = Scope::Deployment;
+    let armed = std::sync::Arc::new(AtomicBool::new(false));
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let (landed, late) = tokio::sync::oneshot::channel();
+    let landed = std::sync::Arc::new(std::sync::Mutex::new(Some(landed)));
+    let journal = {
+        let (armed, release) = (armed.clone(), release.clone());
+        let transport = move |request: http::Request<Vec<u8>>| {
+            let held = request.method() == http::Method::PUT
+                && request.uri().path().ends_with("/head")
+                && armed.swap(false, SeqCst);
+            let (client, release, landed) = (client.clone(), release.clone(), landed.clone());
+            Box::pin(async move {
+                if held {
+                    // The network has the request, whatever becomes of its sender.
+                    tokio::spawn(async move {
+                        release.notified().await;
+                        let status = client(request).await.unwrap().status();
+                        let landed = landed.lock().unwrap().take().unwrap();
+                        landed.send(status).unwrap();
+                    });
+                    return std::future::pending().await;
+                }
+                client(request).await
+            })
+                as std::pin::Pin<
+                    Box<
+                        dyn Future<Output = rtk_store::StoreResult<http::Response<Vec<u8>>>> + Send,
+                    >,
+                >
+        };
+        ObjectJournalStore::new(&endpoint, transport, server::key())
+            .await
+            .unwrap()
+    };
+    let lease = rtk_store::SequencerLease::new(Generation(1), BrokerId::from_bytes([1; 32]));
+    journal
+        .advance_generation(scope, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    armed.store(true, SeqCst);
+    let append = journal.append_cas(
+        scope,
+        1,
+        lease,
+        EntryHash::GENESIS,
+        DedupKey([1; 32]),
+        vec![1],
+    );
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), append)
+            .await
+            .is_err()
+    );
+    assert!(!armed.load(SeqCst), "the head was on its way");
+    assert_eq!(journal.head(scope).await.unwrap().position, 0);
+    release.notify_one();
+    assert_eq!(late.await.unwrap(), http::StatusCode::PRECONDITION_FAILED);
+    assert_eq!(journal.head(scope).await.unwrap().position, 0);
+    task.abort();
+    let _ = task.await;
+}
+
 /// An append whose answer is lost may be followed by another holder's before the store is asked:
 /// the entry is in the chain, so its writer hears that it is committed.
 #[tokio::test]

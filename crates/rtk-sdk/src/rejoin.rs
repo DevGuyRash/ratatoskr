@@ -250,6 +250,8 @@ fn discard_restored_state(tx: &Tx<'_>) -> Result<()> {
     // A request from before the snapshot names a KeyPackage whose key was just erased.
     tx.delete_prefix(FLOW, &[])?;
     tx.delete_prefix(READMITTERS, &[])?;
+    // What this device permitted may have ended since.
+    crate::permission::forget(tx)?;
     for mut record in space::all(tx)? {
         if record.state == SpaceState::Active {
             record.state = SpaceState::Rejoining;
@@ -780,7 +782,7 @@ impl Endpoint {
             return Ok(false);
         };
         let welcome: crate::space::Welcome = rtk_codec::from_slice(&welcome)?;
-        self.meet_members(&welcome, client).await?;
+        self.meet_members(&welcome, client, None).await?;
         self.accept_welcome(welcome).await?;
         Ok(true)
     }

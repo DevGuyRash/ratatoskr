@@ -15,7 +15,8 @@
 //! - [`TraceSink`] and [`TraceRecord`] (`machine`, `input_digest`, `input`, `decision`,
 //!   `at`), with [`MemorySink`] and [`JsonLinesSink`], and [`read_json_lines`] to load a
 //!   trace for replay. Trace file failures are [`TraceError`].
-//! - [`on_main_stack`], which every program's `main` runs in, so that it has the same stack on
+//! - [`STACK`], the stack of every thread that runs our code, and [`on_main_stack`], which every
+//!   program's `main` runs in, so that it has the same stack on
 //!   every platform.
 #![forbid(unsafe_code)]
 
@@ -25,7 +26,7 @@ pub mod failpoints;
 mod trace;
 
 pub use clock::{Clock, ManualClock, SystemClock};
-pub use entry::on_main_stack;
+pub use entry::{STACK, on_main_stack};
 pub use failpoints::FailpointError;
 pub use trace::{
     JsonLinesSink, MemorySink, TraceError, TraceRecord, TraceSink, parse_line, read_json_lines,

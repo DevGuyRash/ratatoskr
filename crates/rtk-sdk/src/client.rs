@@ -10,8 +10,11 @@
 //! keys, and feeds every delivery through the validation pipeline.
 //!
 //! An endpoint that finds a space's sequence at the broker behind what it already holds reports
-//! `broker-record-regressed`, holds its outbox (no authority action is resent blindly) and
-//! starts no E2/E3 work through this broker until the regression is resolved (§4.6, §19).
+//! `broker-record-regressed`, holds what it would send in that space (no authority action is
+//! resent blindly) and starts no E2/E3 work through this broker until the regression is resolved
+//! (§4.6, §19). Each space is released on its own: one that is held, or not read up to date yet,
+//! keeps nobody waiting in the others (`outbox::sendable` names what has to wait for another
+//! space).
 //!
 //! An item this endpoint's own storage or runtime fails to apply ends the session, so that the
 //! next one resumes from the cursor and the broker delivers it again. That recovery is bounded
@@ -131,7 +134,8 @@ pub enum ClientStatus {
     /// The last session ended; the client retries.
     Disconnected(Option<Outcome>),
     /// The broker's record of a space is behind what this endpoint holds:
-    /// `broker-record-regressed`. The outbox is held and no E2/E3 work starts.
+    /// `broker-record-regressed`. Nothing goes out in that space and no E2/E3 work starts. The
+    /// session goes on for the other spaces.
     BrokerRegressed {
         /// The space.
         space: SpaceId,
@@ -431,7 +435,9 @@ impl BrokerClient {
         tokio::time::timeout(timeout, async {
             loop {
                 match &*status.borrow_and_update() {
-                    ClientStatus::Connected { .. } => return Ok(()),
+                    ClientStatus::Connected { .. } | ClientStatus::BrokerRegressed { .. } => {
+                        return Ok(());
+                    }
                     ClientStatus::SessionHeld {
                         outcome: Outcome::DeviceDuplicate,
                         ..
@@ -890,9 +896,7 @@ async fn drive<C: Connector>(
             status.send_replace(duplicate);
             return;
         }
-        if !matches!(*status.borrow(), ClientStatus::BrokerRegressed { .. }) {
-            status.send_replace(ClientStatus::Connecting);
-        }
+        status.send_replace(ClientStatus::Connecting);
         let end = match connector.connect().await {
             Ok((transport, exporter)) => {
                 let rotated =
@@ -974,9 +978,7 @@ async fn drive<C: Connector>(
             }
             SessionEnd::Lost(outcome) => {
                 tracing::info!(target: "rtk_sdk", "broker session lost; reconnecting");
-                if !matches!(*status.borrow(), ClientStatus::BrokerRegressed { .. }) {
-                    status.send_replace(ClientStatus::Disconnected(outcome));
-                }
+                status.send_replace(ClientStatus::Disconnected(outcome));
             }
         }
         let wait = tokio::time::sleep(backoff.wait(jitter(&endpoint).await));
@@ -1153,13 +1155,54 @@ struct Inflight {
     /// Whether the session sent its first resume.
     resumed: bool,
     explicit_cursor_reads: bool,
+    /// The positions of each space still catching up that this device had passed and whose item
+    /// came again. One that differs from what stood there stops the space.
+    again: BTreeMap<SpaceId, BTreeSet<Seq>>,
     /// Where the last read of each space still catching up began.
     read_after: BTreeMap<SpaceId, Seq>,
     read_next: BTreeMap<SpaceId, Seq>,
+    /// Spaces the broker could not read when last asked, as while their sequencer is away: when to
+    /// ask again, and the delays between the tries.
+    read_later: BTreeMap<SpaceId, (tokio::time::Instant, Backoff)>,
     push: crate::push::Presented,
 }
 
 impl Inflight {
+    /// The broker could not read `space`. Only that read is tried again, each time later: the
+    /// session goes on for the others.
+    fn unread(&mut self, space: SpaceId, draw: Option<u64>) {
+        let (due, delays) = self
+            .read_later
+            .entry(space)
+            .or_insert_with(|| (tokio::time::Instant::now(), Backoff::new()));
+        *due = tokio::time::Instant::now() + delays.wait(draw);
+    }
+
+    /// Ask again for the spaces whose time has come. One already asked for is not due before its
+    /// answer is.
+    fn read_again(&mut self) {
+        let now = tokio::time::Instant::now();
+        for (space, (due, _)) in &self.read_later {
+            if *due <= now
+                && !self.reads.values().any(|asked| asked == space)
+                && let Some(after) = self.read_after.get(space)
+            {
+                self.read_next.entry(*space).or_insert(*after);
+            }
+        }
+    }
+
+    /// The item at a position of a space came and was taken in.
+    fn came(&mut self, (space, seq): (SpaceId, Seq)) {
+        if self
+            .catching_up
+            .get(&space)
+            .is_some_and(|held| seq <= *held)
+        {
+            self.again.entry(space).or_default().insert(seq);
+        }
+    }
+
     /// Whether `frame` answers a request whose caller applies the answer itself.
     fn answers(&self, frame: &Frame) -> bool {
         self.control.contains_key(&frame.corr)
@@ -1225,11 +1268,11 @@ async fn run_session<T: FrameTransport>(
             Ok(())
         })
         .await?;
-    if !endpoint.broker_regressed() {
-        status.send_replace(ClientStatus::Connected {
-            session: session.session,
-        });
-    }
+    // A space whose record is still short is reported once this session has read it.
+    status.send_replace(ClientStatus::Connected {
+        session: session.session,
+    });
+    endpoint.read_to_end().clear();
     let mut inflight = Inflight {
         explicit_cursor_reads,
         initial_spaces,
@@ -1261,10 +1304,7 @@ async fn run_session<T: FrameTransport>(
                     )
                     .await?;
             }
-            let held = endpoint.broker_regressed();
             if *sending
-                && !held
-                && inflight.catching_up.is_empty()
                 && let Some(end) =
                     flush(endpoint, &mut session, &mut inflight, native, sends).await?
             {
@@ -1286,6 +1326,11 @@ async fn run_session<T: FrameTransport>(
             let Some((space, after)) = inflight.read_next.pop_first() else {
                 break;
             };
+            // What refused the read refused to stream the space, too.
+            if inflight.read_later.contains_key(&space) && !inflight.explicit_cursor_reads {
+                let cursors = vec![Cursor { space, after }];
+                reads.push(Frame::wrap(session.corr(), &SessionResume { cursors })?);
+            }
             let corr = session.corr();
             inflight.reads.insert(corr, space);
             reads.push(Frame::wrap(
@@ -1380,6 +1425,7 @@ async fn run_session<T: FrameTransport>(
             _ = &mut maintenance_timer => {
                 maintenance_timer = Box::pin(tokio::time::sleep(MAINTENANCE_TICK));
                 endpoint.run(receive::retry_early).await?;
+                inflight.read_again();
                 inflight.evidence.retain(|_, waiting| !waiting.is_closed());
                 inflight.control.retain(|_, waiting| !waiting.is_closed());
                 inflight.domains.retain(|_, waiting| !waiting.is_closed());
@@ -1393,6 +1439,18 @@ async fn run_session<T: FrameTransport>(
             }
         }
     }
+}
+
+/// The position after which a session reads a space again. The last item this device holds comes
+/// once more, and is compared: a broker whose record was lost and has grown past this cursor since
+/// is as long as before, and another one. Where the record was `lost` from some position on,
+/// everything since is compared, but nothing from before the commit this stay in the space began
+/// with: a device that was readmitted can't read what lies before that, and an answer about its
+/// earlier stay ends there.
+fn read_from(cursor: Seq, joined_at: Seq, lost: Option<u64>) -> Seq {
+    let last = cursor.0.saturating_sub(1);
+    let from = lost.map_or(last, |end| last.min(end));
+    Seq(from.max(joined_at.0.saturating_sub(1)))
 }
 
 /// Resume every operational space this session has not resumed yet.
@@ -1431,17 +1489,12 @@ async fn resume<T: FrameTransport>(
                 {
                     continue;
                 }
-                // The last item this device holds comes again, and is compared: a broker whose
-                // record was lost and has grown past this cursor since is as long as before, and
-                // another one. Where a loss is known, everything since is compared.
-                let compared = record.cursor.0.saturating_sub(1).max(record.joined_at.0);
-                let after = crate::contradiction::lost_from(ctx.tx, record.space)?
-                    .map_or(compared, |broker| compared.min(broker))
-                    .min(record.cursor.0);
+                let lost = crate::contradiction::lost_from(ctx.tx, record.space)?;
+                let after = read_from(record.cursor, record.joined_at, lost);
                 cursors.push((
                     Cursor {
                         space: record.space,
-                        after: Seq(after),
+                        after,
                     },
                     (record.cursor, record.joined_at),
                 ));
@@ -1500,7 +1553,8 @@ fn fail_evidence(inflight: &mut Inflight) {
     }
 }
 
-/// Send prepared outbox entries not yet in flight, within the send window. A message this
+/// Send prepared outbox entries not yet in flight, within the send window. A space still catching
+/// up sends nothing yet: what it is about to read can change what may be sent. A message this
 /// endpoint fails to prepare, or to put in a frame, ends the session until the bound on such
 /// failures is spent, and then ends the client: that end is returned.
 async fn flush<T: FrameTransport>(
@@ -1517,6 +1571,7 @@ async fn flush<T: FrameTransport>(
             inflight.ids.clone(),
             inflight.sends.values().copied().collect(),
             native.then(|| inflight.subscribed.keys().copied().collect()),
+            inflight.catching_up.keys().copied().collect(),
         )
         .await
     {
@@ -1690,8 +1745,31 @@ async fn handle_frame(
             notice.annotation.statement.seq,
         );
         match endpoint.apply_initial_broker_notice(notice).await {
-            Ok(()) => attempts.applied(at),
+            Ok(()) => {
+                attempts.applied(at);
+                inflight.came(at);
+            }
             Err(error) => return attempts.failed(at, error),
+        }
+    } else if frame.is::<rtk_broker::wire::WelcomeDeliver>() {
+        // The commit this device joined with. What it needs to join comes to it another way; here
+        // it only says that the position still holds that commit.
+        let welcome: rtk_broker::wire::WelcomeDeliver = frame.open()?;
+        let at = (
+            welcome.annotation.statement.space,
+            welcome.annotation.statement.seq,
+        );
+        if inflight.catching_up.contains_key(&at.0) {
+            match endpoint
+                .run_changed(move |ctx| receive::again(ctx, &welcome.annotation))
+                .await
+            {
+                Ok(()) => inflight.came(at),
+                Err(error) if !receive::item_error(&error) => return attempts.failed(at, error),
+                Err(error) => {
+                    tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), "Welcome not compared");
+                }
+            }
         }
     } else if frame.is::<Deliver>() {
         let deliver: Deliver = frame.open()?;
@@ -1701,7 +1779,10 @@ async fn handle_frame(
         );
         // Receipts and denials were queued with the item; the session sends them.
         match endpoint.process_delivery(deliver).await {
-            Ok(_) => attempts.applied(at),
+            Ok(_) => {
+                attempts.applied(at);
+                inflight.came(at);
+            }
             Err(SdkError::Outcome(Outcome::NotFound)) => {}
             // The endpoint's own storage or runtime failed and its transaction rolled back: the
             // item was not applied, and this session never sends it again, so every later item
@@ -1767,13 +1848,17 @@ async fn handle_frame(
             let _ = reply.send(Err(SdkError::Outcome(outcome)));
         } else if let Some(space) = inflight.reads.remove(&frame.corr) {
             if outcome != Outcome::NotFound {
-                // Not read, and nothing goes out before it is: the next session asks again.
-                return Ok(Some(SessionEnd::Lost(Some(outcome))));
+                tracing::info!(target: "rtk_sdk", %space, %outcome, "a space can't be read now");
+                let draw = jitter(endpoint).await;
+                inflight.unread(space, draw);
+                return Ok(None);
             }
+            inflight.read_later.remove(&space);
             // A broker that knows nothing of the space, or not of this device in it, was restored
             // from before.
             let held = inflight.catching_up.remove(&space);
             inflight.read_after.remove(&space);
+            inflight.again.remove(&space);
             if let Some(held) = held {
                 report_regression(endpoint, status, space, held, Seq(0)).await?;
             }
@@ -1791,17 +1876,22 @@ async fn handle_frame(
         let end: CursorEnd = frame.open()?;
         let space = end.space;
         inflight.reads.remove(&frame.corr);
+        inflight.read_later.remove(&space);
         let Some(held) = inflight.catching_up.get(&space).copied() else {
             return Ok(None);
         };
+        let lost = endpoint
+            .run(move |ctx| crate::contradiction::lost_from(ctx.tx, space))
+            .await?;
         // A page boundary is not where the space stands. An explicit reader reads until the broker
         // answers the same cursor before it releases the offline outbox. Any reader reads up to
-        // what it holds before it judges the broker's record.
+        // what it holds before it judges the broker's record, and after a loss to the end: a lost
+        // message may have burned since, and the notice of that comes last.
         if inflight
             .read_after
             .get(&space)
             .is_some_and(|after| end.through > *after)
-            && (inflight.explicit_cursor_reads || end.through < held)
+            && (inflight.explicit_cursor_reads || end.through < held || lost.is_some())
         {
             inflight.read_after.insert(space, end.through);
             inflight.read_next.insert(space, end.through);
@@ -1809,23 +1899,24 @@ async fn handle_frame(
         }
         inflight.read_after.remove(&space);
         inflight.catching_up.remove(&space);
+        endpoint.read_to_end().insert(space);
+        let again = inflight.again.remove(&space).unwrap_or_default();
         if end.through < held {
             report_regression(endpoint, status, space, held, end.through).await?;
-        } else if endpoint
-            .run(move |ctx| crate::contradiction::lost(ctx.tx, space))
-            .await?
-        {
-            // Everything up to what this device holds came again, and none of it differs, or the
-            // space is contradicted by now.
-            let holds = endpoint
+        } else if let Some(broker) = lost {
+            let (recovered, holds) = endpoint
                 .run_changed(move |ctx| {
-                    crate::contradiction::caught_up(ctx, Some(space))?;
-                    crate::contradiction::held(ctx.tx)
+                    let recovered = crate::contradiction::recovered(ctx, space, &again)?;
+                    Ok((recovered, crate::contradiction::held(ctx.tx)?))
                 })
                 .await?;
             endpoint.set_regressed(holds);
-            // A new session reads what came after, and sends what was held.
-            return Ok(Some(SessionEnd::Lost(None)));
+            if recovered {
+                // A new session reads what came after, and sends what was held.
+                return Ok(Some(SessionEnd::Lost(None)));
+            }
+            // As long as before, and not whole: the loss stands as it was found.
+            report_regression(endpoint, status, space, held, Seq(broker)).await?;
         }
     } else if frame.is::<Receipts>() {
         let receipts: Receipts = frame.open()?;
@@ -1968,6 +2059,15 @@ impl Endpoint {
         self.inner
             .regressed
             .store(regressed, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The spaces that the session under way has read to where they stood when it resumed them:
+    /// what was written there while this device was away is here.
+    pub(crate) fn read_to_end(&self) -> std::sync::MutexGuard<'_, BTreeSet<SpaceId>> {
+        self.inner
+            .read_to_end
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Whether a broker this endpoint talks to was found regressed (`broker-record-regressed`).
@@ -2222,6 +2322,18 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn a_session_reads_again_from_the_loss_but_not_from_an_earlier_stay() {
+        let from = |cursor, joined, lost| read_from(Seq(cursor), Seq(joined), lost).0;
+        assert_eq!(from(20, 5, None), 19);
+        assert_eq!(from(20, 5, Some(12)), 12);
+        // The loss reaches back before this device was readmitted at 15.
+        assert_eq!(from(20, 15, Some(12)), 15);
+        assert_eq!(from(20, 15, Some(0)), 15);
+        assert_eq!(from(15, 15, None), 15, "nothing of this stay is held yet");
+        assert_eq!(from(0, 0, None), 0);
     }
 
     /// Draws spread the waits: distinct draws give distinct waits, in the order of the draws.

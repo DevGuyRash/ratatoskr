@@ -748,14 +748,27 @@ async fn what_was_written_before_a_listing_waits_for_its_author() {
     let b = pair.b.as_ref().unwrap();
     pair.say(&pair.bob, b, "hello").await;
 
-    // To decline withdraws the message, and leaves the space usable.
+    // To decline withdraws the message.
     let waiting = pair.overtaken("better not said").await;
     let (_, refused) = pair.decide(Decline).await;
     assert_eq!(refused, Some(Outcome::DeclinedByRecipientPolicy));
     let status = pair.bob.endpoint.outbox_status(waiting).await.unwrap();
     assert_eq!(status, OutboxStatus::Failed(Outcome::BurnedBeforeDelivery));
+    // The answer stands, however often he tries, until he changes it.
+    for _ in 0..2 {
+        let refused = pair
+            .bob
+            .endpoint
+            .send_text(pair.space, pair.thread, "not for everyone".into())
+            .await
+            .unwrap_err();
+        assert_eq!(refused.outcome(), Outcome::CeremonyRequired);
+    }
+    let (_, refused) = pair.decide(Confirm).await;
+    assert_eq!(refused, None);
     let b = pair.b.as_ref().unwrap();
     pair.say(&pair.bob, b, "said to everyone").await;
+    assert!(!pair.public("not for everyone").await);
     assert!(!pair.public("better not said").await);
 }
 
@@ -768,8 +781,61 @@ async fn an_agents_message_from_before_a_listing_is_refused() {
     b.wait_accepted(waiting, WAIT).await.unwrap_err();
     let status = pair.bob.endpoint.outbox_status(waiting).await.unwrap();
     assert_eq!(status, rtk_sdk::OutboxStatus::Failed(Outcome::PolicyDenied));
+    // It is told once why, before it writes for everyone.
+    let told = pair
+        .bob
+        .endpoint
+        .send_text(pair.space, pair.thread, "a note for everyone".into())
+        .await
+        .unwrap_err();
+    assert!(matches!(told, rtk_sdk::SdkError::SpaceIsPublic), "{told:?}");
     pair.say(&pair.bob, b, "a note for everyone").await;
+    pair.say(&pair.bob, b, "and another").await;
     assert!(!pair.public("a note between agents").await);
+}
+
+/// Between an invitation and the Welcome somebody lists the space. The person agreed to one that
+/// was not public, so they are asked before they write there.
+#[tokio::test]
+async fn who_joins_while_a_space_goes_public_is_told() {
+    let pair = pair(SpaceTemplate::Forum, 7801).await;
+    pair.set_listed(false).await;
+    let carol = Member::enroll(&pair.pki, 7809, PrincipalKind::Human).await;
+    introduce(&pair.alice, &carol).await;
+    let c = BrokerClient::start(carol.endpoint.clone(), pair.broker.connector());
+    c.connected(WAIT).await.unwrap();
+    let invitation = pair
+        .alice
+        .endpoint
+        .invite(pair.space, carol.principal)
+        .await
+        .unwrap();
+    let held = carol
+        .endpoint
+        .consider_invitation(invitation)
+        .await
+        .unwrap();
+    assert!(matches!(held, JoinDecision::Held { .. }), "{held:?}");
+    let offer = common::accept_from_airlock(&carol, pair.space).await;
+    pair.set_listed(true).await;
+    pair.alice
+        .endpoint
+        .prepare_introductions(&pair.a, None, pair.space, carol.principal)
+        .await
+        .unwrap();
+    let pending = pair.alice.endpoint.admit(offer).await.unwrap();
+    pair.a.wait_accepted(pending.commit, WAIT).await.unwrap();
+    let welcome = pair.alice.endpoint.welcome(pending).await.unwrap();
+    carol.endpoint.accept_welcome(welcome).await.unwrap();
+    let asked = carol
+        .endpoint
+        .send_text(pair.space, pair.thread, "hello".into())
+        .await
+        .unwrap_err();
+    assert_eq!(asked.outcome(), Outcome::CeremonyRequired);
+    let changes = carol.endpoint.membership_changes(pair.space).await.unwrap();
+    assert!(changes.rendered.contains("became public"));
+    c.close().await;
 }
 
 /// A search names an author only where it could check them. A post whose author changed their key,

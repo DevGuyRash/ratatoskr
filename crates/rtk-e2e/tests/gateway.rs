@@ -315,6 +315,7 @@ async fn a_header_only_client_leaves_a_message_in_a_drop_box_of_the_gateway() {
     for bearer in [None, Some(wrong.as_str())] {
         assert_eq!(curl.deposit(path, bearer, "let me in", None).0, 404);
     }
+    assert_eq!(curl.deposit(path, Some(authorization), "", None).0, 400);
     let first = curl.deposit(path, Some(authorization), "a first suggestion", Some("one"));
     assert_eq!(first.0, 200, "{}", first.1);
     // A client that lost the answer asks again, and leaves nothing twice.

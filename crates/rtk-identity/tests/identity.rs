@@ -2350,6 +2350,7 @@ fn recovery_veto_survives_replay_after_the_window() {
     assert_eq!(
         evaluate_recovery(
             event.clone(),
+            event.sequenced_at.into(),
             Timestamp::from_millis(101),
             &[(veto.clone(), Timestamp::from_millis(101).into())],
             &[],
@@ -2367,6 +2368,7 @@ fn recovery_veto_survives_replay_after_the_window() {
         assert!(matches!(
             evaluate_recovery(
                 event.clone(),
+                event.sequenced_at.into(),
                 event
                     .window_ends()
                     .saturating_add(DurationMs::from_millis(1)),
@@ -2380,7 +2382,8 @@ fn recovery_veto_survives_replay_after_the_window() {
     }
     assert!(matches!(
         evaluate_recovery(
-            event,
+            event.clone(),
+            event.sequenced_at.into(),
             Timestamp::from_millis(100 + 24 * 3_600_000 + 1),
             &[(veto.clone(), Timestamp::from_millis(101).into())],
             &[],

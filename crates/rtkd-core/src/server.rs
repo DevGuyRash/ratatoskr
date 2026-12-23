@@ -18,7 +18,10 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+mod copies;
 pub mod upkeep;
+
+pub use copies::{Restored, Standing, WAY_BACK, back_up, hold_operator, require_original, restore};
 
 /// What the broker pins of the organization.
 const TRUST: &str = "trust.rce";
@@ -166,6 +169,12 @@ pub async fn initialize(setup: &Setup) -> Result<Connection> {
     crate::connection::replace(&broker, "broker.toml", configuration.as_bytes())?;
     enter_operator(&layout, &runtime).await?;
     drop(runtime);
+    if rtk_broker::place::standing(&broker)? != rtk_broker::place::Standing::Here {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "this directory was copied before its set-up was finished: set the server up in a new one",
+        ));
+    }
     crate::connection::write(&layout.operator(), &connection)?;
     // People enroll with a passkey made on their own computer, which this daemon verifies.
     let daemon = crate::config::DaemonConfig::load(layout.operator().join("daemon.toml"))?
@@ -175,6 +184,7 @@ pub async fn initialize(setup: &Setup) -> Result<Connection> {
         "daemon.toml",
         daemon.to_toml()?.as_bytes(),
     )?;
+    rtk_broker::place::claim(&layout.operator(), &layout.operator().canonicalize()?)?;
     // The daemon has to accept what it will start with.
     EndpointRuntime::open(&layout.operator()).await?;
     crate::connection::replace(&layout.root, CONNECTION, text.as_bytes())?;
@@ -211,7 +221,7 @@ pub fn local_connection(state: &Path) -> Result<Connection> {
     Ok(connection)
 }
 
-/// The organization's handle domain, signed by its root.
+/// The organization's handle domain, signed by the root of `anchor`.
 fn namespace(
     runtime: &EndpointRuntime,
     anchor: &rtk_sdk::local_broker::TrustAnchor,
@@ -222,19 +232,7 @@ fn namespace(
         .signing_key(crate::endpoint::ROOT_KEY)
         .map_err(domain)?
         .ok_or_else(|| Error::denied("organization root"))?;
-    let signed = rtk_proto::Signed::sign(
-        rtk_identity::OrgNamespace {
-            org: anchor.org,
-            domain: name.to_ascii_lowercase(),
-            root_generation: 0,
-        },
-        &root,
-    )
-    .map_err(domain)?;
-    rtk_identity::OrgRoot::new(anchor.org, anchor.root)
-        .pin_namespace(&signed)
-        .map_err(|_| Error::malformed("organization domain"))?;
-    Ok(signed)
+    crate::founded_root::sign_domain(anchor.org, 0, &name.to_ascii_lowercase(), &root)
 }
 
 /// Record the operator's own identity in the broker's log, which starts the broker once with its

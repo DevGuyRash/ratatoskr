@@ -282,6 +282,21 @@ pub(crate) fn issue_bearer(
     Ok((ticket, token, claim_key))
 }
 
+/// The recovery signer that `principal`'s first device presents with the ticket, as its binding.
+fn binding_of(
+    principal: PrincipalId,
+    presentation: &TicketPresentation,
+) -> Option<Signed<crate::RecoveryBinding>> {
+    presentation.recovery.as_ref().map(|recovery| Signed {
+        statement: crate::RecoveryBinding {
+            principal,
+            key: recovery.key,
+            bound_at: recovery.bound_at,
+        },
+        signature: recovery.signature,
+    })
+}
+
 /// Everything a claim has to hold before the ticket it names makes a principal: the ticket, used up
 /// by it, whom it enrolls and with which device, as judged at `at`. Nothing is stored.
 pub(crate) fn enrollable(
@@ -358,6 +373,12 @@ pub(crate) fn enrollable(
         at,
     )?;
     let principal = ticket.principal.ok_or_else(not_usable)?;
+    if let Some(binding) = binding_of(principal, presentation) {
+        if binding.statement.bound_at > at {
+            return Err(Outcome::NotAdmitted.into());
+        }
+        crate::facts::check_binding(&binding, principal, &presentation.certificate.statement)?;
+    }
     if crate::facts::load(ctx.tx, principal)?.is_some()
         || crate::facts::principal_of(ctx.tx, enrolled.device)?.is_some()
     {
@@ -452,6 +473,9 @@ impl Endpoint {
                 }
                 _ => None,
             };
+            // This machine's clock may be behind the one that issued the ticket. The certificate and
+            // the recovery signer bound under it carry one date.
+            let dated = ctx.now.max(ticket.issued_at);
             let certificate = Signed::sign(
                 DeviceCertificate {
                     device,
@@ -460,19 +484,18 @@ impl Endpoint {
                     client_class: ClientClass::Native,
                     key_custody: ticket.custody.clone(),
                     admitted_by: Admitter::Device(device),
-                    // This machine's clock may be behind the one that issued the ticket.
-                    issued_at: ctx.now.max(ticket.issued_at),
+                    issued_at: dated,
                 },
                 key,
             )?;
             let binding = crate::RecoveryBinding {
                 principal,
                 key: recovery_key,
-                bound_at: ctx.now,
+                bound_at: dated,
             };
             let recovery = RecoverySignerBinding {
                 key: recovery_key,
-                bound_at: ctx.now,
+                bound_at: dated,
                 signature: key.sign(binding.statement_class(), &binding)?,
             };
             let presentation = TicketPresentation {
@@ -582,14 +605,6 @@ impl Endpoint {
                 },
                 &authority,
             )?;
-            let recovery_binding = presentation.recovery.as_ref().map(|recovery| Signed {
-                statement: crate::RecoveryBinding {
-                    principal,
-                    key: recovery.key,
-                    bound_at: recovery.bound_at,
-                },
-                signature: recovery.signature,
-            });
             let facts = PrincipalFacts {
                 credential: credential.clone(),
                 authority: identity.authority.clone(),
@@ -598,7 +613,7 @@ impl Endpoint {
                     signer: enrolled.device_key,
                 }],
                 recovery_key: presentation.recovery.as_ref().map(|recovery| recovery.key),
-                recovery_binding,
+                recovery_binding: binding_of(principal, presentation),
                 recovery_changes: Vec::new(),
                 kt: Vec::new(),
                 removals: Vec::new(),

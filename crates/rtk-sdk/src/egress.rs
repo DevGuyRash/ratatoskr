@@ -5,7 +5,7 @@ use rtk_labels::inventory::{
     SequencedDeclaration,
 };
 use rtk_proto::{ControlPayload, Payload, Signed};
-use rtk_types::{DeviceId, HasOutcome, OperatingParty, Outcome, Seq, SpaceId};
+use rtk_types::{DeviceId, HasOutcome, Outcome, Seq, SpaceId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 const HOLD: &str = "egress-growth-hold";
@@ -499,17 +499,17 @@ impl Endpoint {
     /// Whether this service has to leave `space`, now that it runs at `placement` (§3.4 path 4,
     /// §3.5, §13.6). It has to when the placement is on the host's side, the space does not let it
     /// tell the members so, and either the host must not read the space at all or the members were
-    /// told that it runs somewhere else: the space's label would rest on that.
+    /// told that it runs somewhere else: the space's label would rest on that. Who the host is
+    /// comes from the space's policy and the broker's signed statements. What a member says about
+    /// the host counts for labels, but must not let it put another member out.
     pub async fn must_leave_for_placement(
         &self,
         space: SpaceId,
         placement: Placement,
-        host_parties: BTreeSet<OperatingParty>,
     ) -> Result<bool> {
         self.run(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
-            let mut host = crate::label_state::host_parties(ctx, space, &record.policy)?;
-            host.extend(host_parties);
+            let host = crate::label_state::stated_host_parties(ctx, space, &record.policy)?;
             if !placement.host_operated(&host)
                 || crate::space::host_export_for(&record, ctx.principal()?).is_ok()
             {

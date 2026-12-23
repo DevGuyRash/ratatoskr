@@ -138,6 +138,7 @@ fn main() -> std::process::ExitCode {
 fn serve() -> std::process::ExitCode {
     let options = Options::parse();
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(rtk_env::STACK)
         .enable_all()
         .build()
         .expect("MCP runtime");
