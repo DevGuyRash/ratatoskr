@@ -3,6 +3,94 @@
 use crate::platform::PlatformReport;
 use rtk_types::{ControllerSeparation, Outcome, ProposalId};
 use serde::Serialize;
+
+/// A person's decision made in a shell of this machine.
+#[cfg(any(unix, windows))]
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShellDecision {
+    /// The code printed under the rendered decision; without one nothing is decided.
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub decline: bool,
+}
+
+/// What a person has to read before deciding `proposal`, and the code that names exactly it.
+#[cfg(any(unix, windows))]
+pub(crate) async fn shown(
+    runtime: &crate::endpoint::EndpointRuntime,
+    proposal: ProposalId,
+) -> crate::Result<(rtk_sdk::RenderedProposal, String)> {
+    let rendered = runtime
+        .endpoint()
+        .proposal(proposal)
+        .await
+        .map_err(crate::ops::domain)?;
+    let code = short_code(&rendered.digest.0);
+    Ok((rendered, code))
+}
+
+/// The code a person copies to name what they read: eight characters of its digest.
+#[cfg(any(unix, windows))]
+pub(crate) fn short_code(digest: &[u8; 32]) -> String {
+    data_encoding::BASE32_NOPAD
+        .encode(&digest[..5])
+        .to_ascii_lowercase()
+}
+
+/// Sign what a person decided about `proposal` in a shell of this machine (§20.1). No program of
+/// the same account is kept from this path, so the confirmation says it was made in a shared
+/// shell, and whatever needs a separated channel refuses it. An agent has no decision to make
+/// here: its controller answers for it.
+#[cfg(any(unix, windows))]
+pub(crate) async fn confirm_in_shell(
+    runtime: &crate::endpoint::EndpointRuntime,
+    proposal: ProposalId,
+    code: &str,
+    decline: bool,
+) -> crate::Result<rtk_proto::Signed<rtk_proto::CeremonyConfirmation>> {
+    use rtk_crypto::KeyStore;
+    let identity = runtime
+        .endpoint()
+        .identity()
+        .await
+        .map_err(crate::ops::domain)?;
+    if identity.credential.statement.kind != rtk_proto::PrincipalKind::Human {
+        return Err(crate::Error::refused(
+            Outcome::SeparationRequired,
+            "an agent's controller decides this, not the agent",
+        ));
+    }
+    let (rendered, expected) = shown(runtime, proposal).await?;
+    if !code.trim().eq_ignore_ascii_case(&expected) {
+        return Err(crate::Error::denied(
+            "the code does not belong to this decision",
+        ));
+    }
+    let key = runtime
+        .identity_keys()?
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .map_err(crate::ops::domain)?
+        .ok_or_else(|| crate::Error::refused(Outcome::NotAdmitted, "device key"))?;
+    rtk_proto::Signed::sign(
+        rtk_proto::CeremonyConfirmation {
+            proposal,
+            class: rendered.proposal.class,
+            decision: if decline {
+                rtk_proto::CeremonyDecision::Decline
+            } else {
+                rtk_proto::CeremonyDecision::Confirm
+            },
+            rendered: rendered.digest,
+            channel: rtk_proto::CeremonyChannel::SharedShell,
+            device: runtime.device(),
+            confirmed_at: runtime.endpoint().now(),
+        },
+        &key,
+    )
+    .map_err(crate::ops::domain)
+}
 #[derive(Clone, Debug, Serialize)]
 pub struct CeremonyStatus {
     pub proposal: ProposalId,

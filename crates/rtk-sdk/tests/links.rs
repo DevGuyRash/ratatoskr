@@ -184,10 +184,14 @@ async fn a_deposed_sequencer_cannot_authorize_a_grant() {
             rights(),
             expiry,
             None,
-            None,
         )
     };
     grant().await.unwrap();
+    // A grant takes effect where it is sequenced (§12.3).
+    common::eventually(endpoint, || async {
+        endpoint.grant_records(space).await.unwrap().len() == 1
+    })
+    .await;
     let before = endpoint.grant_records(space).await.unwrap();
     assert_eq!(before.len(), 1);
     let stale = world
@@ -261,7 +265,6 @@ async fn a_deposed_sequencer_cannot_authorize_a_grant() {
                 rights(),
                 expiry,
                 None,
-                None
             )
             .await
             .unwrap_err()
@@ -871,7 +874,16 @@ struct Dropbox {
 }
 
 async fn made_drop(world: &World, input: LinkCreate, pass: Option<&str>) -> Dropbox {
-    let endpoint = &world.alice.endpoint;
+    made_drop_by(world, (&world.alice, &world.client), input, pass).await
+}
+
+async fn made_drop_by(
+    world: &World,
+    (creator, client): (&Member, &BrokerClient),
+    input: LinkCreate,
+    pass: Option<&str>,
+) -> Dropbox {
+    let endpoint = &creator.endpoint;
     let space = input.space;
     let pass = pass.map(|p| zeroize::Zeroizing::new(p.as_bytes().to_vec()));
     // The space's authority reaches this device with the broker's first deliveries.
@@ -890,7 +902,7 @@ async fn made_drop(world: &World, input: LinkCreate, pass: Option<&str>) -> Drop
     })
     .await;
     let prepared = slot.into_inner().unwrap().unwrap();
-    let created = world.client.create_link(prepared.link).await.unwrap();
+    let created = client.create_link(prepared.link).await.unwrap();
     let url = LinkCredential::parse(created.credential.as_ref().unwrap())
         .unwrap()
         .share_url()
@@ -1771,6 +1783,61 @@ async fn a_revocation_ends_the_links_path_in_another_members_label() {
     shutdown(world).await;
 }
 
+/// Bob made neither the space nor any grant: a role that names him is what lets him open a drop
+/// box (§12.2), and no longer once he is taken out of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_role_lets_a_member_create_links() {
+    let world = world().await;
+    let space = bare_space(&world).await;
+    let (bob, bob_client) = second_member(&world, space, 316).await;
+    let input = drop_input(space, LinkLevel::L1, 2, &world);
+    let prepare = || {
+        bob.endpoint
+            .prepare_link(input.clone(), world.origin(), None)
+    };
+    assert_eq!(
+        prepare().await.unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+    let write = async |expected: u64, holders: &[rtk_types::PrincipalId], mutation| {
+        let id = world
+            .alice
+            .endpoint
+            .write_role(
+                space,
+                rtk_sdk::RoleWrite {
+                    role: "publishers".into(),
+                    expected: rtk_types::Generation(expected),
+                    rights: ["link:create:L1", "declassify", "request:root"]
+                        .into_iter()
+                        .map(|right| rtk_policy::Right::new(right).unwrap())
+                        .collect(),
+                    constraints: Default::default(),
+                    holders: holders.iter().copied().collect(),
+                    parents: Vec::new(),
+                    expires: None,
+                    reason: "they publish for us".into(),
+                    stop: Default::default(),
+                },
+                mutation,
+            )
+            .await
+            .unwrap();
+        world.client.wait_accepted(id, WAIT).await.unwrap();
+    };
+    write(0, &[bob.principal], rtk_sdk::RoleMutation::Create).await;
+    let boxed = made_drop_by(&world, (&bob, &bob_client), input.clone(), None).await;
+    assert!(world.fetch(&boxed.url, false).await.is_ok());
+    write(1, &[], rtk_sdk::RoleMutation::Edit).await;
+    common::eventually(&bob.endpoint, || async { prepare().await.is_err() }).await;
+    assert_eq!(
+        prepare().await.unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+    bob_client.stop().await.ok();
+    shutdown(world).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_space_admin_revokes_another_members_link() {
     let world = world().await;
@@ -2115,12 +2182,15 @@ async fn published_cards_disclose_org_enrollment_only_for_managed_agents() {
         };
         let world = connect_world(pki, member).await;
         for (version, name) in [(1, "Worker"), (1, "Worker"), (2, "Worker renamed")] {
-            let ack = world
+            let listing = world
                 .client
-                .publish_display_name(name.into())
+                .list_principal(rtk_sdk::CardEdit {
+                    name: Some(name.into()),
+                    ..Default::default()
+                })
                 .await
                 .unwrap();
-            assert_eq!(ack.version, version);
+            assert_eq!(listing.card.unwrap().version, version);
             let response = world
                 .plain(&format!("{}/v1/directory?q=Worker", world.origin()), false)
                 .await;
@@ -2137,7 +2207,7 @@ async fn published_cards_disclose_org_enrollment_only_for_managed_agents() {
                         .contains(&format!("admitted by {} enrollment", world.pki.org))
                 );
             } else {
-                assert_eq!(card.description, "Ratatoskr native endpoint");
+                assert!(!card.description.contains("enrollment"));
             }
         }
         shutdown(world).await;

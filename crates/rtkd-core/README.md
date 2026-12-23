@@ -30,7 +30,7 @@ The optional `lan` feature uses mdns-sd with bounded channels and explicit shutd
 
 `<id>` comes from the state directory, so one user can have a service for each. Windows runs a real service only when an administrator registers it, which is a system install and is not built. A Linux service ends with the user's last session unless the user enables lingering (`loginctl enable-linger`). A host without a service manager for the user answers `capability-absent`, with the executable installed.
 
-The service and its user's commands share a seed in `<state>/service/token`, which only that user can read. `rtk`, `rtk-mcp` and `rtkd token --state-dir` use it when no other credential is given. An agent that must not have the bootstrap credential needs a token of its own from `rtkd token`, and confinement if it runs as the same user.
+The service shares its token with its user's commands as `rtk daemon run` does, so `rtk`, `rtk --agent NAME` and `rtk-mcp --start-daemon` use the running service. The token comes from a seed in `<state>/service/token`, which only that user can read, and `rtkd token --state-dir` uses it when no other credential is given. An agent that must not have the bootstrap credential needs a token of its own from `rtkd token`, and confinement if it runs as the same user.
 
 `rtkd release-update --state-dir <state> --channel FILE --install <state>/bin/rtkd` upgrades through the release channel and restarts the service on the accepted release. If the new release does not answer, the command says so and leaves it in place: it may already have migrated the state. `rtk install --remove` stops the service and deletes its registration, its credential and the installed executables. The state directory keeps the identity, its keys and its messages.
 
@@ -53,6 +53,8 @@ The Linux behavior is proved end to end [with the shipped commands](../rtk-e2e/t
 `config::ConfigStore` backs the additive `config.get` and `config.set` operations. Writes use the same bounded `DaemonConfig::from_toml` validator as files, sync a private temporary file, atomically rename it, and sync the directory. The API returns canonical TOML and `restart_required`; it does not claim that running listeners or roles have been reconfigured. A subsequent default startup reads the persisted `state-dir/daemon.toml`. After an uncertain directory-sync reply, `config.get` resolves the published state.
 
 `CustodianPeer::http_creator` provides a distinct expiring creator credential and Unix HTTP socket in the custodian process. `POST /v1/imports` accepts the metadata-only `ingest_http::HttpImport` (creator context and canonical ingest request); `PUT /v1/imports/{request}` streams the exact declared bytes to that custodian. Plans are one-use and bounded, every request checks the creator token and kernel UID, and creator credentials grant no gate access. Imported values still need the custodian's separate activation ceremony. The end-to-end tests in [boundaries.rs](../rtk-e2e/tests/boundaries.rs) exercise ingestion and activation across real process boundaries.
+
+`calls::CallDriver` (feature `calls`, started with the daemon so that a call it left behind is settled) is the one actor that owns the media and forwarder processes of this endpoint and reconciles the sequenced call with them; see `rtk-calls`' README for provisioning (`[calls]` in `daemon.toml`), recording and failure behavior. A build without the feature answers every call operation `capability-absent`.
 
 ## Webhooks
 

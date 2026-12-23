@@ -2012,6 +2012,7 @@ async fn a_never_uploaded_fork_copy_is_bounded_and_releases_later_sends() {
                 group: rtk_mls::GroupPolicy::default(),
                 witness_k: None,
                 kt_max_staleness: None,
+                verified_within: None,
             },
             false,
         )

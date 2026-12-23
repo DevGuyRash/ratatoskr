@@ -324,7 +324,7 @@ impl CallFixture {
         Self::with_mode(rtk_calls::machine::SpeakingMode::Hidden)
     }
     pub fn with_mode(mode: rtk_calls::machine::SpeakingMode) -> Self {
-        use rtk_calls::{BuildGate, machine::*};
+        use rtk_calls::machine::*;
         let world = World::new();
         let mut a = world.device(1);
         let mut b = world.device(2);
@@ -346,7 +346,6 @@ impl CallFixture {
             administer: false,
         };
         let mut call = Call::start(
-            BuildGate::for_test(),
             auth(a.certificate.device),
             StartCall {
                 id: CallId([3; 16]),
@@ -362,12 +361,8 @@ impl CallFixture {
         )
         .unwrap();
         for device in [&a, &b, &c] {
-            call.join(
-                BuildGate::for_test(),
-                auth(device.certificate.device),
-                SendProfile::HIDDEN_AUDIO,
-            )
-            .unwrap();
+            call.join(auth(device.certificate.device), SendProfile::HIDDEN_AUDIO)
+                .unwrap();
         }
         Self {
             world,

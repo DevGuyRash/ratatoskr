@@ -51,12 +51,12 @@ use std::time::Duration;
 
 use rtk_crypto::{KeyClass, SigningKey};
 use rtk_proto::{
-    AttemptAck, AttemptAppend, BrokerChallenge, BurnRequest, CapabilityOffer, Card,
-    CardAvailability, ClientHello, Cursor, CursorEnd, CursorRead, Deliver, Denial, EgressSummary,
-    EvidenceEvent, Frame, FrameBatch, FrameTransport, Overloaded, Receipts, Refused, SendAccepted,
-    SessionClose, SessionId, SessionProof, SessionProve, SessionReady, SessionResume, Signed, caps,
+    AttemptAck, AttemptAppend, BrokerChallenge, BurnRequest, CapabilityOffer, ClientHello, Cursor,
+    CursorEnd, CursorRead, Deliver, Denial, EvidenceEvent, Frame, FrameBatch, FrameTransport,
+    Overloaded, Receipts, Refused, SendAccepted, SessionClose, SessionId, SessionProof,
+    SessionProve, SessionReady, SessionResume, Signed, caps,
 };
-use rtk_types::{ConfidentialityLabel, DurationMs, HasOutcome, Outcome, Seq, SpaceId, WakeTier};
+use rtk_types::{DurationMs, HasOutcome, Outcome, Seq, SpaceId};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
@@ -264,7 +264,8 @@ impl BrokerClient {
     /// Send a device-signed domain request inside the authenticated session. The domain
     /// owns its wire types and verifies the returned statement. No automatic retry occurs:
     /// after an ambiguous disconnect a caller must use its domain's idempotency contract.
-    /// Requests and pending responses share the bounded evidence window.
+    /// Requests and pending responses share the bounded evidence window. A request for a
+    /// withdrawn mechanism is refused here (§23.4).
     pub async fn domain_request<T>(
         &self,
         cap: rtk_types::CapabilityId,
@@ -277,9 +278,11 @@ impl BrokerClient {
         if op.is_empty() || op.len() > 128 || op.starts_with("session.") {
             return Err(Outcome::Malformed.into());
         }
+        let used = cap.clone();
         let body = self
             .endpoint
             .run(move |ctx| {
+                crate::withdrawal::require_usable(ctx.tx, [&used])?;
                 let signed = Signed::sign(request, ctx.inner.keys().signing())?;
                 let bytes = rtk_codec::to_vec(&signed)?;
                 if bytes.len() > 1024 * 1024 {
@@ -430,19 +433,24 @@ impl BrokerClient {
     pub async fn wait_accepted(&self, id: OutboxId, timeout: Duration) -> Result<Seq> {
         let mut changes = self.endpoint.changes();
         self.flush();
-        tokio::time::timeout(timeout, async {
+        let accepted = tokio::time::timeout(timeout, async {
             loop {
                 match self.endpoint.outbox_status(id).await? {
                     OutboxStatus::Accepted { seq } => return Ok(seq),
                     OutboxStatus::Failed(outcome) => return Err(SdkError::Outcome(outcome)),
-                    OutboxStatus::Queued => {}
+                    OutboxStatus::Queued | OutboxStatus::Held(_) => {}
                 }
                 let _ = tokio::time::timeout(Duration::from_millis(200), changes.changed()).await;
                 self.flush();
             }
         })
         .await
-        .map_err(|_| SdkError::Outcome(Outcome::DurablyQueued))?
+        .unwrap_or(Err(SdkError::Outcome(Outcome::DurablyQueued)));
+        match (accepted, self.endpoint.outbox_status(id).await?) {
+            // Say what it waits for: a broker that answers does not help it.
+            (Err(_), OutboxStatus::Held(outcome)) => Err(SdkError::Outcome(outcome)),
+            (accepted, _) => accepted,
+        }
     }
 
     /// Append an execution-evidence event to the broker's journal and wait for its durable
@@ -596,94 +604,6 @@ impl BrokerClient {
             self.register_endpoint_state().await?;
         }
         Ok(annotation)
-    }
-
-    /// Publish the caller's display name as a signed principal directory card. The broker owns
-    /// the listing journal; retrying the same version and card is idempotent.
-    pub async fn publish_display_name(
-        &self,
-        display_name: String,
-    ) -> Result<rtk_broker::wire::CardAck> {
-        if display_name.trim().is_empty()
-            || display_name.len() > 256
-            || display_name.chars().any(char::is_control)
-        {
-            return Err(Outcome::Malformed.into());
-        }
-        let card = self
-            .endpoint
-            .run(move |ctx| {
-                let identity = ctx.identity()?;
-                let principal = identity.credential.statement.principal_id;
-                // A linked device still publishes the enrollment of the principal's first device.
-                let facts = crate::facts::load(ctx.tx, principal)?
-                    .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-                let first = facts
-                    .chain
-                    .first()
-                    .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-                let description = match first.certificate.statement.admitted_by {
-                    by @ rtk_proto::Admitter::OrgEnrollment(_) => {
-                        format!(
-                            "Ratatoskr native endpoint, {}",
-                            rtk_labels::labels::enrollment_disclosure(by)
-                        )
-                    }
-                    _ => "Ratatoskr native endpoint".into(),
-                };
-                let previous: Option<Signed<Card>> =
-                    ctx.tx.get(kind::SINGLETON, b"principal-card")?;
-                if let Some(previous) = &previous {
-                    previous
-                        .verify(&crate::evidence::historical_signer(
-                            ctx,
-                            ctx.inner.device,
-                            previous,
-                        )?)
-                        .map_err(|_| crate::store::corrupt("principal card"))?;
-                }
-                if let Some(previous) = &previous
-                    && previous.statement.name == display_name
-                    && previous.statement.description == description
-                {
-                    return Ok(previous.clone());
-                }
-                let version = previous
-                    .as_ref()
-                    .map_or(0, |card| card.statement.version)
-                    .checked_add(1)
-                    .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
-                let card = Card {
-                    subject: rtk_proto::CardSubject::Principal(principal),
-                    version,
-                    name: display_name,
-                    description,
-                    capabilities: Vec::new(),
-                    accepted_operations: Vec::new(),
-                    join_mode: None,
-                    admission_key: None,
-                    label: ConfidentialityLabel::Sealed,
-                    label_history: "initial publication".into(),
-                    owner: principal,
-                    egress: EgressSummary::default(),
-                    availability: Some(CardAvailability {
-                        accepts_introductions: false,
-                        wake_tier: WakeTier::A,
-                    }),
-                    gateway: None,
-                    handle: None,
-                    issued_at: ctx.now,
-                };
-                let signed = Signed::sign(card, ctx.inner.keys().signing())?;
-                ctx.tx.put(kind::SINGLETON, b"principal-card", &signed)?;
-                Ok(signed)
-            })
-            .await?;
-        self.request(
-            &rtk_broker::wire::CardPublish { card },
-            Duration::from_secs(10),
-        )
-        .await
     }
 
     /// Whether the broker was found regressed.
@@ -1127,7 +1047,7 @@ async fn handshake<T: FrameTransport>(
         device: endpoint.device(),
         session_key: key.verifying_key(),
         nonce,
-        offer: CapabilityOffer::local(endpoint.inner.supported.iter().cloned())?,
+        offer: CapabilityOffer::local(endpoint.offered_capabilities().await?)?,
     };
     transport.send(Frame::wrap(0, &hello)?).await?;
     let frame = recv_within(&mut transport, HANDSHAKE_DEADLINE).await?;
@@ -1669,10 +1589,11 @@ async fn handle_frame(
         if let Some(id) = inflight.sends.remove(&frame.corr) {
             let broker = endpoint.inner.trust.broker;
             accepted.receipt.verify(&broker)?;
-            let annotation = accepted.annotation;
+            let (annotation, wake) = (accepted.annotation, accepted.wake);
             let at = (annotation.statement.space, annotation.statement.seq);
             let taken = match endpoint
                 .run_changed(move |ctx| {
+                    outbox::note_wake(ctx.tx, id, wake)?;
                     receive::take(ctx, receive::Sequenced::Accepted { id, annotation })
                 })
                 .await
@@ -1785,6 +1706,19 @@ async fn handle_frame(
 /// Act on the broker's refusal of a message. Whether the refusal was recorded: the message is
 /// failed, or gone, and will not be sent again. A message that goes again was not settled.
 async fn refuse(endpoint: &Endpoint, id: OutboxId, outcome: Outcome) -> Result<bool> {
+    // `fenced` on a claim's transition is about the claim, and is final. On any other message it
+    // says that the broker does not hold the space's sequencer lease now, as while its cluster
+    // elects a leader: nothing was sequenced, and the message waits for a sequencer (§18.3).
+    let unled = outcome == Outcome::Fenced
+        && endpoint
+            .run(move |ctx| {
+                Ok(outbox::load(ctx.tx, id)?.is_some_and(|entry| {
+                    matches!(&entry.state, EntryState::Prepared { header, .. }
+                        if header.statement.claimed_state_change.is_none())
+                }))
+            })
+            .await?;
+    let outcome = if unled { Outcome::Overloaded } else { outcome };
     match outcome {
         Outcome::Overloaded | Outcome::OutcomeUnknown { reason: None } => {
             if outcome == Outcome::Overloaded {
@@ -1865,14 +1799,19 @@ impl Endpoint {
 
     /// The typed denial a recipient returned for one of this endpoint's messages.
     pub async fn denial(&self, message: rtk_types::MessageRef) -> Result<Option<Outcome>> {
-        self.run(move |ctx| {
-            ctx.tx.get(
-                kind::DENIAL,
-                &crate::store::seq_key(message.space, message.seq),
-            )
-        })
-        .await
+        self.run(move |ctx| denial(ctx.tx, message)).await
     }
+}
+
+/// The typed denial a recipient returned for this endpoint's `message`.
+pub(crate) fn denial(
+    tx: &crate::store::Tx<'_>,
+    message: rtk_types::MessageRef,
+) -> Result<Option<Outcome>> {
+    tx.get(
+        kind::DENIAL,
+        &crate::store::seq_key(message.space, message.seq),
+    )
 }
 
 #[cfg(test)]

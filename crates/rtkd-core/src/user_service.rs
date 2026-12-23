@@ -6,9 +6,10 @@
 //! from the user's `Run` key and nothing restarts it. The commands that reach a mechanism are in
 //! `manager`; everything else is the same everywhere.
 //!
-//! The service and its user's own commands share a random seed kept in the state directory,
-//! readable by that user alone. It gives them nothing that user's processes lack: any of them can
-//! already start a daemon on the same state (§17.5, SC-3 and X1).
+//! The service's token comes from a random seed kept in the state directory, readable by that user
+//! alone, and it shares that token with their commands as `rtk daemon run` does. It gives them
+//! nothing that user's processes lack: any of them can already start a daemon on the same state
+//! (§17.5, SC-3 and X1).
 use crate::{Error, Result, api};
 use rtk_api::Operation;
 use rtk_types::Outcome;
@@ -58,7 +59,7 @@ impl UserService {
             .join(format!("rtkd{}", std::env::consts::EXE_SUFFIX))
     }
 
-    /// The seed of the credential the service and its user's commands share.
+    /// The seed of the service's credential.
     pub fn token_file(&self) -> PathBuf {
         self.state.join("service").join("token")
     }
@@ -83,7 +84,7 @@ impl UserService {
             .join("rtkd.sock"))
     }
 
-    /// The credential of this user's own commands, when the service is registered.
+    /// The service's credential, by which it is told from another daemon on its state.
     pub fn authorization(&self) -> Result<Option<rtk_ipc::BearerToken>> {
         match read_token(&self.token_file()) {
             Ok(seed) => Ok(Some(api::bootstrap_token(seed)?.1.authorization_header())),
@@ -326,7 +327,7 @@ fn systemd_unit(executable: &Path, state: &Path, token: &Path) -> Result<String>
         ))
     };
     Ok(format!(
-        "# Written by `rtk install`; `rtk install --remove` removes it.\n[Unit]\nDescription=Ratatoskr daemon\nStartLimitIntervalSec=60\nStartLimitBurst=5\n\n[Service]\nType=exec\nExecStart=:{} run --state-dir {} --token-file {}\nRestart=on-failure\nRestartSec=2s\nKillMode=mixed\nTimeoutStopSec=30s\nUMask=0077\nLimitCORE=0\nNoNewPrivileges=true\n\n[Install]\nWantedBy=default.target\n",
+        "# Written by `rtk install`; `rtk install --remove` removes it.\n[Unit]\nDescription=Ratatoskr daemon\nStartLimitIntervalSec=60\nStartLimitBurst=5\n\n[Service]\nType=exec\nExecStart=:{} run --state-dir {} --token-file {} --share-token\nRestart=on-failure\nRestartSec=2s\nKillMode=mixed\nTimeoutStopSec=30s\nUMask=0077\nLimitCORE=0\nNoNewPrivileges=true\n\n[Install]\nWantedBy=default.target\n",
         quote(executable)?,
         quote(state)?,
         quote(token)?
@@ -358,6 +359,7 @@ fn launchd_agent(
         text(state)?,
         "--token-file",
         text(token)?,
+        "--share-token",
     ]
     .map(string)
     .concat();
@@ -590,6 +592,7 @@ mod manager {
             .arg(&service.state)
             .arg("--token-file")
             .arg(service.token_file())
+            .arg("--share-token")
             .creation_flags(HIDDEN)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -670,6 +673,7 @@ mod tests {
                 ODD.into(),
                 "--token-file".into(),
                 format!("{ODD}/token"),
+                "--share-token".into(),
             ]
         );
         assert!(systemd_unit(odd, Path::new("/a\nExecStartPost=/b"), odd).is_err());

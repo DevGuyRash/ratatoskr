@@ -11,11 +11,16 @@ use serde_json::Value;
 use std::{path::PathBuf, sync::Arc};
 use tokio::sync::watch;
 
+mod airlock;
+mod archive;
+mod backup;
 pub(crate) mod bridge;
+mod call;
 pub mod config;
 pub mod daemon;
 pub mod device;
 pub mod diagnostics;
+mod directory;
 pub mod extension;
 pub mod gateway;
 pub mod governance;
@@ -37,6 +42,7 @@ pub mod thread;
 pub mod transfer;
 pub mod up;
 mod webhook;
+pub mod withdrawal;
 
 /// The background owners of one endpoint: its join exchanges and its link duties.
 pub struct Drivers {
@@ -129,7 +135,10 @@ pub fn unavailable(operation: OperationId, reason: &'static str) -> Result<Value
 }
 
 pub fn domain(error: impl HasOutcome) -> Error {
-    Error::refused(error.outcome(), "daemon operation")
+    match error.proposal() {
+        Some(proposal) => Error::Ceremony(proposal),
+        None => Error::refused(error.outcome(), "daemon operation"),
+    }
 }
 
 /// Route an exhaustive typed request to exactly one family module.
@@ -188,6 +197,9 @@ pub async fn dispatch_with_caller(
                 | OperationId::DelegateCreate
                 | OperationId::DelegateRevoke
                 | OperationId::SecretBackup
+                | OperationId::BackupCreate
+                | OperationId::BackupRestore
+                | OperationId::BackupRead
                 | OperationId::SecretRestore
         ) && !matches!(&request, Request::BudgetApply(input) if matches!(input.command.decode(), Ok(rtk_delivery::BudgetCommand::SelfReport { .. })))
             && context.agents.is_managed().await
@@ -248,6 +260,7 @@ pub async fn dispatch_with_caller(
                     | OperationId::BridgeList
                     | OperationId::NotifyList
                     | OperationId::NoticeList
+                    | OperationId::CallList
             ) && spaces.is_empty()
             {
                 spaces.extend(
@@ -290,9 +303,14 @@ pub async fn dispatch_with_caller(
             .proposal(input.proposal)
             .await
             .map_err(domain)?;
-        if let rtk_sdk::TypedDecision::SpaceFork { destination, .. } =
-            rtk_codec::from_slice(&proposal.proposal.decision).map_err(domain)?
-        {
+        let decision: rtk_sdk::TypedDecision =
+            rtk_codec::from_slice(&proposal.proposal.decision).map_err(domain)?;
+        // Recording a call starts media at this endpoint, so the call driver completes it.
+        #[cfg(feature = "calls")]
+        if matches!(decision, rtk_sdk::TypedDecision::CallRecording(_)) {
+            return call::dispatch(operation, request, context).await;
+        }
+        if let rtk_sdk::TypedDecision::SpaceFork { destination, .. } = decision {
             let confirmation = input
                 .confirmation
                 .as_ref()
@@ -355,6 +373,9 @@ pub async fn dispatch_with_caller(
             daemon::dispatch(operation, request, context).await
         }
         Up => up::dispatch(operation, request, context).await,
+        DirectoryCard | DirectoryList | DirectoryEdit | DirectoryUnlist => {
+            directory::dispatch(operation, request, context).await
+        }
         DeviceList | DeviceGet | DeviceRevoke | DeviceRotate | Enroll | Recover => {
             device::dispatch(operation, request, context).await
         }
@@ -383,6 +404,11 @@ pub async fn dispatch_with_caller(
         | AttachmentRead | Inbox | InboxWatch | Ack | ReactionSend | ProgressSend
         | IntroductionSend | Report | Burn | Checkpoint | ApprovalPropose | ApprovalRevoke => {
             Box::pin(message::dispatch(operation, request, context)).await
+        }
+        AirlockList | AirlockDecline => airlock::dispatch(operation, request, context).await,
+        ArchiveRead | ArchiveRotate => archive::dispatch(operation, request, context).await,
+        BackupCreate | BackupRestore | BackupRead => {
+            Box::pin(backup::dispatch(operation, request, context)).await
         }
         ReminderSet | ReminderList => reminder::dispatch(operation, request, context).await,
         NoticePost | NoticeList | SubscriptionRequest | ReputationInspect | ReputationRespond => {
@@ -427,6 +453,7 @@ pub async fn dispatch_with_caller(
         | SecretRestore | Run => secret::dispatch(operation, request, context).await,
         RoleList
         | RoleGet
+        | AuthorityGet
         | RoleCreate
         | RoleEdit
         | RoleReplaceAuthority
@@ -455,6 +482,8 @@ pub async fn dispatch_with_caller(
         | Interrupt => governance::dispatch(operation, request, context).await,
         LinkCreate | LinkGet | LinkList | LinkOpen | LinkRedeem | LinkPost | LinkRevoke | Paste
         | Locate | LocatorResolve => link::dispatch(operation, request, context).await,
+        CapabilityWithdraw => withdrawal::dispatch(operation, request, context).await,
+        ConsentBrokerFilter => governance::broker_consent(operation, request, context).await,
         GatewayStart | GatewayStatus | GatewayStop | DelegateCreate | DelegateRevoke => {
             gateway::dispatch(request, context).await
         }
@@ -466,14 +495,10 @@ pub async fn dispatch_with_caller(
         NotifyAdd | NotifyRemove | NotifyList => {
             notify::dispatch(operation, request, context).await
         }
-        // Production media still awaits the independent §22.4 review.
-        CallStart | CallJoin | CallLeave | CallEnd | CallMute | CallRecord
-        | CallSetSpeakingMode => crate::api::reported(
-            operation,
-            Outcome::CapabilityAbsent,
-            None,
-            Some("unproven in this build"),
-        ),
+        CallList | CallMediaStatus | CallAudioWrite | CallAudioRead | CallStart | CallJoin
+        | CallLeave | CallEnd | CallMute | CallRecord | CallSetSpeakingMode => {
+            call::dispatch(operation, request, context).await
+        }
         BlobWrite | BlobRead | BlobRemove | BundleExport | BundleImport => {
             transfer::dispatch(operation, request, context).await
         }
@@ -505,6 +530,23 @@ fn referenced_spaces(value: &Value, spaces: &mut std::collections::BTreeSet<rtk_
     }
 }
 
+fn verification_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceVerification {
+    use rtk_api::dto::VerificationView as View;
+    use rtk_kt::VerificationState;
+    let (state, verified_at) = match &info.verification {
+        VerificationState::Verified { at } => (View::Verified, Some(*at)),
+        VerificationState::Unchecked => (View::Unchecked, None),
+        VerificationState::Stale { last_verified } => (View::Stale, *last_verified),
+        VerificationState::Contradicted { .. } => (View::Contradicted, None),
+    };
+    rtk_api::dto::SpaceVerification {
+        state,
+        verified_at,
+        required_within: info.verified_within,
+        content_held: info.content_held,
+    }
+}
+
 pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
     rtk_api::dto::SpaceView {
         label_text: info.label_text.clone(),
@@ -515,5 +557,12 @@ pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
         label: info.label,
         policy_generation: info.policy_generation,
         required_capabilities: info.required_capabilities.clone(),
+        confirmation: match info.confirmation {
+            rtk_sdk::StateConfirmation::Confirmed => rtk_api::dto::SpaceConfirmation::Confirmed,
+            rtk_sdk::StateConfirmation::Unchecked { source, since } => {
+                rtk_api::dto::SpaceConfirmation::Unchecked { source, since }
+            }
+        },
+        verification: verification_view(info),
     }
 }

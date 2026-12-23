@@ -7,6 +7,8 @@ pub struct Lifecycle {
     endpoint_running: Arc<AtomicBool>,
     pub shutdown: tokio_util::sync::CancellationToken,
     pub(super) reminders: Arc<tokio::sync::Notify>,
+    /// Asks for an introduction pass now, by whoever waits for one to finish.
+    pub(super) introductions: Arc<tokio::sync::Notify>,
     /// Every bound use of this daemon's own secrets shares one execution cell.
     #[cfg(feature = "notify")]
     pub(crate) bound_uses: Arc<crate::bound_use::BoundUses>,
@@ -17,6 +19,7 @@ impl Default for Lifecycle {
             endpoint_running: Arc::new(AtomicBool::new(true)),
             shutdown: Default::default(),
             reminders: Default::default(),
+            introductions: Default::default(),
             #[cfg(feature = "notify")]
             bound_uses: Default::default(),
         }
@@ -62,6 +65,7 @@ pub(super) async fn dispatch(
                         peer.clone().start().await?;
                     } else {
                         context.endpoint()?.start_embedded_broker().await?;
+                        context.agents.attach().await;
                     }
                 }
                 _ => return Err(Error::refused(Outcome::NotFound, "configured daemon role")),

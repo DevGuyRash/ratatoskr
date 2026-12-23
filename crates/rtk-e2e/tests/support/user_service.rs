@@ -285,6 +285,14 @@ async fn a_user_install_runs_as_a_service_from_login_to_removal() {
         let again = user.completed(&["up"]);
         assert_eq!(again["principal"], identity["principal"]);
         assert_eq!(pid(&user), first, "`rtk up` used the service");
+        // So does each agent of the installation, as itself.
+        let bob = user.completed(&["--agent", "bob", "up"]);
+        assert_ne!(bob["principal"], identity["principal"]);
+        assert_eq!(
+            user.completed(&["--agent", "bob", "up"])["principal"],
+            bob["principal"]
+        );
+        assert_eq!(pid(&user), first);
         let agent = user
             .command(&user.rtkd)
             .args(["token", "--state-dir"])

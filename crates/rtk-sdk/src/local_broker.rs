@@ -3,10 +3,13 @@
 use crate::{BrokerClient, Endpoint, Result, SdkError, WssConnector};
 use rtk_crypto::VerifyingKey;
 use rtk_env::Clock;
-use rtk_types::{HasOutcome, Outcome, SpaceId};
-use std::{path::Path, sync::Arc, time::Duration};
+use rtk_types::{HasOutcome, Outcome, PrincipalId, SpaceId};
+use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 
 pub use rtk_broker::wire::TrustAnchor;
+
+/// How long publishing a space waits for a broker cluster that is electing a leader (§18.3).
+const ELECTION_WAIT: Duration = Duration::from_secs(15);
 
 fn domain(error: impl HasOutcome) -> SdkError {
     error.outcome().into()
@@ -19,15 +22,27 @@ fn io(error: std::io::Error) -> SdkError {
 
 /// Load the broker's durable identity before opening the endpoint's trust configuration.
 pub fn key(directory: &Path) -> Result<VerifyingKey> {
+    Ok(keys(directory)?.verifying_key())
+}
+
+/// The key transparency this broker hosts, for its own members to pin (§5.1, §7.6). Nobody else
+/// observes the log, so it counts no witness: spaces on it are at most `sealed`.
+pub fn kt_trust(directory: &Path) -> Result<crate::KtTrust> {
+    let keys = keys(directory)?;
+    Ok(crate::KtTrust {
+        origin: rtk_broker::KT_ORIGIN.into(),
+        log_key: keys.transparency_key(),
+        vrf: keys.transparency_vrf(),
+        witnesses: keys.member_operated_witnesses().map_err(domain)?,
+    })
+}
+
+fn keys(directory: &Path) -> Result<rtk_broker::BrokerKeys> {
     #[cfg(windows)]
     rtk_crypto::private_fs::directory(directory).map_err(io)?;
     #[cfg(not(windows))]
     std::fs::create_dir_all(directory).map_err(io)?;
-    Ok(
-        rtk_broker::BrokerKeys::load_or_create(directory, "rtk.broker.kt")
-            .map_err(domain)?
-            .verifying_key(),
-    )
+    rtk_broker::BrokerKeys::load_or_create(directory, rtk_broker::KT_KEY_NAME).map_err(domain)
 }
 
 /// Prepare a private, persistent TLS identity and the ordinary broker configuration. The
@@ -62,7 +77,7 @@ pub fn prepare(directory: &Path, anchor: TrustAnchor, port: u16) -> Result<()> {
     );
     let config = format!(
         "[server]\nlisten = \"127.0.0.1:{port}\"\ntls_cert = \"tls.pem\"\ntls_key = \"tls-key.pem\"\n\
-         [state]\ndir = {path}\n\
+         [state]\ndir = {path}\nmember_operated_log = true\n\
          [store]\nbackend = \"sqlite\"\npath = \"primary.db\"\n\
          [journal.authority]\nbackend = \"sqlite\"\npath = \"authority.db\"\n\
          [journal.evidence]\nbackend = \"sqlite\"\npath = \"evidence.db\"\n\
@@ -163,8 +178,7 @@ pub async fn listen(
     address: std::net::SocketAddr,
 ) -> Result<LocalSequencer> {
     let config = rtk_broker::BrokerConfig::load(&directory.join("broker.toml")).map_err(domain)?;
-    let keys =
-        rtk_broker::BrokerKeys::load_or_create(directory, "rtk.broker.kt").map_err(domain)?;
+    let keys = keys(directory)?;
     let leases = rtk_broker::Leases::single(keys.broker_id());
     let anchor: TrustAnchor =
         rtk_codec::from_slice(&std::fs::read(directory.join("trust.rce")).map_err(io)?)?;
@@ -182,7 +196,8 @@ pub async fn listen(
         directory.to_owned(),
     )
     .trust(vec![anchor])
-    .kt_origin("rtk.broker/kt/1")
+    .kt_origin(rtk_broker::KT_ORIGIN)
+    .member_operated_log(config.state.member_operated_log)
     .start()
     .await
     .map_err(domain)
@@ -252,7 +267,7 @@ impl Endpoint {
             .run(move |ctx| {
                 let record = crate::space::load(ctx.tx, space)?;
                 let info = crate::space::info(ctx, space)?;
-                let policy = initial_policy(&record)?;
+                let policy = initial_policy(ctx, &record)?;
                 Ok(rtk_broker::wire::SpaceCreate {
                     space,
                     epoch: info.epoch,
@@ -260,14 +275,32 @@ impl Endpoint {
                 })
             })
             .await?;
-        let _: rtk_broker::wire::SpaceCreated =
-            client.request(&request, Duration::from_secs(10)).await?;
+        // A broker cluster electing a leader refuses with `fenced` before it writes anything
+        // (§18.3). Creating the same space again is idempotent, so wait for the election.
+        let electing = tokio::time::Instant::now() + ELECTION_WAIT;
+        loop {
+            let created: Result<rtk_broker::wire::SpaceCreated> =
+                client.request(&request, Duration::from_secs(10)).await;
+            match created {
+                Err(error)
+                    if error.outcome() == Outcome::Fenced
+                        && tokio::time::Instant::now() < electing =>
+                {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                created => {
+                    created?;
+                    break;
+                }
+            }
+        }
         self.activate_published_space(space).await?;
         Ok(())
     }
 }
 
 pub(crate) fn initial_policy(
+    ctx: &crate::endpoint::Ctx<'_>,
     record: &crate::space::SpaceRecord,
 ) -> Result<rtk_broker::SpacePolicy> {
     let mut policy = rtk_broker::SpacePolicy::new_private(record.policy.creator);
@@ -285,6 +318,15 @@ pub(crate) fn initial_policy(
             .ok_or(Outcome::PolicyDenied)?
             .extend(crate::space::rights(&["secret:create", "secret:use"]));
     }
+    // Both principals of a direct space hold `invite` and `admit`, for each other's devices and
+    // their readmission (§4.6, §6.11).
+    if matches!(record.policy.kind, crate::SpaceKind::Direct { .. }) {
+        policy
+            .roles
+            .get_mut("member")
+            .ok_or(Outcome::PolicyDenied)?
+            .extend(crate::space::rights(&["invite", "admit"]));
+    }
     // The creator may disclose links of its space (§13.5, §13.10): native request revalidation
     // intersects these broker rights with the stricter MLS policy.
     policy
@@ -293,7 +335,7 @@ pub(crate) fn initial_policy(
         .ok_or(Outcome::PolicyDenied)?
         .extend(crate::space::rights(&crate::space::LINK_RIGHTS));
     policy.lock = crate::space::admission_lock(&record.group);
-    delegated_rights(record, &mut policy);
+    let mut policy = policy.with_departures(&departures(ctx, record)?);
     // The initial notice precedes the first sealed admission-key distribution.
     // Publish a Listed card only after the current holders share its key (§13.9).
     if record.policy.policy.discoverability != rtk_types::Discoverability::Private {
@@ -305,60 +347,91 @@ pub(crate) fn initial_policy(
     Ok(policy)
 }
 
-/// The floor rights `bridge:attach` (PRD §17.6) and `webhook:register:⟨kind⟩` (§17.3) are each
-/// delegated on their own. The broker's authority journal enforces the named right, so each
-/// current holder carries it as a role of its own and needs no administration to use it. The
-/// roles follow the sealed policy: they are derived afresh whenever the broker policy is
-/// published, so a grant reaches the broker and a withdrawal leaves it.
-const DELEGATED: [(&str, &str); 4] = [
-    (crate::space::BRIDGE_ATTACH, "bridge-attacher"),
-    ("webhook:register:ping", "webhook-ping"),
-    ("webhook:register:egress", "webhook-egress"),
-    ("webhook:register:ingest", "webhook-ingest"),
-];
-pub(crate) fn delegated_rights(
+/// How the space's sealed policy departs, now, from the broker roles every member starts with
+/// (§11.3, §12.2): named roles, grants for the whole space and authority revisions, over exactly
+/// the rights the broker enforces from the header. An expired role or grant departs no more, so
+/// the projection is derived afresh each time it is published.
+pub(crate) fn departures(
+    ctx: &crate::endpoint::Ctx<'_>,
     record: &crate::space::SpaceRecord,
-    policy: &mut rtk_broker::SpacePolicy,
-) {
-    // Marks an assignment that exists only to give the role to a holder otherwise on the
-    // default roles. It is dropped on every derivation and rebuilt from the current defaults,
-    // so a later change to the defaults still reaches that holder.
-    const ON_DEFAULTS: &str = "bridge-attacher-on-defaults";
-    for (_, role) in DELEGATED {
-        policy.roles.remove(role);
-    }
-    policy.roles.remove(ON_DEFAULTS);
-    policy
-        .assignments
-        .retain(|_, roles| !roles.contains(ON_DEFAULTS));
-    for roles in policy.assignments.values_mut() {
-        roles.retain(|held| DELEGATED.iter().all(|(_, role)| held != role));
-    }
-    for (right, role) in DELEGATED {
-        let holders: Vec<_> = record
-            .policy
-            .rights
-            .keys()
-            .copied()
-            .filter(|principal| record.policy.holds(*principal, right))
-            .collect();
-        if holders.is_empty() {
-            continue;
+) -> Result<BTreeMap<PrincipalId, rtk_broker::policy::Departure>> {
+    use rtk_broker::policy::{Departure, rights};
+    let mut departures = BTreeMap::new();
+    for principal in record.policy.rights.keys() {
+        let expected = crate::space::expected_rights(&record.policy, *principal);
+        let ceiling = crate::authority::wake_restriction(record, *principal, ctx.now);
+        let mut departure = Departure::default();
+        for name in rights::ALL {
+            // The header names the interrupt right by its wake level.
+            let (names, level): (&[&str], _) = match name {
+                rights::WAKE_INTERRUPT => (&[name, "interrupt"], rtk_types::WakeLevel::Interrupt),
+                rights::WAKE_URGENT => (&[name], rtk_types::WakeLevel::Urgent),
+                rights::WAKE_NORMAL => (&[name], rtk_types::WakeLevel::Normal),
+                // Endpoints let an administrator remove members (§12.2).
+                rights::REMOVE => (&[name, rights::ADMIN], rtk_types::WakeLevel::None),
+                _ => (&[name], rtk_types::WakeLevel::None),
+            };
+            let mut may = false;
+            for name in names {
+                may |= level <= ceiling
+                    && crate::authority::may(
+                        ctx,
+                        record,
+                        *principal,
+                        &rtk_policy::Right::new(*name)?,
+                    )?;
+            }
+            let by_default = names
+                .iter()
+                .any(|name| crate::governance::covers(&expected, name));
+            let side = match (may, by_default) {
+                (true, false) => &mut departure.conferred,
+                (false, true) => &mut departure.withheld,
+                _ => continue,
+            };
+            side.insert(rtk_policy::Right::new(name)?);
         }
-        policy
-            .roles
-            .insert(role.into(), crate::space::rights(&[right]));
-        policy.roles.insert(ON_DEFAULTS.into(), Default::default());
-        for holder in holders {
-            policy
-                .assignments
-                .entry(holder)
-                .or_insert_with(|| {
-                    let mut roles = policy.default_roles.clone();
-                    roles.insert(ON_DEFAULTS.into());
-                    roles
-                })
-                .insert(role.into());
+        if departure != Departure::default() {
+            departures.insert(*principal, departure);
         }
+    }
+    Ok(departures)
+}
+
+impl Endpoint {
+    /// Bring the rights the space's sequencer enforces from the header in line with what the
+    /// space's sealed roles, grants and authority revisions say now (§11.3, §12.2). Any member
+    /// the broker lets do it may: an administrator, or an editor of named roles. Returns whether
+    /// a change was published. Endpoints apply a tightening at its own position meanwhile; for a
+    /// right enforced at both places the stricter result governs.
+    pub async fn align_broker_rights(&self, client: &BrokerClient, space: SpaceId) -> Result<bool> {
+        let change = self
+            .run(move |ctx| {
+                use rtk_broker::policy::{holds, rights};
+                let record = crate::space::load(ctx.tx, space)?;
+                let Some(held) = ctx
+                    .tx
+                    .get::<rtk_broker::SpacePolicy>(crate::join::BROKER_POLICY, space.as_bytes())?
+                else {
+                    return Ok(None);
+                };
+                let mut policy = held.with_departures(&departures(ctx, &record)?);
+                let mine = held.rights_of(ctx.principal()?);
+                if policy == held
+                    || !record.is_operational()
+                    || !(holds(&mine, rights::ADMIN) || holds(&mine, rights::ROLE_EDIT))
+                {
+                    return Ok(None);
+                }
+                policy.generation = held.generation.next().ok_or(Outcome::PolicyDenied)?;
+                Ok(Some(rtk_broker::wire::PolicyChange { space, policy }))
+            })
+            .await?;
+        let Some(change) = change else {
+            return Ok(false);
+        };
+        let _: rtk_broker::wire::AuthorityAck =
+            client.request(&change, Duration::from_secs(10)).await?;
+        Ok(true)
     }
 }

@@ -281,45 +281,7 @@ async fn backup(
         disclose_backup(&endpoint, *space, digest).await?;
     }
     for space in spaces {
-        let sdk = endpoint.endpoint();
-        let current = sdk
-            .space_inventories(space)
-            .await
-            .map_err(domain)?
-            .declarations
-            .into_iter()
-            .filter(|(_, declaration)| declaration.statement.device == endpoint.device())
-            .max_by_key(|(sequence, _)| *sequence)
-            .map(|(_, declaration)| declaration.statement);
-        let info = sdk.space_info(space).await.map_err(domain)?;
-        let mut declaration = current.unwrap_or_else(|| rtk_labels::inventory::EgressDeclaration {
-            space,
-            member: endpoint.principal(),
-            device: endpoint.device(),
-            policy_generation: info.policy_generation,
-            issued_at: sdk.now(),
-            refresh_interval: rtk_types::DurationMs::from_days(1),
-            destinations: Vec::new(),
-            persists_plaintext_to_disk: false,
-            user_backup: false,
-            backup_includes_custodian_keys: false,
-            unmediated_paths: Vec::new(),
-            unknown_paths: Vec::new(),
-        });
-        declaration.issued_at = sdk.now();
-        declaration.policy_generation = info.policy_generation;
-        declaration.user_backup = true;
-        declaration.backup_includes_custodian_keys = true;
-        let outbox = sdk
-            .publish_egress_declaration(declaration, None)
-            .await
-            .map_err(domain)?;
-        endpoint
-            .sequencer()
-            .await?
-            .wait_accepted(outbox, std::time::Duration::from_secs(30))
-            .await
-            .map_err(domain)?;
+        super::backup::declare(&endpoint, space, true).await?;
     }
     crate::api::completed(
         OperationId::SecretBackup,
@@ -2312,12 +2274,18 @@ async fn confirm_reveal(
         granted.push(facts);
     }
     // A reveal is a high-risk controller statement (Appendix F1). It takes effect at once only
-    // with as many distinct current controller keys as the high-risk immediate rule of
-    // rtk-identity's evaluator asks, max(use threshold, 2); one key's statement takes effect only
+    // when rtk-identity's evaluator, the one threshold and window rule, counts its distinct
+    // current controller keys as enough without a window; one key's statement takes effect only
     // after a broadcast, vetoable objection window, which this lane does not assemble yet, so a
     // reveal below the immediate rule is refused.
     if decision.policy.reveal == Reveal::Controller
-        && signers.len() < usize::from(controllers.use_threshold().max(2))
+        && !rtk_identity::effective_without_window(
+            &controllers,
+            &rtk_proto::ControllerStatementBody::Reveal {
+                secret: record.policy.handle,
+            },
+            signers.len(),
+        )
     {
         return Err(Error::refused(
             Outcome::CeremonyRequired,
