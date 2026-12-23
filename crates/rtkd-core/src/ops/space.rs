@@ -756,6 +756,12 @@ async fn remove(
     principal: rtk_types::PrincipalId,
     endpoint: &EndpointRuntime,
 ) -> Result<Value> {
+    // Counted before anything is taken away here.
+    let ended_secrets = endpoint
+        .endpoint()
+        .shared_secrets(space, principal)
+        .await
+        .map_err(domain)?;
     if principal == endpoint.principal() {
         let info = endpoint
             .endpoint()
@@ -765,9 +771,10 @@ async fn remove(
         if info.state == rtk_sdk::SpaceState::Removed {
             return crate::api::completed(
                 operation,
-                rtk_api::dto::Committed {
+                rtk_api::dto::Departure {
                     generation: info.policy_generation,
                     seq: info.cursor,
+                    ended_secrets,
                 },
             );
         }
@@ -780,9 +787,11 @@ async fn remove(
                 .map_err(domain)?;
             return crate::api::completed(
                 operation,
-                rtk_api::dto::Committed {
+                rtk_api::dto::Departure {
                     generation: info.policy_generation,
                     seq: info.cursor,
+                    // Its old leaf stays in the group, so to everybody else it is still there.
+                    ended_secrets: 0,
                 },
             );
         }
@@ -808,9 +817,9 @@ async fn remove(
             operation,
             Outcome::LeavePending,
             None,
-            Some(
-                "PRD §12.4: sending and processing stopped; another member commits the self-remove",
-            ),
+            Some(&format!(
+                "PRD §12.4: sending and processing stopped; another member commits the self-remove. {ended_secrets} secrets you shared in the space then end for everybody, since nobody else can revoke them"
+            )),
         );
     }
     let devices = endpoint
@@ -852,6 +861,7 @@ async fn remove(
         rtk_api::dto::Removal {
             generation,
             seq,
+            ended_secrets,
             returns_by_rule,
         },
     )

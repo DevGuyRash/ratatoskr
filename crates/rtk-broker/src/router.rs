@@ -72,9 +72,10 @@ pub struct Listing {
     pub recoveries: Vec<rtk_identity::IdentityRecord>,
 }
 
-/// The secret owner/custodian's authority check (§7.11, §18.6). The broker cannot infer
-/// entitlement from a public principal credential: secret ownership and policy are sealed.
-/// The assembler supplies the service that holds that policy. Absence or failure denies.
+/// A deployment's own narrowing of which secret revocations its broker journals (§7.11).
+/// Without one, any current member of the space of creation may ask for one, within its rate. The
+/// broker cannot know whose secret a handle names, since the policy is sealed: it journals who
+/// asked, and each device that holds the secret counts only its creator's word.
 pub trait SecretRevocations: Send + Sync {
     fn authorize(
         &self,

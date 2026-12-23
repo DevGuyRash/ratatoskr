@@ -59,6 +59,16 @@ impl Statement for AuthorityFeeds {
         StatementClass::new("ratatoskr.sdk.authority-feeds/2", KeyClass::Broker)
     }
 }
+/// A revocation of a secret as the authority journal holds it. The broker does not know whose
+/// secret it is, so it says who asked: a holder counts it only from the creator its policy
+/// names, in the space the secret was created in (§7.11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct RevokedSecret {
+    pub space: SpaceId,
+    pub handle: SecretHandleId,
+    /// The principal whose verified credential the request carried.
+    pub issuer: rtk_types::PrincipalId,
+}
 #[derive(Serialize, Deserialize)]
 pub struct FeedSnapshot {
     pub nonce: [u8; 32],
@@ -72,7 +82,7 @@ pub struct FeedSnapshot {
     /// snapshot claims no freshness: the endpoint persists its cursors and asks again.
     pub feeds: Option<Signed<AuthorityFeeds>>,
     /// Secret revocations journaled after the cursors.
-    pub revoked_secrets: Vec<SecretHandleId>,
+    pub revoked_secrets: Vec<RevokedSecret>,
     /// Burn-feed notices journaled in the queried spaces after the cursors (§8.5).
     pub burns: Vec<BurnNotice>,
 }
@@ -232,15 +242,21 @@ where
                     position: entry.position(),
                     hash: shared.keys.member_journal_hash(scope, entry.hash())?,
                 };
-                let Some((event, _)) = crate::journal::recorded_event(entry.body())? else {
+                let Some((event, data)) = crate::journal::recorded_event(entry.body())? else {
                     continue;
                 };
                 match event {
                     AuthorityEvent::Revocation {
-                        target: rtk_proto::RevocationTarget::Secret { handle, .. },
+                        target: rtk_proto::RevocationTarget::Secret { space, handle },
                         ..
-                    } => {
-                        revoked_secrets.insert(handle);
+                    } if scope == Scope::Space(space) => {
+                        if let Some(credential) = data.credential {
+                            revoked_secrets.insert(RevokedSecret {
+                                space,
+                                handle,
+                                issuer: credential.statement.principal_id,
+                            });
+                        }
                     }
                     AuthorityEvent::Burn(notice) if scope == Scope::Space(notice.space) => {
                         burns.push(notice);

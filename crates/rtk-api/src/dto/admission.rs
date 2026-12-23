@@ -75,6 +75,9 @@ pub struct Removal {
     pub generation: Generation,
     #[schemars(with = "Via<Seq>")]
     pub seq: Seq,
+    /// Secrets that principal shared in the space, as far as this device holds their messages.
+    /// They ended for everybody: nobody else can revoke them (PRD §7.11).
+    pub ended_secrets: u32,
     /// The space's admission rule covers the principal, so it can come straight back: what to do
     /// against that. Nothing else lets it in without a new decision.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -152,6 +152,7 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
     )
     .await?;
     restores.replaceable = false;
+    custodian.stand_apart();
     custodian.establish_conformance(false);
     let socket = service.custodian_socket();
     let (tokens, token) = token_from_entropy(credential("link")?)?;
