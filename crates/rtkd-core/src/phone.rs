@@ -353,14 +353,14 @@ async fn look<G: Gate + 'static>(
         Ok(attended) => attended,
         // No endpoint, broker or credential yet is the normal state of a starting bridge.
         Err(error) => {
-            tracing::debug!(outcome = %error.outcome(), "voice bridge round skipped");
+            tracing::debug!(%error, "voice bridge round skipped");
             return;
         }
     };
     if !serving.as_ref().is_some_and(Serving::busy)
         && let Err(error) = settle(&assembled).await
     {
-        tracing::debug!(outcome = %error.outcome(), "an earlier telephone call is still to be ended");
+        tracing::debug!(%error, "an earlier telephone call is still to be ended");
     }
     match serving {
         Some(serving) => {
