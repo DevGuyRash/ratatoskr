@@ -2503,6 +2503,19 @@ pub(crate) fn invite_requested(
     intent: Signed<crate::JoinIntent>,
 ) -> Result<Signed<Invitation>> {
     crate::join::verify_intent(ctx.tx, ctx.now, &ctx.inner.trust, &intent, space, invitee)?;
+    // Whoever approves a request into a host-confidential space first compares a short code with
+    // the requester, in a ceremony (§13.9, §21.2). This build has none for join requests, so it
+    // approves none there. A host-independent admission rule needs no person to compare (§13.2).
+    let policy = load(ctx.tx, space)?.policy;
+    let org = facts::load(ctx.tx, invitee)?.map(|facts| facts.credential.statement.org);
+    let me = ctx.principal()?;
+    let by_rule = org.is_some_and(|org| crate::auto_admit::permits(&policy, me, org));
+    if !by_rule
+        && (policy.policy.min_label == ConfidentialityLabel::HostConfidential
+            || view(ctx, space)?.label == ConfidentialityLabel::HostConfidential)
+    {
+        return Err(Outcome::CapabilityAbsent.into());
+    }
     invite_with_intent(ctx, space, invitee, Some(intent), false)
 }
 /// The right under which this device readmits a restored device of `returning` (§4.6 step 4).

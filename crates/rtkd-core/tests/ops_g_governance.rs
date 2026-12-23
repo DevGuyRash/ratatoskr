@@ -928,7 +928,7 @@ async fn consent_controller_mutations_require_signed_controller_authority() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rejected_join_offer_notifies_the_requester() {
-    let f = Fixture::new().await;
+    let f = Fixture::community().await;
     f.publish_card().await;
     let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
     let c = api::Api::start(f.dirs[2].path(), f.members[2].clone()).await;
@@ -1064,7 +1064,7 @@ async fn a_rejected_join_offer_notifies_the_requester() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn join_and_decline_are_sealed_guarded_and_resume_after_restart() {
-    let f = Fixture::new().await;
+    let f = Fixture::community().await;
     f.publish_card().await;
     let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
     let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;

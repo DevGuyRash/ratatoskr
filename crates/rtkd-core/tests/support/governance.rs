@@ -141,6 +141,15 @@ impl Fixture {
     pub async fn with_members(count: usize) -> Self {
         Self::with_broker_clock(count, Arc::new(SystemClock)).await
     }
+    /// [`Fixture::new`] with a community space, whose holders of `admit` answer join requests.
+    pub async fn community() -> Self {
+        Self::build(
+            3,
+            Arc::new(SystemClock),
+            rtk_policy::SpaceTemplate::Community,
+        )
+        .await
+    }
     /// The fixture with `count` member daemons, those at `humans` enrolled as human principals.
     /// Every other member is an agent.
     pub async fn with_humans(count: usize, humans: &[usize]) -> Self {
@@ -148,6 +157,13 @@ impl Fixture {
     }
     /// The fixture with `count` member daemons whose broker reads `clock`.
     pub async fn with_broker_clock(count: usize, clock: Arc<dyn Clock>) -> Self {
+        Self::build(count, clock, rtk_policy::SpaceTemplate::Team).await
+    }
+    async fn build(
+        count: usize,
+        clock: Arc<dyn Clock>,
+        template: rtk_policy::SpaceTemplate,
+    ) -> Self {
         Self::build(count, &[], clock, false).await
     }
     /// The fixture whose last member the others never met: no identity facts of it are held
@@ -447,9 +463,7 @@ impl Fixture {
         let space = members[0]
             .endpoint()
             .create_space(
-                members[0]
-                    .release_template(rtk_policy::SpaceTemplate::Team)
-                    .unwrap(),
+                members[0].release_template(template).unwrap(),
                 rtk_sdk::SpaceKind::Group,
             )
             .await
