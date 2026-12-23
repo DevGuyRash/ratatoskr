@@ -336,17 +336,22 @@ impl Endpoint {
             self.refresh_members(kt, space, newcomer).await?;
         }
         let large = self
-            .run(move |ctx| match introductions(ctx, space, newcomer) {
-                Ok(_) => Ok(None),
-                Err(error) if error.outcome() == TOO_LARGE => {
-                    let cards = members(ctx, space, newcomer)?;
-                    let digests = cards
-                        .iter()
-                        .map(|card| Ok((card.principal(), devices_digest(card)?)))
-                        .collect::<Result<BTreeMap<_, _>>>()?;
-                    Ok(Some((rtk_codec::to_vec(&cards)?, digests)))
+            .run(move |ctx| {
+                // A direct space goes live with the answer, and its two people know each other.
+                if crate::space::find(ctx.tx, space)?.is_none() {
+                    return Ok(None);
                 }
-                Err(error) => Err(error),
+                match introductions(ctx, space, newcomer) {
+                    Ok(_) => return Ok(None),
+                    Err(error) if error.outcome() == TOO_LARGE => {}
+                    Err(error) => return Err(error),
+                }
+                let cards = members(ctx, space, newcomer)?;
+                let digests = cards
+                    .iter()
+                    .map(|card| Ok((card.principal(), devices_digest(card)?)))
+                    .collect::<Result<BTreeMap<_, _>>>()?;
+                Ok(Some((rtk_codec::to_vec(&cards)?, digests)))
             })
             .await?;
         let Some((cards, members)) = large else {
@@ -371,7 +376,7 @@ impl Endpoint {
         self.run(move |ctx| {
             let key = stored_key(space, newcomer);
             if let Some(older) = ctx.tx.get::<Stored>(STORED, &key)? {
-                // Whoever was invited with it may be about to read it.
+                // The Welcome that names it may still be on its way.
                 let mut replaced = key.clone();
                 replaced.extend_from_slice(&older.place.hash);
                 ctx.tx.put(STORED, &replaced, &older)?;

@@ -350,10 +350,15 @@ impl Endpoint {
         let due = self
             .run(move |ctx| {
                 let parties = [newcomer, ctx.principal()?];
-                let members: std::collections::BTreeSet<_> = crate::space::roster(ctx, space)?
+                // A direct space that waits for its answer has no roster yet.
+                let roster = match crate::space::find(ctx.tx, space)? {
+                    Some(_) => crate::space::roster(ctx, space)?,
+                    None => Vec::new(),
+                };
+                let members: std::collections::BTreeSet<_> = roster
                     .into_iter()
                     .map(|member| member.principal)
-                    .chain([newcomer])
+                    .chain(parties)
                     .collect();
                 let mut due = Vec::new();
                 for member in members {
