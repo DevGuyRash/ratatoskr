@@ -328,9 +328,13 @@ pub(super) async fn dispatch(
             let accepted = client.burn(signed).await.map_err(domain)?;
             crate::api::completed(
                 operation,
-                rtk_api::dto::Committed {
+                rtk_api::dto::BurnResult {
                     generation: accepted.statement.generation,
                     seq: accepted.statement.seq,
+                    #[cfg(feature = "notify")]
+                    copies: super::bridge::enabled::copies(&endpoint, input.message).await,
+                    #[cfg(not(feature = "notify"))]
+                    copies: Vec::new(),
                 },
             )
         }

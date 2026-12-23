@@ -7,6 +7,7 @@
 use crate::dialogue::{Dialogue, find, only_bridge, read_all, send};
 use crate::error::mapped;
 use crate::identity::{Account, ConfirmedOperation, EnrolledDevice, Operation, confirm};
+use crate::outbound::{CopyFiles, CopyState};
 use crate::registration::{ATTACHMENT, Attachment, attachment_of};
 use crate::store::{BridgeStore, key};
 use crate::{Error, Result};
@@ -186,6 +187,33 @@ fn in_doubt(
     unread
         .iter()
         .any(|seq| *seq > asked.message.seq && taken.is_none_or(|taken| *seq < taken))
+}
+
+/// What `bridge` last said became of its copy of `message`, which burned: when it was posted, its
+/// state and its files.
+pub async fn burned_copy(
+    endpoint: &Endpoint,
+    bridge: PrincipalId,
+    registration: RegistrationId,
+    message: MessageRef,
+) -> Result<Option<(Timestamp, CopyState, CopyFiles)>> {
+    // It is said after the message, so nothing earlier is read.
+    let mut last = None;
+    for (record, dialogue) in read_all(endpoint, message.space, message.seq).await? {
+        if let Some(Dialogue::CopyBurned {
+            registration: of,
+            message: burned,
+            posted_at,
+            state,
+            files,
+        }) = dialogue
+            && (of, burned) == (registration, message)
+            && only_bridge(record.sender, bridge).is_ok()
+        {
+            last = Some((posted_at, state, files));
+        }
+    }
+    Ok(last)
 }
 
 /// The device that confirmed `proposal` first in the space's own order, which every member reads

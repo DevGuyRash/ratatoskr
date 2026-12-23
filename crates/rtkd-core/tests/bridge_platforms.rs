@@ -26,8 +26,8 @@ use member_daemon::Daemon;
 use platform_custody::{Custody, Use};
 use rtk_api::{
     dto::{
-        BridgeAttachRequest, BridgeLinkRequest, BridgeView, Committed, ConfirmRequest, Rce,
-        RegistrationRequest, Reply,
+        BridgeAttachRequest, BridgeLinkRequest, BridgeView, BurnCopyState, Committed,
+        ConfirmRequest, Rce, RegistrationRequest, Reply,
     },
     ops,
 };
@@ -613,6 +613,34 @@ impl Running {
         self.base.a.burn(request).await.unwrap();
     }
 
+    /// Alice burns `message` through her daemon, and reads what is known of the bridge's copy.
+    async fn burns(&self, message: MessageRef) -> rtk_api::dto::BurnCopyView {
+        self.base
+            .grant(&self.base.alice, |rights| {
+                rights.insert(rtk_policy::Right::new("burn").unwrap());
+            })
+            .await;
+        self.copy_of(message).await
+    }
+    async fn copy_of(&self, message: MessageRef) -> rtk_api::dto::BurnCopyView {
+        let burned = completed(
+            self.alice
+                .call::<ops::Burn>(&rtk_api::dto::BurnRequest { message })
+                .await
+                .reply,
+        );
+        assert_eq!(burned.copies.len(), 1, "one bridge mirrors the space");
+        burned.copies.into_iter().next().unwrap()
+    }
+    /// Repeating the burn says what became of the copy.
+    async fn copy_becomes(&self, message: MessageRef, state: BurnCopyState) -> String {
+        awaited("the bridge's word on its copy", || async {
+            self.copy_of(message).await.state == state
+        })
+        .await;
+        self.copy_of(message).await.statement
+    }
+
     /// Bob asks to link `user` on the platform to himself. The bridge says the code to that
     /// account alone, and his enrolled device confirms it (PRD §17.6, §20.1).
     async fn links_bob(&self, workspace: &str, user: &str, private: &str) {
@@ -1115,6 +1143,26 @@ async fn github() {
         "{linked:?}"
     );
 
+    // A picture goes into the repository, and an answer lost on the way does not leave a second one.
+    let pictured = r
+        .bob_sends("the graph", &[("graph.png", "image/png", b"a picture")])
+        .await;
+    r.shows("the graph").await;
+    assert_eq!(r.fake.repository_files().len(), 1);
+    // The person who burns it is told at once what a burn does to files there, and afterwards what
+    // it did: the file is gone from the repository as it is now, and not from its history.
+    let history = "the file stays in the repository's history";
+    let first = r.burns(pictured).await;
+    assert_eq!(first.state, BurnCopyState::Unknown);
+    assert!(first.statement.contains(history), "{}", first.statement);
+    awaited("the picture to leave the repository", || async {
+        r.fake.repository_files().is_empty()
+    })
+    .await;
+    let told = r.copy_becomes(pictured, BurnCopyState::Requested).await;
+    assert!(told.contains("copied to GitHub at"), "{told}");
+    assert!(told.contains(history), "{told}");
+
     // A burn asks GitHub to delete the comment; one already gone does not hold up the thread.
     r.burn(message).await;
     awaited("the comment to be deleted", || async {
@@ -1542,6 +1590,15 @@ async fn teams() {
         r.fake.posts()[0].deleted
     })
     .await;
+    // Teams has no request that removes a file, and whoever burns one is told so.
+    let filed = r
+        .bob_sends("the minutes", &[("m.txt", "text/plain", b"minutes")])
+        .await;
+    r.shows("the minutes").await;
+    let first = r.burns(filed).await;
+    assert!(first.statement.contains("does not remove files"));
+    let told = r.copy_becomes(filed, BurnCopyState::Requested).await;
+    assert!(told.contains("so they stay there"), "{told}");
     r.detach().await;
     r.close().await;
 }

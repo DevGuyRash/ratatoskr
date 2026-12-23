@@ -410,12 +410,20 @@
     "operation": "burn",
     "reply": {
       "result": {
+        "copies": [
+          {
+            "platform": "slack",
+            "registration": "registration:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "state": "requested",
+            "statement": "copied to Slack at 14:02; deletion requested, not guaranteed."
+          }
+        ],
         "generation": 3,
         "seq": 7
       },
       "status": "completed"
     },
-    "schema": "cli.json.burn/2"
+    "schema": "cli.json.burn/3"
   },
   "call.end": {
     "operation": "call.end",

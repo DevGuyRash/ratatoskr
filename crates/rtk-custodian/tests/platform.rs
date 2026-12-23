@@ -3066,3 +3066,166 @@ async fn a_discord_command_is_answered_at_once_and_says_nothing_has_run() {
     .await
     .expect("the session finishes");
 }
+
+/// A Slack or GitHub post with a file is several things there, and each is taken back by a request of
+/// its own. While one of them remains the deletion is not done, and what is already gone does not
+/// stop the rest (PRD §17.6 "Burn").
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deletion_takes_back_the_files_of_a_post_or_is_unfinished() {
+    for platform in ["slack", "github"] {
+        let env = Env::new();
+        let ca = rtk_testkit::TestCa::new();
+        let origin = Arc::new(Mutex::new(String::new()));
+        // What stands on the platform, and whether it stumbles over the next file.
+        let standing = Arc::new(Mutex::new(std::collections::BTreeSet::<String>::new()));
+        let stumbles = Arc::new(Mutex::new(true));
+        let fake = Fake::start(&ca, {
+            let (origin, standing, stumbles) = (origin.clone(), standing.clone(), stumbles.clone());
+            move |seen| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(&seen.body).unwrap_or_default();
+                let mut standing = standing.lock().unwrap();
+                let mut slack_gone = |name: &str, error: &str| {
+                    if standing.remove(name) {
+                        Reply::Json(200, json!({"ok": true}))
+                    } else {
+                        Reply::Json(200, json!({"ok": false, "error": error}))
+                    }
+                };
+                match (seen.method.as_str(), seen.path.as_str()) {
+                    (_, "/upload") => Reply::Raw(200, vec![], b"ok".to_vec()),
+                    (_, "/api/files.getUploadURLExternal") => Reply::Json(
+                        200,
+                        json!({"ok": true, "file_id": "F1", "upload_url": format!("{}/upload", origin.lock().unwrap())}),
+                    ),
+                    (_, "/api/files.completeUploadExternal") => {
+                        standing.insert("F1".into());
+                        Reply::Json(200, json!({"ok": true}))
+                    }
+                    (_, "/api/chat.postMessage") => {
+                        standing.insert("1.2".into());
+                        Reply::Json(200, json!({"ok": true, "ts": "1.2"}))
+                    }
+                    (_, "/api/chat.delete") => {
+                        slack_gone(body["ts"].as_str().unwrap(), "message_not_found")
+                    }
+                    (_, "/api/files.delete") => {
+                        if std::mem::take(&mut *stumbles.lock().unwrap()) {
+                            return Reply::Json(200, json!({"ok": false, "error": "internal_error"}));
+                        }
+                        slack_gone(body["file"].as_str().unwrap(), "file_deleted")
+                    }
+                    ("PUT", path) if path.contains("/contents/.ratatoskr/attachments/") => {
+                        standing.insert(path.into());
+                        Reply::Json(
+                            201,
+                            json!({"content": {"html_url": "https://github.example/file", "sha": "b10b"}}),
+                        )
+                    }
+                    ("POST", "/repos/owner/repo/issues/channel/comments") => {
+                        standing.insert("/repos/owner/repo/issues/comments/17".into());
+                        Reply::Json(201, json!({"id": 17}))
+                    }
+                    ("DELETE", path) => {
+                        if path.contains("/contents/") {
+                            assert_eq!(body["sha"], "b10b");
+                            if std::mem::take(&mut *stumbles.lock().unwrap()) {
+                                return Reply::Json(503, json!({}));
+                            }
+                        }
+                        let there = standing.remove(path);
+                        Reply::Json(if there { 200 } else { 404 }, json!({}))
+                    }
+                    other => panic!("unexpected provider route {other:?}"),
+                }
+            }
+        })
+        .await;
+        *origin.lock().unwrap() = fake.origin.clone();
+        let mut config = env.config();
+        config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+        config.reviewed_adapters.insert(reviewed("bridge-platform"));
+        let custodian = Custodian::open(config).await.unwrap();
+        let profile = Profile {
+            platform: platform.into(),
+            account: if platform == "github" {
+                "owner/repo"
+            } else {
+                "sender"
+            }
+            .into(),
+            gateway: fake.origin.clone(),
+            gateway_pin: fake.pin,
+        };
+        let value = data_encoding::HEXLOWER.encode(&random32());
+        let post = Request::Post {
+            target: "channel".into(),
+            text: "look".into(),
+            files: vec![File {
+                name: "note 1.txt".into(),
+                media_type: "text/plain".into(),
+                bytes: b"file".to_vec(),
+            }],
+        };
+        let (creator, cell, policy) = install(
+            &custodian,
+            &env,
+            &profile,
+            fake.destination(),
+            &post,
+            value.as_bytes(),
+        )
+        .await;
+        let ask = async |request: &Request| {
+            custodian
+                .use_secret(call(
+                    &creator,
+                    &cell,
+                    &policy,
+                    &profile,
+                    request,
+                    effect(),
+                    &env,
+                ))
+                .await
+        };
+        let (status, reply) = output(&ask(&post).await, value.as_bytes());
+        assert!((200..300).contains(&status));
+        let reply: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+        let parts: Vec<String> = serde_json::from_value(reply["bridge_parts"].clone()).unwrap();
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        assert_eq!(standing.lock().unwrap().len(), 2);
+        let delete = Request::Delete {
+            target: "channel".into(),
+            post: parts.join(" "),
+        };
+        // The text goes, the file does not yet: that is no success.
+        let answer = ask(&delete).await;
+        let done = match &answer.result {
+            UseResult::Refused(_) => false,
+            _ => (200..300).contains(&output(&answer, value.as_bytes()).0),
+        };
+        assert!(!done, "{platform}: {:?}", answer.result);
+        assert_eq!(standing.lock().unwrap().len(), 1, "{platform}");
+        for _ in 0..2 {
+            // The rest goes, and asking once more finds everything gone.
+            assert_eq!(output(&ask(&delete).await, value.as_bytes()).0, 200);
+            assert!(standing.lock().unwrap().is_empty(), "{platform}");
+        }
+        // Nothing but the bridge's own files can be named.
+        if platform == "github" {
+            let before = fake.seen().len();
+            let outside = Request::Delete {
+                target: "channel".into(),
+                post: "17 .ratatoskr/attachments/../../README.md@b10b".into(),
+            };
+            let answer = ask(&outside).await;
+            assert!(matches!(answer.result, UseResult::Refused(_)));
+            assert_eq!(
+                fake.seen().len(),
+                before + 1,
+                "only the comment was asked for"
+            );
+        }
+    }
+}

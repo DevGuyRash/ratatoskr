@@ -231,6 +231,15 @@ async fn burning_a_mirrored_message_requests_deletion_with_the_platforms_own_pos
     let body: serde_json::Value = serde_json::from_slice(&delete.body).unwrap();
     assert_eq!(body["ts"], "post-1", "the platform's own post id");
     drop(seen);
+    // The one who burned it reads the same from the space.
+    use rtk_bridges::outbound::{CopyFiles, CopyState};
+    let told = world::until(&s.alice.endpoint, || async {
+        rtk_bridges::principal::burned_copy(&s.alice.endpoint, s.member.principal, s.id, message)
+            .await
+            .unwrap()
+    })
+    .await;
+    assert_eq!((told.1, told.2), (CopyState::Requested, CopyFiles::None));
     // The deletion is requested once.
     s.bridge.mirror_pass(&registration).await.unwrap();
     assert_eq!(

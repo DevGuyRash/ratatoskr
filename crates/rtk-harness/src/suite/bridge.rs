@@ -204,6 +204,7 @@ pub(super) async fn run(
             Platform::Slack,
             "team".into(),
             "post1".into(),
+            0,
             id,
             message(),
             now,
@@ -212,7 +213,7 @@ pub(super) async fn run(
     let deletion = Delivery::burn_delete(&mirror, message(), now).await?;
     results.entry("H-EFF-6").or_default().push(check("burn requests deletion of the original mirror post and labels delivery advisory",
         matches!(decode(&deletion)?, Request::Delete{target,post} if target=="channel" && post=="post1")
-        && Delivery::deletion_notice(Platform::Slack,now).contains("deletion requested, not guaranteed")));
+        && Delivery::deletion_notice(Platform::Slack,now,rtk_bridges::outbound::CopyState::Requested,rtk_bridges::outbound::CopyFiles::None).contains("deletion requested, not guaranteed")));
     let verifier = Verifier::Slack {
         signing_secret: SecretHandleId::from_bytes([8; 16]),
     };
@@ -323,6 +324,7 @@ pub(super) async fn run(
             Platform::Slack,
             "team".into(),
             "late-post".into(),
+            0,
             id,
             target,
             later,

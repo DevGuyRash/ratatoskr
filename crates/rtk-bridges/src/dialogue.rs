@@ -97,6 +97,15 @@ pub enum Dialogue {
         registration: RegistrationId,
         proposal: ProposalId,
     },
+    /// Bridge to everyone: what became of its copy of a burned message. The last one about a message
+    /// counts.
+    CopyBurned {
+        registration: RegistrationId,
+        message: MessageRef,
+        posted_at: rtk_types::Timestamp,
+        state: crate::outbound::CopyState,
+        files: crate::outbound::CopyFiles,
+    },
 }
 
 /// Seal `dialogue` into `space`.
@@ -207,7 +216,8 @@ impl Dialogue {
             | Self::PairOffer { registration, .. }
             | Self::PairWelcome { registration, .. }
             | Self::PairDeclined { registration, .. }
-            | Self::OperationTaken { registration, .. } => *registration,
+            | Self::OperationTaken { registration, .. }
+            | Self::CopyBurned { registration, .. } => *registration,
         }
     }
     /// The operation this proposes to `principal`, if it does, as theirs to confirm.

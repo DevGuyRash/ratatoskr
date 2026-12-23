@@ -756,6 +756,64 @@ pub(crate) mod enabled {
         }
     }
 
+    /// What is known of the copies that bridges made of `message`, which burned. The burn stands
+    /// whatever is known, so a fault here only leaves it out.
+    pub(crate) async fn copies(
+        runtime: &EndpointRuntime,
+        message: rtk_types::MessageRef,
+    ) -> Vec<rtk_api::dto::BurnCopyView> {
+        use rtk_api::dto::{BurnCopyState, BurnCopyView};
+        use rtk_bridges::outbound::{CopyState, Delivery};
+        let views = visible(runtime, Some(message.space))
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(target: "rtk_service", %error, "the bridges of a burned message are not known");
+                Vec::new()
+            });
+        let mut copies = Vec::new();
+        for view in views {
+            let platform = super::super::notify::enabled::platform(view.platform);
+            let said = principal::burned_copy(
+                runtime.endpoint(),
+                view.principal,
+                view.registration,
+                message,
+            )
+            .await
+            .ok()
+            .flatten();
+            let (state, statement) = match said {
+                Some((at, state, files)) => (
+                    match state {
+                        CopyState::Requested => BurnCopyState::Requested,
+                        CopyState::Trying => BurnCopyState::Unfinished,
+                        CopyState::Refused => BurnCopyState::Refused,
+                        CopyState::Kept => BurnCopyState::Kept,
+                    },
+                    Delivery::deletion_notice(platform, at, state, files),
+                ),
+                None => {
+                    let mut statement = format!(
+                        "if it was copied to {}, the bridge asks for its deletion there. Repeat the burn to read what became of it.",
+                        platform.display_name()
+                    );
+                    if let Some(files) = rtk_policy::files_after_burn(platform.name()) {
+                        statement.push(' ');
+                        statement.push_str(files);
+                    }
+                    (BurnCopyState::Unknown, statement)
+                }
+            };
+            copies.push(BurnCopyView {
+                registration: view.registration,
+                platform: view.platform,
+                state,
+                statement,
+            });
+        }
+        copies
+    }
+
     /// A decision a bridge asks of this principal: the link of an account, or an operation.
     pub(crate) async fn proposal(
         context: &DispatchContext,
