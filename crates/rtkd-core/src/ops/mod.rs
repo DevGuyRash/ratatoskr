@@ -368,7 +368,7 @@ pub async fn dispatch_with_caller(
     }
     let joins = context.clone();
     let result = match operation {
-        ExtAuthorize | ExtInstall | ExtGrant | ExtInvoke | ExtSwap => {
+        ExtAuthorize | ExtInstall | ExtGrant | ExtInvoke | ExtSwap | ExtRemove => {
             extension::dispatch(operation, request, context).await
         }
         SpaceInventory | SpaceLabelsSet | EgressPrepareJoin | EgressPublish | EgressRefresh

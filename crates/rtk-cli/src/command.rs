@@ -698,7 +698,7 @@ simple_group!(ProgressCommand { Send => ProgressSend });
 simple_group!(ReactionCommand { Send => ReactionSend });
 simple_group!(OutboxCommand { Redrive => OutboxRedrive });
 simple_group!(DefectCommand { Report => DefectReport });
-simple_group!(ExtOperation { Authorize => ExtAuthorize, Install => ExtInstall, Grant => ExtGrant, Invoke => ExtInvoke, Swap => ExtSwap });
+simple_group!(ExtOperation { Authorize => ExtAuthorize, Install => ExtInstall, Grant => ExtGrant, Invoke => ExtInvoke, Swap => ExtSwap, Remove => ExtRemove });
 
 #[derive(Subcommand, Debug)]
 pub enum OperatorCommand {

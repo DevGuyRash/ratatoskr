@@ -1086,41 +1086,7 @@ impl Extensions {
         .await?;
         // Validated and declared. From here no new request may start under the generation being
         // replaced (§16.5 step 2); the guard lets them start again however this ends.
-        instance
-            .running
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .quiescing = true;
-        let _resume = Resume(&instance);
-        let quiesce = self
-            .catalog
-            .provision()
-            .budgets
-            .invocation
-            .wall_clock
-            .min(rtk_types::DurationMs::from_secs(10));
-        // Let the requests that are running finish: they may be waiting on this process for an
-        // effect, which the child cannot be told of while it is busy swapping.
-        let drain_until =
-            tokio::time::Instant::now() + std::time::Duration::from_millis(quiesce.as_millis());
-        while !instance
-            .running
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .requests
-            .is_empty()
-            && tokio::time::Instant::now() < drain_until
-        {
-            tokio::time::sleep(POLL).await;
-        }
-        // Then cancel the asynchronous host calls of what is still running (§16.5 step 2). An
-        // effect already journaled stays in the journal as it stood and is reported below.
-        instance
-            .running
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .cancel
-            .cancel();
+        let _resume = self.quiesce(&instance).await;
         let mut report = match instance
             .exchange(Command::Swap {
                 package: candidate.package.clone(),
@@ -1243,6 +1209,72 @@ impl Extensions {
                 .map(|effect| effect.attempt)
                 .collect(),
         })
+    }
+
+    /// Start no new request, let the running ones finish, then cancel what is left. An effect
+    /// already journaled stays in the journal as it stood. Requests start again when the guard
+    /// goes.
+    async fn quiesce<'a>(&self, instance: &'a Instance) -> Resume<'a> {
+        let running = || instance.running.lock().unwrap_or_else(|e| e.into_inner());
+        running().quiescing = true;
+        let resume = Resume(instance);
+        let allowed = self
+            .catalog
+            .provision()
+            .budgets
+            .invocation
+            .wall_clock
+            .min(rtk_types::DurationMs::from_secs(10));
+        // Let the requests that are running finish: they may be waiting on this process for an
+        // effect, which the child cannot be told of while it is busy.
+        let until =
+            tokio::time::Instant::now() + std::time::Duration::from_millis(allowed.as_millis());
+        while !running().requests.is_empty() && tokio::time::Instant::now() < until {
+            tokio::time::sleep(POLL).await;
+        }
+        running().cancel.cancel();
+        resume
+    }
+
+    /// Remove the extension of `namespace` from `space`: stop its process, take back what it
+    /// declared and forget the module and the state it kept there, so that a later installation
+    /// starts from the operator's catalog. The operator's module stays in the catalog, and an
+    /// effect it began stays in the journal and the reconciliation inbox. An extension that this
+    /// daemon has not started again since a restart is removed the same way.
+    pub async fn remove(
+        &self,
+        endpoint: &Endpoint,
+        client: &BrokerClient,
+        principal: PrincipalId,
+        space: SpaceId,
+        namespace: &str,
+    ) -> Result<RegistrationId> {
+        require_install_right(endpoint, space, principal).await?;
+        let id = Self::instance_id(endpoint.device(), space, namespace)?;
+        let key = (space, namespace.to_owned());
+        let instance = self.instances.lock().await.get(&key).cloned();
+        let held = Self::state(endpoint, space, id).await?;
+        if instance.is_none() && held.module_hash.is_none() && held.declared.is_empty() {
+            return Err(Error::refused(Outcome::NotFound, "extension installation"));
+        }
+        let _stopped = match &instance {
+            Some(instance) => {
+                let lifecycle = instance.lifecycle.lock().await;
+                let resume = self.quiesce(instance).await;
+                instance.role.clone().stop().await?;
+                *instance.live.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                Some((lifecycle, resume))
+            }
+            None => None,
+        };
+        // Its process is gone, so nothing receives anything any more: only now is that said.
+        self.settle(endpoint, client, space, id, &[]).await?;
+        self.update(endpoint, space, id, |state| {
+            state.module_hash = None;
+            state.checkpoint = None;
+        })
+        .await?;
+        Ok(id)
     }
 
     /// What the guest has committed, once no invocation is running.

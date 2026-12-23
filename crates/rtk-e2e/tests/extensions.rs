@@ -2222,6 +2222,43 @@ async fn an_effect_whose_process_was_killed_before_its_record_waits_in_the_recon
     assert!(inbox(&n.e.daemon).await.effects.is_empty());
 }
 
+/// PRD §16.4, §3.5: removing an extension ends its process and takes back what it declared, so
+/// that the space no longer counts it among those who receive its content.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_extension_is_stopped_and_no_longer_declared() {
+    let n = networked(Budgets::default()).await;
+    let declares = async || {
+        let declared = n.e.declared().await;
+        declared
+            .destinations
+            .iter()
+            .any(|destination| destination.name == n.origin)
+    };
+    assert!(declares().await);
+    let (request, grants) = n.call(10).await;
+    let args = serde_json::json!({"space": n.e.space, "namespace": "test.net"}).to_string();
+    let (status, removed) = n.e.daemon.cli(&["ext", "remove", "--args", &args], None).await;
+    assert!(status.success(), "{removed}");
+    assert_eq!(
+        removed["reply"]["result"]["instance"],
+        serde_json::json!(n.installation.instance)
+    );
+    assert!(!declares().await, "what it declared is taken back");
+    assert!(matches!(
+        n.e.invoke(request, grants).await,
+        Reply::Reported { .. }
+    ));
+    assert!(n.sink.deliveries().is_empty(), "nothing of it runs");
+    let (status, again) = n.e.daemon.cli(&["ext", "remove", "--args", &args], None).await;
+    assert!(!status.success());
+    assert_eq!(again["reply"]["outcome"], "not-found", "{again}");
+
+    // The operator's module is still there to install, under a new generation.
+    let installed = n.e.install_namespace("test.net").await;
+    assert!(installed.generation > n.installation.generation);
+    assert!(declares().await);
+}
+
 /// PRD §11.8: the error-watcher template "fingerprints errors and dispatches defect reports" and
 /// "escalates through the owner's role when the same fingerprint keeps recurring". An operator
 /// provisions it with the shipped CLI, and the space's owner receives the reports.

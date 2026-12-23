@@ -46,6 +46,22 @@ pub struct ExtensionInstallRequest {
     pub namespace: String,
 }
 
+/// Stop the extension of `namespace` in `space` and take back what it declared. The operator's
+/// module stays in the catalog of this machine.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExtensionRemoveRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    pub namespace: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ExtensionRemoval {
+    #[schemars(with = "Via<RegistrationId>")]
+    pub instance: RegistrationId,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ExtensionInstallation {
     #[schemars(with = "Via<RegistrationId>")]
