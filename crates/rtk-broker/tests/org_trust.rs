@@ -5,8 +5,9 @@ mod common;
 
 use common::*;
 use rtk_broker::wire::{
-    AuthorityAck, IdentityLog, IdentityLogRead, IdentityReceipt, IdentitySubmit, KtPublication,
-    KtPublish, KtPublished, OrgRootRead, OrgRootSubmit, OrgRoots, kt_entry_digest,
+    AuthorityAck, IdentityLog, IdentityLogRead, IdentityReceipt, IdentitySubmit, KtCurrent,
+    KtPublication, KtPublish, KtPublished, KtRead, OrgRootRead, OrgRootSubmit, OrgRoots,
+    RelayedSend, kt_entry_digest,
 };
 use rtk_crypto::{KeyClass, OsRng, SigningKey};
 use rtk_identity::{
@@ -15,7 +16,9 @@ use rtk_identity::{
     SignedOrgRootRotation,
 };
 use rtk_proto::{Admitter, DeviceCertificate, PrincipalKind, Signed};
-use rtk_types::{ClientClass, DeviceId, DurationMs, KeyCustody, Outcome, PrincipalId, Timestamp};
+use rtk_types::{
+    ClientClass, DeviceId, DurationMs, KeyCustody, Outcome, PrincipalId, SpaceId, Timestamp,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -25,6 +28,7 @@ on_both! {
     an_invented_past_of_a_root_stays_small => invented_past;
     a_recovered_device_is_listed_only_once_it_is_announced => announced_first;
     an_authority_publishes_a_recovered_device_only_once_it_is_announced => published_after;
+    a_device_heard_of_through_somebody_else_is_listed => relayed_first;
     a_busy_authority_ends_no_session => busy_authority;
 }
 
@@ -504,6 +508,35 @@ async fn published_after(env: Env) {
         open_or_refusal(&client.call(&publish(&after, previous, position)).await).unwrap();
     drop(client);
     broker.stop().await;
+}
+
+/// A member that was offline gives its message to somebody else (§5.1), and this broker never saw the
+/// device before. Its authority is asked then as well, and lists it.
+async fn relayed_first(env: Env) {
+    let (address, stop, beside) = with_authority(&env).await;
+    let mut client = Client::connect(address, &env.ca, &env.org.identity()).await;
+    let person = principal();
+    let (device, record) = recovered(&env, person);
+    let space = SpaceId::from_bytes(random16());
+    let written = message(&device, space, 1, &Spec::text(), b"written on the train");
+    let relayed = RelayedSend {
+        message: Signed::sign(written, &device.key).unwrap(),
+        certificate: device.certificate.clone(),
+        credential: device.credential.clone(),
+    };
+    // The authority knows nothing of it.
+    let outcome = refused(&client.call(&relayed).await);
+    assert_eq!(outcome, Outcome::NotAdmitted);
+    let entry = kt_entry_of(person, &device.credential, &[&device.certificate]);
+    *beside.lists.lock().unwrap() = Some((entry.clone(), vec![record]));
+    // It counts as its sender's now. The space it names is nobody's.
+    let outcome = refused(&client.call(&relayed).await);
+    assert_ne!(outcome, Outcome::NotAdmitted);
+    let read = KtRead { principal: person };
+    let listed: KtCurrent = open_or_refusal(&client.call(&read).await).unwrap();
+    assert_eq!(listed.entry, Some(entry));
+    drop(client);
+    stop.await;
 }
 
 /// The authority answers one question at a time, and anybody can make the broker ask. That it is
