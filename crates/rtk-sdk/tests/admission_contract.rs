@@ -575,14 +575,14 @@ async fn an_administrator_is_not_blamed_for_the_times_the_host_signs() {
         for client in &clients {
             client.connected(WAIT).await.unwrap();
         }
-        let [a, b, c, _] = &clients;
+        let [a, b, c, d] = clients;
         let space = alice
             .endpoint
             .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
             .await
             .unwrap();
         for member in [&bob, &carol, &dave] {
-            join(&pki, &alice, a, member, space).await;
+            join(&pki, &alice, &a, member, space).await;
         }
         let at_most = |member: &Member| {
             let endpoint = member.endpoint.clone();
@@ -640,7 +640,7 @@ async fn an_administrator_is_not_blamed_for_the_times_the_host_signs() {
             .contradiction
             .expect("Carol can't accept the commit");
         assert_eq!(fork.response, None, "{}: {late_commit}", fork.kind);
-        for client in clients {
+        for client in [a, b, d] {
             client.close().await;
         }
     }
