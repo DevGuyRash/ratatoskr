@@ -261,7 +261,8 @@ impl Endpoint {
                 principal,
                 device: *device,
             };
-            let requested_at = removal.statement.removed_at;
+            // The broker takes a request of now, and the removal may be dated later than that.
+            let requested_at = removal.statement.removed_at.min(self.now());
             let ack: rtk_broker::wire::AuthorityAck = client
                 .request(
                     &rtk_broker::wire::RevokeSubmit {

@@ -75,7 +75,7 @@ impl Endpoint {
                         crate::RecoveryBinding {
                             principal,
                             key,
-                            bound_at: ctx.now,
+                            bound_at: facts.next_change_at(ctx.now),
                         },
                         ctx.inner.keys().signing(),
                     )?);

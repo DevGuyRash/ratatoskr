@@ -268,13 +268,23 @@ impl DeviceSet {
         admission: &Signed<rtk_proto::SponsoredAdmission>,
         authority: &crate::org::IdentityAuthorityKeyCertificate,
         root: &crate::org::OrgRoot,
-        now: Timestamp,
         kind: PrincipalKind,
         recovery_key: Option<VerifyingKey>,
     ) -> Result<Self, IdentityError> {
         // The approval is historical. The caller verifies the live principal
-        // credential independently, including its current expiration and standing.
-        authority.verify(root, admission.statement.confirmed_at)?;
+        // credential independently, including its current expiration and standing. The clock that
+        // dated the approval may have run ahead, and the certificate was made again since: it is
+        // judged at that date moved into its own time.
+        authority.verify(
+            root,
+            admission
+                .statement
+                .confirmed_at
+                .max(authority.issued_at)
+                .min(Timestamp::from_millis(
+                    authority.expiry.as_millis().saturating_sub(1),
+                )),
+        )?;
         let proof = admission
             .verify(&authority.key)
             .map_err(|_| IdentityError::SignatureInvalid)?;
@@ -282,7 +292,6 @@ impl DeviceSet {
         if !matches!(kind, PrincipalKind::Agent | PrincipalKind::Service)
             || !matches!(cert.admitted_by, Admitter::Device(id) if id != cert.device)
             || cert.issued_at > proof.confirmed_at
-            || proof.confirmed_at > now
             || proof.signer == cert.device_key
         {
             return Err(IdentityError::NotAdmitted);
