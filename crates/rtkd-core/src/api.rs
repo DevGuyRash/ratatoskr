@@ -231,6 +231,8 @@ impl AgentDirectory {
             if state.agents.len() >= 64 {
                 return Err(Error::malformed("agent identity directory"));
             }
+            rtk_env::failpoint!("agents.open")
+                .map_err(|_| Error::refused(Outcome::Failed, "agent identity directory"))?;
             let endpoint = Arc::new(
                 crate::endpoint::EndpointRuntime::open_agent(&entry.path(), &installation).await?,
             );

@@ -358,6 +358,20 @@ fn rtk(user: u32, arguments: &[&str], input: &[u8]) -> Value {
         )
     })
 }
+/// `rtk --json` as the agent whose principal and credential `rtkd token` printed.
+fn as_agent(minted: &str, arguments: &[String]) -> Value {
+    let output = as_user(OPERATOR, program("rtk"))
+        .arg("--json")
+        .args(arguments)
+        .env("RTK_API_SOCKET", "/run/rtk-endpoint/rtkd.sock")
+        .env("RTK_SERVER_UID", uid("rtk-endpoint").to_string())
+        .env("RTK_API_TOKEN", minted.lines().nth(1).unwrap())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&output.stderr)))
+}
 fn result(reply: Value) -> Value {
     assert_eq!(reply["reply"]["status"], "completed", "{reply}");
     reply["reply"]["result"].clone()
@@ -1251,6 +1265,33 @@ async fn upgrades(world: &World, report: &mut Report) {
     other_trust.extend(stranger.trust());
     refused(&install(&other_trust), "policy-denied");
     use_once();
+    // A version that opens the service's own store and then fails on that of an agent it made has
+    // served nobody: the previous one comes back, with the stores it left.
+    let minted = must(as_user(OPERATOR, program("rtkd")).args(["token", "--service", "endpoint"]));
+    let before = fs::read("/opt/ratatoskr/rtkd").unwrap();
+    let only_new = Path::new("/etc/systemd/system/rtkd-run.service.d");
+    fs::create_dir_all(only_new).unwrap();
+    fs::write(
+        only_new.join("agents.conf"),
+        "[Service]\nExecStartPre=/usr/bin/sh -c 'if tail -c 12 /opt/ratatoskr/rtkd | grep -q \"next version\"; then echo RTK_FAILPOINTS=agents.open=error; fi > /run/rtk-endpoint/failing'\nEnvironmentFile=-/run/rtk-endpoint/failing\n",
+    )
+    .unwrap();
+    systemctl(&["daemon-reload"]);
+    let failed = install(&release.options(&next, true));
+    assert!(
+        failed["reply"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("the previous version is installed again"),
+        "{failed}"
+    );
+    assert_eq!(fs::read("/opt/ratatoskr/rtkd").unwrap(), before);
+    earns_sc2("endpoint");
+    use_once();
+    // The agent the service made is there too, with the credential it had.
+    result(as_agent(&minted, &["space".into(), "list".into()]));
+    fs::remove_dir_all(only_new).unwrap();
+    systemctl(&["daemon-reload"]);
     installed(&release.options(&next, true));
     assert_eq!(
         fs::read("/opt/ratatoskr/rtkd").unwrap(),
@@ -1344,23 +1385,10 @@ async fn upgrades(world: &World, report: &mut Report) {
     );
     // That agent is a principal of its own inside the service. It cannot give itself a device that
     // passes for a person's either.
-    let as_agent = |arguments: &[String]| -> Value {
-        let output = as_user(OPERATOR, program("rtk"))
-            .arg("--json")
-            .args(arguments)
-            .env("RTK_API_SOCKET", "/run/rtk-endpoint/rtkd.sock")
-            .env("RTK_SERVER_UID", uid("rtk-endpoint").to_string())
-            .env("RTK_API_TOKEN", minted.lines().nth(1).unwrap())
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
-        serde_json::from_slice(&output.stdout)
-            .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&output.stderr)))
-    };
-    let invitation = result(as_agent(&["enroll".into(), "--add-device".into()]));
+    let invitation = result(as_agent(&minted, &["enroll".into(), "--add-device".into()]));
     let device = machine("minted", OPERATOR, Service::Endpoint);
     let answer = device.join(&env.path("rtkd-next"), &invitation);
-    refused(&as_agent(&answer), "separation-required");
+    refused(&as_agent(&minted, &answer), "separation-required");
     report.step("the operator mints an agent its own credential, and another user cannot; the agent cannot admit a device of its own");
 }
 
