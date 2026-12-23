@@ -131,6 +131,13 @@ pub(crate) fn apply_published(
     ctx.tx.put(PUBLISHED, &key, &projection)
 }
 
+/// The highest version of `principal`'s consent that a space this endpoint knows sequenced.
+pub(crate) fn highest_published(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<u64> {
+    let projections = ctx.tx.scan::<ContactProjection>(PUBLISHED, &[])?;
+    let own = projections.iter().filter(|(_, p)| p.principal == principal);
+    Ok(own.map(|(_, p)| p.version).max().unwrap_or(0))
+}
+
 pub(crate) fn published(
     ctx: &Ctx<'_>,
     space: SpaceId,
@@ -176,10 +183,11 @@ pub(crate) fn world(
     sender: PrincipalId,
     thread: Option<ThreadId>,
 ) -> Result<rtk_policy::ConsentWorld> {
-    let sender_org = facts::load(ctx.tx, sender)?.map(|f| f.credential.statement.org);
+    let credential = facts::load(ctx.tx, sender)?.map(|f| f.credential.statement);
     Ok(rtk_policy::ConsentWorld {
         sender: Some(sender),
-        sender_org,
+        sender_org: credential.as_ref().map(|c| c.org),
+        sender_kind: credential.as_ref().map(|c| c.kind),
         space: Some(record.space),
         thread,
         shared_space: true,

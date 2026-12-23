@@ -26,6 +26,9 @@ pub(crate) struct Service {
     network: std::sync::OnceLock<rtk_net::Network>,
     workers: Workers,
     active: Mutex<BTreeSet<(SpaceId, DeviceId)>>,
+    pinging: Mutex<BTreeSet<(SpaceId, rtk_types::RegistrationId)>>,
+    /// The space of each host-terminated ingest registration: a provider's URL names no space.
+    ingesting: Mutex<std::collections::BTreeMap<rtk_types::RegistrationId, SpaceId>>,
     visits: tokio::sync::Semaphore,
 }
 
@@ -50,11 +53,53 @@ impl Service {
             network: network.map(Into::into).unwrap_or_default(),
             workers,
             active: Default::default(),
+            pinging: Default::default(),
+            ingesting: Default::default(),
             visits: tokio::sync::Semaphore::new(limits.pool_workers),
         })
     }
 
-    fn network(&self, clock: Arc<dyn rtk_env::Clock>) -> BrokerResult<&rtk_net::Network> {
+    pub(crate) fn workers(&self) -> &Workers {
+        &self.workers
+    }
+    /// Take the one worker slot of a ping registration; `false` when it is taken.
+    pub(crate) fn begin_ping(&self, space: SpaceId, id: rtk_types::RegistrationId) -> bool {
+        self.pinging
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((space, id))
+    }
+    pub(crate) fn end_ping(&self, space: SpaceId, id: rtk_types::RegistrationId) {
+        self.pinging
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(space, id));
+    }
+
+    pub(crate) fn open_ingest(&self, id: rtk_types::RegistrationId, space: SpaceId) {
+        self.ingesting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, space);
+    }
+    pub(crate) fn close_ingest(&self, id: rtk_types::RegistrationId) {
+        self.ingesting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
+    }
+    pub(crate) fn ingest_space(&self, id: rtk_types::RegistrationId) -> Option<SpaceId> {
+        self.ingesting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .copied()
+    }
+
+    pub(crate) fn network(
+        &self,
+        clock: Arc<dyn rtk_env::Clock>,
+    ) -> BrokerResult<&rtk_net::Network> {
         if let Some(net) = self.network.get() {
             return Ok(net);
         }
@@ -64,10 +109,10 @@ impl Service {
     }
 }
 
-fn mapped(e: rtk_webhooks::Error) -> BrokerError {
+pub(crate) fn mapped(e: rtk_webhooks::Error) -> BrokerError {
     BrokerError::from_outcome(&e)
 }
-fn denied() -> BrokerError {
+pub(crate) fn denied() -> BrokerError {
     BrokerError::refused(Outcome::PolicyDenied)
 }
 
@@ -114,12 +159,31 @@ pub(crate) enum Operation {
         declaration: Option<(rtk_types::RegistrationId, rtk_types::PrincipalId)>,
     },
     Cursor(Vec<MessageRef>),
+    /// A ping registration's state, indexed while it is live.
+    Ping {
+        id: rtk_types::RegistrationId,
+        registrant: rtk_types::PrincipalId,
+        prior: Option<Vec<u8>>,
+        updated: Vec<u8>,
+        live_until: Option<rtk_types::Timestamp>,
+        declare: bool,
+    },
+    /// A host-terminated ingest registration's state, with the one event it took in or let go.
+    Ingest {
+        id: rtk_types::RegistrationId,
+        registrant: rtk_types::PrincipalId,
+        prior: Option<Vec<u8>>,
+        updated: Option<Vec<u8>>,
+        live_until: Option<rtk_types::Timestamp>,
+        declare: bool,
+        event: Option<(rtk_proto::DedupKey, Option<Vec<u8>>)>,
+    },
 }
 
 type Index = std::collections::BTreeMap<DeviceId, rtk_types::Timestamp>;
 
 impl Operation {
-    async fn submit<P, J>(
+    pub(crate) async fn submit<P, J>(
         self,
         shared: &Arc<Shared<P, J>>,
         space: SpaceId,
@@ -154,6 +218,26 @@ impl Operation {
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
+        if let Self::Ping {
+            id,
+            registrant,
+            declare: true,
+            ..
+        }
+        | Self::Ingest {
+            id,
+            registrant,
+            declare: true,
+            ..
+        } = self
+        {
+            return Ok(Some(rtk_proto::AuthorityEvent::RegistrationDeclared {
+                space,
+                registration: *id,
+                registrant: *registrant,
+                kind: RegistrationKind::Webhook,
+            }));
+        }
         let Self::Save {
             prior,
             declaration: Some((registration, registrant)),
@@ -218,6 +302,64 @@ impl Operation {
                 tx.commit().await?;
                 Ok(rtk_types::Seq(0))
             }
+            Self::Ping {
+                id,
+                registrant,
+                prior,
+                updated,
+                live_until,
+                ..
+            } => {
+                use crate::ping_hook;
+                if tx.get(StateTable::Registers, ping_hook::key(id)).await? != prior {
+                    return Err(BrokerError::refused(Outcome::CasConflict));
+                }
+                list(
+                    &mut tx,
+                    ping_hook::index(),
+                    id,
+                    live_until.map(|until| (registrant, until)),
+                    now,
+                    limit,
+                )
+                .await?;
+                tx.put(StateTable::Registers, ping_hook::key(id), updated)
+                    .await?;
+                tx.commit().await?;
+                Ok(rtk_types::Seq(0))
+            }
+            Self::Ingest {
+                id,
+                registrant,
+                prior,
+                updated,
+                live_until,
+                event,
+                ..
+            } => {
+                use crate::ingest_hook;
+                let table = StateTable::Registers;
+                if tx.get(table, ingest_hook::key(id)).await? != prior {
+                    return Err(BrokerError::refused(Outcome::CasConflict));
+                }
+                list(
+                    &mut tx,
+                    ingest_hook::index(),
+                    id,
+                    live_until.map(|until| (registrant, until)),
+                    now,
+                    limit,
+                )
+                .await?;
+                for (key, value) in std::iter::once((ingest_hook::key(id), updated)).chain(event) {
+                    match value {
+                        Some(value) => tx.put(table, key, value).await?,
+                        None => tx.delete(table, key).await?,
+                    }
+                }
+                tx.commit().await?;
+                Ok(rtk_types::Seq(0))
+            }
             Self::Cursor(targets) => {
                 for target in targets {
                     let stored = tx
@@ -251,6 +393,40 @@ impl Operation {
             }
         }
     }
+}
+
+/// Keep the live registrations of one mechanism in a space, bounded per space and per registrant.
+async fn list<T: SequencedTxn>(
+    tx: &mut T,
+    index: rtk_proto::DedupKey,
+    id: rtk_types::RegistrationId,
+    live: Option<(rtk_types::PrincipalId, rtk_types::Timestamp)>,
+    now: rtk_types::Timestamp,
+    limit: usize,
+) -> BrokerResult<()> {
+    let mut listed: crate::ping_hook::Index = tx
+        .get(StateTable::Registers, index)
+        .await?
+        .as_deref()
+        .map(wire::decode)
+        .transpose()?
+        .unwrap_or_default();
+    listed.retain(|held, (_, expires)| *expires > now && *held != id);
+    if let Some((registrant, until)) = live {
+        if listed.len() >= limit
+            || listed
+                .values()
+                .filter(|(owner, _)| *owner == registrant)
+                .count()
+                >= crate::ping_hook::PER_REGISTRANT
+        {
+            return Err(BrokerError::refused(Outcome::Overloaded));
+        }
+        listed.insert(id, (registrant, until));
+    }
+    tx.put(StateTable::Registers, index, wire::encode(&listed)?)
+        .await?;
+    Ok(())
 }
 
 impl Binding {

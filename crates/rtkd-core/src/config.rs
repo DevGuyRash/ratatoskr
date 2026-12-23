@@ -7,7 +7,7 @@ use rtk_types::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::Read,
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -111,15 +111,137 @@ struct RawConfig {
     loopback: LoopbackConfig,
     /// The daemon's own agent.
     agent: Option<AgentConfig>,
-    /// Further local agents, by principal.
+    /// Further local agents, by principal or by the name `rtk up --agent` gave them.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    agents: BTreeMap<PrincipalId, AgentConfig>,
+    agents: BTreeMap<String, AgentConfig>,
     #[serde(skip_serializing_if = "ActivationLimits::is_default")]
     activation: ActivationLimits,
+    #[serde(skip_serializing_if = "ConsentConfig::is_default")]
+    consent: ConsentConfig,
     trust: TrustConfig,
     custodian: Option<RemoteCustodian>,
     #[serde(skip_serializing_if = "Option::is_none")]
     webauthn: Option<WebAuthnConfig>,
+    #[serde(skip_serializing_if = "WebhookConfig::is_empty")]
+    webhooks: WebhookConfig,
+}
+/// What this endpoint's own webhooks may reach and where their providers reach it (PRD §17.3).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WebhookConfig {
+    /// Internal sinks this operator allows, each an exact origin at exact addresses. No
+    /// registration can add one, and a match is named on the registration.
+    pub internal: Vec<InternalSink>,
+    /// CA certificates (DER files) sinks are verified against instead of the public roots.
+    pub ca: Vec<PathBuf>,
+    /// The I-1 listener: TLS ends in this process, on a name this member controls.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ingest: Option<IngestListener>,
+}
+impl WebhookConfig {
+    fn is_empty(&self) -> bool {
+        self.internal.is_empty() && self.ca.is_empty() && self.ingest.is_none()
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InternalSink {
+    pub origin: String,
+    pub addresses: Vec<std::net::IpAddr>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IngestListener {
+    /// The `https` origin providers call, which reaches `listener` without TLS ending on the way.
+    pub origin: String,
+    pub listener: crate::inbound_https::ListenerConfig,
+}
+/// What the operator lets others do to this installation's agents (§12.9, §25 F3). Only the
+/// operator loosens an agent's consent, so this section is read from the file alone: the
+/// `config.set` operation, which an agent can call, never changes it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ConsentConfig {
+    /// The kinds of principals of the agents' own org that may contact them without sharing a
+    /// space.
+    pub contact: BTreeSet<OrgRole>,
+    /// Orgs whose members may ask to add these agents to a space.
+    pub partner_orgs: BTreeSet<rtk_types::OrgId>,
+    /// Operations these agents execute on request. Nothing is executed until it is listed.
+    pub operations: BTreeSet<String>,
+    /// Destinations a space may name without pausing these agents' sends.
+    pub approved_destinations: BTreeSet<String>,
+    /// Principals whose contained secrets these agents accept.
+    pub contained_secrets_from: BTreeSet<rtk_types::PrincipalId>,
+}
+/// A principal's role in its org: the kind its credential certifies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OrgRole {
+    Human,
+    Agent,
+    Service,
+}
+impl Default for ConsentConfig {
+    fn default() -> Self {
+        Self {
+            contact: [OrgRole::Human, OrgRole::Agent].into(),
+            partner_orgs: BTreeSet::new(),
+            operations: BTreeSet::new(),
+            approved_destinations: BTreeSet::new(),
+            contained_secrets_from: BTreeSet::new(),
+        }
+    }
+}
+impl ConsentConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+    fn validate(&self) -> Result<()> {
+        let texts = || self.operations.iter().chain(&self.approved_destinations);
+        if self.partner_orgs.len() > 64
+            || self.contained_secrets_from.len() > 256
+            || texts().count() > 512
+            || texts().any(|text| {
+                text.is_empty() || text.len() > 253 || text.chars().any(char::is_control)
+            })
+        {
+            return Err(Error::malformed("consent configuration"));
+        }
+        Ok(())
+    }
+    /// These lists as the policy of an agent of `own_org`.
+    pub fn policy(&self, own_org: rtk_types::OrgId) -> rtk_policy::AgentConsentPolicy {
+        use rtk_proto::PrincipalKind;
+        let role = |role: &OrgRole| {
+            rtk_policy::org_role(match role {
+                OrgRole::Human => PrincipalKind::Human,
+                OrgRole::Agent => PrincipalKind::Agent,
+                OrgRole::Service => PrincipalKind::Service,
+            })
+            .to_owned()
+        };
+        let partners = self.partner_orgs.iter().flat_map(|org| {
+            [
+                PrincipalKind::Human,
+                PrincipalKind::Agent,
+                PrincipalKind::Service,
+            ]
+            .map(|kind| (*org, rtk_policy::org_role(kind).to_owned()))
+        });
+        rtk_policy::AgentConsentPolicy {
+            own_org: Some(own_org),
+            allowed_org_roles: self
+                .contact
+                .iter()
+                .map(|kind| (own_org, role(kind)))
+                .chain(partners)
+                .collect(),
+            contained_secret_principals: self.contained_secrets_from.clone(),
+            operation_allow_list: self.operations.clone(),
+            approved_destinations: self.approved_destinations.clone(),
+        }
+    }
 }
 /// The WebAuthn relying party this daemon verifies passkey assertions for (§4.2, §4.11): a
 /// human's at enrollment, as its org's identity authority, and a passkey's bound to a
@@ -211,28 +333,22 @@ fn operational_settings<'de, D: serde::Deserializer<'de>>(
 pub(crate) const CALL_STREAM_BPS: u64 = 80_000;
 
 /// Call-component network provisioning (PRD §6.14, B4). The bandwidth is the operator's
-/// measured usable downlink, never a participant's conformance claim; there is no default.
+/// measured usable downlink, never a participant's conformance claim. The address is the one this
+/// host's call sockets bind and its calls announce: only the operator knows which one the other
+/// members reach, and loopback serves calls on this host alone. Neither has a default.
 /// Components are found beside `rtkd` unless `component_directory` names another install.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CallConfig {
-    pub bind_ip: std::net::IpAddr,
+    pub bind_ip: Option<std::net::IpAddr>,
     pub measured_downlink_bps: Option<u64>,
     pub component_directory: Option<PathBuf>,
 }
-impl Default for CallConfig {
-    fn default() -> Self {
-        Self {
-            bind_ip: std::net::Ipv4Addr::LOCALHOST.into(),
-            measured_downlink_bps: None,
-            component_directory: None,
-        }
-    }
-}
 impl CallConfig {
     fn validate(&self) -> Result<()> {
-        if self.bind_ip.is_unspecified()
-            || self.bind_ip.is_multicast()
+        if self
+            .bind_ip
+            .is_some_and(|ip| ip.is_unspecified() || ip.is_multicast())
             || self
                 .measured_downlink_bps
                 .is_some_and(|b| b < CALL_STREAM_BPS)
@@ -498,7 +614,7 @@ impl DaemonConfig {
         self.0.agent.as_ref()
     }
     /// The adapters of further local agents.
-    pub fn agents(&self) -> &BTreeMap<PrincipalId, AgentConfig> {
+    pub fn agents(&self) -> &BTreeMap<String, AgentConfig> {
         &self.0.agents
     }
     /// How many agent runs may be in progress at once.
@@ -522,6 +638,10 @@ impl DaemonConfig {
     pub fn operational(&self) -> &rtk_types::OperationalDefaults {
         &self.0.operational
     }
+    /// The operator's consent lists for this installation's agents, active on the next start.
+    pub fn consent(&self) -> &ConsentConfig {
+        &self.0.consent
+    }
     pub fn bounds(&self) -> &BTreeMap<Param, String> {
         &self.0.bounds
     }
@@ -541,9 +661,25 @@ impl DaemonConfig {
             })
             .transpose()
     }
+    pub fn webhooks(&self) -> &WebhookConfig {
+        &self.0.webhooks
+    }
     pub fn validate(&self) -> Result<()> {
         self.0.loopback.validate()?;
+        if self.0.webhooks.internal.len() > 128 || self.0.webhooks.ca.len() > 8 {
+            return Err(Error::malformed("webhook configuration bound"));
+        }
+        if let Some(ingest) = &self.0.webhooks.ingest {
+            let origin = rtk_net::Destination::parse(&ingest.origin)
+                .map_err(|_| Error::malformed("webhook ingest origin"))?;
+            if origin.protocol() != rtk_net::Protocol::Https
+                || ingest.origin.trim_end_matches('/') != origin.origin().as_str()
+            {
+                return Err(Error::malformed("webhook ingest origin"));
+            }
+        }
         self.0.calls.validate()?;
+        self.0.consent.validate()?;
         self.0
             .operational
             .validate()
@@ -612,6 +748,11 @@ impl DaemonConfig {
         }
         if self.0.agents.len() > 64 || !(1..=256).contains(&self.0.activation.concurrency) {
             return Err(Error::malformed("agent count or activation concurrency"));
+        }
+        if self.0.agents.keys().any(|agent| {
+            agent.parse::<PrincipalId>().is_err() && !crate::api::valid_agent_name(agent)
+        }) {
+            return Err(Error::malformed("agent name"));
         }
         for agent in self.0.agent.iter().chain(self.0.agents.values()) {
             agent.validate()?;
@@ -755,6 +896,7 @@ pub struct ConfigStore {
     path: PathBuf,
     active: String,
     active_operational: rtk_types::OperationalDefaults,
+    active_consent: ConsentConfig,
     current: std::sync::Arc<std::sync::Mutex<DaemonConfig>>,
     pool: std::sync::Arc<rtk_crypto::ComputePool>,
 }
@@ -773,6 +915,7 @@ impl ConfigStore {
             path,
             active: active.to_toml()?,
             active_operational: active.operational().clone(),
+            active_consent: active.consent().clone(),
             current: std::sync::Arc::new(std::sync::Mutex::new(current)),
             pool,
         })
@@ -781,6 +924,16 @@ impl ConfigStore {
     pub fn active(&self) -> Result<DaemonConfig> {
         DaemonConfig::from_toml(&self.active)
     }
+    /// The webhook settings as last written. A new listener starts with the next daemon.
+    #[cfg(all(any(unix, windows), feature = "notify"))]
+    pub(crate) fn webhooks(&self) -> Result<WebhookConfig> {
+        Ok(self
+            .current
+            .lock()
+            .map_err(|_| Error::refused(rtk_types::Outcome::Failed, "configuration lock"))?
+            .webhooks()
+            .clone())
+    }
     pub fn active_calls(&self) -> Result<CallConfig> {
         Ok(self.active()?.calls().clone())
     }
@@ -788,6 +941,10 @@ impl ConfigStore {
     /// A pending replacement becomes active only after the advertised restart.
     pub fn active_operational(&self) -> &rtk_types::OperationalDefaults {
         &self.active_operational
+    }
+    /// The operator's consent lists in force for this running daemon and its agents.
+    pub fn active_consent(&self) -> &ConsentConfig {
+        &self.active_consent
     }
     pub fn get(&self) -> Result<rtk_api::dto::ConfigResult> {
         let current = self
@@ -892,6 +1049,11 @@ impl ConfigStore {
                 let mut current = this.current.lock().map_err(|_| {
                     Error::refused(rtk_types::Outcome::Failed, "configuration lock")
                 })?;
+                if next.consent() != current.consent() {
+                    return Err(Error::denied(
+                        "only the operator changes [consent], in the daemon.toml file (PRD §12.9)",
+                    ));
+                }
                 let parent = this
                     .path
                     .parent()

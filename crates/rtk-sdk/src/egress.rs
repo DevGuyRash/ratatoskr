@@ -117,7 +117,9 @@ pub(crate) fn check_publication(
     let key = crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, d.member, d.device)?;
     let verified =
         SequencedDeclaration::verify(declaration.clone(), &key, Seq(0), None).map_err(error)?;
-    if d.space != space || d.policy_generation != record.policy.generation || d.issued_at > ctx.now
+    if d.space != space
+        || d.policy_generation != record.policy.generation
+        || d.issued_at > ctx.now.saturating_add(crate::governance::CLOCK_SKEW)
     {
         return Err(Outcome::PolicyInputStale.into());
     }
@@ -199,10 +201,20 @@ pub(crate) fn applied(
 }
 pub(crate) fn check_send(ctx: &mut Ctx<'_>, space: SpaceId, payload: &Payload) -> Result<()> {
     // Control traffic must still sequence declarations and confirmations while content is held.
-    if !matches!(payload, Payload::Control(_)) && ctx.tx.exists(HOLD, space.as_bytes())? {
-        return Err(SdkError::CeremonyRequired(hold_proposal(ctx, space)?));
+    if !matches!(payload, Payload::Control(_))
+        && let Some(proposal) = hold(ctx, space)?
+    {
+        return Err(SdkError::CeremonyRequired(proposal));
     }
     Ok(())
+}
+/// The proposal whose confirmation releases content held by a growth of declared destinations.
+pub(crate) fn hold(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<rtk_types::ProposalId>> {
+    if ctx.tx.exists(HOLD, space.as_bytes())? {
+        hold_proposal(ctx, space).map(Some)
+    } else {
+        Ok(None)
+    }
 }
 pub(crate) fn hold_proposal(ctx: &Ctx<'_>, space: SpaceId) -> Result<rtk_types::ProposalId> {
     let growth: EgressGrowth = ctx
@@ -521,7 +533,6 @@ pub(crate) fn check_join_declaration(
 
 /// Consume rtk-links' existing sealed `link-created` control, authenticated by its MLS header.
 /// This records declared standing paths; it never manufactures a link or a journal receipt.
-#[cfg(feature = "gateway")]
 pub(crate) fn record_link_declaration(
     ctx: &Ctx<'_>,
     space: SpaceId,
@@ -615,5 +626,20 @@ pub(crate) fn record_link_declaration(
             Err(Outcome::PolicyDenied.into())
         };
     }
+    crate::links::note_declared(ctx, &declaration)?;
     ctx.tx.put("standing-plaintext-path", &storage, &path)
+}
+
+/// The link no longer serves: its join path and destination stop counting (§13.8).
+pub(crate) fn end_link_path(ctx: &Ctx<'_>, space: SpaceId, link: rtk_types::LinkId) -> Result<()> {
+    let object = rtk_codec::to_vec(&rtk_labels::ledger::ExportedObjectId::Link(link))?;
+    let storage = [space.as_bytes().as_slice(), object.as_slice()].concat();
+    if let Some(mut path) = ctx
+        .tx
+        .get::<StandingPath>("standing-plaintext-path", &storage)?
+    {
+        path.revoked = true;
+        ctx.tx.put("standing-plaintext-path", &storage, &path)?;
+    }
+    Ok(())
 }

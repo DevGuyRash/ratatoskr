@@ -223,7 +223,7 @@ async fn binary_opens_a_members_locator_against_the_real_daemon() {
             let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
             assert_eq!(output.status.code(), Some(0), "{value}");
             assert_eq!(value["operation"], "locator.resolve");
-            assert_eq!(value["schema"], "cli.json.locator.resolve/3");
+            assert_eq!(value["schema"], "cli.json.locator.resolve/4");
             let result = &value["reply"]["result"];
             match kind {
                 LocatorKind::Message => {
@@ -272,8 +272,117 @@ async fn bridged_dm_uses_the_source_lock_without_a_separate_target() {
         .await
         .unwrap();
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(value["schema"], "cli.json.dm/5");
+    assert_eq!(value["schema"], "cli.json.dm/7");
     assert_eq!(value["reply"]["outcome"], "not-admitted");
+    daemon.stop();
+}
+
+/// PRD §7.9: the user's own backup, made, restored and read from the command line alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn binary_backs_up_restores_and_reads_history() {
+    use rtk_api::dto::MessageSendRequest;
+    use support::{Daemon, outcome};
+    let mut daemon = Daemon::start().await;
+    let up = daemon.up().await;
+    outcome(
+        daemon
+            .call::<ops::MessageSend>(&MessageSendRequest {
+                space: up.solo.space,
+                thread: None,
+                text: "worth a backup".into(),
+                idempotency_key: rtk_types::RequestId::from_bytes([98; 16]),
+                reply_to: None,
+                quote: None,
+                mentions: vec![],
+                refs: vec![],
+                attachments: vec![],
+                wake: rtk_types::WakeLevel::None,
+                wake_targets: vec![],
+                retention: None,
+                burn: None,
+                derivative_policy: None,
+            })
+            .await,
+        rtk_types::Outcome::DurablyQueued,
+    );
+    let files = rtk_testkit::private_tempdir().unwrap();
+    let path = |name: &str| files.path().join(name).to_str().unwrap().to_owned();
+    let rtk = async |args: &[&str]| {
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk"))
+            .env_clear()
+            .envs(rtkd_core::process::child_environment())
+            .env("RTK_API_TOKEN", daemon.authorization.as_str())
+            .args(["--json", "--state-dir"])
+            .arg(daemon.state.path())
+            .args(args)
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status.code(), value)
+    };
+    let seed = [83; 32];
+    let key = rtk_custodian::backup::recovery_key(&seed).public_key();
+    let key: String = key.to_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    std::fs::write(path("seed"), seed).unwrap();
+    std::fs::write(path("wrong"), [84; 32]).unwrap();
+    // The message is in the backup once the daemon's own broker sequenced it.
+    let file = tokio::time::timeout(Duration::from_secs(60), async {
+        for attempt in 0.. {
+            let directory = path(&format!("backup-{attempt}"));
+            let (code, made) = rtk(&[
+                "backup",
+                "create",
+                "--recovery-key",
+                &key,
+                "--with-history",
+                "--output-dir",
+                &directory,
+            ])
+            .await;
+            assert_eq!(code, Some(0), "{made}");
+            assert_eq!(made["schema"], "cli.json.backup.create/1");
+            let mut entries = std::fs::read_dir(&directory).unwrap();
+            let file = entries.next().unwrap().unwrap().path();
+            let file = file.to_str().unwrap().to_owned();
+            let (code, restored) = rtk(&[
+                "backup",
+                "restore",
+                "--backup",
+                &file,
+                "--recovery-key-file",
+                &path("seed"),
+            ])
+            .await;
+            assert_eq!(code, Some(0), "{restored}");
+            if restored["reply"]["result"]["messages"] != 0 {
+                return file;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        unreachable!()
+    })
+    .await
+    .expect("the note reaches a backup");
+    let (code, read) = rtk(&["backup", "read", "--args", r#"{"limit":10}"#]).await;
+    assert_eq!(code, Some(0), "{read}");
+    let messages = read["reply"]["result"]["messages"].as_array().unwrap();
+    assert!(
+        messages.iter().any(|m| m["text"] == "worth a backup"),
+        "{read}"
+    );
+    let (code, refused) = rtk(&[
+        "backup",
+        "restore",
+        "--backup",
+        &file,
+        "--recovery-key-file",
+        &path("wrong"),
+    ])
+    .await;
+    assert_ne!(code, Some(0));
+    assert_eq!(refused["reply"]["outcome"], "decrypt-failed");
     daemon.stop();
 }
 

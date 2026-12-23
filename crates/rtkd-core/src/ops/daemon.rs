@@ -9,6 +9,8 @@ pub struct Lifecycle {
     pub(super) reminders: Arc<tokio::sync::Notify>,
     /// What each local agent's adapter is doing.
     pub(crate) adapters: Arc<crate::agent::Adapters>,
+    /// Asks for an introduction pass now, by whoever waits for one to finish.
+    pub(super) introductions: Arc<tokio::sync::Notify>,
 }
 impl Default for Lifecycle {
     fn default() -> Self {
@@ -17,6 +19,7 @@ impl Default for Lifecycle {
             shutdown: Default::default(),
             reminders: Default::default(),
             adapters: Default::default(),
+            introductions: Default::default(),
         }
     }
 }
@@ -60,6 +63,7 @@ pub(super) async fn dispatch(
                         peer.clone().start().await?;
                     } else {
                         context.endpoint()?.start_embedded_broker().await?;
+                        context.agents.attach().await;
                     }
                 }
                 _ => return Err(Error::refused(Outcome::NotFound, "configured daemon role")),

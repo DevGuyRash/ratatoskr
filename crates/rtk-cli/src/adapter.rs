@@ -16,13 +16,14 @@ const MAX_INPUT: u64 = 16 * 1024 * 1024;
 
 /// Answer one lifecycle hook. The exit status is 0 or 1 and never 2: a harness takes 2 as an
 /// order to block the user's prompt.
-pub(crate) async fn hook(client: Option<SurfaceClient>) -> i32 {
-    // The hook sits in the user's settings and runs in every session. A session without a
-    // credential is not a Ratatoskr agent's.
-    let Some(client) = client else {
-        return 0;
+pub(crate) async fn hook(client: Result<SurfaceClient, (Outcome, String)>) -> i32 {
+    let answered = match client {
+        Ok(client) => answer(&client)
+            .await
+            .map_err(|(outcome, reason)| (outcome, reason.to_owned())),
+        Err(refused) => Err(refused),
     };
-    match answer(&client).await {
+    match answered {
         Ok(()) => 0,
         Err((outcome, reason)) => {
             eprintln!("rtk inbox hook: {outcome}: {reason}");
@@ -141,12 +142,13 @@ fn apply(request: &dto::AdapterHooksRequest) -> Result<dto::AdapterHooksResult, 
     };
     let next_step = (!report.installed.is_empty()).then(|| match harness {
         Harness::ClaudeCode => {
-            "Start Claude Code with RTK_API_TOKEN set to the agent's credential; without it the \
-             hooks do nothing."
+            "Start Claude Code with RTK_AGENT set to the agent's name, or RTK_API_TOKEN to its \
+             credential. In any other session the hooks do nothing."
         }
         Harness::Codex => {
             "Codex runs new and changed hooks only after you review them with /hooks. Start it \
-             with RTK_API_TOKEN set to the agent's credential; without it the hooks do nothing."
+             with RTK_AGENT set to the agent's name, or RTK_API_TOKEN to its credential. In any \
+             other session the hooks do nothing."
         }
     });
     Ok(dto::AdapterHooksResult {

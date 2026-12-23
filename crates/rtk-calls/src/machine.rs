@@ -132,25 +132,6 @@ pub struct StartCall {
 }
 
 impl Call {
-    /// Authorize the call and its requested wake together. The broker/SDK must
-    /// commit the call before publishing this intent, validate targets against the
-    /// authenticated audience, and apply §11's rights, consent, budgets and coalescing
-    /// through `rtk_wake`. A request is not a wake grant or a dispatched model run.
-    pub fn start_with_wake(
-        authority: Authority,
-        request: StartCall,
-        wake: rtk_wake::WakeRequest,
-    ) -> Result<CallStarted, Error> {
-        let call = Self::start(authority, request)?;
-        let wake = CallStartWake {
-            call: call.id,
-            space: call.space,
-            actor: authority.device,
-            request: wake,
-        };
-        Ok(CallStarted { call, wake })
-    }
-
     pub fn start(authority: Authority, request: StartCall) -> Result<Self, Error> {
         let StartCall {
             id,
@@ -186,12 +167,8 @@ impl Call {
         authority: Authority,
         profile: SendProfile,
     ) -> Result<StreamInstance, Error> {
-        let generation = self
-            .generations
-            .get(&authority.device)
-            .copied()
-            .unwrap_or(0);
-        self.join_reserved(authority, profile, StreamInstance::next(generation)?)
+        let stream = StreamInstance::next(self.generation(authority.device))?;
+        self.join_reserved(authority, profile, stream)
     }
 
     /// Accept only a freshly reserved range. Failed negotiations may burn ranges;
@@ -216,12 +193,7 @@ impl Call {
         let generation = stream.0;
         if generation == 0
             || generation >= (1 << 24)
-            || generation
-                <= self
-                    .generations
-                    .get(&authority.device)
-                    .copied()
-                    .unwrap_or(0)
+            || generation <= self.generation(authority.device)
         {
             return Err(Error::PolicyDenied);
         }
@@ -248,6 +220,13 @@ impl Call {
         {
             return Err(Error::PolicyDenied);
         }
+        self.close()
+    }
+
+    /// End the call without anybody's authority over it: its starter is gone, so nobody runs its
+    /// forwarder. The caller has established that from the sequenced record.
+    pub fn close(&mut self) -> Result<(), Error> {
+        self.require_active()?;
         self.revision = self.next_revision()?;
         self.active = false;
         self.participants.clear();
@@ -316,6 +295,11 @@ impl Call {
     pub fn participants(&self) -> &BTreeMap<DeviceId, StreamInstance> {
         &self.participants
     }
+    /// The last send-counter range `device` joined with (0 if it never did). A device that lost
+    /// its own record of what it reserved continues after it.
+    pub fn generation(&self, device: DeviceId) -> u32 {
+        self.generations.get(&device).copied().unwrap_or(0)
+    }
     pub fn is_active(&self) -> bool {
         self.active
     }
@@ -327,7 +311,8 @@ impl Call {
         }
     }
 
-    /// Called after an authenticated MLS commit. Returned devices must be disconnected.
+    /// Called after an authenticated MLS commit. Returned devices must be disconnected. A commit
+    /// that removes the starter ends the call: only its daemon runs the forwarder.
     pub fn update_roster(
         &mut self,
         epoch: u64,
@@ -350,6 +335,10 @@ impl Call {
         self.participants.retain(|id, _| roster.contains(id));
         self.roster = roster;
         self.epoch = epoch;
+        if !self.roster.contains(&self.owner) {
+            self.active = false;
+            self.participants.clear();
+        }
         Ok(removed)
     }
 
@@ -388,35 +377,6 @@ impl Call {
                 expiry: None,
             },
         })
-    }
-}
-
-/// One successful call.start decision, to be committed before executing its wake.
-pub struct CallStarted {
-    pub call: Call,
-    pub wake: CallStartWake,
-}
-
-/// Constructed only after call:start and roster authorization. Not a public wire
-/// body: broker callers must authenticate the actor again at their boundary.
-pub struct CallStartWake {
-    call: CallId,
-    space: SpaceId,
-    actor: DeviceId,
-    request: rtk_wake::WakeRequest,
-}
-impl CallStartWake {
-    pub fn call(&self) -> CallId {
-        self.call
-    }
-    pub fn space(&self) -> SpaceId {
-        self.space
-    }
-    pub fn actor(&self) -> DeviceId {
-        self.actor
-    }
-    pub fn request(&self) -> &rtk_wake::WakeRequest {
-        &self.request
     }
 }
 

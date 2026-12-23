@@ -70,6 +70,18 @@ impl BridgeStore {
             .await
             .map_err(mapped)?
     }
+    /// Run `work` on the pool the store uses, for a caller that has none of its own.
+    #[cfg_attr(not(any(feature = "openpgp", feature = "smime")), allow(dead_code))]
+    pub(crate) async fn compute<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T> {
+        self.pool
+            .submit(work)
+            .map_err(mapped)?
+            .await
+            .map_err(mapped)
+    }
     pub(crate) async fn get<T: DeserializeOwned + Serialize + Send + 'static>(
         &self,
         key: Vec<u8>,

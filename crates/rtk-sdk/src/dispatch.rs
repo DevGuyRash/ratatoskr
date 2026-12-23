@@ -190,6 +190,18 @@ fn applied_only(kind: &Kind) -> bool {
     )
 }
 
+/// Whether a control is one that members are told of (§6.14): a call that starts, which may wake
+/// them, and a recording of one.
+fn announced(payload: &Payload) -> bool {
+    #[cfg(feature = "calls")]
+    return crate::calls::announcement(payload).is_some();
+    #[cfg(not(feature = "calls"))]
+    {
+        let _ = payload;
+        false
+    }
+}
+
 /// Kinds that carry no wake (§6.9): an inbox entry only.
 fn never_wakes(kind: &Kind) -> bool {
     matches!(kind, Kind::Reaction | Kind::Progress)
@@ -217,7 +229,7 @@ pub(crate) fn enqueue(
     history_only: bool,
 ) -> Result<()> {
     let header = validated.header().statement.clone();
-    if applied_only(&header.kind) {
+    if applied_only(&header.kind) && !announced(&validated.body().payload) {
         return Ok(());
     }
     let me = ctx.principal()?;

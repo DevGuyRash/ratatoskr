@@ -27,14 +27,7 @@ async fn published_standard_webhooks_vectors_and_custodial_hmac() {
         let now = Timestamp::from_millis(ts.parse::<u64>().unwrap() * 1000);
         assert_eq!(
             signer
-                .sign(
-                    id,
-                    ts,
-                    body,
-                    &mac,
-                    &common::compute(),
-                    Some(common::call_permit())
-                )
+                .sign(id, ts, body, &mac, &common::compute(),)
                 .await
                 .unwrap(),
             expected
@@ -94,7 +87,6 @@ async fn raw_binary_rotation_and_freshness_are_strict() {
         &[0, 255, 1],
         &NoMac,
         &common::compute(),
-        None,
     )
     .await
     .unwrap();
@@ -116,7 +108,7 @@ async fn raw_binary_rotation_and_freshness_are_strict() {
     for delta in [301, -301] {
         let ts = (1_614_265_330_i64 + delta).to_string();
         let signature = one
-            .sign("evt_1", &ts, b"body", &NoMac, &common::compute(), None)
+            .sign("evt_1", &ts, b"body", &NoMac, &common::compute())
             .await
             .unwrap();
         assert!(
@@ -321,14 +313,7 @@ async fn signing_size_limit_precedes_the_custodian_call() {
     let signer = WebhookSigner::CompatHmac(SecretHandleId::from_bytes([1; 16]));
     let body = vec![0; rtk_types::defaults::INGEST_BODY_DECLARED_MAX as usize + 1];
     let error = signer
-        .sign(
-            "event",
-            "1614265330",
-            &body,
-            &NoMac,
-            &common::compute(),
-            Some(common::call_permit()),
-        )
+        .sign("event", "1614265330", &body, &NoMac, &common::compute())
         .await
         .unwrap_err();
     assert_eq!(

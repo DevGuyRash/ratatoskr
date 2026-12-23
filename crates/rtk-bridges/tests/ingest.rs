@@ -18,7 +18,6 @@ impl MacAdapter for Mac {
         _: &str,
         _: &str,
         _: &[u8],
-        _: rtk_delivery::CallPermit,
     ) -> rtk_webhooks::Result<[u8; 32]> {
         Err(rtk_webhooks::Error::new(
             Outcome::CapabilityAbsent,

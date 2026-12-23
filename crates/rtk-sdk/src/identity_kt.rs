@@ -303,7 +303,92 @@ pub struct MailEncryptionBinding {
     pub expires_at: Option<rtk_types::Timestamp>,
 }
 
+/// Whose mail-signing key signed something (PRD §4.11, §17.6), as a fresh witnessed
+/// key-transparency head shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MailSigningBinding {
+    pub principal: rtk_types::PrincipalId,
+    pub expires_at: Option<rtk_types::Timestamp>,
+}
+
+/// Most members of one space whose lookups one question about a mail key refreshes. The members a
+/// caller names, and those whose held lookup already shows the key, are asked about first.
+const MAX_KEY_LOOKUPS: usize = 32;
+
 impl crate::Endpoint {
+    /// The member of `space` whose live mail-signing binding names `key` (a [`KeyMaterial`] ID),
+    /// or `None` when the lookups that could be read fresh show none. A binding of any other role
+    /// authenticates no mail. `likely` names principals to ask about first: a hint only, since the
+    /// binding decides. Fails with the reason when a member whose held lookup names the key cannot
+    /// be read fresh, so that a temporary fault never passes for "nobody's key".
+    ///
+    /// [`KeyMaterial`]: rtk_proto::KeyMaterial
+    pub async fn mail_signing_holder(
+        &self,
+        space: rtk_types::SpaceId,
+        key: Vec<u8>,
+        likely: Vec<rtk_types::PrincipalId>,
+        source: Option<&crate::KtSource>,
+    ) -> Result<Option<MailSigningBinding>> {
+        let members = self.space_info(space).await?.members;
+        let named = key.clone();
+        let mut order = self
+            .run(move |ctx| {
+                let role = BindingRole::MailSigning.kt_name();
+                let mut order = Vec::new();
+                for principal in members {
+                    let shows = crate::facts::load(ctx.tx, principal)?.is_some_and(|facts| {
+                        facts.kt.iter().any(|proof| {
+                            proof.lookup.entry.attributes.iter().any(|attribute| {
+                                matches!(attribute,
+                                    rtk_kt::KtAttribute::ExternalKeyRole(binding)
+                                        if binding.role == role
+                                            && binding.key_fingerprint == named)
+                            })
+                        })
+                    });
+                    order.push((principal, shows));
+                }
+                Ok(order)
+            })
+            .await?;
+        order.sort_by_key(|(principal, shows)| (!shows, !likely.contains(principal)));
+        for (principal, shows) in order.into_iter().take(MAX_KEY_LOOKUPS) {
+            // A fresh lookup of someone nothing points to has already answered; reading it again
+            // for every message signed by an unknown key would let its sender drive the reads.
+            if !shows
+                && !likely.contains(&principal)
+                && matches!(
+                    self.held_key_binding(principal, BindingRole::MailSigning, Some(key.clone()))
+                        .await,
+                    Err(crate::SdkError::Outcome(rtk_types::Outcome::NotFound))
+                )
+            {
+                continue;
+            }
+            match self
+                .key_binding(
+                    principal,
+                    BindingRole::MailSigning,
+                    Some(key.clone()),
+                    source,
+                )
+                .await
+            {
+                Ok(binding) => {
+                    return Ok(Some(MailSigningBinding {
+                        principal,
+                        expires_at: binding.expires_at,
+                    }));
+                }
+                Err(crate::SdkError::Outcome(rtk_types::Outcome::NotFound)) => {}
+                Err(error) if shows => return Err(error),
+                Err(_) => {}
+            }
+        }
+        Ok(None)
+    }
+
     /// `principal`'s mail-encryption binding as this endpoint's freshest lookup of it shows it.
     /// The lookup must be at a witnessed head fresh within `kt-max-staleness`, or this fails
     /// closed with `policy-input-stale`; a binding that is not live there (not yet in force,
@@ -316,7 +401,29 @@ impl crate::Endpoint {
         principal: rtk_types::PrincipalId,
         source: Option<&crate::KtSource>,
     ) -> Result<MailEncryptionBinding> {
-        match (self.held_mail_encryption_binding(principal).await, source) {
+        let binding = self
+            .key_binding(principal, BindingRole::MailEncryption, None, source)
+            .await?;
+        Ok(MailEncryptionBinding {
+            principal,
+            fingerprint: binding.key_fingerprint,
+            expires_at: binding.expires_at,
+        })
+    }
+
+    /// `principal`'s live binding of `role`, of `key` where one is named, read again from
+    /// `source` when the lookup held here cannot decide.
+    async fn key_binding(
+        &self,
+        principal: rtk_types::PrincipalId,
+        role: BindingRole,
+        key: Option<Vec<u8>>,
+        source: Option<&crate::KtSource>,
+    ) -> Result<ExternalKeyRoleBinding> {
+        match (
+            self.held_key_binding(principal, role, key.clone()).await,
+            source,
+        ) {
             // What this endpoint holds may predate the binding, its revocation or the last hour:
             // a fresh lookup is read from KT before deciding.
             (
@@ -326,16 +433,18 @@ impl crate::Endpoint {
                 Some(source),
             ) => {
                 self.refresh_principal_kt(source, principal).await?;
-                self.held_mail_encryption_binding(principal).await
+                self.held_key_binding(principal, role, key).await
             }
             (held, _) => held,
         }
     }
 
-    async fn held_mail_encryption_binding(
+    async fn held_key_binding(
         &self,
         principal: rtk_types::PrincipalId,
-    ) -> Result<MailEncryptionBinding> {
+        role: BindingRole,
+        key: Option<Vec<u8>>,
+    ) -> Result<ExternalKeyRoleBinding> {
         self.run(move |ctx| {
             let facts = crate::facts::load(ctx.tx, principal)?
                 .ok_or(crate::SdkError::Outcome(rtk_types::Outcome::NotFound))?;
@@ -371,13 +480,16 @@ impl crate::Endpoint {
                 principal,
                 ctx.now,
             )?;
-            let role = BindingRole::MailEncryption.kt_name();
+            let role = role.kt_name();
             entry
                 .attributes
                 .iter()
                 .find_map(|attribute| match attribute {
                     rtk_kt::KtAttribute::ExternalKeyRole(binding)
                         if binding.role == role
+                            && key
+                                .as_ref()
+                                .is_none_or(|key| *key == binding.key_fingerprint)
                             && rtk_kt::verify_role_binding(
                                 binding,
                                 proof.lookup.head.size,
@@ -385,11 +497,7 @@ impl crate::Endpoint {
                             )
                             .is_ok() =>
                     {
-                        Some(MailEncryptionBinding {
-                            principal,
-                            fingerprint: binding.key_fingerprint.clone(),
-                            expires_at: binding.expires_at,
-                        })
+                        Some(binding.clone())
                     }
                     _ => None,
                 })

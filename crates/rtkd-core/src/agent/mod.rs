@@ -117,17 +117,16 @@ impl AgentWorker {
             context.state_dir.clone(),
             config.agent().cloned(),
         )];
+        let mut configured = config.agents().clone();
         for (runtime, state_dir) in context.agents.bindings().await {
-            let agent = config.agents().get(&runtime.principal()).cloned();
+            let name = crate::api::agent_name(&state_dir);
+            let agent = configured
+                .remove(&runtime.principal().to_string())
+                .or_else(|| configured.remove(&name?));
             local.push((runtime, state_dir, agent));
         }
-        for principal in config.agents().keys() {
-            if !local
-                .iter()
-                .any(|(runtime, _, _)| runtime.principal() == *principal)
-            {
-                tracing::warn!(%principal, "an agent is configured that does not exist here");
-            }
+        for agent in configured.keys() {
+            tracing::warn!(%agent, "an agent is configured that does not exist here");
         }
         let confinement =
             confinement(local.iter().filter_map(|(_, _, agent)| agent.as_ref())).await;
