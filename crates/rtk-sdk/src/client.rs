@@ -10,8 +10,11 @@
 //! keys, and feeds every delivery through the validation pipeline.
 //!
 //! An endpoint that finds a space's sequence at the broker behind what it already holds reports
-//! `broker-record-regressed`, holds its outbox (no authority action is resent blindly) and
-//! starts no E2/E3 work through this broker until the regression is resolved (§4.6, §19).
+//! `broker-record-regressed`, holds what it would send in that space (no authority action is
+//! resent blindly) and starts no E2/E3 work through this broker until the regression is resolved
+//! (§4.6, §19). Each space is released on its own: one that is held, or not read up to date yet,
+//! keeps nobody waiting in the others (`outbox::sendable` names what has to wait for another
+//! space).
 //!
 //! An item this endpoint's own storage or runtime fails to apply ends the session, so that the
 //! next one resumes from the cursor and the broker delivers it again. That recovery is bounded
@@ -131,7 +134,8 @@ pub enum ClientStatus {
     /// The last session ended; the client retries.
     Disconnected(Option<Outcome>),
     /// The broker's record of a space is behind what this endpoint holds:
-    /// `broker-record-regressed`. The outbox is held and no E2/E3 work starts.
+    /// `broker-record-regressed`. Nothing goes out in that space and no E2/E3 work starts. The
+    /// session goes on for the other spaces.
     BrokerRegressed {
         /// The space.
         space: SpaceId,
@@ -431,7 +435,9 @@ impl BrokerClient {
         tokio::time::timeout(timeout, async {
             loop {
                 match &*status.borrow_and_update() {
-                    ClientStatus::Connected { .. } => return Ok(()),
+                    ClientStatus::Connected { .. } | ClientStatus::BrokerRegressed { .. } => {
+                        return Ok(());
+                    }
                     ClientStatus::SessionHeld {
                         outcome: Outcome::DeviceDuplicate,
                         ..
@@ -890,9 +896,7 @@ async fn drive<C: Connector>(
             status.send_replace(duplicate);
             return;
         }
-        if !matches!(*status.borrow(), ClientStatus::BrokerRegressed { .. }) {
-            status.send_replace(ClientStatus::Connecting);
-        }
+        status.send_replace(ClientStatus::Connecting);
         let end = match connector.connect().await {
             Ok((transport, exporter)) => {
                 let rotated =
@@ -974,9 +978,7 @@ async fn drive<C: Connector>(
             }
             SessionEnd::Lost(outcome) => {
                 tracing::info!(target: "rtk_sdk", "broker session lost; reconnecting");
-                if !matches!(*status.borrow(), ClientStatus::BrokerRegressed { .. }) {
-                    status.send_replace(ClientStatus::Disconnected(outcome));
-                }
+                status.send_replace(ClientStatus::Disconnected(outcome));
             }
         }
         let wait = tokio::time::sleep(backoff.wait(jitter(&endpoint).await));
@@ -1242,11 +1244,10 @@ async fn run_session<T: FrameTransport>(
             Ok(())
         })
         .await?;
-    if !endpoint.broker_regressed() {
-        status.send_replace(ClientStatus::Connected {
-            session: session.session,
-        });
-    }
+    // A space whose record is still short is reported once this session has read it.
+    status.send_replace(ClientStatus::Connected {
+        session: session.session,
+    });
     let mut inflight = Inflight {
         explicit_cursor_reads,
         initial_spaces,
@@ -1278,10 +1279,7 @@ async fn run_session<T: FrameTransport>(
                     )
                     .await?;
             }
-            let held = endpoint.broker_regressed();
             if *sending
-                && !held
-                && inflight.catching_up.is_empty()
                 && let Some(end) =
                     flush(endpoint, &mut session, &mut inflight, native, sends).await?
             {
@@ -1531,7 +1529,8 @@ fn fail_evidence(inflight: &mut Inflight) {
     }
 }
 
-/// Send prepared outbox entries not yet in flight, within the send window. A message this
+/// Send prepared outbox entries not yet in flight, within the send window. A space still catching
+/// up sends nothing yet: what it is about to read can change what may be sent. A message this
 /// endpoint fails to prepare, or to put in a frame, ends the session until the bound on such
 /// failures is spent, and then ends the client: that end is returned.
 async fn flush<T: FrameTransport>(
@@ -1548,6 +1547,7 @@ async fn flush<T: FrameTransport>(
             inflight.ids.clone(),
             inflight.sends.values().copied().collect(),
             native.then(|| inflight.subscribed.keys().copied().collect()),
+            inflight.catching_up.keys().copied().collect(),
         )
         .await
     {

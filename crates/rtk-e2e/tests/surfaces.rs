@@ -726,7 +726,7 @@ async fn a_person_accepts_what_a_restored_broker_lost_and_work_goes_on() {
         open(&status, "space")
     })
     .await;
-    // Nothing goes out while the loss is open.
+    // Nothing goes out in this space while the loss is open.
     bob.say(space, "is this thing on?").await;
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     // Bob's human takes the loss as it is: of the space, and of the broker's record of the device

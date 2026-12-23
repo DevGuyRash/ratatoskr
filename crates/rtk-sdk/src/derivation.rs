@@ -1088,6 +1088,25 @@ pub(crate) fn track_draft(ctx: &Ctx<'_>, id: OutboxId, source: MessageRef) -> Re
     ctx.tx.put(SOURCE, &key, &id)
 }
 
+/// Whether a queued entry carries content that comes from one of `spaces`.
+pub(crate) fn copied_from(
+    tx: &crate::store::Tx<'_>,
+    entry: &crate::outbox::OutboxEntry,
+    spaces: &BTreeSet<SpaceId>,
+) -> Result<bool> {
+    if spaces.is_empty() {
+        return Ok(false);
+    }
+    let Some(bytes) = crate::outbox::body(tx, entry)? else {
+        return Ok(false);
+    };
+    Ok(crate::store::stored_body(&bytes)?
+        .lineage
+        .derived_from
+        .iter()
+        .any(|source| spaces.contains(&source.space)))
+}
+
 pub(crate) fn record_copy(ctx: &Ctx<'_>, source: MessageRef, copy: MessageRef) -> Result<()> {
     if source == copy {
         return Err(Outcome::TargetMismatch.into());

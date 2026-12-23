@@ -1563,12 +1563,23 @@ pub(crate) struct PreparationFault {
 /// The next frames to send: per space, the first entry not yet accepted, once prepared. Sends
 /// in one space go one at a time in their sender-chain order, so a refusal never strands a
 /// later message whose `prev_link` names a message that was never sequenced (§8.6).
+///
+/// Each space is released on its own. One in `unread`, which this device has not read up to where
+/// it stands, sends nothing, and neither does one whose record the broker lost. Two things wait
+/// for another space: a disclosing copy for the record of the disclosure in its source space, and
+/// any copy until its source space is read, because a burn of the source or its author's
+/// withdrawn consent may be what was not read (§8.8). Everything else that has an order, burns,
+/// endings and this device's own statements included, has it within one space. Only the loss of
+/// the broker's record of this device itself holds every space (§4.6).
 pub(crate) fn sendable(
     ctx: &mut Ctx<'_>,
     limit: usize,
     working: &Working,
+    unread: &BTreeSet<SpaceId>,
 ) -> Result<Vec<(OutboxId, SendMessage)>> {
-    if crate::recovery_evidence::require_ready(ctx).is_err() {
+    if crate::recovery_evidence::require_ready(ctx).is_err()
+        || crate::contradiction::device_lost(ctx.tx)?
+    {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
@@ -1585,12 +1596,13 @@ pub(crate) fn sendable(
         {
             continue;
         }
+        if unread.contains(&space.space) || crate::contradiction::lost(ctx.tx, space.space)? {
+            continue;
+        }
         // A device-key rotation goes first; a space whose leaf already took the new key waits
         // until the endpoint signs with it (§4.5).
         crate::device_rotation::step(ctx, space.space)?;
-        if crate::device_rotation::holds(ctx.tx, space.space)?
-            || crate::contradiction::lost(ctx.tx, space.space)?
-        {
+        if crate::device_rotation::holds(ctx.tx, space.space)? {
             continue;
         }
         working.space(space.space);
@@ -1621,6 +1633,11 @@ pub(crate) fn sendable(
         let record = space::load(ctx.tx, space.space)?;
         let next = next_open(ctx, &record)?;
         working.entry(next.as_ref().map(|entry| entry.id));
+        if let Some(entry) = &next
+            && crate::derivation::copied_from(ctx.tx, entry, unread)?
+        {
+            continue;
+        }
         if let Some(entry) = &next
             && let Some(carrier) = ctx
                 .tx
@@ -1771,14 +1788,14 @@ impl Endpoint {
         if limit == 0 || limit > 128 {
             return Err(Outcome::Overloaded.into());
         }
-        self.run(move |ctx| sendable(ctx, limit, &Working::default()))
+        self.run(move |ctx| sendable(ctx, limit, &Working::default(), &BTreeSet::new()))
             .await
     }
 
     /// [`outbox_batch`](Self::outbox_batch) for the broker client, which bounds its retries of a
     /// message it fails to prepare: a failure names the space and the entry it was working on. A
     /// pass that went on without a space's self-removes, because of a fault of this endpoint,
-    /// returns what it prepared with that fault.
+    /// returns what it prepared with that fault. Spaces in `unread` send nothing yet.
     pub(crate) async fn prepare_sends(
         &self,
         limit: usize,
@@ -1786,6 +1803,7 @@ impl Endpoint {
         ids: std::collections::BTreeSet<OutboxId>,
         pending: Vec<OutboxId>,
         subscribed: Option<std::collections::BTreeSet<SpaceId>>,
+        unread: std::collections::BTreeSet<SpaceId>,
     ) -> std::result::Result<
         (
             Vec<OutboxId>,
@@ -1806,7 +1824,7 @@ impl Endpoint {
                 if slots == 0 {
                     return Ok((redrives, Vec::new()));
                 }
-                let candidates = sendable(ctx, limit, &at)?
+                let candidates = sendable(ctx, limit, &at, &unread)?
                     .into_iter()
                     .filter(|(id, message)| {
                         subscribed
