@@ -351,6 +351,7 @@ pub(super) fn party_view(party: rtk_sdk::LinkParty) -> rtk_api::dto::LinkPartyVi
     rtk_api::dto::LinkPartyView {
         principal: party.principal,
         handle: party.handle,
+        who: party.who.to_string(),
         org: party.org,
         kind: super::governance::requester_kind(party.kind),
     }

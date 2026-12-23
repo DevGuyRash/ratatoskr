@@ -55,8 +55,15 @@ impl Who {
                     )
                 })
         });
-        // Text that is no handle is not shown as one.
-        let handle = |raw: &str| rtk_identity::normalize_handle(raw).ok();
+        // Text that is no handle is not shown as one, and neither is one with characters that could
+        // end the quotes around it: whoever chose it would write the rest of the line.
+        let handle = |raw: &str| {
+            rtk_identity::normalize_handle(raw).ok().filter(|name| {
+                name.local
+                    .chars()
+                    .all(|c| !c.is_ascii_punctuation() || "._+-".contains(c))
+            })
+        };
         // An org names its own people only: the part after the `@` is the domain pinned with its
         // root (§13.9).
         let domain = match credential {
@@ -100,13 +107,11 @@ impl std::fmt::Display for Who {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let principal = self.principal;
         match &self.name {
-            Name::OwnAgent(Some(name)) => {
-                return write!(f, "your own agent `{name}` ({principal})");
-            }
-            Name::OwnAgent(None) => {
+            Name::OwnAgent(name) => return write!(f, "your own agent `{name}` ({principal})"),
+            Name::Admitted => {
                 return write!(
                     f,
-                    "your own agent {principal}, which has no name on this device"
+                    "an agent that one of your own devices admitted ({principal}); it has no name on this device"
                 );
             }
             Name::Logged(name, _) => write!(f, "`{name}` ({principal}), ")?,

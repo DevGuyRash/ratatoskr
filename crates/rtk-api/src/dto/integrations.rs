@@ -267,7 +267,11 @@ pub struct LinkRedeemerView {
 pub struct LinkPartyView {
     #[schemars(with = "Via<PrincipalId>")]
     pub principal: PrincipalId,
+    /// Its handle, if the key-transparency log confirms it.
     pub handle: Option<String>,
+    /// Who that is: one's own agent by its name here, anybody else with their org and how far their
+    /// name is verified.
+    pub who: String,
     #[schemars(with = "Via<rtk_types::OrgId>")]
     pub org: rtk_types::OrgId,
     pub kind: super::RequesterKind,

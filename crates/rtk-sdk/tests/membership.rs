@@ -637,7 +637,7 @@ async fn the_airlock_says_who_asks_and_how_far_their_name_is_verified() {
     let mut alice = Member::enroll(&pki, 9801, PrincipalKind::Human).await;
     let bob = Member::enroll(&pki, 9802, PrincipalKind::Human).await;
     let mut credential = alice.facts.credential.statement.clone();
-    credential.handle = Some("alice@acme.example".into());
+    credential.handle = Some("`,(your-own-agent@acme.example".into());
     alice.facts.credential = rtk_proto::Signed::sign(credential, &pki.authority).unwrap();
     introduce(&alice, &bob).await;
     let DirectSpace::Proposed { invitation, .. } = alice
@@ -662,8 +662,8 @@ async fn the_airlock_says_who_asks_and_how_far_their_name_is_verified() {
         "{unverified}"
     );
     assert!(
-        unverified.contains("unverified name: `alice@acme.example`"),
-        "{unverified}"
+        unverified.ends_with("; no verified name"),
+        "a name that ends its quotes is not shown: {unverified}"
     );
 
     // The log's word on a name of another org's domain counts for nothing.
@@ -673,7 +673,11 @@ async fn the_airlock_says_who_asks_and_how_far_their_name_is_verified() {
         .kt
         .push(pki.kt_handle(certificate.clone(), "alice@acme.example"));
     bob.endpoint.record_principal(facts.clone()).await.unwrap();
-    assert_eq!(who().await, unverified);
+    let foreign = who().await;
+    assert!(
+        foreign.contains("unverified name: `alice@acme.example`"),
+        "{foreign}"
+    );
     facts
         .kt
         .push(pki.kt_handle(certificate, "alice@test.example"));
@@ -697,7 +701,12 @@ async fn the_airlock_says_who_asks_and_how_far_their_name_is_verified() {
     );
     let held = bob.endpoint.airlock().await.unwrap().remove(0);
     let decision = bob.endpoint.proposal(held.proposal).await.unwrap().text;
-    assert!(decision.contains("Who asks: "), "{decision}");
+    // The person decides about the line they read in the list.
+    assert_eq!(held.who.to_string(), unverified);
+    assert!(
+        decision.contains(&format!("Who asks: {unverified}.")),
+        "{decision}"
+    );
 }
 
 /// Whoever writes an agent's credential can name a device of the reader's as the one that admitted it.
