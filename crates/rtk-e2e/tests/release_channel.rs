@@ -258,6 +258,13 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
     let passphrase = passphrase.lines().last().unwrap().to_owned();
     let log_key = save("log.key", &[&key_of_log[..], &[origin]].concat());
     assert_eq!(std::fs::read(&log_key).unwrap(), made.stdout);
+    // The same secret gives the next line another public key.
+    let other_origin = "release.example/rtk-gateway/test";
+    let other_key = save("other.key", &[&key_of_log[..], &[other_origin]].concat());
+    assert_ne!(
+        std::fs::read(&log_key).unwrap(),
+        std::fs::read(&other_key).unwrap()
+    );
     let ca = rtk_testkit::TestCa::new();
     let certificate = ca.issue_localhost();
     std::fs::write(path("ca.der"), ca.cert_der().as_ref()).unwrap();
@@ -303,15 +310,23 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
             "--log-key",
             &log_key,
             "--log-origin",
-            "release.example/rtk-gateway/test",
+            other_origin,
             "--log-key",
-            &log_key,
+            &other_key,
             "--listen",
             &address,
         ];
         for link in &chain {
             arguments.extend(["--certificate", link]);
         }
+        let mistaken: Vec<&str> = arguments
+            .iter()
+            .map(|argument| match *argument {
+                key if key == other_key => log_key.as_str(),
+                other => other,
+            })
+            .collect();
+        assert!(run(&mistaken).is_err(), "one key given for both lines");
         save(&format!("{name}.record"), &arguments);
         let key = std::path::Path::new(&state).join("witness/tls-key.der");
         std::fs::write(&key, certificate.key_der().secret_der()).unwrap();
@@ -352,7 +367,7 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
         .is_err(),
         "no single person releases"
     );
-    let channel = |origin: &str, package: &str, output: &str| {
+    let channel = |origin: &str, key: &str, package: &str, output: &str| {
         run(&[
             "release",
             "channel",
@@ -361,7 +376,7 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
             "--origin",
             origin,
             "--log-key",
-            &log_key,
+            key,
             "--witness",
             &path("w1.record"),
             "--witness",
@@ -379,15 +394,11 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
             "--output",
             output,
         ])
-        .unwrap();
     };
-    channel(origin, "1", &path("channel.rce"));
-    channel(origin, "3", &path("later.rce"));
-    channel(
-        "release.example/rtk-gateway/test",
-        "1",
-        &path("gateway.rce"),
-    );
+    channel(origin, &log_key, "1", &path("channel.rce")).unwrap();
+    channel(origin, &log_key, "3", &path("later.rce")).unwrap();
+    channel(other_origin, &other_key, "1", &path("gateway.rce")).unwrap();
+    assert!(channel(other_origin, &log_key, "1", &path("mistaken.rce")).is_err());
 
     // A signer can see in a channel file whom it makes an installation trust.
     let shown = |channel: &str| {

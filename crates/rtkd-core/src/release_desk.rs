@@ -243,8 +243,8 @@ pub fn conformance(parts: Vec<SignedConformance>) -> Result<Vec<u8>> {
 /// Binds an offline copy to its purpose.
 const COPY_CONTEXT: &[u8] = b"ratatoskr.release-log-key-copy/1";
 
-/// The log operator's public key for the log `origin`. One secret serves every log of a state
-/// directory. It is made on first use, together with its only copy, at `copy`: an installation
+/// The log operator's public key for the log `origin`. One secret in the state directory gives
+/// every log a key pair of its own. It is made on first use, together with its only copy, at `copy`: an installation
 /// pins this key for good, and the key store cannot leave its machine (docs/RELEASING.md). The
 /// passphrase that opens the copy is returned that one time.
 pub fn log_key(
@@ -340,6 +340,9 @@ pub fn signers(keys: Vec<VerifyingKey>, threshold: u8) -> Result<ReleaseSignerSe
 pub fn channel(configuration: &ReleaseConfiguration) -> Result<Vec<u8>> {
     let set = &configuration.trust.signers;
     signers(set.keys.clone(), set.threshold)?;
+    if configuration.trust.log_key.name() != configuration.trust.origin {
+        return Err(Error::denied("the log key belongs to another line"));
+    }
     let scratch = tempfile::tempdir()?;
     ReleaseChannel::open(scratch.path().join("check.db"), configuration.trust.clone())
         .map_err(domain)?;

@@ -79,8 +79,8 @@ An installation remembers its trust and the newest version in three files: `rele
 ## Set up the channel once
 
 1. Each signer runs `rtkd release signer-key --state-dir DIR` and sends the printed key to the log operator.
-2. The log operator runs `rtkd release log-key --state-dir LOG --origin ORIGIN --copy FILE` for the first line, and the same without `--copy` for every other. One key serves all lines.
-3. Each witness operator writes a declaration and runs `rtkd witness-configure --state-dir DIR --declaration FILE --log-origin ORIGIN --log-key FILE --listen ADDRESS:PORT --certificate DER`, once per certificate in the chain. They give `--log-origin` and `--log-key` once for **every** line of the release, before the witness can be reached. A witness keeps the first key it sees for a name, and anybody can register one, so a stranger could otherwise block a line whose name follows from the scheme above. They put the TLS key at `DIR/witness/tls-key.der` with mode 0600 and run `rtkd witness --state-dir DIR` as a service. The printed record goes to the log operator. The declaration looks like this:
+2. The log operator runs `rtkd release log-key --state-dir LOG --origin ORIGIN --copy FILE` for the first line, and the same without `--copy` for every other. There is one secret, and **one public key per line**: keep each output in a file named after its line, and use it for that line alone.
+3. Each witness operator writes a declaration and runs `rtkd witness-configure --state-dir DIR --declaration FILE --log-origin ORIGIN --log-key FILE --listen ADDRESS:PORT --certificate DER`, once per certificate in the chain. They give `--log-origin` and the `--log-key` of that same line once for **every** line of the release, before the witness can be reached. A witness keeps the first key it sees for a name, and anybody can register one, so a stranger could otherwise block a line whose name follows from the scheme above. They put the TLS key at `DIR/witness/tls-key.der` with mode 0600 and run `rtkd witness --state-dir DIR` as a service. The printed record goes to the log operator. The declaration looks like this:
 
    ```json
    {

@@ -113,6 +113,14 @@ pub fn configure_witness(
         .first()
         .cloned()
         .ok_or_else(|| Error::malformed("a witness needs a log"))?;
+    // A pin is for good, so a key given for the wrong log would end that log. An authority or a
+    // release log names its key after itself; a broker's key has one name for all of its logs.
+    if logs
+        .iter()
+        .any(|log| log.key.name() != log.origin && log.key.name() != rtk_broker::KT_KEY_NAME)
+    {
+        return Err(Error::denied("this key belongs to another log"));
+    }
     let directory = state.join("witness");
     let (keys, signer) = signer(&directory, &declaration.name)?;
     let key = match keys.signing_key(DECLARATION_KEY).map_err(domain)? {
