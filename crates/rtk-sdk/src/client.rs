@@ -1785,7 +1785,11 @@ async fn handle_frame(
             _ => {}
         }
     } else if frame.is::<Receipts>() {
-        endpoint.quorum_receipts(&frame.open()?).await?;
+        let receipts: Receipts = frame.open()?;
+        endpoint.quorum_receipts(&receipts).await?;
+        endpoint
+            .run_changed(move |ctx| crate::activation::receive_receipts(ctx, receipts.receipts))
+            .await?;
     } else if frame.is::<rtk_broker::quorum::QuorumState>() {
         let state: rtk_broker::quorum::QuorumState = frame.open()?;
         endpoint

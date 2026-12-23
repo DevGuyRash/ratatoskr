@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 pub(crate) const CONTROL: &str = "rtk-sdk.gateway-inventory";
 const RECORD: &str = "gateway-inventory";
+/// What a gateway cannot control and therefore declares (§17.4).
+pub const GATEWAY_UNMEDIATED_PATH: &str =
+    "delegate fetch/model providers and their logs are outside Ratatoskr control";
 #[derive(Clone, Debug)]
 pub struct GatewayInventory {
     pub declaration: Signed<EgressDeclaration>,
@@ -244,7 +247,12 @@ impl Endpoint {
             let record = crate::space::load(ctx.tx, space)?;
             let mut host = record.policy.labels.host_parties.clone();
             host.extend(host_parties.iter().cloned());
-            if destinations.iter().any(|d|d.placement.host_operated(&host)) { crate::space::host_export_gate(ctx,&record)?; }
+            if destinations
+                .iter()
+                .any(|d| d.placement.host_operated(&host))
+            {
+                crate::space::host_export_gate(ctx, &record)?;
+            }
             if host_parties.len() > 16 {
                 return Err(Outcome::Malformed.into());
             }
@@ -260,28 +268,40 @@ impl Endpoint {
                     persists_plaintext_to_disk: true,
                     user_backup: false,
                     backup_includes_custodian_keys: false,
-                    unmediated_paths: vec![
-                        "delegate fetch/model providers and their logs are outside Ratatoskr control".into()
-                    ],
+                    unmediated_paths: vec![GATEWAY_UNMEDIATED_PATH.into()],
                     unknown_paths: Vec::new(),
                 },
                 ctx.inner.keys().signing(),
             )?;
             SequencedDeclaration::verify(
-                declaration.clone(), &ctx.inner.keys().verifying_key(), Seq(0), None,
-            ).map_err(|e| SdkError::from(e.outcome()))?;
+                declaration.clone(),
+                &ctx.inner.keys().verifying_key(),
+                Seq(0),
+                None,
+            )
+            .map_err(|e| SdkError::from(e.outcome()))?;
             crate::egress::check_publication(ctx, space, &declaration)?;
             let inventory = Signed::sign(
-                GatewayInventory { declaration, host_parties, org_attestation: None }, ctx.inner.keys().signing(),
+                GatewayInventory {
+                    declaration,
+                    host_parties,
+                    org_attestation: None,
+                },
+                ctx.inner.keys().signing(),
             )?;
-            crate::outbox::queue(ctx, Compose::new(
-                space,
-                record.main_thread,
-                rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
-                    name: CONTROL.into(), body: rtk_codec::to_vec(&inventory)?,
-                }),
-            ))
-        }).await
+            crate::outbox::queue(
+                ctx,
+                Compose::new(
+                    space,
+                    record.main_thread,
+                    rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                        name: CONTROL.into(),
+                        body: rtk_codec::to_vec(&inventory)?,
+                    }),
+                ),
+            )
+        })
+        .await
     }
     pub async fn gateway_inventories(&self, space: SpaceId) -> Result<Vec<GatewayInventory>> {
         self.run(move |ctx| {

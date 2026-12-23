@@ -641,6 +641,7 @@ catalogue! {
     ExtGrant: "ext.grant", 1, ExtensionGrantRequest => RequestView, Request, false, "Send one signed grant of a single extension capability, bound to an instance generation, space, principal and operation.";
     ExtInvoke: "ext.invoke", 1, ExtensionInvokeRequest => ExtensionInvocation, Request, false, "Execute a held extension request in the isolated extension process under separately verified grants.";
     ExtSwap: "ext.swap", 1, ExtensionSwapRequest => ExtensionSwap, Registration, false, "Hot-swap an extension to another provisioned module: quiesce, revoke, migrate, then activate or roll back under a fresh generation.";
+    ExtRemove: "ext.remove", 1, ExtensionRemoveRequest => ExtensionRemoval, Registration, false, "Stop an extension in a space and take back what it declared; its module stays in the operator's catalog.";
     SpaceInventory: "space.inventory", 1, SpaceRequest => SpaceInventoryResult, Read, false, "Read the certified roster, signed plaintext declarations, immutable label history and exported objects.";
     SpaceLabelsSet: "space.labels.set", 1, LabelPolicyRequest => Committed, Identity, false, "Sequence admission and approved-destination policy before it affects labels or admissions.";
     EgressPrepareJoin: "egress.prepare_join", 1, EgressPublishRequest => Empty, Write, false, "Prepare the member declaration carried by a signed join offer, before approved-destination admission.";
@@ -674,6 +675,8 @@ catalogue! {
     Install: "install", 2, InstallRequest => Empty, Identity, false, "Install the signed distribution with platform consent.";
     DaemonStart: "daemon.start", 4, DaemonRequest => crate::dto::DaemonStatus, Identity, false, "Start a daemon role through the supervisor.";
     DaemonStop: "daemon.stop", 4, DaemonRequest => crate::dto::DaemonStatus, Write, false, "Stop a daemon role with owned-task cleanup.";
+    AdapterStatus: "adapter.status", 1, Empty => AdapterStatusResult, Read, false, "Read each local agent's wake tier, classes, activation state and file drop.";
+    AdapterHooks: "adapter.hooks", 1, AdapterHooksRequest => AdapterHooksResult, Registration, false, "Install, inspect or remove Ratatoskr's lifecycle hooks in Claude Code's or Codex's own settings; runs where the settings are, in the rtk CLI.";
     DaemonStatus: "daemon.status", 4, Empty => crate::dto::DaemonStatus, Read, false, "Read daemon roles, earned platform classes and any delivery the broker client holds.";
     Run: "run", 4, RunRequest => RunResult, Secret, false, "Run a tool confined, with scoped per-process secret mounts; return its exit status and scrubbed output.";
     SpaceCreate: "space.create", 6, SpaceCreateRequest => SpaceView, Identity, false, "Create a space from a template and explicit policy.";
@@ -716,6 +719,8 @@ catalogue! {
     AttachmentRead: "attachment.read", 3, AttachmentReadRequest => AttachmentChunk, Read, false, "Read an authorized attachment range.";
     Inbox: "inbox", 4, InboxRequest => InboxPage, Read, false, "Read or long-poll validated inbox entries with their typed content. A message with limited views is listed without it, as awaiting-view.";
     InboxWatch: "inbox.watch", 4, InboxRequest => InboxPage, Read, true, "Stream validated inbox pages over SSE.";
+    InboxHook: "inbox.hook", 1, InboxHookRequest => InboxHookResult, Write, false, "Take the briefing a harness lifecycle hook gives its agent; due wakes are dispatched through tier B.";
+    InboxPresented: "inbox.presented", 1, InboxPresentedRequest => Empty, Write, false, "Report that the messages of a briefing reached the agent's context.";
     Ack: "ack", 3, AckRequest => Committed, Write, false, "Record a member acknowledgment.";
     BudgetApply: "budget.apply", 2, BudgetRequest => Rce<rtk_delivery::BudgetView>, Request, false, "Persist local monetary slices, price versions, reservations, ambiguity and unverified self-reports.";
     BudgetGet: "budget.get", 1, BudgetGetRequest => Rce<rtk_delivery::BudgetView>, Read, false, "Read the durable local ledger and its advisory qualification.";

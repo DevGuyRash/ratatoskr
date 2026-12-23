@@ -627,6 +627,98 @@ fn a_person_reaches_their_agent_without_waiting_for_it() {
     assert_eq!(again["embedded_broker"], true);
 }
 
+/// PRD §11.7, §17.1 tier D: a wake starts the command an operator set for a dormant agent, once,
+/// and the run answers as that agent. The command stands in for `claude -p` or `codex exec`.
+#[cfg(unix)]
+#[test]
+fn a_wake_starts_a_dormant_agent_that_answers_and_the_sender_sees_what_was_proved() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut machine = Installation::new();
+    machine.done(None, &["up"]);
+    let bob = machine.done(Some("bob"), &["up"]);
+    let bob = text(&bob, "principal");
+
+    let workspace = rtk_testkit::private_tempdir().unwrap();
+    let script = workspace.path().join("agent.sh");
+    let rtk = rtk_testkit::bin_path("rtk-cli", "rtk");
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+echo run >> runs
+cat > briefing
+ref=$(sed -n 's/^- wake, .* ref \({{.*}}\)$/\1/p' briefing | head -n 1)
+space=$(printf '%s' "$ref" | sed 's/.*"space":"\([^"]*\)".*/\1/')
+{rtk} --json ack --args "{{\"message\": $ref}}" > ack
+{rtk} --json ack --args "{{\"message\": $ref, \"acted_upon\": true}}" >> ack
+{rtk} --json send --space "$space" --text 'done, says bob' > sent
+"#,
+            rtk = rtk.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    operator_edits(
+        machine.state.path(),
+        &format!(
+            "[agents.bob]\nwake_tier = \"D\"\nwake = \"normal\"\ncommand = [{script:?}]\nworkspace = {:?}\nconfined = false\n",
+            workspace.path()
+        ),
+    );
+    machine.run_daemon();
+    let space = machine.done(None, &["dm", bob]);
+    let id = text(&space, "space");
+    let wake = json!({
+        "space": id,
+        "thread": null,
+        "text": "please deploy",
+        "idempotency_key": rtk_types::RequestId::from_bytes([1; 16]),
+        "reply_to": null,
+        "quote": null,
+        "wake": "normal",
+        "wake_targets": [bob],
+        "retention": null,
+        "burn": null,
+        "derivative_policy": null,
+    });
+    machine.done(None, &["send", "--args", &wake.to_string()]);
+    machine.receives(None, "done, says bob");
+    let read = |name: &str| std::fs::read_to_string(workspace.path().join(name)).unwrap();
+    assert!(read("briefing").contains("  | please deploy\n"));
+
+    machine.eventually("the run is over", || {
+        machine.done(Some("bob"), &["adapter", "status"])["agents"][0]["activation"]["last"]["run"]
+            .is_string()
+            .then_some(())
+    });
+    assert_eq!(read("runs"), "run\n");
+    // The sender's explanation names the tier and what each receipt says.
+    let woken = read("briefing")
+        .lines()
+        .find_map(|line| line.strip_prefix("- wake, ")?.rsplit_once(" ref "))
+        .map(|(_, reference)| serde_json::from_str::<Value>(reference).unwrap())
+        .unwrap();
+    let explain = json!({"target": {"kind": "wake", "id": woken}, "diagram": false}).to_string();
+    machine.eventually("the receipts reach the sender", || {
+        let explained = machine.done(None, &["explain", "--args", &explain]);
+        let kinds: Vec<_> = explained["receipts"]
+            .as_array()?
+            .iter()
+            .map(|receipt| (text(receipt, "kind").to_owned(), receipt["tier"].clone()))
+            .collect();
+        [
+            ("dispatch-attempted", json!("D")),
+            ("injected-into-context", json!("D")),
+            ("acknowledged-by-agent", Value::Null),
+            ("acted-upon", Value::Null),
+        ]
+        .into_iter()
+        .all(|(kind, tier)| kinds.contains(&(kind.to_owned(), tier)))
+        .then_some(())
+    });
+    machine.stop_daemon();
+}
+
 /// PRD §6.4, §6.5, §17.2: one agent asks over MCP, another reads what is asked with the CLI,
 /// claims it and answers, and the first reads the answer.
 #[test]

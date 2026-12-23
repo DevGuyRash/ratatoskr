@@ -81,7 +81,9 @@ pub(crate) struct NativeOpen {
     pub passphrase: Option<rtk_crypto::Passphrase>,
 }
 
+mod adapter;
 pub mod command;
+mod connect;
 mod delegate;
 mod link;
 pub mod session;
@@ -111,6 +113,10 @@ pub enum SurfaceError {
     PrivateState,
     #[error("local API startup failed")]
     Startup,
+    #[error("the daemon ended while it started")]
+    DaemonEnded,
+    #[error("the configured credential already names the agent this command acts as")]
+    TwoAgents,
     #[error(
         "no daemon is running for this state directory: add --start-daemon, or keep one running with `rtk daemon run`"
     )]
@@ -121,20 +127,30 @@ pub enum SurfaceError {
         "this installation belongs to an organization somebody else runs, so it cannot add agents by itself: ask its operator for an invitation (`rtk enroll --issue-ticket`), then run `rtk up --agent NAME --ticket @INVITATION`"
     )]
     NotFounder,
+    #[error(
+        "the organization did not accept this invitation: it works once and lapses, so ask its operator for a new one"
+    )]
+    Invitation,
+    #[error(
+        "the organization did not answer: repeat the same command here with the same invitation, which stays good for this machine"
+    )]
+    Unanswered,
 }
 
 impl HasOutcome for SurfaceError {
     fn outcome(&self) -> Outcome {
         match self {
-            Self::Malformed => Outcome::Malformed,
+            Self::Malformed | Self::TwoAgents => Outcome::Malformed,
             Self::CapabilityAbsent => Outcome::CapabilityAbsent,
             Self::BoundViolated(parameter) => Outcome::BoundViolated {
                 parameter: *parameter,
             },
-            Self::TargetUnavailable | Self::Startup => Outcome::TargetUnavailable,
+            Self::TargetUnavailable | Self::Startup | Self::DaemonEnded | Self::Unanswered => {
+                Outcome::TargetUnavailable
+            }
             Self::Authentication | Self::PrivateState | Self::NoDaemon => Outcome::PolicyDenied,
             Self::NoAgent => Outcome::NotFound,
-            Self::NotFounder => Outcome::NotAdmitted,
+            Self::NotFounder | Self::Invitation => Outcome::NotAdmitted,
             Self::OutcomeUnknown => Outcome::OutcomeUnknown { reason: None },
             Self::TimedOut => Outcome::TimedOut,
         }
@@ -245,6 +261,12 @@ impl SurfaceClient {
         let mut scoped = self.clone();
         scoped.mcp_expiry = Some(expires);
         scoped
+    }
+
+    /// This client under the same call scope as `other`.
+    pub fn scoped_like(mut self, other: &Self) -> Self {
+        self.mcp_expiry = other.mcp_expiry;
+        self
     }
 
     async fn exchange(
@@ -754,7 +776,7 @@ impl DaemonLease {
                     .map_err(|_| SurfaceError::Startup)?
                     .is_some()
                 {
-                    return Err(SurfaceError::Startup);
+                    return Err(SurfaceError::DaemonEnded);
                 }
                 if tokio::time::Instant::now() >= deadline {
                     return Err(SurfaceError::TimedOut);

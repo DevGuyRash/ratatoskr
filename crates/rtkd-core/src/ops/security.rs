@@ -28,9 +28,7 @@ async fn answer(question: SecurityQuestion, context: &DispatchContext) -> Result
     let runtime = context.endpoint()?;
     let endpoint = runtime.endpoint();
     Ok(match question {
-        SecurityQuestion::DeviceOrigin { device } => {
-            SecurityAnswer::membership(endpoint.device_origin(device).await.map_err(domain)?)
-        }
+        SecurityQuestion::DeviceOrigin { device } => device_origin(&runtime, device).await?,
         SecurityQuestion::Growth { space } => SecurityAnswer::pre_send(
             endpoint
                 .growth_since_last_send(space)
@@ -81,8 +79,17 @@ async fn answer(question: SecurityQuestion, context: &DispatchContext) -> Result
                 None => endpoint.spaces().await.map_err(domain)?,
             };
             let missing = synchronize(&runtime, &spaces).await;
-            SecurityAnswer::outcome_unknown(endpoint.unknown_effects(space).await.map_err(domain)?)
+            let inbox = endpoint.unknown_effects(space).await.map_err(domain)?;
+            let unplaced = (inbox.unplaced > 0).then(|| {
+                format!(
+                    "how {} other attempted effect{} ended: the request is not held here",
+                    inbox.unplaced,
+                    if inbox.unplaced == 1 { "" } else { "s" }
+                )
+            });
+            SecurityAnswer::outcome_unknown(inbox)
                 .without(missing)
+                .without(unplaced)
         }
         SecurityQuestion::Guarantee { space, guarantee } => {
             guarantees(&runtime, space, guarantee).await?
@@ -158,35 +165,71 @@ async fn readers(runtime: &EndpointRuntime, space: rtk_types::SpaceId) -> Result
     .without(unknown))
 }
 
+/// Recoveries and re-issues are events of a principal's journal. This principal's own is read
+/// now; another's is known as far as it reached this device, so what may be missing is said.
+async fn device_origin(
+    runtime: &EndpointRuntime,
+    device: rtk_types::DeviceId,
+) -> Result<SecurityAnswer> {
+    let endpoint = runtime.endpoint();
+    let read = match runtime.sequencer().await {
+        Ok(client) => endpoint.sync_identity(&client).await.err().map(domain),
+        Err(error) => Some(error),
+    };
+    let answer = endpoint.device_origin(device).await.map_err(domain)?;
+    let unknown = if answer.principal != runtime.principal() {
+        Some(format!(
+            "a recovery or re-issue of {} that has not reached this device",
+            answer.principal
+        ))
+    } else {
+        read.map(|error| {
+            format!(
+                "a recovery or re-issue since your identity journal was last read ({})",
+                error.outcome()
+            )
+        })
+    };
+    Ok(SecurityAnswer::membership(answer).without(unknown))
+}
+
 async fn visibility(
     runtime: &EndpointRuntime,
     space: rtk_types::SpaceId,
 ) -> Result<SecurityAnswer> {
     use rtk_sdk::HeldVisibility;
-    Ok(
-        match runtime
-            .endpoint()
-            .space_visibility(space)
-            .await
-            .map_err(domain)?
-        {
-            HeldVisibility::Private => SecurityAnswer::visibility(ux::Visibility::Private),
-            HeldVisibility::Listed(card) => SecurityAnswer::visibility(ux::Visibility::Listed {
-                card: Box::new(public_card(*card)?),
-            }),
-            held => {
-                let (handles, mut unknown) = live_handles(runtime, space).await;
-                unknown.push("who holds a handle: whoever was given one can pass it on".to_owned());
-                if held == HeldVisibility::ListingPending {
-                    unknown.push(
-                        "the public card: this space is to be listed and none is published yet"
-                            .to_owned(),
-                    );
-                }
-                SecurityAnswer::visibility(ux::Visibility::Unlisted { handles }).without(unknown)
+    let wider = runtime
+        .endpoint()
+        .published_visibility_differs(space)
+        .await
+        .map_err(domain)?
+        .then(|| {
+            "whether the broker still shows this space as it was: it has not been told of the change yet"
+                .to_owned()
+        });
+    Ok(match runtime
+        .endpoint()
+        .space_visibility(space)
+        .await
+        .map_err(domain)?
+    {
+        HeldVisibility::Private => SecurityAnswer::visibility(ux::Visibility::Private),
+        HeldVisibility::Listed(card) => SecurityAnswer::visibility(ux::Visibility::Listed {
+            card: Box::new(public_card(*card)?),
+        }),
+        held => {
+            let (handles, mut unknown) = live_handles(runtime, space).await;
+            unknown.push("who holds a handle: whoever was given one can pass it on".to_owned());
+            if held == HeldVisibility::ListingPending {
+                unknown.push(
+                    "the public card: this space is to be listed and none is published yet"
+                        .to_owned(),
+                );
             }
-        },
-    )
+            SecurityAnswer::visibility(ux::Visibility::Unlisted { handles }).without(unknown)
+        }
+    }
+    .without(wider))
 }
 
 fn public_card(card: rtk_proto::Card) -> Result<ux::PublicCard> {
@@ -291,7 +334,7 @@ async fn live_handles(
     (handles, unknown)
 }
 
-fn kebab(value: &impl serde::Serialize) -> Result<String> {
+pub(super) fn kebab(value: &impl serde::Serialize) -> Result<String> {
     match serde_json::to_value(value) {
         Ok(Value::String(text)) => Ok(text),
         Ok(Value::Object(fields)) if fields.len() == 1 => {
@@ -413,6 +456,29 @@ async fn consent(runtime: &EndpointRuntime) -> Result<SecurityAnswer> {
         .map(|signed| signed.statement);
     let allowances = endpoint.standing_allowances().await.map_err(domain)?;
     let now = endpoint.now();
+    let told = endpoint.rules_told_to_broker().await.map_err(domain)?;
+    let mut unknown = Vec::new();
+    if let Some((version, told)) = &told {
+        let held = |rule| {
+            manifest
+                .as_ref()
+                .is_some_and(|manifest| manifest.rules.contains(rule))
+        };
+        let gone = told.iter().filter(|rule| !held(*rule)).count();
+        if gone > 0 {
+            unknown.push(format!(
+                "what {gone} rule{} said that the host was told and that you have changed since: the host still knows {}",
+                if gone == 1 { "" } else { "s" },
+                if gone == 1 { "it" } else { "them" },
+            ));
+        }
+        if *version > 1 {
+            unknown.push(
+                "which other rules the host was told earlier: this device keeps only the latest selection"
+                    .to_owned(),
+            );
+        }
+    }
     let mut opt_ins = Vec::new();
     let mut rules = Vec::new();
     for (index, rule) in manifest.iter().flat_map(|m| &m.rules).enumerate() {
@@ -472,8 +538,8 @@ async fn consent(runtime: &EndpointRuntime) -> Result<SecurityAnswer> {
             },
             expiry: rule.expiry(),
             expired,
-            // This endpoint gives no broker a consent filter, the one way a rule is disclosed.
-            disclosed_to_host: false,
+            // A broker filter is the one way a rule leaves this endpoint for the host.
+            disclosed_to_host: told.as_ref().is_some_and(|(_, told)| told.contains(rule)),
             grows_with_membership: allowance.is_some_and(|held| held.grows_with_membership),
             older_than_30_days: allowance.and_then(|held| held.older_than_30_days),
         });
@@ -485,14 +551,13 @@ async fn consent(runtime: &EndpointRuntime) -> Result<SecurityAnswer> {
         bridge_opt_ins: opt_ins,
         controller_separation: separation,
     });
-    Ok(if separation.is_none() {
-        answer.without([
+    if separation.is_none() {
+        unknown.push(
             "where every controller key is held: nobody attested it, so assume your agent can reach one"
                 .to_owned(),
-        ])
-    } else {
-        answer
-    })
+        );
+    }
+    Ok(answer.without(unknown))
 }
 
 async fn controller(runtime: &EndpointRuntime) -> Result<SecurityAnswer> {
@@ -806,7 +871,7 @@ async fn recovery_loss(
     match held {
         Some(0) => {}
         Some(count) => answer.lost.push(format!(
-            "{count} secret{} this custodian holds: a custody backup is sealed to the recovery key and is lost with it.",
+            "{count} secret{} this machine's custodian holds, unless you made a custody backup and still have the key it was sealed to: the recovery code does not open it.",
             if count == 1 { "" } else { "s" }
         )),
         None => unknown.push("how many secrets are in custody: no custodian answered".into()),
@@ -820,11 +885,12 @@ async fn guarantees(
     selected: Option<String>,
 ) -> Result<SecurityAnswer> {
     use rtk_labels::guarantees::{Bounds, catalog, evaluate, lookup};
-    let checked = runtime
+    let rtk_sdk::CheckedConditions { conditions, bounds } = runtime
         .endpoint()
         .checked_conditions(space)
         .await
         .map_err(domain)?;
+    let bounds = Bounds::violated(bounds);
     let ids: Vec<&'static str> = match &selected {
         Some(id) => vec![
             lookup(id)
@@ -836,18 +902,18 @@ async fn guarantees(
     let mut views = Vec::new();
     for id in ids {
         // No verified evidence manifest is consulted, so no assurance is claimed from one.
-        let view = evaluate(id, &Bounds::ok(), &BTreeSet::new(), None).map_err(domain)?;
+        let view = evaluate(id, &bounds, &BTreeSet::new(), None).map_err(domain)?;
         let unmet = view
             .record
             .conditions
             .iter()
-            .filter(|condition| checked.get(&condition.name) == Some(&false))
+            .filter(|condition| conditions.get(&condition.name) == Some(&false))
             .map(|condition| condition.id.clone())
             .collect();
-        views.push(evaluate(id, &Bounds::ok(), &unmet, None).map_err(domain)?);
+        views.push(evaluate(id, &bounds, &unmet, None).map_err(domain)?);
     }
     Ok(SecurityAnswer::guarantee(
         &views,
-        &checked.into_keys().collect(),
+        &conditions.into_keys().collect(),
     ))
 }

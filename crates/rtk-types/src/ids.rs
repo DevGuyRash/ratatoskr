@@ -138,6 +138,10 @@ byte_id!(
     AttemptId, 16, "attempt"
 );
 byte_id!(
+    /// One run of an agent, launched for the wakes that reached it (§11.7).
+    ActivationId, 16, "activation"
+);
+byte_id!(
     /// A ceremony proposal awaiting a human decision (§20.1).
     ProposalId, 16, "proposal"
 );

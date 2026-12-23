@@ -314,6 +314,48 @@ fn register_key(space: SpaceId, name: &str) -> Vec<u8> {
     key
 }
 
+/// The register's current value under the retention decision in force now: a write whose
+/// trigger elapsed burns here, and the register falls back to the write before it.
+pub(crate) fn current_register(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    register: &str,
+) -> Result<std::result::Result<Option<RegisterValue>, Outcome>> {
+    let key = register_key(space, register);
+    loop {
+        let log = register_log(ctx.tx, &key)?;
+        let Some(current) = register_state(&log, register).current().cloned() else {
+            return Ok(Ok(None));
+        };
+        let decision = match receive::message(ctx.tx, space, current.seq)? {
+            Some(held) => crate::dispatch::retention_gate(ctx, held.reference())?,
+            None => Ok(()),
+        };
+        match decision {
+            Ok(()) => {
+                return Ok(Ok(Some(RegisterValue {
+                    seq: current.seq,
+                    value: current.value,
+                })));
+            }
+            Err(Outcome::TargetBurned) => continue,
+            Err(outcome) => return Ok(Err(outcome)),
+        }
+    }
+}
+
+/// The names of the registers ever written in `space`.
+pub(crate) fn register_names(
+    tx: &Tx<'_>,
+    space: SpaceId,
+) -> Result<std::collections::BTreeSet<String>> {
+    Ok(tx
+        .scan::<String>(kind::REGISTER_INDEX, space.as_bytes())?
+        .into_iter()
+        .map(|(_, name)| name)
+        .collect())
+}
+
 /// A register write's message burned: the write is marked burned and its value cleared, so the
 /// register falls back to its previous valid write, or unset (§6.13).
 pub(crate) fn burn_register_write(tx: &Tx<'_>, space: SpaceId, name: &str, seq: Seq) -> Result<()> {
@@ -1872,35 +1914,9 @@ impl Endpoint {
         space: SpaceId,
         register: String,
     ) -> Result<Option<RegisterValue>> {
-        self.run_changed(move |ctx| {
-            let key = register_key(space, &register);
-            // The current write's retention decision now: a write whose trigger elapsed burns
-            // here, and the register falls back to the write before it.
-            loop {
-                let log = register_log(ctx.tx, &key)?;
-                let Some(current) = register_state(&log, &register).current().cloned() else {
-                    return Ok(Ok(None));
-                };
-                let Some(held) = receive::message(ctx.tx, space, current.seq)? else {
-                    return Ok(Ok(Some(RegisterValue {
-                        seq: current.seq,
-                        value: current.value,
-                    })));
-                };
-                match crate::dispatch::retention_gate(ctx, held.reference())? {
-                    Ok(()) => {
-                        return Ok(Ok(Some(RegisterValue {
-                            seq: current.seq,
-                            value: current.value,
-                        })));
-                    }
-                    Err(Outcome::TargetBurned) => continue,
-                    Err(outcome) => return Ok(Err(outcome)),
-                }
-            }
-        })
-        .await?
-        .map_err(SdkError::Outcome)
+        self.run_changed(move |ctx| current_register(ctx, space, &register))
+            .await?
+            .map_err(SdkError::Outcome)
     }
 
     /// Read a register's sequenced write references without decrypting unrelated history.

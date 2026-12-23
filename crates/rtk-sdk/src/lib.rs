@@ -82,6 +82,10 @@ pub mod services {
 }
 
 mod acceptance;
+mod activation;
+pub use activation::{
+    ActivationEnd, ActivationRun, FollowedRegister, OpenRequest, Unread, UnreadPage,
+};
 mod admission_key;
 pub use acceptance::{AcceptanceView, EvidenceCitation};
 mod andon;
@@ -155,7 +159,7 @@ mod governance;
 pub mod identity_ops;
 pub mod installation;
 mod runtime_facts;
-pub use gateway_inventory::GatewayInventory;
+pub use gateway_inventory::{GATEWAY_UNMEDIATED_PATH, GatewayInventory};
 #[cfg(feature = "gateway")]
 mod gateway_read;
 mod handling;
@@ -192,6 +196,7 @@ mod mention;
 mod monetary;
 mod native_broker;
 mod newcomer;
+pub mod provision;
 mod state_control;
 #[cfg(feature = "test-support")]
 pub use newcomer::FalseState;
@@ -204,7 +209,7 @@ mod quiet_hours;
 mod quorum;
 mod reminder;
 pub use reminder::{Reminder, ReminderId};
-pub use security_answers::HeldVisibility;
+pub use security_answers::{CheckedConditions, HeldVisibility};
 mod outbound;
 mod outbox;
 mod posts;
@@ -216,8 +221,8 @@ mod read_claim;
 mod receive;
 mod recovery_evidence;
 mod recovery_handoff;
-pub use identity_ticket::{FirstDeviceDecision, TicketPresented};
-pub use recovery_handoff::RECOVERY_CODE_CONTEXT;
+pub use identity_ticket::{FirstDeviceDecision, TicketBearer, TicketHandoff, TicketPresented};
+pub use recovery_handoff::{RECOVERY_CODE_CONTEXT, ReleasedCode};
 mod broker_consent;
 mod reinitialize;
 mod rejoin;
@@ -267,8 +272,8 @@ pub use bundle::{BundleImport, ImportedItem};
 pub use capability::IssuerKey;
 pub use ceremony::{
     AddedDevice, AdmissionApproval, AirlockDecision, CeremonyLabel, ContradictionDecision,
-    EvidenceGapDecision, GrowthDecision, HumanApprovalDecision, IntroductionDecision,
-    RecoverySetupDecision, RenderedProposal, Separation, TypedDecision,
+    EvidenceGapDecision, GapResolution, GrowthDecision, HumanApprovalDecision,
+    IntroductionDecision, RecoverySetupDecision, RenderedProposal, Separation, TypedDecision,
     complete as verify_confirmation, decision as proposal_decision, proposal as make_proposal,
     render as render_proposal,
 };

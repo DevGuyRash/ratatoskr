@@ -11,6 +11,7 @@ use serde_json::Value;
 use std::{path::PathBuf, sync::Arc};
 use tokio::sync::watch;
 
+pub mod adapter;
 mod airlock;
 mod archive;
 mod backup;
@@ -210,10 +211,19 @@ pub async fn dispatch_with_caller(
             "local API token revoked",
         ));
     }
+    let mut activated = None;
     let context = if let Some(caller) = caller {
         let mut scoped = (*context).clone();
         scoped.caller = Some(caller);
-        if let Some((endpoint, state_dir)) = context.agents.endpoint(caller.token).await {
+        if let Some(run) = context.agents.run(caller.token).await {
+            // An activated agent acts for the principal that was woken, at the class its run
+            // really has (PRD §12.6).
+            activated = Some(run.endpoint.principal());
+            scoped.endpoint = Some(run.endpoint);
+            scoped.state_dir = run.state_dir;
+            scoped.custodian = None;
+            scoped.classes.enforcement = run.class.enforcement;
+        } else if let Some((endpoint, state_dir)) = context.agents.endpoint(caller.token).await {
             scoped.endpoint = Some(endpoint);
             scoped.state_dir = state_dir;
             scoped.custodian = None;
@@ -293,6 +303,7 @@ pub async fn dispatch_with_caller(
                     | OperationId::MessageSearch
                     | OperationId::Inbox
                     | OperationId::InboxWatch
+                    | OperationId::InboxHook
                     | OperationId::RoleList
                     | OperationId::GrantList
                     | OperationId::LinkList
@@ -406,12 +417,15 @@ pub async fn dispatch_with_caller(
     }
     let joins = context.clone();
     let result = match operation {
-        ExtAuthorize | ExtInstall | ExtGrant | ExtInvoke | ExtSwap => {
+        ExtAuthorize | ExtInstall | ExtGrant | ExtInvoke | ExtSwap | ExtRemove => {
             extension::dispatch(operation, request, context).await
         }
         SpaceInventory | SpaceLabelsSet | EgressPrepareJoin | EgressPublish | EgressRefresh
         | EgressAcknowledge | AdmissionReattest | DisclosureDetail => {
             labels::dispatch(operation, request, context).await
+        }
+        AdapterStatus | AdapterHooks | InboxHook | InboxPresented => {
+            adapter::dispatch(operation, request, context).await
         }
         ConfigGet | ConfigSet => config::dispatch(operation, request, context).await,
         DaemonStart | DaemonStop | DaemonStatus | Install => {
@@ -578,6 +592,17 @@ pub async fn dispatch_with_caller(
         | Preflight | Rehearse | Pair => diagnostics::dispatch(operation, request, context).await,
     };
     joins.resume_joins().await;
+    // §6.7 rule 6: an agent whose automatic replies stop asks its controller.
+    if let Some(principal) = activated
+        && operation == OperationId::MessageSend
+        && let Ok(answer) = &result
+        && answer["reply"]["reason"] == message::REPLIES_STOPPED
+    {
+        joins
+            .lifecycle
+            .adapters
+            .needs_controller(principal, message::REPLIES_STOPPED);
+    }
     result
 }
 

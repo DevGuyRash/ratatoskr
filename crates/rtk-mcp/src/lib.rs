@@ -20,7 +20,11 @@ use rtk_cli::{
 use rtk_types::{HasOutcome, Outcome};
 use serde_json::{Value, json};
 use std::sync::Arc;
-use std::{path::Path, sync::OnceLock, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::OnceLock,
+    time::Duration,
+};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
@@ -38,14 +42,105 @@ struct RpcRequest {
 #[derive(Clone)]
 pub struct McpServer {
     client: Option<SurfaceClient>,
+    /// Where to find the daemon again when it is gone.
+    installation: Option<Arc<Installation>>,
     scope: Option<Arc<Scope>>,
+}
+
+/// An installation whose daemon this server uses or runs. The daemon can end with the program
+/// that started it, and its credentials end with it.
+struct Installation {
+    state: PathBuf,
+    agent: Option<String>,
+    current: tokio::sync::Mutex<Current>,
+}
+
+struct Current {
+    client: SurfaceClient,
+    /// Counts the daemons this server has used.
+    generation: u64,
+    lease: Option<DaemonLease>,
+}
+
+impl Installation {
+    async fn connect(
+        state: &Path,
+        agent: Option<&str>,
+    ) -> Result<(SurfaceClient, Option<DaemonLease>), SurfaceError> {
+        let agent = agent.map(|name| rtk_cli::session::Agent {
+            name,
+            create: false,
+            ticket: None,
+        });
+        rtk_cli::session::connect(
+            state,
+            agent,
+            Some(rtk_cli::session::Start {
+                share: true,
+                person: false,
+            }),
+        )
+        .await
+    }
+
+    async fn client(&self) -> (SurfaceClient, u64) {
+        let current = self.current.lock().await;
+        (current.client.clone(), current.generation)
+    }
+
+    /// A client of the daemon that runs now, once the one of `generation` answers no more.
+    async fn again(&self, generation: u64) -> Result<SurfaceClient, SurfaceError> {
+        let mut current = self.current.lock().await;
+        if current.generation == generation {
+            let (client, lease) = Self::connect(&self.state, self.agent.as_deref()).await?;
+            current.client = client;
+            current.generation += 1;
+            if lease.is_some() {
+                current.lease = lease;
+            }
+        }
+        Ok(current.client.clone())
+    }
 }
 
 impl McpServer {
     pub fn new(client: Option<SurfaceClient>) -> Self {
         Self {
             client,
+            installation: None,
             scope: None,
+        }
+    }
+
+    /// End the daemon this server started, if it did.
+    pub async fn close(&self) {
+        if let Some(installation) = &self.installation
+            && let Some(lease) = installation.current.lock().await.lease.take()
+        {
+            lease.shutdown().await;
+        }
+    }
+
+    /// Use the local API once. A daemon that is gone, or that no longer knows this credential,
+    /// has done nothing with the request, which then goes to the installation's next daemon.
+    async fn reach<T, F>(
+        &self,
+        client: &SurfaceClient,
+        attempt: impl Fn(SurfaceClient) -> F,
+    ) -> Result<T, SurfaceError>
+    where
+        F: Future<Output = Result<T, SurfaceError>>,
+    {
+        let Some(installation) = &self.installation else {
+            return attempt(client.clone()).await;
+        };
+        let scoped = |found: SurfaceClient| found.scoped_like(client);
+        let (current, generation) = installation.client().await;
+        match attempt(scoped(current)).await {
+            Err(SurfaceError::TargetUnavailable | SurfaceError::Authentication) => {
+                attempt(scoped(installation.again(generation).await?)).await
+            }
+            result => result,
         }
     }
 
@@ -188,6 +283,7 @@ impl McpServer {
                 Some("MCP tool delegation is disabled"),
             )
         } else {
+            let bytes = bytes.as_slice();
             match &self.client {
                 Some(client) if spec.streaming => {
                     let mut values = Vec::new();
@@ -198,7 +294,11 @@ impl McpServer {
                         .filter(|token| token.is_string() || token.is_number());
                     let deadline = Duration::from_secs(60);
                     let result = tokio::time::timeout(deadline, async {
-                        let mut stream = client.open_stream(spec, &bytes, deadline).await?;
+                        let mut stream = self
+                            .reach(client, |client| async move {
+                                client.open_stream(spec, bytes, deadline).await
+                            })
+                            .await?;
                         while let Some(body) = stream.next_response().await? {
                             if body.len() > MAX_RPC_BYTES.saturating_sub(size) {
                                 return Err(SurfaceError::OutcomeUnknown);
@@ -228,7 +328,12 @@ impl McpServer {
                         Err(error) => reported(spec.id, error.outcome(), Some("local client")),
                     }
                 }
-                Some(client) => match client.call(spec, &bytes, Duration::from_secs(60)).await {
+                Some(client) => match self
+                    .reach(client, |client| async move {
+                        client.call(spec, bytes, Duration::from_secs(60)).await
+                    })
+                    .await
+                {
                     Ok(bytes) => serde_json::from_slice(&bytes)
                         .map_err(|_| (-32_700, "invalid daemon response".to_owned()))?,
                     Err(error) => reported(spec.id, error.outcome(), Some("local client")),
@@ -534,30 +639,31 @@ pub async fn configured_server(
     state_dir: Option<&Path>,
     agent: Option<&str>,
     start_daemon: bool,
-) -> Result<(McpServer, Option<DaemonLease>), SurfaceError> {
+) -> Result<McpServer, SurfaceError> {
     let socket = socket_from_environment(state_dir);
     if let Some(client) = SurfaceClient::from_environment(&socket)? {
-        return Ok((McpServer::new(Some(client)), None));
+        if agent.is_some() {
+            return Err(SurfaceError::TwoAgents);
+        }
+        return Ok(McpServer::new(Some(client)));
     }
     if start_daemon {
         let explicit_socket = std::env::var_os("RTK_API_SOCKET").is_some();
         let state = daemon_state_for_socket(&socket, state_dir, explicit_socket)?;
-        let agent = agent.map(|name| rtk_cli::session::Agent {
-            name,
-            create: false,
-        });
-        let (client, lease) = rtk_cli::session::connect(
-            &state,
-            agent,
-            Some(rtk_cli::session::Start {
-                share: true,
-                person: false,
+        let (client, lease) = Installation::connect(&state, agent).await?;
+        let mut server = McpServer::new(Some(client.clone()));
+        server.installation = Some(Arc::new(Installation {
+            state,
+            agent: agent.map(str::to_owned),
+            current: tokio::sync::Mutex::new(Current {
+                client,
+                generation: 0,
+                lease,
             }),
-        )
-        .await?;
-        return Ok((McpServer::new(Some(client)), lease));
+        }));
+        return Ok(server);
     }
-    Ok((McpServer::new(None), None))
+    Ok(McpServer::new(None))
 }
 
 #[cfg(test)]

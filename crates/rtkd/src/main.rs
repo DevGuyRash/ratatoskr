@@ -6,16 +6,30 @@ use rtk_types::{HasOutcome, Outcome};
 use rtkd_core::{Error, Result, process::ProcessRole, service::Service};
 use std::{io::Read, path::PathBuf, sync::Arc};
 
+#[cfg(all(any(unix, windows), feature = "broker"))]
+mod server;
+
 #[derive(Parser)]
 #[command(name = "rtkd", version)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
 }
-/// Each step reads what the other machine printed on its input, and prints what to carry back.
+/// Every step but `enroll` reads what the other machine printed on its input, and prints what to
+/// carry back.
 #[cfg(any(unix, windows))]
 #[derive(Subcommand)]
 enum DeviceStep {
+    /// Enroll this computer as your first device in an organization whose operator invited you.
+    /// Run `rtk connect` for the same state directory first, and only on a computer of your own
+    /// where no agent runs.
+    Enroll {
+        #[arg(long)]
+        state_dir: PathBuf,
+        /// A file holding the invitation. Whoever has it can use it once, so delete it afterwards.
+        #[arg(long)]
+        invitation: PathBuf,
+    },
     /// Answer `rtk enroll --add-device`: makes this device's keys and new controller keys.
     Join {
         /// A directory of its own for this device's keys.
@@ -194,12 +208,20 @@ enum Command {
         #[command(subcommand)]
         step: OrgRootStep,
     },
-    /// A person's second device (§12.9, §20.1): it holds the controller keys, confirms decisions
-    /// and serves no agent. Run it on a machine or phone the agent cannot reach.
+    /// A person's own devices: the first one enrolls in an organization (§4.2). A second one
+    /// (§12.9, §20.1) holds the controller keys, confirms decisions and serves no agent. Run it on
+    /// a machine or phone the agent cannot reach.
     #[cfg(any(unix, windows))]
     Device {
         #[command(subcommand)]
         step: DeviceStep,
+    },
+    /// Set up and run a server for an organization: a broker, its transparency log and its
+    /// identity authority.
+    #[cfg(all(any(unix, windows), feature = "broker"))]
+    Server {
+        #[command(subcommand)]
+        step: server::Step,
     },
     /// Render and explicitly confirm a decision, or a reveal, on an independently enrolled device.
     #[cfg(any(unix, windows))]
@@ -264,6 +286,10 @@ enum Command {
         #[arg(long)]
         state_dir: PathBuf,
     },
+    /// Internal keeper of one activated agent's run; its plan comes on standard input.
+    #[cfg(any(unix, windows))]
+    #[command(hide = true)]
+    AgentKeeper,
     /// Managed custodian role; bootstrap is received on the supervisor's private pipe.
     Custodian {
         /// Run as the installed custodian of this service, under its own user (§17.5).
@@ -557,10 +583,21 @@ fn entry() -> Result<()> {
         ));
     }
     match cli.command {
+        #[cfg(all(any(unix, windows), feature = "broker"))]
+        Command::Server { step } => runtime()?.block_on(server::run(step)),
+        #[cfg(any(unix, windows))]
+        Command::AgentKeeper => rtkd_core::agent::keeper::run(),
         #[cfg(any(unix, windows))]
         Command::Device { step } => runtime()?.block_on(async {
             use rtkd_core::second_device;
             match step {
+                DeviceStep::Enroll {
+                    state_dir,
+                    invitation,
+                } => {
+                    let invitation = zeroize::Zeroizing::new(std::fs::read_to_string(invitation)?);
+                    rtkd_core::first_device::enroll(&state_dir, &invitation).await
+                }
                 DeviceStep::Join { state_dir } => second_device::join(&state_dir).await,
                 #[cfg(target_os = "linux")]
                 DeviceStep::Admit { service, code } => {
@@ -956,9 +993,21 @@ fn entry() -> Result<()> {
                 runtime()?.block_on(async move {
                     let config = rtk_broker::BrokerConfig::load(&config).map_err(service_error)?;
                     let policy = rtkd_core::extension::load_broker_policy(&config.state.dir)?;
+                    // A server directory put back from a copy says so until its broker served.
+                    let restored =
+                        restored || rtkd_core::server::Layout::restored(&config.state.dir)?;
                     let broker = rtk_broker::launch_with_metadata(&config, restored, policy)
                         .await
-                        .map_err(service_error)?;
+                        .map_err(|error| {
+                            eprintln!("the broker does not start: {error}");
+                            service_error(error)
+                        })?;
+                    if restored {
+                        eprintln!("{}", server::restored(&broker.report));
+                        if broker.mode() == rtk_broker::ServingMode::Serving {
+                            rtkd_core::server::Layout::accept_restore(&config.state.dir)?;
+                        }
+                    }
                     #[cfg(feature = "lan")]
                     let announced = if announce_lan {
                         match rtkd_core::lan::Announced::start(broker.local_addr.port()) {
@@ -1345,8 +1394,9 @@ impl rtkd_core::api::ApiExecutor for Control {
         caller: rtkd_core::api::ApiCaller,
         name: String,
         create: bool,
+        ticket: Option<zeroize::Zeroizing<String>>,
     ) -> Result<rtkd_core::api::AgentCredential> {
-        self.context.named_agent(caller, name, create).await
+        self.context.named_agent(caller, name, create, ticket).await
     }
     async fn revoke_agent(
         &self,
@@ -1572,8 +1622,23 @@ async fn run(
         } else {
             false
         };
+        // A machine that joined somebody else's broker attaches at every start. One that waits
+        // for its identity attaches once it has one, and one that cannot reach the broker now
+        // keeps trying below.
+        let attached = match config.broker_endpoint() {
+            Some(broker) if endpoint.endpoint().identity().await.is_ok() => {
+                match endpoint.start_remote_broker(broker).await {
+                    Ok(()) => true,
+                    Err(error) => {
+                        tracing::warn!(outcome = %error.outcome(), "remote broker unavailable, endpoint remains offline");
+                        false
+                    }
+                }
+            }
+            _ => false,
+        };
         // Only a one-command session must see its broker accept a send before it ends.
-        let embedded_broker = resumed && resume_embedded;
+        let embedded_broker = (resumed || attached) && resume_embedded;
         let (tokens, bootstrap) = rtkd_core::api::bootstrap_token(seed)?;
         let endpoint = Arc::new(endpoint);
         let context = Arc::new(rtkd_core::ops::DispatchContext {
@@ -1640,6 +1705,27 @@ async fn run(
         };
         #[cfg(not(feature = "notify"))]
         drop(custodian_peer);
+        let reattach = config
+            .broker_endpoint()
+            .filter(|_| !attached)
+            .map(str::to_owned)
+            .zip(context.endpoint.clone())
+            .map(|(broker, runtime)| {
+                let stop = context.lifecycle.shutdown.clone();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            () = stop.cancelled() => return,
+                            () = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                        }
+                        if runtime.endpoint().identity().await.is_ok()
+                            && runtime.start_remote_broker(&broker).await.is_ok()
+                        {
+                            return;
+                        }
+                    }
+                })
+            });
         // Keep the principal's identity journal current and publish its state in KT.
         let maintenance = context.endpoint.clone().map(|runtime| {
             tokio::spawn(rtkd_core::identity::run_maintenance(
@@ -1649,14 +1735,21 @@ async fn run(
                 context.lifecycle.shutdown.clone(),
             ))
         });
+        let enrollment = context
+            .endpoint
+            .clone()
+            .filter(|_| config.broker_endpoint().is_some())
+            .map(|runtime| {
+                tokio::spawn(rtkd_core::identity::serve_enrollment(
+                    runtime,
+                    context.clone(),
+                ))
+            });
         let executor = Arc::new(Control {
             context: context.clone(),
             authority_refusal: authority.err(),
         });
-        let socket = config
-            .socket_directory()
-            .map_or_else(|| state_dir.join("api"), PathBuf::from)
-            .join("rtkd.sock");
+        let socket = config.api_socket(&state_dir);
         let caller = rtk_ipc::current_user_id();
         // An installed service serves its operator's account, not its own (§4.9).
         #[cfg(target_os = "linux")]
@@ -1680,6 +1773,19 @@ async fn run(
         };
         #[cfg(not(target_os = "linux"))]
         let api = LocalApi::bind(&socket, caller, tokens, executor, config.loopback()).await?;
+        #[cfg(target_os = "linux")]
+        let serves_other_account = installed.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let serves_other_account = false;
+        // Agents are woken only by a daemon that stays: one that a single command owns would end
+        // the agent with itself (PRD §11.7). Wakes it receives stay due for the next. A shared
+        // one stays: `rtk daemon run`, the user service and `rtk-mcp` keep it.
+        let of_one_command = resume_embedded && !share_token;
+        let agents = if of_one_command || matches!(enroll, rtkd_core::endpoint::EnrollAs::Bridge(_)) {
+            None
+        } else {
+            Some(rtkd_core::agent::AgentWorker::start(context.clone(), serves_other_account).await?)
+        };
         // An installed service has no session behind it to attach its broker.
         #[cfg(target_os = "linux")]
         let attaching = if installed.is_some() {
@@ -1749,6 +1855,9 @@ async fn run(
                 }
             })
             .await;
+        if let Some(agents) = agents {
+            agents.shutdown().await;
+        }
         #[cfg(feature = "notify")]
         {
             if let Some(notify) = notify {
@@ -1779,6 +1888,9 @@ async fn run(
         let _ = secrets.await;
         if let Some(maintenance) = maintenance {
             let _ = maintenance.await;
+        }
+        for task in [reattach, enrollment].into_iter().flatten() {
+            let _ = task.await;
         }
         context.gateway.shutdown().await;
         operator_runtime.stop_monitoring().await;

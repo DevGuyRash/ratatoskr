@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 tempfile.workspace = true
+rtk-adapters.workspace = true
 rtk-api.workspace = true
 rtk-codec.workspace = true
 rtk-crypto.workspace = true

@@ -1421,5 +1421,28 @@
   "space.invite-withdraw": {
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "adapter.status": {},
+  "adapter.hooks": {
+    "harness": "claude-code",
+    "action": "inspect",
+    "directory": null
+  },
+  "inbox.hook": {
+    "event": "SessionStart",
+    "stop_hook_active": false
+  },
+  "inbox.presented": {
+    "messages": [
+      {
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "seq": 7,
+        "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    ]
+  },
+  "ext.remove": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "namespace": "example"
   }
 }

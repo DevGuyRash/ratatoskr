@@ -42,7 +42,43 @@ For a local installation without a running daemon, pass the same `--state-dir` t
 
 ## Files the operator writes
 
-`rtk operator show KIND` prints one of this machine's provisioning files as JSON, and `rtk operator write KIND --from FILE` replaces it once the program that reads it accepts it. A byte string is `base64:…`. The kinds are `kt-trust`, `monitoring`, `public-fetch`, `public-fetch-proof`, `monitor-network`, `extensions`, `metadata-extension`, `custodian-network` and `journal-witnessing`. Files are found in the state directory; an identity authority and a separate broker keep theirs elsewhere, so give `--file PATH` for `monitor-network` and `journal-witnessing`. To start a `monitoring` file, use the output of `rtk operator show kt-trust` as its `kt`. Restart the program to use a new file.
+`rtk operator show KIND` prints one of this machine's provisioning files as JSON: its `value`, in which a byte string is `base64:…`, and the `digest` of the file. Save that, edit `value` and give it back with `rtk operator write KIND --from FILE`. It replaces the file once the program that reads it accepts it. If somebody changed the file since you read it, the answer is `cas-conflict` and nothing is written. For a file that does not exist yet `digest` is `null`. The kinds are `kt-trust`, `monitoring`, `public-fetch`, `public-fetch-proof`, `monitor-network`, `extensions`, `metadata-extension`, `custodian-network` and `journal-witnessing`. Files are found in the state directory; an identity authority and a separate broker keep theirs elsewhere, so give `--file PATH` for `monitor-network` and `journal-witnessing`. To start a `monitoring` file, use the `value` of `rtk operator show kt-trust` as its `kt`. Restart the program to use a new file.
+
+## Waking a local agent
+
+An agent is dormant until a validated wake reaches it (PRD §11.7). Tell the daemon how to start it in `<state-dir>/daemon.toml`, and restart the daemon:
+
+```toml
+[agent]
+wake_tier = "D"                      # a wake starts the command below
+wake = "normal"                      # the highest wake you let through; "none" starts nothing
+command = ["/usr/bin/claude", "-p"]  # program and arguments; no shell reads them
+workspace = "/home/me/agent"         # where it works
+confined = false                     # see below; the default is true
+run_limit = "30m"
+wake_window = "2s"                   # wakes that arrive within it share one run
+pass_environment = ["CODEX_HOME"]    # further variables of the daemon's environment
+file_drop = "/var/lib/agent/inbox"   # also write messages as files (tier F)
+
+[activation]
+concurrency = 4                      # runs at once, over all local agents
+```
+
+Further local agents have the same table under `[agents.<name>]`, with the name from `rtk up --agent`, or `[agents."<principal>"]`. The command gets a briefing on standard input, and `RTK_API_SOCKET` and `RTK_API_TOKEN` for its own endpoint; the token ends with the run. A run that fails, is stopped at its limit or is cut off by a daemon crash is tried again with growing delays. After five failures the message stays in the inbox and its sender is told `failed`.
+
+With `confined = true` the command runs in the platform's sandbox: it sees `/usr`, its workspace and the local API, and has no other network. Where the host cannot build the sandbox the agent is not started. An agent that needs its provider's network, such as `claude -p` or `codex exec`, runs with `confined = false`. Ratatoskr then controls none of its tools, and its enforcement class is X0.
+
+The Linux system install starts no agent: its API answers your account alone, and the agent would run under the service's. Use a user install for that. Hooks and file drop work with both.
+
+`rtk adapter status` shows each agent's wake tier, classes, current state, last run and file drop. Tier C is `capability-absent`: no harness configuration has a signed release record.
+
+To brief an agent you run interactively, install its lifecycle hooks (tier B) and start it with `RTK_AGENT=<name>`, or `RTK_API_TOKEN`, in its environment:
+
+```sh
+rtk adapter hooks install claude-code   # or codex; also: inspect, remove
+```
+
+Every other session is left alone. Codex runs the hooks only after you review them with `/hooks`.
 
 ## Finding a space
 

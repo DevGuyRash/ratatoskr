@@ -32,6 +32,19 @@ This register separates resolved review findings from remaining implementation a
 - **A view shared by two devices of one principal**. `two_daemons_of_one_principal_share_one_view` in `ops_identity_controller` takes a view-once message through one daemon and is refused at the other, with the join set up by the test. No journey through the shipped programs alone proves it yet: add one when a person can link a second device with them (`rtkd device`).
 - **Bridges and their providers**. [The platform journeys](../crates/rtkd-core/tests/bridge_platforms.rs) run the bridge process against fakes of the documented GitHub, Discord, Telnyx, Twilio and Bot Framework APIs, with a custodian that declares SC-2. No live provider has been used. GitHub App installation tokens are not minted, so a GitHub bridge uses a token its operator creates. An operation typed by an account that is linked to nobody, or to someone with no enrolled device, is asked of the members who hold `approval:sign`, and runs under the rights of the one who confirms it. A Bot Framework token does not sign the activity it comes with (§17.3), so a Teams message is only as sure as the connection that carried it.
 
+## Setting up a server
+
+[The guide](operations.md) covers a server, joined machines and their upkeep, and `rtk-e2e/tests/two_machines.rs` drives it. Still open, with what to do by hand until then:
+
+- **A lost server disk ends the server** (PRD §19; `rtkd-core` `server.rs`). `rtkd server init` puts both journals beside the primary database, and a copy restored without independent journals lets members read and accepts nothing else. The broker can keep its journals in an object store (`[journal.object_store]`), but no command sets that up for a server, and nobody has restored one that way. *By hand:* set up a new server and invite everybody again.
+- **Two servers from one backup are not detected** (PRD §19; `rtkd-core` `server/upkeep.rs`). A final backup is marked as used when it is restored. A copy made of it before that carries no mark. *By hand:* delete a final backup once the new server runs.
+- **The organization cannot expel a member** (PRD §4.6, §18.2; `rtkd-core` `identity_authority.rs`). `rtk device revoke` answers `target-unavailable` on every machine that uses a server, the operator's included. *By hand:* remove the member from each space with `rtk space remove`.
+- **Handles of a named organization** (PRD §13.9; `rtkd-core` `identity_authority.rs`). The daemon issues handles for `local.invalid` only, and none on a joined machine. *By hand:* members use principal IDs, which `rtk up` prints.
+- **Independent witnesses have not been tried together with `rtkd server`** (PRD §7.6; `rtkd-core` `server/upkeep.rs`). `rtkd server witnesses` compiles and has never run. *By hand:* a witness operator passes the log's origin and key from `connection.toml` to `rtkd witness-configure`.
+- **Enrollment requests wait in the memory of one broker node** (`rtk-broker` `enrollment_relay.rs`). With several nodes the operator's daemon may be attached to another one. *By hand:* carry the claim that `rtk enroll --ticket` prints with `rtk enroll --redeem` and `--accept`.
+- **A passkey for `localhost` belongs to the computer and to no website** (PRD §4.11; `rtkd-core` `first_device.rs`). Another program of the same account can ask the browser to use it. What it signs names one enrollment, so a person who confirms only steps they started is safe. The page says so. A relying party of the organization's own needs a website that the organization serves.
+- **A certificate from ACME and a real browser** have not been tried against `rtkd server` and `rtkd device enroll`. The ACME client and the WebAuthn verifier have tests of their own.
+
 ## rtk-identity
 
 - **PRD question (recovery signer)**: the PRD's principal key was ruled to be the recovery signer (rotation needs the old signer and one active device, §4.5). The PRD gives no mechanism for replacing a *lost* recovery signer while devices remain; the existing recovery-event machinery has no replacement-signer payload. Decide whether a device-signed replacement with an objection window (vetoable by any other device) is intended before building one.
@@ -172,6 +185,11 @@ The daemon, local API and CLI create, list, inspect, open, revoke and explain L0
     - OAuth itself offers no standard listing, and RFC 7009 revocation needs the token, which the custodian never received.
   - *References:* `.git/review-claude-w2-secrets.md` first review, finding F8; `.git/lane-secrets-report.md` Session 4 "F8: stopped".
 
+## rtk-gateway
+
+- **What a header-only delegate may claim (reading of PRD §13.5 against §17.4)**. §13.5 closes every right whose operation class is `act` to links, bridges and bearer-class delegates. §17.4 gives the R1 class claims and results by name, and its mandatory success case has an agent that can only send a header and a `POST` claim a request and return a result. A gateway's bearer credential may therefore carry `claim` (`rtk_policy::gateway_bearer_allowed`). Links and bridges stay closed to it, and every other `act` right stays closed to all three.
+- **A bearer credential lasts an hour at most (§3.9)**. The operator creates the next one with the same principal. The PRD describes no way for a delegate to renew its own.
+
 ## Local delegates
 
 - **No hosted model for a D1 delegate** (PRD §12.5, §17.5). The sandbox's only network peer is the daemon, so a confined delegate runs local programs, `rtk` and `rtk-mcp`, and cannot call a model provider. A route would be a provider credential used through the custodian's proxy. An agent that calls a hosted model runs as D2.
@@ -217,7 +235,6 @@ Source: the test-robustness worker's original audit, preserved in `.git/worktree
 | `rtk-store-pg/transaction_cleanup.rs:31` | 2 s outer timeout with a 1 s PostgreSQL lock timeout; high sensitivity to delayed rollback/lock cleanup. |
 | `rtk-adapters/pty_runtime/mod.rs:72,86,209` | 5 s connection/read waits and a less-than-2 s drop assertion; process scheduling can cause false failures. |
 | `rtk-adapters/pty_safety.rs:20` | 3 s adversarial matcher budget; CPU contention can resemble an algorithmic regression. |
-| `rtk-adapters/activation.rs:306,395,399` | 5 s child exit, less-than-1 s polling, and 2 s completion bounds; the short bounds are scheduling-sensitive. |
 | `rtk-net/transports.rs:471,482` | Exact five-second equality with paused time; low host sensitivity, but susceptible to timer-rounding assumptions. |
 | `rtk-net/transports.rs:513,518,531,533` | Real I/O followed by 12 s + 8 s advances and a 20–21 s assertion; mixed-clock setup and automatic advancement can distort the budget. |
 | `rtk-net/transports.rs:736` | 3 s advance before resuming real time for address fallback; remaining connection time can race scheduling. |

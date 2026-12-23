@@ -10807,7 +10807,8 @@
                 "call_started": null,
                 "may_reconcile": true
               }
-            ]
+            ],
+            "unplaced": 0
           }
         },
         "text": "1 effect may or may not have happened.",
@@ -10894,5 +10895,96 @@
       "status": "completed"
     },
     "schema": "cli.json.space.invite-withdraw/1"
+  },
+  "adapter.status": {
+    "operation": "adapter.status",
+    "reply": {
+      "result": {
+        "agents": [
+          {
+            "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "wake_tier": "D",
+            "enforcement": "X1",
+            "custodian": "SC-3",
+            "reach": "R3",
+            "wake": "normal",
+            "unavailable": null,
+            "activation": {
+              "state": "dormant",
+              "last": {
+                "run": "activation:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "wakes": 1,
+                "ended_at": 1000,
+                "outcome": null,
+                "detail": "completed"
+              },
+              "needs_controller": null
+            },
+            "file_drop": {
+              "directory": "/var/lib/agent/inbox",
+              "messages": 0,
+              "outcome": null,
+              "protection": "only this account writes here"
+            }
+          }
+        ]
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.adapter.status/1"
+  },
+  "adapter.hooks": {
+    "operation": "adapter.hooks",
+    "reply": {
+      "result": {
+        "path": "/home/me/.claude/settings.json",
+        "changed": false,
+        "installed": [
+          "SessionStart",
+          "UserPromptSubmit",
+          "Stop"
+        ],
+        "conflicting": [],
+        "disabled_by": null,
+        "next_step": null
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.adapter.hooks/1"
+  },
+  "inbox.hook": {
+    "operation": "inbox.hook",
+    "reply": {
+      "result": {
+        "briefing": "One new message.",
+        "shown": [
+          {
+            "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "seq": 7,
+            "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ]
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.inbox.hook/1"
+  },
+  "inbox.presented": {
+    "operation": "inbox.presented",
+    "reply": {
+      "result": {},
+      "status": "completed"
+    },
+    "schema": "cli.json.inbox.presented/1"
+  },
+  "ext.remove": {
+    "operation": "ext.remove",
+    "reply": {
+      "result": {
+        "instance": "registration:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.ext.remove/1"
   }
 }
