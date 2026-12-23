@@ -940,9 +940,13 @@ fn a_view_once_message_is_listed_without_content_and_shown_once() {
             "space": space, "thread": null, "text": words,
             "idempotency_key": rtk_types::RequestId::from_bytes([tag; 16]),
             "reply_to": null, "quote": null, "retention": null, "derivative_policy": null,
-            "burn": ["view-once"],
+            "burn": {"triggers": ["view-once"]},
         });
-        machine.rtk(None, &["send", "--args", &args.to_string()])
+        let sent = machine.rtk(None, &["send", "--args", &args.to_string()]);
+        assert!(
+            sent["status"] == "completed" || sent["outcome"] == "durably-queued",
+            "{sent}"
+        );
     };
     let waiting = |state: &str| {
         machine.eventually(state, || {
@@ -952,8 +956,7 @@ fn a_view_once_message_is_listed_without_content_and_shown_once() {
                 .find(|message| message["state"] == state)
         })
     };
-    let sent = send("for one pair of eyes", 1);
-    assert_ne!(sent["status"], Value::Null, "{sent}");
+    send("for one pair of eyes", 1);
     let listed = waiting("awaiting-view");
     assert!(
         !listed.to_string().contains("pair of eyes"),
