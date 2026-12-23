@@ -217,9 +217,12 @@ where
         }
         let decided = match &ground {
             None => false,
-            Some(RemovalGround::Administrator) => {
-                certificate.admitted_by == rtk_proto::Admitter::Device(caller)
-            }
+            // The daemon the principal began on states itself before it lets any device in, so no
+            // later one gets in front of it. Certificates do not tell: a rotated key is admitted
+            // by its own device, and a recovered device by the recovery signer.
+            Some(RemovalGround::Administrator) => standings
+                .first()
+                .is_some_and(|first| first.statement.device == caller),
             Some(RemovalGround::Confirmed(confirmation)) => {
                 let said = &confirmation.statement;
                 let shown = rtk_proto::rendered_digest(

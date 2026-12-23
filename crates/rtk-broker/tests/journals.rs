@@ -501,7 +501,7 @@ async fn evidence_gap(env: Env) {
 
 /// The key of a further device takes away no device that holds the principal's controllers, with
 /// whatever program it is used: only that device's own confirmation of exactly this removal, or the
-/// device that admitted it on its administrator's word.
+/// device the principal began on, on its administrator's word.
 async fn decided_removal(env: Env) {
     use rtk_identity::{
         ControllerHolding, DeviceStanding, HostMark, IdentityEvent, IdentityRecord,
@@ -526,7 +526,18 @@ async fn decided_removal(env: Env) {
         device.credential = founder.credential.clone();
         device
     };
-    let (phone, tablet, further) = (admitted(), admitted(), admitted());
+    let (phone, mut tablet, mut further) = (admitted(), admitted(), admitted());
+    // A device that rotated its key admitted that key itself (§4.5), which makes it no founder and
+    // does not keep the administrator from removing it.
+    for device in [&mut tablet, &mut further] {
+        device.certificate = certificate(
+            principal,
+            device.device,
+            &device.key,
+            Admitter::Device(device.device),
+            &device.key,
+        );
+    }
     let controllers = [(); 2].map(|()| {
         rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Controller)
     });
@@ -561,6 +572,7 @@ async fn decided_removal(env: Env) {
         (&founder, "server", true, None),
         (&phone, "phone", false, Some(&controllers[0])),
         (&tablet, "tablet", false, Some(&controllers[1])),
+        (&further, "server", true, None),
     ] {
         let standing = DeviceStanding {
             principal,
@@ -631,7 +643,7 @@ async fn decided_removal(env: Env) {
     let reply = stolen.call(&revocation(&phone)).await;
     assert_eq!(refused(&reply), Outcome::SeparationRequired);
     for ground in [
-        // It admitted neither, so no administrator speaks through it.
+        // The principal did not begin on it, so no administrator speaks through it.
         RemovalGround::Administrator,
         // Its own key under the phone's name, and the phone's word about something else.
         confirmed(&further, &phone, yes, apart),

@@ -796,7 +796,8 @@ pub struct DecidedRemoval {
 pub enum RemovalGround {
     /// Its person, on that device itself.
     Confirmed(Box<Signed<rtk_proto::CeremonyConfirmation>>),
-    /// The administrator of an installed service, on the word of the service that admitted it.
+    /// The administrator of an installed service, on the word of that service: the device whose
+    /// statement of itself is the first in the principal's identity journal.
     Administrator,
 }
 
