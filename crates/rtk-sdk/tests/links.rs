@@ -1987,12 +1987,15 @@ async fn published_cards_disclose_org_enrollment_only_for_managed_agents() {
         };
         let world = connect_world(pki, member).await;
         for (version, name) in [(1, "Worker"), (1, "Worker"), (2, "Worker renamed")] {
-            let ack = world
+            let listing = world
                 .client
-                .publish_display_name(name.into())
+                .list_principal(rtk_sdk::CardEdit {
+                    name: Some(name.into()),
+                    ..Default::default()
+                })
                 .await
                 .unwrap();
-            assert_eq!(ack.version, version);
+            assert_eq!(listing.card.unwrap().version, version);
             let response = world
                 .plain(&format!("{}/v1/directory?q=Worker", world.origin()), false)
                 .await;
@@ -2009,7 +2012,7 @@ async fn published_cards_disclose_org_enrollment_only_for_managed_agents() {
                         .contains(&format!("admitted by {} enrollment", world.pki.org))
                 );
             } else {
-                assert_eq!(card.description, "Ratatoskr native endpoint");
+                assert!(!card.description.contains("enrollment"));
             }
         }
         shutdown(world).await;
