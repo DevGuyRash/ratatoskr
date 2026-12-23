@@ -228,6 +228,7 @@ fn admission_verifies_certificate_kt_committer_and_invitee_consent() {
         key_package_ref,
         inviter_principal: inviter,
         join_consent: Some(verified),
+        sequenced_at: now,
     };
     let policy = EndpointAdmissionPolicy {
         space,

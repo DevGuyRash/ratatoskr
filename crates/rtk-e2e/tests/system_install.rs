@@ -66,7 +66,10 @@ fn host(arguments: &[&str]) {
         .filter(|part| named.is_empty() || named.contains(part))
         .collect();
     if parts.is_empty() {
-        println!("system_install: no part has this name; the parts are {:?}", system_install::PARTS);
+        println!(
+            "system_install: no part has this name; the parts are {:?}",
+            system_install::PARTS
+        );
         return;
     }
     let target = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));

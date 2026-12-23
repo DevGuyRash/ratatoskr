@@ -501,7 +501,7 @@ fn freshness_pins_the_log_enforces_bounds_and_expires_with_actual_signatures() {
     assert_eq!(KtError::VerificationStale.to_string(), "verification-stale");
     assert_eq!(
         KtError::VerificationStale.outcome().to_string(),
-        "policy-denied"
+        "verification-stale"
     );
     assert!(matches!(
         eval(

@@ -406,12 +406,12 @@ pub async fn notice() {
     let second = base.alice.link_device(pki, 9401).await;
     let state = tempfile::tempdir().unwrap();
     let custodian = installed_custodian(Service::Endpoint, &ca, &platform).await;
-    let daemon = Daemon::start_in(
+    let daemon = Daemon::start_installed(
         &base,
         &base.alice,
         base.a.clone(),
         state.path().to_owned(),
-        Some(custodian.clone()),
+        custodian.clone(),
         None,
     )
     .await;
@@ -779,12 +779,12 @@ pub async fn mirror() {
         )
         .unwrap(),
     );
-    let bridge_daemon = Daemon::start_in(
+    let bridge_daemon = Daemon::start_installed(
         &base,
         &base.member,
         base.m.clone(),
         state.path().to_owned(),
-        Some(custodian.clone()),
+        custodian.clone(),
         Some(keys),
     )
     .await;

@@ -319,7 +319,7 @@ pub(crate) async fn enroll(
 ) -> Result<(), AuthorityFailure> {
     use data_encoding::HEXLOWER;
     let endpoint = runtime.endpoint();
-    let (provision, who) = runtime.enrollment()?;
+    let provision = runtime.enrollment()?;
     let client = Client::new(provision)?;
     let principal = runtime.principal();
     let denied = || Error::refused(Outcome::NotAdmitted, "device code admission");
@@ -345,7 +345,7 @@ pub(crate) async fn enroll(
             ) => {
                 if result.certificate.statement.principal != principal
                     || result.credential.statement.org != provision.anchor.org
-                    || !who.accepts(
+                    || !runtime.enrolls_as().accepts(
                         result.credential.statement.kind,
                         &result.certificate.statement.key_custody,
                     )
@@ -434,7 +434,7 @@ pub(crate) async fn declaration(
     else {
         return Ok(());
     };
-    let answer = Client::new(&runtime.enrollment()?.0)?
+    let answer = Client::new(runtime.enrollment()?)?
         .call(
             Step::Declare(Box::new(standing), custodian.map(Box::new)),
             None,

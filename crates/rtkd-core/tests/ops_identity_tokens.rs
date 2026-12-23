@@ -1241,6 +1241,7 @@ pub(crate) fn support_create() -> SpaceCreateRequest {
         archive_custodians: vec![],
         witnesses: None,
         kt_max_staleness: None,
+        verified_within: None,
     }
 }
 

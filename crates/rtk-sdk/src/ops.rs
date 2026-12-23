@@ -381,7 +381,8 @@ fn void(error: SdkError) -> Result<Outcome> {
 /// order-dependent state every member derives alike (threads, edits, registers, notices,
 /// reactions, locator keys, admission data), but nothing executable or authority-bearing comes
 /// of it: its request is never runnable, and no approval, claim, result, reconciliation or
-/// ceremony evidence in it counts.
+/// ceremony evidence in it counts. The space's own state is order-dependent state like the rest:
+/// it applies.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_sequenced(
     ctx: &mut Ctx<'_>,
@@ -394,6 +395,7 @@ pub(crate) fn apply_sequenced(
     history_only: bool,
 ) -> Result<Option<Outcome>> {
     let message = annotation.statement.message_ref();
+    let at = annotation.statement.delivered_at;
     crate::mention::track(ctx.tx, record.space, header.statement.thread, sender)?;
     crate::derivation::record(ctx, message, sender, body)?;
     crate::attachment::record(ctx.tx, message, body)?;
@@ -409,6 +411,20 @@ pub(crate) fn apply_sequenced(
             crate::introduction::hold(ctx, record, message, sender, bytes)?;
         }
         Payload::Control(ControlPayload::Domain { name, body: bytes }) => match name.as_str() {
+            // A control of the space's own state applies whatever way it arrived: it is the next
+            // step of the state this device holds, so taking it can only bring that state
+            // forward (§5.1), and leaving it out would part it from every other member's.
+            _ if crate::state_control::of(&body.payload).is_some() => {
+                ctx.tx.raw().execute_batch("SAVEPOINT state_control")?;
+                let applied = crate::state_control::apply(ctx, annotation, header, body);
+                if applied.is_err() {
+                    ctx.tx.raw().execute_batch("ROLLBACK TO state_control")?;
+                }
+                ctx.tx.raw().execute_batch("RELEASE state_control")?;
+                if let Err(error) = applied {
+                    return Ok(Some(void(error)?));
+                }
+            }
             crate::acceptance::CONTROL if !history_only => {
                 if let Err(error) = crate::acceptance::receive(
                     ctx,
@@ -417,15 +433,6 @@ pub(crate) fn apply_sequenced(
                     header.statement.sender_device,
                     bytes,
                 ) {
-                    return Ok(Some(void(error)?));
-                }
-            }
-            crate::space_management::LEAVE_CONTROL if !own && !history_only => {
-                crate::space_management::apply_leave(ctx, record, sender, bytes)?;
-            }
-            crate::space_management::CONTROL if !history_only => {
-                if let Err(error) = crate::space_management::apply(ctx, record.space, sender, bytes)
-                {
                     return Ok(Some(void(error)?));
                 }
             }
@@ -450,7 +457,6 @@ pub(crate) fn apply_sequenced(
                     bytes,
                 )?;
             }
-            #[cfg(feature = "gateway")]
             "link-created" if !history_only => {
                 crate::egress::record_link_declaration(
                     ctx,
@@ -459,6 +465,13 @@ pub(crate) fn apply_sequenced(
                     header.statement.sender_device,
                     bytes,
                 )?;
+            }
+            crate::links::REVOKED_CONTROL => {
+                if let Err(error) =
+                    crate::links::receive_revocation(ctx, record.space, sender, bytes)
+                {
+                    return Ok(Some(void(error)?));
+                }
             }
             crate::egress::REATTEST => {
                 crate::egress::apply_reattestation(ctx, record.space, sender, bytes)?;
@@ -474,14 +487,6 @@ pub(crate) fn apply_sequenced(
             }
             crate::delegate::CONTROL => {
                 crate::delegate::receive(ctx, record.space, sender, bytes)?;
-            }
-            crate::rejoin::READMISSION_CONTROL if !history_only => {
-                crate::rejoin::record_readmission(
-                    ctx,
-                    record.space,
-                    header.statement.sender_device,
-                    bytes,
-                )?;
             }
             crate::derivation::CONSENT_CONTROL if !history_only => {
                 // A projection that is not newer than the one held is refused alike at every
@@ -519,6 +524,20 @@ pub(crate) fn apply_sequenced(
             crate::reporting::CONTROL if !history_only => {
                 crate::reporting::apply(ctx, record.space, sender, bytes)?;
             }
+            crate::space_archive::REQUEST_CONTROL if !own && !history_only => {
+                crate::space_archive::receive_request(
+                    ctx,
+                    record,
+                    annotation.statement.seq,
+                    sender,
+                    header.statement.sender_device,
+                    bytes,
+                )?;
+            }
+            crate::space_archive::PAGE_CONTROL if !own && !history_only => {
+                let device = header.statement.sender_device;
+                crate::space_archive::receive_page(ctx, record, (device, sender), bytes)?;
+            }
             "rtk-sdk.disclosure" => {
                 crate::effect::receive_disclosure(ctx, record.space, sender, bytes)?;
             }
@@ -526,13 +545,13 @@ pub(crate) fn apply_sequenced(
                 crate::mention::apply(ctx, record, sender, bytes)?;
             }
             crate::verification::CONTROL if !history_only => {
-                crate::verification::observe(ctx, rtk_codec::from_slice(bytes)?)?;
-            }
-            crate::authority::CONTROL if !history_only => {
-                if let Err(error) = crate::authority::check_update(ctx, record, bytes) {
-                    return Ok(Some(void(error)?));
-                }
-                crate::authority::apply(ctx, &mut record.clone(), bytes)?;
+                crate::verification::receive(
+                    ctx,
+                    record.space,
+                    (sender, header.statement.sender_device),
+                    (message.seq, at),
+                    bytes,
+                )?;
             }
             space::THREAD_CONTROL | space::RETAINED_THREAD_CONTROL => {
                 if let Err(error) = crate::space_management::apply_thread(
@@ -570,7 +589,9 @@ pub(crate) fn apply_sequenced(
                     tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored a device-set notice");
                 }
             }
-            crate::device_rotation::DEVICE_ROTATION_CONTROL if !history_only && !own => {
+            // Also from a stale bundle: the statement authenticates itself and only adds to the
+            // device's history, and the commit that installs the new key waits for it.
+            crate::device_rotation::DEVICE_ROTATION_CONTROL if !own => {
                 if let Err(error) = crate::device_rotation::receive(ctx, sender, bytes) {
                     tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored a device-key rotation");
                 }
@@ -580,25 +601,20 @@ pub(crate) fn apply_sequenced(
                     tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored an org-root statement");
                 }
             }
-            crate::governance::ROLE_CONTROL if !history_only => {
-                if let Err(error) = crate::governance::apply_role_update(ctx, record, sender, bytes)
-                {
+            // A withdrawal's authority is its release signature and it only ever refuses more,
+            // so one read from history applies as a live one does (§23.4).
+            crate::withdrawal::CONTROL => {
+                if let Err(error) = crate::withdrawal::receive(ctx, bytes) {
                     return Ok(Some(void(error)?));
                 }
             }
-            crate::governance::GRANT_REVOKE_CONTROL if !history_only => {
-                if let Err(error) =
-                    crate::governance::apply_grant_revocation(ctx, record, sender, bytes)
-                {
-                    return Ok(Some(void(error)?));
-                }
-            }
-            space::ADMISSION_CONTROL if !history_only => {
+            // What the Add it precedes is checked against: a commit applies from history too.
+            space::ADMISSION_CONTROL => {
                 if let Err(error) = space::record_admission_data(
                     ctx,
                     record.space,
                     header.statement.sender_device,
-                    annotation.statement.seq,
+                    (annotation.statement.seq, at),
                     bytes,
                 ) {
                     return Ok(Some(void(error)?));
@@ -608,7 +624,7 @@ pub(crate) fn apply_sequenced(
                 // Every key is kept; a key becomes the one new locators use when it is the
                 // space's first, or a `space:admin` holder rotated to it (§6.12).
                 let first = current_locator_key(ctx.tx, record.space)?.is_none();
-                let rotation = record.policy.holds(sender, "space:admin");
+                let rotation = record.policy.holds_at(sender, "space:admin", at);
                 record_locator_key(ctx.tx, record.space, bytes, first || rotation)?;
             }
             crate::safety::CONTROL if !history_only => {
@@ -653,9 +669,6 @@ pub(crate) fn apply_sequenced(
                 ) {
                     return Ok(Some(void(error)?));
                 }
-            }
-            crate::andon::ANDON_CONTROL | crate::andon::LEGACY_ANDON_CONTROL if !history_only => {
-                crate::andon::apply(ctx.tx, record, sender, name, bytes)?;
             }
             crate::approval::CEREMONY_CONTROL if !history_only => {
                 crate::approval::record_ceremony(
@@ -709,6 +722,7 @@ pub(crate) fn apply_sequenced(
                     checkpoint: checkpoint.clone(),
                     kt_checkpoint: crate::verification::note(ctx.tx)?,
                 },
+                at,
             )?;
         }
         Payload::Control(ControlPayload::Attempt(attempt)) if !history_only => {
@@ -729,7 +743,7 @@ pub(crate) fn apply_sequenced(
             let key = register_key(record.space, &write.register);
             let mut log = register_log(ctx.tx, &key)?;
             let mut register = register_state(&log, &write.register);
-            let entitled = record.policy.holds(sender, "send");
+            let entitled = record.policy.holds_at(sender, "send", at);
             let result = register.apply(
                 message.seq,
                 write.clone(),
@@ -866,12 +880,15 @@ pub(crate) fn apply_sequenced(
                     let key = seq_key(target.space, target.seq);
                     if let Some(mut pinned) = ctx.tx.get::<NoticeRecord>(kind::NOTICE, &key)?
                         && pinned.message == target
-                        && (pinned.author == sender || record.policy.holds(sender, "space:admin"))
+                        && (pinned.author == sender
+                            || record.policy.holds_at(sender, "space:admin", at))
                     {
                         pinned.cancelled = true;
                         ctx.tx.put(kind::NOTICE, &key, &pinned)?;
                         // Cancellation is encoded by an empty payload, independent of clock skew.
-                        if !notice.text.is_empty() && record.policy.holds(sender, "notice:post") {
+                        if !notice.text.is_empty()
+                            && record.policy.holds_at(sender, "notice:post", at)
+                        {
                             ctx.tx.put_with_secret(
                                 kind::NOTICE,
                                 &seq_key(record.space, message.seq),
@@ -888,7 +905,7 @@ pub(crate) fn apply_sequenced(
                     }
                 }
                 Some(_) => {}
-                None if record.policy.holds(sender, "notice:post") => {
+                None if record.policy.holds_at(sender, "notice:post", at) => {
                     ctx.tx.put_with_secret(
                         kind::NOTICE,
                         &seq_key(record.space, message.seq),
@@ -993,7 +1010,7 @@ fn approval_statement(
 ) -> Result<Approval> {
     let record = space::load(ctx.tx, request.space)?;
     let principal = ctx.principal()?;
-    if !record.policy.holds(principal, "approval:sign") {
+    if !record.policy.holds_at(principal, "approval:sign", ctx.now) {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
     Ok(Approval {
@@ -1391,7 +1408,7 @@ impl Endpoint {
             let record = space::load(ctx.tx, space)?;
             let me = ctx.principal()?;
             space::require_sendable(&record)?;
-            if !record.policy.holds(me, "read") {
+            if !record.policy.holds_at(me, "read", ctx.now) {
                 return Err(Outcome::PolicyDenied.into());
             }
             ctx.tx.put(
@@ -1803,7 +1820,7 @@ impl Endpoint {
         }
         self.run(move |ctx| {
             let record = space::load(ctx.tx, space)?;
-            if !record.policy.holds(ctx.principal()?, "read") {
+            if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
                 return Err(Outcome::NotVisible.into());
             }
             let mut cursor = after.map(|seq| seq_key(space, seq));
@@ -1933,6 +1950,12 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let pending = crate::ceremony::pending(ctx.tx, proposal)?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            #[cfg(feature = "calls")]
+            if let crate::TypedDecision::CallRecording(decision) =
+                crate::ceremony::decision(&pending)?
+            {
+                return crate::calls::confirm_recording(ctx, pending, confirmation, decision);
+            }
             if let crate::TypedDecision::EgressExpansion {
                 space,
                 sequence,
@@ -2234,7 +2257,7 @@ impl Endpoint {
                 }
                 if !space::load(ctx.tx, space)?
                     .policy
-                    .holds(ctx.principal()?, "claim")
+                    .holds_at(ctx.principal()?, "claim", ctx.now)
                 {
                     return Err(Outcome::PolicyDenied.into());
                 }
@@ -2416,7 +2439,10 @@ impl Endpoint {
     pub async fn rotate_locator_key(&self, space: SpaceId) -> Result<()> {
         self.run_changed(move |ctx| {
             let record = space::load(ctx.tx, space)?;
-            if !record.policy.holds(ctx.principal()?, "space:admin") {
+            if !record
+                .policy
+                .holds_at(ctx.principal()?, "space:admin", ctx.now)
+            {
                 return Err(SdkError::Outcome(Outcome::PolicyDenied));
             }
             new_locator_key(ctx, &record)?;
@@ -2437,7 +2463,10 @@ impl Endpoint {
     ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
             let record = space::load(ctx.tx, space)?;
-            if !record.policy.holds(ctx.principal()?, "notice:post") {
+            if !record
+                .policy
+                .holds_at(ctx.principal()?, "notice:post", ctx.now)
+            {
                 return Err(SdkError::Outcome(Outcome::PolicyDenied));
             }
             outbox::queue(
@@ -2472,7 +2501,7 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let record = space::load(ctx.tx, space)?;
             let me = ctx.principal()?;
-            if !record.policy.holds(me, "notice:post") {
+            if !record.policy.holds_at(me, "notice:post", ctx.now) {
                 return Err(SdkError::Outcome(Outcome::PolicyDenied));
             }
             let pinned = ctx
@@ -2481,7 +2510,7 @@ impl Endpoint {
                 .filter(|pinned| pinned.message == supersedes)
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
             if supersedes.space != space
-                || (pinned.author != me && !record.policy.holds(me, "space:admin"))
+                || (pinned.author != me && !record.policy.holds_at(me, "space:admin", ctx.now))
             {
                 return Err(SdkError::Outcome(Outcome::PolicyDenied));
             }
@@ -2512,7 +2541,7 @@ impl Endpoint {
                 .get::<NoticeRecord>(kind::NOTICE, &seq_key(notice.space, notice.seq))?
                 .filter(|pinned| pinned.message == notice)
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            if pinned.author != me && !record.policy.holds(me, "space:admin") {
+            if pinned.author != me && !record.policy.holds_at(me, "space:admin", ctx.now) {
                 return Err(SdkError::Outcome(Outcome::PolicyDenied));
             }
             outbox::queue(
@@ -2549,7 +2578,7 @@ impl Endpoint {
                 .filter(|held| held.reference() == message)
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
             let me = ctx.principal()?;
-            if held.sender != me && !record.policy.holds(me, "burn") {
+            if held.sender != me && !record.policy.holds_at(me, "burn", ctx.now) {
                 return Err(SdkError::Outcome(Outcome::PolicyDenied));
             }
             let mut envelope = record.policy.envelope()?;

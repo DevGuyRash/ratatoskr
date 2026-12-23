@@ -46,7 +46,7 @@ async fn approve(
     }
     let runtime = EndpointRuntime::open(state).await?;
     let identity = runtime.endpoint().identity().await.map_err(domain)?;
-    let (provision, _) = runtime.enrollment()?;
+    let provision = runtime.enrollment()?;
     let now = runtime.endpoint().now();
     if identity.credential.statement.kind != PrincipalKind::Human
         || identity.credential.statement.org != provision.anchor.org

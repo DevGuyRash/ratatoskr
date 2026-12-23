@@ -194,7 +194,7 @@ pub(crate) fn step(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
 fn advance(ctx: &mut Ctx<'_>, mut pending: Pending, mut record: space::SpaceRecord) -> Result<()> {
     let space = record.space;
     // What this device already sealed in the space goes first.
-    if outbox::first_open(ctx.tx, space)?
+    if outbox::first_open(ctx, space)?
         .is_some_and(|entry| !matches!(entry.state, EntryState::Queued))
     {
         return Ok(());

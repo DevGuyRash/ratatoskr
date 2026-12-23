@@ -52,6 +52,7 @@ fn creation() -> SpaceCreateRequest {
         archive_custodians: vec![],
         witnesses: None,
         kt_max_staleness: None,
+        verified_within: None,
     }
 }
 
@@ -268,6 +269,7 @@ async fn fork_attachments(backend: Backend) {
                 group: Default::default(),
                 witness_k: None,
                 kt_max_staleness: None,
+                verified_within: None,
             },
             false,
         )
@@ -405,6 +407,7 @@ async fn fork_attachments(backend: Backend) {
                 group: Default::default(),
                 witness_k: None,
                 kt_max_staleness: None,
+                verified_within: None,
             },
             false,
         )

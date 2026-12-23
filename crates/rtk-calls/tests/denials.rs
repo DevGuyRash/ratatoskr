@@ -1,7 +1,7 @@
 #![cfg(feature = "test-support")]
 mod common;
 use common::CallFixture;
-use rtk_calls::{BuildGate, Error, keys::*, machine::*, media::*};
+use rtk_calls::{Error, keys::*, machine::*, media::*};
 use rtk_types::{DeviceId, HasOutcome, Outcome, SpaceId};
 use std::time::Instant;
 
@@ -27,12 +27,11 @@ fn missing_rights_roster_and_invalid_bandwidth_are_refused() {
         administer: false,
     };
     assert!(matches!(
-        Call::start(BuildGate::for_test(), auth, request.clone()),
+        Call::start(auth, request.clone()),
         Err(Error::PolicyDenied)
     ));
     assert!(matches!(
         Call::start(
-            BuildGate::for_test(),
             Authority {
                 device: other,
                 start: true,
@@ -43,7 +42,6 @@ fn missing_rights_roster_and_invalid_bandwidth_are_refused() {
         Err(Error::PolicyDenied)
     ));
     let mut call = Call::start(
-        BuildGate::for_test(),
         Authority {
             start: true,
             ..auth
@@ -53,7 +51,6 @@ fn missing_rights_roster_and_invalid_bandwidth_are_refused() {
     .unwrap();
     assert!(matches!(
         call.join(
-            BuildGate::for_test(),
             Authority {
                 join: false,
                 ..auth
@@ -95,9 +92,8 @@ fn negotiation_refuses_nonconforming_and_unauthorized_peers() {
     let mut fixture = CallFixture::new();
     let now = Instant::now();
     let address = "127.0.0.1:45000".parse().unwrap();
-    let mut forwarder = Forwarder::new(BuildGate::for_test(), &fixture.call, address, now).unwrap();
+    let mut forwarder = Forwarder::new(&fixture.call, address, now).unwrap();
     let (mut endpoint, offer, _) = Endpoint::new(
-        BuildGate::for_test(),
         fixture.keys(0),
         3,
         SpeakingMode::Hidden,
@@ -143,7 +139,6 @@ fn admission_errors_preserve_typed_outcomes_and_local_reasons() {
     let duplicate = fixture
         .call
         .join(
-            BuildGate::for_test(),
             Authority {
                 device,
                 start: true,
@@ -158,9 +153,8 @@ fn admission_errors_preserve_typed_outcomes_and_local_reasons() {
 
     let now = Instant::now();
     let address = "127.0.0.1:45100".parse().unwrap();
-    let mut forwarder = Forwarder::new(BuildGate::for_test(), &fixture.call, address, now).unwrap();
+    let mut forwarder = Forwarder::new(&fixture.call, address, now).unwrap();
     let (_, offer, _) = Endpoint::new(
-        BuildGate::for_test(),
         fixture.keys(0),
         3,
         SpeakingMode::Hidden,
@@ -198,7 +192,6 @@ fn admission_errors_preserve_typed_outcomes_and_local_reasons() {
 fn machine_admission_uses_conformance_derived_from_the_offer() {
     let mut fixture = CallFixture::new();
     let (_, offer, _) = Endpoint::new(
-        BuildGate::for_test(),
         fixture.keys(0),
         3,
         SpeakingMode::Hidden,
@@ -226,7 +219,7 @@ fn machine_admission_uses_conformance_derived_from_the_offer() {
         // Visible-mode offers are valid profiles, but cannot authorize a hidden join.
         let profile = validate_offer(&bad, 3, SpeakingMode::Visible).unwrap();
         assert!(matches!(
-            fixture.call.join(BuildGate::for_test(), authority, profile),
+            fixture.call.join(authority, profile),
             Err(Error::Nonconforming)
         ));
         assert!(!fixture.call.participants().contains_key(&device));
@@ -238,7 +231,6 @@ fn machine_admission_uses_conformance_derived_from_the_offer() {
     fixture
         .call
         .join(
-            BuildGate::for_test(),
             authority,
             validate_offer(&offer, 3, SpeakingMode::Hidden).unwrap(),
         )
@@ -264,7 +256,6 @@ fn start_refuses_invalid_bandwidth_as_malformed() {
         },
     ] {
         let error = Call::start(
-            BuildGate::for_test(),
             Authority {
                 device,
                 start: true,
@@ -321,7 +312,6 @@ fn epoch_handoff_cannot_change_identity_call_or_counter_reservation() {
     fixture
         .call
         .join(
-            BuildGate::for_test(),
             Authority {
                 device,
                 start: true,
@@ -364,7 +354,6 @@ fn stale_call_snapshots_cannot_readmit_departed_devices() {
         let now = Instant::now();
         let address = "127.0.0.1:45200".parse().unwrap();
         let (_, offer, _) = Endpoint::new(
-            BuildGate::for_test(),
             fixture.keys(0),
             3,
             SpeakingMode::Hidden,
@@ -374,8 +363,7 @@ fn stale_call_snapshots_cannot_readmit_departed_devices() {
         )
         .unwrap();
         let stale = fixture.call.clone();
-        let mut forwarder =
-            Forwarder::new(BuildGate::for_test(), &fixture.call, address, now).unwrap();
+        let mut forwarder = Forwarder::new(&fixture.call, address, now).unwrap();
         forwarder.join(&fixture.call, device, &offer, now).unwrap();
         match departure {
             "leave" => fixture.call.leave(device).unwrap(),
@@ -412,10 +400,9 @@ fn stale_call_snapshots_cannot_readmit_departed_devices() {
             // Join must also advance the accepted snapshot, even without SyncCall.
             fixture
                 .call
-                .join(BuildGate::for_test(), authority, SendProfile::HIDDEN_AUDIO)
+                .join(authority, SendProfile::HIDDEN_AUDIO)
                 .unwrap();
-            let mut forwarder =
-                Forwarder::new(BuildGate::for_test(), &stale, address, now).unwrap();
+            let mut forwarder = Forwarder::new(&stale, address, now).unwrap();
             forwarder.join(&fixture.call, device, &offer, now).unwrap();
             forwarder.leave(device);
             assert!(matches!(
@@ -441,9 +428,8 @@ proptest::proptest! {
         let mut fixture = CallFixture::new();
         let now = Instant::now();
         let address = "127.0.0.1:46000".parse().unwrap();
-        let mut forwarder = Forwarder::new(BuildGate::for_test(), &fixture.call, address, now).unwrap();
+        let mut forwarder = Forwarder::new(&fixture.call, address, now).unwrap();
         let (mut endpoint, offer, _) = Endpoint::new(
-            BuildGate::for_test(),
             fixture.keys(0),
             3,
             SpeakingMode::Hidden,
@@ -457,4 +443,39 @@ proptest::proptest! {
         let mut crypto = MediaCrypto::new(fixture.keys(0)).unwrap();
         let _ = crypto.decrypt(&bytes);
     }
+}
+
+#[test]
+fn offers_and_answers_must_parse_before_they_are_admitted() {
+    let mut fixture = CallFixture::new();
+    let forwarder_at = "127.0.0.1:45300".parse().unwrap();
+    let (_, offer, _) = Endpoint::new(
+        fixture.keys(0),
+        3,
+        SpeakingMode::Hidden,
+        "127.0.0.1:45301".parse().unwrap(),
+        forwarder_at,
+        Instant::now(),
+    )
+    .unwrap();
+    let device = fixture.devices[0].certificate.device;
+    // The payload type is out of range: every line the join profile counts is intact, but the
+    // adopted SDP parser refuses it, so a receiver that stopped at the profile would admit an
+    // offer its forwarder can never answer.
+    let poisoned = |sdp: &str| sdp.replace("UDP/TLS/RTP/SAVPF 111", "UDP/TLS/RTP/SAVPF 99999");
+    assert!(matches!(
+        validate_offer(&poisoned(&offer), 3, SpeakingMode::Hidden),
+        Err(Error::Malformed)
+    ));
+    validate_offer(&offer, 3, SpeakingMode::Hidden).unwrap();
+    // The answer a forwarder gives is admitted; the same answer with the same defect is not.
+    let mut forwarder = Forwarder::new(&fixture.call, forwarder_at, Instant::now()).unwrap();
+    let (answer, _) = forwarder
+        .join(&fixture.call, device, &offer, Instant::now())
+        .unwrap();
+    validate_answer(&answer, forwarder_at).unwrap();
+    assert!(matches!(
+        validate_answer(&poisoned(&answer), forwarder_at),
+        Err(Error::Malformed)
+    ));
 }

@@ -474,7 +474,8 @@ impl Release {
     /// Installer options for `executable` with its release record, and its conformance record.
     fn options(&self, executable: &Path, conformance: bool) -> Vec<String> {
         let (version, digest) = self.version(executable);
-        let from = (version < self.accepted.load(Ordering::Relaxed)).then(|| self.accepted.load(Ordering::Relaxed));
+        let from = (version < self.accepted.load(Ordering::Relaxed))
+            .then(|| self.accepted.load(Ordering::Relaxed));
         self.accepted.store(version, Ordering::Relaxed);
         let record = self
             .desk

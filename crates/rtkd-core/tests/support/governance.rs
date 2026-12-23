@@ -141,6 +141,14 @@ impl Fixture {
     }
     /// The fixture with `count` member daemons whose broker reads `clock`.
     pub async fn with_broker_clock(count: usize, clock: Arc<dyn Clock>) -> Self {
+        Self::build(count, clock, false).await
+    }
+    /// The fixture whose last member the others never met: no identity facts of it are held
+    /// anywhere but at itself, and it holds none of theirs.
+    pub async fn with_stranger(count: usize) -> Self {
+        Self::build(count, Arc::new(SystemClock), true).await
+    }
+    async fn build(count: usize, clock: Arc<dyn Clock>, stranger: bool) -> Self {
         let dirs: Vec<_> = (0..count).map(|_| tempfile::tempdir().unwrap()).collect();
         let a = Arc::new(EndpointRuntime::open(dirs[0].path()).await.unwrap());
         let anchor = a.broker_anchor().await.unwrap();
@@ -337,8 +345,11 @@ impl Fixture {
             )),
             ..Default::default()
         };
-        for member in &members {
-            for (facts, posture) in facts.iter().zip(&postures) {
+        for (index, member) in members.iter().enumerate() {
+            for (other, (facts, posture)) in facts.iter().zip(&postures).enumerate() {
+                if stranger && (index == count - 1) != (other == count - 1) {
+                    continue;
+                }
                 member
                     .endpoint()
                     .record_principal(facts.clone())

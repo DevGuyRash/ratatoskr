@@ -226,9 +226,7 @@ pub async fn confirm_device(state: &Path, reveal: bool) -> Result<()> {
         return confirm_reveal(&endpoint, keys.as_ref(), &key).await;
     }
     let mut input = DeviceInput::stdin();
-    let proposal: rtk_proto::Proposal = input
-        .artifact("proposal", "confirmation proposal")
-        .await?;
+    let proposal: rtk_proto::Proposal = input.artifact("proposal", "confirmation proposal").await?;
     if proposal.principal != endpoint.principal() || endpoint.endpoint().now() >= proposal.expiry {
         return Err(Error::refused(
             Outcome::PolicyDenied,
@@ -237,10 +235,7 @@ pub async fn confirm_device(state: &Path, reveal: bool) -> Result<()> {
     }
     if proposal.class != rtk_proto::CeremonyClass::SecretActivation {
         let (text, digest) = render(&proposal)?;
-        return confirm(
-            &endpoint, &key, &mut input, &proposal, &text, digest, &[],
-        )
-        .await;
+        return confirm(&endpoint, &key, &mut input, &proposal, &text, digest, &[]).await;
     }
     let (policy, _) = crate::ops::secret::activation_decision(&proposal.decision)?;
     // The grants are rendered and covered by the confirmed digest; they leave this device
@@ -417,9 +412,8 @@ async fn confirm_reveal(
     )?;
     output.flush()?;
     let mut input = DeviceInput::stdin();
-    let proposal: rtk_proto::Proposal = input
-        .artifact("proposal", "secret reveal proposal")
-        .await?;
+    let proposal: rtk_proto::Proposal =
+        input.artifact("proposal", "secret reveal proposal").await?;
     let decision: crate::ops::secret::RevealDecision = rtk_codec::from_slice(&proposal.decision)
         .map_err(|_| Error::malformed("secret reveal decision"))?;
     // A proposal for any other key would let whoever relayed it read the value.

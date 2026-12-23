@@ -34,6 +34,9 @@ use crate::store::{Tx, kind};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::large_enum_variant)]
 pub enum TypedDecision {
+    /// A declared, ledgered recording of a call at the confirming principal's endpoint (§6.14).
+    #[cfg(feature = "calls")]
+    CallRecording(crate::calls::CallRecordingDecision),
     /// CER-6b for newly declared plaintext recipients, bound to the sequenced change.
     EgressExpansion {
         space: SpaceId,
@@ -119,6 +122,8 @@ impl<'de> Deserialize<'de> for RecoverySetupDecision {
 impl TypedDecision {
     fn class(&self) -> CeremonyClass {
         match self {
+            #[cfg(feature = "calls")]
+            TypedDecision::CallRecording(_) => CeremonyClass::DestinationGrowth,
             TypedDecision::OutgoingInvitation { .. } => CeremonyClass::AirlockAsk,
             TypedDecision::SpaceFork { .. } => CeremonyClass::HumanApproval,
             TypedDecision::Identity(decision) => decision.class(),
@@ -263,6 +268,10 @@ fn render_key(key: &rtk_proto::KeyMaterial) -> String {
 fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<String> {
     let mut text = String::new();
     match decision {
+        #[cfg(feature = "calls")]
+        TypedDecision::CallRecording(value) => {
+            text.push_str(&format!("Record the call announced at sequence {} in space {}. Recorder: {}. Plaintext destination: {} (this endpoint's disk). Every participant is notified before recording starts. Call media is unproven in this build.\n", value.announcement.seq.0, value.announcement.space, value.recorder, value.destination.name));
+        }
         TypedDecision::EgressExpansion {
             space,
             sequence,
@@ -684,6 +693,10 @@ fn render_arguments(value: &HumanApprovalDecision) -> Result<String> {
             &value.args,
         )?
         .render(value.approval.space_id)),
+        crate::bridge_approval::EGRESS_OP => {
+            Ok(rtk_codec::from_slice::<crate::EgressWebhook>(&value.args)?
+                .render(value.approval.space_id))
+        }
         "declassify" => {
             let plan: crate::ArchivePlan = rtk_codec::from_slice(&value.args)
                 .map_err(|_| SdkError::Outcome(Outcome::CapabilityAbsent))?;

@@ -97,11 +97,8 @@ pub(crate) fn report(
     inventory: &PlaintextInventory,
     declarations: &[rtk_labels::inventory::SequencedDeclaration],
 ) -> Result<rtk_labels::CombinationReport> {
-    Ok(rtk_labels::combinations::validate(&facts(
-        ctx,
-        declarations,
-        &record.policy,
-        input,
-        inventory,
-    )?))
+    let facts = facts(ctx, declarations, &record.policy, input, inventory)?;
+    #[cfg(feature = "calls")]
+    let facts = crate::calls::label_facts(ctx, record.space, facts)?;
+    Ok(rtk_labels::combinations::validate(&facts))
 }

@@ -377,6 +377,21 @@ fn subset(new: &[ConsentResult], old: &[ConsentResult]) -> bool {
     })
 }
 proptest! {
+    /// What a backup's manifest restores (§7.9, §12.9) never lets through what no manifest at all
+    /// would stop, and stops all that the backup's own denies stop.
+    #[test]
+    fn restored_restrictions_allow_nothing_the_default_does_not(rules in prop::collection::vec(generated_rule(), 0..6), seen in 0u64..5) {
+        let backed_up = manifest(3, rules);
+        let restored = restrictions_of(&backed_up, seen, Timestamp::UNIX_EPOCH).unwrap();
+        prop_assert!(restored.version > backed_up.version.max(seen));
+        let default = evaluations(&manifest(1, Vec::new()));
+        let (before, after) = (evaluations(&backed_up), evaluations(&restored));
+        prop_assert!(subset(&after, &default), "{:?}", restored);
+        let deny = |result: &ConsentResult| matches!(result, ConsentResult::Deny { .. });
+        for ((before, after), default) in before.iter().zip(&after).zip(&default) {
+            prop_assert!(deny(after) || !(deny(before) || deny(default)), "{:?}", restored);
+        }
+    }
     #[test]
     fn generated_narrowings_never_expand_authority(rules in prop::collection::vec(generated_rule(), 1..6), choices in prop::collection::vec(any::<u8>(), 6)) {
         let base = manifest(1, rules);

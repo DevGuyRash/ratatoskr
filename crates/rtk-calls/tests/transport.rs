@@ -2,7 +2,7 @@
 mod common;
 use common::CallFixture;
 use rtk_calls::{
-    BuildGate, Error,
+    Error,
     keys::{ENCRYPTED_FRAME_BYTES, EpochKeys, MediaCrypto},
     machine::*,
     media::*,
@@ -77,7 +77,6 @@ impl Harness {
                 administer: false,
             };
             fixture.call = Call::start(
-                BuildGate::for_test(),
                 auth(fixture.devices[0].certificate.device),
                 StartCall {
                     id: fixture.call.id(),
@@ -99,11 +98,7 @@ impl Harness {
             for device in fixture.devices.iter().take(cap) {
                 fixture
                     .call
-                    .join(
-                        BuildGate::for_test(),
-                        auth(device.certificate.device),
-                        SendProfile::HIDDEN_AUDIO,
-                    )
+                    .join(auth(device.certificate.device), SendProfile::HIDDEN_AUDIO)
                     .unwrap();
             }
         }
@@ -116,13 +111,11 @@ impl Harness {
             .collect();
         let now = Instant::now();
         let local = sockets[3].local_addr().unwrap();
-        let mut forwarder =
-            Forwarder::new(BuildGate::for_test(), &fixture.call, local, now).unwrap();
+        let mut forwarder = Forwarder::new(&fixture.call, local, now).unwrap();
         let mut endpoints = Vec::new();
         let mut queue = VecDeque::new();
         for (i, socket) in sockets.iter().take(cap).enumerate() {
             let (mut endpoint, offer, out) = Endpoint::new(
-                BuildGate::for_test(),
                 fixture.keys(i),
                 cap,
                 mode,
@@ -318,7 +311,6 @@ fn sframe_payload_stays_encrypted_after_srtp_decryption() {
         rtc.add_local_candidate(Candidate::host(remote, "udp").unwrap());
         queue.extend(drain(&mut rtc));
         let (mut endpoint, offer, out) = Endpoint::new(
-            BuildGate::for_test(),
             fixture.keys(0),
             3,
             SpeakingMode::Hidden,
@@ -444,7 +436,6 @@ fn audio_continues_when_a_call_slot_is_reused_without_an_mls_commit() {
     h.fixture
         .call
         .join(
-            BuildGate::for_test(),
             Authority {
                 device: replacement,
                 start: true,
@@ -455,7 +446,6 @@ fn audio_continues_when_a_call_slot_is_reused_without_an_mls_commit() {
         )
         .unwrap();
     let (mut endpoint, offer, out) = Endpoint::new(
-        BuildGate::for_test(),
         h.fixture.keys(2),
         2,
         SpeakingMode::Hidden,
@@ -507,7 +497,6 @@ fn forwarder_refuses_a_fourth_leg_without_changing_existing_legs_or_hidden_mode(
         administer: false,
     };
     let mut call = Call::start(
-        BuildGate::for_test(),
         authority(devices[0]),
         StartCall {
             id: CallId([4; 16]),
@@ -523,13 +512,7 @@ fn forwarder_refuses_a_fourth_leg_without_changing_existing_legs_or_hidden_mode(
     )
     .unwrap();
     let now = Instant::now();
-    let mut forwarder = Forwarder::new(
-        BuildGate::for_test(),
-        &call,
-        "127.0.0.1:48000".parse().unwrap(),
-        now,
-    )
-    .unwrap();
+    let mut forwarder = Forwarder::new(&call, "127.0.0.1:48000".parse().unwrap(), now).unwrap();
     for (index, device) in devices.iter().copied().enumerate() {
         if index == 3 {
             // The daemon has authorized a replacement, but its SyncCall has not
@@ -561,7 +544,6 @@ fn forwarder_refuses_a_fourth_leg_without_changing_existing_legs_or_hidden_mode(
             })
             .collect();
         call.join(
-            BuildGate::for_test(),
             authority(device),
             validate_offer(&offer, 3, SpeakingMode::Hidden).unwrap(),
         )

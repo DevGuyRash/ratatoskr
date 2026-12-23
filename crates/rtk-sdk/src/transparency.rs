@@ -164,7 +164,12 @@ impl Endpoint {
             let lookup = fetch_lookup(network, broker, expected.principal).await?;
             let hash = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(trust.origin.as_bytes()));
             use futures::{StreamExt, stream};
-            let direct = stream::iter(trust.witnesses.witnesses.iter().cloned())
+            // A member-operated log has no witness to reach: its broker dated the checkpoint.
+            let witnesses = match trust.witnesses.is_member_operated() {
+                true => &[],
+                false => trust.witnesses.witnesses.as_slice(),
+            };
+            let mut direct: Vec<_> = stream::iter(witnesses.iter().cloned())
                 .map(|witness| {
                     let network = network.clone();
                     let hash = hash.clone();
@@ -203,6 +208,15 @@ impl Endpoint {
                 .filter_map(std::future::ready)
                 .collect()
                 .await;
+            if trust.witnesses.is_member_operated() {
+                direct.extend(
+                    trust
+                        .witnesses
+                        .witnesses
+                        .iter()
+                        .map(|host| (host.name.clone(), checkpoint.clone(), Vec::new())),
+                );
+            }
             let status = self
                 .monitor_transparency_with_prefixes(checkpoint, consistency, lookup, direct)
                 .await?;
@@ -213,6 +227,23 @@ impl Endpoint {
             self.monitoring_unavailable().await?;
         }
         let status = result?;
+        // A peer may have compared at a head this device never read itself. It counts once the
+        // log proves it a prefix of the head it did read (PRD §7.7); a failure leaves it waiting.
+        for head in self.unproved_kt_heads().await? {
+            if let Ok(proof) = fetch(
+                network,
+                &format!(
+                    "{broker}/v1/kt/consistency?size={}&root={}",
+                    head.size,
+                    data_encoding::HEXLOWER.encode(&head.root)
+                ),
+                Vec::new(),
+            )
+            .await
+            {
+                let _ = self.prove_kt_head(head, proof).await;
+            }
+        }
         // Operator inclusion has its own failure boundary. A release-log outage cannot
         // erase a successful direct KT quorum (PRD §3.8 and §7.6).
         if let Some((trust, release_endpoint)) = release {
@@ -499,8 +530,7 @@ impl Endpoint {
                 });
                 ctx.tx
                     .put(kind::SINGLETON, b"verified-kt-checkpoint", anchor)?;
-                ctx.tx
-                    .put(kind::SINGLETON, crate::verification::KT_NOTE, anchor)?;
+                crate::verification::keep_note(ctx.tx, anchor)?;
             }
             marks.kt_at = Some(Timestamp::from_millis(
                 fresh
@@ -511,6 +541,8 @@ impl Endpoint {
             marks.kt_witnesses = fresh.counted() as u64;
             crate::facts::put_marks(ctx.tx, &marks)?;
             ctx.tx.put(kind::SINGLETON, STATUS, &status)?;
+            crate::verification::witnessed(ctx.tx, marks.kt_witnesses)?;
+            crate::verification::judge_waiting(ctx)?;
             Ok(Ok(status))
         })
         .await?
@@ -528,6 +560,7 @@ impl Endpoint {
                 return Err(Outcome::PolicyDenied.into());
             }
             let trust = &observation.trust;
+            trust.witnesses.validate()?;
             let freshness = rtk_kt::evaluate_freshness(
                 &observation.inclusion.checkpoint,
                 old.as_ref().map(|o| &o.inclusion.checkpoint),
