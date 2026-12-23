@@ -329,6 +329,30 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 
 ## Async runtime, HTTP, WebSocket, TLS
 
+### `cms`
+
+- **Version · license:** 0.2.3 · `Apache-2.0 OR MIT`
+- **Why:** `rtk-crypto`'s `smime` feature reads the CMS `SignedData` of an S/MIME signature (RFC 5652) for the role bindings of §4.11 and signed mail (§17.6). It decodes only; signatures are verified by `rustls-webpki`.
+- **Alternatives considered:** hand-parsed ASN.1 (rejected by P16); `cryptographic-message-syntax` (brings its own network client, certificate store and `ring`); calling OpenSSL (an external program over attacker-supplied files).
+- **Attack surface:** privileged position — parses signatures from received mail, holds no secret; unsafe/native — `#![forbid(unsafe_code)]`, no native code; reachable code — DER decoding of one bounded (256 KiB) signature after its lengths are made definite, property tested against damage; publishers — the RustCrypto family already present; maintenance — maintained; ownership — RustCrypto organization.
+- **Features:** `default-features = false`; none, so no builder, no PBE decryption and no signature code.
+
+### `der`
+
+- **Version · license:** 0.7.10 · `Apache-2.0 OR MIT` (existing lockfile version, beneath the `elliptic-curve` family).
+- **Why:** the decoding traits `cms` and `x509-cert` are written in, and the RSA modulus size check of the §4.11 allowed list. The 0.7 line is the one those crates use.
+- **Alternatives considered:** `x509-parser` (already adopted for certificates in `rtk-net`, but reads no CMS).
+- **Attack surface:** as `cms`; `#![forbid(unsafe_code)]`; RustCrypto organization.
+- **Features:** `default-features = false`; `alloc`, `derive`, `oid`, `std`.
+
+### `x509-cert`
+
+- **Version · license:** 0.2.5 · `Apache-2.0 OR MIT` (existing lockfile version, beneath `passkey-auth`).
+- **Why:** the certificate a CMS signature carries, in the types `cms` decodes it to: its signing key, validity period and key usages. No chain is built and no issuer is trusted.
+- **Alternatives considered:** `x509-parser` (a second decoding of bytes `cms` has already decoded).
+- **Attack surface:** as `cms`; `#![forbid(unsafe_code)]`; RustCrypto organization.
+- **Features:** `default-features = false`; `std`.
+
 ### `tokio`
 
 - **Version · license:** 1.53.3 · `MIT`
@@ -435,6 +459,22 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Alternatives considered:** `hyper-rustls` (HTTP-specific; the broker and IPC also need raw TLS streams).
 - **Attack surface:** privileged position — wraps untrusted TLS streams; unsafe/native — none in its own source; reachable code — thin adapter; publishers — 35 crates beneath it; maintenance — active; ownership — rustls project.
 - **Features:** `default-features = false`; `aws_lc_rs`. `rtk-net` runs connect plus handshake under one deadline.
+
+### `rustls-webpki`
+
+- **Version · license:** 0.103.16 · `ISC` (existing lockfile version, beneath `rustls`).
+- **Why:** verifies an S/MIME signature under its certificate's key (`rtk-crypto` feature `smime`) with the same implementation TLS uses, instead of a second set of RSA and ECDSA verifiers.
+- **Alternatives considered:** the `rsa`, `p256`, `p384` and `p521` crates directly (four verifiers and their encodings to select between); `ring` (a second native library).
+- **Attack surface:** privileged position — signature verification over untrusted keys and signatures; unsafe/native — no `unsafe` of its own, aws-lc beneath, which every TLS connection already runs; reachable code — one certificate's key and one signature, no path building; maintenance — maintained; ownership — the rustls organization.
+- **Features:** `default-features = false`; `aws-lc-rs` (the provider `rustls` uses) and `std`.
+
+### `rustls-pki-types`
+
+- **Version · license:** 1.15.1 · `MIT OR Apache-2.0` (existing lockfile version, beneath `rustls`).
+- **Why:** the certificate and algorithm types `rustls-webpki` takes, which it does not re-export.
+- **Alternatives considered:** `rustls`'s re-export (a TLS stack as a dependency of the cryptography crate).
+- **Attack surface:** data types only; ownership — the rustls organization.
+- **Features:** `default-features = false`; `std`.
 
 ### `webpki-roots`
 

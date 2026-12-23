@@ -32,6 +32,9 @@
 //! - [`destinations`]: echo/extraction, reflection-declaration violations and redirectors.
 //! - [`shortener`]: shlink create/lookup/list/edit/delete, author isolation and malicious redirects.
 //! - [`platform`]: signed Slack/GitHub commands and events, rate limits, re-ingest and deletion.
+//! - [`provider`]: GitHub, Discord and its gateway, Telnyx, Twilio and the Bot Framework
+//!   connector, each with its own signatures, rate limits, lost answers and repeats.
+//! - [`smime`]: a mail user's S/MIME key and its detached signatures.
 //! - [`agents`]: R0/R1/R2 tool restrictions, unfurlers and deterministic model scripts.
 //!
 //! The servers here need a Tokio runtime (`#[tokio::test]`); dropping a server stops it.
@@ -49,9 +52,11 @@ mod https;
 mod pg;
 pub mod platform;
 mod port;
+pub mod provider;
 pub mod s3;
 pub mod shortener;
 mod sink;
+pub mod smime;
 mod time;
 mod tls;
 

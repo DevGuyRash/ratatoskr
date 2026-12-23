@@ -2170,6 +2170,54 @@ where
             let status = crate::member_hook::request(shared, &caller, input).await?;
             Ok(vec![Frame::wrap(0, &status)?])
         }
+        (AUTHORITY_CAP, wire::ops::PING_HOOK) => {
+            let input: wire::PingHook = frame.open()?;
+            member_of(shared, &caller, input.space).await?;
+            if session.origin.is_some() || caller.probationary {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
+            let status = crate::ping_hook::request(shared, &caller, input).await?;
+            Ok(vec![Frame::wrap(0, &status)?])
+        }
+        (AUTHORITY_CAP, wire::ops::INGEST_HOOK) => {
+            let input: wire::IngestHook = frame.open()?;
+            member_of(shared, &caller, input.space).await?;
+            if session.origin.is_some() || caller.probationary {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
+            let status = crate::ingest_hook::request(shared, &caller, input).await?;
+            Ok(vec![Frame::wrap(0, &status)?])
+        }
+        (AUTHORITY_CAP, wire::ops::WEBHOOK_DECLARE) => {
+            let input: wire::WebhookDeclare = frame.open()?;
+            let rights = member_of(shared, &caller, input.space).await?;
+            let right = if input.ingest {
+                rtk_webhooks::registration::Kind::Ingest
+            } else {
+                rtk_webhooks::registration::Kind::Egress
+            }
+            .right();
+            let authority = crate::context::authority(shared);
+            if !crate::policy::holds(&rights, right)
+                || session.origin.is_some()
+                || caller.probationary
+                || authority
+                    .registration_removed(input.space, input.registration)
+                    .await?
+                    .is_some()
+            {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
+            let ack = authority
+                .declare_registration(
+                    input.space,
+                    input.registration,
+                    rtk_proto::RegistrationKind::Webhook,
+                    caller.principal,
+                )
+                .await?;
+            Ok(vec![Frame::wrap(0, &ack)?])
+        }
         (AUTHORITY_CAP, wire::ops::NOTIFY_DECLARE) => {
             let input: wire::NotifyDeclare = frame.open()?;
             // This mutating RPC reaches only an applied, writable authority scope. Current
@@ -2251,6 +2299,9 @@ where
             let ack = authority
                 .remove_registration(space, registration, kind)
                 .await?;
+            if kind == RegistrationKind::Webhook {
+                crate::ingest_hook::forget(shared, space, registration).await?;
+            }
             let committed = authority
                 .committed(
                     rtk_proto::Scope::Space(space),
@@ -2270,14 +2321,29 @@ where
                 Frame::wrap(0, &wire::NotifyRemoved { head })?
             }])
         }
-        (AUTHORITY_CAP, wire::ops::NOTIFY_GET) => {
-            let input: wire::NotifyGet = frame.open()?;
+        (AUTHORITY_CAP, wire::ops::NOTIFY_GET | wire::ops::WEBHOOK_GET) => {
+            use rtk_proto::RegistrationKind;
+            let (input, kind) = if op == wire::ops::WEBHOOK_GET {
+                let wire::WebhookGet {
+                    space,
+                    registration,
+                } = frame.open()?;
+                (
+                    wire::NotifyGet {
+                        space,
+                        registration,
+                    },
+                    RegistrationKind::Webhook,
+                )
+            } else {
+                (frame.open()?, RegistrationKind::Notify)
+            };
             member_of(shared, &caller, input.space).await?;
             let authority = crate::context::authority(shared);
             if authority
                 .registration_owner(input.space, input.registration)
                 .await?
-                != Some((caller.principal, rtk_proto::RegistrationKind::Notify))
+                != Some((caller.principal, kind))
             {
                 return Err(BrokerError::not_found());
             }
@@ -2670,6 +2736,12 @@ where
             frame.open::<wire::ApprovalConsumptionQuery>().ok()?.space
         }
         (AUTHORITY_CAP, wire::ops::MEMBER_HOOK) => frame.open::<wire::MemberHook>().ok()?.space,
+        (AUTHORITY_CAP, wire::ops::PING_HOOK) => frame.open::<wire::PingHook>().ok()?.space,
+        (AUTHORITY_CAP, wire::ops::INGEST_HOOK) => frame.open::<wire::IngestHook>().ok()?.space,
+        (AUTHORITY_CAP, wire::ops::WEBHOOK_GET) => frame.open::<wire::WebhookGet>().ok()?.space,
+        (AUTHORITY_CAP, wire::ops::WEBHOOK_DECLARE) => {
+            frame.open::<wire::WebhookDeclare>().ok()?.space
+        }
         (AUTHORITY_CAP, wire::ops::NOTIFY_DECLARE) => {
             frame.open::<wire::NotifyDeclare>().ok()?.space
         }

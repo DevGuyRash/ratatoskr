@@ -389,7 +389,7 @@ pub async fn dispatch_with_caller(
         }
         MessageSend | MessageRead | MessageEdit | MessageCrossPost | MessageSearch
         | AttachmentRead | Inbox | InboxWatch | Ack | ReactionSend | ProgressSend
-        | IntroductionSend | Report | Burn | Checkpoint | ApprovalRevoke => {
+        | IntroductionSend | Report | Burn | Checkpoint | ApprovalPropose | ApprovalRevoke => {
             Box::pin(message::dispatch(operation, request, context)).await
         }
         ReminderSet | ReminderList => reminder::dispatch(operation, request, context).await,

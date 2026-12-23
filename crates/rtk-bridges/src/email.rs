@@ -97,6 +97,235 @@ impl BoundEmailSigner {
     }
 }
 
+/// A signature on received mail, and the exact entity it covers. It claims a key and nothing about
+/// a person: the key's own live binding says whose it is (PRD §4.11).
+#[cfg(any(feature = "openpgp", feature = "smime"))]
+pub struct SignedMail {
+    entity: std::ops::Range<usize>,
+    signature: Claimed,
+}
+#[cfg(any(feature = "openpgp", feature = "smime"))]
+enum Claimed {
+    #[cfg(feature = "openpgp")]
+    OpenPgp {
+        armored: String,
+        /// Certificates the mail itself carries. Where one came from does not matter: a binding
+        /// names its keys, and its own signatures tie them together.
+        certificates: Vec<String>,
+    },
+    #[cfg(feature = "smime")]
+    Smime(Vec<u8>),
+}
+/// A key a received mail is validly signed with.
+#[cfg(any(feature = "openpgp", feature = "smime"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MailKey {
+    /// The key as a role binding names it.
+    pub id: Vec<u8>,
+    /// When the key itself stops being valid, if it says.
+    pub expires: Option<rtk_types::Timestamp>,
+    /// The OpenPGP certificate it was checked against.
+    pub certificate: Option<String>,
+}
+#[cfg(any(feature = "openpgp", feature = "smime"))]
+impl SignedMail {
+    /// The signature of a `multipart/signed` mail, or `None` when it carries none this build can
+    /// check. A signature inside a forwarded or attached message is not the mail's own.
+    pub fn find(mime: &[u8]) -> Result<Option<Self>> {
+        if mime.len() > 512 * 1024 {
+            return Err(Outcome::Malformed.into());
+        }
+        let parsed = mailparse::parse_mail(mime).map_err(malformed)?;
+        let [entity, signature] = parsed.subparts.as_slice() else {
+            return Ok(None);
+        };
+        if parsed.ctype.mimetype != "multipart/signed" {
+            return Ok(None);
+        }
+        let claimed = match signature.ctype.mimetype.as_str() {
+            #[cfg(feature = "openpgp")]
+            "application/pgp-signature" => Claimed::OpenPgp {
+                armored: signature.get_body().map_err(malformed)?,
+                certificates: carried_certificates(&parsed),
+            },
+            #[cfg(feature = "smime")]
+            "application/pkcs7-signature" | "application/x-pkcs7-signature" => {
+                Claimed::Smime(signature.get_body_raw().map_err(malformed)?)
+            }
+            _ => return Ok(None),
+        };
+        // The entity's exact bytes, as they arrived: a signature covers nothing reconstructed.
+        let start = (entity.raw_bytes.as_ptr() as usize)
+            .checked_sub(mime.as_ptr() as usize)
+            .filter(|start| start + entity.raw_bytes.len() <= mime.len())
+            .ok_or(Error(Outcome::Malformed))?;
+        Ok(Some(Self {
+            entity: start..start + entity.raw_bytes.len(),
+            signature: claimed,
+        }))
+    }
+
+    /// The key this mail is validly signed with, checked on the caller's compute pool. `known`
+    /// are certificates seen before; they are tried after the ones the mail carries.
+    #[allow(unused_variables)]
+    pub fn key(&self, mime: &[u8], known: &[String], now: rtk_types::Timestamp) -> Result<MailKey> {
+        let entity = mime
+            .get(self.entity.clone())
+            .ok_or(Error(Outcome::Malformed))?;
+        match &self.signature {
+            #[cfg(feature = "openpgp")]
+            Claimed::OpenPgp {
+                armored,
+                certificates,
+            } => {
+                let mut refused = Error(Outcome::NotFound);
+                for certificate in certificates.iter().chain(known) {
+                    match openpgp_key(entity, armored, certificate, now) {
+                        Ok(key) => return Ok(key),
+                        Err(error) => refused = error,
+                    }
+                }
+                Err(refused)
+            }
+            #[cfg(feature = "smime")]
+            Claimed::Smime(signature) => {
+                // RFC 8551 §3.1: what is signed has canonical line endings, whatever the mailbox
+                // stores.
+                let signer = rtk_crypto::verify_smime_detached(&canonical(entity), signature, now)
+                    .map_err(crate::error::mapped)?;
+                Ok(MailKey {
+                    id: rtk_proto::KeyMaterial::X509 { spki: signer.spki }
+                        .id()
+                        .map_err(crate::error::mapped)?
+                        .0
+                        .to_vec(),
+                    expires: Some(signer.not_after),
+                    certificate: None,
+                })
+            }
+        }
+    }
+}
+/// `entity` with CRLF line endings.
+#[cfg(any(feature = "openpgp", feature = "smime"))]
+fn canonical(entity: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(entity.len() + 64);
+    let mut last = 0;
+    for byte in entity {
+        if *byte == b'\n' && last != b'\r' {
+            out.push(b'\r');
+        }
+        out.push(*byte);
+        last = *byte;
+    }
+    out
+}
+/// The signing key of `certificate` that made `armored`, once its eligibility, bindings and
+/// revocations are checked as for any external signer.
+#[cfg(feature = "openpgp")]
+fn openpgp_key(
+    entity: &[u8],
+    armored: &str,
+    certificate: &str,
+    now: rtk_types::Timestamp,
+) -> Result<MailKey> {
+    use pgp::{
+        composed::{Deserializable, DetachedSignature, SignedPublicKey},
+        types::KeyDetails,
+    };
+    if armored.len() > 64 * 1024 || certificate.len() > MAX_CERTIFICATE {
+        return Err(Outcome::Malformed.into());
+    }
+    let (signature, _) = DetachedSignature::from_string(armored).map_err(malformed)?;
+    let (parsed, _) = SignedPublicKey::from_string(certificate).map_err(malformed)?;
+    let primary = parsed.primary_key.fingerprint().as_bytes().to_vec();
+    // The signature says which key made it; every key of the certificate is asked when it does not.
+    let claimed: Vec<Vec<u8>> = signature
+        .signature
+        .issuer_fingerprint()
+        .into_iter()
+        .map(|fingerprint| fingerprint.as_bytes().to_vec())
+        .collect();
+    let keys = std::iter::once(primary.clone()).chain(
+        parsed
+            .public_subkeys
+            .iter()
+            .map(|sub| sub.key.fingerprint().as_bytes().to_vec()),
+    );
+    for fingerprint in keys.filter(|key| claimed.is_empty() || claimed.contains(key)) {
+        let id = rtk_proto::KeyMaterial::OpenPgp {
+            fingerprint: fingerprint.clone(),
+            primary: primary.clone(),
+        }
+        .id()
+        .map_err(crate::error::mapped)?
+        .0
+        .to_vec();
+        // No principal is claimed here: the binding of this key, looked up next, names one.
+        let Ok(signer) = BoundEmailSigner::parse(
+            certificate,
+            fingerprint,
+            rtk_types::PrincipalId::from_bytes([0; 16]),
+            rtk_types::Timestamp::from_millis(u64::MAX),
+        ) else {
+            continue;
+        };
+        if signer.verify_mime(&canonical(entity), armored, now).is_ok()
+            || signer.verify_mime(entity, armored, now).is_ok()
+        {
+            return Ok(MailKey {
+                id,
+                expires: (signer.expires != rtk_types::Timestamp::from_millis(u64::MAX))
+                    .then_some(signer.expires),
+                certificate: Some(certificate.to_owned()),
+            });
+        }
+    }
+    Err(Outcome::SignatureInvalid.into())
+}
+#[cfg(feature = "openpgp")]
+const MAX_CERTIFICATE: usize = 256 * 1024;
+/// The OpenPGP certificates a mail carries: attached (`application/pgp-keys`) or in its Autocrypt
+/// header, which is where mail clients put the sender's own.
+#[cfg(feature = "openpgp")]
+fn carried_certificates(mail: &mailparse::ParsedMail<'_>) -> Vec<String> {
+    use mailparse::MailHeaderMap;
+    fn attached(mail: &mailparse::ParsedMail<'_>, depth: usize, out: &mut Vec<String>) {
+        if depth > 8 || out.len() >= 4 {
+            return;
+        }
+        if mail.ctype.mimetype == "application/pgp-keys"
+            && let Ok(certificate) = mail.get_body()
+        {
+            out.push(certificate);
+        }
+        for part in &mail.subparts {
+            attached(part, depth + 1, out);
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(value) = mail.headers.get_first_value("Autocrypt")
+        && let Some(data) = value
+            .split(';')
+            .filter_map(|field| field.trim().strip_prefix("keydata="))
+            .next()
+    {
+        let data: String = data.chars().filter(|c| !c.is_whitespace()).collect();
+        if let Ok(bytes) = data_encoding::BASE64.decode(data.as_bytes())
+            && let Ok(certificate) = {
+                use pgp::composed::{Deserializable, SignedPublicKey};
+                SignedPublicKey::from_bytes(bytes.as_slice())
+            }
+            && let Ok(armored) = certificate.to_armored_string(Default::default())
+        {
+            out.push(armored);
+        }
+    }
+    attached(mail, 0, &mut out);
+    out.retain(|certificate| certificate.len() <= MAX_CERTIFICATE);
+    out
+}
+
 fn filename_parameter(name: &str) -> String {
     url::form_urlencoded::byte_serialize(name.as_bytes())
         .collect::<String>()
@@ -485,18 +714,39 @@ impl ReceivedMail {
             .headers
             .get_first_value("Subject")
             .unwrap_or_default();
-        if let Some(command) = subject.strip_prefix("rtk ") {
-            let (name, args) = command.split_once(' ').unwrap_or((command, ""));
-            let op = crate::identity::Operation {
-                name: name.into(),
-                args: serde_json::json!({"text":args}),
-            };
-            op.validate()?;
-            result.operation = Some(op);
-        }
+        result.operation = subject_command(&subject)?;
         let mut total = 0;
         collect_mail(&parsed, 0, &mut total, &mut result)?;
         Ok(result)
+    }
+    /// This mail as its verified signature leaves it: only the signed entity supplies words, files
+    /// and a command, and `principal`, whom the key's live binding names, is who said them.
+    #[cfg(any(feature = "openpgp", feature = "smime"))]
+    pub(crate) fn signed_by(
+        mut self,
+        mime: &[u8],
+        signed: &SignedMail,
+        principal: rtk_types::PrincipalId,
+    ) -> Result<Self> {
+        use mailparse::MailHeaderMap;
+        let bytes = mime
+            .get(signed.entity.clone())
+            .ok_or(Error(Outcome::Malformed))?;
+        let entity = mailparse::parse_mail(bytes).map_err(malformed)?;
+        self.trust = crate::ingest::Trust::MemberVerified { principal };
+        // One entity has one identity however its line endings were stored.
+        self.signed_digest = Some(rtk_crypto::sha256(&canonical(bytes)));
+        self.text.clear();
+        self.files.clear();
+        // A client that protects its headers repeats them inside the signed part (RFC 9788); the
+        // Subject outside it is not signed and carries no command.
+        self.operation = match entity.headers.get_first_value("Subject") {
+            Some(subject) => subject_command(&subject)?,
+            None => None,
+        };
+        let mut total = 0;
+        collect_mail(&entity, 0, &mut total, &mut self)?;
+        Ok(self)
     }
     #[cfg(feature = "openpgp")]
     pub fn verify(
@@ -525,6 +775,19 @@ impl ReceivedMail {
         Ok(self)
     }
 }
+/// The command a Subject carries: `rtk <operation> <arguments>`.
+fn subject_command(subject: &str) -> Result<Option<crate::identity::Operation>> {
+    let Some(command) = subject.strip_prefix("rtk ") else {
+        return Ok(None);
+    };
+    let (name, args) = command.split_once(' ').unwrap_or((command, ""));
+    let op = crate::identity::Operation {
+        name: name.into(),
+        args: serde_json::json!({"text":args}),
+    };
+    op.validate()?;
+    Ok(Some(op))
+}
 fn collect_mail(
     mail: &mailparse::ParsedMail<'_>,
     depth: usize,
@@ -540,7 +803,13 @@ fn collect_mail(
         }
         return Ok(());
     }
-    if mail.ctype.mimetype == "application/pgp-signature" {
+    if matches!(
+        mail.ctype.mimetype.as_str(),
+        "application/pgp-signature"
+            | "application/pkcs7-signature"
+            | "application/x-pkcs7-signature"
+            | "application/pgp-keys"
+    ) {
         return Ok(());
     }
     let bytes = mail.get_body_raw().map_err(malformed)?;

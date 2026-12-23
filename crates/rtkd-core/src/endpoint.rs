@@ -285,6 +285,10 @@ impl EndpointRuntime {
                 operations.register(descriptor).map_err(domain)?;
             }
         }
+        #[cfg(all(any(unix, windows), feature = "notify"))]
+        for descriptor in crate::webhooks::operation_descriptors()? {
+            operations.register(descriptor).map_err(domain)?;
+        }
         let endpoint = Endpoint::open_or_create(
             EndpointStore::open(state_dir.join("endpoint.db")).map_err(domain)?,
             EndpointConfig {

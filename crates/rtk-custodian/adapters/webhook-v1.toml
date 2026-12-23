@@ -25,3 +25,36 @@ params = [
     { name = "timestamp", type = "integer", min = 0, max = 17179869184 },
 ]
 projection = [{ name = "status", type = "integer", min = 100, max = 599, rule = "compared" }]
+
+# A complete egress event (§17.3): the exact Ratatoskr egress envelope of `msg_id`, or an `age`
+# file for the sink's public key. The gate checks that grammar, stamps the attempt's time itself,
+# signs the whole payload and sends it. The signature is never returned. `repeat` says the
+# registration accepts a second delivery of the same event, so a new journaled attempt may repeat one
+# whose answer was lost. `deliver_keyed_event` is the same for a sink that keeps the event ID as an
+# idempotency key (E2).
+[[operations]]
+name = "deliver_event"
+effect = "E3"
+class = "MRA-3"
+safe_idempotent = false
+output = "mac"
+content = { max = 1048576 }
+params = [
+    { name = "path", type = "text", max = 2048, charset = "printable", fixed = true },
+    { name = "msg_id", type = "text", max = 128, charset = "id" },
+    { name = "repeat", type = "boolean" },
+]
+projection = [{ name = "status", type = "integer", min = 100, max = 599, rule = "compared" }]
+
+[[operations]]
+name = "deliver_keyed_event"
+effect = "E2"
+class = "MRA-3"
+safe_idempotent = false
+output = "mac"
+content = { max = 1048576 }
+params = [
+    { name = "path", type = "text", max = 2048, charset = "printable", fixed = true },
+    { name = "msg_id", type = "text", max = 128, charset = "id" },
+]
+projection = [{ name = "status", type = "integer", min = 100, max = 599, rule = "compared" }]

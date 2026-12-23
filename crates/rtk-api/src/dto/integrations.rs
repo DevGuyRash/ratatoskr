@@ -461,10 +461,50 @@ pub struct WebhookRegisterRequest {
     pub scope: ExternalEffectScope,
     pub stance: WebhookStance,
     pub signing: WebhookSigning,
+    /// For an egress webhook signed `compat-hmac`: the shared secret, held by this endpoint's
+    /// custodian for exactly this sink. A ping's secret is made by the broker that signs it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<SecretHandleId>>")]
+    pub signing_handle: Option<SecretHandleId>,
+    /// What a ping adds to the bare fact of activity, which its sink then holds as metadata.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<PingField>,
     pub ingest: Option<IngestProfile>,
     #[schemars(with = "Option<Via<ProposalId>>")]
     pub approval: Option<ProposalId>,
     pub age_recipient: Option<String>,
+}
+
+/// One webhook event that did not reach its sink, or may not have.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WebhookUndelivered {
+    /// The `webhook-id` every attempt of it carries.
+    pub event: String,
+    #[schemars(with = "Option<Via<MessageRef>>")]
+    pub message: Option<MessageRef>,
+    pub state: WebhookUndeliveredState,
+    /// The typed outcome that put it in this state.
+    #[schemars(with = "Option<Via<rtk_types::Outcome>>")]
+    pub reason: Option<rtk_types::Outcome>,
+    /// The effect's request, which `reconcile` names for an unknown outcome.
+    #[schemars(with = "Option<Via<RequestId>>")]
+    pub request: Option<RequestId>,
+    #[schemars(with = "Via<Timestamp>")]
+    pub at: Timestamp,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum WebhookUndeliveredState {
+    /// Waiting for its next attempt.
+    Retrying,
+    /// The sink may have acted. Not sent again until someone reconciles it.
+    OutcomeUnknown,
+    /// The sink, or a gate at the moment of sending, refused it for good.
+    Rejected,
+    /// Never sent: a gate withheld the message from this sink.
+    Skipped,
+    /// Its retry horizon passed. `webhook.redrive` can send it for 7 days.
+    DeadLettered,
 }
 
 /// Published verifier profile reference and custodian-held signing secret handle.
@@ -476,10 +516,23 @@ pub struct IngestProfile {
     pub placement: IngestPlacement,
     #[schemars(with = "Option<Via<SecretHandleId>>")]
     pub verification_handle: Option<SecretHandleId>,
+    /// The provider's published verification key, for a scheme that signs asymmetrically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<WebhookPublicKey>,
     pub domain: String,
 }
 
-/// Public registration state, without signing secrets.
+/// Metadata a registrant can add to its pings (§17.3 "Ping webhook").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum PingField {
+    /// The kind of the last message it stands for. Never sent about burn-classed messages.
+    Kind,
+    /// The highest wake level the broker granted for what it stands for.
+    WakeGranted,
+}
+
+/// Public registration state. A signing secret appears once, in the answer that made it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct WebhookView {
     #[schemars(with = "Via<RegistrationId>")]
@@ -499,6 +552,24 @@ pub struct WebhookView {
     pub internal_exception: Option<String>,
     pub scope: ExternalEffectScope,
     pub stance: WebhookStance,
+    /// The keys deliveries are signed with, for the sink to pin: the one in force first, then
+    /// those a rotation is retiring. For an ingest registration, the provider keys it accepts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signing_keys: Vec<WebhookPublicKey>,
+    /// A secret the broker made for the other side to hold: a `compat-hmac` ping's sink, or the
+    /// provider of a host-terminated ingest. Both sides can forge with it. It is shown here once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
+    /// Where an ingest provider posts to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callback_url: Option<String>,
+    /// What this registration discloses and who could forge what it carries, in the words its
+    /// registrant and approvers are shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declaration: Option<String>,
+    /// The registrant's own record of what did not arrive, newest last.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub undelivered: Vec<WebhookUndelivered>,
 }
 
 /// Serve the signed token verbatim at the HTTPS well-known URL (§17.3).

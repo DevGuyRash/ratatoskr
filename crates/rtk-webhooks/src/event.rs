@@ -67,11 +67,33 @@ pub struct Egress<'a> {
     pub message: MessageRef,
     pub ledger: LedgerId,
     pub provenance: &'a str,
+    pub kind: &'a rtk_types::Kind,
     pub content: Content<'a>,
     pub attachment_handles: &'a [String],
     pub burn: &'a BurnClass,
     pub burn_by: Option<Timestamp>,
 }
+/// The `age` recipient a sink published, which its events are encrypted to.
+pub fn recipient(text: &str) -> Result<age::x25519::Recipient> {
+    text.parse().map_err(|_| Error::malformed("age recipient"))
+}
+/// The media type of an egress payload a custodian is asked to sign whole (§7.11 "The object"):
+/// the exact envelope of event `id`, or an `age` file for a public key, whose content only the
+/// sink can judge. Anything else is refused.
+pub fn check_egress(id: &str, payload: &[u8]) -> Result<&'static str> {
+    if cloudevents::check_egress(id, payload).is_ok() {
+        return Ok(cloudevents::CONTENT_TYPE);
+    }
+    match age::Decryptor::new(payload) {
+        Ok(file) if !file.is_scrypt() => {
+            crate::signing::validate_event_id(id)?;
+            Ok(ENCRYPTED)
+        }
+        _ => Err(Error::malformed("egress payload")),
+    }
+}
+/// An encrypted egress payload's media type.
+const ENCRYPTED: &str = "application/octet-stream";
 /// No mutable bytes accessor, and no Debug implementation for plaintext event data.
 #[derive(Clone)]
 pub struct FrozenEvent {
@@ -154,8 +176,13 @@ impl FrozenEvent {
             }
             Content::Secret(id) => id.to_string(),
         };
-        let mut data =
-            cloudevents::EgressData::new(text, input.provenance, input.message, input.ledger);
+        let mut data = cloudevents::EgressData::new(
+            text,
+            input.kind.to_string(),
+            input.provenance,
+            input.message,
+            input.ledger,
+        );
         data.attachment_handles = input.attachment_handles.to_vec();
         if let Some(by) = input.burn_by {
             data = data.with_burn_by(by)?;
@@ -182,7 +209,7 @@ impl FrozenEvent {
                 .finish()
                 .map_err(|_| Error::malformed("age encryption"))?;
             bytes = Zeroizing::new(ciphertext);
-            "application/octet-stream"
+            ENCRYPTED
         } else {
             cloudevents::CONTENT_TYPE
         };
@@ -285,7 +312,7 @@ impl FrozenEvent {
             Zeroizing::new(std::mem::take(&mut record.bytes)),
             record.kind,
             if record.encrypted {
-                "application/octet-stream"
+                ENCRYPTED
             } else {
                 cloudevents::CONTENT_TYPE
             },

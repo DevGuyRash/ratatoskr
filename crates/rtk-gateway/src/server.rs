@@ -780,6 +780,7 @@ fn message_view(read: PreparedGatewayRead) -> Result<dto::MessageView> {
         thread: read.thread,
         kind,
         text,
+        provenance: None,
         secret: None,
         reply_to: read.reply_to,
         refs: read

@@ -809,6 +809,10 @@ async fn plan_record(
     )?;
     if let Some(provision) = crate::custody::network_provision(&context.state_dir)? {
         for clause in &mut policy.uses {
+            // A verdict is given where the key is, and nothing is sent.
+            if clause.name == "bound:webhook-verify:verify" {
+                continue;
+            }
             if let Destination::Origin {
                 origin,
                 identity_pin,
@@ -1365,8 +1369,12 @@ fn bound_clause(input: &rtk_api::dto::BoundUseInput) -> Result<UseClause> {
                 method: None,
                 path_prefix: None,
             }),
-            AdapterKind::Http | AdapterKind::Protocol,
-        ) => {
+            kind,
+        ) if matches!(kind, AdapterKind::Http | AdapterKind::Protocol)
+            // A MAC goes nowhere but the sink its gate sends to, or the verdict it gives (§7.11
+            // "Where the output goes").
+            || operation.output == Some(rtk_secrets::custody::CryptoOutput::Mac) =>
+        {
             let normalized = rtk_net::Origin::parse(origin).map_err(domain)?;
             if !origin.starts_with("https://") || normalized.as_str() != origin {
                 return Err(Error::malformed("exact HTTPS secret origin"));
