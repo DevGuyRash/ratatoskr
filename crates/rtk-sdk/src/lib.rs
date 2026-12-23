@@ -96,7 +96,9 @@ mod budget;
 mod bundle;
 mod burn;
 mod capability;
-pub use bridge_approval::{BridgeAsk, BridgeAttachment, OP as BRIDGE_ATTACH_OP, StandingApproval};
+pub use bridge_approval::{
+    BridgeAsk, BridgeAttachment, EgressWebhook, OP as BRIDGE_ATTACH_OP, StandingApproval,
+};
 pub use bridge_support::{BridgeCandidate, BridgeMessage, ControlRecord, MessageFacts};
 mod burn_sync;
 mod ceremony;
@@ -137,7 +139,7 @@ mod identity_bindings;
 mod identity_confirm;
 mod identity_journal;
 mod identity_kt;
-pub use identity_kt::MailEncryptionBinding;
+pub use identity_kt::{MailEncryptionBinding, MailSigningBinding};
 mod identity_link;
 mod identity_recovery;
 mod identity_ticket;
@@ -189,6 +191,8 @@ mod search;
 mod summary;
 #[cfg(feature = "surface")]
 mod surface;
+#[cfg(feature = "surface")]
+pub use surface::outside;
 mod transmission;
 pub use summary::{CONTROL as SUMMARY_CONTROL, SummaryContent};
 mod secret_carry;

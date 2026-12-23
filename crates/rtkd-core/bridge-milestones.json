@@ -46,5 +46,29 @@
     "stage": "IngestMirror",
     "test_record": "rtk-bridges tests/{mirror,inbound,identity,pair,start,approval,service}.rs; rtkd-core ops_d_bridge.rs; Socket Mode read: rtk-custodian tests/platform.rs. Bridge process through a deployable custodian: not yet proven.",
     "at": 1791716820000
+  },
+  {
+    "platform": "github",
+    "stage": "IngestMirror",
+    "test_record": "rtkd-core tests/bridge_platforms.rs a_github_issue_is_bridged_both_ways_and_survives_what_github_does: bridge process, broker, custodian at a declared SC-2, provider fake. Live provider: not yet proven.",
+    "at": 1791716880000
+  },
+  {
+    "platform": "discord",
+    "stage": "IngestMirror",
+    "test_record": "rtkd-core tests/bridge_platforms.rs a_discord_channel_is_bridged_over_the_gateway_through_drops_and_lost_sessions: bridge process, broker, custodian at a declared SC-2, provider fake. Live provider: not yet proven.",
+    "at": 1791716940000
+  },
+  {
+    "platform": "sms",
+    "stage": "IngestMirror",
+    "test_record": "rtkd-core tests/bridge_platforms.rs a_text_conversation_is_bridged_through_{telnyx,twilio}: bridge process, broker, custodian at a declared SC-2, provider fake. Live provider: not yet proven.",
+    "at": 1791717000000
+  },
+  {
+    "platform": "teams",
+    "stage": "IngestMirror",
+    "test_record": "rtkd-core tests/bridge_platforms.rs a_teams_channel_is_bridged_through_the_bot_connector: bridge process, broker, custodian at a declared SC-2, provider fake. Live provider: not yet proven.",
+    "at": 1791717060000
   }
 ]

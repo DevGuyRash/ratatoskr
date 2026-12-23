@@ -705,6 +705,8 @@ pub struct Invocation {
     pub operation: OperationId,
     pub arguments: Vec<u8>,
     pub secret_value: Option<Zeroizing<Vec<u8>>>,
+    /// A secret this process made, shown with the answer that says it is in custody.
+    pub(crate) shown_once: Option<Zeroizing<String>>,
     pub generated_idempotency_key: Option<rtk_types::RequestId>,
     pub(crate) trust_bundle: Option<PathBuf>,
     pub(crate) native_open: Option<NativeOpen>,
@@ -721,6 +723,7 @@ impl Invocation {
             operation,
             arguments,
             secret_value: None,
+            shown_once: None,
             generated_idempotency_key: None,
             trust_bundle: None,
             native_open: None,
@@ -1070,7 +1073,7 @@ mod tests {
                 register: "status".to_owned(),
                 seq: rtk_types::Seq(1),
                 author: rtk_types::PrincipalId::from_bytes([2; 16]),
-                value: b"ready".to_vec(),
+                value: rtk_api::dto::ValueView::Unvalidated { value: "ready".into() },
             },
         })
         .unwrap();
@@ -1128,7 +1131,7 @@ mod tests {
                 register: "status".to_owned(),
                 seq: rtk_types::Seq(2),
                 author: rtk_types::PrincipalId::from_bytes([4; 16]),
-                value: b"live".to_vec(),
+                value: rtk_api::dto::ValueView::Unvalidated { value: "live".into() },
             },
         })
         .unwrap();

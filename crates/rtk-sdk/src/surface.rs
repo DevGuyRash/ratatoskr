@@ -21,6 +21,7 @@ use serde::{Serialize, de::DeserializeOwned};
 #[derive(Default)]
 struct Content {
     text: Option<String>,
+    provenance: Option<String>,
     content: Option<MessageContent>,
     secret: Option<dto::Rce<rtk_types::SecretHandle>>,
 }
@@ -36,8 +37,7 @@ impl Content {
     fn with_text(text: String, content: MessageContent) -> Self {
         Content {
             text: Some(text),
-            content: Some(content),
-            secret: None,
+            ..Content::typed(content)
         }
     }
 }
@@ -142,6 +142,7 @@ impl Endpoint {
             state: MessageStateView::LinkSnapshot,
             trust,
             text: content.text,
+            provenance: content.provenance,
             content: content.content,
             secret: None,
             reply_to: message.reply_to,
@@ -214,6 +215,7 @@ pub(crate) fn held_view(
     };
     Ok(MessageView {
         text: content.text,
+        provenance: content.provenance,
         content: content.content,
         secret: content.secret,
         reply_to: view.reply_to,
@@ -251,6 +253,7 @@ fn withheld(held: &MessageRecord, state: MessageStateView, trust: TrustFloorView
         state,
         trust,
         text: None,
+        provenance: None,
         content: None,
         secret: None,
         reply_to: None,
@@ -299,6 +302,11 @@ fn content(
     header: Option<&PublicHeader>,
     payload: Payload,
 ) -> Result<Content> {
+    // A call that starts and a recording of one are told to everyone in the space (§6.14).
+    #[cfg(feature = "calls")]
+    let announced = crate::calls::announcement(&payload).map(str::to_owned);
+    #[cfg(not(feature = "calls"))]
+    let announced = None;
     let arguments = |op: &str, bytes: &[u8]| arguments::decode(registry, op, bytes).into();
     let untyped = |bytes: &[u8]| ValueView::from(arguments::decode_untyped(bytes));
     Ok(match payload {
@@ -347,7 +355,13 @@ fn content(
             reason: interrupt.reason,
             deadline: interrupt.deadline,
         }),
-        Payload::Control(control) => controlled(control)?,
+        Payload::Control(control) => {
+            let content = controlled(control)?;
+            Content {
+                text: content.text.or(announced),
+                ..content
+            }
+        }
         Payload::Checkpoint(checkpoint) => Content::typed(MessageContent::Checkpoint {
             checkpoint: artifact(&checkpoint)?,
         }),
@@ -407,12 +421,17 @@ fn content(
             derived(&external.content)
         }
         Payload::External(external) => {
-            let (text, value) = match String::from_utf8(external.content) {
+            let (words, provenance) = match outside(&external) {
+                Some((words, statement)) => (words, Some(statement)),
+                None => (external.content, None),
+            };
+            let (text, value) = match String::from_utf8(words) {
                 Ok(text) => (Some(text), None),
                 Err(error) => (None, Some(untyped(error.as_bytes()))),
             };
             Content {
                 text,
+                provenance,
                 ..Content::typed(MessageContent::External {
                     source: external.source,
                     event_id: external.event_id,
@@ -431,6 +450,40 @@ fn content(
         }),
         Payload::Introduction(_) => Content::typed(MessageContent::Malformed),
     })
+}
+
+/// What an external message carries, and who vouches for it (PRD §17.3 "Who can forge each ingest
+/// mode", §17.6). `None` is content this build cannot read.
+pub fn outside(external: &rtk_proto::ExternalPayload) -> Option<(Vec<u8>, String)> {
+    if rtk_webhooks::ingest::Sender::records(&external.source) {
+        let sealed = rtk_webhooks::ingest::Sealed::open(&external.content).ok()?;
+        let statement = sealed.statement();
+        return Some((sealed.body, statement));
+    }
+    // A deposit's bytes are its depositor's (§13.5), so an author named in them is no bridge's
+    // word.
+    if rtk_links::dropbox::deposited(&external.source) {
+        return Some((
+            external.content.clone(),
+            "left in a drop box by whoever held its link, not by a member".into(),
+        ));
+    }
+    // A bridge seals what someone wrote with the account it came from.
+    if let Ok(said) = serde_json::from_slice::<serde_json::Value>(&external.content)
+        && let Some(text) = said.get("text").and_then(serde_json::Value::as_str)
+        && let Some(user) = said
+            .pointer("/account/user")
+            .and_then(serde_json::Value::as_str)
+    {
+        return Some((
+            text.as_bytes().to_vec(),
+            format!("asserted by its bridge: {user} on {}", external.source),
+        ));
+    }
+    Some((
+        external.content.clone(),
+        "asserted by the member that brought it in, not by its author".into(),
+    ))
 }
 
 fn derived(bytes: &[u8]) -> Content {

@@ -532,7 +532,7 @@ fn dispatch_consent(
     let identity = ctx.identity()?;
     let sender_org = facts::load(ctx.tx, sender)?.map(|f| f.credential.statement.org);
     let descriptor = ctx.inner.registry.resolve(op);
-    let world = rtk_policy::ConsentWorld {
+    let mut world = rtk_policy::ConsentWorld {
         sender: Some(sender),
         sender_org,
         space: Some(record.space),
@@ -545,14 +545,20 @@ fn dispatch_consent(
         ..Default::default()
     };
     let (manifest, mut policy) = crate::ops::consent_config(ctx.tx)?;
-    // Creating a link is the creator's own act on its own endpoint, which is also the executor:
-    // the operator's allow-list for dispatch (§12.9) includes it, while a published rule of the
-    // principal's own that denies it still does.
-    if sender == ctx.principal()? && crate::links::is_creation(op) {
-        policy
-            .get_or_insert_with(Default::default)
-            .operation_allow_list
-            .insert(op.to_owned());
+    // Creating, shortening and unshortening a link are the creator's own acts on its own
+    // endpoint, which is also the executor: the operator's allow-list for dispatch (§12.9)
+    // includes them, while a published rule of the principal's own that denies them still does.
+    if sender == ctx.principal()?
+        && (crate::links::is_creation(op)
+            || matches!(op, crate::links::SHORTEN | crate::links::UNSHORTEN))
+    {
+        // The principal is its own org, whether or not an agent policy names one: an
+        // external (E3) act of its own is not another org's.
+        let own = identity.credential.statement.org;
+        let policy = policy.get_or_insert_with(Default::default);
+        policy.operation_allow_list.insert(op.to_owned());
+        policy.own_org = Some(own);
+        world.sender_org = Some(own);
     }
     Ok(rtk_policy::evaluate_private_consent(
         ctx.now,

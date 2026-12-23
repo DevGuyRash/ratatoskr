@@ -114,6 +114,39 @@ struct RawConfig {
     custodian: Option<RemoteCustodian>,
     #[serde(skip_serializing_if = "Option::is_none")]
     webauthn: Option<WebAuthnConfig>,
+    #[serde(skip_serializing_if = "WebhookConfig::is_empty")]
+    webhooks: WebhookConfig,
+}
+/// What this endpoint's own webhooks may reach and where their providers reach it (PRD §17.3).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WebhookConfig {
+    /// Internal sinks this operator allows, each an exact origin at exact addresses. No
+    /// registration can add one, and a match is named on the registration.
+    pub internal: Vec<InternalSink>,
+    /// CA certificates (DER files) sinks are verified against instead of the public roots.
+    pub ca: Vec<PathBuf>,
+    /// The I-1 listener: TLS ends in this process, on a name this member controls.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ingest: Option<IngestListener>,
+}
+impl WebhookConfig {
+    fn is_empty(&self) -> bool {
+        self.internal.is_empty() && self.ca.is_empty() && self.ingest.is_none()
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InternalSink {
+    pub origin: String,
+    pub addresses: Vec<std::net::IpAddr>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IngestListener {
+    /// The `https` origin providers call, which reaches `listener` without TLS ending on the way.
+    pub origin: String,
+    pub listener: crate::inbound_https::ListenerConfig,
 }
 /// The WebAuthn relying party this daemon verifies passkey assertions for (§4.2, §4.11): a
 /// human's at enrollment, as its org's identity authority, and a passkey's bound to a
@@ -205,28 +238,22 @@ fn operational_settings<'de, D: serde::Deserializer<'de>>(
 pub(crate) const CALL_STREAM_BPS: u64 = 80_000;
 
 /// Call-component network provisioning (PRD §6.14, B4). The bandwidth is the operator's
-/// measured usable downlink, never a participant's conformance claim; there is no default.
+/// measured usable downlink, never a participant's conformance claim. The address is the one this
+/// host's call sockets bind and its calls announce: only the operator knows which one the other
+/// members reach, and loopback serves calls on this host alone. Neither has a default.
 /// Components are found beside `rtkd` unless `component_directory` names another install.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CallConfig {
-    pub bind_ip: std::net::IpAddr,
+    pub bind_ip: Option<std::net::IpAddr>,
     pub measured_downlink_bps: Option<u64>,
     pub component_directory: Option<PathBuf>,
 }
-impl Default for CallConfig {
-    fn default() -> Self {
-        Self {
-            bind_ip: std::net::Ipv4Addr::LOCALHOST.into(),
-            measured_downlink_bps: None,
-            component_directory: None,
-        }
-    }
-}
 impl CallConfig {
     fn validate(&self) -> Result<()> {
-        if self.bind_ip.is_unspecified()
-            || self.bind_ip.is_multicast()
+        if self
+            .bind_ip
+            .is_some_and(|ip| ip.is_unspecified() || ip.is_multicast())
             || self
                 .measured_downlink_bps
                 .is_some_and(|b| b < CALL_STREAM_BPS)
@@ -398,8 +425,23 @@ impl DaemonConfig {
             })
             .transpose()
     }
+    pub fn webhooks(&self) -> &WebhookConfig {
+        &self.0.webhooks
+    }
     pub fn validate(&self) -> Result<()> {
         self.0.loopback.validate()?;
+        if self.0.webhooks.internal.len() > 128 || self.0.webhooks.ca.len() > 8 {
+            return Err(Error::malformed("webhook configuration bound"));
+        }
+        if let Some(ingest) = &self.0.webhooks.ingest {
+            let origin = rtk_net::Destination::parse(&ingest.origin)
+                .map_err(|_| Error::malformed("webhook ingest origin"))?;
+            if origin.protocol() != rtk_net::Protocol::Https
+                || ingest.origin.trim_end_matches('/') != origin.origin().as_str()
+            {
+                return Err(Error::malformed("webhook ingest origin"));
+            }
+        }
         self.0.calls.validate()?;
         self.0
             .operational
@@ -644,6 +686,16 @@ impl ConfigStore {
             current: std::sync::Arc::new(std::sync::Mutex::new(current)),
             pool,
         })
+    }
+    /// The webhook settings as last written. A new listener starts with the next daemon.
+    #[cfg(all(any(unix, windows), feature = "notify"))]
+    pub(crate) fn webhooks(&self) -> Result<WebhookConfig> {
+        Ok(self
+            .current
+            .lock()
+            .map_err(|_| Error::refused(rtk_types::Outcome::Failed, "configuration lock"))?
+            .webhooks()
+            .clone())
     }
     pub fn active_calls(&self) -> Result<CallConfig> {
         Ok(DaemonConfig::from_toml(&self.active)?.calls().clone())

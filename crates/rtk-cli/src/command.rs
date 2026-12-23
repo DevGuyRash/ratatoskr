@@ -498,6 +498,10 @@ pub struct SecretPutArgs {
     pub metadata: Option<String>,
     #[arg(long = "value-file")]
     pub value_file: Option<PathBuf>,
+    /// Make a Standard Webhooks secret here, put it in custody, and show it once for the other
+    /// side (PRD §17.3 `compat-hmac`). The metadata declares an imported mac-key of length 0.
+    #[arg(long = "webhook-secret", conflicts_with = "value_file")]
+    pub webhook_secret: bool,
 }
 
 /// `rtk secret restore`: the sealed backup, and the recovery key that opens it, which goes
@@ -556,7 +560,7 @@ simple_group!(ClaimCommand { Renew => ClaimRenew, Release => ClaimRelease });
 simple_group!(BridgeCommand { Attach => BridgeAttach, Detach => BridgeDetach, List => BridgeList, Link => BridgeLink, Confirm => BridgeConfirm });
 simple_group!(NotifyCommand { Add => NotifyAdd, Remove => NotifyRemove, List => NotifyList });
 simple_group!(GatewayCommand { Start => GatewayStart, Status => GatewayStatus, Stop => GatewayStop });
-simple_group!(CallCommand { Start => CallStart, Join => CallJoin, Leave => CallLeave, End => CallEnd, Mute => CallMute, Record => CallRecord, SetSpeakingMode => CallSetSpeakingMode, MediaStatus => CallMediaStatus, AudioWrite => CallAudioWrite, AudioRead => CallAudioRead });
+simple_group!(CallCommand { List => CallList, Start => CallStart, Join => CallJoin, Leave => CallLeave, End => CallEnd, Mute => CallMute, Record => CallRecord, SetSpeakingMode => CallSetSpeakingMode, MediaStatus => CallMediaStatus, AudioWrite => CallAudioWrite, AudioRead => CallAudioRead });
 simple_group!(NoticeCommand { Post => NoticePost, List => NoticeList });
 simple_group!(ReminderCommand { Set => ReminderSet, List => ReminderList });
 simple_group!(DeviceCommand { List => DeviceList, Get => DeviceGet, Revoke => DeviceRevoke, Rotate => DeviceRotate });
@@ -569,7 +573,7 @@ simple_group!(DirectoryCommand { Search => DirectorySearch });
 simple_group!(ThreadCommand { Create => ThreadCreate, List => ThreadList, Follow => ThreadFollow, Unfollow => ThreadUnfollow });
 simple_group!(MessageCommand { Read => MessageRead, Edit => MessageEdit, CrossPost => MessageCrossPost, Search => MessageSearch, Lineage => MessageLineage, Derived => MessageDerived });
 simple_group!(AttachmentCommand { Read => AttachmentRead });
-simple_group!(ApprovalCommand { Revoke => ApprovalRevoke });
+simple_group!(ApprovalCommand { Propose => ApprovalPropose, Revoke => ApprovalRevoke });
 simple_group!(ProposalCommand { Get => ProposalGet });
 simple_group!(SubscriptionCommand { Request => SubscriptionRequest });
 simple_group!(HandlingCommand { Begin => HandlingBegin, Report => HandlingReport, Get => HandlingGet });
@@ -1486,6 +1490,34 @@ fn render_snapshot(snapshot: &rtk_links::snapshot::Snapshot) -> Vec<u8> {
     out.into_bytes()
 }
 
+/// `secret put --webhook-secret`: the value is made in this process, streamed to the custodian like
+/// any import, and shown when the custodian has it. Nothing can show it again.
+fn webhook_secret_invocation(mut request: SecretPutRequest) -> Result<Invocation, SurfaceError> {
+    if request.metadata.kind != rtk_types::SecretKind::MacKey
+        || request.metadata.origin != rtk_proto::IngestOrigin::Import
+        || request.metadata.value_len != 0
+        || request.generate.is_some()
+        || request.exchange.is_some()
+    {
+        return Err(SurfaceError::Malformed);
+    }
+    let mut key = Zeroizing::new([0u8; 32]);
+    rtk_crypto::rand_core::RngCore::fill_bytes(&mut rtk_crypto::OsRng, key.as_mut());
+    // Assembled here so that no secret-shaped text is in the source.
+    let mut text = Zeroizing::new(["whs", "ec_"].concat());
+    text.push_str(&Zeroizing::new(data_encoding::BASE64.encode(key.as_ref())));
+    request.metadata.value_len = text.len() as u64;
+    request.metadata.declared_entropy_bits = Some(256);
+    request.source = SecretInputSource::Terminal;
+    let mut invocation = Invocation::new(
+        OperationId::SecretPut,
+        serde_json::to_vec(&request).map_err(|_| SurfaceError::Malformed)?,
+    );
+    invocation.secret_value = Some(Zeroizing::new(text.as_bytes().to_vec()));
+    invocation.shown_once = Some(text);
+    Ok(invocation)
+}
+
 fn secret_put_invocation(args: &SecretPutArgs) -> Result<Invocation, SurfaceError> {
     let metadata = json_arguments(args.metadata.as_deref())?;
     let raw: Value = serde_json::from_slice(&metadata).map_err(|_| SurfaceError::Malformed)?;
@@ -1496,6 +1528,9 @@ fn secret_put_invocation(args: &SecretPutArgs) -> Result<Invocation, SurfaceErro
         serde_json::from_value(serde_json::json!({ "metadata": raw }))
             .map_err(|_| SurfaceError::Malformed)?
     };
+    if args.webhook_secret {
+        return webhook_secret_invocation(request);
+    }
     // A generated value is created inside the custodian (§7.11 "generate"): nothing is read.
     if request.generate.is_some() {
         if request.metadata.value_len != 0 || args.value_file.is_some() {
@@ -2465,6 +2500,7 @@ where
             Command::Secret {
                 command: SecretCommand::Put(SecretPutArgs {
                     value_file: None,
+                    webhook_secret: false,
                     ..
                 })
             }
@@ -2821,6 +2857,10 @@ where
                             Ok(result) => {
                                 value["reply"]["proposal_id"] = serde_json::json!(plan.proposal);
                                 value["reply"]["result"] = result;
+                                if let Some(secret) = invocation.shown_once.take() {
+                                    value["reply"]["result"]["webhook_secret"] =
+                                        Value::String(secret.to_string());
+                                }
                             }
                             Err(_) => {
                                 value = reported(

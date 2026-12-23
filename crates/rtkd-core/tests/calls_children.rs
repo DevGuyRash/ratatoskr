@@ -10,7 +10,7 @@ mod fixture;
 mod socket;
 use fixture::Team;
 use rtk_api::{dto::*, ops as api_ops};
-use socket::{Socket, completed};
+use socket::{Socket, call_of, completed};
 use std::time::Duration;
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -88,26 +88,12 @@ fn signal(signal: &str, pid: u32) {
             .success()
     );
 }
-async fn start(a: &Socket, t: &Team) -> CallRequest {
-    let call = completed(
-        a.call::<api_ops::CallStart>(&CallStartRequest {
-            space: t.space,
-            thread: t.thread,
-            hidden_speaking: true,
-        })
-        .await,
-    );
-    CallRequest {
-        announcement: call.announcement,
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn media_that_cannot_take_the_new_epoch_is_stopped_and_leaves_the_call() {
     let _serial = SERIAL.lock().await;
     let t = Team::new().await;
     let a = Socket::start(&t.a, t.ac.clone(), &t.pki).await;
-    let request = start(&a, &t).await;
+    let request = call_of(&a, &t, true).await;
     completed(a.call::<api_ops::CallJoin>(&request).await);
     let [media] = children("rtk-calls-media")[..] else {
         panic!("one media process serves the call");
@@ -160,7 +146,7 @@ async fn a_withdrawal_refused_across_an_epoch_change_is_sent_again() {
     t.rights(t.b.principal, false, true).await;
     let a = Socket::start(&t.a, t.ac.clone(), &t.pki).await;
     let b = Socket::start(&t.b, t.bc.clone(), &t.pki).await;
-    let request = start(&a, &t).await;
+    let request = call_of(&a, &t, true).await;
     completed(a.call::<api_ops::CallJoin>(&request).await);
     let before = children("rtk-calls-media");
     completed(b.call::<api_ops::CallJoin>(&request).await);
@@ -214,7 +200,7 @@ async fn an_end_refused_across_an_epoch_change_is_sent_again() {
     let t = Team::new().await;
     t.grant(t.b.principal, "invite").await;
     let a = Socket::start(&t.a, t.ac.clone(), &t.pki).await;
-    let request = start(&a, &t).await;
+    let request = call_of(&a, &t, true).await;
     completed(a.call::<api_ops::CallJoin>(&request).await);
     let [forwarder] = children("rtk-forwarder")[..] else {
         panic!("one forwarder serves the call");
@@ -264,7 +250,7 @@ async fn a_pass_takes_the_new_epoch_keys_before_it_negotiates_with_the_forwarder
     record_the_daemon();
     let t = Team::new().await;
     let a = Socket::start(&t.a, t.ac.clone(), &t.pki).await;
-    let request = start(&a, &t).await;
+    let request = call_of(&a, &t, true).await;
     completed(a.call::<api_ops::CallJoin>(&request).await);
     LOG.lock().unwrap().clear();
     // A real epoch change: another member is admitted.

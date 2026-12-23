@@ -160,6 +160,7 @@ fn main() {
         "../rtk-secrets/src",
         "../rtk-net/src",
         "../rtk-ipc/src",
+        "../rtk-webhooks/src",
     ] {
         files(Path::new(dir), &mut sources);
     }

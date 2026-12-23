@@ -423,7 +423,7 @@ pub(super) fn dispatch(
                 let stale = rtk_kt::refresh_state(&verified, later, age);
                 if !refused(
                     rtk_kt::gate_send(&stale, later, Some(age)),
-                    Outcome::PolicyDenied,
+                    Outcome::VerificationStale,
                 ) {
                     return Err(Error::Malformed);
                 }

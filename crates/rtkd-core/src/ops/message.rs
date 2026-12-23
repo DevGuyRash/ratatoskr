@@ -255,6 +255,43 @@ pub(super) async fn dispatch(
             )
             .await
         }
+        (OperationId::ApprovalPropose, Request::ApprovalPropose(input)) => {
+            // The request's typed arguments decide what the human is shown; the ask itself may
+            // have been written by anyone in the space.
+            let ask = endpoint
+                .endpoint()
+                .approval_ask(input.message)
+                .await
+                .map_err(domain)?;
+            let expiry = rtk_env::Clock::now(&rtk_env::SystemClock)
+                .saturating_add(rtk_types::DurationMs::from_mins(10));
+            match endpoint
+                .endpoint()
+                .approve(ask, rtk_proto::ApprovalDecision::Approve, expiry)
+                .await
+            {
+                Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) => {
+                    let held = endpoint
+                        .endpoint()
+                        .proposal(proposal)
+                        .await
+                        .map_err(domain)?;
+                    crate::api::completed(
+                        operation,
+                        rtk_api::dto::ProposalView {
+                            proposal: rtk_api::dto::Rce::new(&held.proposal)
+                                .map_err(|_| Error::malformed("proposal"))?,
+                        },
+                    )
+                }
+                Err(error) => Err(domain(error)),
+                // An operation no human must decide is approved by asking for it.
+                Ok(_) => Err(Error::refused(
+                    Outcome::PolicyDenied,
+                    "this request needs no human decision",
+                )),
+            }
+        }
         (OperationId::ApprovalRevoke, Request::ApprovalRevoke(input)) => {
             let client = endpoint.sequencer().await?;
             let stopped = endpoint

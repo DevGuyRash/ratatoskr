@@ -579,6 +579,9 @@ pub(crate) fn expected_rights(policy: &SpacePolicy, principal: PrincipalId) -> B
                 &["invite", "admit", "secret:create", "secret:use"],
                 // A paste is an L1 or L2 link of a note (§13.10).
                 &["declassify", "link:create:L1", "link:create:L2"],
+                // What this principal's endpoint did outside, for a webhook or a notice, is
+                // journaled here (§10.3), and nobody else could say how it ended.
+                &["reconcile"],
             ]
             .concat(),
         );
@@ -3728,12 +3731,12 @@ pub(crate) fn commit_accepted(
             .into_iter()
             .filter(|member| !current.contains(&member.device))
             .collect();
+        let at = annotation.statement.delivered_at;
         #[cfg(feature = "calls")]
         {
             let removes: Vec<DeviceId> = removes.iter().map(|m| m.device).collect();
-            crate::calls::commit_applied(ctx.tx, space, snapshot.epoch, &adds, &removes)?;
+            crate::calls::commit_applied(ctx, space, snapshot.epoch, at, &adds, &removes)?;
         }
-        let at = annotation.statement.delivered_at;
         crate::newcomer::epoch_started(ctx, space, (seq, at), &me, &adds, &removes)?;
         if let (Some(mut welcome), [newcomer]) = (release, adds.as_slice()) {
             welcome.state = crate::newcomer::handoff(ctx, space, seq, *newcomer)?;
@@ -3913,12 +3916,12 @@ pub(crate) fn record_commit(
         &summary.policy,
     )?;
     let adds: Vec<DeviceId> = summary.adds.iter().map(|a| a.certificate.device).collect();
+    store(ctx.tx, &record)?;
     #[cfg(feature = "calls")]
     {
         let removes: Vec<DeviceId> = summary.removes.iter().map(|r| r.device).collect();
-        crate::calls::commit_applied(ctx.tx, space, summary.to_epoch, &adds, &removes)?;
+        crate::calls::commit_applied(ctx, space, summary.to_epoch, admitted_at, &adds, &removes)?;
     }
-    store(ctx.tx, &record)?;
     if record.state != SpaceState::Removed {
         let at = (seq, admitted_at);
         let removes = &summary.removes;
