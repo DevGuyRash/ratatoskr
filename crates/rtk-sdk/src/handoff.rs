@@ -141,8 +141,10 @@ impl Endpoint {
             let record = crate::space::load(ctx.tx, route.space)?;
             crate::space::require_sendable(&record)?;
             let me = ctx.principal()?;
-            if !(record.policy.holds(me, "webhook:register:ingest")
-                || record.policy.holds(me, "space:admin"))
+            if !(record
+                .policy
+                .holds_at(me, "webhook:register:ingest", ctx.now)
+                || record.policy.holds_at(me, "space:admin", ctx.now))
                 || route.source.is_empty()
                 || route.source.len() > 256
             {
@@ -317,9 +319,8 @@ fn constraints(
     let me = ctx.principal()?;
     let named = record
         .policy
-        .authority
-        .get(&me)
-        .map(|s| s.statement.rules.contained_secret_uses.clone())
+        .rules(me)
+        .map(|rules| rules.contained_secret_uses.clone())
         .unwrap_or_default();
     Ok(SecretDeliveryConstraints {
         policy_generation: record.policy.generation,

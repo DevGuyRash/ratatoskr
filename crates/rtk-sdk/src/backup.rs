@@ -299,7 +299,7 @@ impl ExternalSystem for BackupSystem {
                     return Ok(value);
                 }
                 let record = crate::space::load(ctx.tx, plan.space)?;
-                if !record.policy.holds(ctx.principal()?, "read") {
+                if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 let contacts = ctx.tx.scan_after::<crate::PrincipalFacts>(

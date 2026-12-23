@@ -2292,12 +2292,18 @@ async fn confirm_reveal(
         granted.push(facts);
     }
     // A reveal is a high-risk controller statement (Appendix F1). It takes effect at once only
-    // with as many distinct current controller keys as the high-risk immediate rule of
-    // rtk-identity's evaluator asks, max(use threshold, 2); one key's statement takes effect only
+    // when rtk-identity's evaluator, the one threshold and window rule, counts its distinct
+    // current controller keys as enough without a window; one key's statement takes effect only
     // after a broadcast, vetoable objection window, which this lane does not assemble yet, so a
     // reveal below the immediate rule is refused.
     if decision.policy.reveal == Reveal::Controller
-        && signers.len() < usize::from(controllers.use_threshold().max(2))
+        && !rtk_identity::effective_without_window(
+            &controllers,
+            &rtk_proto::ControllerStatementBody::Reveal {
+                secret: record.policy.handle,
+            },
+            signers.len(),
+        )
     {
         return Err(Error::refused(
             Outcome::CeremonyRequired,

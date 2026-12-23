@@ -6,12 +6,14 @@
 //! state before publishing effects, including stream counter reservations. [`keys::EpochKeys`]
 //! derives from the existing MLS exporter; only this zeroizing value crosses into media.
 //!
-//! No §22.4 record is shipped: [`BuildGate::current`] refuses with `capability-absent`
-//! and the exact reason "unproven in this build". The `test-support` feature enables
-//! explicit media evidence, not a reviewed release or a capability advertisement.
+//! Calls are available with unreviewed assurance (§6.14, §22.3, B4): no §22.4 media
+//! review record is shipped, so [`ASSURANCE`] stays `unreviewed` and every surface labels
+//! calls "unproven in this build". The `test-support` feature adds evidence fixtures only.
 #![forbid(unsafe_code)]
 
 pub mod audio;
+#[cfg(unix)]
+pub mod driver;
 mod error;
 pub mod ipc;
 pub mod keys;
@@ -19,37 +21,13 @@ pub mod machine;
 pub mod media;
 #[cfg(unix)]
 pub mod process;
+#[cfg(unix)]
+mod recording;
 pub mod signaling;
 
 pub use error::Error;
 
-/// The release gate cannot be opened by a runtime request or a fabricated review string.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct BuildGate(bool);
-
-impl BuildGate {
-    pub const fn current() -> Self {
-        Self(false)
-    }
-
-    /// Test-only, never a §22.4 attestation.
-    #[cfg(feature = "test-support")]
-    pub const fn for_test() -> Self {
-        Self(true)
-    }
-
-    pub fn check(self) -> Result<(), Error> {
-        if self.0 { Ok(()) } else { Err(Error::Unproven) }
-    }
-
-    /// Gated capabilities must not appear in a production capability offer.
-    pub fn offered_capabilities(self) -> Vec<rtk_types::CapabilityId> {
-        if self.0 {
-            rtk_types::capabilities::lookup("call.sframe")
-                .map(|entry| vec![entry.capability_id()])
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        }
-    }
-}
+/// What this build can claim about call media (PRD §6.14, §22.3). No §22.4 record for the
+/// media transport exists, so the status is `unreviewed` and every surface labels calls
+/// "unproven in this build". Availability never depends on it, and no operation upgrades it.
+pub const ASSURANCE: rtk_types::EvidenceStatus = rtk_types::EvidenceStatus::Unreviewed;

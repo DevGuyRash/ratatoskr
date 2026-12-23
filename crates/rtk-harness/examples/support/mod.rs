@@ -6,7 +6,6 @@ mod fixture;
 mod tls;
 
 use rtk_calls::{
-    BuildGate,
     keys::{EpochKeys, MediaCrypto},
     machine::*,
 };
@@ -97,7 +96,6 @@ fn run_native(hash: [u8; 32], seed: u64) -> CoverageResult<(CombinationRun, bool
 }
 
 fn media(session: &PairSession<'_>) -> Result<[u8; 32], rtk_calls::Error> {
-    let gate = BuildGate::for_test();
     let authority = |device| Authority {
         device,
         start: true,
@@ -105,7 +103,6 @@ fn media(session: &PairSession<'_>) -> Result<[u8; 32], rtk_calls::Error> {
         administer: false,
     };
     let mut call = Call::start(
-        gate,
         authority(session.sender),
         StartCall {
             id: CallId([3; 16]),
@@ -120,7 +117,7 @@ fn media(session: &PairSession<'_>) -> Result<[u8; 32], rtk_calls::Error> {
         },
     )?;
     for device in [session.sender, session.receiver] {
-        call.join(gate, authority(device), SendProfile::HIDDEN_AUDIO)?;
+        call.join(authority(device), SendProfile::HIDDEN_AUDIO)?;
     }
     let mut sender = MediaCrypto::new(EpochKeys::derive(
         &call,
