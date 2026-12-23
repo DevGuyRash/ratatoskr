@@ -1431,6 +1431,8 @@ async fn a_webhook_secret_made_with_the_cli_fits_one_sink_and_needs_a_separate_c
                 scope: ExternalEffectScope::Notify,
                 stance: WebhookStance::E3AtMostOnce,
                 signing: WebhookSigning::CompatHmac,
+                operator: Some("Acme Operations".into()),
+                infrastructure: Some("Acme Cloud".into()),
                 signing_handle: Some(signing),
                 include: Vec::new(),
                 ingest: None,
