@@ -235,7 +235,6 @@ pub(crate) fn bounced(ctx: &mut Ctx<'_>, message: MessageRef, outcome: &Outcome)
     if !matches!(
         outcome,
         Outcome::Malformed
-            | Outcome::SignatureInvalid
             | Outcome::HeaderMismatch
             | Outcome::PolicyDenied
             | Outcome::BudgetDenied
@@ -246,6 +245,11 @@ pub(crate) fn bounced(ctx: &mut Ctx<'_>, message: MessageRef, outcome: &Outcome)
     let Some(held) = receive::message(ctx.tx, message.space, message.seq)? else {
         return Ok(());
     };
+    // Whoever carried the message chose who it claims to be from until step 1 authenticated it: a
+    // refusal there says nothing about that principal.
+    if held.refused_at.is_some_and(|step| step < 2) {
+        return Ok(());
+    }
     // A bounced signal or answer would otherwise beget another signal.
     if matches!(
         held.header.statement.kind,
