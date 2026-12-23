@@ -32,6 +32,21 @@ pub struct SpaceCreateRequest {
     pub witnesses: Option<SpaceWitnessPolicy>,
     #[schemars(with = "Option<Via<DurationMs>>")]
     pub kt_max_staleness: Option<DurationMs>,
+    #[serde(default)]
+    pub verified_within: Option<VerifiedWithinPolicy>,
+}
+
+/// How recently a member must have verified the space with another member before it sends content
+/// there (PRD §7.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum VerifiedWithinPolicy {
+    /// Within `kt_max_staleness` in a host-confidential space, and no requirement elsewhere.
+    ByLabel,
+    /// No requirement.
+    Off,
+    /// Within this many milliseconds.
+    Within(#[schemars(with = "Via<DurationMs>")] DurationMs),
 }
 
 /// Current visible space and its earned label.
@@ -53,6 +68,47 @@ pub struct SpaceView {
     pub policy_generation: Generation,
     #[schemars(with = "Vec<Via<CapabilityId>>")]
     pub required_capabilities: Vec<CapabilityId>,
+    pub confirmation: SpaceConfirmation,
+    pub verification: SpaceVerification,
+}
+
+/// What this endpoint's comparison with other members says about the space (PRD §7.7), and what
+/// the space's `verified_within` makes of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SpaceVerification {
+    pub state: VerificationView,
+    /// When the last comparison agreed.
+    #[schemars(with = "Option<Via<Timestamp>>")]
+    pub verified_at: Option<Timestamp>,
+    /// The time within which this device must have verified the space to send content there.
+    #[schemars(with = "Option<Via<DurationMs>>")]
+    pub required_within: Option<DurationMs>,
+    /// Content waits, `verification-stale`, until a comparison agrees again.
+    pub content_held: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum VerificationView {
+    Verified,
+    Unchecked,
+    Stale,
+    Contradicted,
+}
+
+/// How sure this endpoint is that it holds the space's roles, grants, restrictions and call state
+/// as the members do (PRD §7.7). Work continues either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+pub enum SpaceConfirmation {
+    Confirmed,
+    /// The member that admitted this device handed it the state, and no other member has
+    /// confirmed it yet.
+    Unchecked {
+        #[schemars(with = "Via<PrincipalId>")]
+        source: PrincipalId,
+        #[schemars(with = "Via<Seq>")]
+        since: Seq,
+    },
 }
 
 /// Sequenced policy change; locked memberships cannot be unlocked here.
@@ -80,6 +136,8 @@ pub struct SpaceUpdateRequest {
     pub witnesses: Option<SpaceWitnessPolicy>,
     #[schemars(with = "Option<Via<DurationMs>>")]
     pub kt_max_staleness: Option<DurationMs>,
+    #[serde(default)]
+    pub verified_within: Option<VerifiedWithinPolicy>,
 }
 
 /// Create an opaque thread with sealed title and optional retention.
@@ -122,6 +180,10 @@ pub enum DmRequest {
         target: PrincipalTarget,
         #[serde(default)]
         new: bool,
+        /// A short note for the recipient, shown to its controller as untrusted text (§12.9).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(length(max = 4096))]
+        note: Option<String>,
     },
     FromBridged {
         #[schemars(with = "Via<SpaceId>")]

@@ -13,7 +13,7 @@ fn production_protocol_refuses_synthetic_voice_control() {
 
 #[test]
 fn control_wire_golden_vectors_and_malformed_suffixes() {
-    let vectors: [(Command, &[u8]); 4] = [
+    let vectors: [(Command, &[u8]); 7] = [
         (Command::Control(Control::Stats), b"\x00\x05Stats"),
         (Command::Control(Control::Stop), b"\x00\x04Stop"),
         (
@@ -21,6 +21,22 @@ fn control_wire_golden_vectors_and_malformed_suffixes() {
             b"\x00\x08SetMuted\x01",
         ),
         (Command::Control(Control::ReadAudio), b"\x00\x09ReadAudio"),
+        (
+            Command::Control(Control::RecordingStatus),
+            b"\x00\x0fRecordingStatus",
+        ),
+        (
+            Command::Control(Control::BindForwarder {
+                bind: "127.0.0.1:50000".parse().unwrap(),
+            }),
+            b"\x00\x0dBindForwarder\x01\x04bind\x02V4\x7f\x00\x00\x01\xd0\x86\x03",
+        ),
+        (
+            Command::Control(Control::StartRecording {
+                directory: "/recordings/one".into(),
+            }),
+            b"\x00\x0eStartRecording\x01\x09directory\x0f/recordings/one",
+        ),
     ];
     for (command, golden) in vectors {
         assert_eq!(command.encode().unwrap().as_slice(), golden);
@@ -36,6 +52,10 @@ fn control_wire_golden_vectors_and_malformed_suffixes() {
         invalid.push(0);
         assert!(Command::decode(&invalid).is_err());
     }
+    assert_eq!(
+        Response::Recording { frames: 7 }.encode().unwrap(),
+        b"\x09Recording\x01\x06frames\x07"
+    );
     assert_eq!(Response::Ack.encode().unwrap(), b"\x03Ack");
     assert!(Response::decode(b"\x03Ack\0").is_err());
 }

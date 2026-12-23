@@ -135,7 +135,7 @@ fn consents(ctx: &Ctx<'_>, d: &Declaration, secret: bool) -> Result<()> {
     {
         return Err(Outcome::DeclinedByRecipientPolicy.into());
     }
-    if !record.policy.holds(ctx.principal()?, "send") {
+    if !record.policy.holds_at(ctx.principal()?, "send", ctx.now) {
         return Err(Outcome::PolicyDenied.into());
     }
     Ok(())
