@@ -70,9 +70,10 @@ pub struct EndpointRuntime {
     policy_keys: Arc<Mutex<Option<Arc<FileKeyStore>>>>,
     /// Held while a bridge's own space is made or read ([`Self::own_space`]).
     own_space: Arc<Mutex<()>>,
-    /// The custodian a system install runs beside this endpoint, whose key and conformance the
+    /// The custodian that stands apart from this endpoint, in a system install or on another
+    /// machine, whose key and conformance the
     /// identity maintenance publishes (§4.1, §25 F2).
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", feature = "remote-custodian"))]
     custodian: Arc<std::sync::OnceLock<crate::custody::Separated>>,
     /// Whether this runtime belongs to an installed service (§17.5): its own, or that of an agent
     /// the service made. Whoever calls it has a credential the operator's agents hold too.
@@ -537,7 +538,7 @@ impl EndpointRuntime {
             provisioned_operations: BTreeSet::new(),
             policy_keys: Default::default(),
             own_space: Default::default(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", feature = "remote-custodian"))]
             custodian: Default::default(),
             installed: false,
             monitor: Default::default(),
@@ -565,14 +566,17 @@ impl EndpointRuntime {
 
     /// Publish `custodian` as this device's from now on.
     #[cfg(any(target_os = "linux", feature = "remote-custodian"))]
-    pub fn with_custodian(mut self, custodian: crate::custody::Separated) -> Self {
-        // A runtime has one custodian for its life.
+    pub fn with_custodian(self, custodian: crate::custody::Separated) -> Self {
         #[cfg(target_os = "linux")]
-        if matches!(custodian, crate::custody::Separated::Service(_)) {
-            self.installed = true;
-        }
+        let installed = matches!(custodian, crate::custody::Separated::Service(_));
+        #[cfg(not(target_os = "linux"))]
+        let installed = false;
+        // A runtime has one custodian for its life.
         let _ = self.custodian.set(custodian);
-        self
+        Self {
+            installed: self.installed || installed,
+            ..self
+        }
     }
     /// The custodian of the system install this daemon belongs to, if it does.
     #[cfg(target_os = "linux")]
