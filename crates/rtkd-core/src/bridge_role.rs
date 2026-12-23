@@ -413,12 +413,15 @@ async fn receiver<G: Gate + 'static>(
                     )?,
                 })
             }
-            None => Check::Twilio {
-                verify: verifying(role.config.credential)?,
-                read,
-                credential: role.config.credential,
-                url: inbound.url.clone(),
-            },
+            None => {
+                let credential = role.credential(context)?;
+                Check::Twilio {
+                    verify: verifying(credential)?,
+                    read,
+                    credential,
+                    url: inbound.url.clone(),
+                }
+            }
         },
         rtk_bridges::Platform::Teams => {
             let app = inbound

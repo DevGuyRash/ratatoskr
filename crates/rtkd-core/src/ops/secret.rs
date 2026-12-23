@@ -908,9 +908,11 @@ pub(crate) async fn plan_deposit(
     match crate::secret_state::load(&context.state_dir, handle) {
         Ok(held) => {
             // The same deposit again: the custodian is asked under the record already kept.
+            let issuer =
+                crate::secret_state::issuer(endpoint.policy_keys(false).await?.as_ref(), &held)?;
             request.policy = crate::secret_state::policy_bundle(
-                endpoint.policy_keys(false).await?.as_ref(),
-                &held,
+                &held.policy,
+                &issuer,
                 endpoint.endpoint().now(),
             )?;
             record = held;

@@ -79,6 +79,7 @@ pub async fn provisioned(env: &Env, config: &str) -> (Daemon, Process, String) {
                     on_agent_host: false,
                 })
                 .collect(),
+            issued: None,
         },
         &root,
     )

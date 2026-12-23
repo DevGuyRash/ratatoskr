@@ -635,8 +635,7 @@ impl CustodianPeer {
     pub async fn drop_box_recipient(&self, drop_box: [u8; 32]) -> Result<String> {
         match decode(
             &self
-                .local()?
-                .call(encode(&Command::DropBoxRecipient { drop_box })?)
+                .command(encode(&Command::DropBoxRecipient { drop_box })?)
                 .await?,
         )? {
             Answer::Recipient(recipient) => Ok(recipient),
@@ -656,8 +655,7 @@ impl CustodianPeer {
     ) -> Result<rtk_custodian::protocol::IngestAnswer> {
         match decode(
             &self
-                .local()?
-                .call(encode(&Command::ImportDeposit {
+                .command(encode(&Command::ImportDeposit {
                     creator,
                     request,
                     drop_box,
