@@ -1131,6 +1131,7 @@ impl Org {
                 new_root: new_root.verifying_key(),
                 generation: 5,
                 issued_at: Timestamp::from_millis(10),
+                agreed_by: self.set(),
                 signers: self.set(),
                 authorities,
             },
@@ -1191,6 +1192,21 @@ fn a_root_rotates_with_the_old_root_and_the_threshold_of_pinned_signers() {
         .pinned(5, Some(org.set()))
         .unwrap();
     assert!(anew.ends_here(&statement));
+    // Without the old root's word or the signers' it proves nothing to them either.
+    let altered = |change: fn(&mut SignedOrgRootRotation)| {
+        let mut statement = statement.clone();
+        let OrgRootStatement::Rotation { rotation } = &mut statement else {
+            unreachable!()
+        };
+        change(rotation);
+        statement
+    };
+    assert!(!anew.ends_here(&altered(|rotation| {
+        rotation.signer_signatures.pop();
+    })));
+    assert!(!anew.ends_here(&altered(|rotation| {
+        rotation.old_root_signature = rotation.new_root_signature;
+    })));
     assert!(!anew.ends_here(&stripped));
     assert!(!org.pinned().ends_here(&statement));
     // Under the old root the same key certifies nothing any more.

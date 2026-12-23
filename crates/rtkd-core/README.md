@@ -122,7 +122,10 @@ The authority's certificate lasts a year. **On the date `rotate_before`, nobody 
 1. Run `rtkd org-root rotate --key-dir ROOT --new-key-dir NEXT` with the newest `trust` line. It prints a `rotation`.
 2. Give that line to one signer after another, each of whom runs `rtkd org-root sign --key-dir SIGNER`. The last one needed also prints a `statement` line and a new `trust` line.
 3. Any member runs `rtk org-root apply --args '<statement line>'`. The broker hands it on, and members who are connected follow within a minute. Others follow when they connect.
-4. Stop the authority and the broker, run `rtkd org-root install --state-dir DIR --anchor ANCHOR` with the new `trust` line, and start them.
+4. **Do this at once:** until it is done, the authority still shows its certificate under the old root, and the broker lists nobody new. Stop the authority and the broker, run `rtkd org-root install --state-dir DIR --anchor ANCHOR` with the new `trust` line, and start them.
+5. Give every machine you set up from now on a `remote-broker.rce` with the new anchor. The old one names a root the org has left.
+
+Each signer sees the new root, the next signers, and every online authority key with its last day. Compare the authority keys with what `rtkd authority-key` printed: whoever has the root could slip in a key of their own.
 
 ### When the root was stolen
 

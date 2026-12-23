@@ -67,9 +67,9 @@ pub struct Listing {
     pub device: DeviceId,
     /// What KT is to say of its principal.
     pub entry: rtk_kt::KtEntry,
-    /// The announcement of the recovery that admitted the device, journaled before KT names it
-    /// (§4.6).
-    pub recovery: Option<rtk_identity::IdentityRecord>,
+    /// The announcement of every recovery that admitted one of its devices, journaled before KT
+    /// names that device (§4.6).
+    pub recoveries: Vec<rtk_identity::IdentityRecord>,
 }
 
 /// The secret owner/custodian's authority check (§7.11, §18.6). The broker cannot infer
