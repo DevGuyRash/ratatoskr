@@ -7,10 +7,13 @@ use std::collections::BTreeSet;
 use crate::common::{self, Member, WAIT, eventually};
 use crate::world::*;
 use rtk_crypto::KeyStore;
+use rtk_policy::Right;
 use rtk_proto::{CeremonyDecision, Payload, PrincipalKind, Signed};
 use rtk_sdk::links::{JoinSpec, LinkCreate, LinkCredential};
 use rtk_sdk::{BrokerClient, Compose, Endpoint, JoinStatus, LinkRedemption, SdkError};
-use rtk_types::{DurationMs, LinkId, LinkLevel, ProposalId, SpaceId, ThreadId};
+use rtk_types::{
+    DurationMs, HasOutcome, LinkId, LinkLevel, Outcome, ProposalId, SpaceId, ThreadId,
+};
 
 pub fn request(world: &World, space: SpaceId, threads: &[ThreadId], approve: bool) -> LinkCreate {
     LinkCreate {

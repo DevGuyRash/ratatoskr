@@ -396,6 +396,8 @@ impl SecretBox {
             approval: None,
             gateway_endpoint: None,
             secret_intake: Some(Box::new(metadata)),
+            join: None,
+            enroll: None,
         };
         let args = serde_json::to_string(&request).unwrap();
         let (status, created) = fixture
