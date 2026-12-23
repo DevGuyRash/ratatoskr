@@ -11,14 +11,17 @@ use rtk_kt::OperatorStatement;
 use rtk_net::tls::TlsIdentity;
 use rtk_proto::BrokerId;
 use rtk_store::{
-    JournalApplier, JournalStore, PrimaryStore, SqliteJournalStore, SqlitePrimaryStore,
+    JournalApplier, JournalStore, PrimaryStore, SpacePlacement, SqliteJournalStore,
+    SqlitePrimaryStore, SqliteShardRouter,
 };
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
 use zeroize::Zeroizing;
 
 use crate::broker::BrokerBuilder;
-use crate::config::{BrokerConfig, JournalTarget, LeaseConfig, OperatorConfig, StoreConfig};
+use crate::config::{
+    BrokerConfig, JournalTarget, JournalTargets, LeaseConfig, OperatorConfig, StoreConfig,
+};
 use crate::error::{BrokerError, BrokerResult};
 use crate::journal::{RestoreReport, ServingMode};
 use crate::keys::BrokerKeys;
@@ -82,7 +85,7 @@ pub fn operator_statement(config: &OperatorConfig) -> OperatorStatement {
     }
 }
 
-fn read(path: &std::path::Path) -> BrokerResult<Vec<u8>> {
+pub(crate) fn read(path: &std::path::Path) -> BrokerResult<Vec<u8>> {
     std::fs::read(path)
         .map_err(|e| BrokerError::Config(format!("cannot read {}: {e}", path.display())))
 }
@@ -105,23 +108,22 @@ fn tls_identity(
                 })?;
         Some(identity)
     };
-    let proxy = match &config.server.proxy_ca {
+    let clients = config
+        .server
+        .proxy_ca
+        .as_ref()
+        .or(config.server.client_ca.as_ref());
+    let clients = match clients {
         None => None,
-        Some(path) => {
-            let pem = read(&config.state_path(path))?;
-            let mut roots = Vec::new();
-            for cert in CertificateDer::pem_slice_iter(&pem) {
-                roots.push(
-                    cert.map_err(|_| BrokerError::Config("malformed proxy CA certificate".into()))?,
-                );
-            }
-            Some(rtk_net::tls::TrustRoots::Private(roots))
-        }
+        Some(path) => Some(rtk_net::tls::TrustRoots::Private(certificates(
+            &read(&config.state_path(path))?,
+            "client CA certificate",
+        )?)),
     };
-    Ok((identity, proxy))
+    Ok((identity, clients))
 }
 
-fn certificates(pem: &[u8], what: &str) -> BrokerResult<Vec<CertificateDer<'static>>> {
+pub(crate) fn certificates(pem: &[u8], what: &str) -> BrokerResult<Vec<CertificateDer<'static>>> {
     let mut certificates = Vec::new();
     for cert in CertificateDer::pem_slice_iter(pem) {
         certificates.push(cert.map_err(|_| BrokerError::Config(format!("malformed {what}")))?);
@@ -177,6 +179,20 @@ fn federation(
         identity,
         peers,
     }))
+}
+
+/// The witnessing configuration, as the JSON an operator writes or as RCE.
+fn witnessing(path: &std::path::Path) -> BrokerResult<crate::witnessing::JournalWitnessing> {
+    let bytes = read(path)?;
+    if path
+        .extension()
+        .is_some_and(|extension| extension == "json")
+    {
+        serde_json::from_slice(&bytes)
+            .map_err(|error| BrokerError::Config(format!("journal witnessing: {error}")))
+    } else {
+        decode(&bytes)
+    }
 }
 
 fn trust(config: &BrokerConfig) -> BrokerResult<Vec<TrustAnchor>> {
@@ -238,65 +254,121 @@ async fn launch_with(
     #[cfg(not(windows))]
     let created = std::fs::create_dir_all(&config.state.dir);
     created.map_err(|e| BrokerError::Config(format!("cannot create the state directory: {e}")))?;
-    match (
-        &config.store,
-        &config.journal.authority,
-        &config.journal.evidence,
-    ) {
-        (
-            StoreConfig::Sqlite { path },
-            JournalTarget::Sqlite { path: a },
-            JournalTarget::Sqlite { path: e },
-        ) => {
-            let primary = open_sqlite(config.state_path(path), |path| {
-                SqlitePrimaryStore::open(path)
-            })
-            .await?;
-            let authority =
-                open_sqlite(config.state_path(a), |path| SqliteJournalStore::open(path)).await?;
-            let evidence =
-                open_sqlite(config.state_path(e), |path| SqliteJournalStore::open(path)).await?;
-            start(
-                config, primary, authority, evidence, false, restored, enrollment, metadata,
-            )
-            .await
+    match (&config.store, config.journal.targets()?) {
+        (StoreConfig::Sqlite { path, spaces }, targets) => {
+            let primary = sqlite_primary(config, path, spaces).await?;
+            match targets {
+                JournalTargets::ObjectStore(store) => {
+                    let [authority, evidence] =
+                        crate::object_store::journals(config, store, Arc::new(SystemClock)).await?;
+                    start(
+                        config, primary, authority, evidence, false, restored, enrollment, metadata,
+                    )
+                    .await
+                }
+                JournalTargets::Separate {
+                    authority: JournalTarget::Sqlite { path: a },
+                    evidence: JournalTarget::Sqlite { path: e },
+                } => {
+                    let [authority, evidence] = sqlite_journals(config, a, e).await?;
+                    start(
+                        config, primary, authority, evidence, false, restored, enrollment, metadata,
+                    )
+                    .await
+                }
+                JournalTargets::Separate { .. } => Err(BrokerError::Config(
+                    "a SQLite primary keeps both journals in SQLite or in an object store: \
+                     PostgreSQL journals need a PostgreSQL primary, whose cluster their \
+                     independence is judged against"
+                        .into(),
+                )),
+            }
         }
         #[cfg(feature = "postgres")]
-        (StoreConfig::Postgres { conninfo, ca }, journals_a, journals_e) => {
+        (StoreConfig::Postgres { conninfo, ca }, targets) => {
             let pool = crate::pg::pool(conninfo, &config.state_path(ca), 16)?;
             let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(pool).await?;
-            match (journals_a, journals_e) {
-                (JournalTarget::Postgres { .. }, JournalTarget::Postgres { .. }) => {
-                    let (authority, evidence) = pg_journals(config, &primary).await?;
+            match targets {
+                JournalTargets::ObjectStore(store) => {
+                    let [authority, evidence] =
+                        crate::object_store::journals(config, store, Arc::new(SystemClock)).await?;
                     start(
                         config, primary, authority, evidence, true, restored, enrollment, metadata,
                     )
                     .await
                 }
-                (JournalTarget::Sqlite { path: a }, JournalTarget::Sqlite { path: e }) => {
-                    let authority =
-                        open_sqlite(config.state_path(a), |path| SqliteJournalStore::open(path))
-                            .await?;
-                    let evidence =
-                        open_sqlite(config.state_path(e), |path| SqliteJournalStore::open(path))
-                            .await?;
+                JournalTargets::Separate {
+                    authority: a @ JournalTarget::Postgres { .. },
+                    evidence: e @ JournalTarget::Postgres { .. },
+                } => {
+                    let (authority, evidence) = pg_journals(config, [a, e], &primary).await?;
                     start(
                         config, primary, authority, evidence, true, restored, enrollment, metadata,
                     )
                     .await
                 }
-                _ => Err(BrokerError::Config(
+                JournalTargets::Separate {
+                    authority: JournalTarget::Sqlite { path: a },
+                    evidence: JournalTarget::Sqlite { path: e },
+                } => {
+                    let [authority, evidence] = sqlite_journals(config, a, e).await?;
+                    start(
+                        config, primary, authority, evidence, true, restored, enrollment, metadata,
+                    )
+                    .await
+                }
+                JournalTargets::Separate { .. } => Err(BrokerError::Config(
                     "both journals must use the same backend".into(),
                 )),
             }
         }
-        _ => Err(BrokerError::Config(
-            "unsupported store combination: both journals use the same backend, PostgreSQL \
-             journals need a PostgreSQL primary (their independence is judged against its \
-             cluster), and PostgreSQL needs the `postgres` feature"
-                .into(),
+        #[cfg(not(feature = "postgres"))]
+        (StoreConfig::Postgres { .. }, _) => Err(BrokerError::Config(
+            "PostgreSQL needs the `postgres` feature".into(),
         )),
     }
+}
+
+/// The shared database, and the databases of the spaces the operator set apart (§15.2).
+async fn sqlite_primary(
+    config: &BrokerConfig,
+    path: &std::path::Path,
+    spaces: &[crate::config::SpaceStore],
+) -> BrokerResult<SqliteShardRouter> {
+    let open = |path: &std::path::Path| {
+        open_sqlite(config.state_path(path), |path| {
+            SqlitePrimaryStore::open(path)
+        })
+    };
+    let shared = open(path).await?;
+    let mut placements = std::collections::BTreeMap::new();
+    for entry in spaces {
+        let database = match &entry.database {
+            Some(path) => Some(open(path).await?),
+            None => None,
+        };
+        placements.insert(
+            entry.space,
+            SpacePlacement {
+                database,
+                weight: entry.weight,
+            },
+        );
+    }
+    Ok(SqliteShardRouter::new(vec![shared])?.with_placements(placements)?)
+}
+
+async fn sqlite_journals(
+    config: &BrokerConfig,
+    authority: &std::path::Path,
+    evidence: &std::path::Path,
+) -> BrokerResult<[SqliteJournalStore; 2]> {
+    let open = |path: &std::path::Path| {
+        open_sqlite(config.state_path(path), |path| {
+            SqliteJournalStore::open(path)
+        })
+    };
+    Ok([open(authority).await?, open(evidence).await?])
 }
 
 /// Serialize first-open WAL setup across broker processes sharing SQLite. SQLite's WAL-mode
@@ -343,13 +415,14 @@ async fn open_sqlite<T>(
 #[cfg(feature = "postgres")]
 async fn pg_journals(
     config: &BrokerConfig,
+    targets: [&JournalTarget; 2],
     primary: &rtk_store_pg::PostgresPrimaryStore,
 ) -> BrokerResult<(
     rtk_store_pg::PostgresJournalStore,
     rtk_store_pg::PostgresJournalStore,
 )> {
     let mut stores = Vec::new();
-    for target in [&config.journal.authority, &config.journal.evidence] {
+    for target in targets {
         let JournalTarget::Postgres { conninfo, ca } = target else {
             return Err(BrokerError::Config(
                 "both journals must use the same backend".into(),
@@ -472,7 +545,7 @@ where
         None => None,
     };
     let push = Arc::new(ProviderPush::new(apns, fcm));
-    let (identity, proxy) = tls_identity(config)?;
+    let (identity, clients) = tls_identity(config)?;
     #[cfg(feature = "acme")]
     let renewal = config
         .acme
@@ -483,7 +556,7 @@ where
             rtk_net::renewal::CertificateRenewal::new(
                 acme,
                 identity.as_ref(),
-                proxy.clone(),
+                clients.clone(),
                 clock.clone(),
             )
             .map_err(|error| BrokerError::Config(format!("ACME startup: {error}")))
@@ -497,7 +570,7 @@ where
             identity
                 .as_ref()
                 .ok_or_else(|| BrokerError::Config("TLS certificate absent".into()))?,
-            proxy,
+            clients,
             clock.clone(),
         )
         .map_err(|_| BrokerError::Config("unusable TLS configuration".into()))?
@@ -508,7 +581,7 @@ where
         identity
             .as_ref()
             .ok_or_else(|| BrokerError::Config("TLS certificate absent".into()))?,
-        proxy,
+        clients,
         clock.clone(),
     )
     .map_err(|_| BrokerError::Config("unusable TLS configuration".into()))?;
@@ -534,7 +607,8 @@ where
     .member_operated_log(config.state.member_operated_log)
     .restored(restored)
     .postgres(postgres)
-    .enrollment(enrollment);
+    .enrollment(enrollment)
+    .moderators(config.operator.moderators.iter().copied());
     let broker = match metadata {
         Some(extension) => broker.metadata_extension(extension),
         None => broker,
@@ -618,7 +692,7 @@ where
         .map(|path| decode(&read(&config.state_path(path))?))
         .collect::<BrokerResult<_>>()?;
     let broker = match &config.journal.witnessing {
-        Some(path) => broker.journal_witnessing(decode(&read(&config.state_path(path))?)?),
+        Some(path) => broker.journal_witnessing(witnessing(&config.state_path(path))?),
         None => broker,
     };
     let broker = broker.start().await?;

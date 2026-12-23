@@ -606,13 +606,7 @@ pub(crate) fn receive(
     if a.space != space || a.gateway != sender || a.operation.len() > 128 {
         return Err(Outcome::PolicyDenied.into());
     }
-    signed.verify(&crate::facts::device_key(
-        ctx.tx,
-        ctx.now,
-        &ctx.inner.trust,
-        sender,
-        a.device,
-    )?)?;
+    crate::facts::sent(ctx, sender, a.device, &signed)?;
     let key = attribution_key(space, a.device, a.message)?;
     if recorded_attribution(ctx, space, a.device, a.message)?.is_some_and(|old| old != signed) {
         return Err(Outcome::PolicyDenied.into());

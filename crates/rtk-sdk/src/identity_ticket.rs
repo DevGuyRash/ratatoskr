@@ -59,8 +59,6 @@ pub enum TicketPresented {
 
 /// The key store name of this endpoint's key for bearer tokens sealed back to it.
 const CLAIM_KEY: &str = "rtk-sdk.enrollment-claim";
-/// How long the identity authority certifies a principal enrolled by ticket.
-const CREDENTIAL_LIFETIME: DurationMs = DurationMs::from_days(30);
 
 /// A refused ticket is `not-admitted` (§4.2): unknown, already redeemed, expired, or presented
 /// without its bearer token.
@@ -147,6 +145,27 @@ fn issue(
     principal_kind: PrincipalKind,
     lifetime: Option<DurationMs>,
 ) -> Result<TicketGrant> {
+    let (ticket, token, claim_key) = issue_bearer(ctx, principal_kind, lifetime)?;
+    let sealed_token = rtk_crypto::hpke_seal(
+        &recipient,
+        rtk_identity::TICKET_GRANT_CONTEXT,
+        &ticket.id.0,
+        token.expose(),
+    )?;
+    Ok(TicketGrant {
+        ticket,
+        claim_key,
+        sealed_token,
+    })
+}
+
+/// Issue and record such a ticket, with the key its token is sealed back to. The caller sees to
+/// it that the token leaves only sealed: to a native client, or in a link's box.
+pub(crate) fn issue_bearer(
+    ctx: &mut Ctx<'_>,
+    principal_kind: PrincipalKind,
+    lifetime: Option<DurationMs>,
+) -> Result<(EnrollmentTicket, EnrollmentToken, X25519Public)> {
     let identity = ctx.identity()?;
     let mode = match principal_kind {
         PrincipalKind::Agent => EnrollmentMode::AgentTicket,
@@ -164,18 +183,8 @@ fn issue(
         ctx.rng,
     )?;
     let claim_key = claim_key(ctx)?.public_key();
-    let sealed_token = rtk_crypto::hpke_seal(
-        &recipient,
-        rtk_identity::TICKET_GRANT_CONTEXT,
-        &ticket.id.0,
-        token.expose(),
-    )?;
     ctx.tx.put(kind::ENROLLMENT_TICKET, &ticket.id.0, &ticket)?;
-    Ok(TicketGrant {
-        ticket,
-        claim_key,
-        sealed_token,
-    })
+    Ok((ticket, token, claim_key))
 }
 
 impl Endpoint {
@@ -407,7 +416,7 @@ impl Endpoint {
                     issued_at: ctx.now,
                     expiry: ctx
                         .now
-                        .saturating_add(CREDENTIAL_LIFETIME)
+                        .saturating_add(rtk_identity::CREDENTIAL_LIFETIME)
                         .min(identity.authority.expiry),
                 },
                 &authority,

@@ -27,7 +27,6 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use rtk_crypto::{OsRng, VerifyingKey};
-use rtk_identity::OrgRoot;
 use rtk_proto::{
     AttemptAppend, BrokerChallenge, CapabilityOffer, CapabilitySelection, ClientHello, Cursor,
     CursorEnd, CursorRead, Denial, Frame, FrameBatch, HttpRequestProof, Overloaded, Receipts,
@@ -41,7 +40,6 @@ use tokio::sync::{mpsc, oneshot};
 use crate::context::{Caller, Shared};
 use crate::error::{BrokerError, BrokerResult};
 use crate::hub::{Closer, Live, Liveness, SessionLink, Subscriber};
-use crate::mls::ContentType;
 use crate::router::{Router, ServiceRequest};
 use crate::space::{Command, handle, run_compute};
 use crate::wire::{self, AUTHORITY_CAP, LogRecord, Recipient, ViewClass, classify, decode, frame};
@@ -93,8 +91,9 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | wire::ops::INTRODUCTION_CONTENT
                 | wire::ops::ACCEPTED
                 | wire::ops::PUSH_REGISTER
-                | wire::ops::POST
-                | wire::ops::POST_DELIVER
+                | wire::ops::SPACE_SEARCH
+                | wire::ops::SPACE_SEARCH_RESULTS
+                | wire::ops::POST_MODERATION
                 | wire::ops::SEND_CHILD
                 | wire::ops::SEND_RELAYED
                 | wire::ops::BLOB_PUT
@@ -149,6 +148,7 @@ pub(crate) fn is_read(cap: &str, op: &str) -> bool {
             op,
             wire::ops::AUTHORITY_HEADS
                 | wire::ops::PRINCIPAL_AUTHORITY_HEADS
+                | wire::ops::ORG_ROOT_READ
                 | wire::ops::IDENTITY_LOG
                 | wire::ops::PEER_DIRECTORY
                 | wire::ops::KT_READ
@@ -429,6 +429,9 @@ impl Sessions {
             Ok(statement.clone())
         })
         .await?;
+        if let Some(authority) = &prove.authority {
+            shared.renew_authority(decode(authority)?).await?;
+        }
         let credential = verify_credential(shared, &prove.credential, now).await?;
         if credential.principal_id != certificate.principal {
             return Err(BrokerError::refused(Outcome::NotAdmitted));
@@ -467,7 +470,11 @@ impl Sessions {
         let expires = verified
             .expires
             .min(now.saturating_add(DurationMs::from_millis(shared.limits.session_ttl_ms)))
-            .min(credential.expiry);
+            .min(certified_until(
+                &prove.credential.statement,
+                &credential,
+                now,
+            ));
         if expires <= now {
             return Err(BrokerError::refused(Outcome::SignatureInvalid));
         }
@@ -577,6 +584,7 @@ impl Sessions {
     {
         let now = shared.now();
         let verified = verify_credential(shared, &credential, now).await?;
+        let presented = credential.statement.clone();
         let statement = certificate.statement.clone();
         if verified.principal_id != statement.principal {
             return Err(BrokerError::refused(Outcome::NotAdmitted));
@@ -629,8 +637,7 @@ impl Sessions {
             origin,
             session_key: statement.device_key,
             selection,
-            expires: verified
-                .expiry
+            expires: certified_until(&presented, &verified, now)
                 .min(now.saturating_add(DurationMs::from_millis(shared.limits.session_ttl_ms))),
             batch: AtomicU64::new(0),
             nonces: Mutex::new((BTreeSet::new(), HashSet::new())),
@@ -770,6 +777,31 @@ impl Sessions {
     }
 }
 
+/// How long a session lasts that a device opened with a lapsed credential its identity authority
+/// has renewed in the log: enough to read the renewal from the principal's journal.
+const RENEWAL_SESSION: DurationMs = DurationMs::from_mins(10);
+
+/// How long a session rests on `verified`, what [`verify_credential`] made of `presented`. Where the
+/// presented one has lapsed and the log carries its renewal, the device gets the time to read that,
+/// and comes back with it.
+fn certified_until(
+    presented: &rtk_proto::PrincipalCredential,
+    verified: &rtk_proto::PrincipalCredential,
+    now: Timestamp,
+) -> Timestamp {
+    if presented == verified {
+        verified.expiry
+    } else {
+        verified.expiry.min(now.saturating_add(RENEWAL_SESSION))
+    }
+}
+
+/// Verify a credential under the pinned root of its org and a currently certified authority key.
+///
+/// A credential that has lapsed counts as the one the hosted log carries in its place, when the
+/// org's authority renewed it there (§4.1): the entry was checked under a current authority key
+/// when it was published. The device must still be listed in that same entry, and neither it nor
+/// its principal may be revoked, which the callers check for every credential alike.
 pub(crate) async fn verify_credential<P, J>(
     shared: &Shared<P, J>,
     credential: &Signed<rtk_proto::PrincipalCredential>,
@@ -779,25 +811,34 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let anchor = shared
-        .anchor(credential.statement.org)
-        .cloned()
-        .ok_or(BrokerError::refused(Outcome::NotAdmitted))?;
+    let trust = crate::org_root::trust(shared, credential.statement.org).await?;
+    let kt = shared.kt.clone();
     let credential = credential.clone();
     run_compute(shared, move || {
-        let mut root = OrgRoot::new(anchor.org, anchor.root);
-        if let Some(namespace) = &anchor.namespace {
-            root.pin_namespace(namespace)
-                .map_err(|_| BrokerError::refused(Outcome::NotAdmitted))?;
-        }
-        for authority in &anchor.authorities {
+        let held = &credential.statement;
+        let listed = kt
+            .entry(held.principal_id)
+            .into_iter()
+            .flat_map(|entry| entry.credentials)
+            .find(|listed| listed == held || rtk_identity::renews(held, listed));
+        let (root, authorities) = trust.known(listed.is_some())?;
+        for authority in authorities {
             if let Ok(verified) =
-                rtk_identity::verify_principal_credential(&credential, authority, &root, now)
+                rtk_identity::verify_principal_credential(&credential, authority, root, now)
             {
                 return Ok(verified);
             }
         }
-        Err(BrokerError::refused(Outcome::NotAdmitted))
+        listed
+            .filter(|listed| {
+                listed != held
+                    && now >= listed.issued_at
+                    && now < listed.expiry
+                    && authorities
+                        .iter()
+                        .any(|authority| credential.verify(&authority.key).is_ok())
+            })
+            .ok_or_else(|| BrokerError::refused(Outcome::NotAdmitted))
     })
     .await
 }
@@ -829,7 +870,29 @@ where
     J: JournalStore + Clone + 'static,
 {
     let kt = shared.kt.clone();
-    let anchor = shared.anchor(credential.org).cloned();
+    // The org's own authority enrolled the device where this broker did not see it: a person at
+    // the authority's machine, or a device a recovery code admitted.
+    if !vouched && let Some(service) = &shared.enrollment {
+        let (principal, device) = (
+            certificate.statement.principal,
+            certificate.statement.device,
+        );
+        let listed = kt.entry(principal).is_some_and(|entry| {
+            entry
+                .devices
+                .iter()
+                .any(|listed| *listed == certificate.statement)
+        });
+        if !listed && let Some(listing) = service.listing(principal, device).await? {
+            crate::kt::list(shared, listing).await?;
+        }
+    }
+    let trust = match crate::org_root::trust(shared, credential.org).await {
+        Ok(trust) => Some(trust),
+        // A proxied device's org is its home broker's to pin.
+        Err(_) if vouched => None,
+        Err(error) => return Err(error),
+    };
     let certificate = certificate.clone();
     let credential = credential.clone();
     run_compute(shared, move || {
@@ -846,6 +909,7 @@ where
             return Err(refused());
         }
         let listed = entry.is_some() || vouched;
+        let trusted = || trust.as_ref().ok_or_else(refused)?.known(entry.is_some());
         match statement.admitted_by {
             rtk_proto::Admitter::OrgEnrollment(org) => {
                 // The org's enrollment service admits only its own agents and services.
@@ -857,13 +921,11 @@ where
                 {
                     return Err(refused());
                 }
-                let anchor = anchor.as_ref().ok_or_else(refused)?;
-                let root = OrgRoot::new(org, anchor.root);
-                anchor
-                    .authorities
+                let (root, authorities) = trusted()?;
+                authorities
                     .iter()
                     .any(|authority| {
-                        authority.verify(&root, now).is_ok()
+                        authority.verify(root, now).is_ok()
                             && certificate.verify(&authority.key).is_ok()
                     })
                     .then_some(())
@@ -896,17 +958,15 @@ where
                             .as_ref()
                             .and_then(|e| e.sponsored_admission())
                             .ok_or_else(refused)?;
-                        let anchor = anchor.as_ref().ok_or_else(refused)?;
-                        let root = OrgRoot::new(credential.org, anchor.root);
-                        anchor
-                            .authorities
+                        let (root, authorities) = trusted()?;
+                        authorities
                             .iter()
                             .any(|authority| {
                                 rtk_identity::DeviceSet::from_sponsored(
                                     certificate.clone(),
                                     proof,
                                     authority,
-                                    &root,
+                                    root,
                                     now,
                                     credential.kind,
                                     None,
@@ -1586,7 +1646,7 @@ pub fn refusal(error: &BrokerError) -> Frame {
     frame.expect("refusal frames always encode")
 }
 
-async fn ask<T>(
+pub(crate) async fn ask<T>(
     shared_retry: DurationMs,
     space: crate::space::SpaceHandle,
     build: impl FnOnce(oneshot::Sender<BrokerResult<T>>) -> Command,
@@ -1755,19 +1815,12 @@ where
             } else {
                 (caller, frame.open::<SendMessage>()?)
             };
-            let envelope = prepare(shared, &caller, &message.header, &message.mls).await?;
+            check_header(shared, &caller, &message.header).await?;
             crate::endpoint_state::observe(shared, &caller, message.device_generation).await?;
-            if !matches!(
-                envelope.content_type,
-                ContentType::Application | ContentType::Proposal
-            ) {
-                return Err(BrokerError::refused(Outcome::HeaderMismatch));
-            }
             let space = handle(shared, message.header.statement.space);
             let accepted = ask_session(session, retry, space, |reply| Command::Send {
                 caller,
                 message,
-                content: crate::space::Content::Sealed(envelope),
                 parent: None,
                 reply,
             })
@@ -1777,69 +1830,40 @@ where
         (caps::SIGNATURE_BINDING, wire::ops::SEND_CHILD) => {
             let child: wire::ChildSend = frame.open()?;
             let message = child.message;
-            let envelope = prepare(shared, &caller, &message.header, &message.mls).await?;
+            check_header(shared, &caller, &message.header).await?;
             crate::endpoint_state::observe(shared, &caller, message.device_generation).await?;
-            if !matches!(
-                envelope.content_type,
-                ContentType::Application | ContentType::Proposal
-            ) {
-                return Err(BrokerError::refused(Outcome::HeaderMismatch));
-            }
             let parent = verify_parent(shared, &message.header.statement, child.parent).await?;
             let space = handle(shared, message.header.statement.space);
             let accepted = ask_session(session, retry, space, |reply| Command::Send {
                 caller,
                 message,
-                content: crate::space::Content::Sealed(envelope),
                 parent: Some(parent),
                 reply,
             })
             .await?;
             Ok(vec![Frame::wrap(0, &accepted)?])
         }
-        (caps::SIGNATURE_BINDING, wire::ops::POST) => {
-            let post: wire::TransparentPost = frame.open()?;
-            if post.text.len() > shared.limits.max_frame_bytes / 2 {
-                return Err(BrokerError::refused(Outcome::Malformed));
-            }
-            if post.header.statement.sender_device != caller.device {
-                return Err(BrokerError::refused(Outcome::SignatureInvalid));
-            }
-            // The sender signed the header, and the header commits to exactly this text.
-            let key = caller.key;
-            let checked = post.clone();
-            run_compute(shared, move || {
-                checked
-                    .header
-                    .verify(&key)
-                    .map_err(|_| BrokerError::refused(Outcome::SignatureInvalid))?;
-                rtk_crypto::verify_opening(
-                    &checked.header.statement.content_commitment,
-                    &rtk_crypto::FrankingKey::from_bytes(checked.franking_key),
-                    &checked.header.statement.commitment_input()?,
-                    checked.text.as_bytes(),
-                )
-                .map_err(|_| BrokerError::refused(Outcome::HeaderMismatch))
-            })
-            .await?;
-            let space = handle(shared, post.header.statement.space);
-            let message = SendMessage {
-                header: post.header,
-                mls: Vec::new(),
-                device_generation: 0,
-            };
-            let accepted = ask_session(session, retry, space, |reply| Command::Send {
+        (caps::SIGNATURE_BINDING, wire::ops::SPACE_SEARCH) => {
+            let search: wire::SpaceSearch = frame.open()?;
+            let found = crate::posts::search(shared, &caller, search).await?;
+            Ok(vec![Frame::wrap(0, &found)?])
+        }
+        (caps::SIGNATURE_BINDING, wire::ops::POST_MODERATION) => {
+            let moderation: wire::PostModeration = frame.open()?;
+            let space = handle(shared, moderation.post.space);
+            ask_session(session, retry, space, |reply| Command::ModeratePost {
                 caller,
-                message,
-                content: crate::space::Content::Post {
-                    text: post.text,
-                    franking_key: post.franking_key,
-                },
-                parent: None,
+                moderation,
                 reply,
             })
             .await?;
-            Ok(vec![Frame::wrap(0, &accepted)?])
+            Ok(vec![Frame::wrap(
+                0,
+                &wire::Accepted {
+                    seq: None,
+                    data: None,
+                },
+            )?])
         }
         (caps::SIGNATURE_BINDING, wire::ops::COMMIT) => {
             let commit: wire::MembershipCommit = frame.open()?;
@@ -2091,13 +2115,18 @@ where
             if register.token.len() > 4_096 {
                 return Err(BrokerError::refused(Outcome::Malformed));
             }
-            shared
-                .push
-                .register(caller.device, register.platform, &register.token)
-                .map_err(BrokerError::refused)?;
-            shared
-                .push_registrations
-                .insert(caller.device, register.platform);
+            if register.token.is_empty() {
+                shared.push_registrations.remove(caller.device);
+                shared.push.withdraw(caller.device, register.platform);
+            } else {
+                shared
+                    .push
+                    .register(caller.device, register.platform, &register.token)
+                    .map_err(BrokerError::refused)?;
+                shared
+                    .push_registrations
+                    .insert(caller.device, register.platform);
+            }
             Ok(vec![Frame::wrap(
                 0,
                 &wire::Accepted {
@@ -2553,6 +2582,17 @@ where
             let ack = crate::authority::principal_status(shared, sessions, submit).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
+        (AUTHORITY_CAP, wire::ops::ORG_ROOT_SUBMIT) => {
+            let ack = crate::org_root::submit(shared, frame.open()?).await?;
+            Ok(vec![Frame::wrap(0, &ack)?])
+        }
+        (AUTHORITY_CAP, wire::ops::ORG_ROOT_READ) => {
+            let read: wire::OrgRootRead = frame.open()?;
+            Ok(vec![Frame::wrap(
+                0,
+                &crate::org_root::read(shared, read.org).await?,
+            )?])
+        }
         (AUTHORITY_CAP, wire::ops::CARD_PUBLISH) => {
             let publish: wire::CardPublish = frame.open()?;
             let ack = crate::authority::publish_card(shared, &caller, publish.card, true).await?;
@@ -2680,7 +2720,17 @@ where
         .as_ref()
         .ok_or_else(|| BrokerError::refused(Outcome::TargetUnavailable))?;
     federation
-        .forward(peer, space, session, frame, probationary)
+        .forward(
+            peer,
+            space,
+            session,
+            frame,
+            probationary,
+            crate::org_root::trust(shared, session.caller.org)
+                .await?
+                .authorities()
+                .to_vec(),
+        )
         .await
 }
 
@@ -2771,13 +2821,11 @@ where
                 .statement
                 .space
         }
-        (caps::SIGNATURE_BINDING, wire::ops::POST) => {
-            frame
-                .open::<wire::TransparentPost>()
-                .ok()?
-                .header
-                .statement
-                .space
+        (caps::SIGNATURE_BINDING, wire::ops::SPACE_SEARCH) => {
+            frame.open::<wire::SpaceSearch>().ok()?.space
+        }
+        (caps::SIGNATURE_BINDING, wire::ops::POST_MODERATION) => {
+            frame.open::<wire::PostModeration>().ok()?.post.space
         }
         (caps::SIGNATURE_BINDING, core_ops::DENIAL) => frame.open::<Denial>().ok()?.message.space,
         (caps::SIGNATURE_BINDING, core_ops::CURSOR_READ) => frame.open::<CursorRead>().ok()?.space,
@@ -2960,7 +3008,11 @@ where
     let now = shared.now();
     let certificate = relayed.certificate.statement.clone();
     let credential = verify_credential(shared, &relayed.credential, now).await?;
-    if credential.principal_id != certificate.principal || credential.expiry <= now {
+    // A lapsed credential opens a session to read its renewal and sends nothing.
+    if credential.principal_id != certificate.principal
+        || credential != relayed.credential.statement
+        || credential.expiry <= now
+    {
         return Err(BrokerError::refused(Outcome::NotAdmitted));
     }
     if shared
@@ -2991,12 +3043,12 @@ where
     })
 }
 
-async fn prepare<P, J>(
+/// The sender of a message is the caller, and signed its header.
+async fn check_header<P, J>(
     shared: &Arc<Shared<P, J>>,
     caller: &Caller,
     header: &rtk_proto::SignedHeader,
-    mls: &[u8],
-) -> BrokerResult<crate::mls::Envelope>
+) -> BrokerResult<()>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -3012,7 +3064,14 @@ where
             .map(|_| ())
             .map_err(|_| BrokerError::refused(Outcome::SignatureInvalid))
     })
-    .await?;
+    .await
+}
+
+/// The cleartext framing of an MLS message sent under `header`, which it authenticates.
+pub(crate) fn envelope_of(
+    header: &rtk_proto::SignedHeader,
+    mls: &[u8],
+) -> BrokerResult<crate::mls::Envelope> {
     let envelope = crate::mls::read_envelope(mls)?;
     if envelope.space != header.statement.space
         || envelope.authenticated_data != header.aad()?
@@ -3021,6 +3080,20 @@ where
         return Err(BrokerError::refused(Outcome::SignatureInvalid));
     }
     Ok(envelope)
+}
+
+async fn prepare<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    caller: &Caller,
+    header: &rtk_proto::SignedHeader,
+    mls: &[u8],
+) -> BrokerResult<crate::mls::Envelope>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    check_header(shared, caller, header).await?;
+    envelope_of(header, mls)
 }
 
 /// The join-consents a commit carries (§4.3): none, or one for each device it adds, in the

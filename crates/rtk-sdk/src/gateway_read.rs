@@ -328,6 +328,32 @@ impl crate::Endpoint {
         .await
     }
 }
+/// Whether a delegate that may read `reply` may also read the excerpt it quotes. The excerpt is the
+/// quoted author's: that author's consent and the delegate's thread decide, and where this endpoint
+/// does not hold the target neither can be established (§12.9, §17.4).
+fn quotable(
+    ctx: &Ctx<'_>,
+    reply: &crate::receive::MessageRecord,
+    target: MessageRef,
+) -> Result<std::result::Result<(), Outcome>> {
+    let Some(quoted) = crate::receive::message(ctx.tx, target.space, target.seq)?
+        .filter(|quoted| quoted.reference() == target && quoted.has_content())
+    else {
+        return Ok(Err(Outcome::TargetUnavailable));
+    };
+    if quoted.header.statement.thread != reply.header.statement.thread {
+        return Ok(Err(Outcome::NotVisible));
+    }
+    let body = crate::receive::held_body(ctx.tx, &quoted)?;
+    crate::receive::verdict(crate::derivation::author_consent(
+        ctx,
+        target,
+        quoted.sender,
+        &body,
+        rtk_policy::DerivativeKind::Snapshot,
+    ))
+    .map(|consent| consent.map_err(|_| Outcome::QuoteDeniedByAuthor))
+}
 /// What a delegate sees of a message [`content`] let it read.
 fn view(
     ctx: &mut Ctx<'_>,
@@ -336,7 +362,12 @@ fn view(
 ) -> Result<rtk_api::dto::MessageView> {
     let held =
         crate::receive::message(ctx.tx, message.space, message.seq)?.ok_or(Outcome::NotFound)?;
-    let view = crate::dispatch::sealed_view(ctx, message, body)?;
+    let mut view = crate::dispatch::sealed_view(ctx, message, body)?;
+    if let (Some(target), Some(reply)) = (body.reply_to, view.reply.as_mut())
+        && let Err(outcome) = quotable(ctx, &held, target)?
+    {
+        reply.hide_quote(outcome);
+    }
     let mentions = crate::surface::scoped_mentions(ctx, &held, &view)?;
     crate::surface::held_view(ctx, &held, view, mentions)
 }
@@ -471,7 +502,16 @@ fn content(
         return Ok(Err(Outcome::NotVisible));
     }
     let body = crate::receive::held_body(ctx.tx, &held)?;
-    if matches!(body.payload, Payload::Secret(_) | Payload::Control(_)) {
+    // A report is the moderator's to open, not a delegate's: it can hold what the delegate may not
+    // read (§9.4, §17.4). An introduction is airlock content (§12.9).
+    if matches!(
+        body.payload,
+        Payload::Secret(_)
+            | Payload::Control(_)
+            | Payload::Report(_)
+            | Payload::Introduction(_)
+            | Payload::JoinRequest(_)
+    ) {
         return Ok(Err(Outcome::NotVisible));
     }
     crate::derivation::author_consent(

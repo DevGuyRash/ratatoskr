@@ -437,6 +437,7 @@ impl Clocked {
                                 on_agent_host: false,
                             })
                             .collect(),
+                        issued: None,
                     },
                     &self.root,
                 )
@@ -5512,4 +5513,177 @@ async fn maintenance_upgrades_a_legacy_membership_before_device_loss() {
     assert_eq!(stored(daemon.dir.path()), Some(bytes));
     drop(daemon.runtime);
     daemon.broker.shutdown().await;
+}
+
+/// PRD §8.4: a principal has one view of a view-once message, whichever of its devices takes it.
+/// The daemon asks the broker to count it before it shows anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_daemons_of_one_principal_share_one_view() {
+    let f = Fixture::new().await;
+    let principal = f.members[0].principal();
+    let author = f.members[1].endpoint();
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
+    let (d_dir, d_runtime) = new_device(&f).await;
+    let d = api::Api::start(d_dir.path(), d_runtime.clone()).await;
+    let approval = approve_link(&f, &a, &d).await;
+    let (d_runtime, d) = install(&f, &d_dir, d, d_runtime, approval).await;
+    let phone = d_runtime.endpoint();
+    let controllers = f.members[0].endpoint().controller_set().await.unwrap();
+    for (endpoint, device) in [
+        (phone, d_runtime.device()),
+        (phone, f.members[0].device()),
+        (f.members[0].endpoint(), d_runtime.device()),
+        (author, d_runtime.device()),
+    ] {
+        endpoint
+            .record_posture(posture(&f, principal, device, &controllers, phone.now()))
+            .await
+            .unwrap();
+    }
+    author
+        .record_principal(phone.identity_facts(principal).await.unwrap())
+        .await
+        .unwrap();
+    let facts = f.members[0]
+        .endpoint()
+        .identity_facts(f.members[1].principal())
+        .await
+        .unwrap();
+    phone.record_principal(facts).await.unwrap();
+    support::synchronize(
+        phone,
+        &f.broker_signer,
+        &f.feeds,
+        &f.dirs[0].path().join("broker").join("evidence.db"),
+    )
+    .await;
+    admit(&f.members[0], &d_runtime, f.space, principal).await;
+
+    let sent = b
+        .call::<ops::MessageSend>(&MessageSendRequest {
+            space: f.space,
+            thread: None,
+            text: "for one pair of eyes".into(),
+            idempotency_key: rtk_types::RequestId::from_bytes([61; 16]),
+            reply_to: None,
+            automatic: None,
+            quote: None,
+            mentions: Vec::new(),
+            role_mentions: Vec::new(),
+            refs: Vec::new(),
+            attachments: Vec::new(),
+            wake: rtk_types::WakeLevel::None,
+            wake_targets: Vec::new(),
+            retention: None,
+            burn: Some(vec![rtk_types::BurnTrigger::ViewOnce]),
+            derivative_policy: None,
+        })
+        .await;
+    let request = MessageRequest {
+        message: api::completed(sent).message,
+    };
+    for endpoint in [f.members[0].endpoint(), phone] {
+        until(async || {
+            endpoint
+                .message_view(request.message)
+                .await
+                .is_ok_and(|view| view.state == MessageStateView::AwaitingView)
+        })
+        .await;
+    }
+    let shown = api::completed(a.call::<ops::MessageRead>(&request).await);
+    assert_eq!(shown.text.as_deref(), Some("for one pair of eyes"));
+    reported(
+        d.call::<ops::MessageRead>(&request).await,
+        Outcome::TargetBurned,
+    );
+    reported(
+        a.call::<ops::MessageRead>(&request).await,
+        Outcome::ViewConsumedUnconfirmed,
+    );
+    for daemon in [a, b, d] {
+        daemon.close().await;
+    }
+    drop(d_runtime);
+}
+
+/// §7.6: an alert about something the principal did add is cleared by its owner, in a ceremony
+/// that shows the entry. An alert the owner did not name stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_owner_accepts_a_key_transparency_alert_about_its_own_addition() {
+    let f = Fixture::new().await;
+    let endpoint = f.members[0].endpoint();
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let before = api::completed(a.call::<ops::DeviceAlerts>(&Empty {}).await);
+    assert_eq!(before.state, SelfMonitorState::Unchecked);
+
+    let proof = endpoint
+        .identity_facts(f.members[0].principal())
+        .await
+        .unwrap()
+        .kt
+        .last()
+        .cloned()
+        .unwrap();
+    let (trust, _, _) = endpoint.monitoring_inputs().await.unwrap();
+    let direct: Vec<_> = trust
+        .witnesses
+        .witnesses
+        .iter()
+        .map(|witness| (witness.name.clone(), proof.checkpoint.clone()))
+        .collect();
+    // This device has not been told of the controller set the log lists.
+    let mut known = proof.lookup.entry.clone();
+    assert!(known.controller_set.take().is_some());
+    endpoint.expect_kt_entry(known).await.unwrap();
+    let observe = async || {
+        endpoint
+            .monitor_transparency(
+                proof.checkpoint.clone(),
+                vec![],
+                proof.lookup.clone(),
+                direct.clone(),
+            )
+            .await
+            .unwrap()
+    };
+    observe().await;
+    let raised = api::completed(a.call::<ops::DeviceAlerts>(&Empty {}).await);
+    assert_eq!(raised.state, SelfMonitorState::Alert);
+    assert_eq!(raised.alerts.len(), 1);
+    assert!(raised.alerts[0].description.contains("controller set"));
+
+    reported(
+        a.call::<ops::DeviceAcceptAlerts>(&IdentityAlertsAcceptRequest {
+            alerts: vec!["00".into()],
+        })
+        .await,
+        Outcome::NotFound,
+    );
+    let proposal = proposed(
+        a.call::<ops::DeviceAcceptAlerts>(&IdentityAlertsAcceptRequest {
+            alerts: vec![raised.alerts[0].id.clone()],
+        })
+        .await,
+        Outcome::CeremonyRequired,
+    );
+    let still = api::completed(a.call::<ops::DeviceAlerts>(&Empty {}).await);
+    assert_eq!(still.alerts, raised.alerts, "asking clears nothing");
+    reported(
+        a.call::<ops::Confirm>(&ConfirmRequest {
+            secret_grants: vec![],
+            confirmation: Some(confirmation(&a, endpoint, &f.devices[0], proposal).await),
+            proposal,
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    let after = api::completed(a.call::<ops::DeviceAlerts>(&Empty {}).await);
+    assert_eq!(after.state, SelfMonitorState::Fresh);
+    assert!(after.alerts.is_empty());
+    // What was accepted is expected from now on.
+    assert_eq!(observe().await.state, rtk_sdk::MonitorState::Fresh);
+    a.close().await;
+    f.close().await;
 }

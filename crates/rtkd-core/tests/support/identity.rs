@@ -1,6 +1,10 @@
 #![allow(dead_code)]
 //! Shared steps of the identity lifecycle tests: new devices of the fixture's org, ceremony
 //! confirmations, `enroll` steps and the outcomes they report.
+#[path = "passkey.rs"]
+mod passkey;
+pub use passkey::*;
+
 use crate::api;
 use crate::support::{self, Fixture};
 use rtk_api::{dto::*, ops};
@@ -167,6 +171,19 @@ pub fn posture(
     controllers: &rtk_proto::ControllerSet,
     now: rtk_types::Timestamp,
 ) -> Signed<rtk_sdk::MemberPosture> {
+    let separated = rtk_types::ControllerSeparation::Cc1;
+    classified(f, principal, device, controllers, now, separated)
+}
+
+/// The org's classifier declares `device` and where its controller keys are.
+pub fn classified(
+    f: &Fixture,
+    principal: rtk_types::PrincipalId,
+    device: rtk_types::DeviceId,
+    controllers: &rtk_proto::ControllerSet,
+    now: rtk_types::Timestamp,
+    separation: rtk_types::ControllerSeparation,
+) -> Signed<rtk_sdk::MemberPosture> {
     let root = &f
         .shared_keys
         .iter()
@@ -177,11 +194,11 @@ pub fn posture(
         rtk_sdk::MemberPosture {
             principal,
             device,
-            generation: rtk_types::Generation(1),
+            generation: rtk_types::Generation(now.as_millis()),
             at: now,
             expires: now.saturating_add(rtk_types::DurationMs::from_days(1)),
             declaration: rtk_policy::MemberDeclaration {
-                controller_separation: rtk_types::ControllerSeparation::Cc1,
+                controller_separation: separation,
                 ..Default::default()
             },
             controllers: controllers
@@ -190,22 +207,16 @@ pub fn posture(
                 .cloned()
                 .map(|key| rtk_sdk::ControllerLocation {
                     key,
-                    separation: rtk_types::ControllerSeparation::Cc1,
-                    on_agent_host: false,
+                    separation,
+                    on_agent_host: separation == rtk_types::ControllerSeparation::Cc3,
                 })
                 .collect(),
+            issued: None,
         },
         root,
     )
     .unwrap()
 }
-
-/// The WebAuthn relying party the org's identity authority is configured with.
-pub const RP_ID: &str = "example.org";
-pub const ORIGIN: &str = "https://example.org";
-/// Authenticator-data flags: user present, user verified.
-pub const PRESENT: u8 = 0x01;
-pub const VERIFIED: u8 = 0x04;
 
 /// An SSH Ed25519 key, as `ssh-keygen` makes one, signing statements in the controller
 /// namespace (§4.11).
@@ -236,85 +247,5 @@ impl SshKey {
             .unwrap()
             .to_pem(ssh_key::LineEnding::LF)
             .unwrap()
-    }
-}
-
-/// A passkey on a software authenticator: an ES256 key, as a platform authenticator holds it.
-pub struct Passkey {
-    pub key: rcgen::KeyPair,
-    pub credential_id: Vec<u8>,
-}
-
-impl Passkey {
-    pub fn new() -> Self {
-        Passkey {
-            key: rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap(),
-            credential_id: vec![0x5a; 32],
-        }
-    }
-
-    /// Its public key in the COSE encoding the authenticator reports (CTAP2 canonical CBOR).
-    pub fn cose_key(&self) -> Vec<u8> {
-        let point = self.key.public_key_raw();
-        [
-            &[0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20][..],
-            &point[1..33],
-            &[0x22, 0x58, 0x20],
-            &point[33..65],
-        ]
-        .concat()
-    }
-
-    /// The passkey as key material.
-    pub fn material(&self) -> rtk_proto::KeyMaterial {
-        rtk_proto::KeyMaterial::Passkey {
-            credential_id: self.credential_id.clone(),
-            cose_key: self.cose_key(),
-        }
-    }
-
-    /// Its assertion over `challenge`, made at `origin` with authenticator-data `flags`.
-    pub fn assert(
-        &self,
-        origin: &str,
-        challenge: &[u8],
-        flags: u8,
-    ) -> rtk_proto::ControllerSignature {
-        let authenticator_data = [
-            rtk_crypto::sha256(RP_ID.as_bytes()).as_slice(),
-            &[flags],
-            &7u32.to_be_bytes(),
-        ]
-        .concat();
-        let client_data_json = format!(
-            r#"{{"type":"webauthn.get","challenge":"{}","origin":"{origin}","crossOrigin":false}}"#,
-            data_encoding::BASE64URL_NOPAD.encode(challenge)
-        )
-        .into_bytes();
-        let signature = rcgen::SigningKey::sign(
-            &self.key,
-            &[
-                authenticator_data.as_slice(),
-                &rtk_crypto::sha256(&client_data_json),
-            ]
-            .concat(),
-        )
-        .unwrap();
-        rtk_proto::ControllerSignature::WebAuthn {
-            authenticator_data,
-            client_data_json,
-            signature,
-        }
-    }
-
-    /// Its user-verified assertion, made at the relying party's origin, over the digest of
-    /// `value` under `class`: how a passkey signs a domain-separated statement (§4.11).
-    pub fn sign<T: serde::Serialize>(
-        &self,
-        class: rtk_crypto::StatementClass,
-        value: &T,
-    ) -> rtk_proto::ControllerSignature {
-        let challenge = rtk_crypto::sha256(&rtk_crypto::signed_bytes(class, value).unwrap());
-        self.assert(ORIGIN, &challenge, PRESENT | VERIFIED)
     }
 }

@@ -9,19 +9,131 @@ const STATUS: &[u8] = b"transparency-status";
 const EXPECTED: &[u8] = b"expected-own-kt-entry";
 const OPERATORS: &str = "monitored-operator";
 
+/// The entry this endpoint's owner approved, or its own enrollment, with the custodian this
+/// device itself certified: §7.6 alerts on a custodian key the principal's endpoints did not add.
 fn expected_entry(ctx: &crate::endpoint::Ctx<'_>) -> Result<KtEntry> {
-    if let Some(expected) = ctx.tx.get(kind::SINGLETON, EXPECTED)? {
-        return Ok(expected);
-    }
     let identity = ctx.identity()?;
-    Ok(KtEntry {
-        principal: ctx.principal()?,
-        devices: vec![identity.certificate.statement],
-        custodian_keys: Vec::new(),
-        credentials: vec![identity.credential.statement.clone()],
-        controller_set: identity.credential.statement.controller_set,
-        attributes: Vec::new(),
-    })
+    let mut expected = match ctx.tx.get::<KtEntry>(kind::SINGLETON, EXPECTED)? {
+        Some(mut expected) => {
+            // This device knows its own certificate, whichever key rotation it is on.
+            let own = &identity.certificate.statement;
+            if !expected.devices.contains(own) {
+                expected.devices.push(own.clone());
+            }
+            expected
+        }
+        None => KtEntry {
+            principal: ctx.principal()?,
+            devices: vec![identity.certificate.statement],
+            custodian_keys: Vec::new(),
+            credentials: vec![identity.credential.statement.clone()],
+            controller_set: identity.credential.statement.controller_set,
+            attributes: Vec::new(),
+        },
+    };
+    if let Some(own) = crate::custodian_kt::own(ctx)? {
+        crate::custodian_kt::publish(&mut expected, ctx.inner.device, Some(&own));
+    }
+    Ok(expected)
+}
+
+/// Make `expected` the baseline this principal's entry is watched against, and clear the alerts
+/// it answers.
+fn expect(ctx: &crate::endpoint::Ctx<'_>, expected: &KtEntry) -> Result<()> {
+    if let Some(mut status) = ctx.tx.get::<TransparencyStatus>(kind::SINGLETON, STATUS)? {
+        status.alerts.retain(|alert| match alert {
+            MonitorAlert::UnexpectedDevice(device) => !expected.devices.contains(device),
+            MonitorAlert::UnexpectedCustodianKey(key) => !expected.custodian_keys.contains(key),
+            MonitorAlert::UnexpectedControllerSet {
+                principal,
+                controller_set,
+            } => *principal != expected.principal || *controller_set != expected.controller_set,
+            MonitorAlert::UnexpectedAttribute(attribute) => {
+                !expected.attributes.contains(attribute)
+            }
+        });
+        if status.state == MonitorState::Alert && status.alerts.is_empty() {
+            let fresh = crate::facts::marks(ctx.tx)?.kt_at.is_some_and(|at| {
+                ctx.now
+                    .checked_since(at)
+                    .is_some_and(|age| age <= rtk_types::defaults::KT_MAX_STALENESS)
+            });
+            status.state = if fresh {
+                MonitorState::Fresh
+            } else {
+                MonitorState::Stale
+            };
+        }
+        ctx.tx.put(kind::SINGLETON, STATUS, &status)?;
+    }
+    ctx.tx.put(kind::SINGLETON, EXPECTED, expected)
+}
+
+/// Take exactly `alerts`, which a ceremony approved, into the expected entry. One that is no
+/// longer raised leaves nothing to approve.
+pub(crate) fn accept(ctx: &crate::endpoint::Ctx<'_>, alerts: &[MonitorAlert]) -> Result<()> {
+    let raised = raised(ctx.tx)?;
+    if alerts.is_empty() || alerts.iter().any(|alert| !raised.contains(alert)) {
+        return Err(Outcome::NotFound.into());
+    }
+    let mut expected = expected_entry(ctx)?;
+    for alert in alerts {
+        match alert.clone() {
+            MonitorAlert::UnexpectedDevice(device) => expected.devices.push(device),
+            MonitorAlert::UnexpectedCustodianKey(key) => expected.custodian_keys.push(key),
+            MonitorAlert::UnexpectedControllerSet { controller_set, .. } => {
+                expected.controller_set = controller_set;
+            }
+            MonitorAlert::UnexpectedAttribute(attribute) => expected.attributes.push(attribute),
+        }
+    }
+    expect(ctx, &expected)
+}
+
+/// A device this one admitted in its own ceremony is one its principal added (§7.6).
+pub(crate) fn expect_device(
+    ctx: &crate::endpoint::Ctx<'_>,
+    device: &rtk_proto::DeviceCertificate,
+) -> Result<()> {
+    let mut expected = expected_entry(ctx)?;
+    expected.devices.push(device.clone());
+    expect(ctx, &expected)
+}
+
+pub(crate) fn raised(tx: &Tx<'_>) -> Result<Vec<MonitorAlert>> {
+    Ok(tx
+        .get::<TransparencyStatus>(kind::SINGLETON, STATUS)?
+        .map(|status| status.alerts)
+        .unwrap_or_default())
+}
+
+/// The name an alert is approved by.
+pub fn alert_id(alert: &MonitorAlert) -> Result<String> {
+    let digest = rtk_proto::tagged_digest("ratatoskr.kt-alert", alert)?;
+    Ok(data_encoding::HEXLOWER.encode(&digest[..16]))
+}
+
+/// What an alert found in key transparency under this principal's name, for its owner.
+pub fn describe_alert(alert: &MonitorAlert) -> String {
+    match alert {
+        MonitorAlert::UnexpectedDevice(device) => format!(
+            "device {} with key {}, issued at {} milliseconds since the epoch and admitted by {:?}",
+            device.device,
+            data_encoding::HEXLOWER.encode(&device.device_key.to_bytes()),
+            device.issued_at.as_millis(),
+            device.admitted_by,
+        ),
+        MonitorAlert::UnexpectedCustodianKey(key) => format!("custodian key {key:?}"),
+        MonitorAlert::UnexpectedControllerSet {
+            controller_set: None,
+            ..
+        } => "no controller set".into(),
+        MonitorAlert::UnexpectedControllerSet {
+            controller_set: Some(set),
+            ..
+        } => format!("controller set {set:?}"),
+        MonitorAlert::UnexpectedAttribute(attribute) => format!("attribute {attribute:?}"),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -311,6 +423,84 @@ impl Endpoint {
         facts.kt.push(proof);
         self.record_principal(facts).await
     }
+    /// Read this principal's own lookup again when it ages or lacks a device of its own. Whoever
+    /// never met this principal believes its card by that lookup, and admits it only while the
+    /// lookup is fresh (§4.3).
+    pub async fn refresh_own_lookup(&self, source: &KtSource) -> Result<()> {
+        let principal = self.run(|ctx| ctx.principal()).await?;
+        self.refresh_aged_lookup(source, principal).await
+    }
+
+    /// Read `principal`'s lookup again when it ages or lacks a device this endpoint knows of.
+    pub(crate) async fn refresh_aged_lookup(
+        &self,
+        source: &KtSource,
+        principal: rtk_types::PrincipalId,
+    ) -> Result<()> {
+        let current = self
+            .run(move |ctx| {
+                crate::facts::load(ctx.tx, principal)?
+                    .ok_or(SdkError::Outcome(Outcome::NotFound))?
+                    .log_current(ctx.tx, ctx.now, &ctx.inner.trust)
+            })
+            .await?;
+        if current {
+            return Ok(());
+        }
+        self.refresh_principal_kt(source, principal).await
+    }
+
+    /// Read again what the log has to show before `newcomer` is admitted to `space`: a fresh
+    /// lookup of it and of this principal, and one of every member whose devices the held lookup
+    /// lacks, because they joined it since. One that cannot be read now is left as it is.
+    pub(crate) async fn refresh_members(
+        &self,
+        source: &KtSource,
+        space: rtk_types::SpaceId,
+        newcomer: rtk_types::PrincipalId,
+    ) -> Result<()> {
+        use futures::{StreamExt, stream};
+        let due = self
+            .run(move |ctx| {
+                let parties = [newcomer, ctx.principal()?];
+                // A direct space that waits for its answer has no roster yet.
+                let roster = match crate::space::find(ctx.tx, space)? {
+                    Some(_) => crate::space::roster(ctx, space)?,
+                    None => Vec::new(),
+                };
+                let members: std::collections::BTreeSet<_> = roster
+                    .into_iter()
+                    .map(|member| member.principal)
+                    .chain(parties)
+                    .collect();
+                let mut due = Vec::new();
+                for member in members {
+                    let Some(facts) = crate::facts::load(ctx.tx, member)? else {
+                        continue;
+                    };
+                    let (now, trust) = (ctx.now, &ctx.inner.trust);
+                    let shown = if parties.contains(&member) {
+                        facts.log_current(ctx.tx, now, trust)?
+                    } else {
+                        facts.in_log(ctx.tx, None, now, trust)?
+                    };
+                    if !shown {
+                        due.push(member);
+                    }
+                }
+                Ok(due)
+            })
+            .await?;
+        stream::iter(due)
+            .for_each_concurrent(8, |member| async move {
+                if let Err(error) = self.refresh_principal_kt(source, member).await {
+                    tracing::debug!(principal = %member, outcome = %rtk_types::HasOutcome::outcome(&error), "lookup not refreshed");
+                }
+            })
+            .await;
+        Ok(())
+    }
+
     /// The owner explicitly approves an expected self entry; remote observations never replace
     /// this baseline. A newly observed device or controller therefore remains an alert.
     pub async fn expect_kt_entry(&self, expected: KtEntry) -> Result<()> {
@@ -318,38 +508,7 @@ impl Endpoint {
             if expected.principal != ctx.principal()? {
                 return Err(Outcome::PolicyDenied.into());
             }
-            if let Some(mut status) = ctx.tx.get::<TransparencyStatus>(kind::SINGLETON, STATUS)? {
-                status.alerts.retain(|alert| match alert {
-                    MonitorAlert::UnexpectedDevice(device) => !expected.devices.contains(device),
-                    MonitorAlert::UnexpectedCustodianKey(key) => {
-                        !expected.custodian_keys.contains(key)
-                    }
-                    MonitorAlert::UnexpectedControllerSet {
-                        principal,
-                        controller_set,
-                    } => {
-                        *principal != expected.principal
-                            || *controller_set != expected.controller_set
-                    }
-                    MonitorAlert::UnexpectedAttribute(attribute) => {
-                        !expected.attributes.contains(attribute)
-                    }
-                });
-                if status.state == MonitorState::Alert && status.alerts.is_empty() {
-                    let fresh = crate::facts::marks(ctx.tx)?.kt_at.is_some_and(|at| {
-                        ctx.now
-                            .checked_since(at)
-                            .is_some_and(|age| age <= rtk_types::defaults::KT_MAX_STALENESS)
-                    });
-                    status.state = if fresh {
-                        MonitorState::Fresh
-                    } else {
-                        MonitorState::Stale
-                    };
-                }
-                ctx.tx.put(kind::SINGLETON, STATUS, &status)?;
-            }
-            ctx.tx.put(kind::SINGLETON, EXPECTED, &expected)
+            expect(ctx, &expected)
         })
         .await
     }

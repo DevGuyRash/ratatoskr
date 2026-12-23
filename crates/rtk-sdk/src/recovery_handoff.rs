@@ -9,6 +9,8 @@ use rtk_proto::{CeremonyConfirmation, Signed};
 use rtk_types::{DurationMs, Outcome, PrincipalId, ProposalId};
 
 const RECOVERY: &[u8] = b"enrollment-recovery";
+/// The recovery signer the org's authority has recorded.
+const RECORDED: &[u8] = b"recovery-signer-recorded";
 /// The HPKE context of a recovery code released to the native client that confirmed it.
 pub const RECOVERY_CODE_CONTEXT: &[u8] = b"ratatoskr.recovery-code.handoff";
 
@@ -41,6 +43,11 @@ pub(crate) fn generate(ctx: &mut Ctx<'_>, principal: PrincipalId) -> Result<(Ver
     Ok((key, true))
 }
 
+/// Whether the recovery code this device generated for `principal` was never handed over.
+pub(crate) fn unreleased(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<bool> {
+    ctx.tx.exists("recovery-code", principal.as_bytes())
+}
+
 impl Endpoint {
     /// Idempotently create a recovery signer and keep its code sealed under the endpoint wrap
     /// key until a separated ceremony hands it to the human. The proposal contains no code.
@@ -64,7 +71,7 @@ impl Endpoint {
                         },
                         ctx.inner.keys().signing(),
                     )?);
-                    facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+                    facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
                     ctx.tx.put(kind::PEER, principal.as_bytes(), &facts)?;
                     key
                 }
@@ -72,6 +79,32 @@ impl Endpoint {
             Ok(setup(ctx, principal, key, None)?.id)
         })
         .await
+    }
+
+    /// The binding of the recovery signer this device made, while its org's authority has not
+    /// recorded it.
+    pub async fn recovery_binding_owed(&self) -> Result<Option<Signed<crate::RecoveryBinding>>> {
+        self.run(move |ctx| {
+            let principal = ctx.principal()?;
+            let Some(facts) = crate::facts::load(ctx.tx, principal)? else {
+                return Ok(None);
+            };
+            let first = facts
+                .chain
+                .first()
+                .is_some_and(|entry| entry.certificate.statement.device == ctx.inner.device);
+            let recorded = ctx.tx.get::<VerifyingKey>(kind::SINGLETON, RECORDED)?;
+            Ok(facts
+                .recovery_binding
+                .filter(|binding| first && recorded != Some(binding.statement.key)))
+        })
+        .await
+    }
+
+    /// The org's authority recorded the recovery signer `key`.
+    pub async fn recovery_binding_recorded(&self, key: VerifyingKey) -> Result<()> {
+        self.run(move |ctx| ctx.tx.put(kind::SINGLETON, RECORDED, &key))
+            .await
     }
 
     /// The recovery-setup proposal for releasing this principal's recovery code to the native
@@ -193,7 +226,7 @@ fn confirmed(
     crate::ceremony::complete(
         proposal,
         confirmation,
-        &facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?,
+        &facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?,
         crate::ceremony::Separation::Required,
         ctx.now,
     )?;

@@ -31,10 +31,12 @@ pub use endpoint::EndpointStore;
 pub use journal_sqlite::SqliteJournalStore;
 pub use label_records::{LabelRecord, LabelRecordKind, LabelRecordStore};
 #[cfg(feature = "object-journal")]
-pub use object_journal::ObjectJournalStore;
+pub use object_journal::{MAX_OBJECT_BYTES, ObjectJournalStore};
 #[cfg(feature = "object-journal")]
 pub use object_qualification::{ObjectJournalDeployment, StoreResources};
-pub use primary_sqlite::{SqlitePrimaryStore, SqliteSequencedTxn, SqliteShardRouter};
+pub use primary_sqlite::{
+    SpacePlacement, SqlitePrimaryStore, SqliteSequencedTxn, SqliteShardRouter,
+};
 pub use restore::{
     EvidenceGap, JournalHealth, RestoreDecision, RestoreFailure, RestoreStore, decide_restore,
     evidence_gap_id, evidence_gap_requests, inspect_journal, mark_evidence_gaps,

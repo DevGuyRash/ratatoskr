@@ -174,28 +174,12 @@ fn own_card(ctx: &mut Ctx<'_>) -> Result<IntroductionCard> {
             signed
         }
     };
-    let mut facts =
-        facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    // A stranger needs the devices as KT holds them now, not every lookup that showed them.
-    facts.kt = newest_lookup(&facts).cloned().into_iter().collect();
+    let facts = facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     Ok(IntroductionCard {
         key,
-        facts,
+        facts: facts.for_stranger(),
         posture: crate::posture::held(ctx, ctx.inner.device)?,
     })
-}
-
-fn newest_lookup(facts: &PrincipalFacts) -> Option<&facts::KtProof> {
-    facts
-        .kt
-        .iter()
-        .filter(|proof| {
-            matches!(
-                proof.lookup.identifier,
-                rtk_kt::LookupIdentifier::Principal(_)
-            )
-        })
-        .max_by_key(|proof| proof.lookup.head.size)
 }
 
 /// Authenticate a card of `principal` and keep what it proves; returns the device's key.
@@ -240,6 +224,7 @@ fn current_device(ctx: &Ctx<'_>, principal: PrincipalId, device: DeviceId) -> Re
     };
     let trust = &ctx.inner.trust;
     Ok(verdict(facts.kt_evidence(
+        ctx.tx,
         device,
         &trust.kt,
         trust,

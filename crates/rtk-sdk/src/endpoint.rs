@@ -58,15 +58,6 @@ pub struct TrustAnchors {
     pub release_signers: Vec<VerifyingKey>,
 }
 
-impl TrustAnchors {
-    pub(crate) fn root(&self, org: rtk_types::OrgId) -> Result<&OrgRoot> {
-        self.org_roots
-            .iter()
-            .find(|root| root.org() == org)
-            .ok_or(SdkError::Outcome(Outcome::NotAdmitted))
-    }
-}
-
 /// This device's installed identity: its certificate, who signed it, and its principal's
 /// credential with the identity-authority key that issued it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -284,6 +275,7 @@ pub(crate) fn supported() -> BTreeSet<CapabilityId> {
         .collect();
     for extra in [
         "space.direct",
+        rtk_types::capabilities::SPACE_TRANSPARENT,
         "locator",
         "register",
         "link.l0",
@@ -929,7 +921,7 @@ impl Endpoint {
         admission: Signed<rtk_identity::CommitterAdmission>,
     ) -> Result<()> {
         self.run_changed(move |ctx| {
-            facts::record_committer_admission(ctx, admission)?;
+            facts::record_committer_admission(ctx, ctx.now, admission)?;
             crate::receive::retry_waiting(ctx)
         })
         .await

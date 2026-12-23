@@ -3,15 +3,14 @@
 use crate::endpoint::Endpoint;
 use crate::store::{Tx, seq_key};
 use crate::{Result, SdkError};
-use rtk_proto::{Payload, SealedBody};
+use rtk_proto::SealedBody;
 use rtk_types::{MessageRef, Outcome, SpaceId};
 use std::collections::BTreeSet;
 const POSTING: &str = "search-posting";
 const REVERSE: &str = "search-terms";
 fn terms(text: &str) -> BTreeSet<[u8; 32]> {
-    text.split(|c: char| !c.is_alphanumeric())
-        .filter(|s| !s.is_empty())
-        .map(|s| rtk_crypto::sha256(s.to_lowercase().as_bytes()))
+    rtk_delivery::words(text)
+        .map(|word| rtk_crypto::sha256(word.as_bytes()))
         .collect()
 }
 fn key(term: &[u8; 32], message: MessageRef) -> Vec<u8> {
@@ -20,35 +19,8 @@ fn key(term: &[u8; 32], message: MessageRef) -> Vec<u8> {
     key
 }
 pub(crate) fn index(tx: &Tx<'_>, message: MessageRef, body: &SealedBody) -> Result<()> {
-    let derived = match &body.payload {
-        Payload::External(value) if value.source.starts_with("ratatoskr:space/") => {
-            // Unrenderable nested prose has no text index; it must not stall acceptance
-            // of an otherwise authenticated copy or later independent deliveries.
-            rtk_codec::from_slice::<crate::DerivedContent>(&value.content)?
-                .text()
-                .ok()
-                .flatten()
-        }
-        _ => None,
-    };
-    let summary = match &body.payload {
-        Payload::Control(rtk_proto::ControlPayload::Domain { name, body })
-            if name == crate::SUMMARY_CONTROL =>
-        {
-            Some(rtk_codec::from_slice::<crate::SummaryContent>(body)?)
-        }
-        _ => None,
-    };
-    let text = match &body.payload {
-        Payload::Text(text) => Some(text.text.as_str()),
-        Payload::External(data) if data.source.starts_with("ratatoskr:space/") => {
-            derived.as_deref()
-        }
-        Payload::External(data) => std::str::from_utf8(&data.content).ok(),
-        _ => summary.as_ref().map(|summary| summary.text.as_str()),
-    };
-    if let Some(text) = text {
-        let terms = terms(text);
+    if let Some(text) = rtk_delivery::readable_text(&body.payload)? {
+        let terms = terms(&text);
         for term in &terms {
             tx.put(POSTING, &key(term, message), &message)?;
         }

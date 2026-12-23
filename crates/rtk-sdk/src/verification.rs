@@ -432,6 +432,7 @@ pub(crate) fn receive(
     }
     observe(ctx, view, Some(at))?;
     if let Some(round) = asks
+        && !asked_too_soon(ctx, space, device, at)?
         && answers(ctx, space, seq, sender, round)?
     {
         send(ctx, space, None)?;
@@ -439,8 +440,24 @@ pub(crate) fn receive(
     Ok(())
 }
 
+/// Whether `result` is a contradiction that stands whoever brought it: two statements the
+/// sequencer signed for one position, or two heads the transparency log signed that cannot both
+/// be. A mismatch of what members say they hold is the word of one against another.
+fn proves_itself(result: &VerificationState) -> bool {
+    use rtk_kt::ContradictionKind;
+    matches!(
+        result,
+        VerificationState::Contradicted { evidence } if matches!(
+            evidence.kind(),
+            ContradictionKind::BrokerSequence | ContradictionKind::KtInconsistency
+        )
+    )
+}
+
 /// Judge a peer's view that was made at `at`. Without an authenticated time, as from a backup, it
-/// can only contradict: that it agrees says nothing of now.
+/// can only contradict: that it agrees says nothing of now. A guest's own word settles nothing and
+/// halts nothing: a link without approval lets anybody in who found its URL (§13.5). What it brings
+/// counts where it proves itself.
 pub(crate) fn observe(
     ctx: &mut Ctx<'_>,
     remote: ComparisonArtifacts,
@@ -460,6 +477,9 @@ pub(crate) fn observe(
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
         .clone();
     remote.checkpoint.verify(&certificate.device_key)?;
+    let guest = crate::space::load(ctx.tx, space)?
+        .policy
+        .is_guest(certificate.principal);
     // Compare two claims from the same signer first: this can attribute equivocation, unlike
     // a mere mismatch between independent peers.
     let repeated = ctx
@@ -475,12 +495,16 @@ pub(crate) fn observe(
     ctx.tx.put(PEER, &key(space, device), &remote)?;
     if let Some(pair) = repeated
         && let result @ VerificationState::Contradicted { .. } = compare(ctx, &pair, ctx.now)?
+        && (!guest || proves_itself(&result))
     {
         ctx.tx.put(VIEW, space.as_bytes(), &pair)?;
         crate::space::contradict_with(ctx, space, "authenticated-peer-comparison")?;
         return Ok(result);
     }
     let Some(left) = own_against(ctx, &remote)? else {
+        if guest {
+            return state(ctx, space);
+        }
         // Perhaps once this device learns more of the KT log.
         ctx.tx.put(UNJUDGED, space.as_bytes(), &(remote, at))?;
         return state(ctx, space);
@@ -494,7 +518,8 @@ pub(crate) fn observe(
         right_device: certificate,
     };
     let result = compare(ctx, &pair, ctx.now)?;
-    if at.is_none() && !matches!(result, VerificationState::Contradicted { .. }) {
+    let contradicts = matches!(result, VerificationState::Contradicted { .. });
+    if guest && !proves_itself(&result) || at.is_none() && !contradicts {
         return state(ctx, space);
     }
     ctx.tx.put(VIEW, space.as_bytes(), &pair)?;
@@ -522,6 +547,20 @@ pub(crate) fn judge_waiting(ctx: &mut Ctx<'_>) -> Result<()> {
         crate::receive::verdict(observe(ctx, view, at))?.ok();
     }
     Ok(())
+}
+
+/// When each member device last asked for a comparison, by space and device.
+const ASKED: &str = "comparison-asked";
+/// Whether `device` asks again much sooner than an honest one does, since its last question that
+/// counted. It names the round itself, so without this one member could keep everybody answering.
+fn asked_too_soon(ctx: &Ctx<'_>, space: SpaceId, device: DeviceId, at: Timestamp) -> Result<bool> {
+    let key = key(space, device);
+    let last: Option<Timestamp> = ctx.tx.get(ASKED, &key)?;
+    if last.is_some_and(|last| at.saturating_since(last).as_millis() < GAP.as_millis() / 2) {
+        return Ok(true);
+    }
+    ctx.tx.put(ASKED, &key, &at)?;
+    Ok(false)
 }
 
 /// Whether this device is among those that answer the question sequenced at `seq`: the principals

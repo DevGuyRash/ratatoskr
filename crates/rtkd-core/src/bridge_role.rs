@@ -15,7 +15,6 @@ use crate::{
     notify_worker::{SecretUse, profile},
     ops::DispatchContext,
     process::BridgePlatform,
-    secret_state,
 };
 use rtk_bridges::{
     bridge::{Bridge, Provision},
@@ -53,8 +52,11 @@ pub struct BridgeConfig {
     pub workspace: String,
     /// The conversation on the platform that attachments of this bridge mirror.
     pub target: String,
-    /// The custodian handle of the platform credential.
-    pub credential: SecretHandleId,
+    /// The custodian handle of the platform credential. A bridge that has none yet runs, so that
+    /// its operator can create one through its local API, and takes the handle the operator then
+    /// configures under the platform's name in the daemon configuration's `credentials`.
+    #[serde(default)]
+    pub credential: Option<SecretHandleId>,
     /// GitHub only: the operator attests the repository is private.
     #[serde(default)]
     pub private_repository: bool,
@@ -121,12 +123,15 @@ impl InboundConfig {
 }
 impl BridgeConfig {
     pub fn load(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path)?;
+        Self::parse(&std::fs::read_to_string(path)?)
+    }
+    /// Validate the configuration's text itself, for a caller that already read it.
+    pub fn parse(text: &str) -> Result<Self> {
         if text.len() > 64 * 1024 {
             return Err(Error::malformed("bridge configuration size"));
         }
         let config: Self =
-            toml::from_str(&text).map_err(|_| Error::malformed("bridge configuration"))?;
+            toml::from_str(text).map_err(|_| Error::malformed("bridge configuration"))?;
         config.operator_party()?;
         if config.spaces.len() > 64 || config.workspace.is_empty() || config.target.is_empty() {
             return Err(Error::malformed("bridge configuration"));
@@ -151,6 +156,18 @@ impl Role {
         Ok(crate::endpoint::EnrollAs::Bridge(
             self.config.operator_party()?,
         ))
+    }
+    /// The credential's handle: the provisioned one, or the one configured since.
+    fn credential(&self, context: &DispatchContext) -> Result<SecretHandleId> {
+        if let Some(handle) = self.config.credential {
+            return Ok(handle);
+        }
+        let config = crate::config::DaemonConfig::from_toml(&context.config.get()?.toml)?;
+        config
+            .credentials()
+            .get(self.platform.as_str())
+            .copied()
+            .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "bridge credential handle"))
     }
     /// The platform this process serves, or the exact refusal for one this build cannot or that its
     /// provisioning does not suffice for.
@@ -316,13 +333,12 @@ async fn receiver<G: Gate + 'static>(
     let url = inbound.destination()?;
     // The host could obtain a certificate for a name of its own, and so read what the platform
     // sends (PRD §17.3 I-1).
-    let (broker, _, _) = runtime.broker_http_parameters().await?;
+    let broker = runtime.broker_origin().await?;
     if rtk_net::Destination::parse(&broker).is_ok_and(|broker| broker.host() == url.host()) {
         return Err(Error::denied("a bridge callback on the broker's host"));
     }
     let verifying = |handle| -> Result<Transport<G>> {
-        let (profile, origin) =
-            profile(&secret_state::load(&context.state_dir, handle)?, "verify")?;
+        let (profile, origin) = profile(&crate::bound_use::usable(context, handle)?, "verify")?;
         Ok(rtk_bridges::transport::CustodianPlatform::with_gate(
             uses.gate.clone(),
             origin,
@@ -401,12 +417,15 @@ async fn receiver<G: Gate + 'static>(
                     )?,
                 })
             }
-            None => Check::Twilio {
-                verify: verifying(role.config.credential)?,
-                read,
-                credential: role.config.credential,
-                url: inbound.url.clone(),
-            },
+            None => {
+                let credential = role.credential(context)?;
+                Check::Twilio {
+                    verify: verifying(credential)?,
+                    read,
+                    credential,
+                    url: inbound.url.clone(),
+                }
+            }
         },
         rtk_bridges::Platform::Teams => {
             let app = inbound
@@ -501,32 +520,6 @@ fn store(context: &DispatchContext) -> Result<BridgeStore> {
     Ok(store)
 }
 
-/// The bridge's own ledger space, where its post requests and attempts are journaled. It is a
-/// general space only the bridge belongs to, made once.
-async fn carrier(
-    context: &DispatchContext,
-    runtime: &crate::endpoint::EndpointRuntime,
-) -> Result<SpaceId> {
-    let path = context.state_dir.join("bridge-role/carrier");
-    if let Ok(bytes) = std::fs::read_to_string(&path)
-        && let Ok(space) = bytes.trim().parse::<SpaceId>()
-        && runtime.endpoint().space_info(space).await.is_ok()
-    {
-        return Ok(space);
-    }
-    let space = runtime
-        .endpoint()
-        .create_space(
-            runtime.release_template(rtk_policy::SpaceTemplate::Team)?,
-            rtk_sdk::SpaceKind::Group,
-        )
-        .await
-        .map_err(|error| Error::refused(error.outcome(), "bridge ledger space"))?;
-    runtime.publish_space(space).await?;
-    std::fs::write(&path, space.to_string())?;
-    Ok(space)
-}
-
 async fn round<G: Gate + 'static>(
     context: &Arc<DispatchContext>,
     uses: &Arc<SecretUse<G>>,
@@ -537,8 +530,8 @@ async fn round<G: Gate + 'static>(
     let platform = role.platform()?;
     let runtime = context.endpoint()?;
     let client = runtime.sequencer().await?;
-    let handle = role.config.credential;
-    let record = secret_state::load(&context.state_dir, handle)?;
+    let handle = role.credential(context)?;
+    let record = crate::bound_use::usable(context, handle)?;
     let (profile, origin) = profile(&record, "send")?;
     let transport = Arc::new(CustodianPlatform::with_gate(
         uses.gate.clone(),
@@ -560,7 +553,7 @@ async fn round<G: Gate + 'static>(
             runtime.endpoint().clone(),
             client,
             store.clone(),
-            carrier(context, &runtime).await?,
+            runtime.own_space().await?.0,
             Provision {
                 platform,
                 local: Local {
@@ -636,6 +629,9 @@ async fn round<G: Gate + 'static>(
     }
     if let Err(error) = &report.adopted {
         tracing::warn!(outcome = %error.0, "bridge adoption failed");
+    }
+    if let Err(error) = &report.media {
+        tracing::warn!(outcome = %error.0, "files kept for the provider may have burned");
     }
     for attachment in &report.attachments {
         match &attachment.mirror {

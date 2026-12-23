@@ -1,0 +1,775 @@
+//! Secrets sealed to other principals (PRD §7.11 "Budgets", "Relaying a secret", "Import from
+//! another device"; §4.7, §4.10): several recipients with their own slices, a recipient that uses
+//! what it received without its creator, relays along a chain, and what stops each of them, all
+//! decided at the custodian and not at the endpoint that asks it.
+mod common;
+
+use common::*;
+use rtk_crypto::rand_core::OsRng;
+use rtk_crypto::{KeyClass, SigningKey};
+use rtk_custodian::protocol::{
+    AcceptFacts, GenerateSpec, IngestAnswer, RelayCall, RelayNarrowing, UseCall,
+};
+use rtk_custodian::{Custodian, LedgerEvent, PolicyBundle};
+use rtk_policy::{CapabilityClaims, CapabilityIssuer, OperationRegistry, Right};
+use rtk_proto::{
+    CustodianRecipient, IngestOrigin, IngestRequest, RelayRequest, RelayTarget, SecretAuthority,
+    SecretPayload, Signed, UseEffect, UseResult,
+};
+use rtk_secrets::budget::{BudgetMode, BudgetPolicy, SliceGrant};
+use rtk_secrets::policy::{
+    Parameter, ParameterRule, PolicyCredential, Recipient, RelayPolicy, UseClause, UsePolicy,
+};
+use rtk_secrets::{CustodianId, SliceId};
+use rtk_types::{
+    CustodianClass, DeviceId, DurationMs, EffectClass, EnforcementClass, HasOutcome, MraClass,
+    Outcome, PrincipalId, RequestId, SecretKind, Seq, Timestamp,
+};
+use std::collections::BTreeSet;
+
+const SIGN: &str = "bound:jwt:sign_jwt";
+
+fn jwt() -> UseClause {
+    let mut clause = bound(
+        "jwt",
+        "sign_jwt",
+        "jwt",
+        executable(),
+        MraClass::Mra1,
+        EffectClass::E1,
+    );
+    let one = |value: &str| ParameterRule::Enumeration(BTreeSet::from([value.to_owned()]));
+    clause.parameters = [
+        ("iss", one("https://issuer.test")),
+        ("aud", one("api.test")),
+        ("kid", one("k1")),
+        ("sub", ParameterRule::Text { max_bytes: 256 }),
+        ("scope", ParameterRule::Text { max_bytes: 512 }),
+        ("lifetime_s", ParameterRule::Integer { min: 1, max: 600 }),
+    ]
+    .map(|(name, rule)| (name.to_owned(), rule))
+    .into();
+    clause
+}
+
+fn claims() -> rtk_custodian::adapter::ParamMap {
+    params(&[
+        ("iss", text("https://issuer.test")),
+        ("aud", text("api.test")),
+        ("kid", text("k1")),
+        ("sub", text("agent")),
+        ("scope", text("read")),
+        ("lifetime_s", Parameter::Integer(60)),
+    ])
+}
+
+/// A principal with its own custodian and its own capability issuer.
+struct Party {
+    env: Env,
+    custodian: Custodian,
+    principal: PrincipalId,
+    seed: [u8; 32],
+}
+impl Party {
+    async fn new(n: u8) -> Self {
+        let env = Env::new();
+        let custodian = Self::open(&env).await;
+        Self {
+            env,
+            custodian,
+            principal: principal(n),
+            seed: random32(),
+        }
+    }
+    async fn open(env: &Env) -> Custodian {
+        Self::claiming(env, CustodianClass::Sc1).await
+    }
+    async fn claiming(env: &Env, class: CustodianClass) -> Custodian {
+        let mut config = env.config();
+        config.conformance.facts.claimed = class;
+        config.reviewed_adapters = [reviewed("jwt")].into();
+        Custodian::open(config).await.unwrap()
+    }
+    fn id(&self) -> CustodianId {
+        self.custodian.identity().custodian_key.into()
+    }
+    fn issuer(&self) -> CapabilityIssuer {
+        CapabilityIssuer::from_bytes(&self.seed)
+    }
+    fn recipient(&self) -> Recipient {
+        Recipient {
+            principal: self.principal,
+            agent: true,
+            custodian: self.id(),
+        }
+    }
+    fn target(&self) -> CustodianRecipient {
+        CustodianRecipient {
+            principal: self.principal,
+            device: DeviceId::from_bytes(*self.principal.as_bytes()),
+            custodian_key: self.custodian.identity().custodian_key,
+        }
+    }
+    /// What this party's endpoint supplies when it hands over a secret it received.
+    fn facts(&self, creator: &Creator, relayers: &[&Party]) -> AcceptFacts {
+        let mut facts = creator.facts(IngestOrigin::Generate);
+        facts.recipient_root = Some(self.issuer().root().unwrap());
+        facts.relay_signers = relayers
+            .iter()
+            .map(|party| {
+                let identity = party.custodian.identity();
+                (identity.custodian_key, identity.statement_key)
+            })
+            .collect();
+        facts
+    }
+    /// The token this party mints itself for the policy it received.
+    fn token(&self, policy: &UsePolicy, holder: [u8; 32]) -> Vec<u8> {
+        let now = self.env.now();
+        PolicyCredential::mint_received(
+            policy.clone(),
+            self.principal,
+            &self.issuer(),
+            holder,
+            now,
+            policy
+                .expires
+                .min(now.saturating_add(DurationMs::from_mins(60))),
+            &mut OsRng,
+        )
+        .unwrap()
+        .token()
+        .to_bytes()
+    }
+    async fn cell(&self) -> Cell {
+        Cell::register_for(&self.custodian, self.principal, self.env.now()).await
+    }
+    fn call(&self, cell: &Cell, policy: &UsePolicy) -> UseCall {
+        UseCall {
+            passport: cell.passport(policy.handle, SIGN, &claims(), UseEffect::Internal),
+            token: self.token(policy, cell.key.verifying_key().to_bytes()),
+            facts: gate_facts(self.env.now()),
+            content: None,
+            register: None,
+        }
+    }
+    /// This party's relay of `policy` to `child`'s recipient.
+    fn relay(&self, policy: &UsePolicy, child: &UsePolicy, to: &Party) -> RelayCall {
+        let holder = SigningKey::generate(&mut OsRng, KeyClass::Session)
+            .verifying_key()
+            .to_bytes();
+        RelayCall {
+            request: RelayRequest {
+                handle: policy.handle,
+                to: RelayTarget::Principal(to.principal),
+                recipient: to.target(),
+                uses: child.budget.count.map(|count| count as u32),
+                narrowing: rtk_codec::to_vec(&RelayNarrowing {
+                    child: child.clone(),
+                })
+                .unwrap(),
+                request_id: RequestId::from_bytes(random16()),
+            },
+            caller: self.principal,
+            token: self.token(policy, holder),
+            holder,
+            facts: gate_facts(self.env.now()),
+            consent: true,
+            role_membership_verified: false,
+            recipient_custody: CustodianClass::Sc1,
+            recipient_attested: false,
+            recipient_enforcement: EnforcementClass::X1,
+            recipient_is_agent: true,
+        }
+    }
+}
+
+fn slice(custodian: CustodianId, size: u64) -> SliceGrant {
+    SliceGrant {
+        id: SliceId(random16()),
+        custodian,
+        size,
+    }
+}
+fn partitioned(slices: Vec<SliceGrant>) -> BudgetPolicy {
+    BudgetPolicy {
+        carry: None,
+        mode: BudgetMode::Partitioned,
+        count: Some(slices.iter().map(|slice| slice.size).sum()),
+        slices,
+    }
+}
+/// A policy of `creator` for `recipients`, relayable to `targets` through `depth` hops.
+fn policy_for(
+    creator: &Creator,
+    recipients: &[(&Party, u64)],
+    targets: &[&Party],
+    depth: u32,
+) -> UsePolicy {
+    let first = recipients[0].0;
+    let mut policy = policy(
+        creator,
+        first.custodian.identity().custodian_key,
+        SecretKind::SigningKey,
+        vec![jwt()],
+        None,
+        first.env.now(),
+    );
+    policy.recipients = recipients
+        .iter()
+        .map(|(party, _)| party.recipient())
+        .collect();
+    policy.budget = partitioned(
+        recipients
+            .iter()
+            .map(|(party, uses)| slice(party.id(), *uses))
+            .collect(),
+    );
+    policy.relay = (!targets.is_empty()).then(|| RelayPolicy {
+        targets: targets
+            .iter()
+            .map(|party| RelayTarget::Principal(party.principal))
+            .collect(),
+        maximum_depth: depth,
+    });
+    policy
+}
+/// What `parent` becomes for `to` with `uses`.
+fn child_of(parent: &UsePolicy, to: &Party, uses: u64) -> UsePolicy {
+    let mut child = parent.clone();
+    child.depth += 1;
+    child.recipients = vec![to.recipient()];
+    child.budget = partitioned(vec![slice(to.id(), uses)]);
+    child
+}
+
+/// The creator's device and its statement of the secret's policy issuer.
+fn authority(creator: &Creator, policy: &UsePolicy) -> Signed<SecretAuthority> {
+    Signed::sign(
+        SecretAuthority {
+            creator: creator.principal,
+            device: DeviceId::from_bytes([0xCD; 16]),
+            handle: policy.handle,
+            space: space(),
+            origin: IngestOrigin::Generate,
+            root: *creator.root.as_bytes(),
+        },
+        &device_key(),
+    )
+    .unwrap()
+}
+
+/// Generate a key at the creator's own custodian, which is no recipient, sealed to `recipients`.
+async fn seal(creator: &Creator, policy: &UsePolicy, recipients: &[&Party]) -> SecretPayload {
+    let home = Party::new(0xEE).await;
+    let mut request: IngestRequest = creator.request(
+        policy,
+        IngestOrigin::Generate,
+        home.custodian.identity().custodian_key,
+        0,
+        home.env.now(),
+    );
+    request.recipients = recipients.iter().map(|party| party.target()).collect();
+    let mut bundle = PolicyBundle::decode(&request.policy).unwrap();
+    bundle.authority = Some(authority(creator, policy));
+    request.policy = bundle.encode().unwrap();
+    match home
+        .custodian
+        .generate(&creator.context(), request, GenerateSpec::Ed25519SigningKey)
+        .await
+    {
+        IngestAnswer::Sealed { payload, .. } => payload,
+        other => panic!("sealed, got {other:?}"),
+    }
+}
+
+async fn remaining(party: &Party, policy: &UsePolicy) -> Option<u64> {
+    party
+        .custodian
+        .explain(policy.handle)
+        .await
+        .unwrap()
+        .handle
+        .budget_remaining()
+}
+
+fn denied(outcome: &Outcome) -> bool {
+    matches!(outcome, Outcome::SecretUseDenied { .. })
+}
+
+/// SEC-7.11-BUDGET-PARTITIONED, SEC-7.11-HANDLE: a secret sealed to two principals is used by
+/// each through its own custodian, exactly as often as its own slice, with tokens the recipient
+/// mints and the creator never sees; the recipient still uses it a day later.
+#[tokio::test]
+async fn each_recipient_uses_its_own_slice_without_the_creator() {
+    let creator = Creator::new(1);
+    let (b, c) = (Party::new(3).await, Party::new(4).await);
+    let policy = policy_for(&creator, &[(&b, 2), (&c, 3)], &[], 0);
+    let payload = seal(&creator, &policy, &[&b, &c]).await;
+    assert_eq!(payload.envelopes.len(), 2);
+    for (party, uses) in [(&b, 2), (&c, 3)] {
+        party
+            .custodian
+            .accept(payload.clone(), party.facts(&creator, &[]))
+            .await
+            .unwrap();
+        // Long after every token the creator signed has lapsed.
+        party.env.clock.advance(DurationMs::from_mins(20 * 60));
+        let cell = party.cell().await;
+        for _ in 0..uses {
+            done(&party.custodian.use_secret(party.call(&cell, &policy)).await);
+        }
+        assert_eq!(
+            refusal(&party.custodian.use_secret(party.call(&cell, &policy)).await),
+            Outcome::SecretBudgetExhausted
+        );
+    }
+}
+
+/// SEC-7.11-ZT, §4.10, §4.7: what a recipient mints can add nothing to the policy its creator
+/// signed nor outlive it, and a revoked handle, creator, creating device or recipient stops it,
+/// each refused by the custodian whatever the endpoint asks.
+#[tokio::test]
+async fn a_recipients_own_token_is_held_to_the_signed_policy_and_to_revocation() {
+    let creator = Creator::new(1);
+    let (b, c) = (Party::new(3).await, Party::new(4).await);
+    let mut policy = policy_for(&creator, &[(&b, 50)], &[], 0);
+    policy.expires = b.env.now().saturating_add(DurationMs::from_mins(30));
+    let payload = seal(&creator, &policy, &[&b]).await;
+    b.custodian
+        .accept(payload, b.facts(&creator, &[]))
+        .await
+        .unwrap();
+    let cell = b.cell().await;
+    let use_with = async |change: &dyn Fn(&mut UseCall)| {
+        let mut call = b.call(&cell, &policy);
+        change(&mut call);
+        b.custodian.use_secret(call).await
+    };
+    done(&use_with(&|_| {}).await);
+    let holder = cell.key.verifying_key().to_bytes();
+    let minted = |issuer: &CapabilityIssuer, claimed: PrincipalId, policy: &UsePolicy, mins| {
+        let now = b.env.now();
+        issuer
+            .mint(
+                &OperationRegistry::core(),
+                now,
+                &CapabilityClaims::new(
+                    claimed.to_string(),
+                    policy.audience().unwrap(),
+                    holder,
+                    [Right::new("secret:use").unwrap()],
+                    now,
+                    now.saturating_add(DurationMs::from_mins(mins)),
+                ),
+                &mut OsRng,
+            )
+            .unwrap()
+            .to_bytes()
+    };
+    let mut wider = policy.clone();
+    wider.uses[0]
+        .parameters
+        .insert("aud".into(), ParameterRule::Text { max_bytes: 256 });
+    for (what, token) in [
+        (
+            "one for a wider policy",
+            minted(&b.issuer(), b.principal, &wider, 10),
+        ),
+        (
+            "one that outlives the policy",
+            minted(&b.issuer(), b.principal, &policy, 45),
+        ),
+        (
+            "another principal's",
+            minted(&c.issuer(), b.principal, &policy, 10),
+        ),
+        (
+            "one in the creator's name",
+            minted(&b.issuer(), creator.principal, &policy, 10),
+        ),
+        (
+            "the creator's own",
+            creator.token(&policy, &cell.key.verifying_key(), b.env.now()),
+        ),
+    ] {
+        let answer = use_with(&|call| call.token = token.clone()).await;
+        assert!(
+            matches!(answer.result, UseResult::Refused(_)),
+            "{what} was accepted"
+        );
+    }
+    for (whose, id) in [
+        ("the creator", creator.principal.as_bytes().to_vec()),
+        ("the creating device", vec![0xCD; 16]),
+        ("the recipient", b.principal.as_bytes().to_vec()),
+    ] {
+        let answer = use_with(&|call| call.facts.revoked = vec![id.clone()]).await;
+        assert!(denied(&refusal(&answer)), "{whose} was revoked");
+    }
+    // A feed older than its bound proves nothing about revocation (§3.9).
+    let stale = use_with(&|call| {
+        call.facts.revocation_as_of = Timestamp::from_millis(
+            b.env.now().as_millis()
+                - rtk_types::defaults::REVOCATION_FEED_FRESHNESS.as_millis()
+                - 1,
+        );
+    })
+    .await;
+    assert_eq!(refusal(&stale), Outcome::PolicyInputStale);
+    done(&use_with(&|_| {}).await);
+    b.custodian.revoke(policy.handle).await.unwrap();
+    assert!(denied(&refusal(&use_with(&|_| {}).await)));
+
+    // The policy's own expiry ends it whoever signs.
+    let mut brief = policy_for(&creator, &[(&c, 5)], &[], 0);
+    brief.expires = c.env.now().saturating_add(DurationMs::from_mins(5));
+    let payload = seal(&creator, &brief, &[&c]).await;
+    c.custodian
+        .accept(payload, c.facts(&creator, &[]))
+        .await
+        .unwrap();
+    let cell = c.cell().await;
+    let call = c.call(&cell, &brief);
+    c.env.clock.advance(DurationMs::from_mins(6));
+    assert!(matches!(
+        c.custodian.use_secret(call).await.result,
+        UseResult::Refused(_)
+    ));
+}
+
+/// SEC-7.11-S1-CARRY: a custodian holds only a policy its creator signed. A carrier that puts
+/// another policy beside the creator's token, or names another issuer, is refused at receipt.
+#[tokio::test]
+async fn a_policy_its_creator_did_not_sign_is_refused_at_receipt() {
+    let creator = Creator::new(1);
+    let b = Party::new(3).await;
+    let policy = policy_for(&creator, &[(&b, 2)], &[], 0);
+    let honest = seal(&creator, &policy, &[&b]).await;
+    // The value sealed again under a wider policy, with the creator's signature of the first.
+    let mut wider = policy.clone();
+    wider.budget = partitioned(vec![slice(b.id(), 9_000)]);
+    let forged = seal(&Creator::new(1), &wider, &[&b]).await;
+    let mut bundle = PolicyBundle::decode(&forged.policy).unwrap();
+    bundle.token = PolicyBundle::decode(&honest.policy).unwrap().token;
+    let mut swapped = forged.clone();
+    swapped.policy = bundle.encode().unwrap();
+    for payload in [swapped, forged] {
+        assert!(
+            b.custodian
+                .accept(payload, b.facts(&creator, &[]))
+                .await
+                .is_err()
+        );
+    }
+    b.custodian
+        .accept(honest, b.facts(&creator, &[]))
+        .await
+        .unwrap();
+    assert_eq!(remaining(&b, &policy).await, Some(2));
+}
+
+/// SEC-7.11-RELAY: B relays part of its slice to C and C part of that to D, each under tokens it
+/// minted itself; every hop moves uses, narrows only, and stops at the policy's depth; the
+/// revocation of a relayer stops what it handed on.
+#[tokio::test]
+async fn relays_move_uses_along_a_chain_and_stop_at_its_depth() {
+    let creator = Creator::new(1);
+    let (b, c, d) = (
+        Party::new(3).await,
+        Party::new(4).await,
+        Party::new(5).await,
+    );
+    let policy = policy_for(&creator, &[(&b, 10)], &[&c, &d], 2);
+    let payload = seal(&creator, &policy, &[&b]).await;
+    b.custodian
+        .accept(payload, b.facts(&creator, &[]))
+        .await
+        .unwrap();
+    let first = child_of(&policy, &c, 4);
+
+    // Refused before anything moves: no consent, an SC-3 custodian, enforcement X0, more than
+    // the slice, a wider child, and a principal the policy does not name.
+    let refused = async |change: &dyn Fn(&mut RelayCall)| {
+        let mut call = b.relay(&policy, &first, &c);
+        change(&mut call);
+        b.custodian.relay(call).await.unwrap_err().outcome()
+    };
+    assert_eq!(
+        refused(&|call| call.consent = false).await,
+        Outcome::DeclinedByRecipientPolicy
+    );
+    assert_eq!(
+        refused(&|call| call.recipient_custody = CustodianClass::Sc3).await,
+        Outcome::UnsupportedForRecipient
+    );
+    assert_eq!(
+        refused(&|call| call.recipient_enforcement = EnforcementClass::X0).await,
+        Outcome::UnsupportedForRecipient
+    );
+    assert!(denied(
+        &refused(&|call| call.facts.revoked = vec![creator.principal.as_bytes().to_vec()]).await
+    ));
+    assert_eq!(
+        b.custodian
+            .relay(b.relay(&policy, &child_of(&policy, &c, 11), &c))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::SecretBudgetExhausted
+    );
+    let mut wider = first.clone();
+    wider.expires = policy.expires.saturating_add(DurationMs::from_mins(1));
+    assert!(denied(
+        &b.custodian
+            .relay(b.relay(&policy, &wider, &c))
+            .await
+            .unwrap_err()
+            .outcome()
+    ));
+    let stranger = Party::new(6).await;
+    assert!(
+        b.custodian
+            .relay(b.relay(&policy, &child_of(&policy, &stranger, 1), &stranger))
+            .await
+            .is_err()
+    );
+    assert_eq!(remaining(&b, &policy).await, Some(10));
+
+    let (to_c, moved, ledger) = b
+        .custodian
+        .relay(b.relay(&policy, &first, &c))
+        .await
+        .unwrap();
+    assert_eq!((moved, remaining(&b, &policy).await), (4, Some(6)));
+    assert!(matches!(
+        ledger
+            .verify(&b.custodian.identity().statement_key)
+            .unwrap()
+            .event,
+        LedgerEvent::Relay { transferred: 4, .. }
+    ));
+    // Without the relayer's published statement key the chain proves nothing.
+    assert!(
+        c.custodian
+            .accept(to_c.clone(), c.facts(&creator, &[]))
+            .await
+            .is_err()
+    );
+    c.custodian
+        .accept(to_c, c.facts(&creator, &[&b]))
+        .await
+        .unwrap();
+
+    let second = child_of(&first, &d, 3);
+    let (to_d, ..) = c
+        .custodian
+        .relay(c.relay(&first, &second, &d))
+        .await
+        .unwrap();
+    d.custodian
+        .accept(to_d, d.facts(&creator, &[&b, &c]))
+        .await
+        .unwrap();
+    assert_eq!(remaining(&c, &policy).await, Some(1));
+    let cell = d.cell().await;
+    for _ in 0..2 {
+        done(&d.custodian.use_secret(d.call(&cell, &second)).await);
+    }
+    for relayer in [&b, &c] {
+        let mut call = d.call(&cell, &second);
+        call.facts.revoked = vec![relayer.principal.as_bytes().to_vec()];
+        assert!(denied(&refusal(&d.custodian.use_secret(call).await)));
+    }
+    done(&d.custodian.use_secret(d.call(&cell, &second)).await);
+    assert_eq!(
+        refusal(&d.custodian.use_secret(d.call(&cell, &second)).await),
+        Outcome::SecretBudgetExhausted
+    );
+    // Two hops were allowed; D is the end of the chain.
+    let third = child_of(&second, &c, 1);
+    assert!(denied(
+        &d.custodian
+            .relay(d.relay(&second, &third, &c))
+            .await
+            .unwrap_err()
+            .outcome()
+    ));
+}
+
+/// §7.11 `sequenced`: a relay of a sequenced secret first wins the transferred uses in the
+/// creating space's register, then hands on a partitioned slice of that size.
+#[tokio::test]
+async fn a_sequenced_relay_transfers_only_what_the_register_granted() {
+    let creator = Creator::new(1);
+    let (b, c) = (Party::new(3).await, Party::new(4).await);
+    let sequencer = SigningKey::generate(&mut OsRng, KeyClass::Broker);
+    let mut policy = policy_for(&creator, &[(&b, 5)], &[&c], 1);
+    policy.budget = BudgetPolicy {
+        carry: None,
+        mode: BudgetMode::Sequenced,
+        count: Some(5),
+        slices: vec![],
+    };
+    let payload = seal(&creator, &policy, &[&b]).await;
+    let mut facts = b.facts(&creator, &[]);
+    facts.sequencer = Some(sequencer.verifying_key());
+    b.custodian.accept(payload, facts).await.unwrap();
+    let child = child_of(&policy, &c, 3);
+    let digest = child.digest().unwrap();
+    let call = b.relay(&policy, &child, &c);
+    assert_eq!(
+        b.custodian.relay(call.clone()).await.unwrap_err().outcome(),
+        Outcome::SecretBudgetUnreachable
+    );
+    // A relay another check refuses reserves nothing.
+    let mut declined = call.clone();
+    declined.consent = false;
+    assert_eq!(
+        b.custodian
+            .reserve_relay(&declined)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::DeclinedByRecipientPolicy
+    );
+    let proposal = b.custodian.reserve_relay(&call).await.unwrap().unwrap();
+    assert_eq!(proposal.statement.uses, 3);
+    let page = [reserve_message(&proposal, &sequencer, 1, b.env.now())];
+    let progress = b
+        .custodian
+        .replay_relay(policy.handle, digest, Seq(1), &page)
+        .await
+        .unwrap();
+    assert!(progress.winner.is_some());
+    assert!(b.custodian.reserve_relay(&call).await.unwrap().is_none());
+    let (to_c, moved, _) = b.custodian.relay(call.clone()).await.unwrap();
+    assert_eq!(moved, 3);
+    // One reservation carries one relay.
+    assert!(b.custodian.relay(call).await.is_err());
+    c.custodian
+        .accept(to_c, c.facts(&creator, &[&b]))
+        .await
+        .unwrap();
+    assert_eq!(remaining(&c, &policy).await, Some(3));
+    // The register has two uses left, for whoever reserves them next.
+    let more = b.relay(&policy, &child_of(&policy, &c, 3), &c);
+    assert_eq!(
+        b.custodian
+            .reserve_relay(&more)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::SecretBudgetExhausted
+    );
+}
+
+/// SEC-7.11-RELAY: a custodian that dies after the transfer and before the child leaves it has
+/// already given the uses up: they are gone after a restart, never spendable twice.
+#[tokio::test]
+async fn a_crash_after_the_transfer_never_returns_the_uses() {
+    let creator = Creator::new(1);
+    let c = Party::new(4).await;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(START));
+    let open = async || {
+        Custodian::open(child_config(dir.path(), clock.clone()))
+            .await
+            .unwrap()
+    };
+    std::fs::write(dir.path().join("ca.der"), b"unused").unwrap();
+    std::fs::write(dir.path().join("origin"), "https://unused.test").unwrap();
+    let mut b = Party::new(3).await;
+    b.custodian = open().await;
+    let policy = policy_for(&creator, &[(&b, 10)], &[&c], 1);
+    let payload = seal(&creator, &policy, &[&b]).await;
+    b.custodian
+        .accept(payload, b.facts(&creator, &[]))
+        .await
+        .unwrap();
+    let call = b.relay(&policy, &child_of(&policy, &c, 4), &c);
+    let other = Party::open(&b.env).await;
+    drop(std::mem::replace(&mut b.custodian, other));
+    crash_in_child(
+        dir.path(),
+        "relay_child",
+        &ChildCall::Relay(Box::new(call.clone())),
+        "custodian.relay.after_transfer",
+    )
+    .await;
+    b.custodian = open().await;
+    assert_eq!(remaining(&b, &policy).await, Some(6));
+    assert!(
+        b.custodian.relay(call).await.is_err(),
+        "the same transfer again"
+    );
+    assert_eq!(remaining(&b, &policy).await, Some(6));
+}
+
+/// The child half of the crash test above; it does nothing without a prepared directory.
+#[tokio::test]
+async fn relay_child() {
+    run_child().await;
+}
+
+/// §7.11 zero-trust table ("breached gate"): whom a value is sealed to is the endpoint's word, so a
+/// custodian installed to hold against its endpoint seals to nobody else, whether its class is
+/// in force or withheld. What it may still do for itself is unchanged.
+#[tokio::test]
+async fn an_installed_custodian_seals_to_no_other_on_its_endpoints_word() {
+    let creator = Creator::new(1);
+    let env = Env::new();
+    let installed = Party {
+        custodian: Party::claiming(&env, CustodianClass::Sc2).await,
+        env,
+        principal: principal(3),
+        seed: random32(),
+    };
+    let other = Party::new(4).await;
+    let policy = policy_for(&creator, &[(&installed, 2)], &[&other], 1);
+    let relay = installed.relay(&policy, &child_of(&policy, &other, 1), &other);
+    let generate = async |recipient: &Party| {
+        let policy = policy_for(&creator, &[(recipient, 2)], &[], 0);
+        let mut request = creator.request(
+            &policy,
+            IngestOrigin::Generate,
+            installed.custodian.identity().custodian_key,
+            0,
+            installed.env.now(),
+        );
+        request.recipients = vec![recipient.target()];
+        installed
+            .custodian
+            .generate(&creator.context(), request, GenerateSpec::Ed25519SigningKey)
+            .await
+    };
+    for established in [true, false] {
+        installed.custodian.establish_conformance(established);
+        assert_eq!(
+            installed
+                .custodian
+                .relay(relay.clone())
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::CapabilityAbsent
+        );
+        assert_eq!(
+            installed
+                .custodian
+                .reserve_relay(&relay)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::CapabilityAbsent
+        );
+        assert!(matches!(
+            generate(&other).await,
+            IngestAnswer::Refused(Outcome::CapabilityAbsent)
+        ));
+        assert!(matches!(
+            generate(&installed).await,
+            IngestAnswer::Sealed { .. }
+        ));
+    }
+}

@@ -12,7 +12,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 mod shards;
-pub use shards::SqliteShardRouter;
+pub use shards::{SpacePlacement, SqliteShardRouter};
 use std::sync::{Arc, Mutex};
 
 /// One shard. Clone shares its bounded writer and WAL reader pool.

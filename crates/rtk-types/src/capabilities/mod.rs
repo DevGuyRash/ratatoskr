@@ -22,6 +22,8 @@ mod spaces;
 mod store;
 mod webhooks;
 
+pub use spaces::SPACE_TRANSPARENT;
+
 use crate::defaults::Param;
 use crate::error::ParseError;
 use crate::macros::{serde_via_str, string_enum};

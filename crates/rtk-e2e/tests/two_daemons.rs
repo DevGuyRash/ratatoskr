@@ -115,7 +115,8 @@ impl Pair {
     /// `who` asks to join, Alice approves, and its daemon is a member.
     async fn joins(&self, who: &Daemon) {
         let ask = JoinRequest {
-            space: self.space,
+            space: Some(self.space),
+            link: None,
             note: "it is me".into(),
             introduction: None,
         };
@@ -278,7 +279,7 @@ async fn heard(speaker: &Daemon, from: DeviceId, listener: &Daemon, call: &CallR
     until("the voice is heard", || async {
         let capture = CallAudioInput {
             announcement: call.announcement,
-            samples: tone(),
+            samples: tone().repeat(2),
         };
         speaker.call::<ops::CallAudioWrite>(&capture).await;
         let played = listener.call::<ops::CallAudioRead>(call).await.reply;

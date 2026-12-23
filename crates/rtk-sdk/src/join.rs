@@ -1,6 +1,7 @@
 //! Request-to-join admission handoffs carried over an authenticated broker session.
 
 use crate::endpoint::{Ctx, Endpoint, with_mls};
+use crate::join_flow::Decision;
 use crate::space::{Invitation, JoinDecision, JoinOffer, PendingAdmission, Welcome};
 use crate::store::kind;
 use crate::{Result, SdkError};
@@ -35,14 +36,8 @@ pub(crate) fn verify_intent(
     if value.space != space || value.requester != requester || value.expires <= now {
         return Err(Outcome::NotAdmitted.into());
     }
-    intent.verify(&crate::facts::device_key(
-        tx,
-        now,
-        trust,
-        requester,
-        value.device,
-    )?)?;
-    Ok(())
+    let keys = crate::facts::device_keys_at(tx, now, trust, requester, value.device)?;
+    crate::facts::verify_with_one(intent, &keys)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -73,6 +68,9 @@ pub(crate) fn requested_package(
 }
 
 pub(crate) fn forget_own(ctx: &Ctx<'_>, request: RequestId) -> Result<()> {
+    if let Some((_, package)) = requested_package(ctx, request)? {
+        crate::join_packages::end(ctx, package)?;
+    }
     ctx.tx.delete(OWN_REQUEST, request.as_bytes())?;
     ctx.tx.delete(REQUESTED_PACKAGE, request.as_bytes())
 }
@@ -120,6 +118,8 @@ pub struct JoinRequestInfo {
     /// Where the device declares it sends what it reads, and whether the host operates it as far
     /// as this endpoint knows (§3.4 path 4).
     pub destinations: Vec<(rtk_labels::inventory::Destination, bool)>,
+    /// This endpoint approved it, and nobody came in by it yet: a decline still takes that back.
+    pub approved: bool,
 }
 fn info(ctx: &Ctx<'_>, pending: PendingJoinRequest) -> Result<JoinRequestInfo> {
     let facts = crate::facts::load(ctx.tx, pending.requester)?
@@ -154,6 +154,7 @@ fn info(ctx: &Ctx<'_>, pending: PendingJoinRequest) -> Result<JoinRequestInfo> {
         client_class: pending.client_class,
         note: pending.note,
         expires: pending.expires,
+        approved: crate::join_flow::decision(ctx, pending.request)? == Decision::Approved,
     })
 }
 
@@ -161,7 +162,7 @@ fn info(ctx: &Ctx<'_>, pending: PendingJoinRequest) -> Result<JoinRequestInfo> {
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum JoinHandoff {
-    /// The invitation, and who the requester has to know to judge it.
+    /// The invitation, and who signed it.
     Invitation(Signed<Invitation>, Vec<crate::IdentityCard>),
     Offer(JoinOffer),
     Welcome(Welcome),
@@ -201,14 +202,13 @@ impl Endpoint {
             .run_changed(move |ctx| {
                 let identity = ctx.identity()?;
                 let certificate = identity.certificate.statement.clone();
-                // It has to live as long as the request may wait for an approver.
                 let window = ctx.operational()?.airlock_window;
                 let (encoded, key_package) = with_mls(ctx, |provider, validation| {
                     let key_package = KeyPackage::generate(
                         provider,
                         ctx.inner.keys().mls(),
                         &certificate,
-                        window.saturating_add(rtk_types::DurationMs::from_days(1)),
+                        rtk_mls::KEY_PACKAGE_LIFETIME,
                         validation,
                     )?;
                     Ok((key_package.encode()?, key_package.reference()))
@@ -272,7 +272,7 @@ impl Endpoint {
     }
 
     /// The requests that wait for this principal's decision in `space`, or in every space it can
-    /// admit to.
+    /// admit to, and those it approved that nobody came in by yet.
     pub async fn join_requests(
         &self,
         space: impl Into<Option<SpaceId>>,
@@ -282,7 +282,7 @@ impl Endpoint {
             let mut requests = Vec::new();
             for (_key, pending) in ctx.tx.scan::<PendingJoinRequest>(kind::JOIN_REQUEST, &[])? {
                 if space.is_some_and(|space| space != pending.space)
-                    || crate::join_flow::decided(ctx, pending.request)?
+                    || crate::join_flow::decision(ctx, pending.request)? == Decision::Final
                 {
                     continue;
                 }
@@ -339,11 +339,7 @@ impl Endpoint {
                 pending.requester,
                 pending.intent,
             )?;
-            let cards = crate::identity_card::for_invitation(
-                ctx,
-                &invitation.statement,
-                crate::identity_card::HANDOFF,
-            )?;
+            let cards = crate::identity_card::for_invitation(ctx, &invitation.statement)?;
             Ok(JoinHandoff::Invitation(invitation, cards))
         })
         .await
@@ -592,7 +588,7 @@ fn verify_card(ctx: &Ctx<'_>, card: &Signed<rtk_proto::Card>, listed: bool) -> R
     if owner.credential.statement.expiry <= ctx.now {
         return Ok(false);
     }
-    let devices = owner.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+    let devices = owner.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
     let signed = owner.chain.iter().any(|entry| {
         let certificate = &entry.certificate.statement;
         certificate.issued_at <= value.issued_at

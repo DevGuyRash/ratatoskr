@@ -105,7 +105,8 @@ pub fn open(
 }
 
 /// Authenticated age plaintext whose author is not yet trusted. Only lookup hints are
-/// exposed; content and holder credentials stay inaccessible until provenance verifies.
+/// exposed; content and holder credentials stay inaccessible until provenance verifies. A
+/// ticket's content is such a hint too: it carries identity facts that authenticate themselves.
 pub struct UnverifiedBox {
     provenance: Signed<Provenance>,
     content: Zeroizing<Vec<u8>>,
@@ -117,6 +118,11 @@ impl UnverifiedBox {
             self.provenance.statement.creator,
             self.provenance.statement.device,
         )
+    }
+    /// The content of a ticket box, without its credential, for a redeemer that has yet to learn
+    /// who the creator is.
+    pub fn ticket_hint(&self) -> Option<&[u8]> {
+        crate::ticket::content_of(&self.content)
     }
     pub fn verify(
         self,

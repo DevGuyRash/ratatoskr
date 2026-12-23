@@ -85,6 +85,7 @@ async fn sdk_wss_batches_interoperate_with_the_real_broker_and_replays_are_refus
                     .unwrap(),
                     certificate: identity.certificate,
                     credential: identity.credential,
+                    authority: None,
                 },
             )
             .unwrap(),
@@ -192,6 +193,7 @@ async fn start_broker(
             transparency_report_cadence: "test fixture only".into(),
             roles: Vec::new(),
             inclusion: None,
+            moderators: Vec::new(),
         }),
         Arc::new(ProviderPush::new(None, None)),
         dir.path().join("state"),
@@ -202,6 +204,8 @@ async fn start_broker(
         authorities: vec![pki.authority_cert.clone()],
         namespace: None,
         probationary: false,
+        generation: 0,
+        signers: None,
     }])
     .start()
     .await

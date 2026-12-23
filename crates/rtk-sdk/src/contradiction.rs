@@ -60,6 +60,10 @@ pub(crate) fn reject_commit(
     authenticated: bool,
     error: &SdkError,
 ) -> Result<()> {
+    // One that missed a control may be judging without what the commit rests on.
+    if crate::newcomer::misses_any(ctx.tx, space)? {
+        return space::contradict_with(ctx, space, "missing-control");
+    }
     let judged = authenticated
         || matches!(
             error,
@@ -70,8 +74,11 @@ pub(crate) fn reject_commit(
                     | rtk_mls::Error::KeyPackageLifetime
             )
         );
-    // A device that missed a control would reject what the members rightly accepted.
+    // A device that missed a control would reject what the members rightly accepted, and one whose
+    // state no second holder confirmed could be the one that is wrong.
+    let behind = crate::newcomer::misses_any(ctx.tx, space)?;
     if judged
+        && !behind
         && crate::newcomer::confirmation(ctx, space)? == crate::StateConfirmation::Confirmed
         && !ctx.tx.exists(REJECTED, space.as_bytes())?
         && let Some(member) = space::roster(ctx, space)?
@@ -89,7 +96,12 @@ pub(crate) fn reject_commit(
             },
         )?;
     }
-    space::contradict_with(ctx, space, "invalid-commit")
+    let reason = if behind {
+        "missing-control"
+    } else {
+        "invalid-commit"
+    };
+    space::contradict_with(ctx, space, reason)
 }
 /// The latest reason `space` was contradicted for.
 fn recorded(tx: &Tx<'_>, space: SpaceId) -> Result<Option<String>> {
@@ -119,6 +131,25 @@ pub(crate) fn fork(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<Fork>> {
             kind: "broker-signed-sequence-conflict".into(),
             response: Some(evidence.response()?),
             evidence: evidence.digest()?,
+        }));
+    }
+    let misdated = ctx
+        .tx
+        .get::<(SignedAnnotation, SignedAnnotation)>(crate::receive::MISDATED, space.as_bytes())?;
+    if let Some((earlier, later)) = misdated {
+        let broker = ctx.inner.trust.broker;
+        let [earlier, later] = [&earlier, &later].map(|signed| signed.verify(&broker));
+        let (Ok(earlier), Ok(later)) = (earlier, later) else {
+            return Err(crate::store::corrupt("misdated item"));
+        };
+        return Ok(Some(Fork {
+            kind: "broker-signed-time-regression".into(),
+            response: Some(ForkResponse::BrokerSuccession {
+                broker,
+                generation: later.generation,
+                checkpoint: earlier.seq,
+            }),
+            evidence: rtk_proto::tagged_digest("ratatoskr.sdk.misdated-item", &(earlier, later))?,
         }));
     }
     if let Some(rejected) = ctx.tx.get::<Rejected>(REJECTED, space.as_bytes())? {
