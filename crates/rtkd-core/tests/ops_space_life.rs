@@ -94,7 +94,7 @@ impl Life {
             self.api[member]
                 .call::<ops::MessageSearch>(&SearchRequest {
                     space: Some(self.space()),
-                    query: text.into(),
+                    query: text.split(' ').next().unwrap().into(),
                     page,
                 })
                 .await,
@@ -857,7 +857,12 @@ async fn sizes_are_padded_by_default_and_to_the_buckets_a_space_chose() {
     until(async || life.view(1).await.size_buckets == [16_384]).await;
     let padded = life.send(1, life.message("c", None)).await;
     assert_eq!(size(padded).await.0, 16_384);
-    let large = life.send(1, life.message(&"d".repeat(20_000), None)).await;
+    let large = life
+        .send(
+            1,
+            life.message(&format!("large {}", "d".repeat(20_000)), None),
+        )
+        .await;
     assert_eq!(size(large).await.0, 32_768);
     life.close().await;
 }

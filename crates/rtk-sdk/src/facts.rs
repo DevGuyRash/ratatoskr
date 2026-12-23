@@ -1305,19 +1305,34 @@ pub(crate) fn verify_tombstone_with(
     let closure = match statement.burn_authorization {
         rtk_proto::BurnAuthorization::SpaceClose { .. } => Some(
             // The statement precedes the burn in the log. Until this endpoint has it, the burn
-            // waits.
-            crate::space_close::load(ctx.tx, space)?.ok_or(rtk_retention::Error::Unverifiable(
-                "space close statement is not here yet",
-            ))?,
+            // waits. Once the log has passed the burn without one that counts, nothing authorizes
+            // it (§8.6).
+            match crate::space_close::load(ctx.tx, space)? {
+                Some(closure) => closure,
+                None => {
+                    return Err(missing(
+                        ctx,
+                        space,
+                        statement.time,
+                        "space close statement",
+                    )?);
+                }
+            },
         ),
         _ => None,
     };
     let acknowledged = match statement.burn_authorization {
         rtk_proto::BurnAuthorization::AcknowledgmentBased { .. } => Some(
             // The evidence precedes the burn in the log, and counts once it is checked.
-            crate::acknowledgment::load(ctx.tx, statement.message_ref()?)?.ok_or(
-                rtk_retention::Error::Unverifiable("acknowledgments are not here yet"),
-            )?,
+            match crate::acknowledgment::load(ctx.tx, statement.message_ref()?)? {
+                Some(acknowledged) => acknowledged,
+                None if crate::acknowledgment::waits(ctx.tx, statement.message_ref()?)? => {
+                    return Err(
+                        rtk_retention::Error::Unverifiable("unchecked acknowledgments").into(),
+                    );
+                }
+                None => return Err(missing(ctx, space, statement.time, "acknowledgments")?),
+            },
         ),
         _ => None,
     };
@@ -1439,6 +1454,22 @@ pub(crate) fn historical_key<T: rtk_proto::Statement + Serialize>(
         }
     }
     Ok(None)
+}
+
+/// What the log had to bring before a burn decided at `decided` and has not: it may still come, or
+/// the log is past it and it never will.
+fn missing(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    decided: Timestamp,
+    what: &'static str,
+) -> Result<SdkError> {
+    Ok(if crate::burn_sync::passed(ctx, space, decided)? {
+        rtk_retention::Error::Contradicted(what)
+    } else {
+        rtk_retention::Error::Unverifiable(what)
+    }
+    .into())
 }
 
 /// How long a burn request signed before a key rotation may take to be decided.

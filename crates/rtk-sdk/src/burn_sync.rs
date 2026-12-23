@@ -79,7 +79,7 @@ fn refuse(ctx: &mut Ctx<'_>, space: SpaceId, entry: &Entry, seq: Seq) -> Result<
 }
 
 /// Whether the log is applied past everything decided at `time`.
-fn passed(ctx: &Ctx<'_>, space: SpaceId, time: Timestamp) -> Result<bool> {
+pub(crate) fn passed(ctx: &Ctx<'_>, space: SpaceId, time: Timestamp) -> Result<bool> {
     Ok(crate::receive::applied_until(ctx.tx, space)?.is_some_and(|at| at > time))
 }
 

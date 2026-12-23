@@ -1812,8 +1812,10 @@ async fn a_burn_by_somebody_who_lost_the_right_shows_once_the_log_catches_up() {
     }
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
-    a.connected(WAIT).await.unwrap();
-    b.connected(WAIT).await.unwrap();
+    let c = BrokerClient::start(carol.endpoint.clone(), broker.connector());
+    for client in [&a, &b, &c] {
+        client.connected(WAIT).await.unwrap();
+    }
     let space = alice
         .endpoint
         .create_space(

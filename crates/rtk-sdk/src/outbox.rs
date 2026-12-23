@@ -596,9 +596,12 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<OutboxId>
         }
         None => default_burn,
     };
+    // The space says which triggers its members may choose. What a message inherits from its
+    // sources, the time their own ceiling leaves among it, is no choice, and is checked where the
+    // sources were sent.
+    crate::space_management::check_send(&record, &burn_class)?;
     let lineage = crate::lineage::compose(ctx, &record, &compose, &mut burn_class)?;
     burn_class = crate::request_close::applicable(&compose.payload.kind(), burn_class);
-    crate::space_management::check_send(&record, &burn_class)?;
     let mut envelope = crate::space_management::thread_envelope(ctx.tx, &record, compose.thread)?;
     if let Some(retention) = compose.retention {
         envelope.retention =

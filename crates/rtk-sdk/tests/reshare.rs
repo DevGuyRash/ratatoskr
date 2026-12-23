@@ -62,6 +62,7 @@ async fn a_newcomer_refuses_words_the_author_did_not_send() {
     }
     let space = shared_space(&pki, &author).await;
     join(&pki, &author, &a, &sharer, space).await;
+    common::confirm_growth(&author, space).await;
     let thread = author.endpoint.space_info(space).await.unwrap().main_thread;
     let said = send(&author, &a, Compose::new(space, thread, text("said"))).await;
     received(&sharer, space, said).await;
@@ -180,6 +181,7 @@ async fn a_newcomer_refuses_a_copy_that_drops_what_the_author_asked() {
     }
     let space = shared_space(&pki, &author).await;
     join(&pki, &author, &a, &sharer, space).await;
+    common::confirm_growth(&author, space).await;
     let thread = author.endpoint.space_info(space).await.unwrap().main_thread;
     let said = send(&author, &a, Compose::new(space, thread, text("a model"))).await;
     received(&sharer, space, said).await;
