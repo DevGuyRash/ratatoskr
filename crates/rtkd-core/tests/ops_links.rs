@@ -222,8 +222,11 @@ async fn a_member_creates_reads_lists_and_revokes_a_link_through_the_local_api()
     assert_eq!(page.items[0].link, created.link);
 
     let revoked = completed(
-        api.call::<ops::LinkRevoke>(&LinkRequest { link: created.link })
-            .await,
+        api.call::<ops::LinkRevoke>(&LinkRevokeRequest {
+            link: created.link,
+            remove_guests: false,
+        })
+        .await,
     );
     assert!(revoked.seq.0 > 0);
     assert_eq!(
@@ -373,6 +376,8 @@ async fn a_drop_box_takes_a_strangers_deposit_and_a_native_post_through_the_loca
             approval: None,
             gateway_endpoint: None,
             secret_intake: None,
+            join: None,
+            enroll: None,
         })
         .await,
     );

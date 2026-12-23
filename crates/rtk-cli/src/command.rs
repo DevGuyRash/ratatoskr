@@ -1923,7 +1923,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
                     passphrase_file,
                 },
             ..
-        } => join_link_invocation(url, passphrase_file.as_deref()).map(Some),
+        } => join_link_invocation(&url, passphrase_file.as_deref()).map(Some),
         Command::Join { args, command, .. } => {
             generic(operation, command.as_ref().map_or(&args, |c| c.request().1)).map(Some)
         }

@@ -8,7 +8,7 @@ use rtk_proto::{
     KeyPackageRef, Proposal, Signed, rendered_digest,
 };
 use rtk_types::*;
-use std::sync::Mutex;
+use std::{collections::BTreeSet, sync::Mutex};
 use zeroize::Zeroizing;
 
 fn rates() -> RateDecision {
@@ -1045,7 +1045,7 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
         );
         // The creator refuses the first one: the ticket is free, but not for that device.
         assert_eq!(
-            store.waiting_tickets(device()).await.unwrap()[0].redemption,
+            store.waiting_tickets(device(), None).await.unwrap()[0].redemption,
             other
         );
         let refuse = tickets::TicketRefuse {
@@ -1068,7 +1068,7 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
                 tickets::TicketAnswer::Reserved
             );
         }
-        let waiting = store.waiting_tickets(device()).await.unwrap();
+        let waiting = store.waiting_tickets(device(), None).await.unwrap();
         assert_eq!(waiting.len(), 1);
         assert_eq!(
             (&waiting[0].redemption, &waiting[0].claim),
@@ -1076,7 +1076,7 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
         );
         assert!(
             store
-                .waiting_tickets(DeviceId::from_bytes([99; 16]))
+                .waiting_tickets(DeviceId::from_bytes([99; 16]), None)
                 .await
                 .unwrap()
                 .is_empty()
@@ -1278,7 +1278,13 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
         }
         let row = store.inspect(id(n)).await.unwrap();
         assert_eq!((row.state(NOW), row.redemptions()), (State::Consumed, 1));
-        assert!(store.waiting_tickets(device()).await.unwrap().is_empty());
+        assert!(
+            store
+                .waiting_tickets(device(), None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         if verb == LinkVerb::JoinGuest {
             let guest = admitted(proof.statement.device).await.unwrap().unwrap();
             assert_eq!((guest.link, guest.creator), (id(n), creator()));
@@ -1298,4 +1304,70 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
         };
         assert!(reserve(&credential, &replayed, &claim).await.is_err());
     }
+
+    // A link for many: every redeemer reaches the creator, though its human answered none of the
+    // earlier ones, and the link holds exactly as many as it says.
+    let mut many = spec(62, LinkLevel::L1, LinkVerb::JoinGuest);
+    (many.mode, many.uses) = (Some(RetrievalMode::Repeatable), Some(20));
+    let (link, _) = activate(many);
+    let sealed = ticket::seal_box(
+        &urls::Fragment::generate(rtk_net::Origin::parse("https://broker.example").unwrap()),
+        None,
+        linkbox::Provenance {
+            link: id(62),
+            creator: creator(),
+            device: device(),
+            created_at: NOW,
+            source_label: ConfidentialityLabel::Sealed,
+            level: LinkLevel::L1,
+            content_digest: [0; 32],
+        },
+        b"",
+        &signer(),
+        &mut SeededRng::from_u64(MANY),
+    )
+    .unwrap();
+    store
+        .create(NewLink::ticket(link, sealed).unwrap(), vec![1])
+        .await
+        .unwrap();
+    // The box holds the first bytes of that stream, so the test holds the credential too.
+    let credential = ticket::TicketCredential::generate(&mut SeededRng::from_u64(MANY));
+    let mut redeemed = BTreeSet::new();
+    for n in 100..121u8 {
+        let key = SigningKey::generate(&mut rng, KeyClass::Device);
+        let redemption = ticket::Redemption::sign(
+            id(62),
+            PrincipalId::from_bytes([n; 16]),
+            DeviceId::from_bytes([n; 16]),
+            Some(KeyPackageRef([n; 32])),
+            &key,
+        )
+        .unwrap();
+        let answer = store
+            .reserve_ticket(
+                tickets::TicketSubmission::new(&credential, redemption.clone(), Vec::new()),
+                IpClass::Public,
+                ready_facts(&facts()),
+                compute,
+            )
+            .await;
+        assert_eq!(answer.is_ok(), n < 120, "redeemer {n}");
+        if answer.is_ok() {
+            redeemed.insert(redemption.statement.exchange().unwrap());
+        }
+    }
+    let (mut seen, mut after) = (BTreeSet::new(), None);
+    loop {
+        let page = store.waiting_tickets(device(), after).await.unwrap();
+        let Some(last) = page.last() else { break };
+        after = Some(last.redemption.statement.exchange().unwrap());
+        seen.extend(
+            page.iter()
+                .map(|task| task.redemption.statement.exchange().unwrap()),
+        );
+    }
+    assert_eq!(seen, redeemed);
 }
+/// The seed of the box a link for many redeemers is sealed with.
+const MANY: u64 = 62;

@@ -471,6 +471,24 @@ fn decide(ctx: &mut Ctx<'_>, mut waiting: Waiting, approve: bool) -> Result<Join
     )
 }
 
+/// Whether the ceremony `proposal` can still be answered.
+pub(crate) fn answerable(ctx: &Ctx<'_>, proposal: ProposalId) -> Result<bool> {
+    Ok(crate::ceremony::pending(ctx.tx, proposal)?.is_some_and(|held| ctx.now < held.expiry))
+}
+
+/// Refuse the redeemers whose ceremony lapsed without an answer.
+fn lapse_unanswered(ctx: &mut Ctx<'_>) -> Result<()> {
+    for (_, waiting) in ctx.tx.scan::<Waiting>(WAITING, &[])? {
+        if let Some(proposal) = waiting.proposal
+            && !waiting.decided
+            && !answerable(ctx, proposal)?
+        {
+            decide(ctx, waiting, false)?;
+        }
+    }
+    crate::link_enroll::lapse_unanswered(ctx)
+}
+
 /// Take up one reservation of a link this device created. `false` refuses the redeemer: what it
 /// presented does not hold, or it is a member already.
 fn receive(ctx: &mut Ctx<'_>, declaration: Declaration, task: TicketTask) -> Result<bool> {
@@ -542,8 +560,18 @@ impl BrokerClient {
             .filter(|link| matches!(link.verb, LinkVerb::JoinGuest | LinkVerb::Enroll))
             .collect();
         let spaces: BTreeSet<_> = tickets.iter().map(|link| link.space).collect();
+        // Whom their creator's human never answered is refused, so that the use is free again.
+        self.endpoint.run_changed(lapse_unanswered).await?;
         for space in spaces {
-            for task in self.poll_tickets(space).await? {
+            // One space that does not answer keeps no other one's redeemers waiting.
+            let tasks = match self.poll_tickets(space).await {
+                Ok(tasks) => tasks,
+                Err(error) => {
+                    tracing::debug!(%space, outcome = %error.outcome(), "join link redemptions deferred");
+                    continue;
+                }
+            };
+            for task in tasks {
                 let redemption = task.redemption.statement.clone();
                 let Some(declaration) = tickets
                     .iter()
@@ -560,28 +588,44 @@ impl BrokerClient {
                         _ => receive(ctx, declaration, task),
                     })
                     .await;
-                match taken {
-                    Ok(true) => {}
-                    Ok(false) => self.refuse_ticket(space, level, redemption).await?,
-                    Err(error) => {
-                        tracing::debug!(outcome = %error.outcome(), "redemption deferred");
-                    }
+                let settled = match taken {
+                    Ok(true) => Ok(()),
+                    Ok(false) => self.refuse_ticket(space, level, redemption).await,
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = settled {
+                    tracing::debug!(outcome = %error.outcome(), "redemption deferred");
                 }
             }
         }
         self.refuse_enrollments().await
     }
 
-    pub(crate) async fn poll_tickets(&self, space: SpaceId) -> Result<Vec<TicketTask>> {
-        let frame = self
-            .domain_request(
-                // Every level's handler serves the same ops; L1 carries them.
-                crate::links::capability(LinkLevel::L1)?,
-                tickets::POLL.into(),
-                tickets::TicketPoll { space },
-            )
-            .await?;
-        Ok(rtk_codec::from_slice(&frame.body)?)
+    /// Every redeemer in `space` that waits for this device.
+    async fn poll_tickets(&self, space: SpaceId) -> Result<Vec<TicketTask>> {
+        let mut all = Vec::new();
+        let mut after = None;
+        loop {
+            let frame = self
+                .domain_request(
+                    // Every level's handler serves the same ops; L1 carries them.
+                    crate::links::capability(LinkLevel::L1)?,
+                    tickets::POLL.into(),
+                    tickets::TicketPoll { space, after },
+                )
+                .await?;
+            let page: Vec<TicketTask> = rtk_codec::from_slice(&frame.body)?;
+            let Some(last) = page.last() else {
+                return Ok(all);
+            };
+            let last = last.redemption.statement.exchange().map_err(mapped)?;
+            // Pages move forward, whatever the broker sends.
+            if after.is_some_and(|after| last <= after) {
+                return Err(Outcome::Malformed.into());
+            }
+            after = Some(last);
+            all.extend(page);
+        }
     }
 
     pub(crate) async fn consume_ticket(

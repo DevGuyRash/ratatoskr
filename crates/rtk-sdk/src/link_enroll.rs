@@ -384,6 +384,20 @@ pub(crate) fn confirm(
     Ok(seen)
 }
 
+/// Refuse the redeemers whose ceremony lapsed without an answer.
+pub(crate) fn lapse_unanswered(ctx: &mut Ctx<'_>) -> Result<()> {
+    for (key, mut held) in ctx.tx.scan::<Waiting>(WAITING, &[])? {
+        if let Some(proposal) = held.proposal
+            && held.decision.is_none()
+            && !link_join::answerable(ctx, proposal)?
+        {
+            held.decision = Some(false);
+            ctx.tx.put(WAITING, &key, &held)?;
+        }
+    }
+    Ok(())
+}
+
 /// Decide on the redeemer in the exchange `request`, if it is an enrollment link's.
 pub(crate) fn decide(ctx: &mut Ctx<'_>, request: RequestId, approve: bool) -> Result<bool> {
     for (key, mut held) in ctx.tx.scan::<Waiting>(WAITING, &[])? {

@@ -78,7 +78,11 @@ struct Flow {
     link: Option<LinkId>,
     /// Whom this side introduced to the newcomer already.
     introduced: BTreeSet<PrincipalId>,
+    /// How often the space moved on under this side's Add.
+    retries: u8,
 }
+/// How often an Add is made again for that. Each time takes another commit in between.
+const MAX_RETRIES: u8 = 16;
 fn store(ctx: &Ctx<'_>, flow: &Flow) -> Result<()> {
     ctx.tx.put(FLOW, flow.progress.request.as_bytes(), flow)
 }
@@ -105,6 +109,27 @@ fn terminal(ctx: &Ctx<'_>, flow: &mut Flow, status: JoinStatus) -> Result<()> {
     store(ctx, flow)
 }
 
+/// The exchange ends without an admission. If it is a redemption of this device's own link whose
+/// ticket is not used up yet, that is freed first.
+fn give_up(ctx: &Ctx<'_>, flow: &mut Flow) -> Result<()> {
+    let unused = matches!(
+        &flow.phase,
+        Phase::Offer { .. }
+            | Phase::Consume { .. }
+            | Phase::Send {
+                next: AfterSend::Offer,
+                ..
+            }
+    );
+    let Some(link) = flow.link.filter(|_| unused) else {
+        return terminal(ctx, flow, JoinStatus::NotAdmitted);
+    };
+    flow.phase = Phase::Refuse {
+        redemption: crate::link_join::waiting(ctx, link, flow.progress.request)?.0,
+        next: AfterSend::Declined,
+    };
+    store(ctx, flow)
+}
 /// Start the exchange a redemption opens, on the redeemer's side.
 pub(crate) fn redeem(
     ctx: &Ctx<'_>,
@@ -174,6 +199,7 @@ fn start(
         phase,
         link: Some(link),
         introduced,
+        retries: 0,
     };
     store(ctx, &flow)?;
     Ok(flow.progress)
@@ -182,8 +208,11 @@ pub(crate) fn progress(ctx: &Ctx<'_>, request: RequestId) -> Result<Option<JoinP
     let Some(mut flow) = ctx.tx.get::<Flow>(FLOW, request.as_bytes())? else {
         return Ok(None);
     };
-    if flow.progress.status == JoinStatus::Pending && flow.progress.expires <= ctx.now {
-        terminal(ctx, &mut flow, JoinStatus::NotAdmitted)?;
+    if flow.progress.status == JoinStatus::Pending
+        && flow.progress.expires <= ctx.now
+        && !matches!(flow.phase, Phase::Refuse { .. })
+    {
+        give_up(ctx, &mut flow)?;
     }
     Ok(Some(flow.progress))
 }
@@ -269,6 +298,7 @@ impl Endpoint {
                 phase: Phase::Submit(bytes),
                 link: None,
                 introduced: BTreeSet::new(),
+                retries: 0,
             };
             store(ctx, &flow)?;
             Ok(flow.progress)
@@ -317,6 +347,7 @@ impl Endpoint {
                     },
                     link: None,
                     introduced,
+                    retries: 0,
                 },
             )
         })
@@ -405,10 +436,9 @@ impl Endpoint {
         Ok(())
     }
     async fn advance_join(&self, client: &BrokerClient, mut flow: Flow) -> Result<()> {
-        if flow.progress.expires <= self.now() {
-            return self
-                .run_changed(move |ctx| terminal(ctx, &mut flow, JoinStatus::NotAdmitted))
-                .await;
+        // Freeing a link's ticket is the one step left to do after the exchange lapsed.
+        if flow.progress.expires <= self.now() && !matches!(flow.phase, Phase::Refuse { .. }) {
+            return self.run_changed(move |ctx| give_up(ctx, &mut flow)).await;
         }
         let space = flow.progress.space;
         let request = flow.progress.request;
@@ -523,7 +553,7 @@ impl Endpoint {
                 return self
                     .run_changed(move |ctx| {
                         if bytes == DECLINED {
-                            return terminal(ctx, &mut flow, JoinStatus::NotAdmitted);
+                            return give_up(ctx, &mut flow);
                         }
                         let handoff: JoinHandoff = rtk_codec::from_slice(&bytes)?;
                         match (&flow.phase, handoff) {
@@ -588,7 +618,7 @@ impl Endpoint {
                                 return terminal(ctx, &mut flow, JoinStatus::Admitted);
                             }
                             (_, JoinHandoff::Declined) => {
-                                return terminal(ctx, &mut flow, JoinStatus::NotAdmitted);
+                                return give_up(ctx, &mut flow);
                             }
                             _ => return Err(Outcome::Malformed.into()),
                         }
@@ -599,10 +629,21 @@ impl Endpoint {
             Phase::Commit { requester, pending } => {
                 let requester = *requester;
                 let pending = *pending;
-                if let crate::OutboxStatus::Failed(outcome) =
-                    self.outbox_status(pending.commit).await?
-                {
-                    return Err(outcome.into());
+                match self.outbox_status(pending.commit).await? {
+                    // The space moved on while the Add was under way: another commit came first,
+                    // or a right changed. The offer still stands, and the broker still holds it.
+                    // Answer it again with a fresh view of the space, which refuses it if the
+                    // right is gone. A link's ticket is used up by now, so giving up at once
+                    // would waste it.
+                    crate::OutboxStatus::Failed(Outcome::EpochStale)
+                        if flow.retries < MAX_RETRIES =>
+                    {
+                        flow.retries += 1;
+                        flow.phase = Phase::Offer { requester };
+                        return self.run_changed(move |ctx| store(ctx, &flow)).await;
+                    }
+                    crate::OutboxStatus::Failed(outcome) => return Err(outcome.into()),
+                    _ => {}
                 }
                 let mut welcome = self.welcome(pending).await?;
                 if !flow.introduced.is_empty() {

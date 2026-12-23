@@ -119,7 +119,7 @@ where
                 let poll = verified::<TicketPoll>(request)?;
                 let store = open(poll.space).await?;
                 let waiting = store
-                    .waiting_tickets(caller.device)
+                    .waiting_tickets(caller.device, poll.after)
                     .await
                     .map_err(refused)?;
                 Ok(rtk_codec::to_vec(&waiting)?)

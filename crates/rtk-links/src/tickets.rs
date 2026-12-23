@@ -33,7 +33,7 @@ use zeroize::{Zeroize, Zeroizing};
 /// authenticated.
 pub const REDEEM: &str = "link.ticket-redeem";
 /// The creating device asks which reservations wait for it: `Signed<TicketPoll>`; the reply is a
-/// `Vec<TicketTask>`.
+/// `Vec<TicketTask>`, in the order of their exchanges, and empty after the last.
 pub const POLL: &str = "link.ticket-poll";
 /// The creating device consumes a reserved ticket: `Signed<TicketConsume>`; the reply is empty.
 pub const CONSUME: &str = "link.ticket-consume";
@@ -126,6 +126,9 @@ macro_rules! statement {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TicketPoll {
     pub space: SpaceId,
+    /// The exchange the last page ended with. Reservations wait as long as their creator's human
+    /// takes, so the first ones must not hide the rest.
+    pub after: Option<RequestId>,
 }
 statement!(TicketPoll, "ratatoskr.link.ticket-poll/1");
 /// One reservation waiting for its creator's decision.
@@ -374,8 +377,13 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         Ok(holder.answer())
     }
 
-    /// The reservations of links `device` created that wait for its decision.
-    pub async fn waiting_tickets(&self, device: DeviceId) -> Result<Vec<TicketTask>> {
+    /// The reservations of links `device` created that wait for its decision, a page of them after
+    /// the exchange `after`.
+    pub async fn waiting_tickets(
+        &self,
+        device: DeviceId,
+        after: Option<RequestId>,
+    ) -> Result<Vec<TicketTask>> {
         let mut tx = self.current().await?;
         let now = self.clock.now();
         let waiting: Waiting = read(&mut tx, waiting_key(self.space))
@@ -383,7 +391,10 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             .unwrap_or_default();
         let mut kept = waiting.clone();
         let mut tasks = Vec::new();
-        for (exchange, _) in waiting.iter().filter(|(_, creator)| **creator == device) {
+        let mine = waiting.iter().filter(|(exchange, creator)| {
+            **creator == device && after.is_none_or(|after| **exchange > after)
+        });
+        for (exchange, _) in mine {
             let holder: Option<Holder> = read(&mut tx, holder_key(*exchange)).await?;
             let Some(holder) = holder.filter(|holder| !holder.consumed) else {
                 kept.remove(exchange);

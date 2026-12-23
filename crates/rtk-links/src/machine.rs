@@ -155,7 +155,23 @@ impl Declaration {
             body: rtk_codec::to_vec(self)?,
         })
     }
+    /// Who gets what by the link (§13.5, §13.8).
     pub fn audience(&self) -> &'static str {
+        match (self.verb, self.approve_on_redeem) {
+            (LinkVerb::JoinGuest, true) => {
+                return "whoever redeems it joins as a guest once its creator compared a code; a guest reads every thread from then on and sends text in the named ones";
+            }
+            (LinkVerb::JoinGuest, false) => {
+                return "whoever obtains the URL joins as a guest, and the host can if the URL crossed a channel it reads: the space is open-sealed while the link is live; a guest reads every thread from then on and sends text in the named ones";
+            }
+            (LinkVerb::Enroll, true) => {
+                return "whoever redeems it becomes a principal of the org once its creator compared a code, and a member of no space";
+            }
+            (LinkVerb::Enroll, false) => {
+                return "whoever obtains the URL becomes a principal of the org, and a member of no space";
+            }
+            (LinkVerb::View | LinkVerb::Post, _) => {}
+        }
         match self.level {
             LinkLevel::L0 => "instructions only; no content or authority",
             LinkLevel::L1 | LinkLevel::L2 => "holders of link; age encrypted, not MLS protected",
