@@ -1124,7 +1124,7 @@ const ROLE: &str = "rtk-sdk.role/3";
 impl Team {
     /// A message of Bob's own making: `change` alters the draft, `alter` the body once every check
     /// of his client has passed.
-    async fn from_bob(
+    async fn bob_sends(
         &self,
         name: &str,
         body: Vec<u8>,
@@ -1219,7 +1219,7 @@ async fn a_control_only_some_members_can_judge_applies_nowhere() {
 
     let role = new_role(&t, "misquoted", &t.bob, &t.bob);
     let refused = t
-        .from_bob(
+        .bob_sends(
             ROLE,
             role,
             |_| {},
@@ -1232,7 +1232,7 @@ async fn a_control_only_some_members_can_judge_applies_nowhere() {
     let role = new_role(&t, "whispered", &t.bob, &t.bob);
     let alone = [t.alice.principal, t.bob.principal].into();
     let refused = t
-        .from_bob(
+        .bob_sends(
             ROLE,
             role,
             |draft| draft.audience = rtk_proto::Audience::Principals(alone),
@@ -1242,7 +1242,7 @@ async fn a_control_only_some_members_can_judge_applies_nowhere() {
     assert_eq!(refused, Err(Outcome::PolicyDenied));
     let role = new_role(&t, "fleeting", &t.bob, &t.bob);
     let refused = t
-        .from_bob(
+        .bob_sends(
             ROLE,
             role,
             |draft| {
@@ -1265,7 +1265,7 @@ async fn a_control_only_some_members_can_judge_applies_nowhere() {
     );
     // The same role from a client that plays by the rules counts everywhere.
     let role = new_role(&t, "plain", &t.bob, &t.bob);
-    t.from_bob(ROLE, role, |_| {}, |_| {}).await.unwrap();
+    t.bob_sends(ROLE, role, |_| {}, |_| {}).await.unwrap();
     t.agree(&everyone).await;
     let (_dave, d) = t.digests_agree(10_004, &everyone).await;
     t.close(vec![c, d]).await;
@@ -1286,7 +1286,7 @@ async fn a_document_of_another_device_applies_nowhere() {
         .unwrap();
     let role = new_role(&t, "by-the-tablet", &t.bob, &tablet);
     assert_eq!(
-        t.from_bob(ROLE, role, |_| {}, |_| {}).await,
+        t.bob_sends(ROLE, role, |_| {}, |_| {}).await,
         Err(Outcome::PolicyDenied)
     );
     let everyone = [&t.alice, &t.bob, &carol];
@@ -1336,7 +1336,7 @@ async fn flooding_revocations_blocks_neither_a_tightening_nor_an_admission() {
             ids,
         };
         let body = Signed::sign(revocation, &device_key(&t.bob)).unwrap();
-        t.from_bob(
+        t.bob_sends(
             "rtk-sdk.grant-revoke",
             rtk_codec::to_vec(&body).unwrap(),
             |_| {},
@@ -1639,7 +1639,7 @@ async fn a_member_kept_from_a_control_blames_nobody() {
         let from = t.info_cursor(&carol).await;
         let withheld = if role {
             let role = new_role(&t, "unheard", &t.bob, &t.bob);
-            t.from_bob(ROLE, role, |_| {}, |_| {}).await.unwrap()
+            t.bob_sends(ROLE, role, |_| {}, |_| {}).await.unwrap()
         } else {
             t.bob
                 .endpoint
@@ -1830,7 +1830,7 @@ async fn a_readmitted_device_keeps_its_standing_and_not_a_stolen_issuing_key() {
     taken.device = t.bob.device;
     let taken = Signed::sign(taken, &device_key(&t.bob)).unwrap();
     let taken = rtk_codec::to_vec(&taken).unwrap();
-    t.from_bob("rtk-sdk.capability-issuer/1", taken, |_| {}, |_| {})
+    t.bob_sends("rtk-sdk.capability-issuer/1", taken, |_| {}, |_| {})
         .await
         .unwrap();
     t.caught_up(&[&t.alice]).await;
