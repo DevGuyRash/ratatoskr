@@ -69,6 +69,28 @@
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "thread": null
   },
+  "authority.set": {
+    "authority": {
+      "withheld_rights": [
+        "send"
+      ],
+      "withheld_operations": [
+        "call:start"
+      ],
+      "minimum_enforcement": [
+        {
+          "right": "read",
+          "enforcement": "X1"
+        }
+      ],
+      "host_exports": false,
+      "exports": [],
+      "contained_secret_uses": []
+    },
+    "if_generation": 2,
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
   "availability.declare": {
     "dormant_capable": true,
     "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",

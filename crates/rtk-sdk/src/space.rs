@@ -2753,6 +2753,12 @@ fn verify_invitation_signature(
     // The invitee takes no state from an invitation; it only asks whether the documents in it
     // that it can authenticate let the inviter invite. What the space is comes with the Welcome.
     let authentic = crate::governance::authentic(ctx, statement.policy.clone())?;
+    let returning = match find(ctx.tx, statement.space)? {
+        Some(record) if record.state == SpaceState::Rejoining => {
+            knew_member(ctx, &record, statement.inviter)?
+        }
+        _ => false,
+    };
     let right = match authentic.invitation_right(
         statement.inviter,
         statement.join_intent.is_some(),
@@ -2761,8 +2767,7 @@ fn verify_invitation_signature(
         Err(_)
             if statement.invitee == ctx.principal()?
                 && authentic.holds_at(statement.invitee, "invite", ctx.now)
-                && find(ctx.tx, statement.space)?
-                    .is_some_and(|record| record.state == SpaceState::Rejoining) =>
+                && returning =>
         {
             AdmissionRight::StandIn
         }
@@ -2815,6 +2820,18 @@ fn admission_world(
     Ok((action, world))
 }
 
+/// Whether this restored device knew `principal` as a member of `record`'s space, or it is this
+/// device's own (§4.6 step 4). Everything else it learns of the space now, it learns from the
+/// broker, or from somebody the broker chose. So it returns only through a member of its own
+/// record: anybody else could lead it into a false copy of the space, and read what it sends.
+pub(crate) fn knew_member(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    principal: PrincipalId,
+) -> Result<bool> {
+    Ok(principal == ctx.principal()? || record.policy.rights.contains_key(&principal))
+}
+
 /// Whether this principal's controller withdrew, since the join, what let this device into
 /// `record`'s space: a live deny that covers it with `readmitter` as the inviter. Otherwise
 /// the consent given at the join continues, and readmitting the same device to the same space
@@ -2845,6 +2862,7 @@ fn admission_consent(
     if let Some(record) = find(ctx.tx, invitation.space)?
         && record.state == SpaceState::Rejoining
         && record.group.membership == invitation.group.membership
+        && knew_member(ctx, &record, invitation.inviter)?
         && !consent_withdrawn(ctx, &record, invitation.inviter)?
     {
         return Ok((rtk_proto::ConsentDecision::Allow, false));
@@ -3323,7 +3341,7 @@ pub(crate) fn check_admission(
         AdmissionRight::Admit => Some(&policy.admit_holders),
         // The roster and the policy at this commit decide it, in `validate_add_commit`.
         AdmissionRight::StandIn => None,
-        AdmissionRight::AutoAdmit => Some(("admit", &policy.admit_holders)),
+        AdmissionRight::AutoAdmit => Some(&policy.admit_holders),
     };
     if holders.is_some_and(|holders| !holders.contains(&committer.principal)) {
         return Err(Outcome::PolicyDenied.into());
@@ -3451,11 +3469,12 @@ fn admission_policy(
     }
 }
 
-/// The right an admission is made under. Whoever stands in for a missing holder uses none.
+/// The right an admission is made under. The space's admission agent uses `admit` (§13.2), and
+/// whoever stands in for a missing holder uses none.
 fn right_name(right: AdmissionRight) -> Option<&'static str> {
     match right {
-        AdmissionRight::Admit => Some("admit"),
-        AdmissionRight::Invite | AdmissionRight::AutoAdmit => Some("invite"),
+        AdmissionRight::Admit | AdmissionRight::AutoAdmit => Some("admit"),
+        AdmissionRight::Invite => Some("invite"),
         AdmissionRight::StandIn => None,
     }
 }
@@ -3844,11 +3863,22 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
     // A retry can leave more than one signed consent for this space. Select only the
     // KeyPackage named by this Welcome, then authenticate it before consuming any key.
     let (decision, _) = admission_consent(ctx, &statement)?;
+    // A space this restored device is to return to takes a stranger to it only on its controller's
+    // word. One that removed it invites it like anybody else.
+    let stranger = match &previous {
+        Some(record) if record.state == SpaceState::Rejoining => {
+            !knew_member(ctx, record, statement.inviter)?
+        }
+        _ => false,
+    };
+    // The consent had to stand when the commit was sequenced. A device that was away since reads
+    // the Welcome later, and is a member all the same.
     let authorized = |pending: &PendingJoin| {
         pending.consent.statement.space == statement.space
             && pending.consent.statement.inviter_principal == statement.inviter
-            && pending.consent.statement.expiry > ctx.now
-            && (decision == rtk_proto::ConsentDecision::Allow || pending.accepted_in_ceremony)
+            && pending.consent.statement.expiry > commit.delivered_at
+            && (pending.accepted_in_ceremony
+                || (decision == rtk_proto::ConsentDecision::Allow && !stranger))
     };
     // On Ask the ceremony must cover this exact signed invitation before even
     // the public routing hint is read. Recheck the selected package below.
@@ -3876,6 +3906,10 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
     let expected = statement.group.clone();
     let space = statement.space;
     let joined = with_mls(ctx, |p, v| {
+        let v = &rtk_mls::Validation {
+            now: commit.delivered_at,
+            ..*v
+        };
         let kp = KeyPackage::decode(&pending.key_package, p, v)?;
         let consent = rtk_mls::VerifiedJoinConsent::verify(
             pending.consent.clone(),

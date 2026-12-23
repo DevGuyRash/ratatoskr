@@ -707,7 +707,7 @@ pub(crate) fn apply_sequenced(
                     checkpoint: checkpoint.clone(),
                     kt_checkpoint: crate::verification::note(ctx.tx)?,
                 },
-                at,
+                Some(at),
             )?;
         }
         Payload::Control(ControlPayload::Attempt(attempt)) if !history_only => {
