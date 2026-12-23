@@ -264,7 +264,7 @@ async fn credential(
     metadata["policy"]["require_charged"] = false.into();
     metadata["policy"]["q_l"] = 16.into();
     metadata["policy"]["expiry"] = serde_json::json!(
-        rtk_env::Clock::now(&rtk_env::SystemClock).saturating_add(DurationMs::from_mins(20))
+        rtk_env::Clock::now(&rtk_env::SystemClock).saturating_add(DurationMs::from_days(90))
     );
     let metadata: SecretMetadataInput = serde_json::from_value(metadata).unwrap();
     let Reply::Completed {
@@ -825,7 +825,6 @@ pub async fn mirror() {
                 workspace: "team".into(),
                 target: "C-mirror".into(),
                 credential: None,
-                controllers_off_host: false,
                 private_repository: false,
             },
         },

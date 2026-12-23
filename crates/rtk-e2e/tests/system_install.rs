@@ -32,7 +32,6 @@ fn main() {
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["guest"] => system_install::guest(),
         ["attack", ref targets @ ..] => system_install::attack(targets),
-        ["enroll", state, second] => system_install::enroll(state.as_ref(), second.as_ref()),
         ["upload", request] => system_install::upload(request.as_ref()),
         ["impostor", socket] => system_install::impostor(socket.as_ref()),
         ["journey", journey] => system_install::journey(journey),
@@ -66,6 +65,12 @@ fn host() {
         std::fs::copy(built, bin.join(name)).unwrap();
     }
     std::fs::copy(std::env::current_exe().unwrap(), bin.join("program")).unwrap();
+    // The veiled cell's init ships beside `rtkd` (§7.11).
+    std::fs::copy(
+        rtk_testkit::bin_path_with_features("rtk-custodian", "rtk-cell-init", &["cell-hypervisor"]),
+        bin.join("rtk-cell-init"),
+    )
+    .unwrap();
     let console = guest::boot(share.path(), Duration::from_secs(40 * 60));
     let log = std::fs::read_to_string(share.path().join("log")).unwrap_or_default();
     print!("{log}");
@@ -86,35 +91,45 @@ fn host() {
 /// Whoever ships the build turns this proof into the records an installer verifies, and cannot
 /// with a proof of other bytes.
 fn signs_records(share: &std::path::Path, proof: &std::path::Path) {
-    use rtk_sdk::installation::{BuildConformance, DistributionArtifact};
-    let keys = share.join("release-keys");
+    let desk = share.join("release-desk");
     let output = share.join("records");
     let rtkd = share.join("bin/rtkd");
-    let tool = |command: &str, paths: &[&std::path::Path]| {
-        let mut arguments = vec![command];
-        arguments.extend(paths.iter().map(|path| path.to_str().unwrap()));
-        release_records::run(&arguments)
+    let tool = |command: &str, arguments: &[&std::path::Path]| {
+        let mut all = vec![command];
+        all.extend(arguments.iter().map(|argument| argument.to_str().unwrap()));
+        release_records::run(&all)
     };
-    let key: [u8; 32] = data_encoding::HEXLOWER
-        .decode(tool("key", &[&keys]).unwrap().as_bytes())
-        .unwrap()
-        .try_into()
+    let init = share.join("bin/rtk-cell-init");
+    tool("trust", &[&desk, &output]).unwrap();
+    tool("sign", &[&desk, "1".as_ref(), &rtkd, proof, &output, &init]).unwrap();
+    let read = |name: &str| std::fs::read(output.join(name)).unwrap();
+    let trust: rtk_kt::ReleaseTrust = rtk_codec::from_slice(&read("release-trust.rce")).unwrap();
+    let conformance: rtk_sdk::installation::ConformanceRecord =
+        rtk_codec::from_slice(&read("conformance.rce")).unwrap();
+    let bytes = std::fs::read(&rtkd).unwrap();
+    conformance
+        .check(
+            rtkd_core::service::CONSTRUCTION,
+            rtk_crypto::sha256(&bytes),
+            &trust.signers,
+        )
         .unwrap();
-    let key = rtk_crypto::VerifyingKey::from_bytes(&key).unwrap();
-    tool("sign", &[&keys, &rtkd, proof, &output]).unwrap();
-    let build = rtk_crypto::sha256(&std::fs::read(&rtkd).unwrap());
-    let conformance: rtk_proto::Signed<BuildConformance> =
-        rtk_codec::from_slice(&std::fs::read(output.join("conformance.rce")).unwrap()).unwrap();
-    BuildConformance::check(
-        &conformance,
-        rtkd_core::service::CONSTRUCTION,
-        build,
-        &[key],
-    )
-    .unwrap();
-    let distribution: rtk_proto::Signed<DistributionArtifact> =
-        rtk_codec::from_slice(&std::fs::read(output.join("distribution.rce")).unwrap()).unwrap();
-    assert_eq!(distribution.statement.sha256, build);
+    let release: rtkd_core::release::ReleaseRecord =
+        rtk_codec::from_slice(&read("release.rce")).unwrap();
+    rtk_kt::ReleaseChannel::open(share.join("release.db"), trust)
+        .unwrap()
+        .accept(
+            &release.update,
+            &bytes,
+            rtk_env::Clock::now(&rtk_env::SystemClock),
+        )
+        .unwrap();
     // A record of another build is refused.
-    assert!(tool("sign", &[&keys, &share.join("bin/rtk"), proof, &output]).is_err());
+    assert!(
+        tool(
+            "sign",
+            &[&desk, "2".as_ref(), &share.join("bin/rtk"), proof, &output]
+        )
+        .is_err()
+    );
 }

@@ -161,6 +161,8 @@ pub struct Daemon {
     pub child: tokio::process::Child,
     pub socket: PathBuf,
     pub token: rtk_ipc::BearerToken,
+    /// What the daemon wrote to its standard error, for the failure that needs it.
+    errors: std::fs::File,
 }
 impl Daemon {
     pub async fn start(state: &Path) -> Self {
@@ -172,10 +174,12 @@ impl Daemon {
         client.set_token(clone_token(&daemon.token));
         tokio::time::timeout(Duration::from_secs(120), async {
             loop {
-                assert!(
-                    daemon.child.try_wait().unwrap().is_none(),
-                    "configured daemon exited at startup"
-                );
+                if let Some(status) = daemon.child.try_wait().unwrap() {
+                    panic!(
+                        "configured daemon exited at startup: {status}: {}",
+                        daemon.errors()
+                    );
+                }
                 if client
                     .call::<rtk_api::ops::DaemonStatus>(
                         &rtk_api::dto::Empty {},
@@ -190,21 +194,33 @@ impl Daemon {
             }
         })
         .await
-        .unwrap();
+        .unwrap_or_else(|_| {
+            panic!(
+                "configured daemon is not ready after two minutes: {}",
+                daemon.errors()
+            )
+        });
         daemon
+    }
+    fn errors(&self) -> String {
+        use std::os::unix::fs::FileExt;
+        let mut bytes = vec![0; 64 * 1024];
+        let read = self.errors.read_at(&mut bytes, 0).unwrap_or(0);
+        String::from_utf8_lossy(&bytes[..read]).into_owned()
     }
     /// Start without waiting for readiness, for configurations the daemon must refuse.
     pub async fn spawn(state: &Path, binary: &Path) -> Self {
         use tokio::io::AsyncWriteExt;
         let seed = zeroize::Zeroizing::new([33; 32]);
         let (_, token) = rtkd_core::api::bootstrap_token(seed.clone()).unwrap();
+        let errors = tempfile::tempfile().unwrap();
         let mut child = tokio::process::Command::new(binary)
             .args(["run", "--state-dir"])
             .arg(state)
             .arg("--token-stdin")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::inherit())
+            .stderr(errors.try_clone().unwrap())
             .kill_on_drop(true)
             .spawn()
             .unwrap();
@@ -212,6 +228,7 @@ impl Daemon {
         Self {
             socket: state.join("api/rtkd.sock"),
             token: token.authorization_header(),
+            errors,
             child,
         }
     }
@@ -253,7 +270,11 @@ impl Daemon {
             .await
             .unwrap()
             .unwrap();
-        assert!(status.success(), "daemon shutdown failed: {status}");
+        assert!(
+            status.success(),
+            "daemon shutdown failed: {status}: {}",
+            self.errors()
+        );
     }
 }
 impl Drop for Daemon {

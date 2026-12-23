@@ -1034,6 +1034,7 @@ async fn reveal_on_the_confirming_device(backend: common::Backend) {
     drop(device);
     // §12.9: from now on any use of the controller needs two keys of the set.
     fixture.require_two_controllers().await;
+    fixture.confirming_device_holds_both_controllers(false);
     // An activation granted by one controller key is refused...
     let other = Canary::generate(&mut rand_core::OsRng);
     let (_, pending) = fixture.import(&other).await;
@@ -1086,7 +1087,7 @@ async fn reveal_on_the_confirming_device(backend: common::Backend) {
         )
     );
     // The confirming device holding both keys of the set meets the threshold.
-    fixture.confirming_device_holds_both_controllers();
+    fixture.confirming_device_holds_both_controllers(true);
     let mut device = tokio::task::block_in_place(|| secret::RevealDevice::start(&fixture));
     let reveal_key = tokio::task::block_in_place(|| device.reveal_key());
     let request = SecretRevealRequest {
@@ -2696,7 +2697,6 @@ async fn every_allowed_operation_of_a_mounted_adapter_is_reachable_postgres() {
 async fn relay_cannot_authenticate_the_recipient(backend: common::Backend) {
     let canary = Canary::generate(&mut rand_core::OsRng);
     let mut fixture = secret::Fixture::new(backend, &canary).await;
-    fixture.record_postures().await;
     let space = completed(
         fixture
             .daemon
@@ -3086,7 +3086,6 @@ async fn a_carrier_forwards_a_sealed_secret_unchanged_sqlite() {
     let canary = Canary::generate(&mut rand_core::OsRng);
     let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
     sign_cell_init(&mut fixture).await;
-    fixture.record_postures().await;
     let space = completed(
         fixture
             .daemon

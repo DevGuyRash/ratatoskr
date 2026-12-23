@@ -3613,8 +3613,25 @@ async fn headless_cli_joins_the_provisioned_org_after_separate_approval() {
         outcome: Outcome::Overloaded, retry_after: Some(delay), ..
     } if delay > DurationMs::from_millis(100) && delay <= DurationMs::from_mins(10)));
     quota.stop().await;
-    let controllers = org.controllers();
-    let mut plan = org.agent_plan(5, controllers);
+    // The org manages this agent's controllers: its approval service holds one of them.
+    let managed = org.command(rtk_authority::ProvisionApprovalKey {
+        principal,
+        accountable_operator: human.principal,
+        operator_separation: rtk_types::ControllerSeparation::Cc1,
+        keys_on_agent_host: false,
+    });
+    daemon
+        .call(AuthorityRequest::ProvisionApprovalKey(managed))
+        .await
+        .unwrap();
+    let (AuthorityResponse::Controllers(controllers), None) = daemon
+        .call(AuthorityRequest::OrgManagedControllers(principal))
+        .await
+        .unwrap()
+    else {
+        panic!("the provisioned controller set")
+    };
+    let mut plan = org.agent_plan(5, *controllers);
     plan.principal = principal;
     let plan_file = trusted.path().join("approval.json");
     std::fs::write(
@@ -3742,6 +3759,35 @@ async fn headless_cli_joins_the_provisioned_org_after_separate_approval() {
     assert_eq!(connected["result"]["principal"], pending["principal"]);
     assert_eq!(connected["result"]["device"], start["device"]);
     assert_eq!(connected["result"]["embedded_broker"], false);
+    // The agent's machine holds none of its controllers. The org's authority, which set them up,
+    // declares it, so the agent creates a space for several parties (PRD §12.1, §25 F1), and it
+    // says on whose word each key's class rests.
+    let custody = run(&[
+        "controller",
+        "get",
+        "--args",
+        &serde_json::json!({ "principal": pending["principal"] }).to_string(),
+    ]);
+    let bases = custody["result"]["custody"].as_array().unwrap();
+    assert_eq!(bases.len(), 3, "{custody}");
+    let created = run(&[
+        "space",
+        "create",
+        "--args",
+        &serde_json::json!({
+            "name": "org team",
+            "template": "template.team",
+            "confidentiality": "sealed",
+            "discoverability": "private",
+            "required_capabilities": [],
+            "retention": null,
+            "policy": null,
+            "witnesses": null,
+            "kt_max_staleness": null,
+        })
+        .to_string(),
+    ]);
+    assert_eq!(created["status"], "completed", "{created}");
     let live = rtkd_core::endpoint::EndpointRuntime::open(state.path())
         .await
         .unwrap();
