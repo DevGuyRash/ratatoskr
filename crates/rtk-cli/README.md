@@ -100,7 +100,7 @@ A space can name one member that holds `admit` as its admission agent. Its daemo
 rtk space auto-admit --args "{\"space\":\"$space\",\"if_generation\":$generation,\"rule\":{\"agent\":\"$agent\",\"orgs\":[]}}"
 ```
 
-`rtk join list` keeps showing what you approved, with `approved` set, until somebody came in by it. Until then `rtk join approve` with `"approve":false` takes the approval back. What the space demands when the requester comes back decides: an approval lapses with the rule it rested on, and when the space becomes host-confidential.
+`rtk join list` keeps showing what you approved, with `approved` set, until somebody came in by it. Until the requester's answer is being carried out, `rtk join approve` with `"approve":false` takes the approval back, on the device that gave it; after that, or on another device, it says that it is too late. What holds when the requester comes back decides, not what held when you approved: an approval ends with the rule it rested on, when the space becomes invite-only or host-confidential, and when the requester was a member since and left or was removed.
 
 ## Reputation
 

@@ -638,6 +638,7 @@ impl Endpoint {
                     }),
                 ),
             )?;
+            crate::outbox::note_change(ctx, space, carrier)?;
             let outbox = if group != record.group {
                 crate::outbox::prepare_membership(ctx, space, Some(carrier))?;
                 record = space::load(ctx.tx, space)?;
