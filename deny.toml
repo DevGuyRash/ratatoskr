@@ -57,6 +57,21 @@ wildcards = "deny"
 # Workspace members depend on each other by path; they are private (`publish = false`), so a path
 # dependency without a version is not a wildcard.
 allow-wildcard-paths = true
+# docs/DEPENDENCIES.md, "Advisory review": the findings about RUSTSEC-2026-0387 and
+# RUSTSEC-2026-0620 cover exactly these dependants and these versions. A new dependant, or another
+# affected version, needs the review again.
+deny = [
+    { crate = "crypto-bigint:0.5", wrappers = ["cx448", "elliptic-curve"], reason = "RUSTSEC-2026-0387: only the reviewed dependants" },
+    { crate = "elliptic-curve:0.13", wrappers = ["cx448", "ecdsa", "k256", "opaque-ke", "p256", "p384", "p521", "pgp", "primeorder", "voprf"], reason = "RUSTSEC-2026-0387: only the reviewed dependants" },
+    { crate = "p256:0.13", wrappers = ["hpke-rs-rust-crypto", "openmls_rust_crypto", "passkey-auth", "pgp"], reason = "RUSTSEC-2026-0387: only the reviewed dependants" },
+    { crate = "p384:0.13", wrappers = ["hpke-rs-rust-crypto", "openmls_rust_crypto", "pgp"], reason = "RUSTSEC-2026-0387: only the reviewed dependants" },
+    { crate = "p521:0.13", wrappers = ["pgp"], reason = "RUSTSEC-2026-0387: only the reviewed dependants" },
+    { crate = "k256:0.13", wrappers = ["hpke-rs-rust-crypto", "pgp"], reason = "RUSTSEC-2026-0387: only the reviewed dependants" },
+    { crate = "cx448:0.1", wrappers = ["pgp"], reason = "RUSTSEC-2026-0387: only the reviewed dependants" },
+    { crate = "pgp:0.21", wrappers = ["rtk-authority", "rtk-bridges", "rtk-crypto", "rtk-custodian", "rtk-e2e"], reason = "RUSTSEC-2026-0387: only the reviewed dependants (rtk-e2e uses it in tests alone)" },
+    { crate = "crypto-bigint:>=0.6, <0.7.6", reason = "affected by RUSTSEC-2026-0387" },
+    { crate = "curve25519-dalek:>=4.2.0, <5.1.0", reason = "affected by RUSTSEC-2026-0620 on stable compilers too" },
+]
 skip = [
     # The reviewed broker Raft implementation and the adopted OpenPGP stack require
     # incompatible derive-helper majors; skip only the exact older pair.
