@@ -1282,6 +1282,9 @@ pub(crate) fn for_release(
     ctx: &mut Ctx<'_>,
     mut entry: OutboxEntry,
 ) -> Result<Option<SendMessage>> {
+    if crate::contradiction::lost(ctx.tx, entry.space)? {
+        return Ok(None);
+    }
     let mut refusal = burn_refusal(ctx.tx, &entry)?;
     if refusal.is_none() && held_by_pre_send(ctx, &entry)? {
         match entry_gate(ctx, &entry)? {
@@ -1462,7 +1465,9 @@ pub(crate) fn sendable(
         // A device-key rotation goes first; a space whose leaf already took the new key waits
         // until the endpoint signs with it (§4.5).
         crate::device_rotation::step(ctx, space.space)?;
-        if crate::device_rotation::holds(ctx.tx, space.space)? {
+        if crate::device_rotation::holds(ctx.tx, space.space)?
+            || crate::contradiction::lost(ctx.tx, space.space)?
+        {
             continue;
         }
         working.space(space.space);

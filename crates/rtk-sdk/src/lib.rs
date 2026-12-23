@@ -296,8 +296,8 @@ pub use reinitialize::{
 pub use rejoin::{RejoinRequest, RejoinState, StartupState};
 pub use reporting::{
     EncryptedReport, MAX_REASON, MAX_REPORTED, REPORT_OPERATION, ReceivedReport, ReportBundle,
-    ReportPlan, ReportRecipient, ReportSystem, ReportedMessage, Reporting, ReportingPolicy,
-    VerifiedMessage,
+    ReportDraft, ReportPlan, ReportRecipient, ReportSystem, ReportedMessage, Reporting,
+    ReportingPolicy, VerifiedMessage,
 };
 pub use reputation::{
     REPUTATION_RESPONSE_CONTROL, ReputationResponse, ReputationSignal, ReputationView, SignalId,

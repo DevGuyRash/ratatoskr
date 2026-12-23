@@ -1051,6 +1051,7 @@ pub(crate) fn automation_paused(
         .kt_at
         .is_none_or(|at| at > now || now.saturating_since(at) > record.policy.kt_max_staleness);
     Ok(record.state == SpaceState::Contradicted
+        || crate::contradiction::lost(tx, record.space)?
         || record.membership_generation > record.acknowledged_generation
         || kt_stale)
 }

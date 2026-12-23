@@ -74,16 +74,16 @@ A space has at most one moderator who receives reports (PRD §9.4), and `rtk spa
 3. `rtk report` sends the moderator the `messages`, a `reason`, and messages given as `context`. The report is an entry in the space's disclosure ledger, which members can read.
 4. The moderator runs `rtk report list` and `rtk report read`. Each message is verified on its own and is marked as reported or context; one that cannot be verified shows no content.
 
-A message can no longer be reported once the reporter's copy has burned. `rtk report preserve` keeps a sealed copy that only the declared moderator can open. `rtk burn` asks for that decision where it matters: it burns nothing until `preserve_for_report` is true or false.
+A message can no longer be reported once the reporter's copy has burned. `rtk report preserve` keeps a sealed copy that only the declared moderator can open. `rtk burn` asks for that decision where it matters: it burns nothing until `preserve_for_report` is true or false. A kept copy is good for the moderator declared when it was made; after a change, preserve the message again while you still hold it. Only the reporter and the moderator can burn a report.
 
 ## When a space stops
 
 `rtk space recovery` shows what stops work in a space and whose signatures say so (PRD §4.6, §7.7, §19). `rtk space recover` takes one step at a time:
 
-- **A member's own signatures conflict.** The others go on in a new space without it. One of them runs the step `propose`, confirms the proposal and hands each other member their text. Each runs `answer` with it, confirms, runs `answer` again and hands the answer back. The proposer runs `complete` with all answers and hands out the welcome texts, and each member runs `join`. Nothing can be sent in the stopped space, so carry the texts over another channel. They hold no key and no message content. An answer is good for an hour; `answer` makes a new one. Only messages from before the fork can carry over (`carry`).
+- **A member's own signatures conflict.** The others go on in a new space without it. One of them runs the step `propose`, confirms the proposal and hands each other member their text. Each runs `answer` with it, confirms, runs `answer` again and hands the answer back. The proposer runs `complete` with all answers and hands out the welcome texts, and each member runs `join`. Nothing can be sent in the stopped space, so carry the texts over another channel. They hold no key and no message content. An answer is good for an hour; `answer` makes a new one. Only messages from before the fork can carry over (`carry`). Whoever proposes owns the new space, and its settings start from the template: the decision names the owner and anybody who is left out.
 - **The broker's own signatures conflict.** The space needs a new sequencer first, and `propose` answers `fenced`.
 - **The evidence names nobody.** No member can be excluded for it. Start a new space with the members you agree with.
-- **The broker lost part of its record.** This device sends nothing through it and starts no work with outside effects. That ends when the broker has its record again, or when a person confirms the step `acknowledge-regression`.
+- **The broker lost part of its record.** This device sends nothing through it and starts no work with outside effects. That ends when the broker has its record again, or when a person confirms the step `acknowledge-regression`, for the space or, without `space`, for the broker's record of this device. The space the loss is in stays held even then, because the broker would give a new message a position this device already holds. Go on with its members in a new space.
 - **A request is `outcome-unknown: evidence-gap`.** It is never run again. `acknowledge-evidence-gap` records that a person knows, as `acknowledge-contradiction` does for a stopped space.
 
 ## Offline bundles

@@ -9037,6 +9037,7 @@
           {
             "acknowledged_at": null,
             "broker": 4,
+            "guidance": "Nothing goes out through the broker.",
             "held": 7,
             "scope": "space"
           }

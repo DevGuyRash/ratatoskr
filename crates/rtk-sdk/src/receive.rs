@@ -1795,6 +1795,7 @@ fn foreign_delivery(
     // must agree. Each delivery is processed once: decrypting consumes its ratchet key.
     let labeled_commit = header.statement.op_class == OpClass::Membership;
     let mut is_commit = None;
+    let mut oversteps = false;
     let tx = ctx.tx;
     let now = ctx.now;
     let inner = ctx.inner;
@@ -1822,6 +1823,7 @@ fn foreign_delivery(
                     }
                     let summary = staged.summary().clone();
                     let at = annotation.statement.delivered_at;
+                    oversteps = space::oversteps(tx, record, at, &summary)?;
                     let consents = space::process_commit(
                         tx,
                         (now, at),
@@ -1886,18 +1888,18 @@ fn foreign_delivery(
             // A rejected commit contradicts the space (§7.7); a commit from an epoch this
             // device has already left does not.
             if commit && record.state == SpaceState::Active && outcome != Outcome::EpochStale {
-                // One that missed a control may be judging without what the commit rests on.
-                if crate::newcomer::misses_any(ctx.tx, space_id)? {
-                    space::contradict_with(ctx, space_id, "missing-control")?;
-                } else {
-                    crate::contradiction::reject_commit(
-                        ctx,
-                        space_id,
-                        (&annotation, &header),
-                        is_commit == Some(true),
-                        &error,
-                    )?;
-                }
+                crate::contradiction::reject_commit(
+                    ctx,
+                    space_id,
+                    (&annotation, &header),
+                    if matches!(error, SdkError::Mls(rtk_mls::Error::MembershipLock)) {
+                        crate::contradiction::Breaks::Lock
+                    } else if oversteps {
+                        crate::contradiction::Breaks::Authority
+                    } else {
+                        crate::contradiction::Breaks::Nothing
+                    },
+                )?;
             }
             if !commit {
                 unread(ctx, &header)?;

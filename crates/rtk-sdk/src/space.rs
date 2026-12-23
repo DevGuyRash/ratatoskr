@@ -2173,6 +2173,57 @@ fn create_space(
     materialize(ctx, planned)
 }
 
+/// The policy a new space starts with, from its template and who creates it alone.
+fn initial_policy(
+    template: TemplateDocument,
+    kind: SpaceKind,
+    creator: PrincipalId,
+    capability_root: CapabilityRoot,
+    auditor: Option<PrincipalId>,
+) -> Result<(SpacePolicy, GroupPolicy)> {
+    let (group, principals) = kind.initial_group(creator, template.policy.history_none)?;
+    let retention_floor = DurationMs::from_days(u64::from(
+        template.policy.incident_retention_floor_days.unwrap_or(0),
+    ));
+    let mut policy = SpacePolicy {
+        labels: Default::default(),
+        name: template.template.id().to_owned(),
+        retention_options: None,
+        template: template.template,
+        label: label_for(&template.policy),
+        policy: template.policy,
+        kind,
+        generation: Generation(1),
+        retention_floor,
+        retention_ceiling: None,
+        default_burn: HeaderBurnClass::default(),
+        buckets: Vec::new(),
+        capability_root,
+        rights: BTreeMap::new(),
+        kt_max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
+        verified_within: crate::VerifiedWithin::default(),
+        witness_k: rtk_types::defaults::KT_WITNESS_K,
+        creator,
+        approval_threshold: 1,
+        auditor,
+        authority: BTreeMap::new(),
+        recovery: None,
+        roles: BTreeMap::new(),
+        grants: Vec::new(),
+        replacement: None,
+        revoked: BTreeMap::new(),
+        unsequenced: BTreeMap::new(),
+        departed: Default::default(),
+        issuers: BTreeMap::new(),
+        reporting: None,
+    };
+    for principal in principals {
+        let granted = expected_rights(&policy, principal);
+        policy.rights.insert(principal, granted);
+    }
+    Ok((policy, group))
+}
+
 /// A space's identifiers, policy, group policy and capability issuer, before its MLS group
 /// exists. The template's policy is applied as a whole (§6.15): its member rights, its
 /// history policy, its retention floor and its declared auditor; a template whose required
@@ -2228,56 +2279,19 @@ pub(crate) fn plan_space(
         space.as_bytes(),
         &seed,
     )?;
-    let (group, principals) = kind.initial_group(me, template.policy.history_none)?;
-    let retention_floor = DurationMs::from_days(u64::from(
-        template.policy.incident_retention_floor_days.unwrap_or(0),
-    ));
-    let mut policy = SpacePolicy {
-        labels: Default::default(),
-        name: template.template.id().to_owned(),
-        retention_options: None,
-        template: template.template,
-        label: label_for(&template.policy),
-        policy: template.policy,
-        kind,
-        generation: Generation(1),
-        retention_floor,
-        retention_ceiling: None,
-        default_burn: HeaderBurnClass::default(),
-        buckets: Vec::new(),
-        capability_root,
-        rights: BTreeMap::new(),
-        kt_max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
-        verified_within: crate::VerifiedWithin::default(),
-        witness_k: rtk_types::defaults::KT_WITNESS_K,
-        creator: me,
-        approval_threshold: 1,
-        auditor,
-        authority: BTreeMap::new(),
-        recovery: None,
-        roles: BTreeMap::new(),
-        grants: Vec::new(),
-        replacement: None,
-        revoked: BTreeMap::new(),
-        unsequenced: BTreeMap::new(),
-        departed: Default::default(),
-        issuers: BTreeMap::new(),
-        reporting: None,
-    };
-    for principal in principals {
-        let granted = expected_rights(&policy, principal);
-        if policy.kind == SpaceKind::Group && principal == me {
-            crate::posture::floor(
-                ctx.tx,
-                ctx.now,
-                &ctx.inner.trust,
-                &policy.policy,
-                me,
-                ctx.inner.device,
-                &granted,
-            )?;
-        }
-        policy.rights.insert(principal, granted);
+    let (policy, group) = initial_policy(template, kind, me, capability_root, auditor)?;
+    if policy.kind == SpaceKind::Group
+        && let Some(granted) = policy.rights.get(&me)
+    {
+        crate::posture::floor(
+            ctx.tx,
+            ctx.now,
+            &ctx.inner.trust,
+            &policy.policy,
+            me,
+            ctx.inner.device,
+            granted,
+        )?;
     }
     let statement = Signed::sign(
         PolicyStatement {
@@ -2344,7 +2358,7 @@ pub(crate) fn materialize(ctx: &mut Ctx<'_>, planned: ProposedSpace) -> Result<S
     Ok(space)
 }
 
-fn verify_template(ctx: &Ctx<'_>, template: &TemplateDocument) -> Result<()> {
+pub(crate) fn verify_template(ctx: &Ctx<'_>, template: &TemplateDocument) -> Result<()> {
     match template.publisher {
         TemplatePublisher::Release => {
             let verified = ctx
@@ -3930,6 +3944,7 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
     );
     ctx.now = local_now;
     accepted?;
+    crate::contradiction::administrators(ctx, space, commit.delivered_at, true)?;
     let record = load(ctx.tx, space)?;
     if rejoined {
         crate::rejoin::readmitted(ctx.tx, space, ctx.now)?;
@@ -4120,6 +4135,7 @@ pub(crate) fn commit_accepted(
             crate::calls::commit_applied(ctx, space, snapshot.epoch, at, &adds, &removes)?;
         }
         crate::newcomer::epoch_started(ctx, space, (seq, at), &me, &adds, &removes)?;
+        crate::contradiction::administrators(ctx, space, at, true)?;
         if let (Some(mut welcome), [newcomer]) = (release, adds.as_slice()) {
             welcome.state = crate::newcomer::handoff(ctx, space, seq, *newcomer)?;
             introduce(
@@ -4209,10 +4225,22 @@ pub(crate) fn process_commit(
         )?;
         consents.push(data.consent);
     }
+    if removes_unasked(tx, record, summary)?
+        && !record
+            .policy
+            .holds_at(summary.committer.principal, "space:admin", at)
+    {
+        return Err(SdkError::Outcome(Outcome::PolicyDenied));
+    }
+    Ok(consents)
+}
+
+/// Whether a commit removes a device of somebody else who did not ask to leave.
+fn removes_unasked(tx: &Tx<'_>, record: &SpaceRecord, summary: &CommitSummary) -> Result<bool> {
     let readmitted = readmitted(summary);
     for removed in &summary.removes {
-        // The Add that replaces a readmitted device's leaf was judged above, on that device's
-        // consent, and MLS holds one leaf for each device.
+        // The Add that replaces a readmitted device's leaf is judged on that device's consent, and
+        // MLS holds one leaf for each device.
         if !readmitted.contains(&removed.device)
             && removed.principal != summary.committer.principal
             && !crate::space_management::self_remove_requested(
@@ -4221,14 +4249,27 @@ pub(crate) fn process_commit(
                 removed.principal,
                 removed.device,
             )?
-            && !record
-                .policy
-                .holds_at(summary.committer.principal, "space:admin", at)
         {
-            return Err(SdkError::Outcome(Outcome::PolicyDenied));
+            return Ok(true);
         }
     }
-    Ok(consents)
+    Ok(false)
+}
+
+/// Whether a commit does what only an administrator may, and its committer was none at `at`. The
+/// commit and the sequenced state decide that alone, so every member that holds the state sees
+/// the same (§7.7). Other refusals rest on what this device was sent or knows locally.
+pub(crate) fn oversteps(
+    tx: &Tx<'_>,
+    record: &SpaceRecord,
+    at: Timestamp,
+    summary: &CommitSummary,
+) -> Result<bool> {
+    let committer = summary.committer.principal;
+    let administers = record.policy.holds_at(committer, "space:admin", at)
+        || (record.policy.kind == SpaceKind::Solo && record.policy.creator == committer);
+    Ok(!administers
+        && (summary.previous_policy != summary.policy || removes_unasked(tx, record, summary)?))
 }
 
 /// How a device came into the space, as every member records it, whether it committed the Add,
@@ -4329,6 +4370,7 @@ pub(crate) fn record_commit(
         let at = (seq, admitted_at);
         let removes = &summary.removes;
         crate::newcomer::epoch_started(ctx, space, at, &summary.committer, &adds, removes)?;
+        crate::contradiction::administrators(ctx, space, admitted_at, true)?;
     }
     Ok(())
 }
@@ -4569,8 +4611,47 @@ pub(crate) fn record_thread(
     Ok(())
 }
 
-/// Plan the space the members of a contradicted one go on in (§7.7): the template's policy under
-/// the old name, and where it came from.
+/// What the space the members of a contradicted one go on in is (§7.7): the template's policy
+/// under the old name, and where it came from. The members compute the same.
+fn recovery_policy(
+    ctx: &Ctx<'_>,
+    template: TemplateDocument,
+    recovery: crate::RecoveryMembership,
+    creator: PrincipalId,
+    capability_root: CapabilityRoot,
+) -> Result<(SpacePolicy, GroupPolicy)> {
+    let source = load(ctx.tx, recovery.source)?.policy;
+    let (kind, auditor) = recovery_kind(&source, &template, &recovery.participants, creator);
+    let (mut policy, group) = initial_policy(template, kind, creator, capability_root, auditor)?;
+    policy.name = source.name;
+    policy.recovery = Some(recovery);
+    Ok((policy, group))
+}
+
+fn recovery_kind(
+    source: &SpacePolicy,
+    template: &TemplateDocument,
+    participants: &BTreeSet<PrincipalId>,
+    creator: PrincipalId,
+) -> (SpaceKind, Option<PrincipalId>) {
+    let kind = if participants.len() == 1 {
+        SpaceKind::Solo
+    } else if let (SpaceKind::Direct { .. }, Some(peer)) = (
+        &source.kind,
+        participants.iter().copied().find(|p| *p != creator),
+    ) {
+        SpaceKind::Direct { peer }
+    } else {
+        SpaceKind::Group
+    };
+    // A template that names an auditor keeps the one the members already had.
+    let auditor = source
+        .auditor
+        .filter(|auditor| template.policy.incident_auditor && participants.contains(auditor));
+    (kind, auditor)
+}
+
+/// Plan the space the members of a contradicted one go on in.
 pub(crate) fn plan_reinitialized(
     ctx: &mut Ctx<'_>,
     template: TemplateDocument,
@@ -4578,23 +4659,10 @@ pub(crate) fn plan_reinitialized(
 ) -> Result<ProposedSpace> {
     let source = load(ctx.tx, recovery.source)?.policy;
     let me = ctx.principal()?;
-    let kind = if recovery.participants.len() == 1 {
-        SpaceKind::Solo
-    } else if let (SpaceKind::Direct { .. }, Some(peer)) = (
-        &source.kind,
-        recovery.participants.iter().copied().find(|p| *p != me),
-    ) {
-        SpaceKind::Direct { peer }
-    } else {
-        SpaceKind::Group
-    };
-    // A template that names an auditor keeps the one the members already had.
-    let auditor = source.auditor.filter(|auditor| {
-        template.policy.incident_auditor && recovery.participants.contains(auditor)
-    });
-    let mut plan = plan_space(ctx, template, kind, auditor)?;
-    plan.policy.name = source.name;
-    plan.policy.recovery = Some(recovery);
+    let (kind, auditor) = recovery_kind(&source, &template, &recovery.participants, me);
+    let mut plan = plan_space(ctx, template.clone(), kind, auditor)?;
+    let root = plan.policy.capability_root;
+    (plan.policy, plan.group) = recovery_policy(ctx, template, recovery, me, root)?;
     plan.statement = Signed::sign(
         PolicyStatement {
             generation: Generation(1),
@@ -4605,6 +4673,26 @@ pub(crate) fn plan_reinitialized(
         ctx.inner.keys().signing(),
     )?;
     Ok(plan)
+}
+
+/// Whether an invitation into a planned recovery offers exactly the space its plan describes.
+pub(crate) fn offers_recovery(
+    ctx: &Ctx<'_>,
+    invitation: &Invitation,
+    template: &TemplateDocument,
+    recovery: crate::RecoveryMembership,
+) -> Result<bool> {
+    let offered = &invitation.policy;
+    let (mut policy, group) = recovery_policy(
+        ctx,
+        template.clone(),
+        recovery,
+        offered.creator,
+        offered.capability_root,
+    )?;
+    let granted = expected_rights(&policy, invitation.invitee);
+    policy.rights.entry(invitation.invitee).or_insert(granted);
+    Ok(offered.creator == invitation.inviter && *offered == policy && invitation.group == group)
 }
 
 /// Create a planned space that is not used before the broker has it.

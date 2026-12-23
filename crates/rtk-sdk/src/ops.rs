@@ -2586,7 +2586,10 @@ impl Endpoint {
                 .filter(|held| held.reference() == message)
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
             let me = ctx.principal()?;
-            if held.sender != me && !record.policy.holds_at(me, "burn", ctx.now) {
+            let header = &held.header.statement;
+            if held.sender != me
+                && !crate::reporting::burns_as_reader(&record.policy, header, me, ctx.now)
+            {
                 return Err(SdkError::Outcome(Outcome::PolicyDenied));
             }
             let mut envelope = record.policy.envelope()?;

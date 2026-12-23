@@ -32,6 +32,7 @@ const OFFER: &str = "report-offer";
 const DONE: &str = "report-effect";
 const PRESERVED: &str = "preserved-report";
 const KEY: &str = "rtk-sdk.moderator";
+const REASON: &[u8] = b"ratatoskr.report-reason";
 /// The most messages one report carries, context included.
 pub const MAX_REPORTED: usize = 64;
 /// The longest reason a reporter may give.
@@ -105,7 +106,7 @@ pub(crate) fn label_line(policy: &crate::SpacePolicy) -> String {
         Reporting::To(recipient) => &recipient.statement,
     };
     format!(
-        "Reporting: {}. Members can report messages to {} (device {}), who receives their plaintext, keeps a report for {} hours and stops receiving at {} (milliseconds since the epoch).{}",
+        "Reporting: {}. Members can report messages to {} (device {}), who receives their plaintext, keeps a report for {} hours (longer only where the space has to) and stops receiving at {} (milliseconds since the epoch).{}",
         reporting_label(ReportingMode::Enabled),
         r.principal,
         r.device,
@@ -133,18 +134,49 @@ pub struct EncryptedReport {
     pub expires: Timestamp,
     pub envelope: HpkeEnvelope,
 }
-/// What a report message carries to the moderator.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReportBundle {
+/// What a member reports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReportDraft {
     /// The reporter's own words. They are a claim, and nothing signs them but the reporter.
     pub reason: String,
     pub reported: Vec<EncryptedReport>,
     /// Messages given only to show what surrounded the reported ones.
     pub context: Vec<EncryptedReport>,
 }
+impl ReportDraft {
+    fn packets(&self) -> impl Iterator<Item = &EncryptedReport> {
+        self.reported.iter().chain(&self.context)
+    }
+}
+/// What a report message carries to the moderator. Every member's group key opens the message, so
+/// all of it but which messages it is about is sealed to the moderator as well.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportBundle {
+    reason: HpkeEnvelope,
+    pub reported: Vec<EncryptedReport>,
+    pub context: Vec<EncryptedReport>,
+}
 impl ReportBundle {
     fn packets(&self) -> impl Iterator<Item = &EncryptedReport> {
         self.reported.iter().chain(&self.context)
+    }
+    fn seal(draft: ReportDraft, space: SpaceId, recipient: &ReportRecipient) -> Result<Self> {
+        Ok(Self {
+            reason: rtk_crypto::hpke_seal(
+                &recipient.key,
+                REASON,
+                &rtk_codec::to_vec(&(space, recipient.device))?,
+                draft.reason.as_bytes(),
+            )?,
+            reported: draft.reported,
+            context: draft.context,
+        })
+    }
+    fn reason(&self, ctx: &Ctx<'_>, space: SpaceId) -> Result<String> {
+        let aad = rtk_codec::to_vec(&(space, ctx.inner.device))?;
+        let bytes = rtk_crypto::hpke_open(&moderator_key(ctx)?, REASON, &aad, &self.reason)
+            .map_err(|_| Outcome::NotVisible)?;
+        String::from_utf8(bytes.to_vec()).map_err(|_| Outcome::Malformed.into())
     }
 }
 /// A report as its moderator received it.
@@ -356,33 +388,60 @@ fn declare(ctx: &mut Ctx<'_>, policy: ReportingPolicy) -> Result<crate::OutboxId
     }
     queue(ctx, policy.space, CONTROL, rtk_codec::to_vec(&policy)?)
 }
-/// The recipient members report to now, if this device may report to it.
+/// Who besides its author may burn a message on request: whoever holds `burn`, except that a report
+/// is evidence. Only the moderators it was made to can let go of that.
+pub(crate) fn burns_as_reader(
+    policy: &crate::SpacePolicy,
+    header: &rtk_proto::PublicHeader,
+    principal: PrincipalId,
+    at: Timestamp,
+) -> bool {
+    if header.kind == rtk_types::Kind::Report {
+        header.audience.names(principal)
+    } else {
+        policy.holds_at(principal, "burn", at)
+    }
+}
+fn moderator_key(ctx: &Ctx<'_>) -> Result<X25519Secret> {
+    ctx.inner
+        .keystore
+        .agreement_key(KEY)?
+        .ok_or(SdkError::Outcome(Outcome::NotVisible))
+}
+/// The recipient members report to now, if this device may report to it. A moderator's report to
+/// itself would only keep it a copy past a burn.
 fn current(ctx: &Ctx<'_>, space: SpaceId) -> Result<Signed<ReportRecipient>> {
     let record = crate::space::load(ctx.tx, space)?;
     let Reporting::To(recipient) = record.policy.reporting() else {
         return Err(Outcome::PolicyDenied.into());
     };
     check_recipient(ctx, recipient)?;
-    if !record.policy.holds_at(ctx.principal()?, "report", ctx.now) {
+    let me = ctx.principal()?;
+    if recipient.statement.principal == me || !record.policy.holds_at(me, "report", ctx.now) {
         return Err(Outcome::PolicyDenied.into());
     }
     Ok(recipient.clone())
 }
+/// The sealed copy kept of `source` that can be reported now. One that only a former moderator can
+/// open is of no use to anybody.
 fn preserved(ctx: &Ctx<'_>, source: MessageRef) -> Result<Option<EncryptedReport>> {
+    let Ok(recipient) = crate::receive::verdict(current(ctx, source.space))? else {
+        return Ok(None);
+    };
     Ok(ctx
         .tx
         .get::<EncryptedReport>(PRESERVED, &crate::store::seq_key(source.space, source.seq))?
-        .filter(|packet| packet.source == source && packet.expires > ctx.now))
+        .filter(|packet| {
+            packet.source == source
+                && packet.recipient == recipient.statement.device
+                && packet.expires > ctx.now
+        }))
 }
 fn open(ctx: &Ctx<'_>, packet: &EncryptedReport) -> Result<FrankedReport> {
     if packet.recipient != ctx.inner.device || packet.expires <= ctx.now {
         return Err(Outcome::NotVisible.into());
     }
-    let key = ctx
-        .inner
-        .keystore
-        .agreement_key(KEY)?
-        .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+    let key = moderator_key(ctx)?;
     let aad = rtk_codec::to_vec(&(packet.source, packet.recipient, packet.expires))?;
     let bytes = rtk_crypto::hpke_open(&key, b"ratatoskr.report", &aad, &packet.envelope)?;
     let report = FrankedReport::decode(&bytes)?;
@@ -515,8 +574,7 @@ impl Endpoint {
                 .is_some_and(|held| {
                     held.reference() == message && held.sender != me && held.has_content()
                 });
-            Ok((recipient != me
-                && readable
+            Ok((readable
                 && preserved(ctx, message)?.is_none()
                 && crate::dispatch::retention_gate(ctx, message)?.is_ok())
             .then_some(recipient))
@@ -554,7 +612,7 @@ impl Endpoint {
         &self,
         space: SpaceId,
         moderator: PrincipalId,
-        bundle: ReportBundle,
+        report: ReportDraft,
         key: rtk_types::RequestId,
         intent: [u8; 32],
     ) -> Result<crate::OutboxId> {
@@ -563,10 +621,10 @@ impl Endpoint {
             let record = crate::space::load(ctx.tx, space)?;
             if recipient.principal != moderator
                 || !record.policy.rights.contains_key(&moderator)
-                || bundle.reason.len() > MAX_REASON
-                || bundle.reported.is_empty()
-                || bundle.packets().count() > MAX_REPORTED
-                || bundle.packets().any(|packet| {
+                || report.reason.len() > MAX_REASON
+                || report.reported.is_empty()
+                || report.packets().count() > MAX_REPORTED
+                || report.packets().any(|packet| {
                     packet.source.space != space
                         || packet.recipient != recipient.device
                         || packet.expires <= ctx.now
@@ -575,7 +633,7 @@ impl Endpoint {
                 return Err(Outcome::PolicyDenied.into());
             }
             let completed = ctx.tx.scan::<Vec<u8>>(DONE, &[])?;
-            for packet in bundle.packets() {
+            for packet in report.packets() {
                 if preserved(ctx, packet.source)?.as_ref() != Some(packet) {
                     crate::dispatch::retention_gate(ctx, packet.source)?
                         .map_err(SdkError::Outcome)?;
@@ -585,12 +643,18 @@ impl Endpoint {
                     return Err(Outcome::JournalUnavailable.into());
                 }
             }
+            // The moderator's devices let go of the report when its recipient said they would, or
+            // when the space lets anything go, where that is later.
+            let floor = record.policy.envelope()?.retention.floor();
+            let keep = recipient.retention.max(floor);
+            let bundle = ReportBundle::seal(report, space, &recipient)?;
             crate::outbox::submit_idempotent(ctx, space, key, intent, |ctx| {
                 let mut compose = crate::Compose::new(
                     space,
                     record.main_thread,
                     Payload::Report(rtk_codec::to_vec(&bundle)?),
                 );
+                compose.retention = rtk_types::RetentionClass::new(DurationMs::ZERO, Some(keep));
                 compose.audience = rtk_proto::Audience::Principals([moderator].into());
                 crate::outbox::queue(ctx, compose)
             })
@@ -632,6 +696,7 @@ impl Endpoint {
             return Err(Outcome::Malformed.into());
         }
         self.run(move |ctx| {
+            let reason = bundle.reason(ctx, entry.message.space)?;
             let mut items = Vec::new();
             for (context, packet) in bundle
                 .reported
@@ -649,8 +714,8 @@ impl Endpoint {
                 });
             }
             Ok(ReceivedReport {
+                reason,
                 entry,
-                reason: bundle.reason.clone(),
                 items,
             })
         })
@@ -662,6 +727,12 @@ pub struct ReportSystem {
     plan: ReportPlan,
     recipient: Signed<ReportRecipient>,
     target: String,
+}
+impl ReportSystem {
+    /// Who the report is sealed to.
+    pub fn recipient(&self) -> &ReportRecipient {
+        &self.recipient.statement
+    }
 }
 impl ExternalSystem for ReportSystem {
     fn declaration(&self) -> ExternalDeclaration {

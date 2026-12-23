@@ -3,7 +3,9 @@
 //!
 //! * **Whose evidence conflicts.** [`fork`] names the party only where a signature of its own
 //!   shows it: two items the broker signed for one position, two checkpoints one device signed
-//!   that cannot both be true, or a commit a member signed that breaks the space's rules. Two
+//!   that cannot both be true, or a commit that does what only an administrator may, by a member
+//!   that was none. A commit refused for anything a device was sent or knows locally names nobody:
+//!   the broker can damage or withhold that. Two
 //!   honest members can hold different views when a third misled one of them, a missing message
 //!   can be the broker's doing or its sender's, and a device that missed a control may be the one
 //!   that is behind. Those stop the space as well, and name nobody.
@@ -13,19 +15,26 @@
 //! * **What an acknowledgment does.** It records that the human knows. A contradicted space stays
 //!   stopped, and a request whose evidence has a gap is not run again. Only a broker's lost
 //!   record is different: this device holds everything it would send through that broker until
-//!   its human takes the loss as it is, or the broker has the record again.
+//!   its human takes the loss as it is, or the broker has the record again. Even then nothing goes
+//!   out in the space the loss is in, because the broker would give it a position this device
+//!   already holds.
 use crate::ceremony::{CeremonyLabel, ContradictionDecision, EvidenceGapDecision, TypedDecision};
 use crate::endpoint::{Ctx, Endpoint};
 use crate::store::{Tx, kind};
 use crate::{Result, SdkError, SpaceState, space};
-use rtk_kt::{ForkResponse, VerificationState};
-use rtk_proto::{CeremonyConfirmation, Signed, SignedAnnotation, SignedHeader};
+use rtk_kt::{Attribution, ForkResponse, VerificationState};
+use rtk_proto::{CeremonyConfirmation, Checkpoint, Signed, SignedAnnotation, SignedHeader};
 use rtk_types::{Outcome, PrincipalId, ProposalId, RequestId, Seq, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 /// A member's commit this device rejected, by space: the first one.
 const REJECTED: &str = "rejected-commit";
-/// When the human acknowledged a contradiction, by space.
+/// Who administered a space at some time since its epoch began, by space.
+const ADMINISTERED: &str = "epoch-administrators";
+/// The last position before a member's fork and what this device held there, by space.
+const FORK_POINT: &str = "fork-point";
+/// The evidence of a contradiction the human acknowledged, and when, by space.
 const CONTRADICTION_SEEN: &str = "contradiction-acknowledged";
 /// When the human acknowledged a request's evidence gap, by space and request.
 const GAP_SEEN: &str = "evidence-gap-acknowledged";
@@ -49,35 +58,43 @@ struct Rejected {
     header: SignedHeader,
     member: PrincipalId,
 }
+#[derive(Clone, Serialize, Deserialize)]
+struct ForkPoint {
+    before: Seq,
+    state: Option<Checkpoint>,
+}
 
-/// A commit of `space` was rejected. It is kept as evidence against its sender when the sender's
-/// own signature is on it and `error` is a verdict on what it does, not on whether this device
-/// could read it.
+/// What a rejected commit breaks that the commit and the sequenced state alone decide.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Breaks {
+    /// It does what only an administrator may ([`space::oversteps`]).
+    Authority,
+    /// The group's own membership lock, which every member's MLS state carries.
+    Lock,
+    /// Nothing that would show whose doing it is.
+    Nothing,
+}
+/// A commit of `space` was rejected. Its committer is named only for what it `breaks`, and only
+/// when this device misses nothing of the state that rests on. Anything else can be the broker's doing: it can damage or withhold what
+/// a member needs to judge an honest commit.
 pub(crate) fn reject_commit(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     (annotation, header): (&SignedAnnotation, &SignedHeader),
-    authenticated: bool,
-    error: &SdkError,
+    breaks: Breaks,
 ) -> Result<()> {
-    let judged = authenticated
-        || matches!(
-            error,
-            SdkError::Mls(
-                rtk_mls::Error::MembershipLock
-                    | rtk_mls::Error::PolicyChanged
-                    | rtk_mls::Error::JoinConsent
-                    | rtk_mls::Error::KeyPackageLifetime
-            )
-        );
-    // A device that missed a control would reject what the members rightly accepted.
-    if judged
+    // One that missed a control may be judging without what the commit rests on.
+    if crate::newcomer::misses_any(ctx.tx, space)? {
+        return space::contradict_with(ctx, space, "missing-control");
+    }
+    if breaks != Breaks::Nothing
         && crate::newcomer::confirmation(ctx, space)? == crate::StateConfirmation::Confirmed
         && !ctx.tx.exists(REJECTED, space.as_bytes())?
         && let Some(member) = space::roster(ctx, space)?
             .into_iter()
             .find(|member| member.device == header.statement.sender_device)
         && header.verify(&member.device_key).is_ok()
+        && (breaks == Breaks::Lock || never_administered(ctx.tx, space, member.principal)?)
     {
         ctx.tx.put(
             REJECTED,
@@ -88,8 +105,67 @@ pub(crate) fn reject_commit(
                 member: member.principal,
             },
         )?;
+        mark(ctx, space)?;
     }
     space::contradict_with(ctx, space, "invalid-commit")
+}
+/// Who administers `space` at `at`, added to who did since the epoch began, or alone when an epoch
+/// `begins`. A member commits on what it has read: one that lost the right on the way, or whose
+/// right ran out, did nothing wrong, and only a sequencer that let its commit through anyway did.
+pub(crate) fn administrators(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    at: Timestamp,
+    begins: bool,
+) -> Result<()> {
+    let policy = space::load(ctx.tx, space)?.policy;
+    let mut all: BTreeSet<PrincipalId> = match begins {
+        true => BTreeSet::new(),
+        false => match ctx.tx.get(ADMINISTERED, space.as_bytes())? {
+            Some(all) => all,
+            // Nobody knows who did before.
+            None => return Ok(()),
+        },
+    };
+    all.extend(
+        policy
+            .rights
+            .keys()
+            .filter(|member| policy.holds_at(**member, "space:admin", at)),
+    );
+    ctx.tx.put(ADMINISTERED, space.as_bytes(), &all)
+}
+/// Whether `member` is known never to have administered `space` in this epoch.
+fn never_administered(tx: &Tx<'_>, space: SpaceId, member: PrincipalId) -> Result<bool> {
+    let all: Option<BTreeSet<PrincipalId>> = tx.get(ADMINISTERED, space.as_bytes())?;
+    Ok(all.is_some_and(|all| !all.contains(&member)))
+}
+/// The item being applied shows a member at fault: everything before it is from before the fork,
+/// whatever position the member's own statements name. What this device holds is kept now, because
+/// the log goes on and it forgets.
+pub(crate) fn mark(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
+    if ctx.tx.exists(FORK_POINT, space.as_bytes())? {
+        return Ok(());
+    }
+    let before = space::load(ctx.tx, space)?.cursor;
+    let state = crate::verification::held_at(ctx, space, before)?.map(|signed| signed.statement);
+    ctx.tx
+        .put(FORK_POINT, space.as_bytes(), &ForkPoint { before, state })
+}
+/// The state kept for `position`, where that is the last one before a member's fork.
+pub(crate) fn kept(tx: &Tx<'_>, space: SpaceId, position: Seq) -> Result<Option<Checkpoint>> {
+    Ok(tx
+        .get::<ForkPoint>(FORK_POINT, space.as_bytes())?
+        .filter(|point| point.before == position)
+        .and_then(|point| point.state))
+}
+/// What members do about one of them.
+fn without(tx: &Tx<'_>, space: SpaceId, member: PrincipalId) -> Result<ForkResponse> {
+    let point: ForkPoint = tx.require(FORK_POINT, space.as_bytes(), "fork point")?;
+    Ok(ForkResponse::MemberReinitialize {
+        member,
+        checkpoint: point.before,
+    })
 }
 /// The latest reason `space` was contradicted for.
 fn recorded(tx: &Tx<'_>, space: SpaceId) -> Result<Option<String>> {
@@ -122,13 +198,9 @@ pub(crate) fn fork(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<Fork>> {
         }));
     }
     if let Some(rejected) = ctx.tx.get::<Rejected>(REJECTED, space.as_bytes())? {
-        let at = rejected.annotation.statement.seq;
         return Ok(Some(Fork {
             kind: "invalid-commit".into(),
-            response: Some(ForkResponse::MemberReinitialize {
-                member: rejected.member,
-                checkpoint: Seq(at.0.saturating_sub(1)),
-            }),
+            response: Some(without(ctx.tx, space, rejected.member)?),
             evidence: rtk_proto::tagged_digest(
                 "ratatoskr.sdk.rejected-commit",
                 &(&rejected.annotation, &rejected.header),
@@ -136,9 +208,13 @@ pub(crate) fn fork(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<Fork>> {
         }));
     }
     if let VerificationState::Contradicted { evidence } = crate::verification::state(ctx, space)? {
+        let response = match evidence.attributed_party() {
+            Some(Attribution::Device { principal, .. }) => Some(without(ctx.tx, space, principal)?),
+            _ => None,
+        };
         return Ok(Some(Fork {
             kind: "authenticated-peer-comparison".into(),
-            response: evidence.response().ok(),
+            response,
             evidence: evidence.digest()?,
         }));
     }
@@ -169,6 +245,11 @@ struct Regressed {
 fn regression_key(space: Option<SpaceId>) -> Vec<u8> {
     space.map_or_else(Vec::new, |space| space.as_bytes().to_vec())
 }
+/// Whether the broker's record of `space` is short, acknowledged or not. Nothing leaves this
+/// device's outbox there: each new message would take a position it already holds.
+pub(crate) fn lost(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
+    tx.exists(REGRESSION, &regression_key(Some(space)))
+}
 /// Whether work through the broker is held: a regression nobody acknowledged is left.
 pub(crate) fn held(tx: &Tx<'_>) -> Result<bool> {
     Ok(tx
@@ -177,11 +258,13 @@ pub(crate) fn held(tx: &Tx<'_>) -> Result<bool> {
         .any(|(_, regressed)| regressed.acknowledged.is_none()))
 }
 /// The broker's record is older than this device's own. Whether that holds this device's work: it
-/// does until its human acknowledges the loss, and again when still more is missing.
+/// does until its human acknowledges exactly this loss.
 pub(crate) fn regressed(ctx: &Ctx<'_>, of: Regression) -> Result<bool> {
     let key = regression_key(of.space);
     let known = ctx.tx.get::<Regressed>(REGRESSION, &key)?;
-    if known.is_some_and(|known| known.acknowledged.is_some() && of.broker >= known.of.broker) {
+    if known.is_some_and(|known| {
+        known.acknowledged.is_some() && of.held == known.of.held && of.broker >= known.of.broker
+    }) {
         return Ok(false);
     }
     ctx.tx.put(
@@ -230,6 +313,7 @@ fn decision(ctx: &mut Ctx<'_>, what: Acknowledge) -> Result<TypedDecision> {
             TypedDecision::AcknowledgeContradiction(ContradictionDecision {
                 space,
                 evidence: fork.kind,
+                digest: fork.evidence,
             })
         }
         Acknowledge::EvidenceGap(space, request) => {
@@ -265,7 +349,13 @@ impl Endpoint {
     pub async fn trouble(&self, space: SpaceId) -> Result<Trouble> {
         self.run(move |ctx| {
             let contradiction = match fork(ctx, space)? {
-                Some(fork) => Some((fork, ctx.tx.get(CONTRADICTION_SEEN, space.as_bytes())?)),
+                Some(fork) => {
+                    let seen = ctx
+                        .tx
+                        .get::<([u8; 32], Timestamp)>(CONTRADICTION_SEEN, space.as_bytes())?
+                        .filter(|(evidence, _)| *evidence == fork.evidence);
+                    Some((fork, seen.map(|(_, at)| at)))
+                }
                 None => None,
             };
             let mut regressions = Vec::new();
@@ -349,7 +439,7 @@ impl Endpoint {
                 match shown {
                     TypedDecision::AcknowledgeContradiction(d) => {
                         ctx.tx
-                            .put(CONTRADICTION_SEEN, d.space.as_bytes(), &ctx.now)?;
+                            .put(CONTRADICTION_SEEN, d.space.as_bytes(), &(d.digest, ctx.now))?;
                     }
                     TypedDecision::AcknowledgeEvidenceGap(d) => {
                         ctx.tx

@@ -1107,7 +1107,10 @@ pub(crate) fn verify_tombstone_with(
             .policy
             .rights
             .keys()
-            .filter(|principal| record.policy.holds_at(**principal, "burn", ctx.now))
+            .filter(|principal| {
+                let header = &statement.signed_header.statement;
+                crate::reporting::burns_as_reader(&record.policy, header, **principal, ctx.now)
+            })
             .copied(),
     );
     if verified_generation.is_some()

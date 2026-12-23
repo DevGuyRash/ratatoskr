@@ -3698,6 +3698,17 @@ where
                         return Err(BrokerError::refused(Outcome::PolicyDenied));
                     }
                 };
+                // A report is evidence: only who made it and who it was made to can let go of it,
+                // whoever else holds `burn` (§9.4).
+                if header.statement.kind == rtk_types::Kind::Report
+                    && !self
+                        .roster
+                        .devices_of(caller.principal)
+                        .any(|device| device == header.statement.sender_device)
+                    && !header.statement.audience.names(caller.principal)
+                {
+                    return Err(BrokerError::refused(Outcome::PolicyDenied));
+                }
                 // The signed header carries the message's retention envelope (§6.3,
                 // §8.3). Refuse before journaling any suppression or publishing a notice.
                 let current = shared
