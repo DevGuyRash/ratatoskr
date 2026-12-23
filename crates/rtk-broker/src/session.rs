@@ -2533,6 +2533,10 @@ where
             let ack = crate::authority::revoke(shared, sessions, &caller, revoke).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
+        (AUTHORITY_CAP, wire::ops::REVOKE_MEMBER) => {
+            let ack = crate::authority::revoke_member(shared, sessions, frame.open()?).await?;
+            Ok(vec![Frame::wrap(0, &ack)?])
+        }
         (AUTHORITY_CAP, wire::ops::PRINCIPAL_STATUS) => {
             let submit: wire::PrincipalStatusSubmit = frame.open()?;
             let ack = crate::authority::principal_status(shared, sessions, submit).await?;

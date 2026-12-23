@@ -197,6 +197,8 @@ pub mod ops {
     pub const KT_READ: &str = "authority.kt-read";
     /// [`KtCurrent`](super::KtCurrent).
     pub const KT_CURRENT: &str = "authority.kt-current";
+    /// [`MemberRevoke`](super::MemberRevoke).
+    pub const REVOKE_MEMBER: &str = "authority.revoke-member";
     /// [`EnrollmentExchange`](super::EnrollmentExchange).
     pub const ENROLLMENT_EXCHANGE: &str = "authority.enrollment-exchange";
     /// [`EnrollmentPage`](super::EnrollmentPage).
@@ -726,6 +728,18 @@ pub struct RevokeSubmit {
     pub compromised_since: Option<Timestamp>,
     /// When the requester asked; within the broker's replay window of its own clock.
     pub requested_at: Timestamp,
+}
+
+/// An org's identity authority expels a principal it certified (§4.1, §4.7). Answered with
+/// [`AuthorityAck`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberRevoke {
+    /// Signed by the authority, for the principal it expels.
+    pub access: AuthorityAccess,
+    /// That principal's credential, which tells other brokers whose member it was.
+    pub credential: Signed<rtk_proto::PrincipalCredential>,
+    /// The revocation of exactly that principal.
+    pub revocation: RevokeSubmit,
 }
 
 /// Enrollment status certified by the principal's identity authority (§13.3, §13.5).
@@ -1404,6 +1418,7 @@ frame_body!(
 frame_body!(KtPublish, AUTHORITY_CAP, ops::KT_PUBLISH);
 frame_body!(KtPublished, AUTHORITY_CAP, ops::KT_PUBLISHED);
 frame_body!(KtRead, AUTHORITY_CAP, ops::KT_READ);
+frame_body!(MemberRevoke, AUTHORITY_CAP, ops::REVOKE_MEMBER);
 frame_body!(EnrollmentExchange, AUTHORITY_CAP, ops::ENROLLMENT_EXCHANGE);
 frame_body!(EnrollmentPage, AUTHORITY_CAP, ops::ENROLLMENT_PAGE);
 frame_body!(KtCurrent, AUTHORITY_CAP, ops::KT_CURRENT);

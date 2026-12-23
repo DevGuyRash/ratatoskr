@@ -600,6 +600,10 @@ pub struct EnrollArgs {
     /// identity, and print the claim to carry back to the issuing device.
     #[arg(long, conflicts_with = "new_device")]
     pub ticket: Option<String>,
+    /// Expel a member of the organization this installation runs. This cannot be taken back: to
+    /// return, they enroll anew with another invitation, as somebody new.
+    #[arg(long, value_name = "PRINCIPAL", conflicts_with_all = ["new_device", "issue_ticket", "ticket", "args"])]
+    pub expel: Option<rtk_types::PrincipalId>,
     /// Cancel an invitation that nobody used yet (`@FILE` reads it).
     #[arg(long, value_name = "INVITATION", conflicts_with_all = ["new_device", "issue_ticket", "ticket", "args"])]
     pub cancel_ticket: Option<String>,
@@ -1362,12 +1366,21 @@ fn consent_step(operation: OperationId, step: rtkd_core::consent::Step) -> Invoc
 /// `rtk enroll`: `--new-device` asks the daemon to enroll this workspace as a new device;
 /// `--issue-ticket` and `--ticket` run the native-client half of enrollment by ticket.
 fn enroll_invocation(args: &EnrollArgs) -> Result<Invocation, SurfaceError> {
-    if let Some(invitation) = &args.cancel_ticket {
-        let ticket = crate::ticket::public(invitation).map_err(|_| SurfaceError::Malformed)?;
+    let decided = match (&args.expel, &args.cancel_ticket) {
+        (Some(principal), _) => {
+            Some(serde_json::json!({ "step": "expel", "principal": principal }))
+        }
+        (None, Some(invitation)) => {
+            let ticket = crate::ticket::public(invitation).map_err(|_| SurfaceError::Malformed)?;
+            Some(serde_json::json!({ "step": "cancel-ticket", "ticket": ticket }))
+        }
+        (None, None) => None,
+    };
+    if let Some(link) = decided {
         let request = serde_json::json!({
             "new_device": false,
             "display_name": "",
-            "link": { "step": "cancel-ticket", "ticket": ticket },
+            "link": link,
         });
         return Ok(Invocation::new(
             OperationId::Enroll,

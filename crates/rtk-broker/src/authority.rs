@@ -156,6 +156,45 @@ where
     if principal != caller.principal || shared.is_revoked(caller.principal, caller.device).await? {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
+    commit_revocation(shared, sessions, &caller.credential, submit).await
+}
+
+/// Expel a principal on the word of the identity authority that certified it (§4.1, §4.7): its
+/// sessions end, nothing it sends is taken, and it is certified no more.
+pub(crate) async fn revoke_member<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    sessions: &Sessions,
+    submit: crate::wire::MemberRevoke,
+) -> BrokerResult<AuthorityAck>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let RevocationTarget::Principal(principal) = submit.revocation.target else {
+        return Err(BrokerError::refused(Outcome::PolicyDenied));
+    };
+    crate::identity::authority_access(shared, &submit.access, principal).await?;
+    // As of its issuance: one that lapsed since still says whose it is.
+    let credential = &submit.credential;
+    let verified =
+        crate::session::verify_credential(shared, credential, credential.statement.issued_at)
+            .await?;
+    if verified.principal_id != principal {
+        return Err(BrokerError::refused(Outcome::PolicyDenied));
+    }
+    commit_revocation(shared, sessions, credential, submit.revocation).await
+}
+
+async fn commit_revocation<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    sessions: &Sessions,
+    credential: &rtk_proto::Signed<rtk_proto::PrincipalCredential>,
+    submit: RevokeSubmit,
+) -> BrokerResult<AuthorityAck>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
     let now = shared.now();
     let skew = if submit.requested_at > now {
         submit.requested_at.saturating_since(now)
@@ -183,7 +222,7 @@ where
             &event,
             event.dedup_key()?,
             crate::journal::AuthorityData {
-                credential: Some(caller.credential.clone()),
+                credential: Some(credential.clone()),
                 ..Default::default()
             },
             |_| Box::pin(async { Ok(()) }),
@@ -193,9 +232,9 @@ where
     // members' MLS Removes land; then every peer hears of it ahead of other traffic (§18.6).
     enforce(shared, sessions, &submit.target);
     if let Some(federation) = &shared.federation {
-        federation.broadcast(&caller.credential, &event);
+        federation.broadcast(credential, &event);
     }
-    tracing::info!(%principal, "revocation committed and enforced");
+    tracing::info!(?scope, "revocation committed and enforced");
     Ok(ack(&outcome))
 }
 

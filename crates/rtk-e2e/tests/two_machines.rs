@@ -629,7 +629,10 @@ fn a_server_is_checked_renewed_restarted_moved_and_put_back() {
         let query = json!({"query": text, "page": {"limit": 10}}).to_string();
         let found = bob.done(&["message", "search", "--args", &query]);
         assert_eq!(found["items"], json!([]), "{found}");
-        assert!(broker.try_wait().unwrap().is_none(), "it still serves reads");
+        assert!(
+            broker.try_wait().unwrap().is_none(),
+            "it still serves reads"
+        );
         broker.kill().unwrap();
         broker.wait().unwrap();
     }
@@ -676,6 +679,25 @@ fn a_person_enrolls_their_computer_and_writes_to_an_agent() {
     let stranger = server.join();
     let refused = stranger.rtk(&["--start-daemon", "enroll", "--ticket", &invitation]);
     assert_eq!(refused["reply"]["outcome"], "not-admitted", "{refused}");
+
+    // The operator expels Petra: whatever they send after that reaches nobody.
+    let petra_id = petra.done(&["up"])["principal"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let expelled = server.machine.done(&["enroll", "--expel", &petra_id]);
+    assert!(expelled["note"].as_str().unwrap().contains(&petra_id));
+    petra.rtk(&["send", "--space", &space, "--text", "still here"]);
+    std::thread::sleep(Duration::from_secs(20));
+    let query = json!({"query": "still here", "page": {"limit": 10}}).to_string();
+    let found = ada.done(&["message", "search", "--args", &query]);
+    assert_eq!(found["items"], json!([]), "{found}");
+    let myself = server.machine.done(&["up"])["principal"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let refused = server.machine.rtk(&["enroll", "--expel", &myself]);
+    assert_eq!(refused["reply"]["outcome"], "policy-denied", "{refused}");
     petra_daemon.stop();
     ada_daemon.stop();
     running.stop();

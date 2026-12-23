@@ -9,15 +9,19 @@ mod common;
 
 use common::*;
 use rtk_broker::ServingMode;
-use rtk_broker::wire::{AuthorityAck, PolicyChange, RevokeSubmit, SpaceCreate};
+use rtk_broker::wire::{
+    AuthorityAck, KtPublication, KtPublish, KtPublished, MemberRevoke, PolicyChange, RevokeSubmit,
+    SpaceCreate,
+};
 use rtk_proto::{AttemptAck, CursorEnd, CursorRead, RevocationId, RevocationTarget, Scope};
-use rtk_types::{EffectClass, Generation, Outcome, Seq, UnknownReason};
+use rtk_types::{EffectClass, Generation, Outcome, PrincipalId, Seq, UnknownReason};
 
 on_both! {
     a_crash_between_append_and_apply_is_repaired_before_serving => crash_after_append;
     a_broken_authority_chain_starts_fail_closed_with_cursor_reads_only => broken_authority_chain;
     an_incomplete_evidence_journal_fails_closed_and_marks_evidence_gaps => evidence_gap;
     a_restore_over_local_journals_keeps_e2_e3_and_authority_closed => local_restore;
+    an_authority_expels_a_member_and_nobody_else_can => expelled;
     a_server_restored_over_local_journals_only_lets_members_read => standalone_restore;
     an_unavailable_journal_refuses_e2_e3_and_refuses_a_start => journal_unavailable;
     a_journal_behind_its_witnessed_head_starts_fail_closed => behind_witness;
@@ -485,6 +489,70 @@ async fn evidence_gap(env: Env) {
     );
     alice.close().await;
     bob.close().await;
+    broker.stop().await;
+}
+
+/// The identity authority that certified a principal expels it (§4.1, §4.7), and nobody else does:
+/// neither another member nor the authority of another access. The expelled one stays out over a
+/// restart.
+async fn expelled(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let operator = env.org.identity();
+    let member = env.org.identity();
+    let other = env.org.identity();
+    let mut session = Client::connect(broker.addr, &env.ca, &operator).await;
+    for identity in [&operator, &member, &other] {
+        let entry = kt_entry_of(
+            identity.principal,
+            &identity.credential,
+            &[&identity.certificate],
+        );
+        let publication = env.org.sign_as_authority(KtPublication {
+            org: env.org.id,
+            entry,
+            previous: None,
+            journal: 0,
+            issued_at: now(),
+        });
+        let reply = session.call(&KtPublish { publication }).await;
+        open_or_refusal::<KtPublished>(&reply).unwrap();
+    }
+    let expel = |access: PrincipalId, target: PrincipalId| MemberRevoke {
+        access: env.org.authority_access(access, now()),
+        credential: member.credential.clone(),
+        revocation: RevokeSubmit {
+            id: RevocationId::from_bytes(random16()),
+            target: RevocationTarget::Principal(target),
+            compromised_since: None,
+            requested_at: now(),
+        },
+    };
+    // Access to one principal expels no other.
+    let reply = session
+        .call(&expel(other.principal, member.principal))
+        .await;
+    assert_eq!(refused(&reply), Outcome::PolicyDenied);
+    // Another member asks without the authority's word.
+    let reply = session
+        .call(&expel(member.principal, member.principal).revocation)
+        .await;
+    assert_eq!(refused(&reply), Outcome::PolicyDenied);
+    let still = Client::connect(broker.addr, &env.ca, &member).await;
+    still.close().await;
+
+    let reply = session
+        .call(&expel(member.principal, member.principal))
+        .await;
+    open_or_refusal::<AuthorityAck>(&reply).unwrap();
+    session.close().await;
+    broker.stop().await;
+    let broker = env.start(Start::default()).await;
+    assert_eq!(
+        Client::establish(broker.addr, &env.ca, &member, Binding::Exporter)
+            .await
+            .err(),
+        Some(Outcome::PolicyDenied)
+    );
     broker.stop().await;
 }
 
