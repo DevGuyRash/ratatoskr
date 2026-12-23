@@ -4961,12 +4961,12 @@ where
         Ok(bodies) => bodies,
         Err(error) => {
             let error = crate::session::unanswered(&client, &mut lease, error).await;
-            let reason = match error {
-                SurfaceError::Malformed => expected_arguments(operation),
-                SurfaceError::DaemonDied | SurfaceError::DaemonStopped => error.to_string(),
-                _ if operation == OperationId::Up => {
-                    "the installation is not finished: `rtk up` goes on where it stopped".into()
-                }
+            let reason = match (&error, operation) {
+                (SurfaceError::Malformed, _) => expected_arguments(operation),
+                (SurfaceError::DaemonDied, _) => error.to_string(),
+                (_, OperationId::Up) => format!(
+                    "{error}. The installation is not finished: `rtk up` goes on where it stopped"
+                ),
                 _ => error.to_string(),
             };
             let value = reported(operation, error.outcome(), Some(&reason));

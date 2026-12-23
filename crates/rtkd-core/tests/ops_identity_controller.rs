@@ -757,7 +757,8 @@ async fn a_consent_replacement_outlives_every_renewal_in_its_window() {
     daemon.clock.advance(DurationMs::from_mins(1));
     let settled = round().await;
     assert!(!allows_contact(&settled), "the replacement was lost");
-    assert_eq!(settled.version, 3);
+    // A round may renew it on the same day; it says nothing else than what was decided.
+    assert!(settled.version >= 3);
     assert_eq!(settled.rules.len(), decided.rules.len() - 1);
     a.close().await;
     drop(daemon.runtime);

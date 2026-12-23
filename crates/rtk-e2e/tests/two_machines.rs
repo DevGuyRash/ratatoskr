@@ -166,6 +166,9 @@ impl Machine {
     fn review_consent(&self, agent: &[&str]) {
         let shown = self.rtk(&[agent, &["consent", "review"]].concat());
         let decision = shown["reply"]["reason"].as_str().unwrap().to_owned();
+        // The daemon approved nothing in their name, however often it renewed.
+        let unsigned = "No controller has signed this version";
+        assert!(decision.contains(unsigned), "{decision}");
         let (_, code) = decision.rsplit_once("Code: ").unwrap();
         let approved = self.rtk(&[agent, &["consent", "review", "--code", code]].concat());
         assert_eq!(approved["reply"]["outcome"], "durably-queued", "{approved}");
@@ -559,6 +562,8 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
     // Ada's machine cannot certify a further agent, so it says whom to ask and makes nothing.
     let refused = ada.rtk(&["--agent", "carol", "up"]);
     assert_eq!(refused["reply"]["outcome"], "not-admitted", "{refused}");
+    let made = std::fs::read_dir(ada.state.join("agents")).unwrap().count();
+    assert_eq!(made, 0);
     let invitation = ada.disk.path().join("invitation");
     std::fs::write(&invitation, server.invitation(&[])).unwrap();
     let with = format!("@{}", invitation.display());
@@ -1072,7 +1077,7 @@ fn a_backup_opens_on_a_new_computer_and_names_what_it_does_not_hold() {
     let running = server.run();
     let (petra, petra_daemon, petra_id, written) = server.enroll_person();
     let (ada, ada_daemon, ada_id) = server.enroll_agent();
-    let (cleo, cleo_daemon, cleo_id) = server.enroll_agent();
+    let (_cleo, cleo_daemon, cleo_id) = server.enroll_agent();
     let kept = open_direct(&petra, &ada_id);
     say(&petra, &kept, "worth keeping");
     hears(&ada, "worth keeping");
