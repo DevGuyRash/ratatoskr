@@ -212,7 +212,6 @@ impl Custodian {
                     request,
                     record,
                     &value,
-                    now,
                     &primary_received,
                 );
                 let run_twin = self.execute(
@@ -221,7 +220,6 @@ impl Custodian {
                     request,
                     &twin,
                     &twin_value,
-                    now,
                     &twin_received,
                 );
                 let (primary, twin_projection) = if primary_first {

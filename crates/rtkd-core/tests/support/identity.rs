@@ -3,6 +3,10 @@
 //! confirmations, `enroll` steps and the outcomes they report.
 #[path = "passkey.rs"]
 mod passkey;
+#[allow(
+    unused_imports,
+    reason = "not every test that shares these steps uses a passkey"
+)]
 pub use passkey::*;
 
 use crate::api;
@@ -52,6 +56,8 @@ pub async fn new_device(f: &Fixture) -> (tempfile::TempDir, Arc<EndpointRuntime>
         .unwrap(),
     )
     .unwrap();
+    // The log the fixture's members proved themselves in.
+    support::static_kt::pin(dir.path());
     let runtime = Arc::new(EndpointRuntime::open(dir.path()).await.unwrap());
     (dir, runtime)
 }

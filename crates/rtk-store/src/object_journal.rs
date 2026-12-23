@@ -92,6 +92,23 @@ struct Known {
     /// Scopes whose last head write may still land.
     unresolved: BTreeSet<Scope>,
 }
+/// A head write without a definite answer. Dropping it, with its caller or after a lost answer,
+/// leaves the scope unresolved.
+struct OpenWrite<'a> {
+    known: &'a Mutex<Known>,
+    scope: Option<Scope>,
+}
+impl Drop for OpenWrite<'_> {
+    fn drop(&mut self) {
+        if let Some(scope) = self.scope {
+            self.known
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .unresolved
+                .insert(scope);
+        }
+    }
+}
 #[derive(Serialize, Deserialize)]
 struct HeadDocument {
     head: JournalHead,
@@ -558,22 +575,26 @@ where
         }
         Err(StoreError::CommitUnknown)
     }
-    /// Write the head under its ETag. While the outcome of a write is unknown, the next read of
-    /// the head writes it again first (`load_head`).
+    /// Write the head under its ETag. While the outcome of a write is unknown, because its answer
+    /// was lost or its caller was dropped, the next read of the head writes it again first
+    /// (`load_head`).
     async fn save_head(
         &self,
         document: &HeadDocument,
         tag: Option<String>,
     ) -> StoreResult<Option<String>> {
+        let scope = document.head.scope;
+        let mut open = OpenWrite {
+            known: &self.known,
+            scope: Some(scope),
+        };
         let written = self.write_head(document, tag).await;
-        match &written {
-            Ok(_) => {
-                self.known().unresolved.remove(&document.head.scope);
-            }
-            Err(StoreError::CommitUnknown) => {
-                self.known().unresolved.insert(document.head.scope);
-            }
-            Err(_) => {}
+        if !matches!(written, Err(StoreError::CommitUnknown)) {
+            open.scope = None;
+        }
+        // Either way the head is no longer the one that an earlier write was conditional on.
+        if matches!(written, Ok(_) | Err(StoreError::Fenced)) {
+            self.known().unresolved.remove(&scope);
         }
         written
     }

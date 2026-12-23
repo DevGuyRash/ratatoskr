@@ -40,6 +40,12 @@ pub(crate) const AUTHORITY_KEY: &str = "daemon-identity-authority";
 const RELEASE_KEY: &str = "daemon-release-signer";
 const ORG_FILE: &str = "daemon.org";
 
+/// The identity authority a runtime serves, once it has one, with the key that goes with it.
+type AuthorityInUse = Option<(
+    Arc<crate::identity_authority::LocalAuthority>,
+    Option<Arc<SigningKey>>,
+)>;
+
 /// One persistent SDK endpoint owned by the `run` process.
 #[derive(Clone)]
 pub struct EndpointRuntime {
@@ -77,14 +83,7 @@ pub struct EndpointRuntime {
     /// Whether this runtime belongs to an installed service (§17.5): its own, or that of an agent
     /// the service made. Whoever calls it has a credential the operator's agents hold too.
     installed: bool,
-    pub(crate) identity_authority: Arc<
-        Mutex<
-            Option<(
-                Arc<crate::identity_authority::LocalAuthority>,
-                Option<Arc<SigningKey>>,
-            )>,
-        >,
-    >,
+    pub(crate) identity_authority: Arc<Mutex<AuthorityInUse>>,
 }
 
 /// Public, non-secret identity material used to provision a pinned standalone broker.
@@ -191,6 +190,11 @@ impl BrokerSession {
                     tracing::debug!(outcome = %error.outcome(), "drop box duties deferred");
                 }
                 if client.connected(std::time::Duration::ZERO).await.is_ok()
+                    && let Err(error) = client.burn_copies().await
+                {
+                    tracing::debug!(outcome = %error.outcome(), "copies of burned messages stay for now");
+                }
+                if client.connected(std::time::Duration::ZERO).await.is_ok()
                     && let Err(error) = follow.flush_blob_deletions(client.as_ref(), 32).await
                 {
                     tracing::debug!(outcome = %error.outcome(), "attachments of burned messages stay for now");
@@ -291,6 +295,8 @@ impl EndpointRuntime {
     /// is never changed by a later call, except that what certifies it is renewed when that is
     /// due. `clock` tells the time to everything this endpoint decides.
     pub async fn open_at(state_dir: &Path, who: &EnrollAs, clock: Arc<dyn Clock>) -> Result<Self> {
+        #[cfg(any(unix, windows))]
+        crate::server::require_original(state_dir)?;
         let monitoring = crate::monitoring::load(state_dir)?;
         #[cfg(windows)]
         rtk_ipc::ensure_secure_socket_dir(state_dir)?;
@@ -333,7 +339,7 @@ impl EndpointRuntime {
         };
         let remote = load_remote_provision(state_dir)?;
         let pins = state_dir.join("kt-trust.rce");
-        let pinned = if remote.is_some() && pins.try_exists()? {
+        let log_pins = if remote.is_some() && pins.try_exists()? {
             let kt = crate::read_trust_bundle(&pins)
                 .map_err(|o| Error::refused(o, "enrollment KT pins"))?;
             if monitoring.as_ref().is_some_and(|config| config.kt != kt) {
@@ -354,7 +360,7 @@ impl EndpointRuntime {
         let trust = remote.as_ref().map_or_else(
             || local_trust.clone(),
             |provision| TrustAnchors {
-                kt: pinned.as_ref().unwrap_or(&local_trust.kt).clone(),
+                kt: log_pins.as_ref().unwrap_or(&local_trust.kt).clone(),
                 org_roots: provision_root.clone().into_iter().collect(),
                 broker: provision.broker,
                 release_signers: local_trust.release_signers.clone(),
@@ -512,7 +518,7 @@ impl EndpointRuntime {
             runtime.save_bootstrap(identity)?;
         }
         // Only a daemon with another org's broker and log pinned enrolls there.
-        if pinned.is_some() && !own_org {
+        if log_pins.is_some() && !own_org {
             runtime.enrollment = remote.map(Arc::new);
         }
         if let Some(config) = monitoring {

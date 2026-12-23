@@ -80,6 +80,8 @@ const NOT_BEGUN: &str = "the credential of this identity begins on a day that ha
 const OWN_OVERDUE: &str = "this installation has not been able to renew its own credential: the root key of its organization is missing here, was replaced, or was declared compromised";
 const MEMBER_OVERDUE: &str = "the identity authority of its organization has not renewed it: ask whoever runs that to start it";
 
+const REMOVED: &str = "somebody recovered this identity with its recovery code and removed this device. If that was not you, object within 72 hours of that recovery: `rtk daemon status` says how and until when";
+
 /// Whether the authority key that certifies this daemon's principal is kept here.
 async fn founded_here(runtime: &EndpointRuntime) -> bool {
     let Ok(identity) = runtime.endpoint().identity().await else {
@@ -107,6 +109,7 @@ pub(crate) async fn overdue(runtime: &EndpointRuntime) -> Vec<rtk_api::dto::Expi
         .await
         .into_iter()
         .chain(review)
+        .chain(crate::appeal::notices(runtime).await)
         .collect()
 }
 
@@ -149,6 +152,13 @@ pub(crate) async fn session_refusal(
         .await
         .is_ok_and(|expires| expires <= runtime.endpoint().now());
     if !lapsed {
+        let outcome = rtk_types::HasOutcome::outcome(&error);
+        if crate::appeal::may_be_removed(&outcome)
+            && crate::appeal::read(runtime).await.is_ok()
+            && !crate::appeal::notices(runtime).await.is_empty()
+        {
+            return Error::refused(Outcome::PolicyDenied, REMOVED);
+        }
         return crate::endpoint::assembly(error, context);
     }
     Error::refused(

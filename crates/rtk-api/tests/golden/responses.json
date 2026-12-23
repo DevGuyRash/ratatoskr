@@ -737,7 +737,8 @@
             "older_than_30_days": false,
             "grows_with_membership": false
           }
-        ]
+        ],
+        "version": 1
       },
       "status": "completed"
     },
@@ -8432,7 +8433,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.message.edit/3"
+    "schema": "cli.json.message.edit/4"
   },
   "message.read": {
     "operation": "message.read",

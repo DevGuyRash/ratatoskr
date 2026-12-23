@@ -2,10 +2,13 @@
 //!
 //! ```text
 //! rtk-broker [--restore] [--parent-stdin] <config.toml>
+//! rtk-broker --export-journal-key <state-dir> <new-file>
 //! ```
 //!
 //! `--restore` marks a start after loading the primary store from a backup (§19): the broker
-//! then fails closed over any journal that cannot prove its completeness. Logging follows
+//! then fails closed over any journal that cannot prove its completeness. `--export-journal-key`
+//! writes the key of a single broker's object-store journals to a private file, for the cluster it
+//! becomes. Logging follows
 //! `RUST_LOG` (default `info`); nothing secret is ever logged.
 #![forbid(unsafe_code)]
 
@@ -15,8 +18,24 @@ use std::process::ExitCode;
 use rtk_types::HasOutcome;
 
 fn usage() -> ExitCode {
-    eprintln!("usage: rtk-broker [--restore] [--parent-stdin] <config.toml>");
+    eprintln!(
+        "usage: rtk-broker [--restore] [--parent-stdin] <config.toml>\n       \
+         rtk-broker --export-journal-key <state-dir> <new-file>"
+    );
     ExitCode::from(2)
+}
+
+fn export_journal_key(mut args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
+    let (Some(state), Some(target), None) = (args.next(), args.next(), args.next()) else {
+        return usage();
+    };
+    match rtk_broker::export_journal_key(state.as_ref(), target.as_ref()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("rtk-broker: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -24,10 +43,14 @@ fn main() -> ExitCode {
 }
 
 fn serve() -> ExitCode {
+    let mut args = std::env::args_os().skip(1).peekable();
+    if args.next_if(|arg| arg == "--export-journal-key").is_some() {
+        return export_journal_key(args);
+    }
     let mut restore = false;
     let mut parent_stdin = false;
     let mut path: Option<PathBuf> = None;
-    for arg in std::env::args_os().skip(1) {
+    for arg in args {
         if arg == "--restore" {
             restore = true;
         } else if arg == "--parent-stdin" {
@@ -73,6 +96,9 @@ fn serve() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+        if let Some(why) = &broker.copied {
+            eprintln!("rtk-broker: this state is a copy: {why}");
+        }
         // One line a supervisor (or a test) can wait for.
         println!(
             "rtk-broker listening on {} mode {:?}",

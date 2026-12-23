@@ -266,7 +266,24 @@ fn write_once(path: &FsPath, contents: &[u8]) -> Result<()> {
     file.sync_all()?;
     Ok(())
 }
-/// The local names of the agents of the installation in `state`.
+/// Tell the installation what its person calls `agent`: when it asks them something, they read that
+/// name. Without it they read that it is an agent of theirs, and its ID.
+async fn named(
+    installation: &crate::endpoint::EndpointRuntime,
+    agent: rtk_types::PrincipalId,
+    name: &str,
+) {
+    if valid_agent_name(name)
+        && let Err(error) = installation
+            .endpoint()
+            .name_own_agent(agent, name.to_owned())
+            .await
+    {
+        tracing::warn!(%agent, %error, "the name of an agent is not known to its person's endpoint");
+    }
+}
+/// The local names of the agents of the installation in `state`, by the principal each one's own
+/// identity names: a folder's name says nothing of who lives in it.
 pub(crate) fn agent_names(
     state: &FsPath,
 ) -> std::collections::BTreeMap<rtk_types::PrincipalId, String> {
@@ -276,14 +293,10 @@ pub(crate) fn agent_names(
     agents
         .flatten()
         .filter_map(|entry| {
-            let directory = entry.file_name().into_string().ok()?;
-            let id = if cfg!(windows) {
-                directory.replacen('-', ":", 1)
-            } else {
-                directory
-            };
             let name = agent_name(&entry.path()).filter(|name| !name.is_empty())?;
-            Some((id.parse().ok()?, name))
+            let public = std::fs::read(entry.path().join("endpoint-bootstrap.rce")).ok()?;
+            let public: crate::endpoint::PublicBootstrap = rtk_codec::from_slice(&public).ok()?;
+            Some((public.identity.credential.statement.principal_id, name))
         })
         .collect()
 }
@@ -343,6 +356,7 @@ impl AgentState {
                 let principal = endpoint.principal();
                 match name {
                     Some(name) => {
+                        named(installation, principal, &name).await;
                         self.names.insert(principal, name);
                     }
                     None => self.unnamed.push(directory.to_owned()),
@@ -771,6 +785,7 @@ impl AgentDirectory {
         state
             .agents
             .insert(principal, (Some(token.id()), endpoint.clone(), directory));
+        named(&owner, principal, name).await;
         // Without a broker session the agent works offline until the installation has one.
         if owner.sequencer().await.is_ok()
             && let Err(error) = endpoint.attach_with(&owner).await
@@ -1237,7 +1252,16 @@ impl crate::ops::DispatchContext {
         let operation = rtk_api::OperationId::Confirm;
         let Some(code) = decision.code else {
             let (rendered, code) = crate::ceremony::shown(&runtime, proposal).await?;
-            let text = format!("{}Code: {code}", rendered.text);
+            // What is signed names these people by their IDs. The person reads beside it who they are.
+            let decision =
+                rtk_sdk::proposal_decision(&rendered.proposal).map_err(crate::ops::domain)?;
+            let mut who = String::new();
+            for principal in crate::ceremony::people(&decision) {
+                let is = runtime.endpoint().who(principal).await;
+                let is = is.map_err(crate::ops::domain)?;
+                who.push_str(&format!("Who this is about: {is}.\n"));
+            }
+            let text = format!("{who}{}Code: {code}", rendered.text);
             return reported(
                 operation,
                 Outcome::CeremonyRequired,

@@ -204,7 +204,10 @@ pub(crate) fn record(
         &crate::request_lifecycle::Change::Accept(signed.clone()),
         at,
     )?;
-    let key = crate::facts::device_key(ctx.tx, at, &ctx.inner.trust, sender, device)?;
+    let key = crate::facts::device_keys_at(ctx.tx, at, &ctx.inner.trust, sender, device)?
+        .into_iter()
+        .find(|key| signed.verify(key).is_ok())
+        .ok_or(SdkError::Outcome(Outcome::SignatureInvalid))?;
     let inputs = lifecycle_inputs(ctx, space, request)?;
     check_evidence(ctx, &held, &signed.statement.evidence, at, false)?;
     let mut lifecycle = crate::request_lifecycle::load(ctx, &held)?;

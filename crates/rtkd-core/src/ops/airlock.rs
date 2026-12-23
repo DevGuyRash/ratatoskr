@@ -24,7 +24,8 @@ pub(super) async fn dispatch(
                         .map(|item| AirlockItemView {
                             space: item.space,
                             sender: item.inviter,
-                            org: item.org,
+                            org: item.who.credential.map(|(_, org)| org),
+                            who: item.who.to_string(),
                             introduction: item.introduction,
                             direct: item.direct,
                             name: item.name,
@@ -159,9 +160,12 @@ impl DispatchContext {
             let Ok(client) = runtime.sequencer().await else {
                 return None;
             };
-            let kt = runtime.kt_reader().await.ok();
+            let kt = match runtime.kt_reader().await {
+                Ok(kt) => kt,
+                Err(error) => return Some(error.outcome()),
+            };
             let endpoint = runtime.endpoint();
-            let pass = endpoint.drive_introductions(&client, kt.as_ref()).await;
+            let pass = endpoint.drive_introductions(&client, Some(&kt)).await;
             let outcome = pass.err()?.outcome();
             tracing::debug!(%outcome, "an introduction waits for the next pass");
             Some(outcome)

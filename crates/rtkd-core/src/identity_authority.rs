@@ -324,6 +324,7 @@ async fn open_local(
                 rotation: change.rotation.clone(),
                 device_signature: change.device_signature,
                 announcement: None,
+                controllers: None,
             })
             .collect::<Vec<_>>();
         authority
@@ -524,7 +525,8 @@ pub(crate) async fn revoke(
                     principal: runtime.principal(),
                     device,
                 },
-                at: removal.statement.removed_at,
+                // The broker takes a request of now, and the removal may be dated later.
+                at: removal.statement.removed_at.min(runtime.endpoint().now()),
                 compromised_since: None,
             }
         }
@@ -532,8 +534,8 @@ pub(crate) async fn revoke(
     let rtk_proto::AuthorityEvent::Revocation {
         id,
         target,
-        at,
         compromised_since,
+        ..
     } = event
     else {
         return Err(Error::malformed("device authority event"));
@@ -542,7 +544,9 @@ pub(crate) async fn revoke(
     let mut record = rtk_identity::RevocationRecord {
         id,
         target,
-        sequenced_at: at,
+        // When it is asked for, not when the removal was signed: the first attempt may have found
+        // no broker, and one that arrives much later is refused as a replay.
+        sequenced_at: runtime.endpoint().now(),
         compromised_since,
         journal_position: None,
     };
