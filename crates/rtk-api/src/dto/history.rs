@@ -252,6 +252,9 @@ pub struct SentIntroductionView {
     /// How it ended without the recipient in the space; none while it waits, whatever it waits for.
     #[schemars(with = "Option<Via<Outcome>>")]
     pub outcome: Option<Outcome>,
+    /// Who ended it through the space: its administrator, or the sender on another device.
+    #[schemars(with = "Option<Via<PrincipalId>>")]
+    pub ended_by: Option<PrincipalId>,
     /// What happens to the recipient before it is asked, where that is more than the invitation.
     pub notice: Option<String>,
 }
