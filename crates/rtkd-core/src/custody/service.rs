@@ -65,8 +65,8 @@ fn stated(installation: &Installation) -> impl FnOnce([u8; 32]) -> ConformanceIn
                     CustodianClass::Sc3
                 },
                 signed_build_statement: record.is_ok(),
-                // What the statement says once published. Until the client reports that it is,
-                // the custodian withholds the class (`establish_conformance`).
+                // The statement is of the class once it is published. Until the client reports that
+                // it is, the custodian withholds the class (`establish_conformance`).
                 kt_digest_bound: true,
                 every_construction_listed: true,
                 reproducible_harness_pass: record.is_ok(),
@@ -393,7 +393,7 @@ impl ServicePeer {
             || statement.build_digest != self.installation.build()
             || statement.constructions != [CONSTRUCTION]
             || statement.claimed != CustodianClass::Sc2
-            || statement.earned != CustodianClass::Sc2
+            || statement.earned_once_published != CustodianClass::Sc2
         {
             return Err(Error::absent(
                 "the custodian's conformance statement does not describe this installation",

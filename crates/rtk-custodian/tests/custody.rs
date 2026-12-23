@@ -814,7 +814,7 @@ async fn the_conformance_statement_is_truthful_about_class_and_basis() {
         .unwrap();
     assert_eq!(body.build_digest, [7; 32]);
     assert_eq!(body.custodian_key, custodian.identity().custodian_key);
-    assert_eq!(body.earned, CustodianClass::Sc1);
+    assert_eq!(body.earned_once_published, CustodianClass::Sc1);
     assert!(!body.attested);
     assert_eq!(body.attested_until, None);
     assert_eq!(
@@ -857,7 +857,7 @@ async fn the_conformance_statement_is_truthful_about_class_and_basis() {
             .conformance_statement(&input)
             .unwrap()
             .statement
-            .earned,
+            .earned_once_published,
         CustodianClass::Sc2
     );
 }
