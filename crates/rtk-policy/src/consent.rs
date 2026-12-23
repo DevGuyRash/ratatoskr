@@ -877,6 +877,30 @@ pub fn reference_agent_manifest(
     })
 }
 
+/// The rules of `manifest` that accept more than `reference` does (F3): what its reviewer has to
+/// see before approving it.
+pub fn loosenings<'a>(
+    reference: &ConsentManifest,
+    manifest: &'a ConsentManifest,
+) -> Vec<&'a ConsentRule> {
+    manifest
+        .rules
+        .iter()
+        .filter(|rule| {
+            let mut candidate = reference.clone();
+            candidate.version = reference.version + 1;
+            candidate.base_version = Some(reference.version);
+            candidate.rules.retain(|old| {
+                old.subject() != rule.subject()
+                    || old.action() != rule.action()
+                    || old.scope() != rule.scope()
+            });
+            candidate.rules.push((*rule).clone());
+            validate_narrowing(reference, &candidate).is_err()
+        })
+        .collect()
+}
+
 /// Renew one F3 allowance. The approval service may renew from a version reviewed no more than
 /// 90 days ago; every renewed rule receives its own 30-day expiry.
 pub fn renew_allow_rule(

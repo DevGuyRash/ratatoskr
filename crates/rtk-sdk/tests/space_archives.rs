@@ -74,6 +74,7 @@ impl World {
             policy: None,
             confidentiality: rtk_types::Confidentiality::Sealed,
             discoverability: rtk_types::Discoverability::Private,
+            verified_within: None,
             retention: None,
             group: GroupPolicy {
                 history: HistoryPolicy::Archive {
