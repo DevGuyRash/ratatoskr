@@ -117,6 +117,7 @@ fn park(ctx: &mut Ctx<'_>, space: SpaceId, entry: &Entry, authorized: bool) -> R
     let Some((tombstone, _)) = &entry.statement.proof else {
         return Ok(());
     };
+    crate::facts::forget_verification(ctx.tx, tombstone)?;
     let statement = &tombstone.statement;
     let key = seq_key(space, statement.seq);
     ctx.tx.put(
