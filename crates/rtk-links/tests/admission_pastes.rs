@@ -636,98 +636,30 @@ fn exact_handles_display_org_rate_limit_and_hide_reserved() {
 }
 
 #[test]
-fn dropbox_screening_authenticates_importer_and_binds_the_actual_mls_message() {
+fn a_secret_deposit_names_a_depositor_that_signed_it_and_only_its_custodian_opens_it() {
     for secret in [false, true] {
         let mut s = spec(19, LinkLevel::L1, LinkVerb::Post);
         s.receiver.as_mut().unwrap().secret = secret;
         let plan = machine::prepare(s, &authority(), NOW, &registry()).unwrap();
         let d = plan.declaration();
-        let ciphertext =
-            age::encrypt(&drop_identity().to_public(), b"{\"operation\":\"act\"}").unwrap();
+        let ciphertext = age::encrypt(&drop_identity().to_public(), b"content").unwrap();
         assert!(Deposit::from_age(d, (!secret).then_some(creator()), ciphertext.clone()).is_err());
         let deposit = Deposit::from_age(d, secret.then_some(creator()), ciphertext).unwrap();
-        let (screened, receiver) = screened_deposit(d, &deposit);
-        screened.verify(d, &deposit, &receiver).unwrap();
-        assert_eq!(screened.header.statement.wake_requested, WakeLevel::None);
-        assert_eq!(screened.header.statement.op_class, OpClass::Inform);
-        assert_eq!(screened.receipt.statement.trust_floor, "external");
+        let accepted = acceptance(&deposit).statement;
+        assert_eq!(accepted.trust_floor, "external");
+        assert!(accepted.poster.starts_with("link:"));
+        assert_eq!(accepted.importer, secret.then_some(creator()));
         assert_eq!(
-            screened.header.statement.kind,
-            if secret { Kind::Secret } else { Kind::External }
+            accepted.origin,
+            secret.then_some(rtk_proto::IngestOrigin::Import)
         );
-        assert!(screened.receipt.statement.poster.starts_with("link:"));
-        let mut substituted = screened.clone();
-        substituted.ciphertext.push(1);
-        assert!(substituted.verify(d, &deposit, &receiver).is_err());
-        // A receiver-signed screen still cannot introduce wake authority. Re-sign both
-        // layers so the independent wake guard is the only reason for refusal.
-        let world = mls::World::new();
-        let device = world.device_for(201, receiver.principal, KeyCustody::PrincipalHeld);
-        let mut wake = screened.clone();
-        wake.header.statement.wake_requested = WakeLevel::Normal;
-        wake.header = device.signer.sign_statement(wake.header.statement).unwrap();
-        wake.receipt.statement.message_digest = rtk_proto::tagged_digest(
-            "ratatoskr.dropbox.message/1",
-            &(&wake.header, &wake.ciphertext),
-        )
-        .unwrap();
-        wake.receipt = device
-            .signer
-            .sign_statement(wake.receipt.statement)
-            .unwrap();
-        assert!(wake.verify(d, &deposit, &receiver).is_err());
-        if secret {
-            assert_eq!(
-                screened.receipt.statement.origin,
-                Some(rtk_proto::IngestOrigin::Import)
-            );
-            assert_eq!(screened.receipt.statement.importer, Some(creator()));
-            assert!(deposit.open_external(d, &drop_identity()).is_err());
-            let mut wrong_digest = deposit
-                .authorize(&certificate(), &signer())
-                .unwrap()
-                .statement;
-            wrong_digest.digest[0] ^= 1;
-            let wrong_digest = Signed::sign(wrong_digest, &signer()).unwrap();
-            assert!(
-                PreparedDeposit::secret(
-                    d,
-                    &deposit,
-                    &wrong_digest,
-                    &certificate(),
-                    imported_payload(d.expiry),
-                    rtk_crypto::FrankingKey::from_bytes([19; 32]),
-                    |_| Ok(())
-                )
-                .is_err()
-            );
-            let mut auth = deposit.authorize(&certificate(), &signer()).unwrap();
-            auth.statement.depositor = PrincipalId::from_bytes([99; 16]);
-            assert!(
-                rtk_links::dropbox::PreparedDeposit::secret(
-                    d,
-                    &deposit,
-                    &auth,
-                    &certificate(),
-                    imported_payload(d.expiry),
-                    rtk_crypto::FrankingKey::from_bytes([19; 32]),
-                    |_| Ok(())
-                )
-                .is_err()
-            );
-        } else {
-            assert!(
-                rtk_links::dropbox::PreparedDeposit::external(
-                    d,
-                    &deposit,
-                    &drop_identity(),
-                    rtk_crypto::FrankingKey::from_bytes([19; 32]),
-                    NOW,
-                    |_| Err(Error::new(Outcome::PolicyDenied, "screen rejected"))
-                )
-                .is_err()
-            );
-        }
+        assert_eq!(deposit.open_external(d, &drop_identity()).is_err(), secret);
+        let someone_else = rtk_proto::DeviceCertificate {
+            principal: PrincipalId::from_bytes([99; 16]),
+            ..certificate()
+        };
+        assert!(deposit.authorize(&someone_else, &signer()).is_err());
+        assert!(DepositAcceptance::of(&deposit, &someone_else).is_err());
     }
 }
 
@@ -856,7 +788,6 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
         .await
         .unwrap();
     let store = LinkStore {
-        pending_deposits: &Default::default(),
         primary: &primary,
         authority: &journal,
         space: space(),
