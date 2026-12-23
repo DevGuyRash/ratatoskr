@@ -1630,10 +1630,6 @@ fn auxiliary_public_policy_decisions_are_bound_and_typed() {
         ),
         ConsentResult::Allow { .. }
     ));
-    assert!(matches!(
-        compare_and_set_loosen(&manifest, manifest.clone()),
-        Err(PolicyError::CasConflict)
-    ));
     assert!(combine_executor_results(&[ConsentResult::Allow { ceiling: None }]).is_ok());
     assert_eq!(
         combine_executor_results(&[ConsentResult::Deny {

@@ -172,6 +172,15 @@ pub(crate) fn authority_record(body: &[u8]) -> BrokerResult<(AuthorityEvent, Aut
     Ok((record.event, record.data))
 }
 
+/// The authority event in an entry of a scope that also holds certified enrollment statuses, which
+/// are no events of their own: `None` for one of those.
+pub(crate) fn recorded_event(body: &[u8]) -> BrokerResult<Option<(AuthorityEvent, AuthorityData)>> {
+    if decode::<crate::wire::PrincipalStatusSubmit>(body).is_ok() {
+        return Ok(None);
+    }
+    authority_record(body).map(Some)
+}
+
 #[cfg(test)]
 #[path = "journal_vectors.rs"]
 mod vectors;
@@ -889,6 +898,17 @@ where
             .await?)
     }
 
+    /// The quiet hours a principal last chose, and when.
+    pub(crate) async fn quiet_hours(
+        &self,
+        principal: PrincipalId,
+    ) -> BrokerResult<Option<(Timestamp, Option<rtk_types::QuietHours>)>> {
+        self.authority_state(Scope::Principal(principal), quiet_hours_key())
+            .await?
+            .map(|bytes| crate::wire::decode(&bytes))
+            .transpose()
+    }
+
     /// Whether `device` (of `principal`) or `principal` is revoked, from the applied authority
     /// journal.
     pub(crate) async fn is_revoked(
@@ -1190,6 +1210,11 @@ pub(crate) fn consent_filter_key() -> rtk_proto::DedupKey {
     state_key("consent-filter", &[])
 }
 
+/// The state key of a principal's quiet hours.
+fn quiet_hours_key() -> rtk_proto::DedupKey {
+    state_key("quiet-hours", &[])
+}
+
 /// The state key of a principal's visibility (in the principal's scope).
 pub(crate) fn visibility_key() -> rtk_proto::DedupKey {
     state_key("visibility", &[])
@@ -1230,7 +1255,7 @@ pub(crate) fn space_state_key() -> rtk_proto::DedupKey {
 
 /// A space's sequencing state, read and written under its fence in every sequenced
 /// transaction (§19: decisions re-read stored state under the lock).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct SpaceState {
     /// The next sequence number (mirrors the store's own counter; checked on every append).
     pub(crate) next_seq: rtk_types::Seq,
@@ -1242,6 +1267,68 @@ pub(crate) struct SpaceState {
     pub(crate) policy_generation: rtk_types::Generation,
     /// The authority-journal position through which notices have been sequenced.
     pub(crate) noticed_through: u64,
+    /// The latest controls of members that could change authority when they were sequenced. A space
+    /// without any keeps the shape stored before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) changes: Option<AuthorityChanges>,
+}
+
+impl<'de> Deserialize<'de> for SpaceState {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            next_seq: rtk_types::Seq,
+            epoch: u64,
+            roster_version: u64,
+            policy_generation: rtk_types::Generation,
+            noticed_through: u64,
+            #[serde(default)]
+            changes: crate::wire::compat::Newer<Option<AuthorityChanges>>,
+        }
+        let fields: Fields = crate::wire::compat::fields(deserializer)?;
+        Ok(Self {
+            next_seq: fields.next_seq,
+            epoch: fields.epoch,
+            roster_version: fields.roster_version,
+            policy_generation: fields.policy_generation,
+            noticed_through: fields.noticed_through,
+            changes: fields.changes.0,
+        })
+    }
+}
+
+/// Where the latest control that may have changed authority was sequenced, and the latest one of any
+/// other device: what a commit has to have seen, whoever its committer is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AuthorityChanges {
+    pub(crate) last: (rtk_types::Seq, DeviceId),
+    pub(crate) other: Option<(rtk_types::Seq, DeviceId)>,
+}
+
+impl AuthorityChanges {
+    /// `device` sent one at `seq`, after all of `earlier`.
+    pub(crate) fn then(earlier: Option<Self>, seq: rtk_types::Seq, device: DeviceId) -> Self {
+        let other = earlier.and_then(|earlier| {
+            if earlier.last.1 == device {
+                earlier.other
+            } else {
+                Some(earlier.last)
+            }
+        });
+        Self {
+            last: (seq, device),
+            other,
+        }
+    }
+    /// Where the latest one of a device other than `committer` is.
+    pub(crate) fn beside(&self, committer: DeviceId) -> Option<rtk_types::Seq> {
+        if self.last.1 == committer {
+            self.other.map(|(seq, _)| seq)
+        } else {
+            Some(self.last.0)
+        }
+    }
 }
 
 impl Default for SpaceState {
@@ -1252,6 +1339,7 @@ impl Default for SpaceState {
             roster_version: 0,
             policy_generation: rtk_types::Generation(0),
             noticed_through: 0,
+            changes: None,
         }
     }
 }
@@ -1413,6 +1501,10 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                 tx.put(consent_filter_key(), store_encode(&(*version, filter))?)
                     .await
             }
+            AuthorityEvent::QuietHoursChange { at, hours, .. } => {
+                tx.put(quiet_hours_key(), store_encode(&(*at, *hours))?)
+                    .await
+            }
             AuthorityEvent::VisibilityChange { visibility, .. } => {
                 tx.put(visibility_key(), store_encode(visibility)?).await
             }
@@ -1440,6 +1532,9 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
             } => {
                 tx.put(registration_removed_key(*registration), store_encode(kind)?)
                     .await
+            }
+            AuthorityEvent::OrgRoot { org, statement } => {
+                crate::org_root::apply(tx, *org, statement).await
             }
             AuthorityEvent::DeviceRemoval { device, .. } => {
                 tx.put(state_key("device-removed", device.as_bytes()), Vec::new())

@@ -250,29 +250,32 @@ impl Endpoint {
         &self,
         message: MessageRef,
     ) -> Result<Signed<ProjectionManifest>> {
-        self.run_changed(move |ctx| {
-            if let Err(outcome) = crate::dispatch::retention_gate(ctx, message)? {
-                return Ok(Err(outcome));
-            }
-            let manifest: Signed<ProjectionManifest> = ctx
-                .tx
-                .get(MANIFEST, &seq_key(message.space, message.seq))?
-                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            manifest
-                .verify(
-                    &crate::receive::verdict(crate::evidence::historical_signer(
-                        ctx,
-                        manifest.statement.projector,
-                        &manifest,
-                    ))?
-                    .map_err(|_| crate::store::corrupt("projection manifest signer"))?,
-                )
-                .map_err(|_| crate::store::corrupt("projection manifest"))?;
-            Ok(Ok(manifest))
+        self.run_changed(move |ctx| match held_manifest(ctx, message) {
+            Err(SdkError::Outcome(outcome)) => Ok(Err(outcome)),
+            manifest => manifest.map(Ok),
         })
         .await?
         .map_err(SdkError::Outcome)
     }
+}
+
+/// The authenticated manifest of a managed derivative this endpoint holds and may still read.
+pub(crate) fn held_manifest(
+    ctx: &Ctx<'_>,
+    message: MessageRef,
+) -> Result<Signed<ProjectionManifest>> {
+    crate::dispatch::retention_gate(ctx, message)?.map_err(SdkError::Outcome)?;
+    let manifest: Signed<ProjectionManifest> = ctx
+        .tx
+        .get(MANIFEST, &seq_key(message.space, message.seq))?
+        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    let signer = crate::evidence::historical_signer(ctx, manifest.statement.projector, &manifest);
+    let signer = crate::receive::verdict(signer)?
+        .map_err(|_| crate::store::corrupt("projection manifest signer"))?;
+    manifest
+        .verify(&signer)
+        .map_err(|_| crate::store::corrupt("projection manifest"))?;
+    Ok(manifest)
 }
 
 fn check_selection(plan: &ExportSelection) -> Result<()> {
@@ -709,6 +712,11 @@ fn prepare(
         let held = crate::receive::message(ctx.tx, source, reference.seq)?
             .filter(|m| m.reference() == *reference && m.has_content())
             .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+        // A copy would be this device's own message, readable without end: a message whose views
+        // are counted is copied only by the device that wrote it (§8.4).
+        if crate::dispatch::views_limited(&held) {
+            return Err(Outcome::PolicyDenied.into());
+        }
         let permits = |right: &str| {
             if record.policy.rules(me).is_some_and(|rules| {
                 rules

@@ -105,19 +105,21 @@ impl Log {
         if !devices.contains(&certificate) {
             devices.push(certificate);
         }
+        let entry = KtEntry {
+            principal,
+            devices: devices.clone(),
+            custodian_keys: Vec::new(),
+            credentials: Vec::new(),
+            controller_set: None,
+            attributes,
+        };
+        self.record_entry(entry, now)
+    }
+    /// The proof of `entry` as its principal's current one.
+    pub fn record_entry(&mut self, entry: KtEntry, now: Timestamp) -> KtProof {
+        let principal = entry.principal;
         self.log
-            .append(
-                LookupIdentifier::Principal(principal),
-                KtEntry {
-                    principal,
-                    devices: devices.clone(),
-                    custodian_keys: Vec::new(),
-                    credentials: Vec::new(),
-                    controller_set: None,
-                    attributes,
-                },
-                now,
-            )
+            .append(LookupIdentifier::Principal(principal), entry, now)
             .unwrap();
         let mut checkpoint = CheckpointNote::sign(self.log.head(), &log_key()).unwrap();
         for seed in [1, 2] {

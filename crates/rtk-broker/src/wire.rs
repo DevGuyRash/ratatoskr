@@ -99,8 +99,16 @@ pub mod ops {
     pub const REVOKE: &str = "authority.revoke";
     /// [`PrincipalStatusSubmit`](super::PrincipalStatusSubmit).
     pub const PRINCIPAL_STATUS: &str = "authority.principal-status";
+    /// [`OrgRootSubmit`](super::OrgRootSubmit).
+    pub const ORG_ROOT_SUBMIT: &str = "authority.org-root-submit";
+    /// [`OrgRootRead`](super::OrgRootRead).
+    pub const ORG_ROOT_READ: &str = "authority.org-root-read";
+    /// [`OrgRoots`](super::OrgRoots).
+    pub const ORG_ROOTS: &str = "authority.org-roots";
     /// [`ConsentFilterSubmit`](super::ConsentFilterSubmit).
     pub const CONSENT_FILTER: &str = "authority.consent-filter";
+    /// [`QuietHoursSubmit`](super::QuietHoursSubmit).
+    pub const QUIET_HOURS: &str = "authority.quiet-hours";
     /// [`GrantFence`](super::GrantFence).
     pub const GRANT_FENCE: &str = "authority.grant-fence";
     /// [`AuthorityAck`](super::AuthorityAck).
@@ -749,6 +757,27 @@ pub struct PrincipalStatusSubmit {
     pub status: Signed<PrincipalStatus>,
 }
 
+/// A rotation or compromise of an org's root (§18.6). It proves itself, so any device may bring it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrgRootSubmit {
+    /// The statement.
+    pub statement: rtk_identity::OrgRootStatement,
+}
+
+/// Ask for the statements this broker holds about an org's root.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrgRootRead {
+    /// The org.
+    pub org: OrgId,
+}
+
+/// The statements about an org's root, oldest first; the reader checks each itself.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrgRoots {
+    /// The statements.
+    pub statements: Vec<rtk_identity::OrgRootStatement>,
+}
+
 /// A principal's broker-enforced consent filter (§12.9): the opted-in coarse rules, published
 /// as a manifest projection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -757,6 +786,15 @@ pub struct ConsentFilterSubmit {
     pub version: u64,
     /// The opted-in projection.
     pub projection: rtk_proto::BrokerConsentFilter,
+}
+
+/// The quiet hours the broker applies when it grants a wake of the caller's principal (§11.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuietHoursSubmit {
+    /// When the principal chose them. The latest choice stands.
+    pub at: Timestamp,
+    /// The hours, or none.
+    pub hours: Option<rtk_types::QuietHours>,
 }
 
 /// Publish or update the caller's own directory card (§13.1). The first publication lists the
@@ -831,7 +869,7 @@ pub enum PushPlatform {
 pub struct PushRegister {
     /// The platform.
     pub platform: PushPlatform,
-    /// The platform's device token.
+    /// The platform's device token. An empty one withdraws the device's registration.
     #[serde(with = "serde_bytes")]
     pub token: Vec<u8>,
 }
@@ -1208,6 +1246,8 @@ frame_body!(WebhookDeclare, AUTHORITY_CAP, ops::WEBHOOK_DECLARE);
 pub struct WebhookGet {
     pub space: SpaceId,
     pub registration: rtk_types::RegistrationId,
+    /// What its owner has read of the space.
+    pub after: rtk_types::Seq,
 }
 frame_body!(WebhookGet, AUTHORITY_CAP, ops::WEBHOOK_GET);
 
@@ -1246,6 +1286,9 @@ pub struct NotifyGet {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotifyStatus {
     pub removed: bool,
+    /// The last thing this space sequenced, for a webhook's owner: whoever decides by what the
+    /// space says now has to have read that far.
+    pub through: rtk_types::Seq,
 }
 frame_body!(NotifyGet, AUTHORITY_CAP, ops::NOTIFY_GET);
 frame_body!(NotifyStatus, AUTHORITY_CAP, ops::NOTIFY_STATUS);
@@ -1360,7 +1403,11 @@ frame_body!(KtRead, AUTHORITY_CAP, ops::KT_READ);
 frame_body!(KtCurrent, AUTHORITY_CAP, ops::KT_CURRENT);
 frame_body!(RevokeSubmit, AUTHORITY_CAP, ops::REVOKE);
 frame_body!(PrincipalStatusSubmit, AUTHORITY_CAP, ops::PRINCIPAL_STATUS);
+frame_body!(OrgRootSubmit, AUTHORITY_CAP, ops::ORG_ROOT_SUBMIT);
+frame_body!(OrgRootRead, AUTHORITY_CAP, ops::ORG_ROOT_READ);
+frame_body!(OrgRoots, AUTHORITY_CAP, ops::ORG_ROOTS);
 frame_body!(ConsentFilterSubmit, AUTHORITY_CAP, ops::CONSENT_FILTER);
+frame_body!(QuietHoursSubmit, AUTHORITY_CAP, ops::QUIET_HOURS);
 frame_body!(AuthorityAck, AUTHORITY_CAP, ops::AUTHORITY_ACK);
 frame_body!(CardPublish, AUTHORITY_CAP, ops::CARD_PUBLISH);
 frame_body!(CardEdit, AUTHORITY_CAP, ops::CARD_EDIT);
@@ -1747,6 +1794,30 @@ pub struct TrustAnchor {
     pub namespace: Option<Signed<rtk_identity::OrgNamespace>>,
     /// Whether the org is untrusted: its principals are probationary (§13.3).
     pub probationary: bool,
+    /// The generation of `root`: how often the org had rotated its root when it was pinned.
+    #[serde(default)]
+    pub generation: u64,
+    /// The org's signers, whose threshold a rotation of `root` needs (§18.6). Without them the
+    /// root changes only by pinning another here.
+    #[serde(default)]
+    pub signers: Option<rtk_identity::OrgSigners>,
+}
+
+impl TrustAnchor {
+    /// The root as this anchor pins it, with its generation, signers, namespace and the online
+    /// keys certified under it.
+    pub fn org_root(&self) -> Result<rtk_identity::OrgRoot, rtk_identity::IdentityError> {
+        let mut root = rtk_identity::OrgRoot::new(self.org, self.root)
+            .pinned(self.generation, self.signers.clone())?;
+        if let Some(namespace) = &self.namespace {
+            root.pin_namespace(namespace)?;
+        }
+        for authority in &self.authorities {
+            // One this root did not sign certifies nothing.
+            let _ = root.recertify(authority.clone());
+        }
+        Ok(root)
+    }
 }
 
 /// One record of a space log.
@@ -2027,6 +2098,15 @@ pub enum JournalAdmission {
     Admitted(Box<Signed<crate::identity_admission::AdmissionReceipt>>),
 }
 
+/// How the principal of a roster entry came by a join link (§13.5): the link, who created it, and
+/// the threads it may send in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Guest {
+    pub link: rtk_types::LinkId,
+    pub creator: PrincipalId,
+    pub threads: BTreeSet<rtk_types::ThreadId>,
+}
+
 /// A member device's place in a space: its principal, its key, and the position it joined at
 /// (`0` for the space's creator, the adding commit's position for every other device).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -2052,6 +2132,10 @@ pub struct RosterEntry {
     /// have a status, so omitting wire metadata never grants journal authority by default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub journal_admission: Option<JournalAdmission>,
+    /// The join link the principal came by, whose threads bound what it sends (§13.5). The
+    /// sequencer takes it from its own ticket; a member that came otherwise has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guest: Option<Guest>,
 }
 
 impl<'de> Deserialize<'de> for RosterEntry {
@@ -2068,9 +2152,12 @@ impl<'de> Deserialize<'de> for RosterEntry {
             consent: compat::Newer<Option<Signed<JoinConsent>>>,
             #[serde(default)]
             journal_admission: compat::Newer<Option<JournalAdmission>>,
+            #[serde(default)]
+            guest: compat::Newer<Option<Guest>>,
         }
         let fields: Fields = compat::fields(deserializer)?;
         Ok(RosterEntry {
+            guest: fields.guest.0,
             principal: fields.principal,
             certificate: fields.certificate,
             joined_at: fields.joined_at,

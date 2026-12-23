@@ -431,7 +431,7 @@ fn https(env: &Env, remote: &str) -> Https {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_person_finds_a_forum_joins_it_knowingly_and_posts() {
     let env = Env::new(Backend::Sqlite).await.unwrap();
-    let (mut daemons, broker, remote) = moderated_team(&env, &["", ""], Some(1)).await;
+    let (mut daemons, broker, remote) = moderated_team(&env, &["", ""], 1).await;
     let (bob, alice) = (daemons.pop().unwrap(), daemons.pop().unwrap());
     attach(&alice, &remote).await;
     let me = attach(&bob, &remote).await.principal;

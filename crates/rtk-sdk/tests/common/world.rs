@@ -1,4 +1,5 @@
 //! A deployment with the real broker over WSS and HTTPS, for tests of links (PRD §13.4–13.8).
+#![allow(dead_code)]
 
 use std::sync::Arc;
 
@@ -56,7 +57,12 @@ pub async fn broker_world(kind: PrincipalKind, custody: rtk_types::KeyCustody) -
 }
 
 pub fn broker_pki() -> crate::common::Pki {
-    let mut pki = crate::common::system_pki();
+    broker_pki_at(Arc::new(rtk_env::SystemClock))
+}
+
+/// As [`broker_pki`], on `clock`.
+pub fn broker_pki_at(clock: Arc<dyn rtk_env::Clock>) -> crate::common::Pki {
+    let mut pki = crate::common::Pki::new(clock);
     // The endpoint pins the broker's key: derive both from one seed.
     let mut seed = [0u8; 32];
     rtk_crypto::hkdf_sha256(
@@ -114,6 +120,8 @@ pub async fn connect_world(pki: crate::common::Pki, alice: Member) -> World {
         authorities: vec![pki.authority_cert.clone()],
         namespace: None,
         probationary: false,
+        generation: 0,
+        signers: None,
     }])
     .start()
     .await

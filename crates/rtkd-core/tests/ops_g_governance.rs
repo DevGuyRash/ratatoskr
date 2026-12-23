@@ -936,7 +936,8 @@ async fn a_request_into_a_host_confidential_space_is_not_approved_without_a_comp
     let c = api::Api::start(f.dirs[2].path(), f.members[2].clone()).await;
     let request = api::completed(
         c.call::<ops::Join>(&JoinRequest {
-            space: f.space,
+            space: Some(f.space),
+            link: None,
             note: "let me in".into(),
             introduction: None,
         })
@@ -977,9 +978,10 @@ async fn a_rejected_join_offer_notifies_the_requester() {
     let c = api::Api::start(f.dirs[2].path(), f.members[2].clone()).await;
     let request = api::completed(
         c.call::<ops::Join>(&JoinRequest {
-            space: f.space,
+            space: Some(f.space),
             note: "request with a malformed offer".into(),
             introduction: None,
+            link: None,
         })
         .await,
     )
@@ -1047,7 +1049,7 @@ async fn a_rejected_join_offer_notifies_the_requester() {
         .unwrap();
     drop(client);
     let c = api::Api::start(f.dirs[2].path(), f.members[2].clone()).await;
-    until(async || matches!(c.call::<ops::RequestGet>(&RequestRef { space: f.space, request }).await.reply, Reply::Completed { result } if result.outcome == Some(Outcome::NotAdmitted))).await;
+    until(async || matches!(c.call::<ops::RequestGet>(&RequestRef { space: f.space, request }).await.reply, Reply::Completed { result } if result.status.outcome == Some(Outcome::NotAdmitted))).await;
     // The approver marks the exchange failed once the broker has taken the decline for the
     // requester, so the requester can see the result first: wait for the approver's own record.
     until(async || {
@@ -1113,9 +1115,10 @@ async fn join_and_decline_are_sealed_guarded_and_resume_after_restart() {
     let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
     let c = api::Api::start(f.dirs[2].path(), f.members[2].clone()).await;
     let join = JoinRequest {
-        space: f.space,
+        space: Some(f.space),
         note: "untrusted sealed note".into(),
         introduction: None,
+        link: None,
     };
     let first = api::completed(c.call::<ops::Join>(&join).await);
     assert_eq!(first.state, RequestStateView::Submitted);
@@ -1172,7 +1175,7 @@ async fn join_and_decline_are_sealed_guarded_and_resume_after_restart() {
     // The queued decision reaches requester and inviter through independent async paths.
     until(async || {
         for viewer in [&a, &c] {
-            if !matches!(viewer.call::<ops::RequestGet>(&RequestRef { space: f.space, request: first.request }).await.reply, Reply::Completed { result } if result.outcome == Some(Outcome::NotAdmitted)) {
+            if !matches!(viewer.call::<ops::RequestGet>(&RequestRef { space: f.space, request: first.request }).await.reply, Reply::Completed { result } if result.status.outcome == Some(Outcome::NotAdmitted)) {
                 return false;
             }
         }
@@ -1297,7 +1300,8 @@ async fn join_and_decline_are_sealed_guarded_and_resume_after_restart() {
                     request: second.request,
                 })
                 .await,
-            );
+            )
+            .status;
             assert!(
                 progress.outcome.is_none(),
                 "join validation failed: {progress:?}"
@@ -2075,7 +2079,8 @@ async fn a_role_lets_a_member_admit_whom_it_approves_and_remove_whom_it_administ
     let admitted = async || {
         let request = api::completed(
             c.call::<ops::Join>(&JoinRequest {
-                space: f.space,
+                space: Some(f.space),
+                link: None,
                 note: "may I".into(),
                 introduction: None,
             })
@@ -2102,8 +2107,8 @@ async fn a_role_lets_a_member_admit_whom_it_approves_and_remove_whom_it_administ
                 request,
             };
             let progress = api::completed(c.call::<ops::RequestGet>(&input).await);
-            assert_eq!(progress.outcome, None, "{progress:?}");
-            progress.accepted
+            assert_eq!(progress.status.outcome, None, "{progress:?}");
+            progress.status.accepted
         })
         .await;
     };

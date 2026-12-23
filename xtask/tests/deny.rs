@@ -11,13 +11,13 @@ fn write(path: &Path, text: &str) {
     std::fs::write(path, text).expect("write fixture file");
 }
 
-/// A crate `twice` at `version` in `<dir>/twice-<version>`, outside the fixture workspace.
-fn twice(dir: &Path, version: &str) {
-    let root = dir.join(format!("twice-{version}"));
+/// A crate `name` at `version` in `<dir>/<name>-<version>`, outside the fixture workspace.
+fn package(dir: &Path, name: &str, version: &str) {
+    let root = dir.join(format!("{name}-{version}"));
     write(
         &root.join("Cargo.toml"),
         &format!(
-            "[package]\nname = \"twice\"\nversion = \"{version}\"\nedition = \"2024\"\npublish = false\n"
+            "[package]\nname = \"{name}\"\nversion = \"{version}\"\nedition = \"2024\"\npublish = false\n"
         ),
     );
     write(&root.join("src/lib.rs"), "");
@@ -51,8 +51,8 @@ fn bans(dir: &Path, deps: &str) -> Output {
 #[test]
 fn two_versions_of_one_crate_fail_the_bans_check() {
     let dir = tempfile::tempdir().expect("temporary directory");
-    twice(dir.path(), "1.0.0");
-    twice(dir.path(), "2.0.0");
+    package(dir.path(), "twice", "1.0.0");
+    package(dir.path(), "twice", "2.0.0");
 
     let one = bans(
         dir.path(),
@@ -75,6 +75,65 @@ fn two_versions_of_one_crate_fail_the_bans_check() {
         stderr.contains("error[duplicate]") && stderr.contains("'twice'"),
         "the failure names the duplicate:\n{stderr}"
     );
+}
+
+/// The review of RUSTSEC-2026-0387 and RUSTSEC-2026-0620 (docs/DEPENDENCIES.md) covers today's
+/// dependants and versions. A crate that starts to depend on any package on those paths fails, and
+/// so does every other affected version, pre-releases included; the patched versions pass.
+#[test]
+fn a_new_dependant_or_affected_version_of_the_reviewed_curve_crates_fails() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let banned = |name: &str, version: &str| {
+        package(dir.path(), name, version);
+        let output = bans(
+            dir.path(),
+            &format!(
+                "{name} = {{ path = \"../../{name}-{version}\", version = \"={version}\" }}\n"
+            ),
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let named = stderr.contains(&format!("error[banned]: crate '{name} = {version}'"));
+        assert_eq!(
+            !output.status.success(),
+            named,
+            "{name} {version}:\n{stderr}"
+        );
+        named
+    };
+    for (name, version) in [
+        ("crypto-bigint", "0.5.5"),
+        ("elliptic-curve", "0.13.8"),
+        ("ecdsa", "0.16.9"),
+        ("primeorder", "0.13.6"),
+        ("p256", "0.13.2"),
+        ("p384", "0.13.1"),
+        ("p521", "0.13.3"),
+        ("k256", "0.13.4"),
+        ("cx448", "0.1.1"),
+        ("pgp", "0.21.0"),
+        ("voprf", "0.5.0"),
+        ("opaque-ke", "3.0.0"),
+        ("passkey-auth", "0.1.3"),
+        ("hpke-rs-rust-crypto", "0.7.0"),
+        ("hpke-rs", "0.7.0"),
+        ("openmls_rust_crypto", "0.6.0"),
+        ("crypto-bigint", "0.6.0-rc.8"),
+        ("crypto-bigint", "0.6.1"),
+        ("crypto-bigint", "0.7.0-rc.10"),
+        ("crypto-bigint", "0.7.5"),
+        ("curve25519-dalek", "4.2.0"),
+        ("curve25519-dalek", "5.0.0-rc.1"),
+        ("curve25519-dalek", "5.0.0"),
+    ] {
+        assert!(banned(name, version), "{name} {version} is refused");
+    }
+    for (name, version) in [
+        ("crypto-bigint", "0.7.10"),
+        ("curve25519-dalek", "4.1.3"),
+        ("curve25519-dalek", "5.1.0"),
+    ] {
+        assert!(!banned(name, version), "{name} {version} passes");
+    }
 }
 
 /// `app -> middle -> licensed-leaf`: the forbidden license is genuinely transitive.

@@ -378,6 +378,7 @@ mod linux_or_unix {
                     Ok(response) => {
                         let _ = child.kill();
                         child.wait()?;
+                        tracing::warn!(target: "rtk_service", layer = %response.layer, "sandbox setup");
                         Err(Error::refused(
                             response.outcome.unwrap_or(Outcome::CapabilityAbsent),
                             "sandbox setup",

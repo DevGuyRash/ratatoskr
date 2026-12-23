@@ -51,7 +51,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::context::{Caller, Shared};
 use crate::error::{BrokerError, BrokerResult};
 use crate::hub::{LiveItem, Subscriber};
-use crate::journal::{SpaceState, policy_key, space_state_key};
+use crate::journal::{AuthorityChanges, SpaceState, policy_key, space_state_key};
 use crate::mls::{ContentType, Envelope};
 use crate::policy::{SpacePolicy, authorize, holds, rights, wake_rights};
 use crate::wire::{
@@ -82,6 +82,11 @@ pub(crate) enum Command {
         change: crate::floor::FloorChange,
         reply: oneshot::Sender<BrokerResult<crate::floor::FloorStatus>>,
     },
+    Quorum {
+        caller: Caller,
+        watch: crate::quorum::QuorumWatch,
+        reply: oneshot::Sender<BrokerResult<crate::quorum::QuorumState>>,
+    },
     BudgetSettle {
         caller: Caller,
         settle: crate::wire::BudgetSettle,
@@ -102,6 +107,12 @@ pub(crate) enum Command {
         device: DeviceId,
         operation: crate::member_hook::Operation,
         reply: oneshot::Sender<BrokerResult<Seq>>,
+    },
+    ReadClaim {
+        caller: Caller,
+        message: rtk_types::MessageRef,
+        request: crate::read_claim::ReadClaimRequest,
+        reply: oneshot::Sender<BrokerResult<crate::read_claim::ReadClaimGrant>>,
     },
     DeliveryState {
         target: rtk_types::MessageRef,
@@ -198,6 +209,14 @@ pub(crate) enum Command {
     Readmitters {
         caller: Caller,
         reply: oneshot::Sender<BrokerResult<crate::wire::Readmitters>>,
+    },
+    /// A redeemed join ticket opens the exchange its redeemer and its creator use (§13.8).
+    OpenJoinExchange {
+        request: RequestId,
+        requester: PrincipalId,
+        approver: PrincipalId,
+        expires: Timestamp,
+        reply: oneshot::Sender<BrokerResult<()>>,
     },
     JoinCard {
         reply: oneshot::Sender<BrokerResult<Accepted>>,
@@ -473,10 +492,12 @@ fn refuse(command: Command, error: BrokerError) {
     match command {
         Command::ForceClose { reply, .. } => drop(reply.send(Err(error))),
         Command::Floor { reply, .. } => drop(reply.send(Err(error))),
+        Command::Quorum { reply, .. } => drop(reply.send(Err(error))),
         Command::RetentionTick => {}
         Command::BudgetSettle { reply, .. } => drop(reply.send(Err(error))),
         Command::Deliver { reply, .. } => drop(reply.send(Err(error))),
         Command::MemberTransport { reply, .. } => drop(reply.send(Err(error))),
+        Command::ReadClaim { reply, .. } => drop(reply.send(Err(error))),
         Command::DeliveryState { reply, .. } => drop(reply.send(Err(error))),
         Command::Session { command, .. } => refuse(*command, error),
         Command::IdentityMembership { reply, .. } => drop(reply.send(Err(error))),
@@ -496,6 +517,7 @@ fn refuse(command: Command, error: BrokerError) {
         | Command::Authority { reply, .. } => drop(reply.send(Err(error))),
         Command::JoinRequest { reply, .. } => drop(reply.send(Err(error))),
         Command::Readmitters { reply, .. } => drop(reply.send(Err(error))),
+        Command::OpenJoinExchange { reply, .. } => drop(reply.send(Err(error))),
         Command::JoinCard { reply } => drop(reply.send(Err(error))),
         Command::BridgeHandoff { reply, .. } => drop(reply.send(Err(error))),
         Command::BridgeHandoffs { reply, .. } => drop(reply.send(Err(error))),
@@ -523,6 +545,11 @@ pub(crate) fn merge_e1_state(current: Option<Vec<u8>>, restored: Vec<u8>) -> Bro
         restored.roster_version = restored.roster_version.max(current.roster_version);
         restored.policy_generation = restored.policy_generation.max(current.policy_generation);
         restored.noticed_through = restored.noticed_through.max(current.noticed_through);
+        let latest = |changes: &AuthorityChanges| changes.last.0;
+        restored.changes = [restored.changes, current.changes]
+            .into_iter()
+            .flatten()
+            .max_by_key(latest);
     }
     encode(&restored)
 }
@@ -989,6 +1016,7 @@ where
         let caller = match &mut command {
             Command::ForceClose { caller, .. }
             | Command::Floor { caller, .. }
+            | Command::Quorum { caller, .. }
             | Command::BudgetSettle { caller, .. }
             | Command::Create { caller, .. }
             | Command::Send { caller, .. }
@@ -1091,6 +1119,15 @@ where
                 let result = self.fenced(result).await;
                 let _ = reply.send(result);
             }
+            Command::Quorum {
+                caller,
+                watch,
+                reply,
+            } => {
+                let result = self.watch_quorum(caller, watch).await;
+                let result = self.fenced(result).await;
+                let _ = reply.send(result);
+            }
             Command::BudgetSettle {
                 caller,
                 settle,
@@ -1132,6 +1169,15 @@ where
                     Ok(seq)
                 }
                 .await;
+                let _ = reply.send(self.fenced(result).await);
+            }
+            Command::ReadClaim {
+                caller,
+                message,
+                request,
+                reply,
+            } => {
+                let result = self.read_claim(&caller, message, request).await;
                 let _ = reply.send(self.fenced(result).await);
             }
             Command::DeliveryState {
@@ -1228,7 +1274,7 @@ where
             Command::Rights { caller, reply } => {
                 let _ = reply.send(
                     self.member(&caller)
-                        .map(|_| self.policy.rights_of(caller.principal)),
+                        .map(|_| self.rights_of(caller.principal)),
                 );
             }
             Command::Receipts {
@@ -1293,6 +1339,19 @@ where
             }
             Command::Readmitters { caller, reply } => {
                 let _ = reply.send(self.readmitters(&caller));
+            }
+            Command::OpenJoinExchange {
+                request,
+                requester,
+                approver,
+                expires,
+                reply,
+            } => {
+                let result = self
+                    .open_join_exchange(request, requester, approver, expires)
+                    .await;
+                let result = self.fenced(result).await;
+                let _ = reply.send(result);
             }
             Command::JoinCard { reply } => {
                 let result = if self.policy.visibility != Discoverability::Private {
@@ -1547,7 +1606,7 @@ where
         let interrupted = self.exists()
             && self.roster.members.is_empty()
             && self.policy == create.policy
-            && holds(&self.policy.rights_of(caller.principal), rights::ADMIN);
+            && holds(&self.rights_of(caller.principal), rights::ADMIN);
         if self.exists() && !interrupted {
             if self.roster.members.contains_key(&caller.device) {
                 let lease = self.writable().await?;
@@ -1623,6 +1682,7 @@ where
             roster_version: 0,
             policy_generation: policy.generation,
             noticed_through: 0,
+            changes: None,
         });
         let mut roster = match txn.get(StateTable::Registers, roster_key()).await? {
             Some(bytes) => decode::<Roster>(&bytes)?,
@@ -1642,6 +1702,7 @@ where
                     rotated_from: None,
                     consent: None,
                     journal_admission: None,
+                    guest: None,
                 },
             );
             state.roster_version = state.roster_version.saturating_add(1);
@@ -1762,22 +1823,31 @@ where
         {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
-        let role_rights = self.policy.rights_of(caller.principal);
+        let role_rights = self.rights_of(caller.principal);
         let registry = &shared.registry;
-        let op = if header.kind == Kind::Reaction {
-            "reaction.send"
+        if let Some(guest) = self.guest(caller.principal) {
+            // A guest's `send` is for the threads its link names (§13.5).
+            if !rtk_policy::guest_may_send(&guest.threads, &header.kind, header.thread)
+                || header.claimed_state_change.is_some()
+            {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
         } else {
-            "send"
-        };
-        authorize(
-            registry,
-            caller.principal,
-            &role_rights,
-            op,
-            self.space,
-            None,
-            now,
-        )?;
+            let op = if header.kind == Kind::Reaction {
+                "reaction.send"
+            } else {
+                "send"
+            };
+            authorize(
+                registry,
+                caller.principal,
+                &role_rights,
+                op,
+                self.space,
+                None,
+                now,
+            )?;
+        }
         if let Some(claim) = &header.budget_claim {
             authorize(
                 registry,
@@ -1854,6 +1924,13 @@ where
         }
         let mut next = state;
         next.next_seq = Seq(acceptance.seq.0 + 1);
+        if header.op_class == OpClass::Control
+            && self.guest(caller.principal).is_none()
+            && self.policy.may_change_authority(caller.principal)
+        {
+            let changes = AuthorityChanges::then(state.changes, acceptance.seq, caller.device);
+            next.changes = Some(changes);
+        }
         txn.put(StateTable::Registers, space_state_key(), encode(&next)?)
             .await?;
         if retention_next != self.retention_next {
@@ -1946,7 +2023,7 @@ where
             .get(StateTable::LedgerSlices, crate::budget::key(&settle.ledger))
             .await?;
         self.member(&caller)?;
-        let role_rights = self.policy.rights_of(caller.principal);
+        let role_rights = self.rights_of(caller.principal);
         authorize(
             &shared.registry,
             caller.principal,
@@ -2153,7 +2230,7 @@ where
         if let Some(caller) = caller
             // One that left still catches up to where it left, and searches no more.
             && let Ok(entry) = self.reader(caller, self.state.next_seq)
-            && holds(&self.policy.rights_of(entry.principal), rights::READ)
+            && holds(&self.rights_of(entry.principal), rights::READ)
             && !self
                 .shared
                 .is_revoked(caller.principal, caller.device)
@@ -2346,7 +2423,7 @@ where
                     // Exactly one claim generation is valid at a time: a contender loses.
                     return Err(BrokerError::refused(Outcome::Fenced));
                 }
-                let role_rights = self.policy.rights_of(caller.principal);
+                let role_rights = self.rights_of(caller.principal);
                 authorize(
                     &self.shared.registry,
                     caller.principal,
@@ -2360,6 +2437,8 @@ where
                 if claim.claim_generation != header.claim_generation {
                     return Err(BrokerError::refused(Outcome::Fenced));
                 }
+                let target = crate::quorum::QuorumTarget::Request(request);
+                self.arrive(txn, &target, caller.principal, now).await?;
             }
             StateChange::Renew | StateChange::RenewFor(_) => {
                 coordinator.renew(caller.device, header.claim_generation, now, lease)?;
@@ -2543,7 +2622,7 @@ where
                 request: &request,
                 rights: &rights,
                 consent_ceiling,
-                quiet_hours_ceiling: WakeLevel::Interrupt,
+                quiet_hours_ceiling: self.shared.quiet_hours_ceiling(*target, now).await?,
                 budgets: &mut self.budgets,
                 coalescer: &mut self.coalescer,
                 group: Some(self.space),
@@ -2707,7 +2786,7 @@ where
             .roster
             .principals()
             .into_iter()
-            .filter(|principal| holds(&self.policy.rights_of(*principal), rights::INVITE))
+            .filter(|principal| holds(&self.rights_of(*principal), rights::INVITE))
             .collect();
         holders.iter().eq([&returning])
     }
@@ -2727,7 +2806,7 @@ where
         let alone = self.stands_in(caller.principal);
         let mut principals: Vec<PrincipalId> = others
             .into_iter()
-            .filter(|principal| alone || holds(&self.policy.rights_of(*principal), rights::INVITE))
+            .filter(|principal| alone || holds(&self.rights_of(*principal), rights::INVITE))
             .collect();
         principals.sort_by_key(|principal| (alone == (*principal != caller.principal), *principal));
         Ok(crate::wire::Readmitters { principals })
@@ -2832,40 +2911,6 @@ where
         Ok(crate::wire::IdentityMembershipAccepted { receipt })
     }
 
-    /// Whether something sequenced since `basis`, or the time, may have taken the right the commit of
-    /// `committer` rests on. What changes authority is sealed; its header says that it is a control
-    /// (§6.2, `op_class`), and the committer knows its own. One that is far behind reads first.
-    async fn overtaken(
-        &self,
-        committer: DeviceId,
-        basis: crate::wire::CommitBasis,
-        state: &SpaceState,
-        now: Timestamp,
-    ) -> BrokerResult<bool> {
-        if basis.until.is_some_and(|until| now >= until) {
-            return Ok(true);
-        }
-        let from = Seq(basis.after.0.saturating_add(1));
-        let behind = state.next_seq.0.saturating_sub(from.0);
-        let page = self.shared.limits.catch_up_page;
-        if usize::try_from(behind).is_ok_and(|behind| behind > page) {
-            return Ok(true);
-        }
-        if behind == 0 {
-            return Ok(false);
-        }
-        let primary = &self.shared.journals.primary;
-        for item in primary.read_space_from(self.space, from, page).await? {
-            if let LogRecord::Message(message) = LogRecord::decode(&item.ciphertext)? {
-                let header = &message.header.statement;
-                if header.op_class == OpClass::Control && header.sender_device != committer {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
-    }
-
     /// Sequence an MLS commit with its roster delta (one commit per epoch, §7, APX-A-MLS-DS).
     async fn commit(
         &mut self,
@@ -2901,19 +2946,27 @@ where
             return self.accepted(prior.seq, true).await;
         }
         crate::mls::check_epoch(envelope.epoch, state.epoch)?;
-        if let Some(basis) = commit.rests_on
-            && self.overtaken(caller.device, basis, &state, now).await?
-        {
-            return Err(BrokerError::refused(Outcome::EpochStale));
+        // Something sequenced since, or the time, may have taken the right this commit rests on. What
+        // changes authority is sealed, so any control counts whose sender could change it then. The
+        // committer knows its own.
+        if let Some(basis) = commit.rests_on {
+            let changes = state.changes.as_ref();
+            let change = changes.and_then(|changes| changes.beside(caller.device));
+            if change.is_some_and(|seq| seq > basis.after)
+                || basis.until.is_some_and(|until| now >= until)
+            {
+                return Err(BrokerError::refused(Outcome::EpochStale));
+            }
         }
         if header.policy_generation != self.policy.generation {
             return Err(BrokerError::refused(Outcome::PolicyInputStale));
         }
-        let role_rights = self.policy.rights_of(caller.principal);
+        let role_rights = self.rights_of(caller.principal);
         let registry = &shared.registry;
         let mut added = BTreeSet::new();
         // Whether the commit takes `invite`: all but a readmission by a stand-in do.
         let mut invited = false;
+        let mut guests = BTreeMap::new();
         for cert in &commit.adds {
             let statement = &cert.statement;
             // A commit that both removes and adds a device replaces its leaf (§4.6 step 4): only
@@ -2978,6 +3031,7 @@ where
             // (there is no header claim for it to mismatch).
             crate::mls::check_welcome(&commit.welcome)
                 .map_err(|_| BrokerError::refused(Outcome::Malformed))?;
+            guests = self.guests(&mut txn, &commit, now).await?;
         } else if !commit.welcome.is_empty() {
             return Err(BrokerError::refused(Outcome::Malformed));
         }
@@ -3011,8 +3065,14 @@ where
             let Some(entry) = self.roster.members.get(device) else {
                 return Err(BrokerError::not_found());
             };
+            // A link's creator removes the guests that came by it (§13.8).
+            let own_guest = entry
+                .guest
+                .as_ref()
+                .is_some_and(|guest| guest.creator == caller.principal)
+                && self.guest(caller.principal).is_none();
             // Replaced, and judged with its Add above.
-            if entry.principal != caller.principal && !added.contains(device) {
+            if entry.principal != caller.principal && !added.contains(device) && !own_guest {
                 authorize(
                     registry,
                     caller.principal,
@@ -3050,7 +3110,6 @@ where
         {
             return Err(BrokerError::refused(Outcome::NotAdmitted));
         }
-        self.limit_joins(&caller, &commit, now).await?;
         let request = SendRequest {
             sender_device: caller.device,
             space: self.space,
@@ -3063,7 +3122,12 @@ where
         let mut machine = self.machine(lease, state.next_seq)?;
         let decision = machine.accept(now, request.clone())?;
         let acceptance = match decision {
-            SequencerDecision::Accepted(acceptance) => acceptance,
+            SequencerDecision::Accepted(acceptance) => {
+                // Last, so that a commit that is refused or repeated costs nobody a join.
+                self.limit_joins(&caller, &commit, &validations, now)
+                    .await?;
+                acceptance
+            }
             SequencerDecision::Deduplicated(prior) => {
                 drop(txn);
                 return self.accepted(prior.seq, true).await;
@@ -3110,6 +3174,7 @@ where
                         rotated_from: None,
                         consent: consents.next(),
                         journal_admission: Some(crate::wire::JournalAdmission::Pending),
+                        guest: guests.get(&cert.statement.device).cloned(),
                     },
                 );
             }
@@ -3235,6 +3300,15 @@ where
                 delivered_through =
                     Some(delivered_through.map_or(reference.seq, |s| s.max(reference.seq)));
             }
+            if matches!(
+                signed.statement.kind(),
+                ReceiptKind::AcknowledgedByAgent | ReceiptKind::ActedUpon
+            ) && let ReceiptSubject::Message(reference) = signed.statement.subject()
+            {
+                let target = crate::quorum::QuorumTarget::Message(*reference);
+                self.arrive(&mut txn, &target, caller.principal, self.shared.now())
+                    .await?;
+            }
         }
         if let Some(seq) = delivered_through {
             txn.set_cursor(caller.device, seq).await?;
@@ -3274,6 +3348,103 @@ where
         Ok(())
     }
 
+    /// Count a member that acknowledged a message or claimed a request (§6.6).
+    async fn arrive(
+        &self,
+        txn: &mut P::Txn,
+        target: &crate::quorum::QuorumTarget,
+        principal: PrincipalId,
+        now: Timestamp,
+    ) -> BrokerResult<()> {
+        let key = crate::quorum::key(target)?;
+        let mut presence: crate::quorum::Presence =
+            match txn.get(StateTable::Registers, key).await? {
+                Some(bytes) => decode(&bytes)?,
+                None => Default::default(),
+            };
+        if presence.arrive(principal, now) {
+            txn.put(StateTable::Registers, key, encode(&presence)?)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Set a quorum condition, or say how it stands (§6.6). A decision, once made, is kept.
+    async fn watch_quorum(
+        &mut self,
+        caller: Caller,
+        asked: crate::quorum::QuorumWatch,
+    ) -> BrokerResult<crate::quorum::QuorumState> {
+        use crate::quorum::{MAX_PARTICIPANTS, MAX_WATCHES, QuorumTarget};
+        self.member_write(&caller).await?;
+        let lease = self.writable().await?;
+        let now = self.shared.now();
+        let key = crate::quorum::key(&asked.target)?;
+        let mut txn = self.begin(lease).await?;
+        self.sync(&mut txn).await?;
+        self.member(&caller)?;
+        let mut presence: crate::quorum::Presence =
+            match txn.get(StateTable::Registers, key).await? {
+                Some(bytes) => decode(&bytes)?,
+                None => Default::default(),
+            };
+        if let Some(watch) = presence.watches.get(&asked.id) {
+            if watch.owner != caller.principal || watch.asked != asked {
+                return Err(BrokerError::refused(Outcome::CasConflict));
+            }
+        } else {
+            if asked.participants.len() > MAX_PARTICIPANTS
+                || !asked.participants.is_subset(&self.roster.principals())
+            {
+                return Err(BrokerError::refused(Outcome::Malformed));
+            }
+            if presence.watches.len() >= MAX_WATCHES {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
+            let known = match &asked.target {
+                QuorumTarget::Request(request) => txn
+                    .get(StateTable::Registers, request_key(*request))
+                    .await?
+                    .is_some(),
+                QuorumTarget::Message(message) => {
+                    let sender = self
+                        .shared
+                        .journals
+                        .primary
+                        .read_space_from(self.space, message.seq, 1)
+                        .await?
+                        .first()
+                        .filter(|item| item.seq == message.seq)
+                        .and_then(|item| LogRecord::decode(&item.ciphertext).ok())
+                        .and_then(|record| record.sender());
+                    message.space == self.space
+                        && sender
+                            .and_then(|device| self.roster.members.get(&device))
+                            .is_some_and(|entry| entry.principal == caller.principal)
+                }
+            };
+            if !known {
+                return Err(BrokerError::not_found());
+            }
+            presence.watch(caller.principal, asked.clone(), now)?;
+        }
+        let watch = presence
+            .watches
+            .get_mut(&asked.id)
+            .ok_or_else(BrokerError::not_found)?;
+        let decision = watch.condition.evaluate(now);
+        let state = crate::quorum::QuorumState {
+            space: self.space,
+            id: asked.id,
+            decision,
+            arrived: watch.condition.arrived().clone(),
+        };
+        txn.put(StateTable::Registers, key, encode(&presence)?)
+            .await?;
+        txn.commit().await?;
+        Ok(state)
+    }
+
     async fn force_close(
         &mut self,
         caller: Caller,
@@ -3289,7 +3460,7 @@ where
         let mut txn = self.begin(lease).await?;
         self.sync(&mut txn).await?;
         self.member(&caller)?;
-        if !crate::policy::holds(&self.policy.rights_of(caller.principal), rights::ADMIN) {
+        if !crate::policy::holds(&self.rights_of(caller.principal), rights::ADMIN) {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
         let key = crate::request_control::key(change.record.request);
@@ -3406,7 +3577,7 @@ where
         let now = self.now();
         let mut policy = self.policy.clone();
         let mut floor_state = self.floor.clone();
-        let admin = crate::policy::holds(&policy.rights_of(caller.principal), rights::ADMIN);
+        let admin = crate::policy::holds(&self.rights_of(caller.principal), rights::ADMIN);
         match change.action.clone() {
             FloorAction::Enable if admin => {
                 if floor_state.is_none() {
@@ -3415,7 +3586,7 @@ where
             }
             FloorAction::Disable if admin => floor_state = None,
             FloorAction::Request => {
-                if !crate::policy::holds(&policy.rights_of(caller.principal), rights::SEND) {
+                if !crate::policy::holds(&self.rights_of(caller.principal), rights::SEND) {
                     return Err(BrokerError::refused(Outcome::PolicyDenied));
                 }
                 let floor = floor_state
@@ -3663,6 +3834,26 @@ where
         Ok(results)
     }
 
+    async fn read_claim(
+        &mut self,
+        caller: &Caller,
+        message: rtk_types::MessageRef,
+        request: crate::read_claim::ReadClaimRequest,
+    ) -> BrokerResult<crate::read_claim::ReadClaimGrant> {
+        if self.shared.journals.needs_repair(Scope::Space(self.space)) {
+            self.refresh().await?;
+        }
+        self.member_write(caller).await?;
+        let lease = self.writable().await?;
+        match self.delivery_state(message, caller.device).await? {
+            Some(rtk_retention::copy::CopyState::Delivered) => {}
+            Some(_) => return Err(BrokerError::refused(Outcome::TargetBurned)),
+            None => return Err(BrokerError::refused(Outcome::NotVisible)),
+        }
+        let tx = self.begin(lease).await?;
+        crate::read_claim::record(tx, caller, message, request).await
+    }
+
     async fn delivery_state(
         &self,
         target: rtk_types::MessageRef,
@@ -3740,7 +3931,7 @@ where
             authorize(
                 &shared.registry,
                 caller.principal,
-                &self.policy.rights_of(caller.principal),
+                &self.rights_of(caller.principal),
                 rights::BURN,
                 self.space,
                 None,
@@ -3751,8 +3942,9 @@ where
             Some((generation, record)) if record.digest()? == target.header_digest => {
                 let header = match &record {
                     LogRecord::Message(message) => message.header.clone(),
-                    LogRecord::Commit(commit) => commit.header.clone(),
-                    LogRecord::Notice(_) => {
+                    // A commit has no content, and nobody could follow the group past a hole
+                    // where one was.
+                    LogRecord::Commit(_) | LogRecord::Notice(_) => {
                         return Err(BrokerError::refused(Outcome::PolicyDenied));
                     }
                 };
@@ -3851,6 +4043,170 @@ where
         Ok(ack(&outcome))
     }
 
+    /// The join link `principal` came by, while it is a guest (§13.5).
+    fn guest(&self, principal: PrincipalId) -> Option<&crate::wire::Guest> {
+        self.roster
+            .members
+            .values()
+            .filter(|entry| entry.principal == principal)
+            .find_map(|entry| entry.guest.as_ref())
+    }
+
+    /// What `principal` may do in the space by the broker's roles. A guest reads, whatever a role
+    /// says; what it sends is judged by its link.
+    fn rights_of(&self, principal: PrincipalId) -> BTreeSet<rtk_policy::Right> {
+        let mut rights = self.policy.rights_of(principal);
+        if self.guest(principal).is_some() {
+            rights.retain(|right| right.as_str() == rights::READ);
+        }
+        rights
+    }
+
+    /// Which devices `commit` adds are guests: those whose KeyPackage redeemed a join ticket,
+    /// which its creator must have consumed and whose link still stands, and further devices of a guest already here. A
+    /// member never becomes a guest.
+    async fn guests(
+        &self,
+        txn: &mut P::Txn,
+        commit: &MembershipCommit,
+        now: Timestamp,
+    ) -> BrokerResult<BTreeMap<DeviceId, crate::wire::Guest>> {
+        #[cfg(feature = "gateway-links")]
+        let packages = crate::mls::welcome_references(&commit.welcome)
+            .map_err(|_| BrokerError::refused(Outcome::Malformed))?;
+        #[cfg(not(feature = "gateway-links"))]
+        let _ = txn;
+        let mut guests = BTreeMap::new();
+        for certificate in &commit.adds {
+            let (principal, device) = (
+                certificate.statement.principal,
+                certificate.statement.device,
+            );
+            if let Some(guest) = self.guest(principal) {
+                guests.insert(device, guest.clone());
+            }
+            #[cfg(feature = "gateway-links")]
+            for package in &packages {
+                let Some(held) = txn
+                    .get(
+                        StateTable::Registers,
+                        rtk_links::tickets::package_key(*package),
+                    )
+                    .await?
+                else {
+                    continue;
+                };
+                let held: rtk_links::tickets::PackageUse = decode(&held)?;
+                let row = txn
+                    .get(StateTable::Registers, held.link_row())
+                    .await?
+                    .ok_or_else(|| BrokerError::refused(Outcome::NotAdmitted))?;
+                let link: rtk_links::machine::LinkRecord = decode(&row)?;
+                let Some(guest) = held
+                    .admits(principal, device, &link, now)
+                    .map_err(|e| BrokerError::from_outcome(&e))?
+                else {
+                    continue;
+                };
+                if self.roster.principals().contains(&principal) {
+                    return Err(BrokerError::refused(Outcome::NotAdmitted));
+                }
+                guests.insert(
+                    device,
+                    crate::wire::Guest {
+                        link: guest.link,
+                        creator: guest.creator,
+                        threads: guest.threads.clone(),
+                    },
+                );
+            }
+            // A consent that answers a redemption admits a guest and nobody else (§13.8).
+            if !guests.contains_key(&device)
+                && commit
+                    .consents
+                    .iter()
+                    .any(|consent| consent.statement.redemption.is_some())
+            {
+                return Err(BrokerError::refused(Outcome::NotAdmitted));
+            }
+        }
+        Ok(guests)
+    }
+
+    /// Open the exchange of a redeemed join ticket, once: what a join request's submission opens,
+    /// with the approver fixed to the link's creator, and in a Private space too. The room hears
+    /// nothing until the creator admits.
+    async fn open_join_exchange(
+        &mut self,
+        request: RequestId,
+        requester: PrincipalId,
+        approver: PrincipalId,
+        expires: Timestamp,
+    ) -> BrokerResult<()> {
+        let lease = self.writable().await?;
+        let mut txn = self.begin(lease).await?;
+        self.sync(&mut txn).await?;
+        let key = join_pending_key(request);
+        if txn.get(StateTable::Registers, key).await?.is_some() {
+            return Ok(());
+        }
+        let pending = JoinPending {
+            requester,
+            approver: Some(approver),
+            expires,
+            phase: JoinPhase::AwaitApproval,
+            responses: BTreeMap::new(),
+            handoffs: BTreeMap::new(),
+            sealed: Vec::new(),
+            readmission: false,
+        };
+        self.index_exchange(&mut txn, request, &pending, None)
+            .await?;
+        txn.put(StateTable::Registers, key, encode(&pending)?)
+            .await?;
+        txn.commit().await?;
+        Ok(())
+    }
+
+    /// Enter a new exchange in the space's index, making room by dropping lapsed ones, and the
+    /// one it `replaces`. A member device has one request open here, so the roster bounds those,
+    /// and strangers' requests cannot keep a member out.
+    async fn index_exchange(
+        &self,
+        txn: &mut P::Txn,
+        request: RequestId,
+        pending: &JoinPending,
+        replaces: Option<RequestId>,
+    ) -> BrokerResult<()> {
+        let now = self.now();
+        let index_key = join_pending_index_key();
+        let mut active = txn
+            .get(StateTable::Registers, index_key)
+            .await?
+            .map(|bytes| decode::<BTreeMap<RequestId, (Timestamp, bool)>>(&bytes))
+            .transpose()?
+            .unwrap_or_default();
+        let expired: Vec<_> = active
+            .iter()
+            .filter(|(_, (expires, _))| *expires <= now)
+            .map(|(request, _)| *request)
+            .chain(replaces)
+            .collect();
+        for old in expired {
+            txn.delete(StateTable::Registers, join_pending_key(old))
+                .await?;
+            active.remove(&old);
+        }
+        let limit = self.shared.limits.space_mailbox.min(1024);
+        if !pending.readmission && active.values().filter(|(_, live)| *live).count() >= limit {
+            return Err(BrokerError::refused(Outcome::Overloaded));
+        }
+        active.insert(request, (pending.expires, true));
+        txn.put(StateTable::Registers, index_key, encode(&active)?)
+            .await?;
+        Ok(())
+    }
+
     /// Whether every device in `adds` belongs to a principal whose join request `caller` approved
     /// and whose offer it has.
     async fn approved(
@@ -3890,11 +4246,14 @@ where
     }
 
     /// How often a principal joins spaces is limited per identity and per org (§13.3), whoever
-    /// admits it. A further device of a present member is no join.
+    /// admits it. Only a join its device signed for, as this broker or its home validated it, is
+    /// charged to it: anybody can name a principal in an Add. The rest of a commit is charged to
+    /// the committer, once. A further device of a present member is no join.
     async fn limit_joins(
         &self,
         caller: &Caller,
         commit: &MembershipCommit,
+        validations: &[Signed<crate::identity_admission::ValidatedAdmission>],
         now: Timestamp,
     ) -> BrokerResult<()> {
         let members = self.roster.principals();
@@ -3904,27 +4263,28 @@ where
             .map(|added| added.statement.principal)
             .filter(|principal| !members.contains(principal))
             .collect();
+        let mut signed = BTreeMap::new();
+        for validation in validations {
+            let permission = &validation.statement.permission.statement;
+            signed.insert(permission.principal, permission.org);
+        }
+        let (limiter, rates) = (&self.shared.limiter, &self.shared.rates);
+        let mut allowed = joining
+            .iter()
+            .all(|principal| signed.contains_key(principal))
+            || limiter.allow_identity("join-unsigned", caller, rates.joins, rates, now);
         for principal in joining {
-            // The joining device's own permission names its org; without one, whoever admits it
-            // answers for it.
-            let org = commit
-                .permissions
-                .iter()
-                .find(|permission| permission.statement.principal == principal)
-                .map_or(caller.org, |permission| permission.statement.org);
-            let probationary = self.shared.probationary(org, principal).await?;
-            let rates = &self.shared.rates;
-            if !self.shared.limiter.allow_principal(
-                "join",
-                (principal, org, probationary),
-                rates.joins,
-                rates,
-                now,
-            ) {
-                return Err(BrokerError::Overloaded {
-                    retry_after: DurationMs::from_millis(rates.joins.per_ms),
-                });
-            }
+            let Some(org) = signed.get(&principal) else {
+                continue;
+            };
+            let probationary = self.shared.probationary(*org, principal).await?;
+            let joiner = (principal, *org, probationary);
+            allowed = allowed && limiter.allow_principal("join", joiner, rates.joins, rates, now);
+        }
+        if !allowed {
+            return Err(BrokerError::Overloaded {
+                retry_after: DurationMs::from_millis(rates.joins.per_ms),
+            });
         }
         Ok(())
     }
@@ -3941,7 +4301,6 @@ where
         recipient: Option<PrincipalId>,
     ) -> BrokerResult<Accepted> {
         self.shared.journals.require_not_fail_closed()?;
-        let max_pending = self.shared.limits.space_mailbox.min(1024);
         let now = self.now();
         // A device the roster still holds asks to be readmitted with a fresh leaf after its
         // state was restored (§4.6): its space need not be listed, and its principal is already
@@ -4033,12 +4392,15 @@ where
                 .insert(caller.principal, (recipient, response.clone()));
             match value.phase {
                 JoinPhase::AwaitApproval => {
-                    let held = self.policy.rights_of(caller.principal);
+                    let held = self.rights_of(caller.principal);
                     if self.member(&caller).is_err()
                         || !holds(&held, rights::ADMIT)
                             && !holds(&held, rights::INVITE)
                             && !(value.readmission && self.stands_in(value.requester))
                         || recipient != value.requester
+                        || value
+                            .approver
+                            .is_some_and(|named| named != caller.principal)
                     {
                         return Err(BrokerError::refused(Outcome::PolicyDenied));
                     }
@@ -4105,7 +4467,11 @@ where
         }
         if let Some(value) = &pending {
             if value.requester == caller.principal {
-                if !value.sealed.is_empty() && value.sealed != sealed {
+                // The exchange of a redeemed link has no request, and starts none: nobody asks
+                // to join a Private space (§13.9).
+                if value.sealed.is_empty() && hidden
+                    || !value.sealed.is_empty() && value.sealed != sealed
+                {
                     return Err(BrokerError::refused(Outcome::CasConflict));
                 }
                 txn.commit().await?;
@@ -4141,39 +4507,6 @@ where
         if sealed.len() > self.shared.limits.max_frame_bytes / 2 {
             return Err(BrokerError::refused(Outcome::Malformed));
         }
-        let index_key = join_pending_index_key();
-        let mut active = txn
-            .get(StateTable::Registers, index_key)
-            .await?
-            .map(|bytes| decode::<BTreeMap<RequestId, (Timestamp, bool)>>(&bytes))
-            .transpose()?
-            .unwrap_or_default();
-        let expired: Vec<_> = active
-            .iter()
-            .filter(|(_, (expires, _))| *expires <= now)
-            .map(|(request, _)| *request)
-            .collect();
-        for old in expired {
-            txn.delete(StateTable::Registers, join_pending_key(old))
-                .await?;
-            active.remove(&old);
-        }
-        // A member device has one request open here: a new one replaces it. So the roster bounds
-        // them, and strangers' requests cannot keep a member out.
-        if rejoining {
-            let held = txn
-                .get(StateTable::Registers, readmission_key(caller.device))
-                .await?
-                .map(|bytes| decode::<Readmission>(&bytes))
-                .transpose()?;
-            if let Some(held) = held {
-                txn.delete(StateTable::Registers, join_pending_key(held.request))
-                    .await?;
-                active.remove(&held.request);
-            }
-        } else if active.values().filter(|(_, live)| *live).count() >= max_pending {
-            return Err(BrokerError::refused(Outcome::Overloaded));
-        }
         let value = JoinPending {
             readmission: rejoining,
             requester: caller.principal,
@@ -4184,8 +4517,14 @@ where
             handoffs: BTreeMap::new(),
             sealed: sealed.clone(),
         };
-        txn.put(StateTable::Registers, key, encode(&value)?).await?;
+        let mut replaces = None;
         if rejoining {
+            replaces = txn
+                .get(StateTable::Registers, readmission_key(caller.device))
+                .await?
+                .map(|bytes| decode::<Readmission>(&bytes))
+                .transpose()?
+                .map(|held| held.request);
             txn.put(
                 StateTable::Registers,
                 readmission_key(caller.device),
@@ -4196,9 +4535,9 @@ where
             )
             .await?;
         }
-        active.insert(request, (value.expires, true));
-        txn.put(StateTable::Registers, index_key, encode(&active)?)
+        self.index_exchange(&mut txn, request, &value, replaces)
             .await?;
+        txn.put(StateTable::Registers, key, encode(&value)?).await?;
         txn.commit().await?;
         self.sequence_join_request(caller.principal, request, sealed)
             .await
@@ -4232,7 +4571,7 @@ where
             .filter(|state| state.expires > now);
         match (invitation, offer, welcome) {
             (Some(invitation), None, None) => {
-                let rights = self.policy.rights_of(caller.principal);
+                let rights = self.rights_of(caller.principal);
                 if self.member(&caller).is_err()
                     || !holds(&rights, rights::ADMIT) && !holds(&rights, rights::INVITE)
                 {
@@ -4450,7 +4789,7 @@ where
                 if resolution.statement.reconciler != caller.device {
                     return Err(BrokerError::refused(Outcome::PolicyDenied));
                 }
-                let role_rights = self.policy.rights_of(caller.principal);
+                let role_rights = self.rights_of(caller.principal);
                 authorize(
                     &shared.registry,
                     caller.principal,

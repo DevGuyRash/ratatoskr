@@ -56,9 +56,60 @@ impl ReleaseChannel {
         Ok(Self { connection, trust })
     }
 
-    pub fn accepted(&self) -> Result<Option<ReleaseArtifact>, KtError> {
+    /// The size of the release log at the head accepted last, from which the next one must be
+    /// shown to have grown.
+    pub fn log_size(&self) -> Result<Option<u64>, KtError> {
         let bytes: Option<Vec<u8>> = self
             .connection
+            .query_row(
+                "SELECT value FROM release_state WHERE key='accepted'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(bytes
+            .as_deref()
+            .map(rtk_codec::from_slice::<Accepted>)
+            .transpose()?
+            .map(|accepted| accepted.checkpoint.head().size))
+    }
+
+    /// The signers in force: the installer's, or those an accepted rotation put in their place.
+    pub fn signers(&self) -> Result<ReleaseSignerSet, KtError> {
+        let bytes: Option<Vec<u8>> = self
+            .connection
+            .query_row(
+                "SELECT value FROM release_state WHERE key='signers'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(bytes
+            .as_deref()
+            .map(rtk_codec::from_slice)
+            .transpose()?
+            .unwrap_or_else(|| self.trust.signers.clone()))
+    }
+
+    pub fn accepted(&self) -> Result<Option<ReleaseArtifact>, KtError> {
+        Self::read_accepted(&self.connection)
+    }
+
+    /// The artifact last accepted by the channel stored at `path`, for a reader that only
+    /// checks what is installed and needs no trust to do it.
+    pub fn accepted_at(
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<Option<ReleaseArtifact>, KtError> {
+        let connection = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        connection.execute_batch("PRAGMA busy_timeout=5000;")?;
+        Self::read_accepted(&connection)
+    }
+
+    fn read_accepted(connection: &Connection) -> Result<Option<ReleaseArtifact>, KtError> {
+        let bytes: Option<Vec<u8>> = connection
             .query_row(
                 "SELECT value FROM release_state WHERE key='accepted'",
                 [],

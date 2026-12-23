@@ -125,6 +125,7 @@ mod header;
 mod identity;
 mod ids;
 mod journal;
+mod json;
 mod message;
 mod negotiation;
 mod receipt;
@@ -171,8 +172,8 @@ pub use consent::{
 };
 pub use custodian::{
     CustodianRecipient, CustodyBackup, ExternalClass, IngestOrigin, IngestRequest, IngestResult,
-    RelayRequest, RelayResult, RelayTarget, ReserveRequest, ReserveResult, UseEffect, UseRequest,
-    UseResult,
+    RelayRequest, RelayResult, RelayTarget, ReserveRequest, ReserveResult, SecretAuthority,
+    UseEffect, UseRequest, UseResult,
 };
 pub use effect::{
     ApprovalConsumption, ArgsCommitment, AttemptEvent, AttemptRecord, DisclosedObject,
@@ -195,6 +196,7 @@ pub use identity::{
 };
 pub use ids::{BrokerId, ControllerKeyId, LedgerId, RevocationId, SessionId};
 pub use journal::{DedupKey, EntryHash, JournalEntry, JournalHead, Scope, verify_chain};
+pub use json::{Decimal, JsonDocument, JsonForm, JsonValue};
 pub use message::{
     AdmissionChecked, ConsentApplied, DispatchPayload, DispatchRecorded, DispatchableMessage,
     GatesPassed, HeaderHonest, Opened, OperationClasses, RequestChecked, UnvalidatedMessage,

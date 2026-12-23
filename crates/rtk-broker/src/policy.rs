@@ -70,10 +70,14 @@ pub mod rights {
     pub const RECONCILE: &str = "reconcile";
     /// Edit named roles (§12.2): here, bring the rights below in line with what they confer.
     pub const ROLE_EDIT: &str = "role:edit";
+    /// Create named roles and issue or revoke grants (§12.2, §12.3). What they confer is sealed; the
+    /// broker orders commits after the controls of those who hold them ([`SpacePolicy::may_change_authority`]).
+    pub const ROLE_CREATE: &str = "role:create";
+    pub const GRANT_ISSUE: &str = "grant:issue";
     /// Submit abuse reports (§9.4).
     pub const REPORT: &str = "report";
 
-    /// Every right in this module.
+    /// Every right the broker enforces.
     pub const ALL: [&str; 22] = [
         SEND,
         READ,
@@ -98,6 +102,8 @@ pub mod rights {
         ROLE_EDIT,
         REPORT,
     ];
+    /// Rights the broker is told of and does not enforce.
+    pub const TOLD: [&str; 2] = [ROLE_CREATE, GRANT_ISSUE];
 }
 
 /// Whether the broker enforces `right`, or a part of it, from the header. Every other right is the
@@ -122,9 +128,11 @@ pub struct Departure {
 const OWN: &str = "rights-of:";
 const ASSIGNED: &str = "assigned:";
 const DEFAULTS: &str = "assigned-defaults";
+/// The role of whoever created the space.
+const OWNER: &str = "owner";
 
 /// The broker-enforced policy of one space.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpacePolicy {
     /// The policy generation; each change is the previous generation plus one.
     pub generation: Generation,
@@ -149,49 +157,12 @@ pub struct SpacePolicy {
     pub max_hops: u32,
     /// Monetary slices. A signed header budget claim reserves its maximum before acceptance.
     pub budgets: BTreeMap<String, crate::budget::BudgetSlice>,
+    /// Whether the space allows webhooks (§17.3). Where it does not, no role grants one.
+    pub webhooks: bool,
     /// The space's own policy says Listed, and the space is Unlisted here only until its card can
     /// carry an admission key (§13.9). What is said in a transparent space from then on is meant
     /// for everyone, and becomes readable with the card.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub awaiting_card: bool,
-}
-
-impl<'de> Deserialize<'de> for SpacePolicy {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        use rtk_proto::compat;
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Fields {
-            generation: Generation,
-            roles: BTreeMap<String, BTreeSet<Right>>,
-            assignments: BTreeMap<PrincipalId, BTreeSet<String>>,
-            default_roles: BTreeSet<String>,
-            lock: MembershipLock,
-            visibility: Discoverability,
-            confidentiality: Confidentiality,
-            join_mode: JoinMode,
-            card: Option<Signed<Card>>,
-            max_hops: u32,
-            budgets: BTreeMap<String, crate::budget::BudgetSlice>,
-            #[serde(default)]
-            awaiting_card: compat::Newer<bool>,
-        }
-        let fields: Fields = compat::fields(deserializer)?;
-        Ok(SpacePolicy {
-            generation: fields.generation,
-            roles: fields.roles,
-            assignments: fields.assignments,
-            default_roles: fields.default_roles,
-            lock: fields.lock,
-            visibility: fields.visibility,
-            confidentiality: fields.confidentiality,
-            join_mode: fields.join_mode,
-            card: fields.card,
-            max_hops: fields.max_hops,
-            budgets: fields.budgets,
-            awaiting_card: fields.awaiting_card.0,
-        })
-    }
 }
 
 impl SpacePolicy {
@@ -230,8 +201,8 @@ impl SpacePolicy {
         .collect();
         Self {
             generation: Generation(1),
-            roles: BTreeMap::from([("owner".to_owned(), owner), ("member".to_owned(), member)]),
-            assignments: BTreeMap::from([(creator, BTreeSet::from(["owner".to_owned()]))]),
+            roles: BTreeMap::from([(OWNER.to_owned(), owner), ("member".to_owned(), member)]),
+            assignments: BTreeMap::from([(creator, BTreeSet::from([OWNER.to_owned()]))]),
             default_roles: BTreeSet::from(["member".to_owned()]),
             lock: MembershipLock::None,
             visibility: Discoverability::Private,
@@ -240,6 +211,7 @@ impl SpacePolicy {
             card: None,
             max_hops: 8,
             budgets: BTreeMap::new(),
+            webhooks: true,
             awaiting_card: false,
         }
     }
@@ -254,8 +226,25 @@ impl SpacePolicy {
             .iter()
             .filter_map(|role| self.roles.get(role))
             .flatten()
+            .filter(|right| self.webhooks || !right.as_str().starts_with("webhook"))
             .cloned()
             .collect()
+    }
+
+    /// Whether a control of `principal` may have changed what members may do. Nobody else's can have,
+    /// whatever its header says. The space's owner issues its members' authority whatever rights it
+    /// keeps itself.
+    pub fn may_change_authority(&self, principal: PrincipalId) -> bool {
+        let held = self.rights_of(principal);
+        self.roles_of(principal).contains(OWNER)
+            || [
+                rights::ADMIN,
+                rights::ROLE_EDIT,
+                rights::ROLE_CREATE,
+                rights::GRANT_ISSUE,
+            ]
+            .iter()
+            .any(|right| holds(&held, right))
     }
 
     /// The roles `principal` was assigned, by name: what a role-addressed rule is about, however

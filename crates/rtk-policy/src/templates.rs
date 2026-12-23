@@ -237,6 +237,9 @@ impl SpaceTemplate {
 pub struct TemplatePolicy {
     /// Whether recipients may register fixed-schema activity notices (§17.6).
     pub notify_allowed: bool,
+    /// Whether members may register ping, egress and ingest webhooks (§17.3). A member's own
+    /// delivery webhook is its transport, and not the space's to refuse.
+    pub webhooks_allowed: bool,
     pub discoverability: Discoverability,
     pub confidentiality: Confidentiality,
     pub join_mode: rtk_proto::JoinMode,
@@ -300,6 +303,7 @@ impl Default for TemplatePolicy {
     fn default() -> Self {
         Self {
             notify_allowed: true,
+            webhooks_allowed: true,
             discoverability: Discoverability::Private,
             confidentiality: Confidentiality::Sealed,
             join_mode: rtk_proto::JoinMode::InviteOnly,

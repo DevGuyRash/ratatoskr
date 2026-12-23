@@ -88,10 +88,12 @@ pub(super) async fn availability(
     let view = |declared: rtk_sdk::MemberAvailability| rtk_api::dto::AvailabilityView {
         principal: declared.principal,
         dormant_capable: declared.dormant_capable,
-        quiet_hours: declared.quiet_hours.map(|hours| rtk_api::dto::QuietHours {
-            from: hours.from,
-            until: hours.until,
-        }),
+        quiet_hours: declared
+            .quiet_hours
+            .map(|hours| rtk_api::dto::DeclaredQuietHours {
+                from: hours.from,
+                until: hours.until,
+            }),
         declared_at: declared.declared_at,
     };
     match request {

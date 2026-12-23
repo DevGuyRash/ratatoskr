@@ -216,38 +216,6 @@ where
             .map(|page| page.query.clone())
     }
 
-    /// Dedicated audit-store fixture; tests use a separate broker instance so this is never
-    /// mixed into the execution-evidence journal.
-    pub async fn audit_record(
-        &self,
-        space: SpaceId,
-        event: rtk_retention::audit::AuditEvent,
-    ) -> Signed<rtk_retention::audit::AuditRecord> {
-        let scope = Scope::Space(space);
-        self.inner
-            .journal
-            .advance_generation(scope, Generation(1), self.inner.id)
-            .await
-            .unwrap();
-        let head = self.inner.journal.head(scope).await.unwrap();
-        let log = rtk_retention::audit::AuditLog::from_head(head);
-        let signed = log.prepare(event, Generation(1), &self.inner.key).unwrap();
-        let entry = &signed.statement.entry;
-        self.inner
-            .journal
-            .append_cas(
-                scope,
-                entry.position(),
-                self.lease(),
-                entry.prev_hash(),
-                entry.dedup_key(),
-                entry.body().to_vec(),
-            )
-            .await
-            .unwrap();
-        signed
-    }
-
     pub fn key(&self) -> VerifyingKey {
         self.inner.key.verifying_key()
     }

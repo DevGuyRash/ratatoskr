@@ -80,7 +80,6 @@ async fn curl_and_stock_age_fetch_descriptor_and_deposit_armored_ciphertext() {
             .await
             .unwrap();
         let store = LinkStore {
-            pending_deposits: &Default::default(),
             primary: &primary,
             authority: &journal,
             space: space(),
@@ -130,23 +129,38 @@ async fn curl_and_stock_age_fetch_descriptor_and_deposit_armored_ciphertext() {
                     DepositCredential::parse(authorization.strip_prefix("Bearer ").unwrap())
                         .unwrap();
                 let deposit = Deposit::from_age(&declaration, None, body).unwrap();
-                match store
-                    .deposit(
-                        request,
-                        &deposit,
-                        |d, deposit| async {
-                            Ok(broker
-                                .compute
-                                .submit(move || screened_deposit(&d, &deposit))?
-                                .await?)
-                        },
-                        Some(&credential),
-                        ready_facts(&facts()),
+                // The receiver takes it at once; the box has one use.
+                let posted = store
+                    .post_deposit(
+                        posting(&deposit),
+                        queue::Admission::Bearer(&credential),
+                        IpClass::Private,
+                        &facts(),
                         &broker,
                     )
-                    .await
-                {
-                    Ok(_) => pages::response(200, "text/plain", b"accepted".to_vec()),
+                    .await;
+                match posted {
+                    Ok((id, _)) => {
+                        let taken = store
+                            .accept_deposit(
+                                id,
+                                acceptance(&deposit),
+                                receiver_of(&deposit),
+                                &facts(),
+                                &broker,
+                            )
+                            .await
+                            .unwrap();
+                        assert!(matches!(taken, deposits::DepositResult::Redeemed { .. }));
+                        assert_eq!(
+                            deposit
+                                .open_external(&declaration, &drop_identity())
+                                .unwrap()
+                                .as_slice(),
+                            b"R2 data from standard tools"
+                        );
+                        pages::response(200, "text/plain", b"accepted".to_vec())
+                    }
                     Err(e) if e.outcome() == Outcome::NotFound => pages::not_found(),
                     Err(_) => panic!("deposit failed"),
                 }
@@ -165,7 +179,6 @@ async fn curl_and_stock_age_fetch_descriptor_and_deposit_armored_ciphertext() {
             .await;
         }
         assert_eq!(store.inspect(id(211)).await.unwrap().redemptions(), 1);
-        assert!(store.deposit_outbox(id(211), 1).await.unwrap().is_some());
     });
     let public = PublicLinkUrl::new(origin, id(211)).unwrap();
     let curl = || {
@@ -235,7 +248,8 @@ async fn curl_and_stock_age_fetch_descriptor_and_deposit_armored_ciphertext() {
     assert!(encrypted.status.success());
     let mut upload = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
     upload.write_all(&encrypted.stdout).unwrap();
-    for expected in [b"accepted".as_slice(), pages::NOT_FOUND] {
+    // The same upload again is the same deposit, of a box with one use.
+    for _ in 0..2 {
         let response = curl()
             .args(["-X", "POST", "--header"])
             .arg(format!("@{}", headers.path().display()))
@@ -245,7 +259,7 @@ async fn curl_and_stock_age_fetch_descriptor_and_deposit_armored_ciphertext() {
             .await
             .unwrap();
         check_curl(&response);
-        assert_eq!(response.stdout, expected);
+        assert_eq!(response.stdout, b"accepted");
     }
     server.await.unwrap();
 }

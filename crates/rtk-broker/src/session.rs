@@ -27,7 +27,6 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use rtk_crypto::{OsRng, VerifyingKey};
-use rtk_identity::OrgRoot;
 use rtk_proto::{
     AttemptAppend, BrokerChallenge, CapabilityOffer, CapabilitySelection, ClientHello, Cursor,
     CursorEnd, CursorRead, Denial, Frame, FrameBatch, HttpRequestProof, Overloaded, Receipts,
@@ -61,6 +60,7 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | "endpoint.startup"
                 | "endpoint.feeds"
                 | "burn.sync"
+                | crate::read_claim::READ_CLAIM
                 | "retention.policy"
                 | "endpoint.evidence"
                 | core_ops::SEND_ACCEPTED
@@ -127,6 +127,7 @@ fn authority_diagnostics(entries: Vec<crate::CommittedAuthority>) -> wire::Autho
             crate::AuthorityChange::Core(
                 rtk_proto::AuthorityEvent::PolicyGeneration { .. }
                 | rtk_proto::AuthorityEvent::ConsentFilterChange { .. }
+                | rtk_proto::AuthorityEvent::QuietHoursChange { .. }
                 | rtk_proto::AuthorityEvent::ControllerSetChange(_)
                 | rtk_proto::AuthorityEvent::ControllerVeto(_)
                 | rtk_proto::AuthorityEvent::IdentityRecord { .. },
@@ -147,6 +148,7 @@ pub(crate) fn is_read(cap: &str, op: &str) -> bool {
             op,
             wire::ops::AUTHORITY_HEADS
                 | wire::ops::PRINCIPAL_AUTHORITY_HEADS
+                | wire::ops::ORG_ROOT_READ
                 | wire::ops::IDENTITY_LOG
                 | wire::ops::PEER_DIRECTORY
                 | wire::ops::KT_READ
@@ -777,20 +779,17 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let anchor = shared
-        .anchor(credential.statement.org)
-        .cloned()
-        .ok_or(BrokerError::refused(Outcome::NotAdmitted))?;
+    let trust = crate::org_root::trust(shared, credential.statement.org).await?;
+    let kt = shared.kt.clone();
     let credential = credential.clone();
     run_compute(shared, move || {
-        let mut root = OrgRoot::new(anchor.org, anchor.root);
-        if let Some(namespace) = &anchor.namespace {
-            root.pin_namespace(namespace)
-                .map_err(|_| BrokerError::refused(Outcome::NotAdmitted))?;
-        }
-        for authority in &anchor.authorities {
+        let known = kt
+            .entry(credential.statement.principal_id)
+            .is_some_and(|entry| entry.credentials.contains(&credential.statement));
+        let (root, authorities) = trust.known(known)?;
+        for authority in authorities {
             if let Ok(verified) =
-                rtk_identity::verify_principal_credential(&credential, authority, &root, now)
+                rtk_identity::verify_principal_credential(&credential, authority, root, now)
             {
                 return Ok(verified);
             }
@@ -827,7 +826,29 @@ where
     J: JournalStore + Clone + 'static,
 {
     let kt = shared.kt.clone();
-    let anchor = shared.anchor(credential.org).cloned();
+    // The org's own authority enrolled the device where this broker did not see it: a person at
+    // the authority's machine, or a device a recovery code admitted.
+    if !vouched && let Some(service) = &shared.enrollment {
+        let (principal, device) = (
+            certificate.statement.principal,
+            certificate.statement.device,
+        );
+        let listed = kt.entry(principal).is_some_and(|entry| {
+            entry
+                .devices
+                .iter()
+                .any(|listed| *listed == certificate.statement)
+        });
+        if !listed && let Some(listing) = service.listing(principal, device).await? {
+            crate::kt::list(shared, listing).await?;
+        }
+    }
+    let trust = match crate::org_root::trust(shared, credential.org).await {
+        Ok(trust) => Some(trust),
+        // A proxied device's org is its home broker's to pin.
+        Err(_) if vouched => None,
+        Err(error) => return Err(error),
+    };
     let certificate = certificate.clone();
     let credential = credential.clone();
     run_compute(shared, move || {
@@ -844,6 +865,7 @@ where
             return Err(refused());
         }
         let listed = entry.is_some() || vouched;
+        let trusted = || trust.as_ref().ok_or_else(refused)?.known(entry.is_some());
         match statement.admitted_by {
             rtk_proto::Admitter::OrgEnrollment(org) => {
                 // The org's enrollment service admits only its own agents and services.
@@ -855,13 +877,11 @@ where
                 {
                     return Err(refused());
                 }
-                let anchor = anchor.as_ref().ok_or_else(refused)?;
-                let root = OrgRoot::new(org, anchor.root);
-                anchor
-                    .authorities
+                let (root, authorities) = trusted()?;
+                authorities
                     .iter()
                     .any(|authority| {
-                        authority.verify(&root, now).is_ok()
+                        authority.verify(root, now).is_ok()
                             && certificate.verify(&authority.key).is_ok()
                     })
                     .then_some(())
@@ -894,17 +914,15 @@ where
                             .as_ref()
                             .and_then(|e| e.sponsored_admission())
                             .ok_or_else(refused)?;
-                        let anchor = anchor.as_ref().ok_or_else(refused)?;
-                        let root = OrgRoot::new(credential.org, anchor.root);
-                        anchor
-                            .authorities
+                        let (root, authorities) = trusted()?;
+                        authorities
                             .iter()
                             .any(|authority| {
                                 rtk_identity::DeviceSet::from_sponsored(
                                     certificate.clone(),
                                     proof,
                                     authority,
-                                    &root,
+                                    root,
                                     now,
                                     credential.kind,
                                     None,
@@ -1685,6 +1703,17 @@ where
             .await?;
             Ok(vec![Frame::wrap(0, &result)?])
         }
+        (caps::SIGNATURE_BINDING, "quorum.watch") => {
+            let watch: crate::quorum::QuorumWatch = frame.open()?;
+            let space = handle(shared, watch.space);
+            let result = ask_session(session, retry, space, |reply| Command::Quorum {
+                caller,
+                watch,
+                reply,
+            })
+            .await?;
+            Ok(vec![Frame::wrap(0, &result)?])
+        }
         (caps::SIGNATURE_BINDING, "endpoint.evidence") => Ok(vec![
             crate::endpoint_evidence::handle(shared, &caller, &frame).await?,
         ]),
@@ -1693,6 +1722,9 @@ where
         ]),
         (caps::SIGNATURE_BINDING, "burn.sync") => Ok(vec![
             crate::burn_feed::handle(shared, &caller, &frame).await?,
+        ]),
+        (caps::SIGNATURE_BINDING, crate::read_claim::READ_CLAIM) => Ok(vec![
+            crate::read_claim::handle(shared, &caller, &frame).await?,
         ]),
         (caps::SIGNATURE_BINDING, "endpoint.register" | "endpoint.startup") => Ok(vec![
             crate::endpoint_state::handle(shared, &caller, &frame).await?,
@@ -2039,13 +2071,18 @@ where
             if register.token.len() > 4_096 {
                 return Err(BrokerError::refused(Outcome::Malformed));
             }
-            shared
-                .push
-                .register(caller.device, register.platform, &register.token)
-                .map_err(BrokerError::refused)?;
-            shared
-                .push_registrations
-                .insert(caller.device, register.platform);
+            if register.token.is_empty() {
+                shared.push_registrations.remove(caller.device);
+                shared.push.withdraw(caller.device, register.platform);
+            } else {
+                shared
+                    .push
+                    .register(caller.device, register.platform, &register.token)
+                    .map_err(BrokerError::refused)?;
+                shared
+                    .push_registrations
+                    .insert(caller.device, register.platform);
+            }
             Ok(vec![Frame::wrap(
                 0,
                 &wire::Accepted {
@@ -2327,10 +2364,11 @@ where
         }
         (AUTHORITY_CAP, wire::ops::NOTIFY_GET | wire::ops::WEBHOOK_GET) => {
             use rtk_proto::RegistrationKind;
-            let (input, kind) = if op == wire::ops::WEBHOOK_GET {
+            let (input, kind, after) = if op == wire::ops::WEBHOOK_GET {
                 let wire::WebhookGet {
                     space,
                     registration,
+                    after,
                 } = frame.open()?;
                 (
                     wire::NotifyGet {
@@ -2338,9 +2376,10 @@ where
                         registration,
                     },
                     RegistrationKind::Webhook,
+                    Some(after),
                 )
             } else {
-                (frame.open()?, RegistrationKind::Notify)
+                (frame.open()?, RegistrationKind::Notify, None)
             };
             member_of(shared, &caller, input.space).await?;
             let authority = crate::context::authority(shared);
@@ -2358,6 +2397,10 @@ where
                         .registration_removed(input.space, input.registration)
                         .await?
                         .is_some(),
+                    through: match after {
+                        Some(after) => crate::ping_hook::tail(shared, input.space, after).await?,
+                        None => rtk_types::Seq(0),
+                    },
                 },
             )?])
         }
@@ -2495,6 +2538,17 @@ where
             let ack = crate::authority::principal_status(shared, sessions, submit).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
+        (AUTHORITY_CAP, wire::ops::ORG_ROOT_SUBMIT) => {
+            let ack = crate::org_root::submit(shared, frame.open()?).await?;
+            Ok(vec![Frame::wrap(0, &ack)?])
+        }
+        (AUTHORITY_CAP, wire::ops::ORG_ROOT_READ) => {
+            let read: wire::OrgRootRead = frame.open()?;
+            Ok(vec![Frame::wrap(
+                0,
+                &crate::org_root::read(shared, read.org).await?,
+            )?])
+        }
         (AUTHORITY_CAP, wire::ops::CARD_PUBLISH) => {
             let publish: wire::CardPublish = frame.open()?;
             let ack = crate::authority::publish_card(shared, &caller, publish.card, true).await?;
@@ -2518,6 +2572,11 @@ where
         (AUTHORITY_CAP, wire::ops::CONSENT_FILTER) => {
             let filter: wire::ConsentFilterSubmit = frame.open()?;
             let ack = crate::authority::consent_filter(shared, &caller, filter).await?;
+            Ok(vec![Frame::wrap(0, &ack)?])
+        }
+        (AUTHORITY_CAP, wire::ops::QUIET_HOURS) => {
+            let submit: wire::QuietHoursSubmit = frame.open()?;
+            let ack = crate::authority::quiet_hours(shared, &caller, submit).await?;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
         (AUTHORITY_CAP, wire::ops::IDENTITY_SUBMIT) => {
@@ -2664,6 +2723,12 @@ where
         }
         (caps::SIGNATURE_BINDING, "floor.change") => {
             frame.open::<crate::floor::FloorChange>().ok()?.space
+        }
+        (caps::SIGNATURE_BINDING, "quorum.watch") => {
+            frame.open::<crate::quorum::QuorumWatch>().ok()?.space
+        }
+        (caps::SIGNATURE_BINDING, crate::read_claim::READ_CLAIM) => {
+            crate::read_claim::target(frame)?.space
         }
         (caps::SIGNATURE_BINDING, wire::ops::APPROVED_BUDGET_SETTLE) => {
             frame

@@ -42,8 +42,7 @@ pub(super) async fn dispatch(
                 .space_info(input.space)
                 .await
                 .map_err(domain)?;
-            let value = rtk_codec::to_vec(&input.write.value)
-                .map_err(|_| Error::malformed("register value"))?;
+            let value = rtk_sdk::encode_json(&input.write.value).map_err(domain)?;
             endpoint
                 .endpoint()
                 .write_register(
@@ -59,6 +58,26 @@ pub(super) async fn dispatch(
                 .changes
                 .send_modify(|value| *value = value.wrapping_add(1));
             crate::api::reported(operation, Outcome::DurablyQueued, None, None)
+        }
+        (OperationId::StateWriters, Request::StateWriters(input)) => {
+            let endpoint = context.endpoint()?;
+            let table: std::collections::BTreeMap<_, _> = endpoint
+                .endpoint()
+                .register_writers(input.space)
+                .await
+                .map_err(domain)?
+                .into_iter()
+                .map(|(register, writers)| {
+                    (
+                        register,
+                        rtk_api::dto::RegisterWriters {
+                            roles: writers.roles.into_iter().collect(),
+                            principals: writers.principals.into_iter().collect(),
+                        },
+                    )
+                })
+                .collect();
+            crate::api::completed(operation, table)
         }
         (OperationId::StateHistory, Request::StateHistory(input)) => {
             if !(1..=rtk_api::dto::MAX_PAGE_ITEMS).contains(&input.limit) {
@@ -1279,7 +1298,7 @@ fn state_value(
         register: write.register.clone(),
         seq: message.message.seq,
         author: message.author,
-        value: write.value.clone(),
+        value: rtk_sdk::decode_untyped(&write.value).into(),
     }))
 }
 
@@ -1609,7 +1628,10 @@ async fn preflight_other(
                 .map_err(|_| Error::malformed("request capability"))?;
             (
                 request.operation.clone(),
-                rtk_codec::to_vec(&request.args),
+                // Exactly the bytes the submission would seal.
+                Ok(endpoint
+                    .encode_arguments(&request.operation, &request.args)
+                    .map_err(domain)?),
                 ActionKind::Operation,
             )
         }

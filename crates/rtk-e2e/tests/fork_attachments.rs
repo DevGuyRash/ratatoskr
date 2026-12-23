@@ -133,6 +133,7 @@ async fn fork_attachments(backend: Backend) {
                     on_agent_host: false,
                 })
                 .collect(),
+            issued: None,
         },
         &root,
     )
@@ -542,7 +543,10 @@ async fn fork_attachments(backend: Backend) {
     // A source burn must also block a later native fork, before any upload or seed send.
     completed(
         daemon
-            .call::<ops::Burn>(&BurnRequest { message: original })
+            .call::<ops::Burn>(&BurnRequest {
+                message: original,
+                preserve_for_report: None,
+            })
             .await,
     );
     let refused = daemon
