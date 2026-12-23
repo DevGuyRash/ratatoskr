@@ -559,7 +559,7 @@ simple_group!(DirectoryCommand { Search => DirectorySearch });
 simple_group!(ThreadCommand { Create => ThreadCreate, List => ThreadList, Follow => ThreadFollow, Unfollow => ThreadUnfollow });
 simple_group!(MessageCommand { Read => MessageRead, Edit => MessageEdit, CrossPost => MessageCrossPost, Search => MessageSearch, Lineage => MessageLineage, Derived => MessageDerived });
 simple_group!(AttachmentCommand { Read => AttachmentRead });
-simple_group!(ApprovalCommand { Revoke => ApprovalRevoke });
+simple_group!(ApprovalCommand { Propose => ApprovalPropose, Revoke => ApprovalRevoke });
 simple_group!(ProposalCommand { Get => ProposalGet });
 simple_group!(SubscriptionCommand { Request => SubscriptionRequest });
 simple_group!(HandlingCommand { Begin => HandlingBegin, Report => HandlingReport, Get => HandlingGet });

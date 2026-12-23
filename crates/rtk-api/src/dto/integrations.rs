@@ -425,6 +425,38 @@ pub struct WebhookRegisterRequest {
     pub age_recipient: Option<String>,
 }
 
+/// One webhook event that did not reach its sink, or may not have.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WebhookUndelivered {
+    /// The `webhook-id` every attempt of it carries.
+    pub event: String,
+    #[schemars(with = "Option<Via<MessageRef>>")]
+    pub message: Option<MessageRef>,
+    pub state: WebhookUndeliveredState,
+    /// The typed outcome that put it in this state.
+    #[schemars(with = "Option<Via<rtk_types::Outcome>>")]
+    pub reason: Option<rtk_types::Outcome>,
+    /// The effect's request, which `reconcile` names for an unknown outcome.
+    #[schemars(with = "Option<Via<RequestId>>")]
+    pub request: Option<RequestId>,
+    #[schemars(with = "Via<Timestamp>")]
+    pub at: Timestamp,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum WebhookUndeliveredState {
+    /// Waiting for its next attempt.
+    Retrying,
+    /// The sink may have acted. Not sent again until someone reconciles it.
+    OutcomeUnknown,
+    /// The sink, or a gate at the moment of sending, refused it for good.
+    Rejected,
+    /// Never sent: a gate withheld the message from this sink.
+    Skipped,
+    /// Its retry horizon passed. `webhook.redrive` can send it for 7 days.
+    DeadLettered,
+}
+
 /// Published verifier profile reference and custodian-held signing secret handle.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -434,6 +466,9 @@ pub struct IngestProfile {
     pub placement: IngestPlacement,
     #[schemars(with = "Option<Via<SecretHandleId>>")]
     pub verification_handle: Option<SecretHandleId>,
+    /// The provider's published verification key, for a scheme that signs asymmetrically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<WebhookPublicKey>,
     pub domain: String,
 }
 
@@ -457,6 +492,20 @@ pub struct WebhookView {
     pub internal_exception: Option<String>,
     pub scope: ExternalEffectScope,
     pub stance: WebhookStance,
+    /// The keys deliveries are signed with, for the sink to pin: the one in force first, then
+    /// those a rotation is retiring. For an ingest registration, the provider keys it accepts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signing_keys: Vec<WebhookPublicKey>,
+    /// Where an ingest provider posts to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callback_url: Option<String>,
+    /// What this registration discloses and who could forge what it carries, in the words its
+    /// registrant and approvers are shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declaration: Option<String>,
+    /// The registrant's own record of what did not arrive, newest last.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub undelivered: Vec<WebhookUndelivered>,
 }
 
 /// Serve the signed token verbatim at the HTTPS well-known URL (§17.3).
