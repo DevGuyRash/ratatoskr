@@ -27,6 +27,7 @@ pub struct ListenerConfig {
 impl ListenerConfig {
     /// Read the certificate as it is now. A renewed certificate is presented to the next
     /// connection once the caller installs it.
+    #[cfg(all(unix, feature = "notify"))]
     pub(crate) fn tls(&self) -> Result<Arc<rustls::ServerConfig>> {
         let identity = rtk_net::tls::TlsIdentity::from_files(&self.certificate, &self.key)?;
         rtk_net::tls::server_config(&identity, None, Arc::new(rtk_env::SystemClock)).map_err(

@@ -183,7 +183,7 @@ impl RegistrationJournal for BridgeJournal<'_> {
 async fn guards(
     endpoint: &rtk_sdk::Endpoint,
     plan: &AttachPlan,
-    kt: Option<&rtk_sdk::KtSource>,
+    #[cfg_attr(not(feature = "openpgp"), allow(unused_variables))] kt: Option<&rtk_sdk::KtSource>,
 ) -> Result<(Config, RegistrationChecks)> {
     // The stance is the platform's declared E3 class, not a choice (PRD §17.6).
     if plan.stance != plan.platform.outbound_kind().default_stance() {

@@ -54,6 +54,7 @@ pub struct InboundReport {
 
 /// The platform account a registration's events come from: what a source's position is kept
 /// under, and what an event's own identity is scoped to.
+#[cfg(all(any(unix, windows), feature = "custodian-http"))]
 pub(crate) fn source_of(registration: &Registration) -> String {
     let config = registration.config();
     format!("{}/{}", config.platform.name(), config.namespace)
