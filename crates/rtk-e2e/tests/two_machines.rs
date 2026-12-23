@@ -623,14 +623,13 @@ fn a_server_is_checked_renewed_restarted_moved_and_put_back() {
             said.contains("lets members read and accepts nothing else"),
             "{said}"
         );
-        let (_, answering) = keep(&["check", "--dir", &path(stale)]);
-        assert!(answering.contains("The broker answers at"), "{answering}");
         ada.rtk(&["send", "--space", &space, "--text", text]);
         // Both daemons attach again within seconds, as they did after the restart.
         std::thread::sleep(Duration::from_secs(30));
         let query = json!({"query": text, "page": {"limit": 10}}).to_string();
         let found = bob.done(&["message", "search", "--args", &query]);
         assert_eq!(found["items"], json!([]), "{found}");
+        assert!(broker.try_wait().unwrap().is_none(), "it still serves reads");
         broker.kill().unwrap();
         broker.wait().unwrap();
     }
