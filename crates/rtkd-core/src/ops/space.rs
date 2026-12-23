@@ -282,7 +282,7 @@ pub(super) async fn dispatch(
                             .map_err(domain)?,
                     ),
                 ),
-                rtk_sdk::DirectSpace::Proposed { invitation, .. } => {
+                rtk_sdk::DirectSpace::Proposed { space, invitation } => {
                     // The daemon seals it to the peer's devices and opens the space when the
                     // peer's controller accepts; the proposal carries the same invitation for a
                     // peer that is reached another way.
@@ -291,6 +291,10 @@ pub(super) async fn dispatch(
                         .introduce((*invitation).clone())
                         .await
                         .map_err(domain)?;
+                    let peer = invitation.statement.invitee;
+                    if let Some(info) = context.introduced(&endpoint, peer, space).await {
+                        return crate::api::completed(operation, space_view(&info));
+                    }
                     let proposal = endpoint
                         .endpoint()
                         .prepare_outgoing_invitation(*invitation)

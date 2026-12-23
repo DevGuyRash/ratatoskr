@@ -15,6 +15,8 @@ pub mod bridge_worker;
 pub mod ceremony;
 pub mod config;
 #[cfg(any(unix, windows))]
+pub mod consent;
+#[cfg(any(unix, windows))]
 pub mod custody;
 #[cfg(target_os = "linux")]
 pub(crate) mod descriptor;

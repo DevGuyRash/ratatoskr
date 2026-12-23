@@ -51,6 +51,15 @@ pub struct Cli {
     /// State directory used when a daemon is started by this invocation.
     #[arg(long, global = true, env = "RTK_STATE_DIR")]
     pub state_dir: Option<PathBuf>,
+    /// Act as this agent of the installation; `rtk up --agent NAME` adds one.
+    #[arg(
+        long,
+        global = true,
+        env = "RTK_AGENT",
+        value_name = "NAME",
+        conflicts_with = "api_token_stdin"
+    )]
+    pub agent: Option<String>,
     /// Read the local API bearer value from stdin instead of the environment.
     #[arg(long, global = true, conflicts_with = "start_daemon")]
     pub api_token_stdin: bool,
@@ -799,6 +808,8 @@ fn bundle_invocation(command: BundleCommand) -> Result<Invocation, SurfaceError>
 }
 #[derive(Subcommand, Debug)]
 pub enum DaemonCommand {
+    /// Keep this installation's daemon running for all its agents until interrupted.
+    Run,
     Start(DaemonArgs),
     Stop(DaemonArgs),
     Status(JsonArgs),
@@ -1835,6 +1846,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Recover(args) => generic(OperationId::Recover, &args).map(Some),
         Command::Report(args) => generic(OperationId::Report, &args).map(Some),
         Command::Daemon { command } => match command {
+            DaemonCommand::Run => return Ok(None),
             DaemonCommand::Start(a) => daemon_invocation(OperationId::DaemonStart, &a),
             DaemonCommand::Stop(a) => daemon_invocation(OperationId::DaemonStop, &a),
             DaemonCommand::Status(a) => generic(OperationId::DaemonStatus, &a),
@@ -1976,7 +1988,7 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Recover(_) => OperationId::Recover,
         Command::Report(_) => OperationId::Report,
         Command::Daemon { command } => match command {
-            DaemonCommand::Start(_) => OperationId::DaemonStart,
+            DaemonCommand::Run | DaemonCommand::Start(_) => OperationId::DaemonStart,
             DaemonCommand::Stop(_) => OperationId::DaemonStop,
             DaemonCommand::Status(_) => OperationId::DaemonStatus,
         },
@@ -2612,6 +2624,12 @@ where
         emit_line(render(&value, cli.json));
         return response_exit_code(&value);
     }
+    if let Command::Daemon {
+        command: DaemonCommand::Run,
+    } = &cli.command
+    {
+        return run_daemon(&cli).await;
+    }
     let approval = match &cli.command {
         Command::Enroll(args) => args.approve_device_code.clone(),
         _ => None,
@@ -2649,6 +2667,10 @@ where
                     let daemon =
                         daemon_state_for_socket(&socket, cli.state_dir.as_deref(), explicit_socket)
                             .ok()
+                            .and_then(|state| match cli.agent.as_deref() {
+                                Some(agent) => rtkd_core::api::agent_directory(&state, agent),
+                                None => Some(state),
+                            })
                             .and_then(|state| crate::workspace::daemon_device(&state));
                     (daemon != Some(device))
                         .then_some((Outcome::PolicyDenied, crate::workspace::OTHER_DEVICE_HINT))
@@ -2772,27 +2794,38 @@ where
         authorization_from_environment()
     };
     let mut lease = None;
+    let explicit_socket = cli.socket.is_some() || std::env::var_os("RTK_API_SOCKET").is_some();
     let client = if let Some(authorization) = authorization {
+        if cli.agent.is_some() {
+            let value = reported(
+                operation,
+                Outcome::Malformed,
+                Some("RTK_API_TOKEN already names the agent this command acts as"),
+            );
+            emit_line(render(&value, cli.json));
+            return response_exit_code(&value);
+        }
         SurfaceClient::new(
             socket,
             expected_uid_from_environment(),
             authorization.as_str().to_owned(),
         )
-    } else if cli.start_daemon || operation == OperationId::Up {
-        let explicit_socket = cli.socket.is_some() || std::env::var_os("RTK_API_SOCKET").is_some();
-        let state =
+    } else if operation.spec().build_refusal().is_some() {
+        SurfaceClient::new(socket, expected_uid_from_environment(), "")
+    } else {
+        let agent = cli.agent.as_deref().map(|name| crate::session::Agent {
+            name,
+            create: operation == OperationId::Up,
+        });
+        let start = cli.start_daemon || operation == OperationId::Up;
+        let connected =
             match daemon_state_for_socket(&socket, cli.state_dir.as_deref(), explicit_socket) {
-                Ok(state) => state,
-                Err(error) => {
-                    let value = reported(operation, error.outcome(), Some(&error.to_string()));
-                    emit_line(render(&value, cli.json));
-                    return response_exit_code(&value);
-                }
+                Ok(state) => crate::session::connect(&state, agent, start, false).await,
+                Err(error) => Err(error),
             };
-        match DaemonLease::start(state).await {
-            Ok(started) => {
-                let client = started.client().clone();
-                lease = Some(started);
+        match connected {
+            Ok((client, started)) => {
+                lease = started;
                 client
             }
             Err(error) => {
@@ -2801,16 +2834,6 @@ where
                 return response_exit_code(&value);
             }
         }
-    } else if operation.spec().build_refusal().is_some() {
-        SurfaceClient::new(socket, expected_uid_from_environment(), "")
-    } else {
-        let value = reported(
-            operation,
-            Outcome::PolicyDenied,
-            Some("local API token is not configured"),
-        );
-        emit_line(render(&value, cli.json));
-        return response_exit_code(&value);
     };
     if operation.spec().streaming {
         use tokio::io::AsyncWriteExt;
@@ -3045,6 +3068,53 @@ where
         lease.shutdown().await;
     }
     exit_code
+}
+
+/// `rtk daemon run`: one daemon for every agent of the installation, in the foreground, until it
+/// is interrupted. Commands and plugins of this account use it while it runs.
+async fn run_daemon(cli: &Cli) -> i32 {
+    let state = cli
+        .state_dir
+        .clone()
+        .unwrap_or_else(crate::default_state_dir);
+    let mut lease = match crate::session::connect(&state, None, true, true).await {
+        Ok((_, Some(lease))) => lease,
+        Ok((_, None)) => {
+            eprintln!("a daemon is already running for {}", state.display());
+            return 0;
+        }
+        Err(error) => {
+            let value = reported(
+                OperationId::DaemonStart,
+                error.outcome(),
+                Some(&error.to_string()),
+            );
+            emit_line(render(&value, cli.json));
+            return response_exit_code(&value);
+        }
+    };
+    eprintln!(
+        "the daemon for {} is running; stop it with Ctrl-C",
+        state.display()
+    );
+    #[cfg(unix)]
+    let terminated = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(_) => std::future::pending().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminated = std::future::pending::<()>();
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        () = terminated => {}
+        () = lease.ended() => return 4,
+    }
+    lease.shutdown().await;
+    0
 }
 
 #[cfg(test)]

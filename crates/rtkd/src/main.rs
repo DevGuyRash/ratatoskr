@@ -46,6 +46,9 @@ enum Command {
         /// Reopen an existing local sequencer for one CLI-owned session (§17.5).
         #[arg(long)]
         resume_embedded: bool,
+        /// Let later `rtk` commands of this account use this daemon while it runs.
+        #[arg(long)]
+        share_token: bool,
         /// Receive the initial client's fresh 32-byte token seed through a private stdin pipe.
         #[arg(long)]
         token_stdin: bool,
@@ -471,6 +474,7 @@ fn entry() -> Result<()> {
             state_dir,
             config,
             resume_embedded,
+            share_token,
             token_stdin,
         } => {
             if !token_stdin {
@@ -494,11 +498,18 @@ fn entry() -> Result<()> {
             };
             #[cfg(any(unix, windows))]
             {
-                runtime()?.block_on(run(state_dir, config, seed, resume_embedded, None))
+                runtime()?.block_on(run(
+                    state_dir,
+                    config,
+                    seed,
+                    resume_embedded,
+                    share_token,
+                    None,
+                ))
             }
             #[cfg(not(any(unix, windows)))]
             {
-                let _ = (state_dir, config, seed, resume_embedded);
+                let _ = (state_dir, config, seed, resume_embedded, share_token);
                 Err(Error::refused(
                     Outcome::CapabilityAbsent,
                     "local IPC construction",
@@ -638,7 +649,7 @@ fn entry() -> Result<()> {
                 } else {
                     Default::default()
                 };
-                runtime()?.block_on(run(state_dir, daemon, seed, false, Some(role)))
+                runtime()?.block_on(run(state_dir, daemon, seed, false, false, Some(role)))
             }
             #[cfg(not(all(any(unix, windows), feature = "notify")))]
             {
@@ -768,6 +779,14 @@ impl rtkd_core::api::ApiExecutor for Control {
     ) -> Result<rtkd_core::api::MintedAgent> {
         self.context.mint_agent(caller).await
     }
+    async fn named_agent(
+        &self,
+        caller: rtkd_core::api::ApiCaller,
+        name: String,
+        create: bool,
+    ) -> Result<rtkd_core::api::AgentCredential> {
+        self.context.named_agent(caller, name, create).await
+    }
     async fn revoke_agent(
         &self,
         caller: rtkd_core::api::ApiCaller,
@@ -792,6 +811,7 @@ async fn run(
     config: rtkd_core::config::DaemonConfig,
     seed: zeroize::Zeroizing<[u8; 32]>,
     resume_embedded: bool,
+    share_token: bool,
     #[cfg(feature = "notify")] bridge: Option<rtkd_core::bridge_role::Role>,
     #[cfg(not(feature = "notify"))] bridge: Option<std::convert::Infallible>,
 ) -> Result<()> {
@@ -954,6 +974,7 @@ async fn run(
             .configure_operational_defaults(config.operational().clone())
             .await
             .map_err(service_error)?;
+        rtkd_core::consent::apply(&endpoint, config.consent()).await?;
         // As its org's identity authority, the daemon verifies a human's passkey assertions for
         // its configured WebAuthn relying party (§4.2); without one it enrolls no human.
         if let Some(relying_party) = config.webauthn()? {
@@ -986,8 +1007,9 @@ async fn run(
             })
         } else { false };
         let (tokens, bootstrap) = rtkd_core::api::bootstrap_token(seed)?;
+        let endpoint = Arc::new(endpoint);
         let context = Arc::new(rtkd_core::ops::DispatchContext {
-            endpoint: Some(Arc::new(endpoint)),
+            endpoint: Some(endpoint.clone()),
             config: config_store,
             classes,
             running,
@@ -999,8 +1021,13 @@ async fn run(
             join_driver: Default::default(),
             changes,
             tokens: tokens.clone(),
-            agents: rtkd_core::api::AgentDirectory::open(bootstrap.id(), &tokens, &state_dir)
-                .await?,
+            agents: rtkd_core::api::AgentDirectory::open(
+                bootstrap.id(),
+                &tokens,
+                &state_dir,
+                endpoint,
+            )
+            .await?,
             caller: None,
             lifecycle: Default::default(),
         });
@@ -1008,6 +1035,8 @@ async fn run(
             .agents
             .configure_operational_defaults(config.operational())
             .await?;
+        context.agents.apply_consent(config.consent()).await?;
+        context.agents.attach().await;
         context.resume_joins().await;
         // A bridge process serves its platform's attachments through its custodian, and nothing
         // else: a bridge is no recipient of notices, attaches no bridges and has no note-to-self
@@ -1039,6 +1068,7 @@ async fn run(
         let maintenance = context.endpoint.clone().map(|runtime| {
             tokio::spawn(rtkd_core::identity::run_maintenance(
                 runtime,
+                context.agents.clone(),
                 context.lifecycle.shutdown.clone(),
             ))
         });
@@ -1050,6 +1080,10 @@ async fn run(
             .socket_directory()
             .map_or_else(|| state_dir.join("api"), PathBuf::from)
             .join("rtkd.sock");
+        // Published before the socket exists: whoever reaches the socket finds the token.
+        let _shared = share_token
+            .then(|| rtkd_core::api::SharedToken::publish(&state_dir, &bootstrap))
+            .transpose()?;
         let api = LocalApi::bind(
             &socket,
             rtk_ipc::current_user_id(),
@@ -1140,6 +1174,7 @@ async fn run(
         }
         context.gateway.shutdown().await;
         operator_runtime.stop_monitoring().await;
+        context.agents.stop_monitoring().await;
         api_result?;
         signal_result.map_err(Error::from)
     }
