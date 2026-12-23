@@ -132,6 +132,7 @@ mod gateway_read;
 mod handling;
 mod handoff;
 mod identity_bindings;
+mod identity_card;
 mod identity_confirm;
 mod identity_journal;
 mod identity_kt;
@@ -253,6 +254,7 @@ pub use governance::{
 pub use handoff::{
     IngestAttachments, IngestEvent, IngestRoute, SecretDeliveryConstraints, VerifiedSecret,
 };
+pub use identity_card::IdentityCard;
 pub use identity_confirm::IdentityOutcome;
 pub use identity_journal::{IdentityNotice, proposal_id};
 pub use identity_link::{DeviceSetNotice, LinkProposal};

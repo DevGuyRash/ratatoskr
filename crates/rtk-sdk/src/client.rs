@@ -445,7 +445,7 @@ impl BrokerClient {
             }
         })
         .await
-        .unwrap_or_else(|_| Err(SdkError::Outcome(Outcome::DurablyQueued)));
+        .unwrap_or(Err(SdkError::Outcome(Outcome::DurablyQueued)));
         match (accepted, self.endpoint.outbox_status(id).await?) {
             // Say what it waits for: a broker that answers does not help it.
             (Err(_), OutboxStatus::Held(outcome)) => Err(SdkError::Outcome(outcome)),
