@@ -21,7 +21,13 @@ pub(crate) async fn use_secret(context: Arc<DispatchContext>) -> Result<Value> {
             OperationId::SecretUse,
             Outcome::UnsupportedForRecipient,
             None,
-            Some("S2 needs SC-1 or SC-2 custody and X1 or X2 on the path of use"),
+            Some(
+                context
+                    .custodian
+                    .as_ref()
+                    .and_then(crate::custody::CustodianPeer::withheld)
+                    .unwrap_or("S2 needs SC-1 or SC-2 custody and X1 or X2 on the path of use"),
+            ),
         );
     }
     crate::api::reported(

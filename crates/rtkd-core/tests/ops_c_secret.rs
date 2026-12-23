@@ -1423,7 +1423,7 @@ async fn a_configured_remote_custodian_serves_the_daemon_over_its_use_api() {
         "a daemon pinned to another custodian ran"
     );
     configure(SpkiPin::from_certificate(&server.chain()[0]).unwrap().0);
-    // No custodian runs beside this daemon: its custodian is the remote one, at SC-1.
+    // No custodian runs beside this daemon: its custodian is the remote one.
     let daemon = Daemon::start_expecting(state.path(), &daemon_binary().await, false).await;
     let local = std::fs::read_dir(state.path())
         .unwrap()
@@ -1437,7 +1437,18 @@ async fn a_configured_remote_custodian_serves_the_daemon_over_its_use_api() {
             .await
             .unwrap(),
     );
-    assert_eq!(status.classes.custodian, CustodianClass::Sc1);
+    // Its statement earned SC-1, and here it runs on this very machine: until something checks
+    // that, the daemon claims no more than SC-3 and says why.
+    assert_eq!(status.classes.custodian, CustodianClass::Sc3);
+    assert!(
+        status
+            .classes
+            .s2_guidance
+            .as_deref()
+            .is_some_and(|reason| reason.contains("another machine")),
+        "{:?}",
+        status.classes
+    );
     let up = up(&daemon).await;
     let (handle, _) = remote_secret(&custodian, up.principal, up.solo.space, now).await;
     let listed = completed(
@@ -1473,6 +1484,34 @@ async fn a_configured_remote_custodian_serves_the_daemon_over_its_use_api() {
     assert_eq!(
         view.handle.decode().unwrap().display_name(),
         "remote fixture"
+    );
+    // Nothing is used there while its class is withheld, and the refusal says why.
+    let used = daemon
+        .client
+        .call::<ops::SecretUse>(
+            &SecretUseRequest {
+                space: up.solo.space,
+                request: RequestId::from_bytes([66; 16]),
+                handle,
+                use_name: "http-header".into(),
+                args: serde_json::json!({}),
+                deadline: SystemClock.now().saturating_add(DurationMs::from_mins(1)),
+            },
+            DEADLINE,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            &used.reply,
+            Reply::Reported {
+                outcome: Outcome::UnsupportedForRecipient,
+                reason: Some(reason),
+                ..
+            } if reason.contains("another machine")
+        ),
+        "{:?}",
+        used.reply
     );
     // Ingest stays on the custodian's own host.
     let put = daemon

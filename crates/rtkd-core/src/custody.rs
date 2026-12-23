@@ -559,15 +559,29 @@ impl CustodianPeer {
         }
     }
     /// The class this custodian's KT entry states toward any caller, where no maintenance round
-    /// certifies it: SC-3 for one that runs as its agents' own user (§17.5), and SC-1 for a remote
-    /// one, whose conformance statement earned it before the first call.
+    /// certifies it: SC-3 for one that runs as its agents' own user, and for a remote one whose
+    /// SC-1 is withheld (§17.5).
     pub(crate) fn published_class(&self) -> Option<CustodianClass> {
         match self {
             Self::Local(_) => Some(CustodianClass::Sc3),
             #[cfg(target_os = "linux")]
             Self::Service(_) => None,
             #[cfg(feature = "remote-custodian")]
-            Self::Remote(_) => Some(CustodianClass::Sc1),
+            Self::Remote(_) => Some(CustodianClass::Sc3),
+        }
+    }
+    /// Why this custodian's class is withheld although its statement earned it. A remote
+    /// custodian's SC-1 rests on its running on another machine than the agents (§17.5), which
+    /// its statement does not show and nothing checks yet.
+    pub(crate) fn withheld(&self) -> Option<&'static str> {
+        match self {
+            Self::Local(_) => None,
+            #[cfg(target_os = "linux")]
+            Self::Service(_) => None,
+            #[cfg(feature = "remote-custodian")]
+            Self::Remote(_) => Some(
+                "SC-1 is not in force: nothing has checked that the remote custodian runs on another machine than this daemon",
+            ),
         }
     }
     /// One command to the custodian on this host, for what only it can do: ingest from a local
@@ -836,6 +850,23 @@ impl CustodianPeer {
     pub async fn gate(&self, request: GateCall) -> Result<GateAnswer> {
         #[cfg(feature = "remote-custodian")]
         if let Self::Remote(remote) = self {
+            // Reading what it holds, and ending it, need no class. Everything else puts a value
+            // into its custody or uses one there.
+            let needs_class = !matches!(
+                request,
+                GateCall::Inventory { .. }
+                    | GateCall::Explain { .. }
+                    | GateCall::Ledger { .. }
+                    | GateCall::AdapterClasses { .. }
+                    | GateCall::Conformance
+                    | GateCall::ReserveStatus { .. }
+                    | GateCall::Revoke { .. }
+                    | GateCall::Burn { .. }
+                    | GateCall::DestroyCell { .. }
+            );
+            if needs_class && let Some(reason) = self.withheld() {
+                return Err(Error::refused(Outcome::UnsupportedForRecipient, reason));
+            }
             return remote.client.call(&request).await.map_err(domain);
         }
         match decode(

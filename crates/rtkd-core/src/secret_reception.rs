@@ -101,7 +101,7 @@ async fn receive(
     // carry its statement. Until then it refuses every S2 secret, which says nothing of the
     // secret: they wait.
     if waiting.is_empty()
-        || custodian.published_class() != Some(CustodianClass::Sc3)
+        || !matches!(custodian, CustodianPeer::Local(_))
             && context.current_classes().await.custodian == CustodianClass::Sc3
     {
         return Ok(());
