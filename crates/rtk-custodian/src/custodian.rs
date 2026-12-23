@@ -424,17 +424,22 @@ impl Custodian {
 
     /// The custody class and basis this custodian can honestly report now (§25 F2).
     pub fn custody(&self) -> Custody {
-        if self
-            .inner
-            .conformance_withheld
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
+        if self.conformance_withheld() {
             return Custody {
                 class: rtk_types::CustodianClass::Sc3,
                 basis: rtk_secrets::custody::ClassBasis::Declared,
             };
         }
         self.inner.conformance.facts.evaluate(self.now())
+    }
+
+    /// Whether this custodian must establish its construction and has not
+    /// ([`Self::establish_conformance`]). A confined cell then lifts nothing either: what the
+    /// cell is confined from is not known to be separate from it.
+    pub(crate) fn conformance_withheld(&self) -> bool {
+        self.inner
+            .conformance_withheld
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Hold back, or grant again, the class this custodian's conformance facts earn. A

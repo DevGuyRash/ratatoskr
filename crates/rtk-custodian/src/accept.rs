@@ -114,6 +114,9 @@ impl Custodian {
         facts: AcceptFacts,
         cell: rtk_secrets::CellId,
     ) -> Result<SecretHandle> {
+        if self.conformance_withheld() {
+            return Err(Outcome::UnsupportedForRecipient.into());
+        }
         let now = self.now();
         let custody = self
             .read(|state, _| {

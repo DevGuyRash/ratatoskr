@@ -592,6 +592,7 @@ impl Custodian {
     ) -> Result<Admitted> {
         let me = self.inner.keys.custodian_id();
         let default_custody = self.custody();
+        let withheld = self.conformance_withheld();
         let veiled_available = self.inner.cells.veiled_available();
         let gate_minted = self.inner.gate_minted_lifetime;
         let keys = &self.inner.keys;
@@ -632,6 +633,7 @@ impl Custodian {
                 .ok_or_else(|| Error::denied("passport cell no longer exists"))?;
             let attestation = attestation(&cell, now);
             let custody = if cell.isolated
+                && !withheld
                 && cell.kind == crate::state::CellKind::Execution
                 && !cell.destroyed
                 && now < cell.valid_until
