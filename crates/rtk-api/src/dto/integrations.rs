@@ -957,13 +957,15 @@ pub struct DelegateCreateRequest {
     #[serde(default)]
     #[schemars(with = "Vec<Via<ThreadId>>")]
     pub threads: Vec<ThreadId>,
-    /// Rights the caller holds itself, such as `read`, `send`, `claim` or `secret:use`.
+    /// Rights the caller holds itself, such as `read`, `send` or `claim`.
     #[schemars(with = "Vec<Via<rtk_policy::Right>>")]
     pub rights: Vec<rtk_policy::Right>,
-    /// Handles a local delegate may ask the caller's gate to use, with `secret:use`.
+    /// Handles the delegate may have used for it. Refused in this build: a secret's journal and
+    /// ledger cannot name a delegate yet.
     #[serde(default)]
     #[schemars(with = "Vec<Via<SecretHandleId>>")]
     pub secrets: Vec<SecretHandleId>,
+    /// At most 24 hours from now for a local delegate.
     #[schemars(with = "Via<Timestamp>")]
     pub expiry: Timestamp,
     #[serde(default)]

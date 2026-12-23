@@ -1396,7 +1396,8 @@ impl<E> Drop for LocalApi<E> {
 }
 
 /// Serve the listener inside a confined delegate's sandbox until that delegate ends. Nothing
-/// outside the sandbox can connect to it, and the kernel names the user behind each connection.
+/// outside the sandbox can connect to it, and the kernel names the user behind each connection:
+/// this daemon's own, which the sandbox runs as.
 async fn serve_door<E: ApiExecutor>(door: Door, shared: Arc<Shared<E>>) {
     let Door {
         live,
@@ -1415,7 +1416,7 @@ async fn serve_door<E: ApiExecutor>(door: Door, shared: Arc<Shared<E>>) {
             () = shared.shutdown.cancelled() => break,
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
             accepted = listener.accept(), if tasks.len() < MAX_DOOR_CONNECTIONS => match accepted {
-                Ok((socket, peer)) if door_peer(namespace_init, peer, address) == Some(shared.uid) => {
+                Ok((socket, peer)) if door_peer(namespace_init, peer, address) == Some(rtk_ipc::current_user_id()) => {
                     let mut state = Connection::new(shared.clone(), None);
                     state.door = Some(live.clone());
                     tasks.spawn(connection(socket, state));
@@ -1983,6 +1984,21 @@ async fn operation<E: ApiExecutor>(
         }
         Err(_) => return StatusCode::BAD_REQUEST.into_response(),
     };
+    // An outside MCP client holds a scope for this tool, which does not say that it starts
+    // programs here. Like a page in a browser, it may not.
+    if grant_expires.is_some()
+        && matches!(&request, rtk_api::Request::DelegateCreate(input) if input.program.is_some())
+    {
+        return match reported(
+            spec.id,
+            Outcome::PolicyDenied,
+            None,
+            Some("a remote MCP client starts no local program"),
+        ) {
+            Ok(value) => json_response(value),
+            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        };
+    }
     // A token may have been revoked while a slow client was uploading its body.
     if !asking.active(&state) {
         return StatusCode::UNAUTHORIZED.into_response();

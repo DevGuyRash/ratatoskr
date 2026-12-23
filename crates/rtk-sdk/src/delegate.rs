@@ -18,6 +18,7 @@ pub(crate) const CONTROL: &str = "rtk-sdk.on-behalf-of";
 const ATTRIBUTION: &str = "delegate-attribution";
 const RETRY: &str = "delegate-idempotency";
 const REVOKED: &str = "delegate-revoked";
+const CLAIMANT: &str = "delegate-claim";
 /// The operation a delegate reads a space's messages by, at a gateway and on its parent's own
 /// machine. Every build registers it.
 pub const GATEWAY_READ: &str = "rtk-sdk.gateway-read";
@@ -429,6 +430,32 @@ fn digest(compose: &Compose) -> Result<[u8; 32]> {
         ),
     )?)
 }
+/// The delegate that took the claim of `request` at `generation`, or none if this device took it
+/// for its own agent. Only a claim the broker sequenced counts.
+fn claimant(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    generation: Generation,
+) -> Result<Option<PrincipalId>> {
+    ctx.tx
+        .get(CLAIMANT, &claim_key(space, request, generation)?)
+}
+fn claim_key(space: SpaceId, request: RequestId, generation: Generation) -> Result<Vec<u8>> {
+    Ok(rtk_codec::to_vec(&(space, request, generation))?)
+}
+/// The broker sequenced a claim: keep who took it, as its author attributed it.
+pub(crate) fn claimed(tx: &crate::store::Tx<'_>, header: &rtk_proto::PublicHeader) -> Result<()> {
+    let key = claim_key(header.space, header.request_id, header.claim_generation)?;
+    let attribution: Option<Signed<DelegateAttribution>> = tx.get(
+        ATTRIBUTION,
+        &attribution_key(header.space, header.sender_device, header.idempotency_key)?,
+    )?;
+    match attribution {
+        Some(signed) => tx.put(CLAIMANT, &key, &signed.statement.principal),
+        None => tx.delete(CLAIMANT, &key),
+    }
+}
 /// Called before allocating an outbox ID. A retry is still authorized against current policy.
 pub(crate) fn before(ctx: &Ctx<'_>, compose: &Compose) -> Result<Option<OutboxId>> {
     let Some(delegate) = &ctx.delegate else {
@@ -457,15 +484,15 @@ pub(crate) fn before(ctx: &Ctx<'_>, compose: &Compose) -> Result<Option<OutboxId
             .as_ref()
             .ok_or(Outcome::Malformed)?
             .request_id;
-        let owner: Option<PrincipalId> = ctx.tx.get(
-            "delegate-claim",
-            &rtk_codec::to_vec(&(
-                compose.space,
-                request,
-                compose.state_change.as_ref().ok_or(Outcome::Fenced)?.1,
-            ))?,
-        )?;
-        if owner.is_some_and(|p| p != delegate.principal) {
+        let generation = compose.state_change.as_ref().ok_or(Outcome::Fenced)?.1;
+        // This device holds the request already, for its own agent or for another delegate. The
+        // broker sees one device and cannot tell them apart.
+        if let Some(held) = crate::request::load(ctx.tx, compose.space, request)?
+            && let Some(claim) = held.claim
+            && claim.device == ctx.inner.device
+            && (claim.generation >= generation || claim.expires() > ctx.now)
+            && claimant(ctx, compose.space, request, claim.generation)? != Some(delegate.principal)
+        {
             return Err(Outcome::Fenced.into());
         }
     }
@@ -485,10 +512,8 @@ pub(crate) fn before(ctx: &Ctx<'_>, compose: &Compose) -> Result<Option<OutboxId
         _ => None,
     };
     if let Some((request, change)) = own_claim {
-        let owner: Option<PrincipalId> = ctx.tx.get(
-            "delegate-claim",
-            &rtk_codec::to_vec(&(compose.space, request, change.ok_or(Outcome::Fenced)?.1))?,
-        )?;
+        let generation = change.ok_or(Outcome::Fenced)?.1;
+        let owner = claimant(ctx, compose.space, request, generation)?;
         if owner != Some(delegate.principal) {
             return Err(Outcome::Fenced.into());
         }
@@ -539,26 +564,6 @@ pub(crate) fn record(
     } else {
         delegate.capability()
     };
-    if compose
-        .state_change
-        .as_ref()
-        .is_some_and(|(change, _)| change.is_claim())
-    {
-        let request = compose
-            .request
-            .as_ref()
-            .ok_or(Outcome::Malformed)?
-            .request_id;
-        ctx.tx.put(
-            "delegate-claim",
-            &rtk_codec::to_vec(&(
-                compose.space,
-                request,
-                compose.state_change.as_ref().ok_or(Outcome::Fenced)?.1,
-            ))?,
-            &delegate.principal,
-        )?;
-    }
     let attribution = DelegateAttribution {
         principal: delegate.principal,
         gateway: ctx.principal()?,

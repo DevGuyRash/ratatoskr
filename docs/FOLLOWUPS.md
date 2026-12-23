@@ -225,6 +225,8 @@ The daemon, local API and CLI create, list, inspect, open, revoke and explain L0
 
 - **No hosted model for a D1 delegate** (PRD §12.5, §17.5). The sandbox's only network peer is the daemon, so a confined delegate runs local programs, `rtk` and `rtk-mcp`, and cannot call a model provider. A route would be a provider credential used through the custodian's proxy. An agent that calls a hosted model runs as D2.
 - **D1 on Linux only** (PRD §17.5). The macOS and Windows constructions are virtual machines that are not built, so every local delegate there is D2 and `delegate.create` says why.
+- **No secret for a local delegate** (PRD §12.5, §7.11). A use is journaled in the space's main thread under the agent's capability, and the custodian's signed ledger entry has no field for a delegate, so a delegate's use would pass for the agent's. `delegate.create` refuses secret handles and `secret` rights with `capability-absent`. Allowing them needs the delegate named in both records, and a limit on the programs a confined delegate can name for `run`.
+- **Archive and link views do not name a delegate** (PRD §12.5). Archive pages, backups and link snapshots carry a message without the control that attributes it. Their states `archived` and `link-snapshot` say in the contract that they do not tell.
 
 ## rtk-calls
 

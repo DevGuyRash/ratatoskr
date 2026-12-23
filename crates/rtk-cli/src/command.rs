@@ -4274,6 +4274,22 @@ where
         match connected {
             Ok((client, started)) => {
                 lease = started;
+                // It ends with this command, and a delegate ends with its daemon.
+                if operation == OperationId::DelegateCreate
+                    && invocation.delegate_program.is_none()
+                    && let Some(lease) = lease.take()
+                {
+                    lease.shutdown().await;
+                    let value = reported(
+                        operation,
+                        Outcome::TargetUnavailable,
+                        Some(
+                            "no daemon is running, and one started here would end with this command and take the delegate along: keep `rtk up` running, or use `rtk delegate run`",
+                        ),
+                    );
+                    emit_line(render(&value, cli.json));
+                    return response_exit_code(&value);
+                }
                 client
             }
             Err(error) => {
@@ -4353,6 +4369,10 @@ where
             return response_exit_code(&value);
         }
     }
+    let mut interrupts = match &invocation.delegate_program {
+        Some(_) => crate::delegate::Interrupts::listen().ok(),
+        None => None,
+    };
     let bodies = loop {
         let result = match await_with_daemon_shutdown(
             &mut lease,
@@ -4401,13 +4421,21 @@ where
     let mut exit_code = 0;
     for body in bodies {
         if let Some(program) = invocation.delegate_program.take()
+            && let Some(interrupts) = &mut interrupts
             && let Ok(rtk_api::dto::Response {
                 reply: Reply::Completed { result },
                 ..
             }) = serde_json::from_slice(&body)
         {
-            let (answer, code) =
-                crate::delegate::attend(&client, result, &program, cli.json, call_timeout).await;
+            let (answer, code) = crate::delegate::attend(
+                &client,
+                result,
+                &program,
+                interrupts,
+                cli.json,
+                call_timeout,
+            )
+            .await;
             match answer["reply"]["result"]["output"].as_str() {
                 Some(output) if !cli.json => print!("{output}"),
                 None if !cli.json && answer["reply"]["status"] == "completed" => {}
