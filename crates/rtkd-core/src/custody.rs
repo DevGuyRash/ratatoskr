@@ -1155,6 +1155,7 @@ struct Calls {
     token: ClientToken,
     /// Whether the custodian leaves a creator's token beside its socket: under a system install
     /// the client cannot write to the custodian's directory.
+    #[cfg(target_os = "linux")]
     hands_off: bool,
     cancellation: CancellationToken,
     sessions: TaskTracker,
@@ -1458,6 +1459,7 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
         creator_uid: context.supervisor_uid,
         tokens: context.tokens.clone(),
         token: context.token.clone(),
+        #[cfg(target_os = "linux")]
         hands_off: false,
         cancellation: context.cancellation.clone(),
         sessions: TaskTracker::new(),
