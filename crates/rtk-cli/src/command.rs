@@ -364,6 +364,9 @@ pub struct RecoveryArgs {
     /// Release the code, sealed, to the client that signed this confirmation.
     #[arg(long, value_name = "CONFIRMATION")]
     pub recovery_code: Option<String>,
+    /// Take in what `rtkd recovery add-key` or `remove-key` printed on your second device.
+    #[arg(long, value_name = "CHANGE")]
+    pub recovery_key: Option<String>,
     /// On a new device, when every other is lost: print the text for `rtkd recovery use`.
     #[arg(long, value_name = "PRINCIPAL")]
     pub recover: Option<rtk_types::PrincipalId>,
@@ -407,6 +410,10 @@ impl RecoveryArgs {
             EnrollLink::RecoveryCode {
                 confirmation: carried(confirmation)?,
             }
+        } else if let Some(change) = &self.recovery_key {
+            EnrollLink::RecoveryKey {
+                change: carried(change)?,
+            }
         } else if let Some(principal) = self.recover {
             EnrollLink::RecoverDevice { principal }
         } else if let Some(proof) = &self.recovery_proof {
@@ -416,6 +423,12 @@ impl RecoveryArgs {
             EnrollLink::RecoverWithKey {
                 certificate: Rce::new(&proof.certificate).map_err(|_| SurfaceError::Malformed)?,
                 rotation: Rce::new(&proof.rotation).map_err(|_| SurfaceError::Malformed)?,
+                succession: proof
+                    .succession
+                    .as_ref()
+                    .map(Rce::new)
+                    .transpose()
+                    .map_err(|_| SurfaceError::Malformed)?,
             }
         } else if let Some(admission) = &self.admit_recovery {
             EnrollLink::AdmitRecovery {

@@ -342,6 +342,20 @@ pub enum EnrollLink {
             description = "Canonical RCE artifact: Signed<RecoveryKeyRotation> to the key of a fresh code, signed by the recovery signer."
         )]
         rotation: Rce<rtk_proto::Signed<rtk_identity::RecoveryKeyRotation>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(
+            description = "Canonical RCE artifact: RecoveryKeyChange. A bound recovery key's word that the signer of the two artifacts above is the principal's recovery signer, where no recovery code was used."
+        )]
+        succession: Option<Rce<rtk_identity::RecoveryKeyChange>>,
+    },
+    /// On a device of the principal: bind an OpenPGP key or card, or an HSM's Ed25519 key, as a
+    /// recovery signer beside the recovery code, or revoke one (§4.11). The person's own device
+    /// and recovery code signed it in `rtkd recovery`.
+    RecoveryKey {
+        #[schemars(
+            description = "Canonical RCE artifact: RecoveryKeyChange, a binding or a revocation. Its signatures are checked against the principal's device set."
+        )]
+        change: Rce<rtk_identity::RecoveryKeyChange>,
     },
     /// At the principal's identity authority: record a recovery admission in the principal's
     /// device set and in KT; returns the approval to carry back to the new device.

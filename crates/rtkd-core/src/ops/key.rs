@@ -20,6 +20,16 @@ pub(super) async fn dispatch(
             ) {
                 return Err(Error::malformed("key binding statement"));
             }
+            if matches!(
+                &statement.statement.body,
+                rtk_proto::ControllerStatementBody::RoleBinding(binding)
+                    if binding.role == rtk_proto::BindingRole::RecoverySigner
+            ) {
+                return Err(Error::refused(
+                    Outcome::PolicyDenied,
+                    "a recovery key is bound with the recovery code: `rtkd recovery add-key` on your second device, then `rtk enroll --recovery-key`",
+                ));
+            }
             let evidence = input
                 .evidence
                 .decode()

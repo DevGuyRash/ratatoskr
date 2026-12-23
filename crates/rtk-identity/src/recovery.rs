@@ -61,15 +61,24 @@ impl RecoveryCode {
     /// Signs a recovery-authorized statement locally. The recovery code itself never crosses the
     /// API boundary; only the derived signature is returned.
     pub fn sign<T: Statement>(&self, value: &T) -> Result<rtk_crypto::Signature, IdentityError> {
+        self.sign_as(value.statement_class(), value)
+    }
+
+    /// The same under `class`, for a value several parties sign under classes of their own.
+    pub fn sign_as<T: Serialize>(
+        &self,
+        class: rtk_crypto::StatementClass,
+        value: &T,
+    ) -> Result<rtk_crypto::Signature, IdentityError> {
         use ed25519_dalek::Signer;
 
-        if value.statement_class().signer() != KeyClass::RecoverySigner {
+        if class.signer() != KeyClass::RecoverySigner {
             return Err(IdentityError::PolicyDenied);
         }
 
         let mut seed = self.seed();
         let signing = ed25519_dalek::SigningKey::from_bytes(&seed);
-        let message = match rtk_crypto::signed_bytes(value.statement_class(), value) {
+        let message = match rtk_crypto::signed_bytes(class, value) {
             Ok(message) => message,
             Err(_) => {
                 seed.zeroize();

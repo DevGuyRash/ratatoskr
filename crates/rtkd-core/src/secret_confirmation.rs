@@ -11,6 +11,7 @@ use std::{
     io::{Read, Write},
     path::Path,
 };
+use zeroize::Zeroizing;
 
 /// The longest this device waits for its peer to hand it a proposal or a sealed value.
 const PROTOCOL_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
@@ -20,19 +21,20 @@ const PROTOCOL_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
 /// holds, past the deadline. The human's decision waits until the proposal's own expiry and no
 /// shorter (§20.1 condition 4).
 pub(crate) struct DeviceInput {
-    chunks: tokio::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
-    buffered: Vec<u8>,
+    chunks: tokio::sync::mpsc::Receiver<std::io::Result<Zeroizing<Vec<u8>>>>,
+    // A recovery code may be typed here.
+    buffered: Zeroizing<Vec<u8>>,
 }
 impl DeviceInput {
     pub(crate) fn stdin() -> Self {
         let (send, chunks) = tokio::sync::mpsc::channel(16);
         std::thread::spawn(move || {
             let mut input = std::io::stdin();
-            let mut buffer = [0u8; 8192];
+            let mut buffer = Zeroizing::new([0u8; 8192]);
             loop {
-                let chunk = match input.read(&mut buffer) {
+                let chunk = match input.read(buffer.as_mut()) {
                     Ok(0) => break,
-                    Ok(count) => Ok(buffer[..count].to_vec()),
+                    Ok(count) => Ok(Zeroizing::new(buffer[..count].to_vec())),
                     Err(error) => Err(error),
                 };
                 let failed = chunk.is_err();
@@ -43,7 +45,7 @@ impl DeviceInput {
         });
         Self {
             chunks,
-            buffered: Vec::new(),
+            buffered: Zeroizing::default(),
         }
     }
     /// Buffer at least `wanted` bytes before `deadline`.
@@ -86,11 +88,26 @@ impl DeviceInput {
     }
     /// One line of at most `max` bytes, or the whole input when it ends without one: text a person
     /// pasted, or a command's output.
-    pub(crate) async fn text(&mut self, max: usize, what: &'static str) -> Result<Vec<u8>> {
-        let deadline = tokio::time::Instant::now() + PROTOCOL_WAIT;
+    pub(crate) async fn text(
+        &mut self,
+        max: usize,
+        what: &'static str,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        self.text_within(max, what, PROTOCOL_WAIT).await
+    }
+    /// The same, within `wait`.
+    pub(crate) async fn text_within(
+        &mut self,
+        max: usize,
+        what: &'static str,
+        wait: std::time::Duration,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        let deadline = tokio::time::Instant::now() + wait;
         loop {
             if let Some(end) = self.buffered.iter().position(|byte| *byte == b'\n') {
-                return Ok(self.buffered.drain(..=end).collect());
+                let line = Zeroizing::new(self.buffered[..=end].to_vec());
+                self.buffered.drain(..=end);
+                return Ok(line);
             }
             if self.buffered.len() > max {
                 return Err(Error::malformed(what));
@@ -227,6 +244,15 @@ impl ConfirmingDevice {
             keys,
             key,
         })
+    }
+
+    /// This device's signature over `value`.
+    pub(crate) fn sign<T: serde::Serialize>(
+        &self,
+        class: rtk_crypto::StatementClass,
+        value: &T,
+    ) -> Result<rtk_crypto::Signature> {
+        self.key.sign(class, value).map_err(super::custody::domain)
     }
 
     /// Refuse a proposal of another principal, or one that has lapsed.

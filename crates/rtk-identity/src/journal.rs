@@ -353,6 +353,8 @@ pub enum DeviceSetChange {
         /// The approving device's key.
         signer: rtk_crypto::VerifyingKey,
     },
+    /// A recovery key beside the code bound, revoked, or used (§4.11).
+    RecoveryKey(crate::recovery_keys::RecoveryKeyChange),
 }
 
 impl DeviceSetChange {
@@ -363,6 +365,7 @@ impl DeviceSetChange {
             Self::Removed { removal, .. } => removal.statement.principal,
             Self::KeyRotated { principal, .. } => *principal,
             Self::RecoveryRotated { rotation, .. } => rotation.statement.principal,
+            Self::RecoveryKey(change) => change.principal(),
         }
     }
 
@@ -374,6 +377,7 @@ impl DeviceSetChange {
                 rotation == held
             }
             (Self::Removed { removal, .. }, DeviceSetEntryKind::Removal(held)) => removal == held,
+            (Self::RecoveryKey(change), DeviceSetEntryKind::RecoveryKey(held)) => change == held,
             (
                 Self::RecoveryRotated {
                     rotation,

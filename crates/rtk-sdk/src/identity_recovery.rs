@@ -10,12 +10,15 @@
 //! admits nothing. The new device installs the recovered identity and, once it reaches the
 //! principal's sequencer, journals a recovery announcement that opens an objection window: any
 //! surviving device of the principal can veto it, and the principal's high-risk rights are
-//! withheld until it closes. Neither the code nor anything derived from it but those two
+//! withheld until it closes. A recovery key beside the code (§4.11,
+//! [`rtk_identity::recovery_keys`]) takes the same path: it names the signer the native client
+//! made, which then signs as a code's would. Neither the code nor anything derived from it but those two
 //! signatures ever leaves the native client.
 
 use rtk_identity::{
     AnnouncementSigner, DEVICE_SET_RECOVERY_KEY_ROTATION, IdentityRecord, LinkApproval,
-    RecoveryAdmission, RecoveryAnnouncement, RecoveryEventKind, RecoveryKeyRotation,
+    RecoveryAdmission, RecoveryAnnouncement, RecoveryEventKind, RecoveryKeyChange,
+    RecoveryKeyRotation,
 };
 use rtk_proto::{Admitter, DeviceCertificate, Signed};
 use rtk_types::{ClientClass, KeyCustody, Outcome};
@@ -27,6 +30,10 @@ use crate::{BrokerClient, Endpoint, Result, SdkError};
 
 /// The recovered identity this device installed and has not yet announced.
 const UNANNOUNCED: &[u8] = b"recovery-unannounced";
+
+/// How long after it was signed a recovery key's word is taken: time to carry it by hand. A bound
+/// key whose role has ended cannot date itself back past this.
+const SUCCESSION_FRESHNESS: rtk_types::DurationMs = rtk_types::DurationMs::from_hours(24);
 
 /// The approval an identity authority hands back for `facts`, admitting `certificate`.
 fn approval(
@@ -87,6 +94,16 @@ pub(crate) fn installed(ctx: &Ctx<'_>, approval: &LinkApproval) -> Result<()> {
         // in that order, so every device of the principal and its identity authority hold them.
         let facts = crate::facts::load(ctx.tx, certificate.principal)?
             .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+        // What made the certificate's signer the recovery signer comes before what it signed.
+        if let Some(record) = facts.recovery_keys.last()
+            && matches!(&record.change, RecoveryKeyChange::Succeeded { succession, .. }
+                if succession.new_key == approval.certificate_signer)
+        {
+            crate::identity_journal::journal_device_set(
+                ctx,
+                rtk_identity::DeviceSetChange::RecoveryKey(record.change.clone()),
+            )?;
+        }
         crate::identity_journal::journal_device_set(
             ctx,
             rtk_identity::DeviceSetChange::Admitted {
@@ -162,6 +179,7 @@ impl Endpoint {
         &self,
         certificate: Signed<DeviceCertificate>,
         rotation: Signed<RecoveryKeyRotation>,
+        succession: Option<RecoveryKeyChange>,
     ) -> Result<RecoveryAdmission> {
         let device = self.device();
         let key = self.device_key();
@@ -197,6 +215,7 @@ impl Endpoint {
                 certificate,
                 rotation,
                 device_signature,
+                succession,
             })
         })
         .await
@@ -227,6 +246,31 @@ impl Endpoint {
                 .find(|entry| entry.certificate == admission.certificate)
             {
                 return approval(&facts, entry.certificate.clone(), entry.signer);
+            }
+            if let Some(change) = &admission.succession {
+                // A key whose binding ended names nobody any more, whatever time it signs: its word
+                // is taken only while it is fresh and the binding still runs.
+                let RecoveryKeyChange::Succeeded { succession, .. } = change else {
+                    return Err(Outcome::PolicyDenied.into());
+                };
+                if succession.signed_at > ctx.now
+                    || ctx.now.saturating_since(succession.signed_at) > SUCCESSION_FRESHNESS
+                {
+                    return Err(Outcome::PolicyInputStale.into());
+                }
+                let live = facts
+                    .device_set_with_trust(ctx.now, &ctx.inner.trust)?
+                    .recovery_keys()
+                    .iter()
+                    .filter_map(|held| held.binding().ok())
+                    .any(|binding| binding.key == succession.key && ctx.now < binding.expiry);
+                if !live {
+                    return Err(Outcome::NotAdmitted.into());
+                }
+                facts.recovery_keys.push(crate::facts::RecoveryKeyRecord {
+                    after_certificates: facts.chain.len(),
+                    change: change.clone(),
+                });
             }
             let set = facts.device_set_with_trust(ctx.now, &ctx.inner.trust)?;
             let signer = set
@@ -259,6 +303,36 @@ impl Endpoint {
             crate::facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts.clone())?;
             tracing::info!(target: "rtk_sdk", %principal, device = %certificate.device, "device admitted by the recovery signer");
             approval(&facts, admission.certificate, signer)
+        })
+        .await
+    }
+
+    /// Bind or revoke one of this principal's recovery keys beside its code (§4.11), as the
+    /// person's own device and recovery signer signed it, and journal it for the principal.
+    pub async fn change_recovery_keys(&self, change: RecoveryKeyChange) -> Result<()> {
+        self.run_changed(move |ctx| {
+            let principal = ctx.principal()?;
+            if change.principal() != principal
+                || matches!(change, RecoveryKeyChange::Succeeded { .. })
+                || change.at() > ctx.now
+                || ctx.now.saturating_since(change.at()) > SUCCESSION_FRESHNESS
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            let mut facts = crate::facts::load(ctx.tx, principal)?
+                .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+            if facts.recovery_keys.iter().any(|held| held.change == change) {
+                return Ok(());
+            }
+            facts.recovery_keys.push(crate::facts::RecoveryKeyRecord {
+                after_certificates: facts.chain.len(),
+                change: change.clone(),
+            });
+            crate::facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts)?;
+            crate::identity_journal::journal_device_set(
+                ctx,
+                rtk_identity::DeviceSetChange::RecoveryKey(change),
+            )
         })
         .await
     }
