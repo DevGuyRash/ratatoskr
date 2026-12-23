@@ -1300,13 +1300,39 @@ fn burned_ahead(
     })))
 }
 
-/// Apply every held item from the cursor on, in order, until a gap or an item that must wait.
-/// Returns whether anything was applied.
+/// Whether the items that wait at a cursor may be tried now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Waiting {
+    /// No item is being applied.
+    #[default]
+    Free,
+    /// An item is being applied. The cursor is still before it, so trying again now would apply it a
+    /// second time, inside itself.
+    Applying,
+    /// An item is being applied, and what it taught may let others go on.
+    Asked,
+}
+
+/// [`drain_space`], and then the items of any space that wait for what the applied ones taught.
 fn drain(ctx: &mut Ctx<'_>, space: SpaceId, reports: &mut Vec<DeliveryReport>) -> Result<bool> {
-    let mut applied = false;
+    let (applied, learned) = drain_space(ctx, space, reports)?;
+    if learned {
+        retry_waiting(ctx)?;
+    }
+    Ok(applied)
+}
+
+/// Apply every held item from the cursor on, in order, until a gap or an item that must wait.
+/// Returns whether anything was applied, and whether that may let items of other spaces go on.
+fn drain_space(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    reports: &mut Vec<DeliveryReport>,
+) -> Result<(bool, bool)> {
+    let (mut applied, mut learned) = (false, false);
     // Nothing is applied on a record of the broker's that may be of another history.
     if crate::contradiction::lost(ctx.tx, space)? {
-        return Ok(applied);
+        return Ok((applied, learned));
     }
     loop {
         let record = space::load(ctx.tx, space)?;
@@ -1324,27 +1350,43 @@ fn drain(ctx: &mut Ctx<'_>, space: SpaceId, reports: &mut Vec<DeliveryReport>) -
             },
         };
         let Some(next) = next else {
-            return Ok(applied);
+            return Ok((applied, learned));
         };
         crate::burn_sync::catch_up(ctx, space, next.annotation().statement.delivered_at)?;
-        match apply(ctx, next, reports)? {
+        ctx.waiting.set(Waiting::Applying);
+        let step = apply(ctx, next, reports);
+        let asked = ctx.waiting.take() == Waiting::Asked;
+        match step? {
             Step::Applied => {
+                learned |= asked;
                 ctx.tx.delete(kind::AHEAD, &key)?;
                 ctx.tx.delete(BURNED_AHEAD, &key)?;
                 applied = true;
             }
-            Step::Waiting => return Ok(applied),
+            Step::Waiting => return Ok((applied, learned)),
         }
     }
 }
 
 /// Retry every item waiting at a cursor for an input that may now be here (identity facts, a
-/// committer's admission, a fresh KT view).
+/// committer's admission, a fresh KT view). What an item teaches while it is applied is tried once
+/// that item and those after it in its space are done ([`drain`]).
 pub(crate) fn retry_waiting(ctx: &mut Ctx<'_>) -> Result<()> {
-    for record in space::all(ctx.tx)? {
-        drain(ctx, record.space, &mut Vec::new())?;
+    if ctx.waiting.get() != Waiting::Free {
+        ctx.waiting.set(Waiting::Asked);
+        return Ok(());
     }
-    crate::native_broker::retry_notices(ctx)
+    loop {
+        let mut again = false;
+        for record in space::all(ctx.tx)? {
+            again |= drain_space(ctx, record.space, &mut Vec::new())?.1;
+        }
+        crate::native_broker::retry_notices(ctx)?;
+        // Each further round follows an item that was applied, so it ends with the held items.
+        if !again {
+            return Ok(());
+        }
+    }
 }
 
 /// Whether an error is about the item (it is refused and the log moves on) rather than this

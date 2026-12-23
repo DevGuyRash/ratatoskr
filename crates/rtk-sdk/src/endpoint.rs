@@ -178,6 +178,8 @@ pub(crate) struct Ctx<'a> {
     /// its own: it could not read it, or does not know the key it was signed with. Other members may
     /// have applied it.
     pub unjudged: std::cell::Cell<bool>,
+    /// Whether waiting items may be tried now ([`crate::receive::retry_waiting`]).
+    pub waiting: std::cell::Cell<crate::receive::Waiting>,
 }
 
 impl Ctx<'_> {
@@ -1020,6 +1022,7 @@ impl Inner {
                 startup_change: std::cell::Cell::new(None),
                 delegate: None,
                 unjudged: std::cell::Cell::new(false),
+                waiting: std::cell::Cell::default(),
             };
             // Bounded cleanup participates in ordinary endpoint activity, including reads
             // after an offline interval. No expired backup remains an idempotency response.
