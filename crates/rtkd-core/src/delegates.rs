@@ -42,8 +42,27 @@ pub enum DelegateRoute {
 #[serde(deny_unknown_fields)]
 pub struct DelegateCredential {
     pub route: DelegateRoute,
+    #[serde(with = "private_text")]
     authorization: Zeroizing<String>,
+    #[serde(with = "private_text")]
     key: Zeroizing<String>,
+}
+
+/// A credential file is the one place these are written.
+mod private_text {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use zeroize::Zeroizing;
+    pub fn serialize<S: Serializer>(
+        text: &Zeroizing<String>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(text)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Zeroizing<String>, D::Error> {
+        String::deserialize(deserializer).map(Zeroizing::new)
+    }
 }
 
 impl DelegateCredential {

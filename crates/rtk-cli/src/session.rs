@@ -1,7 +1,7 @@
 //! How `rtk` and `rtk-mcp` reach the daemon of an installation, and as which of its agents (PRD
 //! §4.9, §17.5): the one that is running for this account, or one started for the caller alone.
 
-use crate::{DaemonLease, Route, SurfaceClient, SurfaceError};
+use crate::{DaemonLease, SurfaceClient, SurfaceError};
 use rtk_types::{HasOutcome as _, Outcome};
 use std::path::Path;
 
@@ -82,7 +82,7 @@ pub(crate) async fn decide(
 ) -> Result<serde_json::Value, SurfaceError> {
     let token = rtk_ipc::BearerToken::from_authorization(client.authorization.clone())
         .map_err(|_| SurfaceError::Authentication)?;
-    let (socket, uid) = (&client.socket, client.expected_uid);
+    let (socket, uid) = client.socket()?;
     match decision {
         Decision::Proposal { proposal, answer } => {
             rtkd_core::api::decide_locally(socket, uid, &token, proposal, &answer).await
@@ -101,21 +101,18 @@ pub(crate) async fn decide(
 async fn act_as(owner: &SurfaceClient, agent: Agent<'_>) -> Result<SurfaceClient, SurfaceError> {
     let token = rtk_ipc::BearerToken::from_authorization(owner.authorization.clone())
         .map_err(|_| SurfaceError::Authentication)?;
-    let Route::Socket { path, uid } = &owner.route else {
-        return Err(SurfaceError::Malformed);
-    };
-    let credential =
-        rtkd_core::api::named_local_agent(path, *uid, &token, agent.name, agent.create)
-            .await
-            .map_err(|error| match error.outcome() {
-                Outcome::NotFound => SurfaceError::NoAgent,
-                Outcome::Malformed => SurfaceError::Malformed,
-                Outcome::PolicyDenied => SurfaceError::Authentication,
-                _ => SurfaceError::TargetUnavailable,
-            })?;
+    let (path, uid) = owner.socket()?;
+    let credential = rtkd_core::api::named_local_agent(path, uid, &token, agent.name, agent.create)
+        .await
+        .map_err(|error| match error.outcome() {
+            Outcome::NotFound => SurfaceError::NoAgent,
+            Outcome::Malformed => SurfaceError::Malformed,
+            Outcome::PolicyDenied => SurfaceError::Authentication,
+            _ => SurfaceError::TargetUnavailable,
+        })?;
     Ok(SurfaceClient::new(
         path,
-        *uid,
+        uid,
         credential.authorization.as_str(),
     ))
 }
