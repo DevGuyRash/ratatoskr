@@ -203,6 +203,7 @@ pub enum ReplyState {
 
 impl ReplyState {
     /// Withhold the excerpt, if there is one, and say why.
+    #[cfg(feature = "gateway")]
     pub(crate) fn hide_quote(&mut self, outcome: Outcome) {
         if let ReplyState::Resolved(Some(quote)) | ReplyState::TargetUnavailable(Some(quote)) = self
         {
