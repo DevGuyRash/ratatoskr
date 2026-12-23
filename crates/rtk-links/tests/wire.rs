@@ -128,7 +128,9 @@ proptest::proptest! {
         let _ = rtk_codec::from_slice::<Signed<rtk_links::wire::CreateRequest>>(&bytes);
         let _ = rtk_codec::from_slice::<Signed<rtk_links::wire::ConsumeTicket>>(&bytes);
         let _ = rtk_codec::from_slice::<Signed<rtk_links::wire::InvalidateLink>>(&bytes);
-        let _ = rtk_codec::from_slice::<rtk_links::dropbox::ScreenedDeposit>(&bytes);
+        let _ = rtk_codec::from_slice::<rtk_links::deposits::SecretDepositSubmission>(&bytes);
+        let _ = rtk_codec::from_slice::<Signed<rtk_links::deposits::DepositAccept>>(&bytes);
+        let _ = rtk_codec::from_slice::<Signed<rtk_links::deposits::DepositLanded>>(&bytes);
         let _ = rtk_codec::from_slice::<Signed<rtk_links::gateway::ReadRequest>>(&bytes);
         let _ = rtk_codec::from_slice::<Signed<rtk_links::gateway::PostRequest>>(&bytes);
         let _ = rtk_codec::from_slice::<Signed<rtk_links::gateway::PostPermit>>(&bytes);
@@ -282,8 +284,8 @@ fn cross_process_requests_and_attestations_have_fixed_wire_vectors() {
         &signer(),
     )
     .unwrap();
-    let screen = Signed::sign(
-        DepositScreen {
+    let acceptance = Signed::sign(
+        DepositAcceptance {
             link: id(81),
             deposit_digest: [18; 32],
             receiver: creator(),
@@ -295,21 +297,10 @@ fn cross_process_requests_and_attestations_have_fixed_wire_vectors() {
             importer: Some(creator()),
             origin: Some(rtk_proto::IngestOrigin::Import),
             trust_floor: "external".into(),
-            message_digest: [19; 32],
         },
         &signer(),
     )
     .unwrap();
-    let world = mls::World::new();
-    let mut header = world.device(201).header(space()).statement;
-    header.sender_device = device();
-    header.kind = Kind::Secret;
-    header.wake_requested = WakeLevel::None;
-    let screened = ScreenedDeposit {
-        receipt: screen.clone(),
-        header: Signed::sign(header, &signer()).unwrap(),
-        ciphertext: vec![19; 16],
-    };
     let root_key = SigningKey::generate(&mut SeededRng::from_u64(44), KeyClass::OrgRoot);
     let home = Signed::sign(
         HomeKtBinding {
@@ -353,8 +344,7 @@ fn cross_process_requests_and_attestations_have_fixed_wire_vectors() {
         ("gateway-permit", wire_digest(&permit)),
         ("enrollment", wire_digest(&enrollment)),
         ("depositor", wire_digest(&depositor)),
-        ("screen", wire_digest(&screen)),
-        ("screened", wire_digest(&screened)),
+        ("acceptance", wire_digest(&acceptance)),
         ("home", wire_digest(&home)),
         ("forward", wire_digest(&forward)),
         ("serving-revoked", wire_digest(&State::ServingRevoked)),
@@ -370,8 +360,7 @@ fn cross_process_requests_and_attestations_have_fixed_wire_vectors() {
             "f5aa855f4626bcdea882d1d3fcfe0feb651d5898a36389f0acd45a2b72fba9a2",
             "f8f8246f807ee543be81bc380b7da1835a4563013bafcca796f8776d95a07e32",
             "17103932e5829f16a15f1bc14bea1f065de50a3f9a62578226ad081d450e46ac",
-            "aa642b5a349f042214deb37d254117165c425f4b19de8817136f157acd32dad0",
-            "980bc582bf5b8d4f71fd9b76911b9a5aeb93ccfac0ca1bc7244b9b117b71c19f",
+            "ACCEPTANCE",
             "85154f22202dc9ac5fc6d08c9b0b7b9ba186b87c422d347aaa050cb4ac48f4b0",
             "239aaa66a3294534e30f6dd94a40be9d3817e34b8c402f54eda650f4ae92db56",
             "40a1189cf8a849c1c88b37ac24ec5778e1723f5e8cd65d69474e61e0bbe0b723"

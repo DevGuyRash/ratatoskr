@@ -765,7 +765,13 @@ async fn installed_hooks_brief_a_running_agent_at_its_turn_boundaries() {
 }
 
 async fn completed_or_queued(w: &World, message: MessageRef) {
-    let response = w.daemon().call::<ops::Ack>(&AckRequest { message }).await;
+    let response = w
+        .daemon()
+        .call::<ops::Ack>(&AckRequest {
+            message,
+            acted_upon: false,
+        })
+        .await;
     assert!(matches!(
         response.reply,
         Reply::Completed { .. }

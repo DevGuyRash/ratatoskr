@@ -54,6 +54,8 @@ pub struct ActivationView {
     pub state: ActivationState,
     /// The latest run that ended since the daemon started.
     pub last: Option<ActivationRunView>,
+    /// Why the agent needs its controller now, if its last run left something only they decide.
+    pub needs_controller: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

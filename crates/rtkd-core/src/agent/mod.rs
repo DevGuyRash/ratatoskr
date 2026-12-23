@@ -57,6 +57,16 @@ impl Adapters {
             change(view);
         }
     }
+    /// A run was refused something that its controller decides. What the agent prints is kept
+    /// nowhere, so the controller learns it here.
+    pub(crate) fn needs_controller(&self, principal: PrincipalId, reason: &str) {
+        tracing::warn!(agent = %principal, reason, "an activated agent needs its controller");
+        self.update(principal, |view| {
+            if let Some(activation) = &mut view.activation {
+                activation.needs_controller = Some(reason.to_owned());
+            }
+        });
+    }
     fn set(&self, view: dto::AdapterView) {
         self.0
             .lock()
@@ -268,6 +278,7 @@ fn plan(
     view.activation = activates.then_some(dto::ActivationView {
         state: dto::ActivationState::Dormant,
         last: None,
+        needs_controller: None,
     });
     (view, activates)
 }
@@ -428,6 +439,7 @@ async fn run_once(
     adapters.update(principal, |view| {
         if let Some(activation) = &mut view.activation {
             activation.state = dto::ActivationState::Running;
+            activation.needs_controller = None;
         }
     });
     let token = context

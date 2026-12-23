@@ -114,13 +114,13 @@ fn requests(space: SpaceId) -> Value {
 
 async fn admitted(daemon: &Daemon, space: SpaceId, request: rtk_types::RequestId) {
     eventually(async || {
-        let view: RequestView = done(
+        let view: RequestDetail = done(
             daemon,
             &["request", "get"],
             json!({"space": space, "request": request}),
         )
         .await;
-        view.accepted.then_some(())
+        view.status.accepted.then_some(())
     })
     .await;
 }
@@ -202,7 +202,7 @@ async fn a_space_is_listed_joined_by_request_and_unlisted_from_the_cli() {
     .await;
     assert_eq!(
         declared.quiet_hours,
-        Some(QuietHours { from: 22, until: 7 })
+        Some(DeclaredQuietHours { from: 22, until: 7 })
     );
     assert!(declared.dormant_capable);
 

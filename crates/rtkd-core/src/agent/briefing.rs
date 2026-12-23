@@ -7,6 +7,7 @@ use crate::{Error, Result};
 use rtk_adapters::briefing::{
     Briefing, BriefingMessage, Occasion, Quoted, Rendered, SecretHandleInfo,
 };
+use rtk_api::dto::TrustFloorView;
 use rtk_sdk::Dispatched;
 use rtk_types::{HasOutcome, Outcome};
 use rtk_wake::NotificationFlags;
@@ -45,7 +46,10 @@ pub(crate) async fn assemble(
             .map_err(domain)?
             .ok_or_else(|| Error::refused(Outcome::NotFound, "woken message"))?;
         let content = if limited(&wake) {
-            opened(wake)?
+            Content {
+                kind: entry.kind.to_string(),
+                text: opened(wake)?,
+            }
         } else {
             match content(runtime, wake.message).await? {
                 Some(content) => content,
@@ -56,13 +60,13 @@ pub(crate) async fn assemble(
         messages.push(BriefingMessage {
             message: wake.message,
             sender: wake.sender,
-            kind: entry.kind.to_string(),
+            kind: content.kind,
             wake: true,
             flags: NotificationFlags {
                 mentioned: entry.mentioned,
                 replied_to: entry.replied_to,
             },
-            content: Some(content),
+            content: Some(content.text),
         });
     }
     let woken: BTreeSet<_> = wakes.iter().map(|wake| wake.message).collect();
@@ -72,18 +76,18 @@ pub(crate) async fn assemble(
         if woken.contains(&entry.message) {
             continue;
         }
-        let content = if unread.limited_views {
-            None
+        let (kind, content) = if unread.limited_views {
+            (entry.kind.to_string(), None)
         } else {
             match content(runtime, entry.message).await? {
-                Some(content) => Some(content),
+                Some(content) => (content.kind, Some(content.text)),
                 None => continue,
             }
         };
         messages.push(BriefingMessage {
             message: entry.message,
             sender: entry.sender,
-            kind: entry.kind.to_string(),
+            kind,
             wake: false,
             flags: NotificationFlags {
                 mentioned: entry.mentioned,
@@ -175,22 +179,30 @@ fn remaining(now: rtk_types::Timestamp, until: rtk_types::Timestamp) -> String {
     }
 }
 
-/// A register's value as text, where its bytes are a text or a number in RCE or plain text.
+/// A register's value as the local API reads it.
 fn register_text(value: &[u8]) -> String {
-    if let Ok(text) = rtk_codec::from_slice::<String>(value) {
-        return text;
+    match rtk_sdk::decode_untyped(value) {
+        rtk_sdk::DecodedValue::Typed { value, .. } | rtk_sdk::DecodedValue::Json(value) => {
+            value.to_string()
+        }
+        rtk_sdk::DecodedValue::Opaque(bytes) => {
+            format!("{} bytes this build cannot interpret", bytes.len())
+        }
     }
-    match std::str::from_utf8(value) {
-        Ok(text) if !text.chars().any(|c| c.is_control() && c != '\n') => text.to_owned(),
-        _ => format!("{} bytes; `rtk state read` returns them", value.len()),
-    }
+}
+
+/// A message as an agent is shown it.
+pub(super) struct Content {
+    /// Its kind and, where it is not a member's own word, how far its origin is established.
+    pub kind: String,
+    pub text: String,
 }
 
 /// A message as the local API shows it, or `None` when it is gone.
 pub(super) async fn content(
     runtime: &EndpointRuntime,
     message: rtk_types::MessageRef,
-) -> Result<Option<String>> {
+) -> Result<Option<Content>> {
     let view = match crate::ops::message::read_endpoint(runtime.endpoint(), message).await {
         Ok(view) => view,
         Err(error) if crate::ops::message::hidden(&error.outcome()) => return Ok(None),
@@ -213,39 +225,43 @@ pub(super) async fn content(
             )
         })
         .collect();
-    // What the view holds beyond text belongs to its kind: a request's operation and arguments,
-    // a result's output. It is shown as the view names it.
-    let mut other = serde_json::to_value(&view).map_err(|_| Error::malformed("message view"))?;
-    if let Some(fields) = other.as_object_mut() {
-        for shown in [
-            "message",
-            "author",
-            "thread",
-            "kind",
-            "text",
-            "secret",
-            "reply_to",
-            "refs",
-            "attachments",
-            "at",
-        ] {
-            fields.remove(shown);
-        }
-        fields.retain(|_, value| !value.is_null());
-    }
-    let other = other
-        .as_object()
-        .filter(|fields| !fields.is_empty())
-        .map(|fields| serde_json::Value::Object(fields.clone()).to_string());
-    Ok(Some(
-        view.text
+    let json = |name: &str, value: serde_json::Result<String>| {
+        value
+            .map(|value| format!("{name}: {value}"))
+            .map_err(|_| Error::malformed("message view"))
+    };
+    let content = view
+        .content
+        .as_ref()
+        .map(|content| json("content", serde_json::to_string(content)))
+        .transpose()?;
+    let reply = view
+        .reply
+        .as_ref()
+        .map(|reply| json("in reply to", serde_json::to_string(reply)))
+        .transpose()?;
+    let superseded = view
+        .superseded_by
+        .map(|_| "A later message of its author replaced this one.".to_owned());
+    Ok(Some(Content {
+        kind: match view.trust {
+            TrustFloorView::MemberVerified => view.kind.to_string(),
+            TrustFloorView::HostAsserted => format!("{}, asserted by the host", view.kind),
+            TrustFloorView::BridgeAsserted => format!("{}, asserted by a bridge", view.kind),
+            TrustFloorView::External => format!("{}, from outside the space", view.kind),
+        },
+        text: view
+            .text
             .into_iter()
             .chain(secret)
-            .chain(other)
+            .chain(content)
             .chain(attachments)
+            .chain(view.provenance)
+            .chain(reply)
+            .chain(superseded)
             .collect::<Vec<_>>()
             .join("\n"),
-    ))
+    }))
 }
 
 /// The content the dispatch gate opened, for a message that may be shown only so often.

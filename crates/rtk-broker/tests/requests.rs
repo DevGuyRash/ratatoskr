@@ -11,20 +11,23 @@ use std::sync::Arc;
 
 use common::*;
 use rtk_broker::config::{Limits, Rate, RateLimits};
+use rtk_broker::quorum::{QuorumState, QuorumTarget, QuorumWatch};
 use rtk_broker::wire::{
-    Accepted, AuthorityAck, ConsentFilterSubmit, PushPlatform, PushRegister, SpaceCreate,
-    SpaceCreated, WelcomeDeliver,
+    Accepted, AuthorityAck, ConsentFilterSubmit, PushPlatform, PushRegister, QuietHoursSubmit,
+    SpaceCreate, SpaceCreated, WelcomeDeliver,
 };
 use rtk_broker::{RecordingPush, SpacePolicy};
 use rtk_identity::MembershipLock;
 use rtk_policy::Right;
 use rtk_proto::{
     Audience, ConsentAction, ConsentDecision, ConsentManifest, ConsentRule, ConsentScope,
-    ConsentSubject, Deliver, SendAccepted, StateChange,
+    ConsentSubject, Deliver, ReceiptKind, SendAccepted, StateChange,
 };
 use rtk_types::{
-    DurationMs, EffectClass, Generation, Outcome, PrincipalId, SpaceId, WakeLevel, WakeReason,
+    DurationMs, EffectClass, Generation, Outcome, PrincipalId, QuietHours, RequestId, SpaceId,
+    WakeLevel, WakeReason,
 };
+use rtk_wake::QuorumDecision;
 
 on_both! {
     apns_uses_h2_and_rotating_credential_handles_for_content_free_pings => push_apns;
@@ -38,6 +41,8 @@ on_both! {
     an_interrupt_needs_its_own_right => interrupts;
     recipients_consent_filters_bound_wakes_and_dispatch => consent_filters;
     expired_consent_filters_leave_dispatch_to_endpoints => expired_consent;
+    quiet_hours_hold_wakes_back_until_their_principal_clears_them => quiet_hours;
+    a_quorum_counts_distinct_members_and_keeps_its_decision => quorums;
     push_pings_are_content_free_and_rate_limited => push_pings;
     push_without_provider_credentials_is_capability_absent => push_absent;
     pings_reach_fcm_naming_only_the_broker => push_fcm;
@@ -908,6 +913,207 @@ async fn consent_filters(env: Env) {
     }
     member.close().await;
     pest.close().await;
+    broker.stop().await;
+}
+
+/// The broker computes a grant from the recipient's quiet hours (§11.2) and names only
+/// `recipient-policy` to the sender. The hours outlive the broker process, and an earlier choice
+/// never replaces a later one.
+async fn quiet_hours(env: Env) {
+    let start = || Start {
+        limits: Limits {
+            wake_window_ms: 1,
+            compute_threads: 2,
+            ..Limits::default()
+        },
+        ..Start::default()
+    };
+    let broker = env.start(start()).await;
+    let owner_id = env.org.identity();
+    let member_id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let mut member = Client::connect(broker.addr, &env.ca, &member_id).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut member]).await;
+    let chosen = now();
+    let minute = u16::try_from(chosen.as_millis() / 60_000 % 1440).unwrap();
+    // Two hours around now, on a clock at UTC.
+    let hours = |ceiling| QuietHours {
+        from_minute: (minute + 1440 - 60) % 1440,
+        until_minute: (minute + 60) % 1440,
+        utc_offset_minutes: 0,
+        ceiling,
+    };
+    let submit = |after: u64, hours| QuietHoursSubmit {
+        at: chosen.saturating_add(DurationMs::from_millis(after)),
+        hours,
+    };
+    let wake = Spec::text().wake(WakeLevel::Urgent, [member_id.principal]);
+    let outcome = async |owner: &mut Client| {
+        let accepted: SendAccepted =
+            open_or_refusal(&send(owner, space, &wake, b"wake").await).unwrap();
+        accepted.wake.as_ref().map(ToString::to_string)
+    };
+    assert_eq!(outcome(&mut owner).await, None);
+
+    let mut malformed = hours(WakeLevel::None);
+    malformed.until_minute = 1440;
+    assert_eq!(
+        refused(&member.call(&submit(0, Some(malformed))).await),
+        Outcome::Malformed
+    );
+    for (after, hours, expected) in [
+        (
+            1,
+            Some(hours(WakeLevel::None)),
+            Some("wake-denied: recipient-policy"),
+        ),
+        (
+            2,
+            Some(hours(WakeLevel::Normal)),
+            Some("wake-downgraded: recipient-policy"),
+        ),
+        (3, None, None),
+        (
+            4,
+            Some(hours(WakeLevel::None)),
+            Some("wake-denied: recipient-policy"),
+        ),
+    ] {
+        open_or_refusal::<AuthorityAck>(&member.call(&submit(after, hours)).await).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        assert_eq!(outcome(&mut owner).await.as_deref(), expected);
+    }
+    assert_eq!(
+        refused(&member.call(&submit(3, None)).await),
+        Outcome::PolicyInputStale
+    );
+    owner.close().await;
+    member.close().await;
+    broker.stop().await;
+
+    let broker = env.start(start()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    assert_eq!(
+        outcome(&mut owner).await.as_deref(),
+        Some("wake-denied: recipient-policy")
+    );
+    owner.close().await;
+    broker.stop().await;
+}
+
+/// k of n over acknowledgments and claims (§6.6): distinct participants count once each, also
+/// those that acted before the condition was set and before the broker restarted; the deadline
+/// ends it; and only the sender of a message watches who acknowledged it.
+async fn quorums(env: Env) {
+    let clock = Arc::new(rtk_env::ManualClock::new(now()));
+    let start = || Start {
+        clock: Some(clock.clone()),
+        ..Start::default()
+    };
+    let broker = env.start(start()).await;
+    let ids: Vec<_> = (0..4).map(|_| env.org.identity()).collect();
+    let mut owner = Client::connect(broker.addr, &env.ca, &ids[0]).await;
+    let mut first = Client::connect(broker.addr, &env.ca, &ids[1]).await;
+    let mut second = Client::connect(broker.addr, &env.ca, &ids[2]).await;
+    let mut other = Client::connect(broker.addr, &env.ca, &ids[3]).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut first, &mut second, &mut other]).await;
+    let sent = send_text(&mut owner, space, 1, b"read this").await;
+    let message = sent.annotation.statement.message_ref();
+    let participants: BTreeSet<_> = [ids[1].principal, ids[2].principal].into();
+    let deadline = rtk_env::Clock::now(&*clock).saturating_add(DurationMs::from_mins(5));
+    let watch = |id: u8, target, required| QuorumWatch {
+        space,
+        id: RequestId::from_bytes([id; 16]),
+        target,
+        required,
+        participants: participants.clone(),
+        deadline,
+    };
+    let acknowledge = async |client: &mut Client, identity: &Identity, kind| {
+        let receipt = rtk_proto::Receipt::new(
+            kind,
+            rtk_proto::ReceiptSubject::Message(message),
+            rtk_proto::Issuer::Device(identity.device),
+            now(),
+        )
+        .unwrap();
+        let receipts = rtk_proto::Receipts {
+            receipts: vec![rtk_proto::Signed::sign(receipt, &identity.key).unwrap()],
+        };
+        open_or_refusal::<Accepted>(&client.call(&receipts).await).unwrap();
+    };
+    let both = watch(1, QuorumTarget::Message(message), 2);
+    let state = async |client: &mut Client, watch: &QuorumWatch| {
+        open_or_refusal::<QuorumState>(&client.call(watch).await)
+    };
+
+    acknowledge(&mut first, &ids[1], ReceiptKind::AcknowledgedByAgent).await;
+    assert_eq!(
+        state(&mut first, &both).await.unwrap_err(),
+        Outcome::NotFound,
+        "who acknowledged a message is its sender's to see"
+    );
+    let pending = state(&mut owner, &both).await.unwrap();
+    assert_eq!(pending.decision, QuorumDecision::Pending);
+    assert_eq!(pending.arrived, [ids[1].principal].into());
+    // Neither a second receipt of the same member nor one that is not asked for counts.
+    acknowledge(&mut first, &ids[1], ReceiptKind::ActedUpon).await;
+    acknowledge(&mut other, &ids[3], ReceiptKind::AcknowledgedByAgent).await;
+    assert_eq!(state(&mut owner, &both).await.unwrap(), pending);
+    for client in [owner, first, second, other] {
+        client.close().await;
+    }
+    broker.stop().await;
+
+    let broker = env.start(start()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &ids[0]).await;
+    let mut second = Client::connect(broker.addr, &env.ca, &ids[2]).await;
+    acknowledge(&mut second, &ids[2], ReceiptKind::ActedUpon).await;
+    let fired = state(&mut owner, &both).await.unwrap();
+    assert_eq!(fired.decision, QuorumDecision::Fired);
+    assert_eq!(fired.arrived, participants);
+    let mut changed = both.clone();
+    changed.required = 1;
+    assert_eq!(
+        state(&mut owner, &changed).await.unwrap_err(),
+        Outcome::CasConflict
+    );
+    let mut stranger = watch(2, QuorumTarget::Message(message), 1);
+    stranger
+        .participants
+        .insert(PrincipalId::from_bytes([9; 16]));
+    assert_eq!(
+        state(&mut owner, &stranger).await.unwrap_err(),
+        Outcome::Malformed
+    );
+
+    // A request: a claim is in the header, so any member may watch for it.
+    let request = Spec::request(EffectClass::E1);
+    open_or_refusal::<SendAccepted>(&send(&mut owner, space, &request, b"work").await).unwrap();
+    let claimed = watch(3, QuorumTarget::Request(request.request), 1);
+    let unclaimed = watch(4, QuorumTarget::Request(request.request), 2);
+    for watch in [&claimed, &unclaimed] {
+        assert_eq!(
+            state(&mut second, watch).await.unwrap().decision,
+            QuorumDecision::Pending
+        );
+    }
+    let claim = Spec::claim(request.request, StateChange::Claim, Generation(1));
+    open_or_refusal::<SendAccepted>(&send(&mut second, space, &claim, b"mine").await).unwrap();
+    clock.advance(DurationMs::from_mins(5));
+    // The claim met the first one before the deadline, though nobody asked until after it.
+    for (watch, decision) in [
+        (&claimed, QuorumDecision::Fired),
+        (&unclaimed, QuorumDecision::ExpiredUnmet),
+    ] {
+        assert_eq!(state(&mut second, watch).await.unwrap().decision, decision);
+    }
+    assert_eq!(
+        state(&mut owner, &both).await.unwrap().decision,
+        QuorumDecision::Fired
+    );
+    owner.close().await;
+    second.close().await;
     broker.stop().await;
 }
 

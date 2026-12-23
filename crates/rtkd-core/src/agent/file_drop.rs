@@ -103,7 +103,7 @@ async fn pass(agent: &Agent, directory: &Path) -> Result<usize> {
             }
             Err(error) => return Err(domain(error)),
         };
-        let Some(text) = briefing::content(&agent.runtime, entry.message).await? else {
+        let Some(content) = briefing::content(&agent.runtime, entry.message).await? else {
             continue;
         };
         let flags = NotificationFlags {
@@ -111,7 +111,12 @@ async fn pass(agent: &Agent, directory: &Path) -> Result<usize> {
             replied_to: entry.replied_to,
         };
         drop = blocking(move || {
-            drop.write_as(&dispatched.message_value, dispatched.sender, text, flags)?;
+            drop.write_as(
+                &dispatched.message_value,
+                dispatched.sender,
+                content.text,
+                flags,
+            )?;
             Ok(drop)
         })
         .await?;
