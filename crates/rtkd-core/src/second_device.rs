@@ -516,7 +516,7 @@ pub async fn object_as_root(
     match asked_as_root::<rtk_api::ops::IdentityVeto>(service, &request).await {
         Ok(_) => {}
         // The journal holds it.
-        Err(error) if error.outcome() == Outcome::DurablyQueued => {}
+        Err(error) if rtk_types::HasOutcome::outcome(&error) == Outcome::DurablyQueued => {}
         Err(error) => return Err(error),
     }
     print(&serde_json::json!({ "objected": proposal }))
