@@ -270,6 +270,30 @@ async fn signed_domain_request_round_trips_and_preserves_broker_refusals() {
         signed.verify(&alice.endpoint.device_key()).unwrap(),
         &Probe(73)
     );
+    // Callers waiting on the outbox ask the session to send again and again. However many ask,
+    // a request that needs an answer still gets its place.
+    let asking = async {
+        loop {
+            client.flush();
+            tokio::task::yield_now().await;
+        }
+    };
+    let requests = async {
+        for value in 0..8 {
+            client
+                .domain_request(
+                    rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+                    "test.domain".into(),
+                    Probe(value),
+                )
+                .await
+                .expect("a request is not refused for the outbox's sake");
+        }
+    };
+    tokio::select! {
+        () = asking => unreachable!(),
+        () = requests => {}
+    }
     let error = client
         .domain_request(
             rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
