@@ -474,11 +474,11 @@ pub(super) async fn run(
                     },
                     Admission::Bearer(&opened.credential),
                     IpClass::Public,
-                    &facts,
+                    facts,
                     broker,
                 )
                 .await?;
-            let redemption = take(store, broker, id, &receiver, &facts, signer).await?;
+            let redemption = take(store, broker, id, &receiver, facts, signer).await?;
             checks.push(check(
                 "R2 verifies drop-box provenance and deposits a sealed message",
                 redemption == 1
@@ -692,14 +692,14 @@ pub(super) async fn run(
                                         Signed::sign(claim.clone(), signer)?,
                                         gateway_cert.clone(),
                                         deposit,
-                                        &facts,
+                                        facts,
                                         broker,
                                     )
                                     .await?;
                                 let redemption = match standing {
                                     Standing::Redeemed { redemption, .. } => redemption,
                                     Standing::Waiting => {
-                                        take(store, broker, id, &receiver, &facts, signer)
+                                        take(store, broker, id, &receiver, facts, signer)
                                             .await
                                             .map_err(|_| {
                                                 rtk_links::Error::new(
