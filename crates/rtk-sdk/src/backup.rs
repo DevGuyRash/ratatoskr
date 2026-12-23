@@ -313,12 +313,16 @@ impl Endpoint {
             crate::identity_bindings::import(ctx, metadata.bindings)?;
             for artifacts in metadata.verification {
                 // A comparison counts only for a peer of a space this device is in again; the
-                // others are made again when it rejoins.
+                // others are made again when it rejoins. It is as old as the backup, so it does
+                // not pass for a recent one where the space asks for that (`verified-within`).
                 if crate::space::find(ctx.tx, artifacts.checkpoint.statement.space)?
                     .is_some_and(|record| record.is_operational())
                 {
-                    let observed =
-                        crate::receive::verdict(crate::verification::observe(ctx, artifacts))?;
+                    let observed = crate::receive::verdict(crate::verification::observe(
+                        ctx,
+                        artifacts,
+                        metadata.at,
+                    ))?;
                     if let Err(outcome) = observed {
                         tracing::debug!(%outcome, "backed-up comparison not restored");
                     }
