@@ -132,7 +132,11 @@ const DEFAULTS: &str = "assigned-defaults";
 const OWNER: &str = "owner";
 
 /// The broker-enforced policy of one space.
+///
+/// Its last two fields came later. Each is left out while it says what a policy without it meant, so
+/// a policy stored before them is read, and written again as it was (§19).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct SpacePolicy {
     /// The policy generation; each change is the previous generation plus one.
     pub generation: Generation,
@@ -158,11 +162,32 @@ pub struct SpacePolicy {
     /// Monetary slices. A signed header budget claim reserves its maximum before acceptance.
     pub budgets: BTreeMap<String, crate::budget::BudgetSlice>,
     /// Whether the space allows webhooks (§17.3). Where it does not, no role grants one.
+    #[serde(default = "allowed", skip_serializing_if = "is_allowed")]
     pub webhooks: bool,
     /// The space's own policy says Listed, and the space is Unlisted here only until its card can
     /// carry an admission key (§13.9). What is said in a transparent space from then on is meant
     /// for everyone, and becomes readable with the card.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub awaiting_card: bool,
+}
+fn allowed() -> bool {
+    true
+}
+fn is_allowed(value: &bool) -> bool {
+    *value
+}
+impl Serialize for SpacePolicy {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
+}
+impl<'de> Deserialize<'de> for SpacePolicy {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(transparent)]
+        struct Fields(#[serde(with = "SpacePolicy")] SpacePolicy);
+        rtk_proto::compat::fields(deserializer).map(|Fields(policy)| policy)
+    }
 }
 
 impl SpacePolicy {

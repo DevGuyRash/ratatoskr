@@ -79,6 +79,28 @@ fn original_policy_layout_remains_readable_and_byte_stable() {
     assert_eq!(policy.generation, Generation(1));
     assert_eq!(policy.max_hops, 8);
     assert_eq!(rtk_codec::to_vec(&policy).unwrap(), bytes);
+
+    // What it does not say is what it always meant, and only something else is written.
+    assert!(policy.webhooks && !policy.awaiting_card);
+    let other = SpacePolicy {
+        webhooks: false,
+        awaiting_card: true,
+        ..policy.clone()
+    };
+    let written = rtk_codec::to_vec(&other).unwrap();
+    assert_eq!(
+        rtk_codec::from_slice::<SpacePolicy>(&written).unwrap(),
+        other
+    );
+    // Brokers wrote both fields for a day, whatever they said.
+    let mut spelled = serde_json::to_value(&policy).unwrap();
+    assert!(spelled.get("webhooks").is_none() && spelled.get("awaiting_card").is_none());
+    spelled["webhooks"] = true.into();
+    spelled["awaiting_card"] = false.into();
+    assert_eq!(
+        serde_json::from_value::<SpacePolicy>(spelled).unwrap(),
+        policy
+    );
 }
 
 /// A space created by `owner` with `policy` and `members` added at epoch 0 (so it is at epoch
