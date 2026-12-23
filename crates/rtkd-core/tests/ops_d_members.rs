@@ -1550,22 +1550,17 @@ async fn a_cross_post_into_a_transparent_space_is_declassified_and_marked_for_go
     })
     .await;
     approve(&team, &team.bob, &team.b, source, request).await;
-    let mut sent = None;
-    eventually(&team.alice.endpoint, || {
-        let call = a.call::<ops::MessageCrossPost>(&input);
-        let sent = &mut sent;
-        async move {
-            match call.await.reply {
-                Reply::Completed { result } => {
-                    *sent = Some(result[0].message);
-                    true
-                }
-                _ => false,
+    let copy = tokio::time::timeout(WAIT, async {
+        loop {
+            if let Reply::Completed { result } = a.call::<ops::MessageCrossPost>(&input).await.reply
+            {
+                break result[0].message;
             }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
-    .await;
-    let copy = sent.unwrap();
+    .await
+    .expect("the approved copy is sent");
     assert_eq!(copy.space, forum);
     eventually(&team.bob.endpoint, || async {
         team.bob.endpoint.space_info(forum).await.unwrap().cursor >= copy.seq
