@@ -326,7 +326,7 @@ impl EndpointRuntime {
         };
         let remote = load_remote_provision(state_dir)?;
         let pins = state_dir.join("kt-trust.rce");
-        let pinned = if remote.is_some() && pins.try_exists()? {
+        let log_pins = if remote.is_some() && pins.try_exists()? {
             let kt = crate::read_trust_bundle(&pins)
                 .map_err(|o| Error::refused(o, "enrollment KT pins"))?;
             if monitoring.as_ref().is_some_and(|config| config.kt != kt) {
@@ -347,7 +347,7 @@ impl EndpointRuntime {
         let trust = remote.as_ref().map_or_else(
             || local_trust.clone(),
             |provision| TrustAnchors {
-                kt: pinned.as_ref().unwrap_or(&local_trust.kt).clone(),
+                kt: log_pins.as_ref().unwrap_or(&local_trust.kt).clone(),
                 org_roots: provision_root.clone().into_iter().collect(),
                 broker: provision.broker,
                 release_signers: local_trust.release_signers.clone(),
@@ -505,7 +505,7 @@ impl EndpointRuntime {
             runtime.save_bootstrap(identity)?;
         }
         // Only a daemon with another org's broker and log pinned enrolls there.
-        if pinned.is_some() && !own_org {
+        if log_pins.is_some() && !own_org {
             runtime.enrollment = remote.map(Arc::new);
         }
         if let Some(config) = monitoring {

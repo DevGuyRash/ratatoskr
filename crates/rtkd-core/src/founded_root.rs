@@ -123,6 +123,29 @@ pub async fn compromise(state: &Path, since: Timestamp) -> Result<()> {
     .await
 }
 
+/// `name` as the handle domain of `org`, signed by its `root` of this `generation`.
+pub(crate) fn sign_domain(
+    org: rtk_types::OrgId,
+    generation: u64,
+    name: &str,
+    root: &SigningKey,
+) -> Result<Signed<rtk_identity::OrgNamespace>> {
+    let signed = Signed::sign(
+        rtk_identity::OrgNamespace {
+            org,
+            domain: name.to_owned(),
+            root_generation: generation,
+        },
+        root,
+    )
+    .map_err(domain)?;
+    rtk_identity::OrgRoot::new(org, root.verifying_key())
+        .pinned(generation, None)
+        .and_then(|mut pinned| pinned.pin_namespace(&signed))
+        .map_err(|_| Error::malformed("organization domain"))?;
+    Ok(signed)
+}
+
 fn kind(kind: PrincipalKind) -> &'static str {
     match kind {
         PrincipalKind::Human => "person",
@@ -244,17 +267,30 @@ pub async fn replace(state: &Path, without: &[PrincipalId]) -> Result<()> {
             Signed::sign(credential, &authority).map_err(domain)
         })
         .collect::<Result<Vec<_>>>()?;
+    let generation = present
+        .generation
+        .checked_add(1)
+        .ok_or_else(|| Error::malformed("root generation"))?;
+    // The domain stays the org's, and only its root can say so.
+    let named = match &present.namespace {
+        Some(held) => Some(held.clone()),
+        // Where the org has a server of its own, its connection names it.
+        None => crate::connection::pinned(state)?
+            .map(|held| held.broker.anchor)
+            .filter(|held| held.org == present.org)
+            .and_then(|held| held.namespace),
+    };
+    let namespace = named
+        .map(|held| sign_domain(present.org, generation, &held.statement.domain, &root))
+        .transpose()?;
     let reissue = Reissue {
         anchor: TrustAnchor {
             org: present.org,
             root: root.verifying_key(),
             authorities: vec![certificate],
-            namespace: None,
+            namespace,
             probationary: present.probationary,
-            generation: present
-                .generation
-                .checked_add(1)
-                .ok_or_else(|| Error::malformed("root generation"))?,
+            generation,
             signers: None,
         },
         credentials,
