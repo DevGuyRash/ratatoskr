@@ -114,7 +114,8 @@ impl Endpoint {
 
     /// Take on `credentials`, signed again with the key `authority` certifies under the root now
     /// pinned here: this endpoint's own, and those of the principals it knows. A ticket nobody
-    /// redeemed yet was made under the old key and ends. Taking them on again changes nothing.
+    /// redeemed yet was made under the old key and ends. An endpoint that this key certifies already
+    /// took them on, or was enrolled since: nothing changes, and a credential renewed since stays.
     pub async fn take_on_reissued(
         &self,
         authority: IdentityAuthorityKeyCertificate,
@@ -125,9 +126,7 @@ impl Endpoint {
             let mine = |credential: &Signed<PrincipalCredential>| {
                 credential.statement.principal_id == identity.credential.statement.principal_id
             };
-            if identity.authority == authority
-                && credentials.iter().any(|c| *c == identity.credential)
-            {
+            if identity.authority.key == authority.key {
                 return Ok(());
             }
             // A device whose org left it out keeps what it has: it is no member any more.

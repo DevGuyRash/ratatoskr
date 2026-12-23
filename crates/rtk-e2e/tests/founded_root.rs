@@ -102,6 +102,24 @@ async fn attach_own(daemon: &Daemon) {
     );
 }
 
+/// The operator's own agent `name`, added where it is new, while no daemon runs in `state`: the
+/// command starts one for itself, so each call is another start of the daemon.
+fn agent(state: &str, name: &str) -> String {
+    let output = Command::new(rtk_testkit::bin_path("rtk-cli", "rtk"))
+        .env_clear()
+        .envs(rtkd_core::process::child_environment())
+        .env("RTKD_BIN", rtk_testkit::bin_path("rtkd", "rtkd"))
+        .current_dir(state)
+        .args(["--json", "--timeout-seconds", "300", "--state-dir", state])
+        .args(["--agent", name, "up"])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stderr).into_owned();
+    let up: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{said}"));
+    assert_eq!(up["reply"]["status"], "completed", "{name}: {up} {said}");
+    text(&up["reply"]["result"]["principal"]).to_owned()
+}
+
 /// A member on a machine of its own.
 struct Member {
     daemon: Daemon,
@@ -222,6 +240,8 @@ async fn a_team_whose_operators_keys_were_stolen_goes_on_under_another_root() {
     // The operator declares the root stolen; the members who are connected learn of it.
     let state = operator.state.path().to_str().unwrap().to_owned();
     drop(operator.process.take());
+    // An agent of the operator's own machine, which they know by its name.
+    let bob = agent(&state, "bob");
     let since = rtk_env::Clock::now(&rtk_env::SystemClock)
         .as_millis()
         .to_string();
@@ -267,7 +287,10 @@ async fn a_team_whose_operators_keys_were_stolen_goes_on_under_another_root() {
         panic!("the list and what to pin: {printed:?}")
     };
     let members = named(list, "members");
-    assert_eq!(members.len(), 3, "{list}");
+    assert_eq!(members.len(), 4, "{list}");
+    let own = list["members"].as_array().unwrap();
+    let own = own.iter().find(|member| member["principal"] == *bob);
+    assert_eq!(own.unwrap()["name"], "bob", "{list}");
     assert!(members.contains(&prompt.principal.as_str()));
     assert!(members.contains(&late.principal.as_str()));
     assert_eq!(named(list, "left_out"), [intruder.principal.as_str()]);
@@ -280,6 +303,15 @@ async fn a_team_whose_operators_keys_were_stolen_goes_on_under_another_root() {
     assert_ne!(second["root"], first["root"]);
     assert_eq!(second["generation"], 1);
     assert!(second["compromised_since"].is_null());
+    // Their agents go on under it, one from before and one added since, also after later starts.
+    drop(operator.process.take());
+    let carol = agent(&state, "carol");
+    for _ in 0..2 {
+        assert_eq!(agent(&state, "bob"), bob);
+        assert_eq!(agent(&state, "carol"), carol);
+    }
+    operator.restart().await;
+    attach_own(&operator).await;
     let wrong = if told.starts_with('0') {
         told.replacen('0', "1", 1)
     } else {
@@ -334,7 +366,7 @@ async fn a_team_whose_operators_keys_were_stolen_goes_on_under_another_root() {
     let (printed, refused) = watched(&rtkd, &replace, None, false, None);
     assert!(refused.is_some());
     let members = named(&printed[0], "members");
-    assert_eq!(members.len(), 4, "{printed:?}");
+    assert_eq!(members.len(), 6, "{printed:?}");
     for member in [&prompt, &late, &newcomer] {
         assert!(members.contains(&member.principal.as_str()));
     }
