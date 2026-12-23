@@ -322,7 +322,7 @@ both_backends!(
                     wake_granted: WakeLevel::None,
                     header_digest: header.digest().unwrap(),
                     epoch: 1,
-                    franking_tag: rtk_proto::FrankingTag::from_bytes([0; 32]),
+                    franking_tag: rtk_crypto::FrankingTag([0; 32]),
                 };
                 let annotation = Signed::sign(annotation, broker.key).unwrap();
                 store
