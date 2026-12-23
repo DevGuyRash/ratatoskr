@@ -230,6 +230,7 @@ pub async fn dispatch_with_caller(
                     | OperationId::BridgeList
                     | OperationId::NotifyList
                     | OperationId::NoticeList
+                    | OperationId::CallList
             ) && spaces.is_empty()
             {
                 spaces.extend(
@@ -456,8 +457,8 @@ pub async fn dispatch_with_caller(
         NotifyAdd | NotifyRemove | NotifyList => {
             notify::dispatch(operation, request, context).await
         }
-        CallMediaStatus | CallAudioWrite | CallAudioRead | CallStart | CallJoin | CallLeave
-        | CallEnd | CallMute | CallRecord | CallSetSpeakingMode => {
+        CallList | CallMediaStatus | CallAudioWrite | CallAudioRead | CallStart | CallJoin
+        | CallLeave | CallEnd | CallMute | CallRecord | CallSetSpeakingMode => {
             call::dispatch(operation, request, context).await
         }
         BlobWrite | BlobRead | BlobRemove | BundleExport | BundleImport => {

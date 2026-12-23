@@ -30,6 +30,17 @@
     },
     "schema": "cli.json.ack/2"
   },
+  "admission.reattest": {
+    "operation": "admission.reattest",
+    "reply": {
+      "result": {
+        "generation": 1,
+        "seq": 1
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.admission.reattest/1"
+  },
   "andon": {
     "operation": "andon",
     "reply": {
@@ -270,14 +281,19 @@
           "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
         },
         "assurance": "unreviewed",
+        "awaiting": null,
         "hidden_speaking": false,
+        "muted": [],
         "participants": [
           "device:aaaaaaaaaaaaaaaaaaaaaaaaaa"
-        ]
+        ],
+        "recorders": [],
+        "starter": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
       },
       "status": "completed"
     },
-    "schema": "cli.json.call.end/5"
+    "schema": "cli.json.call.end/6"
   },
   "call.join": {
     "operation": "call.join",
@@ -290,14 +306,19 @@
           "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
         },
         "assurance": "unreviewed",
+        "awaiting": null,
         "hidden_speaking": false,
+        "muted": [],
         "participants": [
           "device:aaaaaaaaaaaaaaaaaaaaaaaaaa"
-        ]
+        ],
+        "recorders": [],
+        "starter": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
       },
       "status": "completed"
     },
-    "schema": "cli.json.call.join/5"
+    "schema": "cli.json.call.join/6"
   },
   "call.leave": {
     "operation": "call.leave",
@@ -310,14 +331,49 @@
           "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
         },
         "assurance": "unreviewed",
+        "awaiting": null,
         "hidden_speaking": false,
+        "muted": [],
         "participants": [
           "device:aaaaaaaaaaaaaaaaaaaaaaaaaa"
-        ]
+        ],
+        "recorders": [],
+        "starter": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
       },
       "status": "completed"
     },
-    "schema": "cli.json.call.leave/5"
+    "schema": "cli.json.call.leave/6"
+  },
+  "call.list": {
+    "operation": "call.list",
+    "reply": {
+      "result": {
+        "items": [
+          {
+            "active": true,
+            "announcement": {
+              "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "seq": 7,
+              "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "assurance": "unreviewed",
+            "awaiting": null,
+            "hidden_speaking": false,
+            "muted": [],
+            "participants": [
+              "device:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            ],
+            "recorders": [],
+            "starter": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ],
+        "next_cursor": null
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.call.list/1"
   },
   "call.mute": {
     "operation": "call.mute",
@@ -330,14 +386,19 @@
           "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
         },
         "assurance": "unreviewed",
+        "awaiting": null,
         "hidden_speaking": false,
+        "muted": [],
         "participants": [
           "device:aaaaaaaaaaaaaaaaaaaaaaaaaa"
-        ]
+        ],
+        "recorders": [],
+        "starter": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
       },
       "status": "completed"
     },
-    "schema": "cli.json.call.mute/5"
+    "schema": "cli.json.call.mute/6"
   },
   "call.record": {
     "operation": "call.record",
@@ -364,21 +425,29 @@
     "operation": "call.start",
     "reply": {
       "result": {
-        "active": true,
-        "announcement": {
-          "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "seq": 7,
-          "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        "call": {
+          "active": true,
+          "announcement": {
+            "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "seq": 7,
+            "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "assurance": "unreviewed",
+          "awaiting": null,
+          "hidden_speaking": false,
+          "muted": [],
+          "participants": [
+            "device:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "recorders": [],
+          "starter": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
         },
-        "assurance": "unreviewed",
-        "hidden_speaking": false,
-        "participants": [
-          "device:aaaaaaaaaaaaaaaaaaaaaaaaaa"
-        ]
+        "wake_outcome": null
       },
       "status": "completed"
     },
-    "schema": "cli.json.call.start/5"
+    "schema": "cli.json.call.start/6"
   },
   "checkpoint": {
     "operation": "checkpoint",
@@ -745,6 +814,16 @@
     },
     "schema": "cli.json.directory.search/3"
   },
+  "disclosure.detail": {
+    "operation": "disclosure.detail",
+    "reply": {
+      "result": {
+        "detail": "B1JlZHVjZWQ="
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.disclosure.detail/1"
+  },
   "dm": {
     "operation": "dm",
     "reply": {
@@ -772,6 +851,46 @@
       "status": "completed"
     },
     "schema": "cli.json.dm/6"
+  },
+  "egress.acknowledge": {
+    "operation": "egress.acknowledge",
+    "reply": {
+      "result": {
+        "proposal": "BgJpZCNwcm9wb3NhbDphYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQVjbGFzcxJkZXN0aW5hdGlvbi1ncm93dGgGZXhwaXJ56AcIZGVjaXNpb24ACXByaW5jaXBhbCRwcmluY2lwYWw6YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEKY3JlYXRlZF9hdAA="
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.egress.acknowledge/1"
+  },
+  "egress.prepare_join": {
+    "operation": "egress.prepare_join",
+    "reply": {
+      "result": {},
+      "status": "completed"
+    },
+    "schema": "cli.json.egress.prepare_join/1"
+  },
+  "egress.publish": {
+    "operation": "egress.publish",
+    "reply": {
+      "result": {
+        "generation": 1,
+        "seq": 1
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.egress.publish/1"
+  },
+  "egress.refresh": {
+    "operation": "egress.refresh",
+    "reply": {
+      "result": {
+        "generation": 1,
+        "seq": 1
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.egress.refresh/1"
   },
   "enroll": {
     "operation": "enroll",
@@ -8031,6 +8150,39 @@
     },
     "schema": "cli.json.rehearse/4"
   },
+  "reminder.list": {
+    "operation": "reminder.list",
+    "reply": {
+      "result": {
+        "items": [
+          {
+            "at": 1000,
+            "fired_at": 1001,
+            "late": false,
+            "note": "stand-up",
+            "reminder": "000102030405060708090a0b0c0d0e0f"
+          }
+        ],
+        "next_cursor": "page-2"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.reminder.list/1"
+  },
+  "reminder.set": {
+    "operation": "reminder.set",
+    "reply": {
+      "result": {
+        "at": 1000,
+        "fired_at": null,
+        "late": false,
+        "note": "stand-up",
+        "reminder": "000102030405060708090a0b0c0d0e0f"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.reminder.set/1"
+  },
   "report": {
     "operation": "report",
     "reply": {
@@ -8577,6 +8729,24 @@
     },
     "schema": "cli.json.space.get/5"
   },
+  "space.inventory": {
+    "operation": "space.inventory",
+    "reply": {
+      "result": {
+        "declarations": [],
+        "declared_destinations": "No member declaration in this fixture.",
+        "egress_changes": [],
+        "egress_declarations": [],
+        "exported_objects": "No disclosures in this fixture.",
+        "history": "BAZyYW5nZXMACWV4cG9zdXJlcwAMbGFzdF9hZHZhbmNlABJyZWdhaW5fYWZ0ZXJfZXBvY2gA",
+        "operator_statements": [],
+        "reductions": [],
+        "roster": "AgVlcG9jaAAHbWVtYmVycwA="
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.space.inventory/1"
+  },
   "space.invite": {
     "operation": "space.invite",
     "reply": {
@@ -8586,6 +8756,17 @@
       "status": "completed"
     },
     "schema": "cli.json.space.invite/2"
+  },
+  "space.labels.set": {
+    "operation": "space.labels.set",
+    "reply": {
+      "result": {
+        "generation": 1,
+        "seq": 1
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.space.labels.set/1"
   },
   "space.leave": {
     "operation": "space.leave",
@@ -9041,128 +9222,5 @@
       "status": "completed"
     },
     "schema": "cli.json.webhook.verify/3"
-  },
-  "admission.reattest": {
-    "operation": "admission.reattest",
-    "reply": {
-      "result": {
-        "generation": 1,
-        "seq": 1
-      },
-      "status": "completed"
-    },
-    "schema": "cli.json.admission.reattest/1"
-  },
-  "disclosure.detail": {
-    "operation": "disclosure.detail",
-    "reply": {
-      "result": {
-        "detail": "B1JlZHVjZWQ="
-      },
-      "status": "completed"
-    },
-    "schema": "cli.json.disclosure.detail/1"
-  },
-  "egress.acknowledge": {
-    "operation": "egress.acknowledge",
-    "reply": {
-      "result": {
-        "proposal": "BgJpZCNwcm9wb3NhbDphYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQVjbGFzcxJkZXN0aW5hdGlvbi1ncm93dGgGZXhwaXJ56AcIZGVjaXNpb24ACXByaW5jaXBhbCRwcmluY2lwYWw6YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEKY3JlYXRlZF9hdAA="
-      },
-      "status": "completed"
-    },
-    "schema": "cli.json.egress.acknowledge/1"
-  },
-  "egress.prepare_join": {
-    "operation": "egress.prepare_join",
-    "reply": {
-      "result": {},
-      "status": "completed"
-    },
-    "schema": "cli.json.egress.prepare_join/1"
-  },
-  "egress.publish": {
-    "operation": "egress.publish",
-    "reply": {
-      "result": {
-        "generation": 1,
-        "seq": 1
-      },
-      "status": "completed"
-    },
-    "schema": "cli.json.egress.publish/1"
-  },
-  "egress.refresh": {
-    "operation": "egress.refresh",
-    "reply": {
-      "result": {
-        "generation": 1,
-        "seq": 1
-      },
-      "status": "completed"
-    },
-    "schema": "cli.json.egress.refresh/1"
-  },
-  "space.inventory": {
-    "operation": "space.inventory",
-    "reply": {
-      "result": {
-        "declarations": [],
-        "declared_destinations": "No member declaration in this fixture.",
-        "egress_changes": [],
-        "egress_declarations": [],
-        "exported_objects": "No disclosures in this fixture.",
-        "history": "BAZyYW5nZXMACWV4cG9zdXJlcwAMbGFzdF9hZHZhbmNlABJyZWdhaW5fYWZ0ZXJfZXBvY2gA",
-        "operator_statements": [],
-        "reductions": [],
-        "roster": "AgVlcG9jaAAHbWVtYmVycwA="
-      },
-      "status": "completed"
-    },
-    "schema": "cli.json.space.inventory/1"
-  },
-  "space.labels.set": {
-    "operation": "space.labels.set",
-    "reply": {
-      "result": {
-        "generation": 1,
-        "seq": 1
-      },
-      "status": "completed"
-    },
-    "schema": "cli.json.space.labels.set/1"
-  },
-  "reminder.set": {
-    "operation": "reminder.set",
-    "reply": {
-      "result": {
-        "at": 1000,
-        "fired_at": null,
-        "late": false,
-        "note": "stand-up",
-        "reminder": "000102030405060708090a0b0c0d0e0f"
-      },
-      "status": "completed"
-    },
-    "schema": "cli.json.reminder.set/1"
-  },
-  "reminder.list": {
-    "operation": "reminder.list",
-    "reply": {
-      "result": {
-        "items": [
-          {
-            "at": 1000,
-            "fired_at": 1001,
-            "late": false,
-            "note": "stand-up",
-            "reminder": "000102030405060708090a0b0c0d0e0f"
-          }
-        ],
-        "next_cursor": "page-2"
-      },
-      "status": "completed"
-    },
-    "schema": "cli.json.reminder.list/1"
   }
 }

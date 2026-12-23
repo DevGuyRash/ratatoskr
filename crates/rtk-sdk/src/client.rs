@@ -445,7 +445,7 @@ impl BrokerClient {
             }
         })
         .await
-        .unwrap_or_else(|_| Err(SdkError::Outcome(Outcome::DurablyQueued)));
+        .unwrap_or(Err(SdkError::Outcome(Outcome::DurablyQueued)));
         match (accepted, self.endpoint.outbox_status(id).await?) {
             // Say what it waits for: a broker that answers does not help it.
             (Err(_), OutboxStatus::Held(outcome)) => Err(SdkError::Outcome(outcome)),
@@ -1677,10 +1677,11 @@ async fn handle_frame(
         if let Some(id) = inflight.sends.remove(&frame.corr) {
             let broker = endpoint.inner.trust.broker;
             accepted.receipt.verify(&broker)?;
-            let annotation = accepted.annotation;
+            let (annotation, wake) = (accepted.annotation, accepted.wake);
             let at = (annotation.statement.space, annotation.statement.seq);
             let taken = match endpoint
                 .run_changed(move |ctx| {
+                    outbox::note_wake(ctx.tx, id, wake)?;
                     receive::take(ctx, receive::Sequenced::Accepted { id, annotation })
                 })
                 .await
