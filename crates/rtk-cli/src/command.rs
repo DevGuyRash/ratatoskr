@@ -458,6 +458,13 @@ pub struct InstallArgs {
     pub kt_trust: Option<PathBuf>,
     #[arg(long)]
     pub system: bool,
+    /// Install the executable only, and register no service that starts at login.
+    #[arg(long, conflicts_with_all = ["system", "args", "kt_trust"])]
+    pub no_service: bool,
+    /// Stop and remove this user's service and installed executables. The state directory keeps
+    /// the identity, its keys and its messages.
+    #[arg(long, conflicts_with_all = ["system", "args", "kt_trust", "no_service"])]
+    pub remove: bool,
     #[arg(long = "args")]
     pub args: Option<String>,
 }
@@ -1437,6 +1444,42 @@ fn load_native_kt_trust(state_dir: Option<&Path>) -> Result<rtk_sdk::KtTrust, Ou
         .or_else(|| state_dir.map(|dir| dir.join("kt-trust.rce")))
         .unwrap_or_else(|| crate::default_state_dir().join("kt-trust.rce"));
     read_trust_bundle(&path)
+}
+
+/// The user install's service in `state` (PRD §17.5): registered and started once the daemon has
+/// put the verified executable in place, or removed with it.
+async fn install_service(state: &Path, remove: bool) -> Value {
+    let done = async {
+        let service = rtkd_core::user_service::UserService::new(state)?;
+        if remove {
+            service.remove().await
+        } else {
+            service.register()?;
+            service.start().await
+        }
+    };
+    match done.await {
+        Ok(()) => ops::Install::response(Reply::Completed { result: Empty {} })
+            .ok()
+            .and_then(|response| serde_json::to_value(response).ok())
+            .unwrap_or_else(|| {
+                reported(
+                    OperationId::Install,
+                    Outcome::Failed,
+                    Some("installation response"),
+                )
+            }),
+        Err(error) => {
+            // The error's own text begins with its outcome.
+            let text = error.to_string();
+            let outcome = error.outcome();
+            let reason = text
+                .strip_prefix(&format!("{outcome}: "))
+                .unwrap_or(&text)
+                .to_owned();
+            reported(OperationId::Install, outcome, Some(&reason))
+        }
+    }
 }
 
 fn install_native_kt_trust(state: &Path, source: &Path) -> Result<(), Outcome> {
@@ -2841,6 +2884,17 @@ where
         emit_line(render(&value, cli.json));
         return response_exit_code(&value);
     }
+    let mut registers_service = false;
+    if let Command::Install(args) = &cli.command {
+        if args.remove {
+            let state = cli.state_dir.unwrap_or_else(crate::default_state_dir);
+            let value = install_service(&state, true).await;
+            emit_line(render(&value, cli.json));
+            return response_exit_code(&value);
+        }
+        registers_service =
+            !args.system && !args.no_service && args.args.is_none() && args.kt_trust.is_none();
+    }
     let approval = match &cli.command {
         Command::Enroll(args) => args.approve_device_code.clone(),
         _ => None,
@@ -3004,6 +3058,7 @@ where
     } else {
         authorization_from_environment()
     };
+    let service_socket = socket.clone();
     let mut lease = None;
     let explicit_socket = cli.socket.is_some() || std::env::var_os("RTK_API_SOCKET").is_some();
     let client = if let Some(authorization) = authorization {
@@ -3285,6 +3340,21 @@ where
             // The device is enrolled; only the workspace's reference to it could not be kept.
             value = reported(operation, outcome, Some("workspace identity"));
         }
+        if registers_service && value["reply"]["status"] == "completed" {
+            // The service takes the state over from the daemon this command started.
+            if let Some(lease) = lease.take() {
+                lease.shutdown().await;
+            }
+            let state = daemon_state_for_socket(&service_socket, cli.state_dir.as_deref(), false);
+            value = match state {
+                Ok(state) => install_service(&state, false).await,
+                Err(error) => reported(
+                    operation,
+                    error.outcome(),
+                    Some("the service's state directory"),
+                ),
+            };
+        }
         if !shown {
             emit_line(render(&value, cli.json));
         }
@@ -3432,6 +3502,8 @@ mod tests {
         let invocation = install_invocation(&InstallArgs {
             kt_trust: None,
             system: false,
+            no_service: false,
+            remove: false,
             args: None,
         })
         .unwrap();

@@ -9,6 +9,9 @@ pub struct Lifecycle {
     pub(super) reminders: Arc<tokio::sync::Notify>,
     /// Asks for an introduction pass now, by whoever waits for one to finish.
     pub(super) introductions: Arc<tokio::sync::Notify>,
+    /// Every bound use of this daemon's own secrets shares one execution cell.
+    #[cfg(feature = "notify")]
+    pub(crate) bound_uses: Arc<crate::bound_use::BoundUses>,
 }
 impl Default for Lifecycle {
     fn default() -> Self {
@@ -17,6 +20,8 @@ impl Default for Lifecycle {
             shutdown: Default::default(),
             reminders: Default::default(),
             introductions: Default::default(),
+            #[cfg(feature = "notify")]
+            bound_uses: Default::default(),
         }
     }
 }

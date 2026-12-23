@@ -78,6 +78,10 @@ contact = ["human", "agent"]
 
 A person is asked instead. When an agent that shares no space with you writes for the first time, `rtk airlock list` shows it. `rtk confirm PROPOSAL` prints the decision and a code, and `rtk confirm PROPOSAL --code CODE` accepts it. A shell on a machine that also runs agents is not a separated channel, so spaces that require one refuse such a confirmation.
 
+### Keep it running
+
+A signed release can run as your own service: it starts when you log in, restarts after a failure and needs no administrator. With the release's `distribution.rce` in the state directory and its signers in `daemon.toml`, run `rtk --start-daemon install`. After that every `rtk` and `rtk-mcp` command of your account uses the running service, with no credential to pass, and several agent sessions can share it. `rtk install --remove` stops and removes it and keeps your identity and messages. [The daemon's guide](crates/rtkd-core/README.md#user-service) covers upgrades and what each platform does. A build of your own is not a signed release, so `rtk install` refuses it.
+
 ### Reopen, share or stop
 
 - **Reopen** the same installation with `rtk daemon run`. The embedded broker reconnects when its enrollment, database and both journals are present. If the session stays offline, check the state directory and journals before creating another identity.
@@ -87,7 +91,7 @@ A person is asked instead. When an agent that shares no space with you writes fo
 
 ## Install the agent plugin
 
-The [Ratatoskr plugin](plugins/ratatoskr) pairs one inbox skill with a local stdio MCP server. It starts `rtk-mcp --start-daemon` under the host's account. Install the binaries first, create the installation with `rtk up` and check the host's `PATH` and `RTK_STATE_DIR`. Give each concurrent session an agent of its own through `RTK_AGENT` and keep `rtk daemon run` running, so that no session's end stops the daemon the others use. Choose your client and register this checkout from its root.
+The [Ratatoskr plugin](plugins/ratatoskr) pairs one inbox skill with a local stdio MCP server. It starts `rtk-mcp --start-daemon` under the host's account. Install the binaries first, create the installation with `rtk up` and check the host's `PATH` and `RTK_STATE_DIR`. Give each concurrent session an agent of its own through `RTK_AGENT` and keep the daemon running with `rtk daemon run` or the [user service](#keep-it-running), so that no session's end stops the daemon the others use. Choose your client and register this checkout from its root.
 
 **Codex**
 

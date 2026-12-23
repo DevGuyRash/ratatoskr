@@ -81,7 +81,27 @@ pub(super) async fn dispatch(
             }
         }
         Request::Run(input) => crate::secret_run::run(input, context).await,
-        Request::SecretUse(_) => crate::secret_run::use_secret(context).await,
+        Request::SecretUse(input) => {
+            #[cfg(feature = "notify")]
+            {
+                match Box::pin(crate::secret_use::use_secret(input, context)).await {
+                    Ok(value) => Ok(value),
+                    Err(error) => {
+                        crate::api::reported(operation, error.outcome(), None, error.context())
+                    }
+                }
+            }
+            #[cfg(not(feature = "notify"))]
+            {
+                let _ = input;
+                crate::api::reported(
+                    operation,
+                    Outcome::CapabilityAbsent,
+                    None,
+                    Some("bound uses through the local API are not built into this daemon"),
+                )
+            }
+        }
         Request::SecretRevoke(input) => match revoke(input.handle, context).await {
             Ok(value) => Ok(value),
             Err(error) => crate::api::reported(operation, error.outcome(), None, error.context()),

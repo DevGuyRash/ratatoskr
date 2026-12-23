@@ -23,7 +23,8 @@ enum Command {
         #[arg(long)]
         reveal: bool,
     },
-    /// Mint or revoke an agent's private local API credential using the bootstrap seed on stdin.
+    /// Mint or revoke an agent's private local API credential using the bootstrap seed on stdin,
+    /// or the registered user service's own.
     #[cfg(any(unix, windows))]
     Token {
         #[arg(long)]
@@ -55,6 +56,16 @@ enum Command {
         /// Receive the initial client's fresh 32-byte token seed through a private stdin pipe.
         #[arg(long)]
         token_stdin: bool,
+        /// Read that seed from a file only this user can read, as a registered user service does.
+        #[arg(long, conflicts_with = "token_stdin")]
+        token_file: Option<PathBuf>,
+    },
+    /// Start the registered user service without a console, as a Windows logon does.
+    #[cfg(windows)]
+    #[command(hide = true)]
+    StartService {
+        #[arg(long)]
+        state_dir: PathBuf,
     },
     /// Managed custodian role; bootstrap is received on the supervisor's private pipe.
     Custodian,
@@ -129,7 +140,8 @@ enum Command {
         #[arg(long)]
         state_dir: PathBuf,
     },
-    /// Refresh the installer-pinned release channel and install a verified native artifact.
+    /// Refresh the installer-pinned release channel and install a verified native artifact. A user
+    /// service that runs it is restarted on it.
     #[cfg(any(unix, windows))]
     ReleaseUpdate {
         #[arg(long)]
@@ -394,10 +406,16 @@ fn entry() -> Result<()> {
             channel,
             install,
         } => {
-            let accepted =
-                runtime()?.block_on(rtkd_core::release::refresh(&state_dir, &channel, &install))?;
+            let accepted = runtime()?.block_on(rtkd_core::user_service::update(
+                &state_dir, &channel, &install,
+            ))?;
             serde_json::to_writer(std::io::stdout().lock(), &accepted)
                 .map_err(|_| Error::refused(Outcome::Failed, "release acceptance output"))
+        }
+        #[cfg(windows)]
+        Command::StartService { state_dir } => {
+            let service = rtkd_core::user_service::UserService::new(&state_dir)?;
+            runtime()?.block_on(service.start())
         }
         #[cfg(any(unix, windows))]
         Command::VerifierKey { state_dir } => {
@@ -441,19 +459,26 @@ fn entry() -> Result<()> {
             principal,
             token_stdin,
         } => {
-            if !token_stdin {
-                return Err(Error::refused(
-                    Outcome::PolicyDenied,
-                    "token administration requires --token-stdin",
-                ));
-            }
-            let mut seed = zeroize::Zeroizing::new([0; 32]);
-            std::io::stdin().lock().read_exact(&mut *seed)?;
-            let (_, token) = rtkd_core::api::bootstrap_token(seed)?;
+            let (socket, header) = if token_stdin {
+                let mut seed = zeroize::Zeroizing::new([0; 32]);
+                std::io::stdin().lock().read_exact(&mut *seed)?;
+                let (_, token) = rtkd_core::api::bootstrap_token(seed)?;
+                (
+                    state_dir.join("api/rtkd.sock"),
+                    token.authorization_header(),
+                )
+            } else {
+                let service = rtkd_core::user_service::UserService::new(&state_dir)?;
+                let header = service.authorization()?.ok_or_else(|| {
+                    Error::refused(
+                        Outcome::PolicyDenied,
+                        "token administration requires --token-stdin or a registered user service",
+                    )
+                })?;
+                (service.socket()?, header)
+            };
             runtime()?.block_on(async {
-                let socket = state_dir.join("api/rtkd.sock");
                 let uid = rtk_ipc::current_user_id();
-                let header = token.authorization_header();
                 if let Some(principal) = revoke {
                     rtkd_core::api::revoke_local_agent(&socket, uid, &header, principal).await
                 } else {
@@ -480,15 +505,23 @@ fn entry() -> Result<()> {
             person,
             share_token,
             token_stdin,
+            token_file,
         } => {
-            if !token_stdin {
-                return Err(Error::refused(
-                    Outcome::PolicyDenied,
-                    "run requires a client token through --token-stdin",
-                ));
-            }
-            let mut seed = zeroize::Zeroizing::new([0; 32]);
-            std::io::stdin().lock().read_exact(&mut *seed)?;
+            let seed = match token_file {
+                #[cfg(any(unix, windows))]
+                Some(path) => rtkd_core::user_service::read_token(&path)?,
+                _ if token_stdin => {
+                    let mut seed = zeroize::Zeroizing::new([0; 32]);
+                    std::io::stdin().lock().read_exact(&mut *seed)?;
+                    seed
+                }
+                _ => {
+                    return Err(Error::refused(
+                        Outcome::PolicyDenied,
+                        "run requires a client token through --token-stdin or --token-file",
+                    ));
+                }
+            };
             let config = match config {
                 Some(path) => rtkd_core::config::DaemonConfig::load(path)?,
                 None => {

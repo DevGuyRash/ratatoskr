@@ -21,8 +21,12 @@ pub struct ReleaseConfiguration {
 pub struct ReleasePackage {
     pub update: rtk_kt::ReleaseUpdate,
     pub rotations: Vec<(rtk_kt::ReleaseSignerSet, Vec<rtk_kt::ReleaseSignature>)>,
+    #[serde(with = "serde_bytes")]
     pub artifact: Vec<u8>,
 }
+
+/// The largest package, and so the largest executable, the channel delivers.
+const MAX_PACKAGE: usize = 512 * 1024 * 1024;
 
 fn domain(error: impl HasOutcome) -> Error {
     Error::refused(error.outcome(), "release channel")
@@ -90,8 +94,8 @@ pub async fn refresh(
             ),
             rtk_net::Limits {
                 // At least 256 KiB/s for the maximum package, plus connection overhead.
-                absolute: rtk_types::DurationMs::from_mins(5),
-                response_bytes: 64 * 1024 * 1024,
+                absolute: rtk_types::DurationMs::from_mins(35),
+                response_bytes: MAX_PACKAGE,
                 ..Default::default()
             },
             rtk_net::SendProgress::default(),
@@ -111,9 +115,9 @@ pub async fn refresh(
         let package: ReleasePackage = rtk_codec::from_slice_with_limits(
             &response.body,
             rtk_codec::Limits {
-                max_size: 64 * 1024 * 1024,
+                max_size: MAX_PACKAGE,
                 max_depth: 32,
-                max_seq_len: 64 * 1024 * 1024,
+                max_seq_len: MAX_PACKAGE,
             },
         )
         .map_err(|_| Error::malformed("release package"))?;
@@ -135,7 +139,7 @@ pub async fn refresh(
                 if destination.exists() {
                     let metadata = std::fs::metadata(&destination)?;
                     if !metadata.is_file()
-                        || metadata.len() > 64 * 1024 * 1024
+                        || metadata.len() > MAX_PACKAGE as u64
                         || rtk_crypto::sha256(&std::fs::read(&destination)?) != installer.digest
                     {
                         return Err(Error::refused(

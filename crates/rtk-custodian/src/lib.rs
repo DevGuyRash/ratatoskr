@@ -116,3 +116,9 @@ pub use lifecycle::Explanation;
 pub use net::NetworkConfig;
 pub use state::{CellAttestationRecord, CellKind, LedgerEvent, UseLedgerEntry};
 pub use store::StoreConfig;
+/// Replacing a PostgreSQL store with a restored custody backup (§7.9). A SQLite store is files,
+/// which whoever owns their directory moves.
+#[cfg(feature = "postgres")]
+pub mod replaced_store {
+    pub use crate::store_pg::{discard_aside, put_back, set_aside};
+}

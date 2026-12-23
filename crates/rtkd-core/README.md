@@ -18,6 +18,28 @@ The optional `lan` feature uses mdns-sd with bounded channels and explicit shutd
 
 `SystemInstall::generate` and `write` stage reviewable unit, sysusers and tmpfiles text. On Linux, `apply` and `uninstall` require effective root and validate ownership, paths and an exact installation receipt before running systemd tools. An alternate root creates an offline image and enables its units without contacting the host service manager. A live root reloads and starts the units. Existing accounts and state are not adopted, and uninstall preserves modified unit files. The namespace integration test exercises real account-file creation, the refusal to assign unmapped service UIDs, and cleanup of that partial installation. Service-manager role bootstrap remains incomplete: the generated role entries still need the persistent authenticated inter-service configuration described below. Installing artifacts does not prove that the assembled daemon is operational or earn SC-2.
 
+## User service
+
+`rtk install` puts the signed `rtkd` in `<state>/bin`, registers it to start when its user logs in, and starts it (`user_service`, PRD §17.5). Nothing needs an administrator. `rtk install --no-service` installs the executable only.
+
+| Platform | Registration | After a failure |
+|---|---|---|
+| Linux | a systemd user unit, `~/.config/systemd/user/ratatoskr-<id>.service` | systemd restarts it |
+| macOS | a launchd agent, `~/Library/LaunchAgents/org.ratatoskr.ratatoskr-<id>.plist` | launchd restarts it |
+| Windows | the user's `Run` registry key | nothing restarts it before the next logon |
+
+`<id>` comes from the state directory, so one user can have a service for each. Windows runs a real service only when an administrator registers it, which is a system install and is not built. A Linux service ends with the user's last session unless the user enables lingering (`loginctl enable-linger`). A host without a service manager for the user answers `capability-absent`, with the executable installed.
+
+The service shares its token with its user's commands as `rtk daemon run` does, so `rtk`, `rtk --agent NAME` and `rtk-mcp --start-daemon` use the running service. The token comes from a seed in `<state>/service/token`, which only that user can read, and `rtkd token --state-dir` uses it when no other credential is given. An agent that must not have the bootstrap credential needs a token of its own from `rtkd token`, and confinement if it runs as the same user.
+
+`rtkd release-update --state-dir <state> --channel FILE --install <state>/bin/rtkd` upgrades through the release channel and restarts the service on the accepted release. If the new release does not answer, the command says so and leaves it in place: it may already have migrated the state. `rtk install --remove` stops the service and deletes its registration, its credential and the installed executables. The state directory keeps the identity, its keys and its messages.
+
+The Linux behavior is proved end to end [with the shipped commands](../rtk-e2e/tests/support/user_service.rs) under a systemd user manager of its own. The macOS and Windows registrations have been compiled and their definitions tested as text; neither has run on its platform.
+
+## Secrets through the local API
+
+`secret.use` performs one operation of a bound-use adapter for the caller: `{space, request, handle, use_name, args: {parameters, content_base64?}, deadline}` (`secret_use`, PRD §7.11). It needs SC-1 or SC-2 custody and an activated secret. An operation with an external effect is journaled under `request` before the custodian is asked, so the same call again reads its outcome and never causes a second effect. Contained and veiled uses, and provider calls that reserve against a budget ledger, run through `rtk run`.
+
 ## Local API and supervised roles
 
 `api::LocalApi::bind` uses `rtk_ipc::UnixPeerListener` and an optional numeric loopback listener. `run` owns at most 64 connection tasks and handles bounded headers, 8 MiB JSON, per-request tokens, the registry's exact operation paths, OpenAPI and SSE. `ApiExecutor` is the public domain-dispatch seam: its input is the exhaustive `rtk_api::Request`, its output is checked against the operation's response contract, and its change feed wakes authorized SSE reads without producer tasks. `ApiCaller.frontend` carries local-bundle versus host-origin browser provenance, without weakening an enrolled device's own class. `api::completed` and `reported` preserve the common envelopes. `api::bootstrap_token` supports the initial client and daemon sharing one fresh seed through a private inherited pipe. API tests drive real Unix/TCP sockets, token revocation, SSE, curl, and wrong peer UIDs. These tests prove the transport, not execution of every domain operation.

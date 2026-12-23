@@ -2,36 +2,9 @@
 //! placement; the SDK owns authority and journal-before-call. This assembler sees no value.
 use crate::{Result, ops::DispatchContext};
 use rtk_api::{OperationId, dto::RunRequest};
-use rtk_types::{CustodianClass, EnforcementClass, Outcome};
+use rtk_types::Outcome;
 use serde_json::Value;
 use std::sync::Arc;
-
-/// `secret.use` through the local API. S2 needs SC-1 or SC-2 and X1 or X2 on the path of use
-/// (§7.11, §12.6), and every caller this build can classify is SC-3: an agent running
-/// unconfined as the user gets SC-3 on a Linux user install (§17.5), the confined tool of
-/// `rtk run` cannot reach this API (its seccomp filter denies AF_UNIX) and uses its mount
-/// through the sidecar instead, and neither the system-install separation nor a remote
-/// custodian is assembled. The PRD's refusal is `unsupported-for-recipient`; a caller somehow
-/// classified otherwise gets `capability-absent`, never a use on an unbuilt construction.
-pub(crate) async fn use_secret(context: Arc<DispatchContext>) -> Result<Value> {
-    context.endpoint()?;
-    if context.classes.custodian == CustodianClass::Sc3
-        || context.classes.enforcement == EnforcementClass::X0
-    {
-        return crate::api::reported(
-            OperationId::SecretUse,
-            Outcome::UnsupportedForRecipient,
-            None,
-            Some("S2 needs SC-1 or SC-2 custody and X1 or X2 on the path of use"),
-        );
-    }
-    crate::api::reported(
-        OperationId::SecretUse,
-        Outcome::CapabilityAbsent,
-        None,
-        Some("local-API secret use needs a separated custodian construction this build lacks"),
-    )
-}
 
 pub(crate) async fn run(input: RunRequest, context: Arc<DispatchContext>) -> Result<Value> {
     #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
@@ -81,7 +54,7 @@ mod implementation {
         ExternalSystem, LookupAnswer, RequestSpec,
     };
     use rtk_secrets::policy::{Destination, Parameter, UseClause, UseForm};
-    use rtk_types::{DurationMs, HasOutcome, MraClass, RequestId, UseClass};
+    use rtk_types::{DurationMs, EnforcementClass, HasOutcome, MraClass, RequestId, UseClass};
     use std::{
         collections::{BTreeMap, BTreeSet},
         io::Write,
