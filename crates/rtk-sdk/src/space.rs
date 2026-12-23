@@ -4670,6 +4670,13 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
         .find(|head| head.sender == ctx.inner.device)
         .copied();
     let rejoined = previous.is_some();
+    // A returning device was in the space with the policy it still holds. Anybody else's human saw
+    // the invitation's; an agent saw none.
+    let human = ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Human;
+    let known = match &previous {
+        Some(record) if !returns => Some(record.policy.clone()),
+        _ => human.then(|| statement.policy.clone()),
+    };
     // A restored device may have lost what the space last saw of its chain, or be ahead of it. A
     // device that comes back after its removal has nothing in flight: the space's word is all.
     let own = previous.as_ref().filter(|_| !returns);
@@ -4719,6 +4726,7 @@ pub(crate) fn accept_welcome(ctx: &mut Ctx<'_>, mut welcome: Welcome) -> Result<
     let labels = accepted?.unwrap_or_else(|| statement.label_snapshot.clone());
     crate::contradiction::administrators(ctx, space, true)?;
     let record = load(ctx.tx, space)?;
+    crate::transparent::joined(ctx, space, known.as_ref(), &record.policy)?;
     if rejoined {
         crate::rejoin::readmitted(ctx.tx, space, ctx.now)?;
     }

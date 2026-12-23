@@ -638,6 +638,7 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     // still held by the same preparation/transmission gate as an ordinary message.
     if compose.payload.kind() != Kind::Control {
         pre_send(ctx, compose.space)?;
+        tell_agent(ctx, compose.space, &compose.payload.kind())?;
     }
     if compose.wake == WakeLevel::None && !compose.wake_targets.is_empty() {
         return Err(SdkError::Outcome(Outcome::Malformed));
@@ -817,7 +818,8 @@ pub(crate) fn send_gate(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SendGate> {
     }
     let human = ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Human;
     if !human {
-        // What an agent wrote before its space became public is refused by itself (`entry_gate`).
+        // What an agent wrote before its space became public is refused by itself (`entry_gate`),
+        // and it is told before it writes there again (`tell_agent`).
         if !grew {
             return Ok(SendGate::Open);
         }
@@ -836,6 +838,34 @@ pub(crate) fn send_gate(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SendGate> {
         // Shown before the send (`membership_changes`); not held.
         None => SendGate::Open,
     })
+}
+
+/// Refuse once what an agent writes to a space that is public since it last wrote there, so that
+/// it knows. Only what it writes itself: a result or a receipt answers somebody else, and nobody
+/// would send it a second time. What it wrote before stays refused.
+fn tell_agent(ctx: &mut Ctx<'_>, space: SpaceId, kind: &Kind) -> Result<()> {
+    if !matches!(kind, Kind::Text | Kind::Notice | Kind::Request)
+        || !crate::transparent::went_public(ctx, space)?
+        || ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Human
+    {
+        return Ok(());
+    }
+    // The refusal rolls the transaction back, so that it was told is kept beside it.
+    let first = {
+        let told = ctx.inner.told_public.lock();
+        let mut told = told.unwrap_or_else(std::sync::PoisonError::into_inner);
+        let first = told.insert(space);
+        if !first {
+            told.remove(&space);
+        }
+        first
+    };
+    if first {
+        return Err(SdkError::SpaceIsPublic);
+    }
+    let unpublished = crate::transparent::unpublished(ctx, space)?;
+    withdraw_unsent(ctx, unpublished)?;
+    crate::transparent::publish_decided(ctx, space)
 }
 
 fn pre_send(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {

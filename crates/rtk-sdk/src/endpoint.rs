@@ -118,6 +118,9 @@ pub(crate) struct Inner {
     pub evidence_locks: crate::evidence::ReplayLocks,
     /// Wake state that lasts across dispatches.
     pub wake: Mutex<crate::dispatch::WakeRuntime>,
+    /// The spaces whose agent was told that they are public and has not written there since. After
+    /// a restart it is told again.
+    pub told_public: Mutex<BTreeSet<SpaceId>>,
     /// When the pending quorum wakes are read next (§6.6).
     pub quorum: Mutex<crate::quorum::QuorumClock>,
     /// The adopted WebAuthn verifier, when the deployment supplies one (§4.11).
@@ -532,6 +535,7 @@ impl Endpoint {
                 effect_locks: Default::default(),
                 evidence_locks: Default::default(),
                 wake: Mutex::new(crate::dispatch::WakeRuntime::new(config.wake)),
+                told_public: Default::default(),
                 quorum: Default::default(),
                 webauthn: std::sync::OnceLock::new(),
                 opened_at,
