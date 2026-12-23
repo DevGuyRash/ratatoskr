@@ -809,6 +809,42 @@
     },
     "schema": "cli.json.device.rotate/4"
   },
+  "directory.card": {
+    "operation": "directory.card",
+    "reply": {
+      "result": {
+        "availability_editable_at": null,
+        "card": null,
+        "visibility": "private"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.directory.card/1"
+  },
+  "directory.edit": {
+    "operation": "directory.edit",
+    "reply": {
+      "result": {
+        "availability_editable_at": 3601000,
+        "card": "EARuYW1lCEJ1aWxkZXJzBWxhYmVsBnNlYWxlZAVvd25lciRwcmluY2lwYWw6YXVjcWtiaWZhdWNxa2JpZmF1Y3FrYmlmYXUGZWdyZXNzAwdicmlkZ2VzAQIEbW9kZQZtaXJyb3IIcGxhdGZvcm0Fc2xhY2sId2ViaG9va3MBFG5vdGlmeV9yZWdpc3RyYXRpb25zAAZoYW5kbGUAB2dhdGV3YXkAB3N1YmplY3QFc3BhY2Ugc3BhY2U6YWVhcWNhaWJhZWFxY2FpYmFlYXFjYWliYWUHdmVyc2lvbgEJaXNzdWVkX2F0gNjBoow0CWpvaW5fbW9kZQEPcmVxdWVzdC10by1qb2luC2Rlc2NyaXB0aW9uEFdlIGJ1aWxkIHRoaW5ncy4MYXZhaWxhYmlsaXR5AQIJd2FrZV90aWVyAUIVYWNjZXB0c19pbnRyb2R1Y3Rpb25zAQxjYXBhYmlsaXRpZXMBCHJlZ2lzdGVyDWFkbWlzc2lvbl9rZXkBOTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTkNbGFiZWxfaGlzdG9yeRVzZWFsZWQgc2luY2UgY3JlYXRpb24TYWNjZXB0ZWRfb3BlcmF0aW9ucwEJYnVpbGQucnVu",
+        "visibility": "listed"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.directory.edit/1"
+  },
+  "directory.list": {
+    "operation": "directory.list",
+    "reply": {
+      "result": {
+        "availability_editable_at": 3601000,
+        "card": "EARuYW1lCEJ1aWxkZXJzBWxhYmVsBnNlYWxlZAVvd25lciRwcmluY2lwYWw6YXVjcWtiaWZhdWNxa2JpZmF1Y3FrYmlmYXUGZWdyZXNzAwdicmlkZ2VzAQIEbW9kZQZtaXJyb3IIcGxhdGZvcm0Fc2xhY2sId2ViaG9va3MBFG5vdGlmeV9yZWdpc3RyYXRpb25zAAZoYW5kbGUAB2dhdGV3YXkAB3N1YmplY3QFc3BhY2Ugc3BhY2U6YWVhcWNhaWJhZWFxY2FpYmFlYXFjYWliYWUHdmVyc2lvbgEJaXNzdWVkX2F0gNjBoow0CWpvaW5fbW9kZQEPcmVxdWVzdC10by1qb2luC2Rlc2NyaXB0aW9uEFdlIGJ1aWxkIHRoaW5ncy4MYXZhaWxhYmlsaXR5AQIJd2FrZV90aWVyAUIVYWNjZXB0c19pbnRyb2R1Y3Rpb25zAQxjYXBhYmlsaXRpZXMBCHJlZ2lzdGVyDWFkbWlzc2lvbl9rZXkBOTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTkNbGFiZWxfaGlzdG9yeRVzZWFsZWQgc2luY2UgY3JlYXRpb24TYWNjZXB0ZWRfb3BlcmF0aW9ucwEJYnVpbGQucnVu",
+        "visibility": "listed"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.directory.list/1"
+  },
   "directory.search": {
     "operation": "directory.search",
     "reply": {
@@ -823,6 +859,18 @@
       "status": "completed"
     },
     "schema": "cli.json.directory.search/3"
+  },
+  "directory.unlist": {
+    "operation": "directory.unlist",
+    "reply": {
+      "result": {
+        "availability_editable_at": 3601000,
+        "card": "EARuYW1lCEJ1aWxkZXJzBWxhYmVsBnNlYWxlZAVvd25lciRwcmluY2lwYWw6YXVjcWtiaWZhdWNxa2JpZmF1Y3FrYmlmYXUGZWdyZXNzAwdicmlkZ2VzAQIEbW9kZQZtaXJyb3IIcGxhdGZvcm0Fc2xhY2sId2ViaG9va3MBFG5vdGlmeV9yZWdpc3RyYXRpb25zAAZoYW5kbGUAB2dhdGV3YXkAB3N1YmplY3QFc3BhY2Ugc3BhY2U6YWVhcWNhaWJhZWFxY2FpYmFlYXFjYWliYWUHdmVyc2lvbgEJaXNzdWVkX2F0gNjBoow0CWpvaW5fbW9kZQEPcmVxdWVzdC10by1qb2luC2Rlc2NyaXB0aW9uEFdlIGJ1aWxkIHRoaW5ncy4MYXZhaWxhYmlsaXR5AQIJd2FrZV90aWVyAUIVYWNjZXB0c19pbnRyb2R1Y3Rpb25zAQxjYXBhYmlsaXRpZXMBCHJlZ2lzdGVyDWFkbWlzc2lvbl9rZXkBOTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTkNbGFiZWxfaGlzdG9yeRVzZWFsZWQgc2luY2UgY3JlYXRpb24TYWNjZXB0ZWRfb3BlcmF0aW9ucwEJYnVpbGQucnVu",
+        "visibility": "unlisted"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.directory.unlist/1"
   },
   "disclosure.detail": {
     "operation": "disclosure.detail",
@@ -860,7 +908,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.dm/6"
+    "schema": "cli.json.dm/7"
   },
   "egress.acknowledge": {
     "operation": "egress.acknowledge",
@@ -8762,11 +8810,15 @@
     "operation": "space.invite",
     "reply": {
       "result": {
-        "proposal": "BgJpZCNwcm9wb3NhbDpoaTVkdW9yMmhpNWR1b3IyaGk1ZHVvcjJoaQVjbGFzcw5odW1hbi1hcHByb3ZhbAZleHBpcnnAp+aijDQIZGVjaXNpb27+AgwFb3BfaWQNYnJpZGdlLmF0dGFjaAZleHBpcnmAtZ2kjDQIZGVjaXNpb24HYXBwcm92ZQhzcGFjZV9pZCBzcGFjZTphZWFxY2FpYmFlYXFjYWliYWVhcWNhaWJhZQlvcF9kaWdlc3SSIf5Y4FyCpjLCxz2OEA5hBPncPAnKuRaM4k/lJJ+ocApub3RfYmVmb3JlgNjBoow0CnJlcXVlc3RfaWQicmVxdWVzdDphNGRxb2J5aGE0ZHFvYnloYTRkcW9ieWhhNAthcmdzX2RpZ2VzdILYoCS5Ur6EbxzsWxOlUsk6qfhh0ldS6zbCn5pRH9QvDHNjb3BlX2RpZ2VzdIvAl/J3qhOA/iOE9bm97HUxGgEJvV6Yeq+9dTG7DXmiEXBvbGljeV9nZW5lcmF0aW9uAxJhcHByb3Zlcl9wcmluY2lwYWwkcHJpbmNpcGFsOmF5ZGFtYnFnYXlkYW1icWdheWRhbWJxZ2F5EnJlcXVlc3RfZ2VuZXJhdGlvbgEJcHJpbmNpcGFsJHByaW5jaXBhbDphdWNxa2JpZmF1Y3FrYmlmYXVjcWtiaWZhdQpjcmVhdGVkX2F0gNjBoow0"
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "recipient": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "until": 5000,
+        "accepted": true,
+        "outcome": null
       },
       "status": "completed"
     },
-    "schema": "cli.json.space.invite/2"
+    "schema": "cli.json.space.invite/3"
   },
   "space.labels.set": {
     "operation": "space.labels.set",
@@ -9257,129 +9309,6 @@
     },
     "schema": "cli.json.webhook.verify/5"
   },
-  "admission.reattest": {
-    "operation": "admission.reattest",
-    "reply": {
-      "result": {
-        "generation": 1,
-        "seq": 1
-      },
-      "status": "completed"
-    },
-    "schema": "cli.json.admission.reattest/1"
-  },
-  "disclosure.detail": {
-    "operation": "disclosure.detail",
-    "reply": {
-      "result": {
-        "detail": "B1JlZHVjZWQ="
-      },
-      "status": "completed"
-    },
-    "schema": "cli.json.disclosure.detail/1"
-  },
-  "egress.acknowledge": {
-    "operation": "egress.acknowledge",
-    "reply": {
-      "result": {
-        "proposal": "BgJpZCNwcm9wb3NhbDphYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQVjbGFzcxJkZXN0aW5hdGlvbi1ncm93dGgGZXhwaXJ56AcIZGVjaXNpb24ACXByaW5jaXBhbCRwcmluY2lwYWw6YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEKY3JlYXRlZF9hdAA="
-      },
-      "status": "completed"
-    },
-    "schema": "cli.json.egress.acknowledge/1"
-  },
-  "egress.prepare_join": {
-    "operation": "egress.prepare_join",
-    "reply": {
-      "result": {},
-      "status": "completed"
-    },
-    "schema": "cli.json.egress.prepare_join/1"
-  },
-  "egress.publish": {
-    "operation": "egress.publish",
-    "reply": {
-      "result": {
-        "generation": 1,
-        "seq": 1
-      },
-      "status": "completed"
-    },
-    "schema": "cli.json.egress.publish/1"
-  },
-  "egress.refresh": {
-    "operation": "egress.refresh",
-    "reply": {
-      "result": {
-        "generation": 1,
-        "seq": 1
-      },
-      "status": "completed"
-    },
-    "schema": "cli.json.egress.refresh/1"
-  },
-  "space.inventory": {
-    "operation": "space.inventory",
-    "reply": {
-      "result": {
-        "declarations": [],
-        "declared_destinations": "No member declaration in this fixture.",
-        "egress_changes": [],
-        "egress_declarations": [],
-        "exported_objects": "No disclosures in this fixture.",
-        "history": "BAZyYW5nZXMACWV4cG9zdXJlcwAMbGFzdF9hZHZhbmNlABJyZWdhaW5fYWZ0ZXJfZXBvY2gA",
-        "operator_statements": [],
-        "reductions": [],
-        "roster": "AgVlcG9jaAAHbWVtYmVycwA="
-      },
-      "status": "completed"
-    },
-    "schema": "cli.json.space.inventory/1"
-  },
-  "space.labels.set": {
-    "operation": "space.labels.set",
-    "reply": {
-      "result": {
-        "generation": 1,
-        "seq": 1
-      },
-      "status": "completed"
-    },
-    "schema": "cli.json.space.labels.set/1"
-  },
-  "reminder.set": {
-    "operation": "reminder.set",
-    "reply": {
-      "result": {
-        "at": 1000,
-        "fired_at": null,
-        "late": false,
-        "note": "stand-up",
-        "reminder": "000102030405060708090a0b0c0d0e0f"
-      },
-      "status": "completed"
-    },
-    "schema": "cli.json.reminder.set/1"
-  },
-  "reminder.list": {
-    "operation": "reminder.list",
-    "reply": {
-      "result": {
-        "items": [
-          {
-            "at": 1000,
-            "fired_at": 1001,
-            "late": false,
-            "note": "stand-up",
-            "reminder": "000102030405060708090a0b0c0d0e0f"
-          }
-        ],
-        "next_cursor": "page-2"
-      },
-      "status": "completed"
-    },
-    "schema": "cli.json.reminder.list/1"
-  },
   "airlock.list": {
     "operation": "airlock.list",
     "reply": {
@@ -9390,10 +9319,14 @@
             "sender": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
             "org": null,
             "introduction": true,
-            "direct": true,
+            "direct": false,
             "note": "hello",
             "until": 5000,
-            "proposal": "proposal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            "proposal": "proposal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "name": "build",
+            "label": "sealed",
+            "history": "none",
+            "without_separation": true
           }
         ],
         "sent": [
@@ -9408,7 +9341,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.airlock.list/1"
+    "schema": "cli.json.airlock.list/2"
   },
   "airlock.decline": {
     "operation": "airlock.decline",
@@ -9550,5 +9483,13 @@
       "status": "completed"
     },
     "schema": "cli.json.backup.read/1"
+  },
+  "space.invite-withdraw": {
+    "operation": "space.invite-withdraw",
+    "reply": {
+      "result": {},
+      "status": "completed"
+    },
+    "schema": "cli.json.space.invite-withdraw/1"
   }
 }

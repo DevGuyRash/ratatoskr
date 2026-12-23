@@ -9,61 +9,12 @@ pub(super) async fn target(
     Ok(match target {
         rtk_api::dto::PrincipalTarget::Id { principal } => principal,
         rtk_api::dto::PrincipalTarget::Handle { handle } => {
-            resolve(context, runtime, &handle).await?.0
+            let canonical = rtk_identity::normalize_handle(&handle)
+                .map_err(domain)?
+                .as_str();
+            resolve(runtime, &context.state_dir, &canonical).await?
         }
     })
-}
-
-/// Whose a handle is, with its canonical form (§13.9): what this endpoint knows already, the local
-/// authority of the installation, or the log.
-async fn resolve(
-    context: &DispatchContext,
-    runtime: &Arc<EndpointRuntime>,
-    handle: &str,
-) -> Result<(rtk_types::PrincipalId, String)> {
-    let endpoint = runtime.endpoint();
-    let canonical = rtk_identity::normalize_handle(handle)
-        .map_err(domain)?
-        .as_str();
-    let local = canonical.ends_with("@local.invalid")
-        && context
-            .state_dir
-            .join("identity-authority/configuration.rce")
-            .try_exists()?;
-    let known = if local {
-        endpoint.resolve_known_handle(canonical.clone()).await
-    } else {
-        match (runtime.sequencer().await, runtime.kt_source().await) {
-            (Ok(client), Some(kt)) => {
-                endpoint
-                    .resolve_handle(&client, &kt, canonical.clone())
-                    .await
-            }
-            _ => endpoint.resolve_known_handle(canonical.clone()).await,
-        }
-    };
-    let principal = match known {
-        Ok(principal) => principal,
-        Err(error) if local && error.outcome() == Outcome::TargetUnavailable => {
-            let (authority, _) =
-                crate::identity_authority::open(runtime, &context.state_dir).await?;
-            match authority
-                .resolve_handle(runtime.principal(), &canonical)
-                .await
-                .map_err(domain)?
-            {
-                rtk_authority::Resolution::Principal(principal) => principal,
-                rtk_authority::Resolution::Retired { .. } => {
-                    return Err(Error::refused(Outcome::HandleRetired, "retired handle"));
-                }
-                rtk_authority::Resolution::NotFound => {
-                    return Err(Error::refused(Outcome::TargetUnavailable, "unknown handle"));
-                }
-            }
-        }
-        Err(error) => return Err(domain(error)),
-    };
-    Ok((principal, canonical))
 }
 
 pub(super) async fn dispatch(
@@ -74,7 +25,10 @@ pub(super) async fn dispatch(
     let runtime = context.endpoint()?;
     match (operation, request) {
         (OperationId::HandleResolve, Request::HandleResolve(input)) => {
-            let (principal, canonical) = resolve(&context, &runtime, &input.handle).await?;
+            let canonical = rtk_identity::normalize_handle(&input.handle)
+                .map_err(domain)?
+                .as_str();
+            let principal = resolve(&runtime, &context.state_dir, &canonical).await?;
             crate::api::completed(
                 operation,
                 rtk_api::dto::HandleResult {
@@ -149,5 +103,60 @@ pub(super) async fn dispatch(
             )
         }
         _ => Err(Error::malformed("handle operation mismatch")),
+    }
+}
+
+/// The principal a normalized handle names: from the KT facts held here, for a name of the org this
+/// daemon is the authority of from that authority, and for anybody else's from the log (§13.9).
+pub(super) async fn resolve(
+    runtime: &Arc<EndpointRuntime>,
+    state_dir: &std::path::Path,
+    canonical: &str,
+) -> Result<rtk_types::PrincipalId> {
+    match runtime
+        .endpoint()
+        .resolve_known_handle(canonical.to_owned())
+        .await
+    {
+        Ok(principal) => Ok(principal),
+        Err(error)
+            if error.outcome() == Outcome::TargetUnavailable
+                && canonical.ends_with("@local.invalid")
+                && state_dir
+                    .join("identity-authority/configuration.rce")
+                    .try_exists()? =>
+        {
+            let (authority, _) = crate::identity_authority::open(runtime, state_dir).await?;
+            match authority
+                .resolve_handle(runtime.principal(), canonical)
+                .await
+                .map_err(domain)?
+            {
+                rtk_authority::Resolution::Principal(principal) => Ok(principal),
+                rtk_authority::Resolution::Retired { .. } => {
+                    Err(Error::refused(Outcome::HandleRetired, "retired handle"))
+                }
+                rtk_authority::Resolution::NotFound => {
+                    Err(Error::refused(Outcome::TargetUnavailable, "unknown handle"))
+                }
+            }
+        }
+        Err(error)
+            if matches!(
+                error.outcome(),
+                Outcome::TargetUnavailable | Outcome::PolicyInputStale
+            ) =>
+        {
+            let (Ok(client), Some(kt)) = (runtime.sequencer().await, runtime.kt_source().await)
+            else {
+                return Err(domain(error));
+            };
+            runtime
+                .endpoint()
+                .resolve_handle(&client, &kt, canonical.to_owned())
+                .await
+                .map_err(domain)
+        }
+        Err(error) => Err(domain(error)),
     }
 }
