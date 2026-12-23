@@ -186,7 +186,9 @@ rtk device list principal:…
 rtk device revoke device:…
 ```
 
-`recovery use` shows a new code that replaces the one just typed. Write it down before confirming. Old conversations stay with the lost computer unless the person kept a backup.
+**For 72 hours after that they start no conversation and invite nobody,** because whoever stole the code would look the same, and their other devices can object until then. `rtk dm` says until when. Others can write to them at once.
+
+`recovery use` shows a new code that replaces the one just typed. Write it down before confirming. Keep the old one too until `--recovery-proof` says that the new one counts. Old conversations stay with the lost computer unless the person kept a backup.
 
 An agent has no recovery code to type. When its machine is lost, expel it and invite a new one.
 
