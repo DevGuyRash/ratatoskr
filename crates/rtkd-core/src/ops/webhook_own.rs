@@ -548,6 +548,7 @@ async fn register_egress(
                 spent: 0,
                 jobs: Vec::new(),
                 authored: Vec::new(),
+                told: Default::default(),
             },
         )?;
         return crate::api::reported(
@@ -634,6 +635,8 @@ async fn register_egress(
             client: &client,
             space: input.space,
         };
+        // Read first: whoever joins while it goes out is told again.
+        hook.told = endpoint.member_devices(input.space).await.map_err(domain)?;
         hook.registration
             .publish(&publisher, endpoint.now())
             .await
@@ -776,6 +779,8 @@ async fn register_ingest(
         keys: vec![ProviderKey { key, retired: None }],
         expires: expiry(&input, now)?,
         removed: false,
+        declared: None,
+        told: Default::default(),
         dropped: Vec::new(),
     };
     ingest.registration(now)?;
@@ -855,6 +860,8 @@ async fn register_host_ingest(
         keys: host_keys(&status),
         expires,
         removed: false,
+        declared: None,
+        told: Default::default(),
         dropped: Vec::new(),
     };
     // Nothing is taken in for a space that has not been told the host sees it.
@@ -928,7 +935,7 @@ async fn announce_ingest(
     runtime: &EndpointRuntime,
     client: &BrokerClient,
     input: &WebhookRegisterRequest,
-    ingest: Ingest,
+    mut ingest: Ingest,
 ) -> Result<()> {
     let endpoint = runtime.endpoint();
     let now = endpoint.now();
@@ -937,17 +944,21 @@ async fn announce_ingest(
     let mut declared = config(runtime, input, id, Kind::Ingest, verifier.url(), now)?;
     declared.scope = EffectScope::Notify;
     declared.stance = Stance::AtMostOnce;
+    let declared = Declared {
+        registration: declared,
+        approval_text: verifier.declaration_text(),
+        internal_exception: None,
+    };
+    // Read first: whoever joins while it goes out is told again.
+    ingest.told = endpoint.member_devices(input.space).await.map_err(domain)?;
     Publisher {
         runtime,
         client,
         space: input.space,
     }
-    .announce(control(&Declared {
-        registration: declared,
-        approval_text: verifier.declaration_text(),
-        internal_exception: None,
-    })?)
+    .announce(control(&declared)?)
     .await?;
+    ingest.declared = Some(declared);
     webhooks::save(&context.state_dir, id, &Hook::Ingest(Box::new(ingest)))
 }
 /// What the provider's signature is judged with: its public key, or a handle whose secret only

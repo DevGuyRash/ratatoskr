@@ -64,6 +64,9 @@ pub(crate) struct Ingest {
     pub keys: Vec<ProviderKey>,
     pub expires: Timestamp,
     pub removed: bool,
+    /// What the space was told of it once it was, and the devices that were members then.
+    pub declared: Option<rtk_webhooks::records::Declared>,
+    pub told: std::collections::BTreeSet<rtk_types::DeviceId>,
     /// Events taken in and then not sealed, by their deduplication identity: what each ended with
     /// and when. The newest are kept for the registrant to read.
     pub dropped: Vec<(String, Outcome, Timestamp)>,

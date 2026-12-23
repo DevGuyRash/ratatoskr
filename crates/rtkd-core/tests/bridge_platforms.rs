@@ -901,6 +901,12 @@ async fn github() {
     r.bob_says("still here").await;
     r.shows("still here").await;
     vouched(&r).await;
+    // Someone who joins now never saw the attachment announced, and is told of it again.
+    let (late, _late_client) = r.base.late_member(r.base.space).await;
+    let signed = serde_json::json!({"MemberVerified": {"principal": r.base.bob.principal}});
+    let told = said_as(&r, &r.base.member, &r.base.m, "github", "43", &signed).await;
+    assert!(told.starts_with("member-verified"), "{told}");
+    world::vouched_as(&late, r.base.space, "pay the invoice", &told).await;
     r.detach().await;
     // The bridge is still a member of the space, and speaks for GitHub no more.
     let signed = serde_json::json!({"MemberVerified": {"principal": r.base.bob.principal}});

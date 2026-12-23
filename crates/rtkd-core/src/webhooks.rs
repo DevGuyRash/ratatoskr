@@ -42,7 +42,7 @@ use rtk_webhooks::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     future::Future,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, PoisonError, Weak},
@@ -97,6 +97,8 @@ pub(crate) struct Egress {
     /// Every request authored for a delivery and when, until its words are known to be gone. One
     /// that was queued while the broker was away is sequenced after its delivery let go of it.
     pub authored: Vec<(RequestId, Timestamp)>,
+    /// The devices that were members when the space was last told of the registration.
+    pub told: BTreeSet<rtk_types::DeviceId>,
 }
 /// A signing key, newest first. A retired one signs beside the current one until every event that
 /// could have been queued under it is final (§17.3 "Key rotation").
@@ -633,6 +635,17 @@ async fn round(
     let client = runtime.sequencer().await?;
     // Sealing takes the record's guard for each event, as it does for the listener.
     if let Some(Hook::Ingest(ingest)) = load(&context.state_dir, id)? {
+        if !ingest.removed
+            && runtime.endpoint().now() < ingest.expires
+            && let Some(declared) = &ingest.declared
+            && let Some(told) = redeclare(&runtime, ingest.space, &ingest.told, declared).await
+        {
+            let _guard = exclusive(&context.state_dir, id).await;
+            if let Some(Hook::Ingest(mut held)) = load(&context.state_dir, id)? {
+                held.told = told;
+                save(&context.state_dir, id, &Hook::Ingest(held))?;
+            }
+        }
         if !ingest.host {
             ingest::seal(context, &runtime, &client, &ingest).await?;
         } else if !ingest.removed && runtime.endpoint().now() < ingest.expires {
@@ -666,6 +679,19 @@ async fn round(
         }
         let now = runtime.endpoint().now();
         let mut changed = false;
+        let config = hook.registration.config();
+        let declared = rtk_webhooks::records::Declared {
+            registration: config.clone(),
+            approval_text: config.approval_text().map_err(domain)?,
+            internal_exception: hook
+                .registration
+                .internal_exception()
+                .map(ToOwned::to_owned),
+        };
+        if let Some(told) = redeclare(&runtime, config.space, &hook.told, &declared).await {
+            hook.told = told;
+            changed = true;
+        }
         if hook.registration.challenge_due(now)
             && hook.registration.pending_challenge(now).is_none()
         {
@@ -731,6 +757,41 @@ async fn round(
         round.deliver(&mut hook, index).await?;
     }
     Ok(())
+}
+
+/// Tell the space of a registration again when someone has joined since it was last told: they can
+/// read neither the declaration nor, without it, who vouches for what the registration brings in
+/// (PRD §17.3). The members it has now told, if that changed. It holds up nothing: a registrant who
+/// has not confirmed yet that the audience grew (§4.3) says it once they have.
+async fn redeclare(
+    runtime: &EndpointRuntime,
+    space: SpaceId,
+    told: &BTreeSet<rtk_types::DeviceId>,
+    declared: &rtk_webhooks::records::Declared,
+) -> Option<BTreeSet<rtk_types::DeviceId>> {
+    let said = async {
+        let endpoint = runtime.endpoint();
+        let members = endpoint.member_devices(space).await?;
+        if members.is_subset(told) {
+            return Ok(None);
+        }
+        let thread = endpoint.space_position(space).await?.main_thread;
+        endpoint
+            .send(rtk_sdk::Compose::new(
+                space,
+                thread,
+                rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                    name: "webhook-declared".into(),
+                    body: rtk_codec::to_vec(declared)?,
+                }),
+            ))
+            .await?;
+        Ok::<_, SdkError>(Some(members))
+    };
+    said.await.unwrap_or_else(|error| {
+        tracing::debug!(outcome = %error.outcome(), "webhook declaration not repeated");
+        None
+    })
 }
 
 /// What the authority journal says of a registration, and how far its space has got.
@@ -909,11 +970,15 @@ async fn tidy(
                         changed = true;
                         continue;
                     }
-                    // It did not happen, and what it carried is gone.
+                    // It did not happen, and what it carried is gone: burned, or no longer the
+                    // registrant's to send.
                     EffectStanding::NotDone | EffectStanding::Ended => {
                         changed = true;
                         job.state = JobState::Skipped;
-                        job.reason = Some(Outcome::TargetBurned);
+                        job.reason = Some(match endpoint.message_facts(job.message).await {
+                            Err(SdkError::Outcome(outcome)) => outcome,
+                            _ => Outcome::PolicyDenied,
+                        });
                         job.at = endpoint.now();
                     }
                 }
@@ -1014,10 +1079,11 @@ impl Round<'_> {
             {
                 continue;
             }
-            if !asked.contains_key(&job.author) {
-                asked.insert(job.author, self.consent(space, job.message).await);
-            }
-            match &asked[&job.author] {
+            let answer = match asked.entry(job.author) {
+                Entry::Occupied(held) => held.into_mut(),
+                Entry::Vacant(none) => none.insert(self.consent(space, job.message).await),
+            };
+            match answer {
                 Err(outcome @ (Outcome::PolicyStaleSyncRequired | Outcome::PolicyInputStale)) => {
                     job.reason = Some(outcome.clone());
                     job.at = now.saturating_add(DEFERRAL);

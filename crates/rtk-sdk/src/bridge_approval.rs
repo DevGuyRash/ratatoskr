@@ -156,6 +156,8 @@ pub const ATTACHMENT: &str = "rtk-bridges.attachment";
 /// the broker and the bridge; the members read what the bridge seals, and none of them reads that
 /// journal.
 pub(crate) const DETACHED: &str = "rtk-bridges.detached";
+/// An announcement said again for members who joined after it, with when it was first sequenced.
+pub(crate) const REPEATED: &str = "rtk-bridges.attachment-repeated";
 /// Sequenced member-visible declaration. Local platform credential handles are deliberately
 /// absent; they belong only to the endpoint/custodian configuration, never the space feed.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -663,6 +665,42 @@ impl Endpoint {
             .await
     }
 
+    /// Say the announcement of `registration` again, for members who joined after it and cannot
+    /// read it. The approvals in it are the same signed ones, judged as of when it was first said,
+    /// which is this member's word.
+    pub async fn repeat_bridge_announcement(
+        &self,
+        space: SpaceId,
+        registration: RegistrationId,
+    ) -> Result<crate::OutboxId> {
+        let (thread, said) = self
+            .run(move |ctx| {
+                let said = ctx
+                    .tx
+                    .scan::<Announced>(ANNOUNCED, space.as_bytes())?
+                    .into_iter()
+                    .map(|(_, held)| held)
+                    .find(|held| {
+                        held.attachment.registration == registration && held.ended.is_none()
+                    })
+                    .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+                Ok((
+                    space::load(ctx.tx, space)?.main_thread,
+                    rtk_codec::to_vec(&(said.announcement, said.at))?,
+                ))
+            })
+            .await?;
+        self.send(crate::Compose::new(
+            space,
+            thread,
+            rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                name: REPEATED.into(),
+                body: said,
+            }),
+        ))
+        .await
+    }
+
     /// Tell the space that the attachment `registration` has ended. What its bridge seals from then
     /// on is read as that member's own. The message waits in the durable outbox where the broker
     /// cannot be reached.
@@ -762,11 +800,8 @@ pub(crate) fn record_announcement(
     record: &SpaceRecord,
     sender: PrincipalId,
     at: Timestamp,
-    body: &[u8],
+    attachment: BridgeAnnouncement,
 ) -> Result<()> {
-    let Ok(attachment) = rtk_codec::from_slice::<BridgeAnnouncement>(body) else {
-        return Ok(());
-    };
     if attachment.declaration.registrant != sender
         || attachment.declaration.space != record.space
         || attachment.bridge == sender
@@ -774,7 +809,7 @@ pub(crate) fn record_announcement(
     {
         return Ok(());
     }
-    let Some(approved) = attachment.approved else {
+    let Some(approved) = &attachment.approved else {
         return Ok(());
     };
     let Ok(typed) = attachment_of(
@@ -809,7 +844,7 @@ pub(crate) fn record_announcement(
         &key,
         &Announced {
             attachment: typed,
-            approval: approved.approval,
+            announcement: attachment,
             at,
             ended: None,
             judged,
@@ -845,7 +880,7 @@ const ANNOUNCED: &str = "bridge-announced";
 #[derive(Serialize, Deserialize)]
 struct Announced {
     attachment: BridgeAttachment,
-    approval: StandingApproval,
+    announcement: BridgeAnnouncement,
     /// When the announcement was sequenced.
     at: Timestamp,
     /// When the space was told that the attachment ended.
@@ -878,12 +913,13 @@ pub(crate) fn is_bridge(
     for (_, held) in ctx.tx.scan::<Announced>(ANNOUNCED, &prefix)? {
         if held.attachment.platform == platform
             && held.covers(at)
+            && let Some(approved) = &held.announcement.approved
             && (held.judged
                 || crate::receive::verdict(verify_standing(
                     ctx,
                     space,
                     &held.attachment,
-                    &held.approval,
+                    &approved.approval,
                     held.at,
                 ))?
                 .is_ok())
