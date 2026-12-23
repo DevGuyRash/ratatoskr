@@ -76,6 +76,10 @@ pub(crate) struct Inner {
     /// Whether the class the conformance facts earn is withheld for now
     /// ([`Custodian::establish_conformance`]).
     conformance_withheld: std::sync::atomic::AtomicBool,
+    /// It is installed apart from its endpoint ([`Custodian::stand_apart`]).
+    apart: std::sync::atomic::AtomicBool,
+    #[cfg(feature = "test-support")]
+    recipients_vouched: std::sync::atomic::AtomicBool,
     pub cells: CellBackend,
     pub adapters: Registry,
     pub gate_minted_lifetime: DurationMs,
@@ -207,6 +211,9 @@ impl Custodian {
                     compute,
                     conformance,
                     conformance_withheld: Default::default(),
+                    apart: Default::default(),
+                    #[cfg(feature = "test-support")]
+                    recipients_vouched: Default::default(),
                     cells,
                     adapters: Registry::with_reviews(reviewed_adapters),
                     gate_minted_lifetime,
@@ -256,6 +263,9 @@ impl Custodian {
             compute,
             conformance,
             conformance_withheld: Default::default(),
+            apart: Default::default(),
+            #[cfg(feature = "test-support")]
+            recipients_vouched: Default::default(),
             cells,
             adapters: Registry::with_reviews(reviewed_adapters),
             gate_minted_lifetime,
@@ -434,19 +444,50 @@ impl Custodian {
         self.inner.conformance.facts.evaluate(self.now())
     }
 
-    /// Whether this custodian seals a value to another custodian: at its creation for others, or
-    /// by a relay. One that claims SC-2 does not. The other's key, class and consent reach it on
-    /// the word of the endpoint beside it, whose breach must not open a value (§7.11 zero-trust
-    /// table), and it holds no key-transparency trust of its own to check them with. The claim
-    /// decides, not the class in force: that one is withheld and granted from outside.
-    pub(crate) fn seals_to_others(&self) -> Result<()> {
-        if self.inner.conformance.facts.claimed == rtk_types::CustodianClass::Sc2 {
+    /// Whether a value may leave this custodian for a key its endpoint names: another custodian's,
+    /// at the secret's creation or by a relay, or a confirming device's, by a reveal. One that
+    /// stands apart from its endpoint gives none out. The key, and all that is said of whose it
+    /// is, reach it on that endpoint's word, whose breach must not open a value (§7.11 zero-trust
+    /// table), and it holds no key-transparency trust of its own to check them with. One that
+    /// runs as its endpoint's own user (SC-3) keeps nothing from it anyway.
+    ///
+    /// Being apart decides, not the class in force, which others withhold and grant.
+    pub(crate) fn releases_to_named_keys(&self) -> Result<()> {
+        #[cfg(feature = "test-support")]
+        if self
+            .inner
+            .recipients_vouched
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        if self.inner.conformance.facts.claimed != rtk_types::CustodianClass::Sc3
+            || self.inner.apart.load(std::sync::atomic::Ordering::Acquire)
+        {
             return Err(Error::new(
                 Outcome::CapabilityAbsent,
-                "an SC-2 custodian cannot verify another custodian's key",
+                "a custodian apart from its endpoint cannot verify whose key it was named",
             ));
         }
         Ok(())
+    }
+
+    /// This custodian is installed to stand apart from its endpoint, whatever class it can state:
+    /// an installation whose record does not cover its build states SC-3 and still guards what it
+    /// took in before. There is no way back.
+    pub fn stand_apart(&self) {
+        self.inner
+            .apart
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Take the keys this custodian's endpoint names for theirs, as a test's fixtures stand for
+    /// recipients somebody verified.
+    #[cfg(feature = "test-support")]
+    pub fn vouch_for_recipients(&self) {
+        self.inner
+            .recipients_vouched
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Whether this custodian must establish its construction and has not

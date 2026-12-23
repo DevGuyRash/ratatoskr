@@ -71,10 +71,13 @@ pub(crate) struct Record {
     /// This device's statement of the secret's policy issuer, for its recipients.
     #[serde(default)]
     pub authority: Option<Signed<rtk_proto::SecretAuthority>>,
-    /// The `secret` message it was sent in: burning that ends the secret everywhere (§7.11).
+    /// The `secret` message it went out in: burning that ends the secret everywhere (§7.11).
     #[serde(default)]
-    pub message: Option<rtk_types::MessageRef>,
-    /// That message burned, and the handle was revoked for it.
+    pub outbox: Option<rtk_sdk::OutboxId>,
+    /// Its creator revoked it. The space's journal may not carry that yet.
+    #[serde(default)]
+    pub revoking: bool,
+    /// It was revoked, or that message burned, and the space's journal carries the end.
     #[serde(default)]
     pub ended: bool,
 }
@@ -96,7 +99,8 @@ pub(crate) struct Received {
     /// pinned already.
     pub accepted: bool,
     pub policy: UsePolicy,
-    pub payload: SecretPayload,
+    /// Its envelope, until it is over: whatever custodian this device has then gets none.
+    pub payload: Option<SecretPayload>,
     /// What this endpoint verified about it, as its custodian was told.
     pub facts: AcceptFacts,
     /// The creator controllers' pass-through grants to this principal, with their evidence.
@@ -438,14 +442,18 @@ impl Usable {
         sequencer: rtk_crypto::VerifyingKey,
     ) -> Result<Self> {
         if let Some(received) = load_received(state, handle)?.filter(|held| held.accepted) {
+            let payload = received
+                .payload
+                .filter(|_| !received.ended)
+                .ok_or_else(over)?;
             let mut sources = vec![(received.policy.creator, Some(received.device))];
-            for relayer in relayers(&received.payload)? {
+            for relayer in relayers(&payload)? {
                 sources.push((relayer, None));
             }
             return Ok(Self {
                 space: received.space,
                 policy: received.policy,
-                payload: Some(received.payload),
+                payload: Some(payload),
                 grants: received.grants,
                 facts: received.facts,
                 proposal: None,
@@ -454,6 +462,9 @@ impl Usable {
             });
         }
         let record = load(state, handle)?;
+        if record.ended {
+            return Err(over());
+        }
         if !record.policy.recipients.iter().any(|r| r.principal == me) {
             return Err(Error::refused(
                 Outcome::PolicyDenied,
@@ -516,6 +527,13 @@ impl Usable {
             .iter()
             .find(|grant| grant.grant.statement.use_name == name)
     }
+}
+/// A secret its creator took back, whatever a restored custodian still holds of it.
+fn over() -> Error {
+    Error::refused(
+        Outcome::SecretUseDenied { reason: None },
+        "the secret is revoked or burned",
+    )
 }
 /// The principals whose custodians relayed `payload`'s secret here.
 pub(crate) fn relayers(payload: &SecretPayload) -> Result<Vec<rtk_types::PrincipalId>> {

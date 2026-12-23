@@ -176,7 +176,11 @@ async fn a_recipient_refuses_by_its_own_rule_and_takes_one_share() {
         .endpoint
         .secret_handed_over(
             message,
-            Some((SecretHandleId::from_bytes([1; 16]), Generation(2))),
+            Some((
+                SecretHandleId::from_bytes([1; 16]),
+                Generation(2),
+                creator.principal,
+            )),
         )
         .await
         .unwrap();
@@ -252,6 +256,66 @@ async fn a_recipient_says_yes_to_one_relay_of_a_secret_at_a_time() {
         "the first yes lapsed unused"
     );
     for client in [creators, agents, others] {
+        client.close().await;
+    }
+}
+
+/// A handle is its creator's: every member reads whose it is in the first offer, so nobody else
+/// offers their own secret under it, nor holds up the creator with an offer of a relay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nobody_takes_or_blocks_another_creators_handle() {
+    let pki = system_pki();
+    let broker = pki.sqlite_broker();
+    let creator = Member::enroll(&pki, 7251, PrincipalKind::Human).await;
+    let agent = Member::enroll(&pki, 7252, PrincipalKind::Agent).await;
+    let first = Member::enroll(&pki, 7253, PrincipalKind::Agent).await;
+    let rival = Member::enroll(&pki, 7254, PrincipalKind::Human).await;
+    let members = [&creator, &agent, &first, &rival];
+    for (index, a) in members.iter().enumerate() {
+        for b in &members[index + 1..] {
+            introduce(a, b).await;
+        }
+    }
+    let creators = BrokerClient::start(creator.endpoint.clone(), broker.connector());
+    let agents = BrokerClient::start(agent.endpoint.clone(), broker.connector());
+    let firsts = BrokerClient::start(first.endpoint.clone(), broker.connector());
+    let rivals = BrokerClient::start(rival.endpoint.clone(), broker.connector());
+    for client in [&creators, &agents, &firsts, &rivals] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let space = space_with(&pki, &creator, &creators, &[&agent, &first, &rival]).await;
+    let refusal = async |asker: &BrokerClient, to: &Member, offer| {
+        ask(asker, space, to, offer, WAIT).await.unwrap().refusal
+    };
+    // The creator offers its secret to somebody else; the agent reads that offer too.
+    let offered = secret(&creator, 8, 1, MraClass::Mra1);
+    assert_eq!(refusal(&creators, &first, offered.clone()).await, None);
+    let stolen = OfferedSecret {
+        generation: Generation(9),
+        ..secret(&rival, 8, 1, MraClass::Mra1)
+    };
+    assert_eq!(
+        refusal(&rivals, &agent, stolen).await,
+        Some(Outcome::PolicyDenied),
+        "the rival's own secret under the creator's handle"
+    );
+    assert_eq!(
+        refusal(&rivals, &agent, offered.clone()).await,
+        Some(Outcome::PolicyDenied),
+        "the creator's secret, offered by somebody else as if it were its creator"
+    );
+    let relayed = OfferedSecret {
+        generation: Generation(9),
+        relay: Some(rtk_types::RequestId::from_bytes([9; 16])),
+        ..offered.clone()
+    };
+    assert_eq!(refusal(&rivals, &agent, relayed).await, None);
+    assert_eq!(
+        refusal(&creators, &agent, offered).await,
+        None,
+        "a relay nobody can vouch for does not hold up the creator"
+    );
+    for client in [creators, agents, firsts, rivals] {
         client.close().await;
     }
 }

@@ -588,14 +588,20 @@ impl CustodianPeer {
             ),
         }
     }
-    /// Whether this custodian seals a value to somebody else's custodian. An installed one does
-    /// not: it holds nothing it could check the other's key with itself, and this daemon's word
-    /// for it is what its separation exists not to rest on (`Custodian::seals_to_others`).
-    pub(crate) fn seals_to_others(&self) -> Result<()> {
-        #[cfg(target_os = "linux")]
-        if matches!(self, Self::Service(_)) {
+    /// Refuse what this custodian will: to let a value out to a key this daemon names, by sealing
+    /// to somebody else's custodian or by a reveal, where it stands apart from this daemon
+    /// (`Custodian::releases_to_named_keys`). It decides; this says so before anybody is asked.
+    pub(crate) fn releases_to_named_keys(&self) -> Result<()> {
+        let apart = match self {
+            Self::Local(_) => false,
+            #[cfg(target_os = "linux")]
+            Self::Service(_) => true,
+            #[cfg(feature = "remote-custodian")]
+            Self::Remote(remote) => !remote.apart,
+        };
+        if apart {
             return Err(Error::absent(
-                "an installed custodian cannot check another custodian's key itself, so it seals to no other",
+                "a custodian apart from this daemon cannot verify whose key it is named, so it seals to no other and reveals nothing",
             ));
         }
         Ok(())

@@ -302,6 +302,7 @@ pub use reputation::{
 };
 pub use rtk_identity::{BindingEvidence, BindingRevocationProof};
 pub use secret_consent::{OfferedSecret, SecretConsent, SecretRecipient};
+pub use secret_gate::SecretStanding;
 pub use space::{
     AirlockItem, DirectSpace, Invitation, JoinDecision, JoinOffer, MembershipChanges,
     PendingAdmission, PolicyStatement, SpaceInfo, SpaceKind, SpacePolicy, SpacePosition,

@@ -61,7 +61,7 @@ on_both! {
     sender_resume_checks_the_position_and_journal_hash => sender_resume;
     two_brokers_with_blocked_writes_reset_within_the_write_deadline => blocked_writes;
     external_binding_revocations_are_scoped_and_replayed => external_binding;
-    secret_revocations_require_explicit_entitlement => secret_entitlement;
+    secret_revocations_are_journaled_for_members_of_the_space_alone => secret_entitlement;
     secret_revocations_propagate_retry_and_restore_their_issuer => secret_propagation;
 }
 
@@ -144,25 +144,38 @@ impl rtk_broker::SecretRevocations for SecretAuthority {
     }
 }
 
+/// §7.11: a member has a secret's revocation journaled in its space, by the broker as every
+/// deployment runs it; nobody outside the space has one journaled there.
 async fn secret_entitlement(env: Env) {
     let broker = env.start(Start::default()).await;
-    let owner = env.org.identity();
+    let (owner, stranger) = (env.org.identity(), env.org.identity());
     let mut client = Client::connect(broker.addr, &env.ca, &owner).await;
+    let mut outside = Client::connect(broker.addr, &env.ca, &stranger).await;
     let target = RevocationTarget::Secret {
         space: create_space(&mut client).await,
         handle: rtk_types::SecretHandleId::from_bytes(random16()),
     };
-    let reply = client
-        .call(&RevokeSubmit {
-            id: RevocationId::from_bytes(random16()),
-            target: target.clone(),
-            compromised_since: None,
-            requested_at: now(),
-        })
-        .await;
+    let request = || RevokeSubmit {
+        id: RevocationId::from_bytes(random16()),
+        target: target.clone(),
+        compromised_since: None,
+        requested_at: now(),
+    };
+    let reply = outside.call(&request()).await;
     assert_eq!(refused(&reply), Outcome::PolicyDenied);
-    assert!(!broker.running.authority().revoked(target).await.unwrap());
+    assert!(
+        !broker
+            .running
+            .authority()
+            .revoked(target.clone())
+            .await
+            .unwrap()
+    );
+    let reply = client.call(&request()).await;
+    open_or_refusal::<rtk_broker::wire::AuthorityAck>(&reply).unwrap();
+    assert!(broker.running.authority().revoked(target).await.unwrap());
     client.close().await;
+    outside.close().await;
     broker.stop().await;
 }
 

@@ -750,7 +750,7 @@ impl Custodian {
         }
         let own = self.inner.keys.custodian_key();
         if request.recipients.iter().any(|r| r.custodian_key != own) {
-            self.seals_to_others()?;
+            self.releases_to_named_keys()?;
         }
         let version = version_id(policy.handle, policy.generation);
         let pending = |staged| PendingImport {

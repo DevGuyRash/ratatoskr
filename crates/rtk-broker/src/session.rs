@@ -2494,6 +2494,15 @@ where
                 {
                     return Err(BrokerError::refused(Outcome::PolicyInputStale));
                 }
+                if !shared.limiter.allow_identity(
+                    "secret-revocation",
+                    &caller,
+                    shared.rates.secret_revocations,
+                    &shared.rates,
+                    shared.now(),
+                ) {
+                    return Err(BrokerError::refused(Outcome::Overloaded));
+                }
                 let target = handle(shared, *space);
                 let event = rtk_proto::AuthorityEvent::Revocation {
                     id: revoke.id,

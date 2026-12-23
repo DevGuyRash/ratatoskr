@@ -119,6 +119,8 @@ async fn separate_custodian(directory: &std::path::Path) -> (Custodian, RemoteCu
     })
     .await
     .unwrap();
+    // As if somebody had verified whose keys its daemon names.
+    custodian.vouch_for_recipients();
     let ca = TestCa::new();
     let (server, client) = (ca.issue_localhost(), ca.issue_client("rtkd.test"));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -899,6 +901,18 @@ async fn a_person_gives_agents_a_credential_that_one_of_them_relays() {
         let held = custodian.explain(handle).await.unwrap();
         assert!(!held.burned && !held.revoked, "the copy's burn ended it");
     }
+    // The broker takes a revocation from any member of the space; the holders do not count one
+    // that is not the creator's.
+    c.client.revoke_secret(space, handle).await.unwrap();
+    eventually("the rival's revocation in everyone's feed", || async {
+        b.client.refresh_authority().await.is_ok() && d.client.refresh_authority().await.is_ok()
+    })
+    .await;
+    assert_eq!(
+        b.relay(handle, who(&d), 7, 7).await,
+        Err(Outcome::SecretBudgetExhausted),
+        "it stands, and lacks only the uses"
+    );
     burn(&person, first).await;
     for (name, custodian) in [
         ("b", &b_custodian),

@@ -310,8 +310,9 @@ where
     Ok(())
 }
 
-/// A secret revocation runs in the space actor. The domain service verifies entitlement;
-/// pinned org trust by itself never authorizes revoking an arbitrary secret.
+/// A secret revocation runs in the space actor. Whoever is in the space may have one journaled
+/// there with their name on it; whether it ends anything is for each holder to judge, who alone
+/// can read whose secret it is ([`crate::endpoint_feeds::RevokedSecret`]).
 pub(crate) async fn commit_secret<P, J>(
     shared: &Arc<Shared<P, J>>,
     lease: SequencerLease,
@@ -331,18 +332,27 @@ where
     else {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     };
-    let service = shared
-        .secret_revocations
-        .as_ref()
-        .ok_or_else(|| BrokerError::refused(Outcome::PolicyDenied))?;
     let issuer =
         crate::session::verify_credential(shared, credential, credential.statement.issued_at)
             .await?;
-    tokio::select! {
-        result = tokio::time::timeout(std::time::Duration::from_millis(shared.limits.idle_timeout_ms), service.authorize(issuer.principal_id, *space, *handle)) => {
-            result.map_err(|_| BrokerError::refused(Outcome::PolicyInputStale))??;
+    if let Some(service) = &shared.secret_revocations {
+        tokio::select! {
+            result = tokio::time::timeout(std::time::Duration::from_millis(shared.limits.idle_timeout_ms), service.authorize(issuer.principal_id, *space, *handle)) => {
+                result.map_err(|_| BrokerError::refused(Outcome::PolicyInputStale))??;
+            }
+            () = shared.cancel.cancelled() => return Err(BrokerError::refused(Outcome::TargetUnavailable)),
         }
-        () = shared.cancel.cancelled() => return Err(BrokerError::refused(Outcome::TargetUnavailable)),
+    } else {
+        let roster = shared
+            .journals
+            .primary
+            .read_register(*space, crate::space::roster_key())
+            .await?
+            .ok_or_else(BrokerError::not_found)?;
+        let roster: crate::wire::Roster = decode(&roster)?;
+        if roster.devices_of(issuer.principal_id).next().is_none() {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
     }
     if shared.leases.held(Scope::Space(*space)) != Some(lease) {
         return Err(BrokerError::refused(Outcome::Fenced));

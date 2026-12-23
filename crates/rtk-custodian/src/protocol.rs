@@ -414,8 +414,8 @@ pub struct UseAnswer {
 }
 
 /// `secret.relay`. The recipient's custodian key, class, role and consent are what the gate read
-/// from KT and the recipient; the custodian cannot check them, and one that claims SC-2 relays
-/// nothing (`capability-absent`).
+/// from KT and the recipient; the custodian cannot check them, and one that stands apart from its
+/// gate relays nothing (`capability-absent`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayCall {
     /// The relay request (`narrowing` is the RCE [`RelayNarrowing`]).
@@ -446,7 +446,8 @@ pub struct RelayCall {
 /// A reveal (§7.11 `reveal`, §20.1): the creator's policy must permit it, and the recipient's
 /// separate device must have confirmed exactly this reveal to its ephemeral key. The custodian
 /// verifies that confirmation itself; the gate supplies the device key from KT and, for a
-/// `controller` reveal, the creator controller's grant with its evidence.
+/// `controller` reveal, the creator controller's grant with its evidence. A custodian that stands
+/// apart from its gate takes no key on that word and reveals nothing (`capability-absent`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevealCall {
     /// The secret.

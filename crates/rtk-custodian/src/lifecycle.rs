@@ -134,6 +134,13 @@ impl Custodian {
                 )?;
                 return Ok(());
             };
+            // Asked again, as its daemon may, it is over already and there is nothing to record.
+            if match event {
+                LedgerEvent::Burn => record.envelope.is_none(),
+                _ => record.revoked,
+            } {
+                return Ok(());
+            }
             match event {
                 LedgerEvent::Burn => {
                     record.state.burn();

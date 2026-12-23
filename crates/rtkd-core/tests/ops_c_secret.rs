@@ -618,32 +618,28 @@ async fn secret_list_filters_by_recipient_principal_and_space() {
     daemon.stop().await;
 }
 
-/// Revocation reaches the creator's custodian before the authority journal: a pending import
-/// is discarded there, and the refusal of a broker with no secret-revocation authority service
-/// is reported as that refusal, never as a committed revocation.
+/// SEC-7.11-REVOKE-BURN: a creator's revocation is over for its own custodian and committed to
+/// the space's authority journal by the broker the daemon itself runs, also for an import that
+/// still waits for its activation; asked for again, it is the same one.
 #[tokio::test]
-async fn secret_revoke_stops_the_creators_custodian_before_the_journal() {
+async fn secret_revoke_is_committed_by_the_daemons_own_broker() {
     let state = tempfile::tempdir().unwrap();
     let daemon = Daemon::start(state.path()).await;
     let up = up(&daemon).await;
     let handle = upload(&daemon, import_metadata(&up)).await;
-    let response = daemon
-        .client
-        .call::<ops::SecretRevoke>(&SecretRequest { handle }, DEADLINE)
-        .await
-        .unwrap();
-    assert!(
-        matches!(
-            &response.reply,
-            Reply::Reported {
-                outcome: Outcome::PolicyDenied,
-                reason: Some(reason),
-                ..
-            } if reason == "broker secret-revocation authority service"
-        ),
-        "revoke response: {:?}",
-        response.reply
-    );
+    let revoke = async || {
+        completed(
+            daemon
+                .client
+                .call::<ops::SecretRevoke>(&SecretRequest { handle }, DEADLINE)
+                .await
+                .unwrap(),
+        )
+        .seq
+    };
+    let first = revoke().await;
+    assert!(first.0 > 0);
+    assert_eq!(revoke().await, first);
     let unknown = daemon
         .client
         .call::<ops::SecretRevoke>(

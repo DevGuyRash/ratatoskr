@@ -6,6 +6,32 @@
 //! keys of the custodians the policies name, and who confirmed the activation. The custodian
 //! verifies every signature those keys made and opens the envelope; no value reaches this
 //! process. The recipient's own token issuer is made here and pinned with the acceptance.
+//!
+//! # What the creator takes back ends everywhere (§7.11 "Revoke and burn", §3.9)
+//!
+//! One question decides it for every use: [`rtk_sdk::SecretStanding`], asked with the creator the
+//! signed policy names and the space the secret was created in. A revocation is journaled in that
+//! space by its broker, for any member, with the name of whoever asked; only the creator's counts.
+//! A feed older than the revocation bound (5 minutes) stops every use as well.
+//!
+//! | Where it can be | revoke | burn of the creator's message | expiry | creator leaves the space | creator loses `secret:create` | recipient leaves or is removed |
+//! |---|---|---|---|---|---|---|
+//! | creator's own custodian | `ops::secret::revoke`, before the journal; [`end_created`] goes on asking the journal | [`end_created`] | custodian, at every use | its device is out of the space: standing | can still revoke and burn | not applicable |
+//! | direct recipient | standing; [`end_received`] tells the custodian | [`end_received`] deletes the envelope | custodian, at every use | standing | as before | standing; [`end_received`] |
+//! | relayed share | as a direct recipient | [`end_created`] revokes the handle: then as revoke | custodian, at every use | standing | as before | standing; [`end_received`] |
+//! | another device of the creator | as a direct recipient; only the creating device can revoke or burn-revoke, since only it has the record | as a direct recipient | custodian | standing | as before | standing |
+//! | older generation after a rotation, direct recipient | replaced in custody by the newer one (`Custodian::accept`); not at a recipient the new generation leaves out, where [`superseded`] ends it in the daemon | the newest message counts; burning an earlier one ends nothing more | custodian | standing | as before | standing |
+//! | older generation, relayed share | the handle is revoked for all generations | [`superseded`] ended it when the newer message arrived; the custodian is **not** told, since it would then refuse a relay of the newer one | custodian | standing | as before | standing |
+//! | message still in the creator's outbox | the revocation is journaled first; [`accept`] refuses the secret on arrival | it cannot be burned before it is sequenced; `Record::outbox` finds it afterwards | [`accept`] | standing | as before | never arrives |
+//! | offer with a yes, nothing sealed yet | the sealer checks standing before a relay; a put has no handle to revoke before its record | not applicable | the policy is refused when sealed | nothing is sealed by who is not in the space | the put is refused | sealing needs a member |
+//! | custodian restored from an older backup | the daemon keeps `ended` and drops the envelope (`Usable::load`); [`remind`] tells the custodian again | the same | custodian | standing | as before | standing |
+//! | space contradicted, or this device waits to be readmitted | standing is unknown: uses wait, and [`receive`] waits | the same, once the feed is read again | custodian | the same | as before | standing |
+//! | device away or cut off from the broker | the feed goes stale: no use after 5 minutes | the same | custodian | the same | as before | the same |
+//!
+//! Not covered: a daemon that ignores all this can go on using what its custodian holds until the
+//! custodian is told or the policy expires, since a custodian reads no feed itself; the value a
+//! pass-through use already gave a tool; and a revocation asked for at another broker than the
+//! one that sequences the space.
 use crate::custody::CustodianPeer;
 use crate::endpoint::EndpointRuntime;
 use crate::ops::{DispatchContext, domain};
@@ -13,7 +39,10 @@ use crate::secret_state::{self, Received};
 use crate::{Error, Result};
 use rtk_custodian::PolicyBundle;
 use rtk_custodian::protocol::{AcceptFacts, DeviceActivation, GateAnswer, GateCall, GrantFacts};
-use rtk_types::{CustodianClass, Generation, HasOutcome, MessageRef, Outcome, SecretHandleId};
+use rtk_sdk::SecretStanding;
+use rtk_types::{
+    CustodianClass, Generation, HasOutcome, MessageRef, Outcome, PrincipalId, SecretHandleId,
+};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -45,6 +74,9 @@ impl DispatchContext {
                 refreshed = Some(tokio::time::Instant::now());
                 if let Err(error) = refresh(&self, &endpoint).await {
                     tracing::info!(target: "rtk_service", %error, "the revocation feed waits");
+                }
+                if let Err(error) = remind(&self, &endpoint, &custodian).await {
+                    tracing::warn!(target: "rtk_service", %error, "ended secrets wait");
                 }
             }
             if let Err(error) = end(&self, &endpoint, &custodian).await {
@@ -101,6 +133,8 @@ fn waits(outcome: &Outcome) -> bool {
             | Outcome::TimedOut
             | Outcome::Overloaded
             | Outcome::Failed
+            | Outcome::JournalUnavailable
+            | Outcome::Fenced
             | Outcome::OutcomeUnknown { .. }
     )
 }
@@ -122,10 +156,16 @@ async fn receive(
         return Ok(());
     }
     for message in waiting {
+        if superseded(context, sdk, message).await? {
+            sdk.secret_handed_over(message, None)
+                .await
+                .map_err(domain)?;
+            continue;
+        }
         let held = match accept(context, endpoint, custodian, message).await {
-            Ok((handle, generation)) => {
-                tracing::info!(target: "rtk_service", %handle, "a received secret is in custody");
-                Some((handle, generation))
+            Ok(held) => {
+                tracing::info!(target: "rtk_service", handle = %held.0, "a received secret is in custody");
+                Some(held)
             }
             // Evidence or a peer that is not there now may be there at the next round.
             Err(error) if waits(&error.outcome()) => {
@@ -147,13 +187,50 @@ async fn receive(
     Ok(())
 }
 
+/// Whether `message` is its creator's newer generation of a secret held here, sealed to others
+/// only. The value it replaces is out of use from then on (§7.11 "rotate"): a relayed share of it
+/// hangs on no message of the creator's, so this is what ends that.
+async fn superseded(
+    context: &DispatchContext,
+    sdk: &rtk_sdk::Endpoint,
+    message: MessageRef,
+) -> Result<bool> {
+    let Ok(visible) = sdk.visible_message(message).await else {
+        return Ok(false);
+    };
+    let rtk_proto::Payload::Secret(payload) = &visible.payload else {
+        return Ok(false);
+    };
+    if payload
+        .envelopes
+        .iter()
+        .any(|envelope| envelope.device == sdk.device())
+    {
+        return Ok(false);
+    }
+    let policy = PolicyBundle::decode(&payload.policy)
+        .map_err(domain)?
+        .policy;
+    let _write = secret_state::lock(policy.handle).await;
+    if let Some(mut held) = secret_state::load_received(&context.state_dir, policy.handle)?
+        && held.policy.creator == visible.author
+        && policy.creator == visible.author
+        && policy.generation > held.policy.generation
+    {
+        held.ended = true;
+        held.payload = None;
+        secret_state::save_received(&context.state_dir, &held)?;
+    }
+    Ok(true)
+}
+
 /// Verify one received secret as far as an endpoint can and hand it to the custodian.
 async fn accept(
     context: &DispatchContext,
     endpoint: &EndpointRuntime,
     custodian: &CustodianPeer,
     message: MessageRef,
-) -> Result<(SecretHandleId, Generation)> {
+) -> Result<(SecretHandleId, Generation, PrincipalId)> {
     let sdk = endpoint.endpoint();
     let refused = |error: rtk_sdk::SdkError, what| Error::refused(error.outcome(), what);
     endpoint
@@ -199,27 +276,18 @@ async fn accept(
     sdk.check_secret_authority(authority, source)
         .await
         .map_err(|error| refused(error, "the secret's creator"))?;
-    if sdk.secret_is_revoked(policy.handle).await.map_err(domain)? {
-        return Err(Error::refused(
-            Outcome::SecretUseDenied { reason: None },
-            "the secret is revoked",
-        ));
-    }
-    // This secret's revocation is published in the space it was created in. Somebody who is not
-    // there would use it on after it was revoked (§7.11 "Revoke", §3.9).
-    if !sdk.follows_space(stated.space).await.map_err(domain)? {
-        return Err(Error::refused(
-            Outcome::NotAdmitted,
-            "this device is not in the space the secret was created in",
-        ));
-    }
+    // Its revocation is published in the space it was created in. Somebody who is not there would
+    // use it on after it was revoked.
+    sdk.require_secret_standing(stated.space, policy.handle, policy.creator)
+        .await
+        .map_err(|error| refused(error, "the secret's standing"))?;
     let uses = policy
         .uses
         .iter()
         .map(|clause| (clause.name.clone(), clause.class))
         .collect();
     let sender = sdk
-        .secret_accepted_from(message, stated.space, policy.creator, uses)
+        .secret_accepted_from(message, stated.space, policy.handle, policy.creator, uses)
         .await
         .map_err(|error| refused(error, "consent to the secret"))?;
     let relayers = secret_state::relayers(&payload)?;
@@ -250,7 +318,7 @@ async fn accept(
         relay_signers.push((named_key, signer));
     }
     let (activation, grants) = confirmed(endpoint, &bundle, source).await?;
-    let (handle, generation) = (policy.handle, policy.generation);
+    let (handle, generation, creator) = (policy.handle, policy.generation, policy.creator);
     let _write = secret_state::lock(handle).await;
     // What this device created it holds as its creator, whoever posts a copy.
     match secret_state::load(&context.state_dir, handle) {
@@ -267,12 +335,13 @@ async fn accept(
     let held = secret_state::load_received(&context.state_dir, handle)?;
     // Another copy of a share that is in custody changes nothing, unless it is the message whose
     // burn counts and the first one was not.
+    // What is over stays over, whoever posts it again.
     if let Some(held) = &held
         && held.accepted
-        && held.policy == policy
-        && (held.original || !original)
+        && (held.policy == policy && (held.original || !original)
+            || held.ended && policy.generation <= held.policy.generation)
     {
-        return Ok((handle, generation));
+        return Ok((handle, held.policy.generation, held.policy.creator));
     }
     // A rotation keeps the issuer this recipient already uses for the handle, and an acceptance
     // that was cut off the one the custodian may have pinned.
@@ -300,20 +369,21 @@ async fn accept(
         accepted: false,
         device: stated.device,
         policy,
-        payload: payload.clone(),
+        payload: Some(payload.clone()),
         facts: facts.clone(),
         grants,
         issuer,
         ended: false,
     };
-    let first = !held.is_some_and(|held| held.accepted);
-    if first {
+    let new = held.is_none();
+    if !held.is_some_and(|held| held.accepted) {
         secret_state::save_received(&context.state_dir, &received)?;
     }
     match custodian.gate(GateCall::Accept { payload, facts }).await? {
         GateAnswer::Accepted(_) => {}
         GateAnswer::Refused(outcome) => {
-            if first && !waits(&outcome) {
+            // An issuer kept from before may be the one the custodian has pinned.
+            if new && !waits(&outcome) {
                 secret_state::remove_received(&context.state_dir, handle)?;
             }
             return Err(Error::refused(outcome, "this device's custodian"));
@@ -324,7 +394,7 @@ async fn accept(
         .map_err(|_| Error::refused(Outcome::Failed, "received secret"))?;
     received.accepted = true;
     secret_state::save_received(&context.state_dir, &received)?;
-    Ok((handle, generation))
+    Ok((handle, generation, creator))
 }
 
 /// The creator's activation and its pass-through grants to this principal, where the message
@@ -421,6 +491,42 @@ async fn end(
     failed
 }
 
+/// Tell a custodian again of what is over, where it holds it as if it were not: one restored from
+/// a backup made before the end does (§7.11 "Backups").
+async fn remind(
+    context: &DispatchContext,
+    endpoint: &EndpointRuntime,
+    custodian: &CustodianPeer,
+) -> Result<()> {
+    let created = secret_state::all_created(&context.state_dir)?;
+    let received = secret_state::all_received(&context.state_dir)?;
+    // A share that a newer generation replaced is over for this daemon alone.
+    let mut over = Vec::new();
+    for record in created.iter().filter(|record| record.ended) {
+        over.push(record.policy.handle);
+    }
+    for held in received.iter().filter(|held| held.ended) {
+        let policy = &held.policy;
+        let standing = endpoint
+            .endpoint()
+            .secret_standing(held.space, policy.handle, policy.creator)
+            .await
+            .map_err(domain)?;
+        if standing == SecretStanding::Ended {
+            over.push(policy.handle);
+        }
+    }
+    for handle in over {
+        match custodian.gate(GateCall::Explain { handle }).await? {
+            GateAnswer::Explained(held) if !held.revoked && !held.burned => {
+                end_in_custody(custodian, GateCall::Revoke { handle }).await?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 async fn end_in_custody(custodian: &CustodianPeer, call: GateCall) -> Result<()> {
     match custodian.gate(call).await? {
         GateAnswer::Done | GateAnswer::Refused(Outcome::NotFound) => Ok(()),
@@ -429,38 +535,60 @@ async fn end_in_custody(custodian: &CustodianPeer, call: GateCall) -> Result<()>
     }
 }
 
-/// The creator burned the message a secret went out in. Its copies hang on other messages: a
-/// relayed share on its relayer's, and this device's own custody on none. So its burn revokes
-/// the handle, which every custodian follows.
+/// Carry what the creator took back to the space's journal: a secret it revoked, or whose message
+/// it burned. Its copies hang on other messages, a relayed share on its relayer's and this
+/// device's own custody on none, so the burn too revokes the handle, which every holder follows.
 async fn end_created(
     context: &DispatchContext,
     endpoint: &EndpointRuntime,
     custodian: &CustodianPeer,
     created: &secret_state::Record,
 ) -> Result<()> {
+    let sdk = endpoint.endpoint();
     let handle = created.policy.handle;
-    let Some(message) = created.message.filter(|_| !created.ended) else {
+    if created.ended {
         return Ok(());
+    }
+    // It has no message to burn until the broker sequenced it.
+    let message = match created.outbox {
+        Some(outbox) => sdk.sent_ref(outbox).await.ok(),
+        None => None,
     };
-    if !endpoint
-        .endpoint()
-        .secret_burned(message)
-        .await
-        .map_err(domain)?
-    {
+    let burned = match message {
+        Some(message) => sdk.secret_burned(message).await.map_err(domain)?,
+        None => false,
+    };
+    if !burned && !created.revoking {
         return Ok(());
     }
     let _write = secret_state::lock(handle).await;
-    end_in_custody(custodian, GateCall::Burn { handle }).await?;
-    endpoint
-        .sequencer()
-        .await?
-        .revoke_secret(created.space, handle)
+    end_in_custody(
+        custodian,
+        if burned {
+            GateCall::Burn { handle }
+        } else {
+            GateCall::Revoke { handle }
+        },
+    )
+    .await?;
+    // Where this device is no longer in the space every holder ends it by itself, and nothing can
+    // be journaled there.
+    let standing = sdk
+        .secret_standing(created.space, handle, created.policy.creator)
         .await
         .map_err(domain)?;
+    if standing != SecretStanding::Ended {
+        endpoint
+            .sequencer()
+            .await?
+            .revoke_secret(created.space, handle)
+            .await
+            .map_err(domain)?;
+    }
     let mut held = secret_state::load(&context.state_dir, handle)?;
-    if held.message == created.message {
+    if held.outbox == created.outbox {
         held.ended = true;
+        held.payload = None;
         secret_state::save(&context.state_dir, &held)?;
     }
     Ok(())
@@ -479,9 +607,11 @@ async fn end_received(
     let handle = received.policy.handle;
     // A copy somebody else posted is theirs to burn, and ends nothing.
     let burned = received.original && sdk.secret_burned(received.message).await.map_err(domain)?;
-    // Outside the space it was created in, no revocation would be seen any more.
-    let revoked = sdk.secret_is_revoked(handle).await.map_err(domain)?
-        || !sdk.follows_space(received.space).await.map_err(domain)?;
+    let revoked = sdk
+        .secret_standing(received.space, handle, received.policy.creator)
+        .await
+        .map_err(domain)?
+        == SecretStanding::Ended;
     if !burned && !revoked {
         return Ok(());
     }
@@ -499,6 +629,7 @@ async fn end_received(
         && held.message == received.message
     {
         held.ended = true;
+        held.payload = None;
         secret_state::save_received(&context.state_dir, &held)?;
     }
     Ok(())
