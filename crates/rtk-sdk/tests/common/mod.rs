@@ -231,10 +231,6 @@ impl Pki {
     pub fn kt(&self, certificate: rtk_proto::DeviceCertificate) -> rtk_sdk::KtProof {
         self.kt_log.lock().unwrap().record(certificate, self.now())
     }
-    /// The log's proof of exactly `entry`, whatever it recorded of the principal before.
-    pub fn kt_entry(&self, entry: rtk_kt::KtEntry) -> rtk_sdk::KtProof {
-        self.kt_log.lock().unwrap().record_entry(entry, self.now())
-    }
     /// What the log says of `principal` now, freshly witnessed. Nothing is written to it.
     pub fn kt_current(&self, principal: PrincipalId) -> rtk_sdk::KtProof {
         self.kt_log.lock().unwrap().current(principal, self.now())
