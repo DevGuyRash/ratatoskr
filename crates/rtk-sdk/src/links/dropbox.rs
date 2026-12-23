@@ -605,7 +605,7 @@ impl BrokerClient {
                 let digest = task.deposit.digest().map_err(mapped)?;
                 let text = format!(
                     "Sealed secret {name:?} deposited by {} is held by the receiver's custodian. \
-                     It is not usable until its creator activates it: proposal {proposal}.",
+                     It is not usable until its creator activates {proposal}",
                     certificate.principal
                 );
                 let payload = Payload::External(rtk_proto::ExternalPayload {
