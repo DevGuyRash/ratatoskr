@@ -112,7 +112,7 @@ impl Endpoint {
                     }
                 }
             }
-            if let Some(proposal) = crate::egress::held_proposal(ctx, space)? {
+            if let Some(proposal) = crate::egress::hold(ctx, space)? {
                 answer.proposals.push(proposal);
             }
             answer.paused |= !answer.proposals.is_empty();

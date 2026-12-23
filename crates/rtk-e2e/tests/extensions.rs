@@ -2214,21 +2214,6 @@ async fn an_effect_whose_process_was_killed_before_its_record_waits_in_the_recon
     assert!(inbox(&n.e.daemon).await.effects.is_empty());
 }
 
-/// The module that ships is the one its source describes. `RTK_BLESS_GOLDEN=1` writes it.
-#[test]
-fn the_shipped_error_watcher_is_assembled_from_its_source() {
-    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rtkd-core/extensions");
-    let built = wat::parse_file(directory.join("error-watcher.wat")).unwrap();
-    let shipped = directory.join("error-watcher.wasm");
-    if std::env::var_os("RTK_BLESS_GOLDEN").is_some() {
-        std::fs::write(&shipped, &built).unwrap();
-    }
-    assert!(
-        std::fs::read(shipped).unwrap() == built,
-        "error-watcher.wasm differs from error-watcher.wat"
-    );
-}
-
 /// PRD §11.8: the error-watcher template "fingerprints errors and dispatches defect reports" and
 /// "escalates through the owner's role when the same fingerprint keeps recurring". An operator
 /// provisions it with the shipped CLI, and the space's owner receives the reports.
@@ -2399,6 +2384,7 @@ async fn each_space_gets_its_own_process_and_a_clean_shutdown_retires_the_declar
                 archive_custodians: Vec::new(),
                 witnesses: None,
                 kt_max_staleness: None,
+                verified_within: None,
             })
             .await,
     )

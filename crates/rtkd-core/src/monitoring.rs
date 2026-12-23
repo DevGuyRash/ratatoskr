@@ -48,15 +48,18 @@ impl MonitoringConfiguration {
     /// The network the monitor may use: the broker, the witnesses and the release log, with
     /// their provisioned certificates and addresses. Refuses a configuration it cannot run on.
     pub(crate) fn network(&self) -> Result<rtk_net::Network> {
-        self.kt.witnesses.validate().map_err(domain)?;
+        self.kt.witnesses.validate_log().map_err(domain)?;
         let mut endpoints = vec![self.broker.clone()];
-        endpoints.extend(
-            self.kt
-                .witnesses
-                .witnesses
-                .iter()
-                .map(|w| w.cosigning_endpoint.clone()),
-        );
+        // A member-operated log has no witness to reach (§7.6).
+        if !self.kt.witnesses.is_member_operated() {
+            endpoints.extend(
+                self.kt
+                    .witnesses
+                    .witnesses
+                    .iter()
+                    .map(|w| w.cosigning_endpoint.clone()),
+            );
+        }
         if let Some((_, endpoint)) = &self.release {
             endpoints.push(endpoint.clone());
         }
@@ -77,6 +80,8 @@ impl MonitoringConfiguration {
 
 pub(crate) struct Monitor {
     stop: watch::Sender<bool>,
+    /// Whether the first cycle has ended.
+    first: watch::Receiver<bool>,
     tasks: JoinSet<()>,
     /// The provisioned network and broker that the monitor reads key transparency through; other
     /// readers of a peer's lookup use the same (§7.6).
@@ -93,6 +98,7 @@ impl Monitor {
             broker: config.broker.trim_end_matches('/').to_owned(),
         };
         let (stop, mut stopped) = watch::channel(false);
+        let (observed, first) = watch::channel(false);
         let mut tasks = JoinSet::new();
         tasks.spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
@@ -105,16 +111,29 @@ impl Monitor {
                 }
                 // Finish each bounded cycle before stopping. Database jobs and HTTP requests
                 // are owned by this future and observed before the task reports termination.
-                let _ = endpoint
+                let cycle = endpoint
                     .refresh_transparency(
                         &network,
                         config.broker.trim_end_matches('/'),
                         config.release.clone(),
                     )
                     .await;
+                if let Err(error) = cycle {
+                    tracing::debug!(outcome = %error.outcome(), "key transparency not refreshed");
+                }
+                observed.send_replace(true);
             }
         });
-        Ok(Self { stop, tasks, kt })
+        Ok(Self {
+            stop,
+            first,
+            tasks,
+            kt,
+        })
+    }
+    /// Wait until the first look at the log is over, whatever it showed.
+    pub(crate) async fn observed(&self) {
+        let _ = self.first.clone().wait_for(|done| *done).await;
     }
     pub(crate) fn kt_source(&self) -> rtk_sdk::KtSource {
         self.kt.clone()

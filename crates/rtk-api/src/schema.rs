@@ -564,6 +564,31 @@ impl WireSchema for rtk_policy::TemplatePolicy {
 
 #[derive(JsonSchema)]
 #[allow(dead_code)]
+#[schemars(rename = "Constraint")]
+enum ConstraintSchema {
+    Space(Via<SpaceId>),
+    Thread(Via<SpaceId>, Via<ThreadId>),
+    Operation(String),
+    Target(Via<PrincipalId>),
+    WakeCeiling(Via<WakeLevel>),
+    RateLimit {
+        maximum: u64,
+        window: Via<DurationMs>,
+    },
+    MinimumEnforcement(Via<EnforcementClass>),
+    MinimumControllerSeparation(Via<ControllerSeparation>),
+    NoExternalEffects,
+    Named(String),
+}
+impl WireSchema for rtk_policy::Constraint {
+    const NAME: &'static str = "Constraint";
+    fn schema(g: &mut SchemaGenerator) -> Schema {
+        ConstraintSchema::json_schema(g)
+    }
+}
+
+#[derive(JsonSchema)]
+#[allow(dead_code)]
 #[schemars(rename = "TemplateFloor")]
 struct TemplateFloorSchema {
     pub rights: BTreeSet<Via<rtk_policy::Right>>,

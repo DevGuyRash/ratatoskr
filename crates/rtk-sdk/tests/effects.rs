@@ -1723,7 +1723,18 @@ async fn a_restored_executor_never_re_executes_an_effect_it_touched_before_the_r
         "feed freshness does not establish execution-evidence recovery"
     );
     p.broker.replay_evidence(&p.bob.endpoint, p.space).await;
-    p.bob.endpoint.complete_resync().await.unwrap();
+    // No new attempt starts before the space is rejoined, whatever evidence is back (§4.6 step
+    // 5). What the journal already settled is recovered meanwhile.
+    assert_eq!(
+        p.bob
+            .endpoint
+            .complete_resync()
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+    assert!(p.bob.endpoint.resync_pending().await.unwrap());
     let broker = p.pki.sqlite_broker();
     let b = BrokerClient::start(p.bob.endpoint.clone(), broker.connector());
     let runner = EffectRunner::new(p.bob.endpoint.clone());

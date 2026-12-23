@@ -160,6 +160,17 @@ fn an_altered_header_or_a_foreign_aad_never_opens() {
         ProtoError::Invalid("header is not bound to the ciphertext")
     );
 
+    // Another body than the one the sender committed to (§9.4), genuine as its own header is.
+    let error = UnvalidatedMessage::from(sent.deliver.clone())
+        .open(
+            &keys.broker.verifying_key(),
+            &keys.device.verifying_key(),
+            &sent.aad,
+            &other.plaintext,
+        )
+        .unwrap_err();
+    assert_eq!(error, ProtoError::HeaderMismatch("content_commitment"));
+
     // A sender key other than the header's device.
     let error = UnvalidatedMessage::from(sent.deliver.clone())
         .open(

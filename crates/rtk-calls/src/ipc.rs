@@ -28,8 +28,20 @@ pub enum Control {
     #[cfg(feature = "test-support")]
     SetVoice(Voice),
     SetMuted(bool),
+    /// Media process only: write the decoded plaintext of every stream, this endpoint's own
+    /// included, into a new private directory. The daemon sends this only after the
+    /// declared, ledgered and announced recording (§6.14); the forwarder always refuses it.
+    StartRecording {
+        directory: std::path::PathBuf,
+    },
+    RecordingStatus,
     /// Drain the bounded playback queue. Each frame identifies its sender and RTP time.
     ReadAudio,
+    /// Forwarder only: bind the UDP socket so its address can be announced with the call
+    /// before the call's identity (which `StartForwarder` needs) exists.
+    BindForwarder {
+        bind: SocketAddr,
+    },
     StartForwarder {
         bind: SocketAddr,
         call: Call,
@@ -109,6 +121,10 @@ pub enum Response {
     Answer(String),
     Stats(Stats),
     Audio(Vec<ReceivedAudio>),
+    /// Frames written so far; a failed sink is `Refused`, independent of live playback.
+    Recording {
+        frames: u64,
+    },
     Ack,
     Refused {
         outcome: Outcome,

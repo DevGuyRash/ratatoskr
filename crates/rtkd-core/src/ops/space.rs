@@ -112,6 +112,7 @@ pub(super) async fn dispatch(
                 retention: input.retention,
                 group: (group != current).then_some(group),
                 kt_max_staleness: input.kt_max_staleness,
+                verified_within: input.verified_within.map(verified_within),
                 witness_k,
                 ..Default::default()
             };
@@ -255,7 +256,7 @@ pub(super) async fn dispatch(
                         .open_direct_from_bridged(from_bridged, template)
                         .await
                 }
-                DmRequest::Direct { target, new } => {
+                DmRequest::Direct { target, new, note } => {
                     let peer = match target {
                         PrincipalTarget::Id { principal } => principal,
                         PrincipalTarget::Handle { handle } => endpoint
@@ -266,7 +267,7 @@ pub(super) async fn dispatch(
                     };
                     endpoint
                         .endpoint()
-                        .open_direct(template, peer, new, None)
+                        .open_direct(template, peer, new, note)
                         .await
                 }
             }
@@ -282,7 +283,19 @@ pub(super) async fn dispatch(
                             .map_err(domain)?,
                     ),
                 ),
-                rtk_sdk::DirectSpace::Proposed { invitation, .. } => {
+                rtk_sdk::DirectSpace::Proposed { space, invitation } => {
+                    // The daemon seals it to the peer's devices and opens the space when the
+                    // peer's controller accepts; the proposal carries the same invitation for a
+                    // peer that is reached another way.
+                    endpoint
+                        .endpoint()
+                        .introduce((*invitation).clone())
+                        .await
+                        .map_err(domain)?;
+                    let peer = invitation.statement.invitee;
+                    if let Some(info) = context.introduced(&endpoint, peer, space).await {
+                        return crate::api::completed(operation, space_view(&info));
+                    }
                     let proposal = endpoint
                         .endpoint()
                         .prepare_outgoing_invitation(*invitation)
@@ -529,6 +542,21 @@ async fn remove(
                 },
             );
         }
+        if info.state == rtk_sdk::SpaceState::Rejoining {
+            // Nothing can be signed into the space without a fresh leaf (PRD §4.6).
+            endpoint
+                .endpoint()
+                .abandon_rejoin(space)
+                .await
+                .map_err(domain)?;
+            return crate::api::completed(
+                operation,
+                rtk_api::dto::Committed {
+                    generation: info.policy_generation,
+                    seq: info.cursor,
+                },
+            );
+        }
         if info.state != rtk_sdk::SpaceState::Leaving {
             let outbox = endpoint
                 .endpoint()
@@ -646,7 +674,17 @@ async fn creation_options(
         group,
         witness_k,
         kt_max_staleness: input.kt_max_staleness,
+        verified_within: input.verified_within.map(verified_within),
     })
+}
+
+fn verified_within(policy: rtk_api::dto::VerifiedWithinPolicy) -> rtk_sdk::VerifiedWithin {
+    use rtk_api::dto::VerifiedWithinPolicy as Policy;
+    match policy {
+        Policy::ByLabel => rtk_sdk::VerifiedWithin::ByLabel,
+        Policy::Off => rtk_sdk::VerifiedWithin::Off,
+        Policy::Within(within) => rtk_sdk::VerifiedWithin::Within(within),
+    }
 }
 
 impl DispatchContext {
@@ -672,6 +710,42 @@ impl DispatchContext {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// Drive safe rejoin and readmission (§4.6) for the owner and managed agents: a restored
+    /// endpoint asks to be readmitted with fresh leaves and then resynchronizes, and an `invite`
+    /// holder readmits the restored devices that asked it. This has its own task, because a
+    /// readmission waits for its commits.
+    pub async fn run_readmission(self: Arc<Self>) {
+        let stop = &self.lifecycle.shutdown;
+        let mut beat = tokio::time::interval(std::time::Duration::from_secs(2));
+        beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let pass = async |runtime: &crate::endpoint::EndpointRuntime| {
+            let Ok(client) = runtime.sequencer().await else {
+                return;
+            };
+            if let Err(error) = runtime.endpoint().drive_rejoin(&client).await {
+                tracing::warn!(outcome = %error.outcome(), "safe rejoin continues at the next pass");
+            }
+            if let Err(error) = runtime.endpoint().drive_readmissions(&client).await {
+                tracing::warn!(outcome = %error.outcome(), "readmission continues at the next pass");
+            }
+        };
+        loop {
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => return,
+                _ = beat.tick() => {}
+            }
+            let agents = self.agents.endpoints().await;
+            for runtime in self.endpoint.iter().chain(&agents) {
+                // A stop ends a pass midway: every step it interrupts is committed or not.
+                tokio::select! {
+                    () = stop.cancelled() => return,
+                    () = pass(runtime) => {}
                 }
             }
         }

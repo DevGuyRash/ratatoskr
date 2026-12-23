@@ -124,7 +124,7 @@ pub(crate) fn gate_state(
     let identity = ctx.identity()?;
     let principal = identity.certificate.statement.principal;
     let record = crate::space::load(ctx.tx, space)?;
-    let authority_allowed = record.policy.holds(principal, right);
+    let authority_allowed = record.policy.holds_at(principal, right, ctx.now);
     let andon_clear = !crate::andon::in_force(ctx.tx, space, principal)?.engaged();
     let authority_allowed = authority_allowed
         && crate::receive::verdict(crate::identity_journal::require_right(ctx, right))?.is_ok();
@@ -346,11 +346,12 @@ pub(crate) async fn refresh_authority(
     for _ in 0..FEED_ROUNDS {
         let query = endpoint
             .run(|ctx| {
-                let spaces: Vec<SpaceId> = crate::space::all(ctx.tx)?
-                    .into_iter()
-                    .filter(|space| space.state == crate::SpaceState::Active)
-                    .map(|space| space.space)
-                    .collect();
+                let mut spaces: Vec<SpaceId> = Vec::new();
+                for record in crate::space::all(ctx.tx)? {
+                    if crate::rejoin::reads_feeds(ctx, &record)? {
+                        spaces.push(record.space);
+                    }
+                }
                 let cursors = ctx
                     .tx
                     .get::<Vec<FeedCursor>>(FEED_CURSORS, b"")?
@@ -391,8 +392,11 @@ pub(crate) async fn refresh_authority(
     if !complete {
         return Err(Outcome::PolicyInputStale.into());
     }
-    if endpoint.resync_pending().await? {
-        for space in endpoint.spaces().await? {
+    // The query above leaves out a space still waiting for its readmission: it has had none of
+    // its feeds replayed, so the hold on E2/E3 work stays until the refresh after
+    // its fresh leaf (§4.6 step 5).
+    if endpoint.run(|ctx| crate::rejoin::resync_due(ctx)).await? {
+        for space in endpoint.run(|ctx| crate::rejoin::resynced(ctx.tx)).await? {
             client.synchronize_evidence(space).await?;
         }
         endpoint.complete_resync().await?;
@@ -430,23 +434,27 @@ fn apply_feed_snapshot(
     }
     let mut scopes = std::collections::BTreeSet::new();
     for cursor in &snapshot.cursors {
-        let previous = query
-            .cursors
-            .iter()
-            .find(|old| old.scope == cursor.scope)
-            .map_or(0, |old| old.position);
-        if !queried(cursor, &query.spaces)
-            || cursor.position == 0
-            || cursor.position < previous
-            || !scopes.insert(cursor.scope)
-        {
+        if !queried(cursor, &query.spaces) || cursor.position == 0 || !scopes.insert(cursor.scope) {
             return Err(Outcome::SignatureInvalid.into());
+        }
+    }
+    // Each scope's journal only grows, and what was applied of it stays (§19). This is judged for
+    // each scope: the signed head covers whichever spaces were asked about, so it is lower after
+    // this device left one, and another one at the same position after it joined one instead.
+    for old in &query.cursors {
+        let new = snapshot.cursors.iter().find(|new| new.scope == old.scope);
+        if new.is_none_or(|new| new.position < old.position) {
+            return Err(Outcome::PolicyInputStale.into());
+        }
+        if new.is_some_and(|new| new.position == old.position && new.hash != old.hash) {
+            tracing::warn!(target: "rtk_sdk", scope = ?old.scope, "authority feed forked; refused");
+            return Err(Outcome::PolicyDenied.into());
         }
     }
     if let Some(feeds) = &snapshot.feeds {
         let feeds: rtk_proto::Signed<crate::AuthorityFeeds> =
             rtk_codec::from_slice(&rtk_codec::to_vec(feeds)?)?;
-        crate::facts::apply_feeds(ctx, feeds)?;
+        crate::facts::apply_scoped_feeds(ctx, feeds)?;
     }
     for handle in &snapshot.revoked_secrets {
         ctx.tx

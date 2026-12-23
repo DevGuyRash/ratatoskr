@@ -103,6 +103,8 @@ fn cached_inputs(
     );
     let facts =
         crate::runtime_facts::facts(ctx, &declarations, &record.policy, &input, &inventory)?;
+    #[cfg(feature = "calls")]
+    let facts = crate::calls::label_facts(ctx, record.space, facts)?;
     let mut from = rtk_types::Timestamp::UNIX_EPOCH;
     let mut until = None;
     let mut boundary = |at: rtk_types::Timestamp| {
@@ -383,8 +385,9 @@ pub(crate) fn inputs(
         standing_host_readable_paths,
         host_readable_exports_enabled: policy
             .authority
-            .values()
-            .any(|s| s.statement.rules.host_exports && !s.statement.rules.revoked),
+            .keys()
+            .filter_map(|principal| policy.rules(*principal))
+            .any(|rules| rules.host_exports && !rules.revoked),
         kt: rtk_labels::labels::KtStatus {
             head_at: marks.kt_at,
             max_staleness: policy.kt_max_staleness,

@@ -428,6 +428,88 @@ pub(crate) fn requires_declassification(
     Ok(weaker)
 }
 
+/// What an endpoint discloses by an E1 step of its own, with no request behind it.
+pub(crate) struct LocalDisclosure {
+    pub space: SpaceId,
+    pub path: DisclosurePath,
+    pub recipient_class: RecipientClass,
+    pub host_operated: bool,
+    pub expiry: Option<rtk_types::Timestamp>,
+    pub operation: &'static str,
+}
+
+/// Record such a disclosure in the space's ledger, with its signed attempt, in the caller's
+/// transaction, and queue the control that shows it to the space (§7.10): the entry commits with
+/// the step it discloses, never after it.
+pub(crate) fn disclose_locally<A: serde::Serialize, T: serde::Serialize>(
+    ctx: &mut Ctx<'_>,
+    disclosure: LocalDisclosure,
+    args: &A,
+    target: &T,
+) -> Result<OutboxId> {
+    let space = disclosure.space;
+    let intent = Signed::sign(
+        rtk_proto::DisclosureIntent {
+            ledger_id: rtk_proto::LedgerId::from_bytes(ctx.random()),
+            attempt_id: rtk_types::AttemptId::from_bytes(ctx.random()),
+            space,
+            object: DisclosedObject::Space,
+            path: disclosure.path,
+            recipient_class: disclosure.recipient_class,
+            host_operated: disclosure.host_operated,
+            actor: ctx.inner.device,
+            time: ctx.now,
+            expiry: disclosure.expiry,
+        },
+        ctx.inner.keys().signing(),
+    )?;
+    crate::effect::record_disclosure(ctx, &intent)?;
+    let request = rtk_types::RequestId::from_bytes(ctx.random());
+    let effect = rtk_crypto::effect_id(&space, &request, &rtk_codec::to_vec(target)?);
+    let key = rtk_crypto::EffectKey::generate(ctx.rng);
+    let attempt = Signed::sign(
+        rtk_proto::AttemptRecord {
+            attempt_id: intent.statement.attempt_id,
+            effect_id: effect,
+            request_id: request,
+            claim_generation: rtk_types::Generation(0),
+            effect_class: rtk_types::EffectClass::E1,
+            executor: ctx.inner.device,
+            time: ctx.now,
+            disclosure_ref: Some(intent.statement.ledger_id),
+            args_commitment: rtk_proto::ArgsCommitment(rtk_crypto::args_commitment(
+                &key,
+                disclosure.operation,
+                args,
+                target,
+                &effect,
+            )?),
+        },
+        ctx.inner.keys().signing(),
+    )?;
+    crate::label_state::record_event(
+        ctx,
+        space,
+        &rtk_proto::EvidenceEvent::Attempt(Box::new(rtk_proto::AttemptEvent::new(
+            attempt,
+            Some(intent.clone()),
+            Default::default(),
+        )?)),
+    )?;
+    let thread = crate::space::load(ctx.tx, space)?.main_thread;
+    crate::outbox::queue(
+        ctx,
+        Compose::new(
+            space,
+            thread,
+            Payload::Control(ControlPayload::Domain {
+                name: "rtk-sdk.disclosure".into(),
+                body: rtk_codec::to_vec(&intent)?,
+            }),
+        ),
+    )
+}
+
 pub(crate) fn seed_fork(
     ctx: &mut Ctx<'_>,
     sources: Vec<MessageRef>,
@@ -451,74 +533,28 @@ pub(crate) fn seed_fork(
         let (payloads, manifest) = prepare(ctx, &plan, true, true)?;
         let has_attachments = !manifest.attachments.is_empty();
         let carrier = if manifest.declassified {
-            let intent = Signed::sign(
-                rtk_proto::DisclosureIntent {
-                    ledger_id: rtk_proto::LedgerId::from_bytes(ctx.random()),
-                    attempt_id: rtk_types::AttemptId::from_bytes(ctx.random()),
+            // This E1 projection queues local state atomically. Its actual signed attempt
+            // and intent commit before any queued ciphertext can leave for the other group.
+            let expiry = if manifest.host_operated {
+                None
+            } else {
+                manifest
+                    .retention
+                    .ceiling()
+                    .map(|ceiling| ctx.now.saturating_add(ceiling))
+            };
+            Some(disclose_locally(
+                ctx,
+                LocalDisclosure {
                     space: source,
-                    object: DisclosedObject::Space,
                     path: DisclosurePath::Projection,
                     recipient_class: RecipientClass::NamedSink,
                     host_operated: manifest.host_operated,
-                    actor: ctx.inner.device,
-                    time: ctx.now,
-                    expiry: if manifest.host_operated {
-                        None
-                    } else {
-                        manifest
-                            .retention
-                            .ceiling()
-                            .map(|ceiling| ctx.now.saturating_add(ceiling))
-                    },
+                    expiry,
+                    operation: "projection",
                 },
-                ctx.inner.keys().signing(),
-            )?;
-            crate::effect::record_disclosure(ctx, &intent)?;
-            // This E1 projection queues local state atomically. Its actual signed attempt
-            // and intent commit before any queued ciphertext can leave for the other group.
-            let request = rtk_types::RequestId::from_bytes(ctx.random());
-            let effect = rtk_crypto::effect_id(&source, &request, destination.as_bytes());
-            let key = rtk_crypto::EffectKey::generate(ctx.rng);
-            let attempt = Signed::sign(
-                rtk_proto::AttemptRecord {
-                    attempt_id: intent.statement.attempt_id,
-                    effect_id: effect,
-                    request_id: request,
-                    claim_generation: rtk_types::Generation(0),
-                    effect_class: rtk_types::EffectClass::E1,
-                    executor: ctx.inner.device,
-                    time: ctx.now,
-                    disclosure_ref: Some(intent.statement.ledger_id),
-                    args_commitment: rtk_proto::ArgsCommitment(rtk_crypto::args_commitment(
-                        &key,
-                        "projection",
-                        &plan,
-                        &destination,
-                        &effect,
-                    )?),
-                },
-                ctx.inner.keys().signing(),
-            )?;
-            crate::label_state::record_event(
-                ctx,
-                source,
-                &rtk_proto::EvidenceEvent::Attempt(Box::new(rtk_proto::AttemptEvent::new(
-                    attempt,
-                    Some(intent.clone()),
-                    Default::default(),
-                )?)),
-            )?;
-            let main = crate::space::load(ctx.tx, source)?.main_thread;
-            Some(crate::outbox::queue(
-                ctx,
-                Compose::new(
-                    source,
-                    main,
-                    Payload::Control(ControlPayload::Domain {
-                        name: "rtk-sdk.disclosure".into(),
-                        body: rtk_codec::to_vec(&intent)?,
-                    }),
-                ),
+                &plan,
+                &destination,
             )?)
         } else {
             None
@@ -583,8 +619,7 @@ fn prepare(
     crate::space::require_sendable(&record)?;
     crate::space::require_sendable(&dest)?;
     let me = ctx.principal()?;
-    if record.policy.authority.get(&me).is_some_and(|snapshot| {
-        let rules = &snapshot.statement.rules;
+    if record.policy.rules(me).is_some_and(|rules| {
         rules.revoked
             || rules.restrictions.pause_dispatch
             || rules.restrictions.stop_execution
@@ -642,10 +677,8 @@ fn prepare(
             .filter(|m| m.reference() == *reference && m.has_content())
             .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
         let permits = |right: &str| {
-            if record.policy.authority.get(&me).is_some_and(|snapshot| {
-                snapshot
-                    .statement
-                    .rules
+            if record.policy.rules(me).is_some_and(|rules| {
+                rules
                     .restrictions
                     .denied_rights
                     .iter()
@@ -653,11 +686,13 @@ fn prepare(
             }) {
                 return false;
             }
-            if new_fork && plan.audience == BTreeSet::from([me]) && record.policy.holds(me, right) {
+            if new_fork
+                && plan.audience == BTreeSet::from([me])
+                && record.policy.holds_at(me, right, ctx.now)
+            {
                 return true;
             }
-            record.policy.authority.get(&me).is_some_and(|snapshot| {
-                let rules = &snapshot.statement.rules;
+            record.policy.rules(me).is_some_and(|rules| {
                 !rules.revoked
                     && !rules.restrictions.pause_dispatch
                     && !rules.restrictions.stop_execution

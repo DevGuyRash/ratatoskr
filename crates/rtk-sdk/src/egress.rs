@@ -117,7 +117,9 @@ pub(crate) fn check_publication(
     let key = crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, d.member, d.device)?;
     let verified =
         SequencedDeclaration::verify(declaration.clone(), &key, Seq(0), None).map_err(error)?;
-    if d.space != space || d.policy_generation != record.policy.generation || d.issued_at > ctx.now
+    if d.space != space
+        || d.policy_generation != record.policy.generation
+        || d.issued_at > ctx.now.saturating_add(crate::governance::CLOCK_SKEW)
     {
         return Err(Outcome::PolicyInputStale.into());
     }
@@ -199,20 +201,20 @@ pub(crate) fn applied(
 }
 pub(crate) fn check_send(ctx: &mut Ctx<'_>, space: SpaceId, payload: &Payload) -> Result<()> {
     // Control traffic must still sequence declarations and confirmations while content is held.
-    if !matches!(payload, Payload::Control(_)) && ctx.tx.exists(HOLD, space.as_bytes())? {
-        return Err(SdkError::CeremonyRequired(hold_proposal(ctx, space)?));
+    if !matches!(payload, Payload::Control(_))
+        && let Some(proposal) = hold(ctx, space)?
+    {
+        return Err(SdkError::CeremonyRequired(proposal));
     }
     Ok(())
 }
-/// The proposal that releases content held by a destination growth, when any is held.
-pub(crate) fn held_proposal(
-    ctx: &Ctx<'_>,
-    space: SpaceId,
-) -> Result<Option<rtk_types::ProposalId>> {
-    ctx.tx
-        .exists(HOLD, space.as_bytes())?
-        .then(|| hold_proposal(ctx, space))
-        .transpose()
+/// The proposal whose confirmation releases content held by a growth of declared destinations.
+pub(crate) fn hold(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<rtk_types::ProposalId>> {
+    if ctx.tx.exists(HOLD, space.as_bytes())? {
+        hold_proposal(ctx, space).map(Some)
+    } else {
+        Ok(None)
+    }
 }
 pub(crate) fn hold_proposal(ctx: &Ctx<'_>, space: SpaceId) -> Result<rtk_types::ProposalId> {
     let growth: EgressGrowth = ctx
@@ -374,7 +376,7 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             crate::facts::require_fresh_authority(ctx.tx, ctx.now)?;
             let record = crate::space::load(ctx.tx, space)?;
-            if !record.policy.holds(ctx.principal()?, "invite") {
+            if !record.policy.holds_at(ctx.principal()?, "invite", ctx.now) {
                 return Err(Outcome::PolicyDenied.into());
             }
             let snapshot = crate::endpoint::with_mls_read(ctx, |p, v| {
@@ -450,7 +452,7 @@ pub(crate) fn apply_reattestation(
         .reattest(
             signed.clone(),
             &key,
-            record.policy.holds(sender, "invite"),
+            record.policy.holds_at(sender, "invite", ctx.now),
             space,
             r.device,
         )

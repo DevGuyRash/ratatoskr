@@ -11,6 +11,11 @@
       "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
     }
   },
+  "admission.reattest": {
+    "device": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "out_of_band_verified": true,
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
   "andon": {
     "control": "pause-dispatch",
     "raised": false,
@@ -44,6 +49,12 @@
       "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
     },
     "offset": 0
+  },
+  "authority.get": {
+    "operation": "call:start",
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "thread": null
   },
   "blob.read": {
     "length": 1,
@@ -128,6 +139,11 @@
       "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
     }
   },
+  "call.list": {
+    "cursor": null,
+    "limit": 10,
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
   "call.mute": {
     "announcement": {
       "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -155,7 +171,11 @@
   "call.start": {
     "hidden_speaking": false,
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    "thread": "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "wake": "normal",
+    "wake_targets": [
+      "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ]
   },
   "checkpoint": {
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -177,6 +197,10 @@
     "lease": 0,
     "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "config.get": {},
+  "config.set": {
+    "toml": "[loopback]\nenabled = false\n"
   },
   "confirm": {
     "confirmation": null,
@@ -274,12 +298,32 @@
     },
     "query": ""
   },
+  "disclosure.detail": {
+    "ledger": "00000000000000000000000000000000",
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
   "dm": {
     "new": false,
     "target": {
       "kind": "id",
       "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
     }
+  },
+  "egress.acknowledge": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "egress.prepare_join": {
+    "declaration": "DAVzcGFjZSBzcGFjZTphYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQZkZXZpY2UhZGV2aWNlOmFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhBm1lbWJlciRwcmluY2lwYWw6YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEJaXNzdWVkX2F0AAt1c2VyX2JhY2t1cAAMZGVzdGluYXRpb25zAA11bmtub3duX3BhdGhzABByZWZyZXNoX2ludGVydmFsgLiZKRB1bm1lZGlhdGVkX3BhdGhzABFwb2xpY3lfZ2VuZXJhdGlvbgEacGVyc2lzdHNfcGxhaW50ZXh0X3RvX2Rpc2sBHmJhY2t1cF9pbmNsdWRlc19jdXN0b2RpYW5fa2V5cwA=",
+    "org_attestation": null,
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "egress.publish": {
+    "declaration": "DAVzcGFjZSBzcGFjZTphYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQZkZXZpY2UhZGV2aWNlOmFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhBm1lbWJlciRwcmluY2lwYWw6YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEJaXNzdWVkX2F0AAt1c2VyX2JhY2t1cAAMZGVzdGluYXRpb25zAA11bmtub3duX3BhdGhzABByZWZyZXNoX2ludGVydmFsgLiZKRB1bm1lZGlhdGVkX3BhdGhzABFwb2xpY3lfZ2VuZXJhdGlvbgEacGVyc2lzdHNfcGxhaW50ZXh0X3RvX2Rpc2sBHmJhY2t1cF9pbmNsdWRlc19jdXN0b2RpYW5fa2V5cwA=",
+    "org_attestation": null,
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "egress.refresh": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
   "enroll": {
     "display_name": "",
@@ -307,7 +351,6 @@
     "delegable": false,
     "expiry": 0,
     "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "request": null,
     "rights": [],
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "thread": null
@@ -598,6 +641,15 @@
     "scenario": "",
     "seed": 0
   },
+  "reminder.list": {
+    "cursor": null,
+    "limit": 1,
+    "space": null
+  },
+  "reminder.set": {
+    "at": 1000,
+    "note": "stand-up"
+  },
   "report": {
     "messages": [],
     "moderator": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -669,7 +721,10 @@
     "parents": [],
     "rights": [],
     "role": "",
-    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "holders": [],
+    "reason": "review rights",
+    "constraints": []
   },
   "role.edit": {
     "expires": null,
@@ -677,7 +732,10 @@
     "parents": [],
     "rights": [],
     "role": "",
-    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "holders": [],
+    "reason": "review rights",
+    "constraints": []
   },
   "role.get": {
     "role": "",
@@ -694,7 +752,10 @@
     "parents": [],
     "rights": [],
     "role": "",
-    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "holders": [],
+    "reason": "review rights",
+    "constraints": []
   },
   "run": {
     "command": [],
@@ -804,6 +865,7 @@
     "discoverability": "listed",
     "history_policy": "none",
     "kt_max_staleness": null,
+    "verified_within": null,
     "name": "",
     "policy": null,
     "profile": "standard",
@@ -819,6 +881,7 @@
       "discoverability": "listed",
       "history_policy": "none",
       "kt_max_staleness": null,
+      "verified_within": null,
       "name": "",
       "policy": null,
       "profile": "standard",
@@ -832,8 +895,16 @@
   "space.get": {
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
+  "space.inventory": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
   "space.invite": {
     "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "space.labels.set": {
+    "if_generation": 1,
+    "policy": "BAlhZG1pc3Npb24PSG9zdEluZGVwZW5kZW50DGhvc3RfcGFydGllcwAQZWdyZXNzX2V4cGFuc2lvbgZOb3RpZnkVYXBwcm92ZWRfZGVzdGluYXRpb25zAA==",
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
   "space.leave": {
@@ -875,6 +946,7 @@
     "history_policy": null,
     "if_generation": 0,
     "kt_max_staleness": null,
+    "verified_within": null,
     "policy": null,
     "profile": null,
     "required_capabilities": null,
@@ -920,6 +992,7 @@
       "discoverability": "listed",
       "history_policy": "none",
       "kt_max_staleness": null,
+      "verified_within": null,
       "name": "",
       "policy": null,
       "profile": "standard",
@@ -1009,52 +1082,6 @@
   },
   "webhook.verify": {
     "registration": "registration:aaaaaaaaaaaaaaaaaaaaaaaaaa"
-  },
-  "config.get": {},
-  "config.set": {
-    "toml": "[loopback]\nenabled = false\n"
-  },
-  "admission.reattest": {
-    "device": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "out_of_band_verified": true,
-    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
-  },
-  "disclosure.detail": {
-    "ledger": "00000000000000000000000000000000",
-    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
-  },
-  "egress.acknowledge": {
-    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
-  },
-  "egress.prepare_join": {
-    "declaration": "DAVzcGFjZSBzcGFjZTphYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQZkZXZpY2UhZGV2aWNlOmFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhBm1lbWJlciRwcmluY2lwYWw6YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEJaXNzdWVkX2F0AAt1c2VyX2JhY2t1cAAMZGVzdGluYXRpb25zAA11bmtub3duX3BhdGhzABByZWZyZXNoX2ludGVydmFsgLiZKRB1bm1lZGlhdGVkX3BhdGhzABFwb2xpY3lfZ2VuZXJhdGlvbgEacGVyc2lzdHNfcGxhaW50ZXh0X3RvX2Rpc2sBHmJhY2t1cF9pbmNsdWRlc19jdXN0b2RpYW5fa2V5cwA=",
-    "org_attestation": null,
-    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
-  },
-  "egress.publish": {
-    "declaration": "DAVzcGFjZSBzcGFjZTphYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQZkZXZpY2UhZGV2aWNlOmFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhBm1lbWJlciRwcmluY2lwYWw6YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEJaXNzdWVkX2F0AAt1c2VyX2JhY2t1cAAMZGVzdGluYXRpb25zAA11bmtub3duX3BhdGhzABByZWZyZXNoX2ludGVydmFsgLiZKRB1bm1lZGlhdGVkX3BhdGhzABFwb2xpY3lfZ2VuZXJhdGlvbgEacGVyc2lzdHNfcGxhaW50ZXh0X3RvX2Rpc2sBHmJhY2t1cF9pbmNsdWRlc19jdXN0b2RpYW5fa2V5cwA=",
-    "org_attestation": null,
-    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
-  },
-  "egress.refresh": {
-    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
-  },
-  "space.inventory": {
-    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
-  },
-  "space.labels.set": {
-    "if_generation": 1,
-    "policy": "BAlhZG1pc3Npb24PSG9zdEluZGVwZW5kZW50DGhvc3RfcGFydGllcwAQZWdyZXNzX2V4cGFuc2lvbgZOb3RpZnkVYXBwcm92ZWRfZGVzdGluYXRpb25zAA==",
-    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
-  },
-  "reminder.set": {
-    "at": 1000,
-    "note": "stand-up"
-  },
-  "reminder.list": {
-    "cursor": null,
-    "limit": 1,
-    "space": null
   },
   "security.answer": {
     "question": "outcome-unknown",

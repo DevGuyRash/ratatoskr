@@ -72,7 +72,7 @@ pub(crate) fn apply(
     } else {
         "space:admin"
     };
-    if !record.policy.holds(sender, allowed)
+    if !record.policy.holds_at(sender, allowed, ctx.now)
         || value.role.is_empty()
         || value.role.len() > 128
         || value.members.len() > 1024
@@ -142,7 +142,7 @@ impl Endpoint {
             } else {
                 "space:admin"
             };
-            if !record.policy.holds(me, right)
+            if !record.policy.holds_at(me, right, ctx.now)
                 || value.role.is_empty()
                 || value.role.len() > 128
                 || value.members.len() > 1024
@@ -319,7 +319,11 @@ impl Endpoint {
                 return Err(Outcome::Malformed.into());
             }
             let record = crate::space::load(ctx.tx, space)?;
-            if role == ALL_MEMBERS_ROLE && !record.policy.holds(ctx.principal()?, "mention:all") {
+            if role == ALL_MEMBERS_ROLE
+                && !record
+                    .policy
+                    .holds_at(ctx.principal()?, "mention:all", ctx.now)
+            {
                 return Err(Outcome::PolicyDenied.into());
             }
             if members(ctx.tx, space, &mention.target)?.is_empty() {

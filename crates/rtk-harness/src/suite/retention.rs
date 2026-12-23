@@ -357,7 +357,7 @@ pub(super) fn compare_winners(
     let verified = gate_send(&state, now, Some(max_age)).is_ok()
         && refused(
             gate_send(&VerificationState::Unchecked, now, Some(max_age)),
-            Outcome::PolicyDenied,
+            Outcome::VerificationStale,
         )
         && matches!(
             refresh_state(&state, late, max_age),
