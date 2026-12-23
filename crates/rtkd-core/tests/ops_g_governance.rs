@@ -2034,7 +2034,8 @@ async fn a_role_lets_a_member_admit_whom_it_approves_and_remove_whom_it_administ
     let admitted = async || {
         let request = api::completed(
             c.call::<ops::Join>(&JoinRequest {
-                space: f.space,
+                space: Some(f.space),
+                link: None,
                 note: "may I".into(),
                 introduction: None,
             })

@@ -211,6 +211,23 @@ async fn a_link_lets_a_stranger_in_as_a_guest_after_both_sides_compared_the_code
     assert_eq!(authority.guest.unwrap().threads, [thread]);
     assert!(!authority.decision.unwrap().allowed);
 
+    // Revoking the link alone leaves who came by it where it is.
+    let revoke = json!({"link": link, "remove_guests": false}).to_string();
+    rtk(&host, &["link", "revoke", "--args", &revoke]).await;
+    let staying = message(space, Some(thread), "the link is gone, I am not", 3);
+    let staying = guest.call::<ops::MessageSend>(&staying).await;
+    assert!(
+        matches!(
+            &staying.reply,
+            Reply::Reported {
+                outcome: Outcome::DurablyQueued,
+                ..
+            }
+        ),
+        "{staying:?}"
+    );
+    inbox_has(&host, space, "the link is gone, I am not").await;
+
     // Revoked with its guests, the link leaves the space as it was.
     let revoke = json!({"link": link, "remove_guests": true}).to_string();
     rtk(&host, &["link", "revoke", "--args", &revoke]).await;
@@ -223,7 +240,7 @@ async fn a_link_lets_a_stranger_in_as_a_guest_after_both_sides_compared_the_code
         (view["join"]["guests"] == json!([])).then_some(())
     })
     .await;
-    let mut key = 3;
+    let mut key = 4;
     until("the guest sends nothing more", async || {
         key += 1;
         let late = message(space, Some(thread), "still here?", key);

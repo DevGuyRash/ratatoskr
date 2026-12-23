@@ -91,7 +91,16 @@ fn invitation_payload(
     ctx: &mut Ctx<'_>,
     invitation: rtk_proto::Signed<crate::Invitation>,
 ) -> Result<(Vec<u8>, BTreeSet<PrincipalId>)> {
-    let cards = crate::identity_card::for_invitation(ctx, &invitation.statement, HANDOFF)?;
+    let mut cards = crate::identity_card::for_invitation(ctx, &invitation.statement, HANDOFF)?;
+    if invitation.statement.link.is_some() {
+        // Whoever redeemed a link sees no member before it joins but the two whose signatures it
+        // has to check (§13.9). Its Welcome introduces the rest, or the ticket is not used up.
+        let signed = [
+            invitation.statement.inviter,
+            invitation.statement.policy.creator,
+        ];
+        cards.retain(|card| signed.contains(&card.principal()));
+    }
     let introduced = cards.iter().map(crate::IdentityCard::principal).collect();
     let payload = rtk_codec::to_vec(&JoinHandoff::Invitation(invitation, cards))?;
     Ok((payload, introduced))

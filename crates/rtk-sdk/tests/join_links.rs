@@ -5,10 +5,11 @@
 //! survives a restart at every step, and ends for everybody when it is revoked.
 
 mod common;
+#[path = "common/world.rs"]
+mod world;
 
 use std::collections::BTreeSet;
 
-use common::world::*;
 use common::{Member, WAIT, eventually};
 use rtk_crypto::KeyStore;
 use rtk_policy::Right;
@@ -19,6 +20,7 @@ use rtk_types::{
     ConfidentialityLabel, DurationMs, HasOutcome, LinkId, LinkLevel, Outcome, ProposalId, SpaceId,
     ThreadId,
 };
+use world::*;
 
 fn request(world: &World, space: SpaceId, threads: &[ThreadId], approve: bool) -> LinkCreate {
     LinkCreate {

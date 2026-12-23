@@ -99,6 +99,7 @@ A link always names what it opens, and the creator chooses: `--guest` (every thr
 
 - A redeemer needs a principal this deployment's trust anchors accept. A stranger from an unknown org enrolls first.
 - The creator's daemon must be reachable to admit. A link is no standing auto-admission.
-- A guest has to be introduced to every member before it can join. The invitation and the Welcome carry the cards in at most 896 KiB each, beside the state and the group's tree. A space that needs more admits nobody by link (`overloaded`, before the ticket is used up).
+- A guest has to be introduced to every member before it can join. The Welcome carries the cards in at most 896 KiB, beside the state and the group's tree. A space that needs more admits nobody by link (`overloaded`, before the ticket is used up).
+- What a stranger sees before it joins, in the ticket box and in the invitation, names nobody but the link's creator and whoever signed the space's terms (§13.9). The label's grounds, the rights and everybody else come with the Welcome.
 - The label a space has actually earned is each endpoint's own reckoning. So members refuse an unapproved link by the policy's label, and its creator by the earned one too. A creator that ignores this makes the space open-sealed, which every member then shows.
 - Nothing expires a guest. It stays until it leaves or is removed.
