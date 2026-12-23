@@ -29,7 +29,7 @@ const REDEEMED: &str = "join-link-redeemed";
 const CREDENTIAL: &str = "join-link-credential";
 /// Who redeemed a link this device created, by link and exchange.
 const WAITING: &str = "join-link-waiting";
-/// How long a redemption waits for its creator: as long as its KeyPackage admits.
+/// How long a redemption waits for its creator.
 const PATIENCE: DurationMs = DurationMs::from_days(1);
 
 /// What a ticket box carries beside its credential: who made it, for a redeemer that never met
@@ -335,7 +335,7 @@ impl Endpoint {
                     provider,
                     ctx.inner.keys().mls(),
                     &certificate,
-                    PATIENCE,
+                    rtk_mls::KEY_PACKAGE_LIFETIME,
                     validation,
                 )?;
                 Ok((package.encode()?, package.reference()))
@@ -350,6 +350,7 @@ impl Endpoint {
             .map_err(mapped)?;
             let view = redemption_view(&declaration, &redemption.statement, None)?;
             let expires = declaration.expiry.min(ctx.now.saturating_add(PATIENCE));
+            crate::join_packages::answered_by(ctx, reference, expires)?;
             let progress = join_flow::redeem(ctx, link, target, view.request, expires)?;
             private_put(
                 ctx,
