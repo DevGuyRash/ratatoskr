@@ -17,7 +17,7 @@ use rtk_sdk::{
     WssConnector,
 };
 use rtk_testkit::TestCa;
-use rtk_types::{DurationMs, Outcome, RequestId, WakeLevel};
+use rtk_types::{DurationMs, HasOutcome, Outcome, RequestId, WakeLevel};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sessions_over_wss_on_loopback_carry_a_woken_message_to_an_embedded_agent() {
@@ -229,6 +229,63 @@ async fn an_endpoint_ahead_of_a_restored_broker_reports_broker_record_regressed(
         refused,
         SdkError::Outcome(Outcome::BrokerRecordRegressed)
     ));
+    a.close().await;
+
+    // The hold survives a new session. It ends by itself once the broker has its record again.
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.wait_accepted(queued, WAIT).await.unwrap();
+    assert!(!alice.endpoint.broker_regressed());
+    let held = alice.endpoint.space_info(space).await.unwrap().cursor;
+    a.close().await;
+
+    // It ends as well when Alice's human takes the loss as it is, and only for that loss.
+    let a = BrokerClient::start(alice.endpoint.clone(), restored.connector());
+    eventually(&alice.endpoint, || async {
+        alice.endpoint.broker_regressed()
+    })
+    .await;
+    let of = rtk_sdk::Acknowledge::Regression(Some(space));
+    let queued = alice
+        .endpoint
+        .send_text(space, thread, "held again".into())
+        .await
+        .unwrap();
+    let proposal = alice.endpoint.propose_acknowledgment(of).await.unwrap();
+    let shown = alice.endpoint.proposal(proposal).await.unwrap().text;
+    assert!(
+        shown.contains(&format!("up to sequence {}", held.0)),
+        "{shown}"
+    );
+    let confirmation = common::confirmed(&alice, proposal).await;
+    let mut shell = confirmation.statement.clone();
+    shell.channel = rtk_proto::CeremonyChannel::SharedShell;
+    let key = rtk_crypto::KeyStore::signing_key(&*alice.keystore, rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        alice
+            .endpoint
+            .confirm_recovery(proposal, rtk_proto::Signed::sign(shell, &key).unwrap())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::SeparationRequired
+    );
+    assert!(alice.endpoint.broker_regressed());
+    alice
+        .endpoint
+        .confirm_recovery(proposal, confirmation)
+        .await
+        .unwrap();
+    assert!(!alice.endpoint.broker_regressed());
+    a.reconnect();
+    eventually(&alice.endpoint, || async {
+        alice.endpoint.outbox_status(queued).await.unwrap() != OutboxStatus::Queued
+    })
+    .await;
+    assert!(!alice.endpoint.broker_regressed(), "the same loss is known");
+    let trouble = alice.endpoint.trouble(space).await.unwrap();
+    assert!(trouble.regressions[0].1.is_some());
     a.close().await;
 }
 

@@ -275,14 +275,15 @@ async fn scenario() {
     let asks = sdk_until(&base, || async {
         base.bob
             .endpoint
-            .bridge_attach_asks(space)
+            .approval_asks(space)
             .await
             .ok()
             .filter(|asks| asks.len() >= 2)
     })
     .await;
     for ask in &asks {
-        base.decide(&base.bob, &ask.attachment).await;
+        let attachment = rtk_codec::from_slice(&ask.request.args).unwrap();
+        base.decide(&base.bob, &attachment).await;
     }
     // The approval is sequenced and returns to this endpoint before it can attach anything.
     let view: BridgeView = sdk_until(&base, || async {
@@ -473,6 +474,10 @@ async fn scenario() {
 
     // A typed operation from the linked account is a proposal; it runs only after its
     // principal confirms it on an enrolled device, once, under that principal's authority.
+    base.grant(&base.alice, |rights| {
+        rights.insert(rtk_policy::Right::new("deploy").unwrap());
+    })
+    .await;
     let command = base.slack_command("U-alice", "/deploy", "prod").await;
     base.bridge
         .ingest_event(&registration, Inbound::Event(command), &NoFiles, &*base.m)

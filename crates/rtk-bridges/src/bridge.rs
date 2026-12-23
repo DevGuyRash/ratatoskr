@@ -47,6 +47,8 @@ pub struct Bridge<T> {
     /// Where a fresh key-transparency lookup of an attacher is read when the one held cannot
     /// decide its relay-sealed key (§4.11, §17.6).
     pub(crate) kt: Option<rtk_sdk::KtSource>,
+    /// Where a provider that takes no files fetches them from this bridge.
+    pub(crate) media: Option<String>,
 }
 
 /// What serving one space's admission handoffs did.
@@ -92,6 +94,7 @@ impl<T> Bridge<T> {
             signer,
             milestones,
             kt: None,
+            media: None,
         }
     }
     /// Read attachers' key-transparency lookups from `kt` when the ones held are stale.
@@ -117,6 +120,24 @@ impl<T> Bridge<T> {
     pub async fn registration(&self, id: RegistrationId) -> Result<Registration> {
         Registration::open(self.store.clone(), id).await
     }
+    pub(crate) async fn principal(&self) -> Result<PrincipalId> {
+        Ok(self
+            .endpoint
+            .identity()
+            .await
+            .map_err(mapped)?
+            .certificate
+            .statement
+            .principal)
+    }
+    /// Whether the principal an account is linked to has a device of their own to decide on.
+    pub(crate) async fn can_decide(&self, link: &crate::identity::LinkedAccount) -> bool {
+        self.endpoint
+            .has_enrolled_device(link.principal)
+            .await
+            .unwrap_or(false)
+    }
+
     /// Attachments this bridge holds, adopted and not yet detached.
     pub async fn attachments(&self) -> Result<Vec<RegistrationId>> {
         Ok(self

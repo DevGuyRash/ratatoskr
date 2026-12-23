@@ -17,7 +17,7 @@ use bytes::Bytes;
 use common::*;
 use rtk_broker::config::Limits;
 use rtk_broker::wire::{AuthorityAck, RevokeSubmit};
-use rtk_broker::{FrameSink, LinkRequest, LinkResponse, LinkService, PoolClass};
+use rtk_broker::{FrameSink, LinkAnswer, LinkRequest, LinkResponse, LinkService, PoolClass};
 use rtk_proto::{Cursor, Frame, RevocationId, RevocationTarget};
 use rtk_types::{DeviceId, Outcome, Seq, SpaceId};
 
@@ -187,19 +187,19 @@ impl rtk_broker::registration::DeclarationPublisher for Published {
 }
 
 impl LinkService for Revocable {
-    fn serve(
-        &self,
-        request: LinkRequest,
-    ) -> Pin<Box<dyn Future<Output = Option<LinkResponse>> + Send + '_>> {
+    fn serve(&self, request: LinkRequest) -> Pin<Box<dyn Future<Output = LinkAnswer> + Send + '_>> {
         Box::pin(async move {
-            let (space, link) = *self.links.lock().unwrap().get(&request.id)?;
+            let known = self.links.lock().unwrap().get(&request.id).copied();
+            let Some((space, link)) = known else {
+                return LinkAnswer::NotFound;
+            };
             match request.authority.link_ended(space, link).await {
-                Ok(None) => Some(LinkResponse {
+                Ok(None) => LinkAnswer::Served(LinkResponse {
                     content_type: "text/plain".into(),
                     body: Bytes::from_static(b"live"),
                 }),
                 // Ended, or its state cannot be read: never served.
-                _ => None,
+                _ => LinkAnswer::NotFound,
             }
         })
     }
@@ -441,12 +441,14 @@ async fn hosted_authority(env: Env) {
 
 /// A link service double: `rep` is a `repeatable` box (every `GET` serves it), `once` a
 /// `once` box (a `GET` gets instructions, the first `POST` the box, later ones nothing),
-/// `slow` waits until released; anything else is unknown.
+/// `slow` waits until released, `busy` takes no more, and what is posted to `deposit*` is answered
+/// once somebody took it; anything else is unknown.
 struct Boxes {
     redeemed: AtomicBool,
     calls: AtomicUsize,
     posted: Mutex<Vec<Bytes>>,
     release: tokio::sync::Semaphore,
+    taken: Arc<tokio::sync::Semaphore>,
 }
 
 impl Default for Boxes {
@@ -456,19 +458,17 @@ impl Default for Boxes {
             calls: AtomicUsize::new(0),
             posted: Mutex::new(Vec::new()),
             release: tokio::sync::Semaphore::new(0),
+            taken: Arc::new(tokio::sync::Semaphore::new(0)),
         }
     }
 }
 
 impl LinkService for Boxes {
-    fn serve(
-        &self,
-        request: LinkRequest,
-    ) -> Pin<Box<dyn Future<Output = Option<LinkResponse>> + Send + '_>> {
+    fn serve(&self, request: LinkRequest) -> Pin<Box<dyn Future<Output = LinkAnswer> + Send + '_>> {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let answer = |content_type: &str, body: &'static [u8]| {
-                Some(LinkResponse {
+                LinkAnswer::Served(LinkResponse {
                     content_type: content_type.into(),
                     body: Bytes::from_static(body),
                 })
@@ -479,16 +479,27 @@ impl LinkService for Boxes {
                 ("once", true) => {
                     self.posted.lock().unwrap().push(request.body);
                     if self.redeemed.swap(true, Ordering::SeqCst) {
-                        None
+                        LinkAnswer::NotFound
                     } else {
                         answer("application/octet-stream", b"age-box:once")
                     }
                 }
                 ("slow", false) => {
-                    self.release.acquire().await.ok()?.forget();
+                    self.release.acquire().await.unwrap().forget();
                     answer("text/plain", b"late")
                 }
-                _ => None,
+                ("busy", true) => LinkAnswer::Busy,
+                (id, true) if id.starts_with("deposit") => {
+                    let taken = self.taken.clone();
+                    LinkAnswer::Later(Box::pin(async move {
+                        taken.acquire().await.unwrap().forget();
+                        LinkAnswer::Served(LinkResponse {
+                            content_type: "text/plain".into(),
+                            body: Bytes::from_static(b"taken"),
+                        })
+                    }))
+                }
+                _ => LinkAnswer::NotFound,
             }
         })
     }
@@ -513,7 +524,8 @@ fn headers_without_date(reply: &Reply) -> Vec<(String, Vec<u8>)> {
 /// credential) all get one not-found, identical to every other in status, headers and body and
 /// held to the same floor, and a query never reaches the service. A link that stalls fills only
 /// its own share of the links pool: its next fetch is refused `overloaded` while other links
-/// serve. Without a link service every link is not found.
+/// serve. Posters that wait for somebody else's decision hold no worker, however many they are.
+/// Without a link service every link is not found.
 async fn links(env: Env) {
     let boxes = Arc::new(Boxes::default());
     let broker = env
@@ -619,6 +631,36 @@ async fn links(env: Env) {
     for stalled in stalled {
         assert_eq!(stalled.await.unwrap().status, 200);
     }
+
+    let calls = boxes.calls.load(Ordering::SeqCst);
+    let workers = Limits::default().pool_workers;
+    let posters: Vec<_> = (0..=workers)
+        .map(|n| {
+            let https = Https::new(broker.addr, &env.ca);
+            tokio::spawn(async move {
+                let path = format!("/l/deposit{n}");
+                https.request("POST", &path, vec![1], &[]).await
+            })
+        })
+        .collect();
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while boxes.calls.load(Ordering::SeqCst) < calls + workers + 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "every post reaches the service while the others wait"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let other = https.request("GET", "/l/rep", Vec::new(), &[]).await;
+    assert_eq!(other.status, 200, "waiting posters stall no other link");
+    boxes.taken.add_permits(workers + 1);
+    for poster in posters {
+        let reply = poster.await.unwrap();
+        assert_eq!((reply.status, reply.body.as_slice()), (200, &b"taken"[..]));
+    }
+    let busy = https.request("POST", "/l/busy", vec![1], &[]).await;
+    assert_eq!(busy.status, 503);
+    assert!(busy.headers.contains_key("retry-after"));
     broker.stop().await;
 
     let plain = env.start(Start::default()).await;
