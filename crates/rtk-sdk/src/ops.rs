@@ -428,7 +428,12 @@ pub(crate) fn apply_sequenced(
     crate::mention::track(ctx.tx, record.space, header.statement.thread, sender)?;
     crate::derivation::record(ctx, message, sender, body)?;
     if own && !history_only {
-        crate::derivation::tell_members(ctx, message, body)?;
+        // The copy is sequenced whatever becomes of the note about it, and has to be known here
+        // for as long as it is held anywhere.
+        let told = crate::derivation::tell_members(ctx, message, body);
+        if let Err(outcome) = receive::verdict(told)? {
+            tracing::warn!(target: "rtk_sdk", %outcome, "no note about where a copy came from");
+        }
     }
     crate::attachment::record(ctx.tx, message, body)?;
     if !header.statement.burn_class.is_per_principal() {
