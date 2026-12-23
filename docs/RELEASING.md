@@ -73,7 +73,7 @@ An installation remembers its trust and the newest version in three files: `rele
 
 - **Packages.** Move the three files to another directory while no update runs. The next update uses the channel file of the new package.
 - **User install.** Move nothing by hand. Run `rtk install --remove`, which stops the service and deletes the installed programs, the local credential and the three files, and keeps everything else. Install the new package, and run `rtk install`. It pins the new trust.
-- **Gateway.** Stop it with `rtk gateway stop`. Move the three files and the program `rtk-gateway` out of `gateway`, put the new `rtk-gateway.rce` there as `channel.rce`, and run `rtk gateway install`. Leave everything else in that directory.
+- **Gateway.** Stop it with `rtk gateway stop`. Move the three files, `channel.rce` and the program `rtk-gateway` out of `gateway`, and leave everything else in that directory. With the new package installed, run `rtk install` on a user install, which brings the new channel file, and then `rtk gateway install`.
 - **System install.** There is no safe way yet. The installer keeps the trust it pinned for as long as anything is installed, and `--uninstall` deletes every key and secret of the services, which its custodian refuses to back up. Do not uninstall to get around this. The services keep running on the installed version, without updates ([follow-up](FOLLOWUPS.md#integration-and-evidence)).
 
 ## What each party could do alone
@@ -81,7 +81,7 @@ An installation remembers its trust and the newest version in three files: `rele
 | Party | Alone |
 |---|---|
 | Download server | Withhold an update for at most 24 hours. Then the check fails visibly |
-| One signer | Nothing |
+| One signer | Make somebody believe that a build proved something it did not, if that person's `daemon.toml` names the signer's key in `[trust] release_signers` |
 | One witness | Nothing |
 | Log operator, or a thief of the log key | Stop every update. Bring back a signed release that a later one replaced, for installations that have not seen the later one. An installation that has is safe, also after a downgrade |
 | Log operator with one of three witnesses, where two are required | Show one victim a log of their own and keep them on an older signed release, with fresh confirmations. The victim never gets anything the signers did not release |

@@ -6,7 +6,7 @@ Encryption ends at the declared gateway operator. Responses can also be read by 
 
 ## Installing it
 
-Under a daemon, the gateway is installed from its own release channel. The operator's installer puts the channel's pinned trust at `gateway/channel.rce` under the daemon's state directory, in the format `rtkd release-update` uses. `rtk gateway install` then downloads the current release, checks its threshold signatures, release-log inclusion and witnesses, and writes the program only if all of them hold. Running it again updates the gateway and refuses a rollback. `rtk gateway start` runs only a program that still is the accepted release, and an update takes effect at the next start. For development, build it with `cargo build -p rtk-gateway`.
+Under a daemon, the gateway is installed from its own release channel. The `ratatoskr` package brings that channel's trust as `share/ratatoskr/channels/rtk-gateway.rce`, and no caller can name another. `rtk install` keeps a copy at `gateway/channel.rce` under the daemon's state directory, because the installed daemon does not run from the package. A copy that is there already is used first and never replaced. `rtk gateway install` downloads the current release, checks its threshold signatures, release-log inclusion and witnesses, and writes the program only if all of them hold. Running it again updates the gateway and refuses a rollback. `rtk gateway start` runs only a program that still is the accepted release, and an update takes effect at the next start. For development, build it with `cargo build -p rtk-gateway`.
 
 ## Bringing a gateway into service
 
