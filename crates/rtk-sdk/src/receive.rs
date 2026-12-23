@@ -1937,8 +1937,10 @@ pub(crate) fn accept_entry(
     annotation: SignedAnnotation,
 ) -> Result<()> {
     let statement = annotation.verify(&ctx.inner.trust.broker)?.clone();
-    let header = match &entry.state {
-        EntryState::Prepared { header, .. } => header.clone(),
+    let (header, generation) = match &entry.state {
+        EntryState::Prepared {
+            header, generation, ..
+        } => (header.clone(), *generation),
         EntryState::Accepted { .. } => return Ok(()),
         EntryState::Queued | EntryState::Failed(_) => {
             return Err(SdkError::Outcome(Outcome::HeaderMismatch));
@@ -1948,6 +1950,8 @@ pub(crate) fn accept_entry(
         return Err(SdkError::Outcome(Outcome::HeaderMismatch));
     }
     observe_generation(ctx.tx, statement.space, statement.generation)?;
+    // The broker records it with everything it accepts (§4.6).
+    crate::recovery_evidence::confirmed(ctx.tx, generation)?;
     let message = statement.message_ref();
     let identity = ctx.identity()?;
     let mls = match &entry.state {

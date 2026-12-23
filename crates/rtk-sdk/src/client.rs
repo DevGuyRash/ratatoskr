@@ -409,6 +409,7 @@ impl BrokerClient {
     /// Publish a device's current monotonic state after initial space publication.
     pub async fn register_endpoint_state(&self) -> Result<()> {
         let state = self.endpoint.device_state().await?;
+        let generation = state.statement.generation;
         let frame = self
             .domain_request(
                 caps::SIGNATURE_BINDING
@@ -418,7 +419,10 @@ impl BrokerClient {
                 state.statement,
             )
             .await?;
-        rtk_codec::from_slice(&frame.body).map_err(SdkError::from)
+        let () = rtk_codec::from_slice(&frame.body)?;
+        self.endpoint
+            .run(move |ctx| crate::recovery_evidence::confirmed(ctx.tx, generation))
+            .await
     }
 
     /// Wait until a session is established.
