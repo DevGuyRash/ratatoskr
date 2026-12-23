@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
 
 pub async fn reply(daemon: &Daemon, args: &[&str]) -> Value {
+    // Shown when the test fails: which step it had come to.
+    eprintln!("rtk {}", args[..args.len().min(2)].join(" "));
     let (_, value) = daemon.cli(args, None).await;
     value["reply"].clone()
 }
