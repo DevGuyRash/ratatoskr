@@ -24,7 +24,8 @@
 //! A host without a usable `/dev/kvm`, QEMU, its kernel image or the cell init reports T-CELL
 //! unavailable, and veiled uses stay `capability-absent`.
 use crate::cell_guest::{
-    DELIVERY, Delivery, ERROR_SYMBOL, MAX_HEADER_BYTES, MAX_VALUE_BYTES, READY, SYMBOL,
+    DELIVERY, Delivery, ERROR_SYMBOL, MAX_HEADER_BYTES, MAX_VALUE_BYTES, PROGRAM, READY, ROOT,
+    SYMBOL,
 };
 use crate::cells::Placement;
 use crate::value::SecretValue;
@@ -94,13 +95,17 @@ impl Hypervisor {
             return Err("the cell init is not installed");
         }
         let mut base = Cpio::default();
-        for (path, mode) in [("dev", 0o040755), ("cell", 0o040755), ("tmp", 0o041777)] {
+        for (path, mode) in [("dev", 0o040755), ("cell", 0o040755), (ROOT, 0o040755)] {
             base.directory(path, mode);
         }
         // The cell's devices: its one channel, the console and null.
         base.device("dev/ttyS0", 4, 64);
         base.device("dev/console", 5, 1);
         base.device("dev/null", 1, 3);
+        // The veiled program's own root: what its directory provisions goes below it, and so
+        // never replaces the init or a library the init loads.
+        base.directory(&format!("{ROOT}/tmp"), 0o041777);
+        base.device(&format!("{ROOT}/dev/null"), 1, 3);
         let init_bytes = std::fs::read(init).map_err(|_| "the cell init is unreadable")?;
         if expected.is_some_and(|digest| rtk_crypto::sha256(&init_bytes) != digest) {
             return Err("the cell init is not its signed distribution's");
@@ -306,8 +311,9 @@ impl Hypervisor {
         result
     }
 
-    /// The cell's initramfs: its init, and the veiled program's directory with `program`
-    /// placed at `/cell/program`. The program's SHA-256 must be the digest the policy names.
+    /// The cell's initramfs: its init, and below the program's own root the veiled program's
+    /// directory with `program` placed at `/cell/program`. The program's SHA-256 must be the
+    /// digest the policy names.
     fn initramfs(&self, digest: &[u8; 32]) -> Result<tempfile::NamedTempFile, &'static str> {
         let directory = self.programs.join(data_encoding::HEXLOWER.encode(digest));
         let program = std::fs::read(directory.join("program"))
@@ -333,13 +339,10 @@ impl Hypervisor {
             if total > MAX_PROGRAM_BYTES {
                 return Err("the veiled program is too large");
             }
-            cpio.file(
-                relative.to_str().ok_or("a veiled program path")?,
-                0o100755,
-                &bytes,
-            );
+            let relative = relative.to_str().ok_or("a veiled program path")?;
+            cpio.file(&format!("{ROOT}/{relative}"), 0o100755, &bytes);
         }
-        cpio.file("cell/program", 0o100755, &program);
+        cpio.file(&format!("{ROOT}{PROGRAM}"), 0o100755, &program);
         let bytes = cpio.finish();
         let mut file = tempfile::NamedTempFile::new().map_err(|_| "the cell initramfs")?;
         std::io::Write::write_all(&mut file, &bytes).map_err(|_| "the cell initramfs")?;
@@ -505,6 +508,7 @@ impl Cpio {
             self.bytes.push(0);
         }
     }
+    /// A directory whose parents exist.
     fn directory(&mut self, path: &str, mode: u32) {
         if self.directories.insert(path.to_owned()) {
             self.entry(path, mode, (0, 0), &[]);

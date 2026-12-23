@@ -33,10 +33,8 @@ impl IsolatedProcess {
     /// network connection, so every external effect it asks for is performed, journaled and
     /// pinned by its supervisor (PRD §16.2, §16.6). This is what the shipped `rtkd ext-host`
     /// uses, and the only confinement there is.
-    #[cfg(unix)]
-    pub fn from_authenticated_supervisor(
-        stream: &rtk_ipc::AuthenticatedUnixStream,
-    ) -> Result<Self> {
+    #[cfg(any(unix, windows))]
+    pub fn from_authenticated_supervisor(stream: &rtk_ipc::AuthenticatedStream) -> Result<Self> {
         let absent = || Error::Refused(Outcome::CapabilityAbsent);
         let pid = stream.peer_credentials().pid.ok_or_else(absent)?;
         if pid == std::process::id() {

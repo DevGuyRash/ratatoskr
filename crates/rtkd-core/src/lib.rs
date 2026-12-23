@@ -8,9 +8,9 @@
 
 #[cfg(any(unix, windows))]
 pub mod api;
-#[cfg(all(unix, feature = "notify"))]
+#[cfg(all(any(unix, windows), feature = "notify"))]
 pub mod bridge_role;
-#[cfg(all(unix, feature = "notify"))]
+#[cfg(all(any(unix, windows), feature = "notify"))]
 pub mod bridge_worker;
 pub mod ceremony;
 pub mod config;
@@ -21,7 +21,7 @@ pub(crate) mod descriptor;
 #[cfg(any(unix, windows))]
 pub mod endpoint;
 mod error;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod extension;
 pub mod forms;
 pub mod frontend;
@@ -33,7 +33,7 @@ mod identity_authority;
 pub mod lan;
 #[cfg(any(unix, windows))]
 pub mod monitoring;
-#[cfg(all(unix, feature = "notify"))]
+#[cfg(all(any(unix, windows), feature = "notify"))]
 pub mod notify_worker;
 #[cfg(any(unix, windows))]
 pub mod ops;

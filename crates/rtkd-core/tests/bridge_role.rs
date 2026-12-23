@@ -1,4 +1,4 @@
-#![cfg(all(unix, feature = "notify"))]
+#![cfg(all(any(unix, windows), feature = "notify"))]
 //! The bridge process role (PRD §17.5, §17.6): its provisioning names handles and never a
 //! secret, and the process refuses a platform this build cannot serve before it starts.
 #[path = "../../rtk-testkit/src/bin.rs"]

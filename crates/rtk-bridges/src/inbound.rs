@@ -18,7 +18,7 @@ use std::future::Future;
 /// What a source hands over.
 pub enum Inbound {
     Event(VerifiedEvent),
-    #[cfg(all(unix, feature = "email"))]
+    #[cfg(feature = "email")]
     Mail(crate::transport::MailboxEvent),
 }
 
@@ -118,7 +118,7 @@ impl<T> Bridge<T> {
                     .await?;
                 (outbox, replay, typed)
             }
-            #[cfg(all(unix, feature = "email"))]
+            #[cfg(feature = "email")]
             Inbound::Mail(mail) => {
                 let outbox = ingest
                     .accept_mail(&self.endpoint, mail, config.space, now, blobs)
