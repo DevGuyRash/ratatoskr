@@ -225,7 +225,7 @@ impl OperatorFile {
         std::io::Write::write_all(&mut file, bytes)?;
         file.sync_all()?;
         self.check(trial.path(), &candidate)?;
-        writer.replace(held, tempfile::TempPath::from_path(candidate), CHANGED)?;
+        writer.replace(held, tempfile::TempPath::try_from_path(candidate)?, CHANGED)?;
         rtk_crypto::private_fs::sync_directory(parent)?;
         Ok(())
     }

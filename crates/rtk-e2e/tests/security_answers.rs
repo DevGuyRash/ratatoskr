@@ -40,6 +40,8 @@ async fn send(daemon: &Daemon, space: SpaceId, key: u8, text: &str) -> rtk_types
                 reply_to: None,
                 quote: None,
                 mentions: Vec::new(),
+                role_mentions: Vec::new(),
+                automatic: false,
                 refs: Vec::new(),
                 attachments: Vec::new(),
                 wake: WakeLevel::None,
