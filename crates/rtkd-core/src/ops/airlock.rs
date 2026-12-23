@@ -61,6 +61,7 @@ pub(super) fn sent_view(sent: SentIntroduction) -> SentIntroductionView {
             IntroductionStatus::Ended(outcome) => Some(outcome),
             _ => None,
         },
+        ended_by: sent.ended_by,
     }
 }
 
