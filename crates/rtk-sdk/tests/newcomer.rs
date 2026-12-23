@@ -704,6 +704,46 @@ async fn a_newcomer_counts_a_role_whose_editor_left_since() {
     t.close(vec![c, e]).await;
 }
 
+/// Carol met the editor before it had the device that wrote the role, and it left since. What she
+/// holds of it grows by what the others know (§4.3), and the role counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newcomer_counts_a_role_from_a_device_its_editor_added_since() {
+    let t = team(10_141).await;
+    let (mut editor, e) = person(&t, 10_144, &[&t.alice, &t.bob]).await;
+    t.admit(&editor).await;
+    let known = editor.facts.clone();
+    let tablet = editor.link_device(&t.pki, 10_145).await;
+    for member in [&t.alice, &t.bob] {
+        introduce(member, &tablet).await;
+    }
+    let tc = BrokerClient::start(tablet.endpoint.clone(), t.broker.connector());
+    tc.connected(WAIT).await.unwrap();
+    t.admit(&tablet).await;
+    let all = [&t.alice, &t.bob, &editor, &tablet];
+    let editors = write("editors", 0, &["role:create"], &[editor.principal]);
+    t.role(RoleMutation::Create, editors, &all).await;
+    common::confirm_growth(&tablet, t.space).await;
+    let caller = write("caller", 0, &["call:start"], &[t.bob.principal]);
+    let id = tablet
+        .endpoint
+        .write_role(t.space, caller, RoleMutation::Create)
+        .await
+        .unwrap();
+    tc.wait_accepted(id, WAIT).await.unwrap();
+    t.caught_up(&all).await;
+    for device in [tablet.device, editor.device] {
+        let removal = t.alice.endpoint.remove_device(t.space, device).await;
+        t.a.wait_accepted(removal.unwrap(), WAIT).await.unwrap();
+    }
+    let (carol, c) = carol_of(&t, 10_143).await;
+    carol.endpoint.record_principal(known).await.unwrap();
+    t.admit(&carol).await;
+    assert_eq!(t.decision(&carol, "call:start").await.unwrap(), None);
+    t.confirmed(&carol).await;
+    t.agree(&[&t.alice, &t.bob, &carol]).await;
+    t.close(vec![c, e, tc]).await;
+}
+
 /// The policy bundle in force may be the work of a member that no longer administers the space.
 /// Its signature shows who wrote it; that it could then is what the members' log showed them, so
 /// it keeps nobody out who is admitted later.
@@ -1626,12 +1666,17 @@ async fn an_expelled_member_returns_without_what_it_held() {
     t.close(vec![c, e]).await;
 }
 
-/// The host hands Carol a control without its content. She may be behind, says so, and vouches for
-/// nothing. If it was a role, the next anchor stops her and nobody else; if it was nothing of the
+/// The host hands Carol a control without its content, or damaged. She may be behind, says so, and
+/// vouches for nothing. If it was a role, the next anchor stops her and nobody else; if it was nothing of the
 /// state, that anchor settles it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_kept_from_a_control_blames_nobody() {
-    for (seed, role) in [(10_061, true), (10_071, false)] {
+    for (seed, role, damaged) in [
+        (10_061, true, false),
+        (10_071, false, false),
+        (10_151, true, true),
+        (10_161, false, true),
+    ] {
         let t = team(seed).await;
         let (carol, c) = carol_of(&t, seed + 2).await;
         t.with_an_editor(&carol).await;
@@ -1656,7 +1701,10 @@ async fn a_member_kept_from_a_control_blames_nobody() {
         for mut item in t.broker.log(t.space).await {
             if item.annotation.statement.seq > from {
                 if item.annotation.statement.seq == withheld {
-                    item.mls.clear();
+                    match item.mls.last_mut() {
+                        Some(byte) if damaged => *byte ^= 1,
+                        _ => item.mls.clear(),
+                    }
                 }
                 carol.endpoint.process_delivery(item).await.unwrap();
             }
@@ -2396,4 +2444,95 @@ async fn a_member_without_the_admitters_posture_follows_its_admissions() {
     let info = carol.endpoint.space_info(t.space).await.unwrap();
     assert!(info.devices.contains(&dave.device));
     t.close(vec![c, d]).await;
+}
+
+/// The host keeps one control of Alice's from Bob and one of Bob's from Alice, so nobody is left who
+/// missed nothing. Once it behaves again they tell each other what they miss: what the other did
+/// receive and changed nothing is no loss, and both vouch again. If one of the two was a role, they
+/// hold different states and cannot know who is behind: they stay unsure, and nobody is accused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn members_that_each_missed_a_control_settle_it_between_them() {
+    for (seed, role) in [(10_171, false), (10_181, true)] {
+        let clock = clock_at(0);
+        let mut t = team_on(Pki::new(clock.clone()), seed).await;
+        t.away().await;
+        let hers = if role {
+            let write = write("unheard", 0, &["send"], &[t.alice.principal]);
+            t.role(RoleMutation::Create, write, &[&t.alice]).await;
+            t.info_cursor(&t.alice).await
+        } else {
+            aside(&t, &t.alice).await
+        };
+        // Alice's connection is cut; another person's client stands in for it meanwhile.
+        let (_other, spare) = person(&t, seed + 5, &[]).await;
+        std::mem::replace(&mut t.a, spare).close().await;
+        deliver_without(&t, &t.bob, hers).await;
+        t.back().await;
+        let his = aside(&t, &t.bob).await;
+        t.away().await;
+        deliver_without(&t, &t.alice, his).await;
+        let a = BrokerClient::start(t.alice.endpoint.clone(), t.broker.connector());
+        a.connected(WAIT).await.unwrap();
+        std::mem::replace(&mut t.a, a).close().await;
+        t.back().await;
+        for member in [&t.alice, &t.bob] {
+            assert!(!t.is_confirmed(member).await);
+        }
+
+        let (carol, c) = carol_of(&t, seed + 3).await;
+        t.admit(&carol).await;
+        t.caught_up(&[&t.alice, &t.bob, &carol]).await;
+        assert!(!t.is_confirmed(&carol).await);
+        clock.advance(DurationMs::from_mins(6));
+        for (member, client) in [(&t.alice, &t.a), (&t.bob, t.b.as_ref().unwrap())] {
+            let asked = member.endpoint.request_state_confirmations().await.unwrap();
+            for id in asked {
+                client.wait_accepted(id, WAIT).await.unwrap();
+            }
+        }
+        if role {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            t.caught_up(&[&t.alice, &t.bob, &carol]).await;
+            assert!(!t.is_confirmed(&t.bob).await);
+        } else {
+            for member in [&t.alice, &t.bob, &carol] {
+                t.confirmed(member).await;
+            }
+        }
+        for member in [&t.alice, &t.bob, &carol] {
+            assert_eq!(t.state(member).await, SpaceState::Active);
+        }
+        t.close(vec![c]).await;
+    }
+}
+
+/// `member` sends a control that is nothing of the space's state; where it was sequenced.
+async fn aside(t: &Team, member: &Member) -> Seq {
+    let before = t.broker.log(t.space).await.len();
+    member
+        .endpoint
+        .create_thread(t.space, "aside".into())
+        .await
+        .unwrap();
+    eventually(&member.endpoint, || async {
+        t.broker.log(t.space).await.len() > before
+    })
+    .await;
+    t.caught_up(&[member]).await;
+    t.info_cursor(member).await
+}
+
+/// `member`, whose client is stopped, is handed everything it has not applied, `missing` without its
+/// content.
+async fn deliver_without(t: &Team, member: &Member, missing: Seq) {
+    let from = t.info_cursor(member).await;
+    for mut item in t.broker.log(t.space).await {
+        let seq = item.annotation.statement.seq;
+        if seq > from {
+            if seq == missing {
+                item.mls.clear();
+            }
+            member.endpoint.process_delivery(item).await.unwrap();
+        }
+    }
 }
