@@ -9,7 +9,7 @@
     "workflow_dispatch": {
       "inputs": {
         "tests": {
-          "description": "Instead of the whole check: a JSON list of cargo test arguments, one machine each, with NAME=value before them for the environment",
+          "description": "Instead of the whole check: a JSON list with one entry for each machine, \"ci PART\" or cargo test arguments with NAME=value before them for the environment",
           "type": "string",
           "default": "[]"
         },
@@ -220,8 +220,21 @@
           "run": "\"$RUNNER_TEMP/ci-setup/.github/linux/setup.sh\""
         },
         {
+          "name": "Install the supply-chain tools",
+          "if": "${{ startsWith(matrix.tests, 'ci ') }}",
+          "uses": "taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b",
+          "with": {
+            "tool": "cargo-deny@0.22.3,cargo-auditable,cargo-audit@0.23.0,cargo-vet@0.10.5"
+          }
+        },
+        {
           "name": "Fetch the toolchain and locked dependencies",
           "run": "set -euo pipefail\nrustup toolchain install\ncargo fetch --locked\n"
+        },
+        {
+          "name": "Fetch the advisory databases",
+          "if": "${{ startsWith(matrix.tests, 'ci ') }}",
+          "run": "set -euo pipefail\ncargo deny fetch db\ngit clone --depth=1 https://github.com/RustSec/advisory-db.git \"${CARGO_HOME:-$HOME/.cargo}/advisory-db\"\n"
         },
         {
           "name": "Build what the tests start",
@@ -236,7 +249,7 @@
           "env": {
             "TESTS": "${{ matrix.tests }}"
           },
-          "run": "set -euo pipefail\nread -ra words <<< \"$TESTS\"\nsettings=()\nwhile [[ \"${words[0]:-}\" =~ ^[A-Z][A-Z0-9_]*= ]]; do settings+=(\"${words[0]}\"); words=(\"${words[@]:1}\"); done\nstatus=0\nenv \"${settings[@]}\" cargo test --locked --no-fail-fast \"${words[@]}\" 2>&1 | tee \"$RUNNER_TEMP/output.log\" || status=$?\n# A misspelled name runs nothing, and Cargo calls that a success.\nran=\"$(awk '/^test result:/ { sum += $4 + $6 } END { print sum + 0 }' \"$RUNNER_TEMP/output.log\")\"\necho \"$ran tests ran; cargo ended with $status\" | tee -a \"$GITHUB_STEP_SUMMARY\"\n(( ran > 0 )) || { echo 'no test ran' >&2; exit 1; }\nexit \"$status\"\n"
+          "run": "set -euo pipefail\nread -ra words <<< \"$TESTS\"\nsettings=()\nwhile [[ \"${words[0]:-}\" =~ ^[A-Z][A-Z0-9_]*= ]]; do settings+=(\"${words[0]}\"); words=(\"${words[@]:1}\"); done\nstatus=0\nif [[ \"${words[0]:-}\" == ci ]]; then\n  cargo xtask \"${words[@]}\" 2>&1 | tee \"$RUNNER_TEMP/output.log\"\n  exit\nfi\nenv \"${settings[@]}\" cargo test --locked --no-fail-fast \"${words[@]}\" 2>&1 | tee \"$RUNNER_TEMP/output.log\" || status=$?\n# A misspelled name runs nothing, and Cargo calls that a success.\nran=\"$(awk '/^test result:/ { sum += $4 + $6 } END { print sum + 0 }' \"$RUNNER_TEMP/output.log\")\"\necho \"$ran tests ran; cargo ended with $status\" | tee -a \"$GITHUB_STEP_SUMMARY\"\n(( ran > 0 )) || { echo 'no test ran' >&2; exit 1; }\nexit \"$status\"\n"
         },
         {
           "name": "Keep the output",
