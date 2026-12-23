@@ -369,6 +369,15 @@ pub struct EnrollArgs {
     /// With `--issue-ticket`: the ticket enrolls a human's first device.
     #[arg(long, requires = "issue_ticket")]
     pub human: bool,
+    /// With `--issue-ticket`: the ticket enrolls a service, such as a gateway, whose device keys
+    /// OPERATOR holds. Every member of its spaces sees that name.
+    #[arg(
+        long,
+        value_name = "OPERATOR",
+        requires = "issue_ticket",
+        conflicts_with = "human"
+    )]
+    pub operated_by: Option<String>,
     /// Present a handed-over enrollment ticket (`@FILE` reads it) as this device's new
     /// identity, and print the claim to carry back to the issuing device.
     #[arg(long, conflicts_with = "new_device")]
@@ -764,7 +773,14 @@ fn enroll_invocation(args: &EnrollArgs) -> Result<Invocation, SurfaceError> {
     let object = value.as_object_mut().ok_or(SurfaceError::Malformed)?;
     let mut pending = None;
     if args.issue_ticket {
-        let (link, ticket) = crate::ticket::issue(args.human, object.remove("lifetime"));
+        let principal = match &args.operated_by {
+            Some(operator) => TicketPrincipal::Service {
+                operator: operator.clone(),
+            },
+            None if args.human => TicketPrincipal::Human,
+            None => TicketPrincipal::Agent,
+        };
+        let (link, ticket) = crate::ticket::issue(&principal, object.remove("lifetime"));
         object.insert("link".into(), link);
         pending = Some(ticket);
     } else if let Some(handoff) = &args.ticket {

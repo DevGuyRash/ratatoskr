@@ -542,6 +542,26 @@ fn artifact<T: serde::Serialize + serde::de::DeserializeOwned>(
     Rce::new(value).map_err(|_| Error::malformed(name))
 }
 
+/// The kind of principal a ticket creates and who holds its device keys.
+fn ticket_principal(
+    principal: TicketPrincipal,
+) -> Result<(rtk_proto::PrincipalKind, rtk_types::KeyCustody)> {
+    use rtk_proto::PrincipalKind;
+    use rtk_types::KeyCustody;
+    Ok(match principal {
+        TicketPrincipal::Agent => (PrincipalKind::Agent, KeyCustody::PrincipalHeld),
+        TicketPrincipal::Human => (PrincipalKind::Human, KeyCustody::PrincipalHeld),
+        TicketPrincipal::Service { operator } => (
+            PrincipalKind::Service,
+            KeyCustody::OperatedBy(
+                operator
+                    .parse()
+                    .map_err(|_| Error::malformed("service operator"))?,
+            ),
+        ),
+    })
+}
+
 /// One step of an out-of-band device link (§4.3).
 pub(crate) async fn enroll_link(
     runtime: &EndpointRuntime,
@@ -617,14 +637,12 @@ pub(crate) async fn enroll_link(
             lifetime,
         } => {
             org_authority(runtime).await?;
-            let kind = match principal {
-                TicketPrincipal::Agent => rtk_proto::PrincipalKind::Agent,
-                TicketPrincipal::Human => rtk_proto::PrincipalKind::Human,
-            };
+            let (kind, custody) = ticket_principal(principal)?;
             let grant = endpoint
                 .issue_enrollment_ticket(
                     rtk_crypto::X25519Public::from_bytes(recipient),
                     kind,
+                    custody,
                     lifetime,
                 )
                 .await
@@ -900,6 +918,7 @@ pub(crate) async fn enroll_link(
             if principal == runtime.principal() {
                 return Err(Error::denied("re-issue of the authority's own principal"));
             }
+            let (kind, custody) = ticket_principal(kind)?;
             let (authority, client, access) = authority_for(runtime, principal).await?;
             let record = authority_announcement(
                 endpoint,
@@ -921,10 +940,8 @@ pub(crate) async fn enroll_link(
             let grant = endpoint
                 .issue_reissue_ticket(
                     rtk_crypto::X25519Public::from_bytes(recipient),
-                    match kind {
-                        TicketPrincipal::Agent => rtk_proto::PrincipalKind::Agent,
-                        TicketPrincipal::Human => rtk_proto::PrincipalKind::Human,
-                    },
+                    kind,
+                    custody,
                     principal,
                     announcement,
                 )
