@@ -1764,7 +1764,10 @@ async fn reconcile(
     resolution: Resolution,
 ) -> rtk_sdk::Result<()> {
     let runner = EffectRunner::new(member.endpoint.clone());
-    let proposal = match runner.reconcile(client, space, request, resolution).await {
+    let proposal = match runner
+        .reconcile(client, space, request, resolution, String::new())
+        .await
+    {
         Err(SdkError::CeremonyRequired(proposal)) => proposal,
         other => return other,
     };
@@ -1778,6 +1781,15 @@ async fn reconcile(
         .await?;
     let rendered = member.endpoint.proposal(proposal).await?;
     assert!(rendered.text.contains("evidence-gap"), "{}", rendered.text);
+    // Asking again leaves what a person is about to confirm as it is.
+    let again = runner
+        .reconcile(client, space, request, resolution, String::new())
+        .await;
+    assert!(matches!(again, Err(SdkError::CeremonyRequired(same)) if same == proposal));
+    assert_eq!(
+        member.endpoint.proposal(proposal).await?.digest,
+        rendered.digest
+    );
     // A shell the agent shares decides nothing (§20.1).
     let sign = async |channel| {
         member
@@ -1797,8 +1809,15 @@ async fn reconcile(
     assert_eq!(refused.outcome(), Outcome::SeparationRequired);
     let separate = sign(CeremonyChannel::SeparateDevice).await?;
     runner
+        .reconcile_evidence_gap(client, proposal, separate.clone())
+        .await?;
+    // The confirmation is used up with the resolution it made.
+    let twice = runner
         .reconcile_evidence_gap(client, proposal, separate)
         .await
+        .unwrap_err();
+    assert_eq!(twice.outcome(), Outcome::NotFound);
+    Ok(())
 }
 
 struct Team {
@@ -1939,7 +1958,13 @@ async fn a_replacement_without_evidence_of_earlier_attempts_never_executes_until
 
     // A member without `reconcile` cannot resolve it; the owner can, journal-first.
     let refused = replacement
-        .reconcile(&t.c, t.space, request, Resolution::ConfirmedNotDone)
+        .reconcile(
+            &t.c,
+            t.space,
+            request,
+            Resolution::ConfirmedNotDone,
+            String::new(),
+        )
         .await
         .unwrap_err();
     assert_eq!(refused.outcome(), Outcome::PolicyDenied);
@@ -3593,6 +3618,166 @@ async fn an_inbox_names_the_unknown_effect_of_whoever_took_a_request_over() {
     assert_eq!((effect.request, effect.attempt), (request, Some(attempt)));
     assert_eq!(effect.executor, Some(t.carol.device));
     assert_eq!(effect.call_started, None, "her log is not here");
+    t.a.close().await;
+    t.b.close().await;
+    t.c.close().await;
+}
+
+/// Bob's one attempt at an E3 effect whose answer cannot be told, with the journal Alice's device
+/// can replay.
+async fn unknown_effect(t: &Team, tag: u32) -> (RequestId, rtk_types::AttemptId) {
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+    let network = loopback_network(&ca, t.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+    let system = HttpSystem::new(network, Limits::default(), e3_target(&fake));
+    let request =
+        effect_request(&t.alice, &[&t.bob, &t.carol], &t.a, t.space, NOTIFY_E3, tag).await;
+    let bob = EffectRunner::new(t.bob.endpoint.clone());
+    bob.claim(&t.b, t.space, request, Generation(1))
+        .await
+        .unwrap();
+    fake.queue(Disposition::FailAfter(503));
+    assert_eq!(
+        bob.run(&t.b, t.space, request, &system).await.unwrap(),
+        EffectOutcome::OutcomeUnknown { reason: None }
+    );
+    let attempt = bob
+        .journaled_attempt(t.space, request)
+        .await
+        .unwrap()
+        .unwrap()
+        .statement
+        .attempt_id;
+    let alice = EffectRunner::new(t.alice.endpoint.clone());
+    eventually(&t.alice.endpoint, || async {
+        alice.known_attempts(t.space, request).await.unwrap() == [attempt]
+    })
+    .await;
+    (request, attempt)
+}
+
+/// §20.1, §19 step 4. A device that made no attempt itself holds a copy of one and has no log to
+/// tell it of a gap; the broker does. With the token alone it gets a proposal and records nothing.
+/// An outcome that is unknown without any gap stays the reconciler's to settle (§10.2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_token_settles_no_gap_from_a_device_that_did_not_attempt() {
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(4181, PrincipalKind::Agent).await;
+    let alice = EffectRunner::new(t.alice.endpoint.clone());
+    let by_token = async |request, resolution| {
+        alice
+            .reconcile(&t.a, t.space, request, resolution, String::new())
+            .await
+    };
+    let recorded = async || t.broker.evidence_entries(t.space).await.len();
+    let (request, _) = unknown_effect(&t, 11).await;
+
+    // The journal cannot be read: a gap cannot be excluded.
+    let before = recorded().await;
+    let unread = by_token(request, Resolution::ConfirmedNotDone).await;
+    assert!(matches!(unread, Err(SdkError::CeremonyRequired(_))));
+    // It is read, and the broker marked the request when it was restored.
+    t.broker.serve_evidence();
+    t.broker.mark_evidence_gap(request);
+    let marked = by_token(request, Resolution::ConfirmedNotDone).await;
+    assert!(matches!(marked, Err(SdkError::CeremonyRequired(_))));
+    assert_eq!(recorded().await, before, "nothing was recorded");
+
+    let (whole, _) = unknown_effect(&t, 12).await;
+    by_token(whole, Resolution::Abandoned).await.unwrap();
+    assert!(recorded().await > before);
+    t.a.close().await;
+    t.b.close().await;
+    t.c.close().await;
+}
+
+/// What was decided about an attempt is changed by a person only, whoever asks with a token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_token_does_not_reverse_what_was_decided_about_an_attempt() {
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(4191, PrincipalKind::Agent).await;
+    let (request, attempt) = unknown_effect(&t, 13).await;
+    // The person abandons it while the journal cannot be read.
+    reconcile(&t.alice, &t.a, t.space, request, Resolution::Abandoned)
+        .await
+        .unwrap();
+    t.broker.serve_evidence();
+    let before = t.broker.evidence_entries(t.space).await.len();
+    let alice = EffectRunner::new(t.alice.endpoint.clone());
+    for resolution in [Resolution::ConfirmedNotDone, Resolution::ConfirmedDone] {
+        let reversed = alice
+            .reconcile(&t.a, t.space, request, resolution, String::new())
+            .await;
+        let Err(SdkError::CeremonyRequired(proposal)) = reversed else {
+            panic!("a token reversed a decision: {reversed:?}")
+        };
+        let text = t.alice.endpoint.proposal(proposal).await.unwrap().text;
+        assert!(text.contains(&attempt.to_string()), "{text}");
+    }
+    assert_eq!(t.broker.evidence_entries(t.space).await.len(), before);
+    t.a.close().await;
+    t.b.close().await;
+    t.c.close().await;
+}
+
+/// §20: the inbox lists every effect whose outcome is unknown. Its executor's own result is no
+/// outcome: it stays in everybody else's inbox until the journal or a reconciler settles it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_executors_result_does_not_hide_its_unknown_outcome_from_others() {
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(4201, PrincipalKind::Agent).await;
+    t.broker.serve_evidence();
+    let (request, attempt) = unknown_effect(&t, 14).await;
+    let thread = t
+        .bob
+        .endpoint
+        .space_info(t.space)
+        .await
+        .unwrap()
+        .main_thread;
+    let sent = t
+        .bob
+        .endpoint
+        .send_result(
+            t.space,
+            thread,
+            request,
+            ResultStatus::Completed,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    t.b.wait_accepted(sent, WAIT).await.unwrap();
+    eventually(&t.alice.endpoint, || async {
+        t.alice
+            .endpoint
+            .request_result(t.space, request)
+            .await
+            .unwrap()
+            == Some(ResultStatus::Completed)
+    })
+    .await;
+    t.a.synchronize_evidence(t.space).await.unwrap();
+    let named = async || {
+        let inbox = t.alice.endpoint.unknown_effects(Some(t.space)).await;
+        inbox
+            .unwrap()
+            .effects
+            .iter()
+            .any(|effect| effect.request == request && effect.attempt == Some(attempt))
+    };
+    assert!(named().await, "the claim that it completed settles nothing");
+    EffectRunner::new(t.alice.endpoint.clone())
+        .reconcile(
+            &t.a,
+            t.space,
+            request,
+            Resolution::ConfirmedDone,
+            String::new(),
+        )
+        .await
+        .unwrap();
+    assert!(!named().await);
     t.a.close().await;
     t.b.close().await;
     t.c.close().await;

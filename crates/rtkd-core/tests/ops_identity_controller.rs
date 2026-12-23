@@ -5627,7 +5627,7 @@ async fn an_evidence_gap_is_settled_only_by_a_confirmed_decision() {
             request,
             attempt: None,
             resolution: rtk_proto::Resolution::Abandoned,
-            note: String::new(),
+            note: "the agent's words".into(),
         })
         .await
     };
@@ -5640,6 +5640,29 @@ async fn an_evidence_gap_is_settled_only_by_a_confirmed_decision() {
     let text = endpoint.proposal(proposal).await.unwrap().text;
     assert!(text.contains(&request.to_string()) && text.contains("evidence-gap"));
     assert!(text.contains("Abandon it?"), "{text}");
+    assert!(
+        !text.contains("the agent's words"),
+        "what a person confirms never shows the asker's prose: {text}"
+    );
+    let noted = async || {
+        let mut noted = false;
+        for entry in endpoint.history(f.space).await.unwrap() {
+            if entry.kind == rtk_types::Kind::Control
+                && let Reply::Completed { result } = a
+                    .call::<ops::MessageRead>(&MessageRequest {
+                        message: entry.message,
+                    })
+                    .await
+                    .reply
+            {
+                noted |= result
+                    .text
+                    .is_some_and(|text| text.ends_with("the agent's words"));
+            }
+        }
+        noted
+    };
+    assert!(!noted().await, "nothing is said before the decision");
     reported(
         a.call::<ops::Confirm>(&ConfirmRequest {
             secret_grants: vec![],
@@ -5653,6 +5676,13 @@ async fn an_evidence_gap_is_settled_only_by_a_confirmed_decision() {
         endpoint.proposal(proposal).await.is_err(),
         "the decision is spent"
     );
+    tokio::time::timeout(WAIT, async {
+        while !noted().await {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the reason is in the space once the decision was confirmed");
     a.close().await;
     f.close().await;
 }

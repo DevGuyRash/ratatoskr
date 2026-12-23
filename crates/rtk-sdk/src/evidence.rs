@@ -23,6 +23,27 @@ impl crate::BrokerClient {
         .await
     }
 
+    /// Whether the evidence of `request` is known to be complete: `space`'s journal was replayed
+    /// to its present head just now, and the broker holds no gap mark for the request. A broker
+    /// that cannot be asked, or does not know the question, establishes nothing.
+    pub(crate) async fn evidence_is_whole(&self, space: SpaceId, request: RequestId) -> bool {
+        if self.synchronize_evidence(space).await.is_err() {
+            return false;
+        }
+        let Ok(capability) = rtk_proto::caps::SIGNATURE_BINDING.parse() else {
+            return false;
+        };
+        self.domain_request(
+            capability,
+            rtk_broker::endpoint_evidence::EVIDENCE_GAP.into(),
+            rtk_broker::endpoint_evidence::GapRequest { space, request },
+        )
+        .await
+        .ok()
+        .and_then(|frame| rtk_codec::from_slice::<bool>(&frame.body).ok())
+            == Some(false)
+    }
+
     pub(crate) async fn synchronize_evidence_from(
         &self,
         space: SpaceId,

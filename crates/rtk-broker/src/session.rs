@@ -64,6 +64,7 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | crate::read_claim::READ_CLAIM
                 | "retention.policy"
                 | "endpoint.evidence"
+                | crate::endpoint_evidence::EVIDENCE_GAP
                 | core_ops::SEND_ACCEPTED
                 | core_ops::DELIVER
                 | core_ops::RECEIPTS
@@ -1699,6 +1700,9 @@ where
         }
         (caps::SIGNATURE_BINDING, "endpoint.evidence") => Ok(vec![
             crate::endpoint_evidence::handle(shared, &caller, &frame).await?,
+        ]),
+        (caps::SIGNATURE_BINDING, crate::endpoint_evidence::EVIDENCE_GAP) => Ok(vec![
+            crate::endpoint_evidence::gap(shared, &caller, &frame).await?,
         ]),
         (caps::SIGNATURE_BINDING, "endpoint.feeds") => Ok(vec![
             crate::endpoint_feeds::handle(shared, &caller, &frame).await?,

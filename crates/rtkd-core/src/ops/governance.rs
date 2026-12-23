@@ -210,10 +210,24 @@ pub(super) async fn dispatch(
                 rtk_codec::from_slice(&held.proposal.decision).map_err(domain)?
             {
                 let client = endpoint.sequencer().await?;
-                rtk_sdk::EffectRunner::new(endpoint.endpoint().clone())
+                let settled = rtk_sdk::EffectRunner::new(endpoint.endpoint().clone())
                     .reconcile_evidence_gap(&client, input.proposal, confirmation)
-                    .await
-                    .map_err(domain)?;
+                    .await;
+                if let Err(error) = settled {
+                    return match error.outcome() {
+                        outcome @ Outcome::SeparationRequired => crate::api::reported(
+                            operation,
+                            outcome,
+                            None,
+                            Some(super::request::GAP_DECISION),
+                        ),
+                        Outcome::PolicyInputStale => Err(Error::refused(
+                            Outcome::PolicyInputStale,
+                            "a later attempt is on record than the one this decision is about; ask again",
+                        )),
+                        _ => Err(domain(error)),
+                    };
+                }
                 context
                     .changes
                     .send_modify(|value| *value = value.wrapping_add(1));

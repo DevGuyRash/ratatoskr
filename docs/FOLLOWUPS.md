@@ -97,6 +97,7 @@ Source review: `.git/review1-gpt-w2-secrets.md` R4 and its blocked-claim table. 
 
 ## Decisions for the owner to confirm
 
+- **An evidence gap on a single machine** (PRD §20.1). Only a person on a second device of theirs can settle an effect whose evidence is incomplete, so with one machine the gap stays open and visible in `rtk reconcile`.
 - **How long a signed mail counts as its member's own words (decided 23 December 2026: 7 days).**
   - *What the PRD requires:* an inbound event is accepted "inside its replay window" (§17.6), and the replay window is a condition of an ingest milestone (§25 E3). It gives mail no value. For signatures on HTTP events it gives five minutes (§25 C1), which mail delivery cannot keep.
   - *What the code does now:* a mail signed with a key that a member's live mail-signing binding names is `member-verified` if its own signed time is within 7 days before it arrives, and if any recipients it signed include the bridge. Otherwise it enters as `bridge-asserted`, and `message.read` says why. The value is `MAIL_SIGNATURE_WINDOW` in `rtk-types/src/defaults.rs`. It is a constant and no row of §3.9, so no deployment changes it.

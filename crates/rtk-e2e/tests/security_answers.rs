@@ -376,6 +376,11 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
     assert!(!status.success(), "{reply}");
     assert_eq!(reply["reply"]["outcome"], "ceremony-required", "{reply}");
     assert!(reply["reply"]["proposal_id"].is_string(), "{reply}");
+    let way_out = reply["reply"]["reason"].as_str().unwrap();
+    assert!(
+        way_out.contains("rtk enroll --add-device") && way_out.contains("rtkd device confirm"),
+        "{way_out}"
+    );
 
     let guarantee = asked
         .ask(
