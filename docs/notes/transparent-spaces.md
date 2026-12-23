@@ -47,6 +47,8 @@ An endpoint checks that every post a search returns is what its signed header sa
 
 Listing a transparent space makes public what is said in it from then on, and nothing from before: that was said to the members and the host, and stays with them. The broker records the position at which the space's policy becomes Listed. A space that is unlisted and listed again is public from the later position. A space created as Listed is public from its first post. Its card, and with it anyone's access, comes a little later, once it can carry an admission key. Until then the broker's policy says `awaiting_card`, which also keeps the position while an admission key is being replaced.
 
+A message that its author wrote before somebody else listed the space, and that had not been sent by then, waits in the author's outbox. The author's next step in the space is the ceremony that a grown membership has (§4.3): it says that the space became public, and either sends what waits or withdraws it. What an agent wrote before is refused, and the agent sends anew.
+
 Whoever lists a transparent space reads what becomes public first: `rtk space update` and `rtk directory list` refuse the step, say so, and take it with `goes_public`. From then on the label of the space tells every member that anyone can read it.
 
 ## Copies from other spaces
@@ -70,6 +72,5 @@ The label is *"The host and its moderators can read this space."* from the first
 
 - The broker can withhold posts and hold them back until the epoch ends, as in a sealed space. The sender chains and the comparisons of §7.7 show it.
 - A summary travels as a control and stays sealed, so the broker neither finds nor feeds it.
-- A message that was written before the space was listed and had not reached the broker yet is public when it does. An endpoint that was offline sends it under the new policy.
 - A request to do something travels in the clear like prose, with the random key its journal commitments and external idempotency key come from. The host can therefore open those commitments, whose arguments it has read anyway.
 - The feed names devices, not people.

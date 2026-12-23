@@ -978,7 +978,9 @@ pub(crate) fn apply(ctx: &mut Ctx<'_>, space: SpaceId, author: &Author, body: &[
     check_change(ctx, space, &change)?;
     require_list(&record, &change.policy, sender, ctx.now)?;
     if change.group == record.group {
-        record.policy = keep_governance(&record.policy, change.policy);
+        let next = keep_governance(&record.policy, change.policy);
+        crate::transparent::policy_changed(ctx, space, (&record.policy, &next), device)?;
+        record.policy = next;
         record.policy_statement = change.statement;
         space::store(ctx.tx, &record)
     } else {
@@ -1139,7 +1141,9 @@ pub(crate) fn commit_applied(
         if change.base != record.policy.generation {
             return Err(Outcome::PolicyInputStale.into());
         }
-        record.policy = keep_governance(&record.policy, change.policy);
+        let next = keep_governance(&record.policy, change.policy);
+        crate::transparent::policy_changed(ctx, record.space, (&record.policy, &next), device)?;
+        record.policy = next;
         record.group = change.group;
         record.policy_statement = change.statement;
         ctx.tx.delete(PENDING, &key)?;

@@ -119,6 +119,8 @@ struct Inner<P, J> {
     journal_pages: StdMutex<JournalPage>,
     /// The peers in the directory this broker signs.
     peers: StdMutex<Vec<rtk_broker::wire::PeerKey>>,
+    /// What every search of a transparent space finds.
+    found: StdMutex<Vec<rtk_broker::wire::FoundPost>>,
 }
 
 /// The identity-journal pages the in-test broker answers with: each read gets one genuine entry
@@ -193,6 +195,7 @@ where
                 identity_signer: StdMutex::new(None),
                 journal_pages: StdMutex::new(JournalPage::Genuine),
                 peers: StdMutex::new(Vec::new()),
+                found: StdMutex::new(Vec::new()),
             }),
         }
     }
@@ -237,6 +240,11 @@ where
     /// would.
     pub fn sign_identity_logs_with(&self, key: SigningKey) {
         *self.inner.identity_signer.lock().unwrap() = Some(key);
+    }
+
+    /// What every search of a transparent space finds from now on, genuine or not.
+    pub fn set_found(&self, posts: Vec<rtk_broker::wire::FoundPost>) {
+        *self.inner.found.lock().unwrap() = posts;
     }
 
     /// The peers named in the directory this broker signs.
@@ -678,6 +686,13 @@ where
                     }
                 }
             }]);
+        }
+        if frame.is::<rtk_broker::wire::SpaceSearch>() {
+            let results = rtk_broker::wire::SpaceSearchResults {
+                posts: self.inner.found.lock().unwrap().clone(),
+                continue_before: None,
+            };
+            return Some(vec![Frame::wrap(frame.corr, &results).ok()?]);
         }
         if frame.is::<SessionResume>() {
             let resume: SessionResume = frame.open().ok()?;

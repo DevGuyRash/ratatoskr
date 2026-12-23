@@ -216,11 +216,35 @@ async fn admission(env: Env) {
     );
     refusal(&mut alice, &exposed).await;
     // The kind in the header is the body's, whichever of the two is the harmless one.
-    let mut disguised = clear_message(&alice_id, forum, 1, &Spec::text(), text("prose"));
-    let mut statement = disguised.header.statement.clone();
-    statement.kind = Kind::Reaction;
-    disguised.header = Signed::sign(statement, &alice_id.key).unwrap();
-    refusal(&mut alice, &disguised).await;
+    // Everything else about such a message is genuine: its author committed to this very body.
+    let target = accepted.annotation.statement.message_ref();
+    for (payload, claimed) in [
+        (text("prose"), Kind::Reaction),
+        (reaction(target, ReactionToken::Agree), Kind::Text),
+    ] {
+        let mut disguised = clear_message(&alice_id, forum, 1, &Spec::text(), payload);
+        let clear = ClearMessage::decode(&disguised.mls).unwrap();
+        let body = clear
+            .open(&disguised.header, &alice_id.key.verifying_key())
+            .unwrap();
+        let mut statement = disguised.header.statement.clone();
+        statement.kind = claimed;
+        statement.content_commitment = rtk_crypto::commit(
+            &body.franking_key,
+            &statement.commitment_input().unwrap(),
+            &body.encode().unwrap(),
+        );
+        disguised.header = Signed::sign(statement, &alice_id.key).unwrap();
+        let plaintext = clear.plaintext().to_vec();
+        disguised.mls = ClearMessage::sign(&disguised.header, 1, plaintext, &alice_id.key)
+            .unwrap()
+            .encode()
+            .unwrap();
+        assert_eq!(
+            refusal(&mut alice, &disguised).await,
+            Outcome::HeaderMismatch
+        );
+    }
 
     assert_eq!(
         texts(&found(&mut bob, &query(forum, "")).await, &[&alice_id]),

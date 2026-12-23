@@ -1931,6 +1931,9 @@ impl Endpoint {
     /// proposal's ID (§20.1); a confirmation from a shell on a CC-3 host is refused where the
     /// space requires a separated channel and labeled otherwise. A confirmation of an earlier
     /// growth covers no later one: the answer is `ceremony-required` with what is pending now.
+    ///
+    /// What was written before a transparent space became public waits for the same ceremony. To
+    /// decline it withdraws those messages.
     pub async fn acknowledge_membership(
         &self,
         space: SpaceId,
@@ -1956,7 +1959,22 @@ impl Endpoint {
                         &proposal,
                         &confirmation,
                         growth_separation(&record),
-                    )?;
+                    );
+                    let unpublished = crate::transparent::unpublished(ctx, space)?;
+                    let completed = match completed {
+                        Err(declined @ SdkError::Outcome(Outcome::DeclinedByRecipientPolicy))
+                            if !unpublished.is_empty() =>
+                        {
+                            crate::outbox::withdraw(ctx, unpublished)?;
+                            crate::transparent::publish_decided(ctx, space)?;
+                            ctx.tx.delete(kind::PROPOSAL, proposal.id.as_bytes())?;
+                            return Ok(Err(declined));
+                        }
+                        completed => completed?,
+                    };
+                    crate::outbox::sign_again(ctx, unpublished)?;
+                    record = load(ctx.tx, space)?;
+                    crate::transparent::publish_decided(ctx, space)?;
                     ctx.tx.delete(kind::PROPOSAL, proposal.id.as_bytes())?;
                     label = Some(completed);
                 }
@@ -2064,7 +2082,8 @@ pub struct MembershipChanges {
     pub added: Vec<DeviceCertificate>,
     /// Devices removed since.
     pub removed: Vec<DeviceId>,
-    /// Under `expansion: hold`, the proposal a human confirms in a ceremony before sending.
+    /// Under `expansion: hold`, or when something written before the space became public waits,
+    /// the proposal a human confirms in a ceremony before sending.
     pub proposal: Option<rtk_proto::Proposal>,
     /// Exactly what is shown; a ceremony confirmation's digest covers this text.
     pub rendered: String,
@@ -2138,6 +2157,7 @@ fn growth_proposal(
                 })
                 .collect(),
             removed: removed.to_vec(),
+            public: !crate::transparent::unpublished(ctx, record.space)?.is_empty(),
         });
     // A decision nobody took in its window is asked again in the next one: a human away for
     // longer than one window can still confirm, and until then their sends stay paused.
@@ -2160,7 +2180,8 @@ pub(crate) fn changes(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<Members
     let proposal = growth_proposal(ctx, record, &added, &removed)?;
     let rendered = crate::ceremony::render(&proposal)?.text;
     let held = record.policy.policy.expansion_hold
-        && record.membership_generation > record.acknowledged_generation;
+        && record.membership_generation > record.acknowledged_generation
+        || !crate::transparent::unpublished(ctx, record.space)?.is_empty();
     Ok(MembershipChanges {
         added,
         removed,
@@ -2175,8 +2196,9 @@ pub(crate) fn pending_growth(
     id: rtk_types::ProposalId,
 ) -> Result<Option<rtk_proto::Proposal>> {
     for record in all(ctx.tx)? {
-        if record.policy.policy.expansion_hold
+        if (record.policy.policy.expansion_hold
             && record.membership_generation > record.acknowledged_generation
+            || !crate::transparent::unpublished(ctx, record.space)?.is_empty())
             && let Some(proposal) = changes(ctx, &record)?.proposal
             && proposal.id == id
         {
