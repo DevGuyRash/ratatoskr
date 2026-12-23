@@ -1769,6 +1769,36 @@ async fn teams() {
     r.close().await;
 }
 
+/// The owner of `daemon` writes `text` in `space` and says nothing of where it may go.
+async fn writes(daemon: &Daemon, space: SpaceId, text: &str) {
+    let mut key = [0; 16];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut key);
+    let mut request: serde_json::Value = serde_json::from_str::<serde_json::Value>(include_str!(
+        "../../rtk-api/tests/golden/requests.json"
+    ))
+    .unwrap()["message.send"]
+        .take();
+    request["space"] = serde_json::json!(space);
+    request["text"] = text.into();
+    request["idempotency_key"] = serde_json::json!(rtk_types::RequestId::from_bytes(key));
+    assert!(request["derivative_policy"].is_null());
+    let sent = daemon
+        .call::<ops::MessageSend>(&serde_json::from_value(request).unwrap())
+        .await
+        .reply;
+    assert!(
+        matches!(
+            sent,
+            Reply::Completed { .. }
+                | Reply::Reported {
+                    outcome: Outcome::DurablyQueued,
+                    ..
+                }
+        ),
+        "{sent:?}"
+    );
+}
+
 /// A person texts the bridge's number to talk to Bob: a bridged pair opens, and what the two say
 /// goes only between them, while the bridge's other conversation goes on (PRD §17.6 "Start
 /// talking").
@@ -1824,6 +1854,138 @@ async fn start_talking() {
         false
     })
     .await;
+    // Bob opted in to every bridge of this operator there, so his plain answer reaches the caller.
+    let texted = |to: &'static str, text: &'static str| {
+        let fake = &r.fake;
+        move || async move {
+            fake.posts()
+                .iter()
+                .any(|post| post.to == to && post.text.contains(text))
+        }
+    };
+    writes(&r.bob, pair, "yes, it is").await;
+    awaited(
+        "the caller to read Bob's answer",
+        texted(caller, "yes, it is"),
+    )
+    .await;
+
+    // Carol opted in to nothing, and asks about whoever contacts her. The bridged conversation she is
+    // offered says where her words would go, and to accept it is her opt-in, for it alone.
+    let (carol, pki) = (&r.base.carol, &r.base.world.pki);
+    let asks = rtk_proto::ConsentRule::new(
+        rtk_proto::ConsentSubject::Anyone,
+        rtk_proto::ConsentAction::Contact,
+        rtk_proto::ConsentDecision::Ask,
+        None,
+        rtk_proto::ConsentScope::Global,
+        Some(
+            pki.now()
+                .saturating_add(rtk_types::DurationMs::from_days(29)),
+        ),
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    let kept = [
+        rtk_proto::ConsentAction::Admission,
+        rtk_proto::ConsentAction::Dispatch,
+        rtk_proto::ConsentAction::Wake,
+    ];
+    carol.narrow_consent(pki, vec![asks], &kept).await;
+    let carols = Daemon::start_for(&r.base, carol, r.base.c.clone()).await;
+    let carols_worker = BridgeWorker::start(carols.context.clone());
+    let other = "+15550100066";
+    let ask = format!("talk {}", world::CAROL_HANDLE);
+    let ask = r
+        .fake
+        .text_message(&r.url, "TALK3", other, &ask, &[], seconds());
+    assert_eq!(r.delivers(&ask).await, 200);
+    let held = world::until(&carol.endpoint, || async {
+        let held = completed(
+            carols
+                .call::<ops::AirlockList>(&Default::default())
+                .await
+                .reply,
+        );
+        held.held.into_iter().next()
+    })
+    .await;
+    let proposal = completed(
+        carols
+            .call::<ops::ProposalGet>(&rtk_api::dto::ProposalRequest {
+                proposal: held.proposal,
+            })
+            .await
+            .reply,
+    )
+    .proposal
+    .decode()
+    .unwrap();
+    let shown = rtk_sdk::render_proposal(&proposal).unwrap().text;
+    for part in [
+        other,
+        "SMS",
+        "What you write there is sent to",
+        "can stay there after a burn",
+        "for this conversation alone",
+    ] {
+        assert!(shown.contains(part), "{part}: {shown}");
+    }
+    confirm(&carols, carol, held.proposal).await;
+    let theirs = held.space;
+    awaited("Carol to join", || async {
+        carol.endpoint.space_info(theirs).await.is_ok()
+    })
+    .await;
+    writes(&carols, theirs, "Carol here").await;
+    awaited("the other caller to read it", texted(other, "Carol here")).await;
+    // She takes it back, and what she writes afterwards does not reach the phone.
+    let version = completed(
+        carols
+            .call::<ops::ConsentList>(&Default::default())
+            .await
+            .reply,
+    )
+    .version;
+    let withdrawn = carols
+        .call::<ops::ConsentWithdraw>(&rtk_api::dto::ConsentNarrowRequest {
+            base_version: version,
+            changes: vec![rtk_api::dto::ConsentNarrowChange::WithdrawBridge {
+                target: rtk_proto::BridgeTarget::Platform {
+                    platform: Platform::Sms.name().into(),
+                    operator: OPERATOR.into(),
+                },
+                scope: rtk_proto::ConsentScope::Space(theirs),
+            }],
+        })
+        .await
+        .reply;
+    assert!(
+        matches!(
+            withdrawn,
+            Reply::Reported {
+                outcome: Outcome::DurablyQueued,
+                ..
+            }
+        ),
+        "{withdrawn:?}"
+    );
+    writes(&carols, theirs, "for nobody's phone").await;
+    awaited(
+        "the placeholder",
+        texted(other, rtk_bridges::outbound::WITHHELD_PLACEHOLDER),
+    )
+    .await;
+    assert!(
+        !r.posted()
+            .iter()
+            .any(|text| text.contains("nobody's phone"))
+    );
+    carols_worker.shutdown().await;
+    carols.close().await;
+
     // Nothing of it reached the space the bridge mirrors.
     assert!(r.heard().await.is_empty());
     let there = r

@@ -636,11 +636,13 @@ impl Endpoint {
     pub async fn sync_bridge_consent(
         &self,
         space: SpaceId,
-        candidates: Vec<BridgeCandidate>,
+        mut candidates: Vec<BridgeCandidate>,
     ) -> Result<Option<crate::OutboxId>> {
         self.run_changed(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
             let me = ctx.principal()?;
+            // The bridge of a bridged pair is its member from the start, and is announced nowhere.
+            candidates.extend(pair_of(ctx, space)?.map(|pair| pair.candidate()));
             let named: BTreeSet<rtk_types::RegistrationId> = opted_in(ctx, space, candidates)?
                 .into_iter()
                 .map(|candidate| candidate.registration)
@@ -686,7 +688,7 @@ impl Endpoint {
     ) -> Result<rtk_proto::DerivativePolicy> {
         let candidates = self
             .run(move |ctx| {
-                Ok(crate::bridge_approval::held(ctx.tx, space)?
+                let attached = crate::bridge_approval::held(ctx.tx, space)?
                     .into_values()
                     .filter(|row| row.ended.is_none() && ctx.now < row.attachment.expires)
                     .map(|row| {
@@ -696,8 +698,9 @@ impl Endpoint {
                             attachment.platform,
                             &attachment.operator,
                         )
-                    })
-                    .collect::<Vec<_>>())
+                    });
+                let pair = pair_of(ctx, space)?.map(|pair| pair.candidate());
+                Ok(attached.chain(pair).collect::<Vec<_>>())
             })
             .await?;
         let mut policy = rtk_proto::DerivativePolicy::default();
@@ -718,30 +721,103 @@ impl Endpoint {
     }
 }
 
-/// Those of `candidates` this principal's manifest opts in to: a live rule names the bridge, and
-/// none withholds it. A withdrawal stands beside the opt-in it takes back, and it wins (PRD §12.9
-/// "deny over ask over allow").
+/// The bridge of a bridged pair this principal is the counterpart of (PRD §6.11).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct PairBridge {
+    registration: rtk_types::RegistrationId,
+    platform: String,
+    operator: String,
+    /// The person accepted the conversation in a ceremony that said what they write goes to the
+    /// platform: their opt-in, for this pair alone (PRD §12.9 "For a human, the endpoint offers the
+    /// opt-in as a ceremony").
+    accepted: bool,
+}
+impl PairBridge {
+    fn candidate(&self) -> BridgeCandidate {
+        BridgeCandidate::new(self.registration, self.platform.clone(), &self.operator)
+    }
+}
+const PAIR_BRIDGE: &str = "bridged-pair-bridge";
+
+fn pair_of(ctx: &crate::endpoint::Ctx<'_>, space: SpaceId) -> Result<Option<PairBridge>> {
+    let me = ctx.principal()?;
+    let Some(crate::SpaceKind::BridgedPair {
+        platform,
+        counterpart,
+        ..
+    }) = crate::space::find(ctx.tx, space)?.map(|record| record.policy.kind)
+    else {
+        return Ok(None);
+    };
+    Ok(ctx
+        .tx
+        .get::<PairBridge>(PAIR_BRIDGE, space.as_bytes())?
+        .filter(|pair| counterpart == me && pair.platform == platform))
+}
+
+impl Endpoint {
+    /// Keep which bridge carries the bridged pair `pair`, whose invitation `bridge`, attached to
+    /// `via`, made under `registration`, and whether this principal accepted it in a ceremony. Call
+    /// it while the acceptance waits for its Welcome: it is read from there.
+    pub async fn keep_bridged_pair(
+        &self,
+        pair: SpaceId,
+        registration: rtk_types::RegistrationId,
+        via: SpaceId,
+        bridge: PrincipalId,
+    ) -> Result<()> {
+        self.run(move |ctx| {
+            let attachment = crate::bridge_approval::held(ctx.tx, via)?
+                .into_values()
+                .find(|row| row.attachment.bridge == bridge && row.ended.is_none())
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?
+                .attachment;
+            // An agent's opt-in is a rule its controller signed, and nothing else (PRD §25 F3).
+            let human =
+                ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Human;
+            let accepted = human && crate::space::accepted_in_ceremony(ctx.tx, pair)?;
+            ctx.tx.put(
+                PAIR_BRIDGE,
+                pair.as_bytes(),
+                &PairBridge {
+                    registration,
+                    platform: attachment.platform,
+                    operator: attachment.operator,
+                    accepted,
+                },
+            )
+        })
+        .await
+    }
+}
+
+/// Those of `candidates` this principal opts in to: a live rule of their manifest names the bridge,
+/// or they accepted the bridged pair it carries, and no rule withholds it. A withdrawal stands
+/// beside the opt-in it takes back, and it wins (PRD §12.9 "deny over ask over allow").
 fn opted_in(
     ctx: &crate::endpoint::Ctx<'_>,
     space: SpaceId,
     candidates: Vec<BridgeCandidate>,
 ) -> Result<Vec<BridgeCandidate>> {
-    let Some(manifest) = ctx
+    let rules = ctx
         .tx
         .get::<rtk_proto::ConsentManifest>(crate::store::kind::SINGLETON, b"consent-manifest")?
-    else {
-        return Ok(Vec::new());
-    };
+        .map_or_else(Vec::new, |manifest| manifest.rules);
+    let accepted = pair_of(ctx, space)?
+        .filter(|pair| pair.accepted)
+        .map(|pair| pair.registration);
     let any = |judge: fn(&rtk_proto::ConsentRule, SpaceId, Timestamp, &BridgeCandidate) -> bool,
                candidate: &BridgeCandidate| {
-        manifest
-            .rules
+        rules
             .iter()
             .any(|rule| judge(rule, space, ctx.now, candidate))
     };
     Ok(candidates
         .into_iter()
-        .filter(|candidate| any(names_bridge, candidate) && !any(withholds_bridge, candidate))
+        .filter(|candidate| {
+            (any(names_bridge, candidate) || accepted == Some(candidate.registration))
+                && !any(withholds_bridge, candidate)
+        })
         .collect())
 }
 
