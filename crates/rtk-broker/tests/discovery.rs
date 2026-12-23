@@ -31,6 +31,7 @@ on_both! {
     a_principal_lists_and_unlists_again_and_its_listing_survives_restarts => relisting;
     a_card_published_through_a_crash_is_listed_after_it => card_through_crash;
     join_requests_are_rate_limited_per_identity_and_org => join_requests;
+    joins_are_rate_limited_per_joining_identity => joins;
     nothing_is_enumerable_and_every_not_found_is_uniform => non_discoverability;
     kt_answers_exact_matches_only => key_transparency;
     operator_kt_bootstrap_survives_restart_and_closes_on_conflict => bootstrap_kt;
@@ -710,6 +711,40 @@ async fn card_through_crash(env: Env) {
     let listed = search(&https, "survivor").await;
     assert_eq!(listed, vec![card], "the listing and its card both survived");
     process.stop().await;
+}
+
+/// How often one principal joins spaces is limited, whoever admits it (§13.3); others are
+/// unaffected.
+async fn joins(env: Env) {
+    let broker = env
+        .start(Start {
+            rates: RateLimits {
+                joins: Rate {
+                    count: 2,
+                    per_ms: 3_600_000,
+                },
+                ..RateLimits::default()
+            },
+            ..Start::default()
+        })
+        .await;
+    let owner_id = env.org.identity();
+    let (busy, other) = (env.org.identity(), env.org.identity());
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let mut last = None;
+    for _ in 0..3 {
+        let space = create_space(&mut owner).await;
+        let add = commit(&owner_id, space, 0, Generation(1), &[&busy], &[]);
+        last = Some((space, owner.call(&add).await));
+    }
+    let (space, third) = last.unwrap();
+    assert!(
+        retry_after(&third).is_some(),
+        "a third space within the hour, whoever admits it"
+    );
+    add_members(&mut owner, space, 0, &[&other]).await;
+    owner.close().await;
+    broker.stop().await;
 }
 
 /// Join requests go only to Listed or Unlisted spaces that accept them and land as notices in

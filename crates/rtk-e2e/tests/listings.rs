@@ -126,7 +126,7 @@ async fn admitted(daemon: &Daemon, space: SpaceId, request: rtk_types::RequestId
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_space_is_listed_joined_by_request_and_unlisted_from_the_cli() {
-    let (daemons, _, broker) = daemons(3).await;
+    let (daemons, me, broker) = daemons(3).await;
     let [owner, _, outsider] = &daemons[..] else {
         panic!("three daemons");
     };
@@ -205,6 +205,8 @@ async fn a_space_is_listed_joined_by_request_and_unlisted_from_the_cli() {
     );
     assert!(declared.dormant_capable);
 
+    bounced_and_answered(owner, outsider, space, me).await;
+
     // A member without `list` cannot take the space out of the directory.
     let (outcome, _) = rtk(outsider, &["directory", "unlist"], json!({"space": space})).await;
     assert_eq!(outcome, Some(Outcome::PolicyDenied));
@@ -278,4 +280,60 @@ async fn an_admission_agent_lets_a_requester_in_under_the_label_that_was_shown()
     );
     drop(daemons);
     broker.shutdown().await;
+}
+
+/// `member` refuses a request of `owner`: both see the bounce with the message it cites, `owner`
+/// answers it, and it says when the message is gone (§13.3).
+async fn bounced_and_answered(
+    owner: &Daemon,
+    member: &Daemon,
+    space: SpaceId,
+    owner_id: rtk_types::PrincipalId,
+) {
+    let _: Committed = done(
+        member,
+        &["consent", "narrow"],
+        json!({"base_version": 1, "changes": [{"kind": "add-deny", "subject": {"principal": owner_id},
+            "action": "dispatch", "scope": "global", "bridge": null}]}),
+    )
+    .await;
+    let threads: Page<ThreadView> = done(owner, &["thread", "list"], requests(space)).await;
+    let deadline = rtk_env::Clock::now(&rtk_env::SystemClock)
+        .saturating_add(rtk_types::DurationMs::from_mins(10));
+    let _: RequestView = done(
+        owner,
+        &["request", "submit"],
+        json!({"space": space, "thread": threads.items[0].thread, "operation": "send",
+            "request": rtk_types::RequestId::from_bytes([31; 16]), "args": {"text": "prune"},
+            "capability_ref": null, "parent_request": null, "deadline": deadline, "wake": "none",
+            "targets": [], "idempotency_key": rtk_types::RequestId::from_bytes([32; 16]),
+            "independently_reproducible_evidence": false}),
+    )
+    .await;
+    let signals = async |daemon: &Daemon| {
+        let page: Page<ReputationInput> =
+            done(daemon, &["reputation", "inspect"], requests(space)).await;
+        page.items
+    };
+    let seen = eventually(async || signals(owner).await.pop()).await;
+    assert_eq!(
+        signals(member).await,
+        [seen.clone()],
+        "both read one signal"
+    );
+    assert_eq!(seen.subject, owner_id);
+    assert_eq!(seen.observation, ReputationObservation::Bounce);
+    assert_eq!(seen.weight_permille, 1000);
+    assert!(seen.evidence_available);
+    let answer = json!({"evidence": seen.evidence, "response": "Sent to the wrong space."});
+    let (outcome, _) = rtk(owner, &["reputation", "respond"], answer.clone()).await;
+    assert_eq!(outcome, Some(Outcome::DurablyQueued));
+    let (outcome, _) = rtk(member, &["reputation", "respond"], answer).await;
+    assert_eq!(outcome, Some(Outcome::NotFound), "only its subject answers");
+    let response = eventually(async || signals(member).await.pop()?.response).await;
+    let message: MessageView =
+        done(member, &["message", "read"], json!({"message": response})).await;
+    assert_eq!(message.text.as_deref(), Some("Sent to the wrong space."));
+    let _: Committed = done(owner, &["burn"], json!({"message": seen.evidence})).await;
+    eventually(async || (!signals(member).await.pop()?.evidence_available).then_some(())).await;
 }

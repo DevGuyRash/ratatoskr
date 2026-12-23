@@ -2838,7 +2838,7 @@ where
         {
             return Err(BrokerError::refused(Outcome::NotAdmitted));
         }
-        self.limit_joins(&commit, now).await?;
+        self.limit_joins(&caller, &commit, now).await?;
         let request = SendRequest {
             sender_device: caller.device,
             space: self.space,
@@ -3658,25 +3658,32 @@ where
 
     /// How often a principal joins spaces is limited per identity and per org (§13.3), whoever
     /// admits it. A further device of a present member is no join.
-    async fn limit_joins(&self, commit: &MembershipCommit, now: Timestamp) -> BrokerResult<()> {
+    async fn limit_joins(
+        &self,
+        caller: &Caller,
+        commit: &MembershipCommit,
+        now: Timestamp,
+    ) -> BrokerResult<()> {
         let members = self.roster.principals();
-        let mut seen = BTreeSet::new();
-        for permission in &commit.permissions {
-            let joining = &permission.statement;
-            if joining.consent.is_none()
-                || members.contains(&joining.principal)
-                || !seen.insert(joining.principal)
-            {
-                continue;
-            }
-            let probationary = self
-                .shared
-                .probationary(joining.org, joining.principal)
-                .await?;
+        let joining: BTreeSet<_> = commit
+            .adds
+            .iter()
+            .map(|added| added.statement.principal)
+            .filter(|principal| !members.contains(principal))
+            .collect();
+        for principal in joining {
+            // The joining device's own permission names its org; without one, whoever admits it
+            // answers for it.
+            let org = commit
+                .permissions
+                .iter()
+                .find(|permission| permission.statement.principal == principal)
+                .map_or(caller.org, |permission| permission.statement.org);
+            let probationary = self.shared.probationary(org, principal).await?;
             let rates = &self.shared.rates;
             if !self.shared.limiter.allow_principal(
                 "join",
-                (joining.principal, joining.org, probationary),
+                (principal, org, probationary),
                 rates.joins,
                 rates,
                 now,

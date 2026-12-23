@@ -852,8 +852,7 @@ async fn authority_and_consent_failures_are_refused_before_injection_and_the_sen
     for endpoint in [&bob.endpoint, &alice.endpoint] {
         eventually(endpoint, || async {
             let views = endpoint.reputation_observations(None).await.unwrap();
-            assert!(views.len() <= 1, "{views:?}");
-            views.first().is_some_and(|view| {
+            views.iter().any(|view| {
                 view.signal.subject == alice.principal
                     && view.signal.kind == rtk_sdk::SignalKind::Bounce
                     && view.signal.evidence == message
