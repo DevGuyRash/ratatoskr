@@ -6,7 +6,9 @@ use common::{Member, WAIT, eventually, introduce, system_pki};
 use rtk_kt::{KtAttribute, KtEntry};
 use rtk_policy::SpaceTemplate;
 use rtk_proto::PrincipalKind;
-use rtk_sdk::{BrokerClient, Endpoint, JoinDecision, OfferedSecret, SecretConsent, SpaceKind};
+use rtk_sdk::{
+    BrokerClient, Endpoint, JoinDecision, OfferedSecret, SecretConsent, SecretStanding, SpaceKind,
+};
 use rtk_types::{
     CustodianClass, DurationMs, EnforcementClass, Generation, HasOutcome, MraClass, Outcome,
     PrincipalId, SecretHandleId, SpaceId, UseClass, defaults,
@@ -316,6 +318,96 @@ async fn nobody_takes_or_blocks_another_creators_handle() {
         "a relay nobody can vouch for does not hold up the creator"
     );
     for client in [creators, agents, firsts, rivals] {
+        client.close().await;
+    }
+}
+
+/// A secret stands only while its creator, who alone can revoke it, is in its space: once they are
+/// out it is over for everybody, and whoever removes them can say how many that ends. For
+/// somebody who is not in the space, it never stood (§7.11 "Revoke").
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_secret_ends_with_its_creators_membership() {
+    let pki = system_pki();
+    let broker = pki.sqlite_broker();
+    let owner = Member::enroll(&pki, 7261, PrincipalKind::Human).await;
+    let creator = Member::enroll(&pki, 7262, PrincipalKind::Human).await;
+    let agent = Member::enroll(&pki, 7263, PrincipalKind::Agent).await;
+    let outsider = Member::enroll(&pki, 7264, PrincipalKind::Agent).await;
+    for (a, b) in [(&owner, &creator), (&owner, &agent), (&creator, &agent)] {
+        introduce(a, b).await;
+    }
+    let owners = BrokerClient::start(owner.endpoint.clone(), broker.connector());
+    let creators = BrokerClient::start(creator.endpoint.clone(), broker.connector());
+    let agents = BrokerClient::start(agent.endpoint.clone(), broker.connector());
+    for client in [&owners, &creators, &agents] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let space = space_with(&pki, &owner, &owners, &[&creator, &agent]).await;
+    let handle = SecretHandleId::from_bytes([61; 16]);
+    let custodian = rtk_crypto::X25519Secret::generate(&mut rtk_crypto::SeededRng::from_u64(7265));
+    let payload = rtk_proto::SecretPayload {
+        handle: rtk_types::SecretHandle::new(
+            handle,
+            "shared".into(),
+            rtk_types::SecretKind::Token,
+            Vec::new(),
+            None,
+            pki.now().saturating_add(DurationMs::from_days(1)),
+            Vec::new(),
+        ),
+        envelopes: vec![rtk_proto::SecretEnvelope {
+            device: agent.device,
+            custodian_key: custodian.public_key(),
+            envelope: rtk_crypto::hpke_seal(&custodian.public_key(), b"custody", b"", b"sealed")
+                .unwrap(),
+        }],
+        policy: vec![1],
+    };
+    let thread = creator
+        .endpoint
+        .space_info(space)
+        .await
+        .unwrap()
+        .main_thread;
+    let sent = creator
+        .endpoint
+        .send(rtk_sdk::Compose::new(
+            space,
+            thread,
+            rtk_proto::Payload::Secret(payload),
+        ))
+        .await
+        .unwrap();
+    creators.wait_accepted(sent, WAIT).await.unwrap();
+    let shared = async || {
+        owner
+            .endpoint
+            .shared_secrets(space, creator.principal)
+            .await
+            .unwrap()
+    };
+    eventually(&owner.endpoint, || async { shared().await == 1 }).await;
+    let standing = async |member: &Member| {
+        member
+            .endpoint
+            .secret_standing(space, handle, creator.principal)
+            .await
+            .unwrap()
+    };
+    assert_eq!(standing(&agent).await, SecretStanding::Stands);
+    assert_eq!(standing(&outsider).await, SecretStanding::Ended);
+    let removal = owner
+        .endpoint
+        .remove_device(space, creator.device)
+        .await
+        .unwrap();
+    owners.wait_accepted(removal, WAIT).await.unwrap();
+    eventually(&agent.endpoint, || async {
+        standing(&agent).await == SecretStanding::Ended
+    })
+    .await;
+    assert_eq!(shared().await, 0, "over already");
+    for client in [owners, creators, agents] {
         client.close().await;
     }
 }

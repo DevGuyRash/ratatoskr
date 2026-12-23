@@ -139,6 +139,14 @@ pub(crate) fn uses(payload: &SecretPayload) -> Uses {
 fn handle_key(space: SpaceId, handle: SecretHandleId) -> Vec<u8> {
     [space.as_bytes().as_slice(), handle.as_bytes()].concat()
 }
+/// The creator who first offered `handle` in `space`, where this device read that offer.
+pub(crate) fn offered_by(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    handle: SecretHandleId,
+) -> Result<Option<PrincipalId>> {
+    ctx.tx.get(OFFERED_BY, &handle_key(space, handle))
+}
 fn consent_key(space: SpaceId, device: DeviceId, secret: &[u8; 32]) -> Vec<u8> {
     [space.as_bytes().as_slice(), device.as_bytes(), secret].concat()
 }
@@ -245,7 +253,7 @@ pub(crate) fn answer(
     );
     // Every member notes whose handle it is, asked or not: each may be asked about it later.
     let named = handle_key(record.space, handle);
-    let known: Option<PrincipalId> = ctx.tx.get(OFFERED_BY, &named)?;
+    let known = offered_by(ctx, record.space, handle)?;
     if known.is_none() && creator == sender {
         ctx.tx.put(OFFERED_BY, &named, &creator)?;
     }
@@ -554,7 +562,7 @@ impl Endpoint {
                 .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
             let sender = crate::facts::principal_of(ctx.tx, held.header.statement.sender_device)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-            let known: Option<PrincipalId> = ctx.tx.get(OFFERED_BY, &handle_key(space, handle))?;
+            let known = offered_by(ctx, space, handle)?;
             if known.is_some_and(|known| known != creator) {
                 return Err(Outcome::PolicyDenied.into());
             }

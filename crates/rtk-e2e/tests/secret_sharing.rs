@@ -966,6 +966,25 @@ async fn a_person_gives_agents_a_credential_that_one_of_them_relays() {
         .unwrap();
     eventually("the end of what it held there", || ended(left)).await;
 
+    // ---- Whoever leaves is told what ends with them ----
+    // `left` still stands as far as its creator's device knows.
+    let leaving = person
+        .daemon
+        .call::<ops::SpaceLeave>(&SpaceRequest { space })
+        .await
+        .reply;
+    assert!(
+        matches!(
+            &leaving,
+            Reply::Reported {
+                outcome: Outcome::LeavePending,
+                reason: Some(reason),
+                ..
+            } if reason.contains("1 secrets you shared")
+        ),
+        "{leaving:?}"
+    );
+
     // ---- The value is in nothing an endpoint, the person's daemon or the broker stored ----
     let scanner = CanaryScanner::new([canary]).unwrap();
     let databases = [&person, &b, &c, &d].map(|party| party.member.dir.path().to_owned());

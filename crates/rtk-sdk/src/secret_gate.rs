@@ -364,6 +364,46 @@ impl Endpoint {
             .ok_or(SdkError::Outcome(Outcome::CeremonyRequired))?;
         Ok((key, controllers))
     }
+    /// How many secrets of `creator`'s that went to somebody else in `space` still stand, by the
+    /// messages this device holds: what ends for everybody when its creator is no longer there.
+    pub async fn shared_secrets(&self, space: SpaceId, creator: PrincipalId) -> Result<u32> {
+        self.run(move |ctx| {
+            let mut handles = std::collections::BTreeSet::new();
+            let messages: Vec<(Vec<u8>, crate::receive::MessageRecord)> =
+                ctx.tx.scan(crate::store::kind::MESSAGE, space.as_bytes())?;
+            for (_, held) in messages {
+                if held.sender != creator || !held.has_content() {
+                    continue;
+                }
+                let body = crate::receive::held_body(ctx.tx, &held)?;
+                let rtk_proto::Payload::Secret(secret) = body.payload else {
+                    continue;
+                };
+                let handle = secret.handle.id();
+                let mut to_others = false;
+                for envelope in &secret.envelopes {
+                    to_others |= crate::facts::principal_of(ctx.tx, envelope.device)?
+                        .is_some_and(|recipient| recipient != creator);
+                }
+                // A share this principal only relayed is its creator's.
+                if to_others
+                    && secret.handle.expiry() > ctx.now
+                    && crate::secret_consent::offered_by(ctx, space, handle)?
+                        .is_none_or(|known| known == creator)
+                {
+                    handles.insert(handle);
+                }
+            }
+            let mut standing_now = 0;
+            for handle in handles {
+                if standing(ctx, space, handle, creator)? != SecretStanding::Ended {
+                    standing_now += 1;
+                }
+            }
+            Ok(standing_now)
+        })
+        .await
+    }
     /// Whether the secret `handle` that `creator` made in `space` still stands, by the feeds this
     /// device applied.
     pub async fn secret_standing(

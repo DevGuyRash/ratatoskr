@@ -2149,7 +2149,11 @@ async fn reveal(
             "secret reveal recipient",
         ));
     }
-    peer(&context)?.releases_to_named_keys()?;
+    if peer(&context)?.releases_to_named_keys().is_err() {
+        return Err(Error::absent(
+            "this custodian stands apart from the daemon and cannot verify whose key a reveal goes to; read the value at its source, where it was issued",
+        ));
+    }
     let client = endpoint.sequencer().await?;
     client.refresh_authority().await.map_err(domain)?;
     endpoint
