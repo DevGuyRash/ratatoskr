@@ -353,6 +353,8 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
         assert!(!held.burned && !held.revoked, "somebody else ended it");
     }
 
+    let before = backup(homes[2].path());
+
     // ---- A rotation ends the value for whoever it leaves out (§7.11 "rotate") ----
     assert_eq!(given(&person, &[(who(&b), 7)], Some(handle)).await, handle);
     eventually("the next generation at the agent it goes to", || async {
@@ -421,6 +423,17 @@ async fn what_a_person_gives_agents_ends_for_each_of_them_when_it_is_taken_back(
         find_refused(&person, &phone, plan.proposal.unwrap()).await,
         "the rotation that waited does not bring it back"
     );
+
+    // ---- A custodian brought back from before all that is told again (§7.11 "Backups") ----
+    let (c_custodian, c_peer) = separate_custodian(before.path()).await;
+    assert!(!ended(&c_custodian, revoked).await, "it knows of no end");
+    let (member, state) = c.stop().await;
+    let c = Party::resume(&world, member, state, Some(apart(c_peer))).await;
+    eventually("the ends at the restored custodian", || async {
+        ended(&c_custodian, revoked).await && c_custodian.explain(handle).await.unwrap().burned
+    })
+    .await;
+    assert!(!ended(&c_custodian, left).await, "another secret stands");
 
     // ---- The recipient's own rule decides, and nothing moves without it (§12.9) ----
     sdk::refuse_secrets(&world.pki, &c.member).await;

@@ -44,12 +44,15 @@ where
 pub async fn separate_custodian(directory: &std::path::Path) -> (Custodian, RemoteCustodian) {
     let machine = rtk_crypto::MachineId::detect().unwrap();
     let key = rtk_crypto::MachineKey::load_or_create(&directory.join("machine.key")).unwrap();
-    let keys = rtk_crypto::FileKeyStore::create(
-        &directory.join("keys.rce"),
+    let (file, unlock) = (
+        directory.join("keys.rce"),
         rtk_crypto::Unlock::MachineKey(&key),
-        Default::default(),
-        &machine,
-    )
+    );
+    let keys = if file.exists() {
+        rtk_crypto::FileKeyStore::open(&file, unlock, &machine)
+    } else {
+        rtk_crypto::FileKeyStore::create(&file, unlock, Default::default(), &machine)
+    }
     .unwrap();
     let clock = Arc::new(rtk_env::SystemClock);
     let custodian = Custodian::open(CustodianConfig {
@@ -126,6 +129,24 @@ pub async fn separate_custodian(directory: &std::path::Path) -> (Custodian, Remo
     };
     let remote = RemoteCustodian::connect(&config).await.unwrap();
     (custodian, remote)
+}
+
+/// A backup of the custodian in `directory` as it is now: its database and its keys, for
+/// [`separate_custodian`] to start from.
+pub fn backup(directory: &std::path::Path) -> tempfile::TempDir {
+    let copy = rtk_testkit::private_tempdir().unwrap();
+    let database = rusqlite::Connection::open(directory.join("custodian.db")).unwrap();
+    let to = copy.path().join("custodian.db");
+    database
+        .execute("VACUUM INTO ?1", [to.to_str().unwrap()])
+        .unwrap();
+    for entry in std::fs::read_dir(directory).unwrap() {
+        let name = entry.unwrap().file_name();
+        if name.to_str().unwrap().starts_with("keys.rce") || name == "machine.key" {
+            std::fs::copy(directory.join(&name), copy.path().join(&name)).unwrap();
+        }
+    }
+    copy
 }
 
 /// A member with its daemon, whose reception of secrets runs as `rtkd run` runs it.
@@ -350,8 +371,10 @@ pub fn credential(
     recipients: &[(PrincipalId, u64)],
     relay_to: &[PrincipalId],
 ) -> Value {
-    let golden: Value =
-        serde_json::from_slice(include_bytes!("../../../rtk-api/tests/golden/requests.json")).unwrap();
+    let golden: Value = serde_json::from_slice(include_bytes!(
+        "../../../rtk-api/tests/golden/requests.json"
+    ))
+    .unwrap();
     let mut metadata = golden["secret.put"]["metadata"].clone();
     metadata["space"] = json!(space);
     metadata["display_name"] = "deploy token".into();
