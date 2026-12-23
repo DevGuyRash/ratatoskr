@@ -936,7 +936,8 @@ async fn a_request_into_a_host_confidential_space_is_not_approved_without_a_comp
     let c = api::Api::start(f.dirs[2].path(), f.members[2].clone()).await;
     let request = api::completed(
         c.call::<ops::Join>(&JoinRequest {
-            space: f.space,
+            space: Some(f.space),
+            link: None,
             note: "let me in".into(),
             introduction: None,
         })
