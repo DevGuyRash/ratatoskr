@@ -625,7 +625,10 @@ impl Running {
     async fn copy_of(&self, message: MessageRef) -> rtk_api::dto::BurnCopyView {
         let burned = completed(
             self.alice
-                .call::<ops::Burn>(&rtk_api::dto::BurnRequest { message })
+                .call::<ops::Burn>(&rtk_api::dto::BurnRequest {
+                    message,
+                    preserve_for_report: None,
+                })
                 .await
                 .reply,
         );
