@@ -410,7 +410,7 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let record = space::load(ctx.tx, space)?;
             let me = ctx.principal()?;
-            if !approval::named_approvers(&record, &[]).contains(&me) {
+            if !approval::named_approvers(&record, &[], ctx.now).contains(&me) {
                 return Ok(Vec::new());
             }
             let asks: Vec<(Vec<u8>, Ask)> = ctx.tx.scan(kind::APPROVAL_ASK, space.as_bytes())?;

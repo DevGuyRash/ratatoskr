@@ -60,7 +60,7 @@ impl crate::Endpoint {
     ) -> Result<BTreeSet<PrincipalId>> {
         self.run(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
-            Ok(named_approvers(&record, &excluded))
+            Ok(named_approvers(&record, &excluded, ctx.now))
         })
         .await
     }
