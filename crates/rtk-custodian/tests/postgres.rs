@@ -128,3 +128,49 @@ async fn takeover_rejects_a_consistent_postgres_rollback() {
     );
     assert_eq!(custodian.halted().await, Some(Outcome::PolicyDenied));
 }
+
+/// SEC-7.11-BACKUP (PostgreSQL): replacing the store for a restore keeps the original until the
+/// restore succeeds, wherever a crash falls. An original set aside comes back whole over a
+/// partial restore; setting aside again never puts the partial one in its place; and once the
+/// restore is kept, no original waits.
+#[tokio::test]
+async fn a_store_replaced_for_a_restore_is_never_lost_to_a_crash_on_postgres() {
+    use rtk_custodian::replaced_store::{discard_aside, put_back, set_aside};
+    let cluster = match PgCluster::start().await {
+        Ok(cluster) => cluster,
+        Err(skip) => return skip.report(),
+    };
+    let pool = pool(&cluster).await;
+    let env = Env::new();
+    let original = open(&env, &pool).await;
+    let creator = Creator::new(1);
+    let policy = token_policy(&creator, &original, env.now());
+    let mut value = b"acme_".to_vec();
+    value.extend(data_encoding::HEXLOWER.encode(&random16()).bytes());
+    import(&original, &creator, &policy, &value, env.now()).await;
+    let identity = original.identity();
+    drop(original);
+    // An ordinary start puts nothing back.
+    put_back(&pool).await.unwrap();
+    assert_eq!(open(&env, &pool).await.identity(), identity);
+
+    // A restore begins in the empty place, crashes, and begins again.
+    for _ in 0..2 {
+        set_aside(&pool).await.unwrap();
+        let partial = open(&Env::new(), &pool).await;
+        assert_ne!(partial.identity(), identity);
+    }
+    put_back(&pool).await.unwrap();
+    let back = open(&env, &pool).await;
+    assert_eq!(back.identity(), identity);
+    assert!(back.explain(policy.handle).await.is_ok());
+    drop(back);
+
+    // A restore that is kept leaves no original for a later start to put back.
+    set_aside(&pool).await.unwrap();
+    let kept_env = Env::new();
+    let kept = open(&kept_env, &pool).await.identity();
+    discard_aside(&pool).await.unwrap();
+    put_back(&pool).await.unwrap();
+    assert_eq!(open(&kept_env, &pool).await.identity(), kept);
+}

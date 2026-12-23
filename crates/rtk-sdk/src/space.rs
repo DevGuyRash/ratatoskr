@@ -1617,7 +1617,7 @@ impl Endpoint {
                 };
                 if facts::load(ctx.tx, peer)?
                     .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
-                    .device_set_with_trust(ctx.now, &ctx.inner.trust)?
+                    .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?
                     .active_devices()
                     .next()
                     .is_none()
@@ -3233,7 +3233,7 @@ fn accept_from_airlock(
     let me = ctx.principal()?;
     let devices = facts::load(ctx.tx, me)?
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
-        .device_set_with_trust(ctx.now, &ctx.inner.trust)?;
+        .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
     crate::ceremony::complete(
         &proposal,
         &confirmation,
@@ -3348,6 +3348,7 @@ pub(crate) fn check_admission(
     let kt_trust = crate::space_management::admission_trust(&trust.kt, record)?;
     let evidence = |judged_at| {
         candidate_facts.kt_evidence(
+            tx,
             candidate.device,
             &kt_trust,
             trust,
@@ -3413,7 +3414,7 @@ pub(crate) fn check_admission(
     let request = AdmissionRequest {
         certificate: entry.certificate.clone(),
         certificate_signer: entry.signer,
-        device_set: candidate_facts.device_set_with_trust(now, trust)?,
+        device_set: candidate_facts.device_set_with_trust(tx, now, trust)?,
         kt,
         kt_max_staleness: record.policy.kt_max_staleness,
         // The deployment's own log may have no witnesses for the space to require (§7.6).
@@ -3424,7 +3425,7 @@ pub(crate) fn check_admission(
         },
         policy_generation: authorization.statement.policy_generation,
         committer: authorization,
-        committer_device_set: committer_facts.device_set_with_trust(now, trust)?,
+        committer_device_set: committer_facts.device_set_with_trust(tx, now, trust)?,
         committer_certificate: committer_entry.certificate.clone(),
         committer_device_key: committer.device_key,
         label: record.policy.label,
@@ -3604,6 +3605,9 @@ fn admit_device(
             .policy
             .invitation_right(me.principal, requested.is_some(), ctx.now)?
     };
+    if let Some(right) = right_name(admission_right) {
+        outbox::require_lasting(ctx, &record, right)?;
+    }
     let replaces = readmission.then_some(candidate.device);
     if let Some(intent) = requested {
         crate::join::verify_intent(
@@ -3822,6 +3826,9 @@ pub(crate) fn remove_device(
     } else {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     };
+    if let Some(right) = right {
+        outbox::require_lasting(ctx, &record, right)?;
+    }
     let header = outbox::commit_header(ctx, &mut record)?;
     let keys = ctx.inner.keys();
     let signer = keys.mls();

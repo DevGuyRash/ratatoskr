@@ -70,7 +70,7 @@ impl IdentityCard {
     /// devices the log does not show, so it waits here for a lookup that shows them.
     fn provable(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Self> {
         let card = Self::of(ctx, principal)?.ok_or(Outcome::PolicyInputStale)?;
-        if !card.facts.in_log(None, ctx.now, &ctx.inner.trust)? {
+        if !card.facts.in_log(ctx.tx, None, ctx.now, &ctx.inner.trust)? {
             tracing::info!(target: "rtk_sdk", %principal, "the log does not show the devices of somebody to introduce");
             return Err(Outcome::PolicyInputStale.into());
         }
@@ -87,7 +87,7 @@ impl IdentityCard {
         let held = facts::load(ctx.tx, principal)?;
         if !self
             .facts
-            .in_log(held.as_ref(), ctx.now, &ctx.inner.trust)?
+            .in_log(ctx.tx, held.as_ref(), ctx.now, &ctx.inner.trust)?
         {
             return Err(Outcome::NotAdmitted.into());
         }
@@ -311,7 +311,7 @@ impl Endpoint {
         self.run(move |ctx| {
             let listed = facts::load(ctx.tx, inviter)?
                 .ok_or(Outcome::NotAdmitted)?
-                .lists(device, ctx.now, &ctx.inner.trust)?;
+                .lists(ctx.tx, device, ctx.now, &ctx.inner.trust)?;
             if !listed {
                 return Err(Outcome::PolicyInputStale.into());
             }

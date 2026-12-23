@@ -398,7 +398,11 @@ async fn a_stranger_joins_300_members() {
     for seed in 0..299 {
         let member = Member::enroll(&world.pki, 20_000 + seed, PrincipalKind::Human).await;
         introduce(alice, &member).await;
-        let invitation = alice.endpoint.invite(space, member.principal).await.unwrap();
+        let invitation = alice
+            .endpoint
+            .invite(space, member.principal)
+            .await
+            .unwrap();
         let offer = match member
             .endpoint
             .consider_invitation(invitation)

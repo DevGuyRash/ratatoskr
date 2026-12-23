@@ -9,19 +9,27 @@ const STATUS: &[u8] = b"transparency-status";
 const EXPECTED: &[u8] = b"expected-own-kt-entry";
 const OPERATORS: &str = "monitored-operator";
 
+/// The entry this endpoint's owner approved, or its own enrollment, with the custodian this
+/// device itself certified: §7.6 alerts on a custodian key the principal's endpoints did not add.
 fn expected_entry(ctx: &crate::endpoint::Ctx<'_>) -> Result<KtEntry> {
-    if let Some(expected) = ctx.tx.get(kind::SINGLETON, EXPECTED)? {
-        return Ok(expected);
+    let mut expected = match ctx.tx.get(kind::SINGLETON, EXPECTED)? {
+        Some(expected) => expected,
+        None => {
+            let identity = ctx.identity()?;
+            KtEntry {
+                principal: ctx.principal()?,
+                devices: vec![identity.certificate.statement],
+                custodian_keys: Vec::new(),
+                credentials: vec![identity.credential.statement.clone()],
+                controller_set: identity.credential.statement.controller_set,
+                attributes: Vec::new(),
+            }
+        }
+    };
+    if let Some(own) = crate::custodian_kt::own(ctx)? {
+        crate::custodian_kt::publish(&mut expected, ctx.inner.device, Some(&own));
     }
-    let identity = ctx.identity()?;
-    Ok(KtEntry {
-        principal: ctx.principal()?,
-        devices: vec![identity.certificate.statement],
-        custodian_keys: Vec::new(),
-        credentials: vec![identity.credential.statement.clone()],
-        controller_set: identity.credential.statement.controller_set,
-        attributes: Vec::new(),
-    })
+    Ok(expected)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -329,7 +337,7 @@ impl Endpoint {
             .run(move |ctx| {
                 crate::facts::load(ctx.tx, principal)?
                     .ok_or(SdkError::Outcome(Outcome::NotFound))?
-                    .log_current(ctx.now, &ctx.inner.trust)
+                    .log_current(ctx.tx, ctx.now, &ctx.inner.trust)
             })
             .await?;
         if current {
@@ -368,9 +376,9 @@ impl Endpoint {
                     };
                     let (now, trust) = (ctx.now, &ctx.inner.trust);
                     let shown = if parties.contains(&member) {
-                        facts.log_current(now, trust)?
+                        facts.log_current(ctx.tx, now, trust)?
                     } else {
-                        facts.in_log(None, now, trust)?
+                        facts.in_log(ctx.tx, None, now, trust)?
                     };
                     if !shown {
                         due.push(member);

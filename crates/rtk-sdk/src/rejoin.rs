@@ -134,7 +134,7 @@ pub(crate) fn startup(
         return Ok(StartupState::NotEnrolled);
     };
     let key_status = match facts::load(tx, identity.certificate.statement.principal)? {
-        Some(facts) => match facts.device_set_with_trust(now, trust) {
+        Some(facts) => match facts.device_set_with_trust(tx, now, trust) {
             Ok(set)
                 if set
                     .device(local.device)

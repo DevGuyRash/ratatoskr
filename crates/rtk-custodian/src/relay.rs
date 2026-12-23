@@ -64,7 +64,8 @@ impl Custodian {
             }
             None => None,
         };
-        let me = self.inner.keys.custodian_id();
+        // What the policy, and so every reader of the relay certificate, calls this custodian.
+        let me = self.inner.keys.named_in(&record.bundle.policy);
         let recipient_id = CustodianId::from(call.request.recipient.custodian_key);
         let uses = u64::from(call.request.uses.unwrap_or(0));
         // The child's partition is the one slice its policy names: the relayer's endpoint chose
@@ -129,6 +130,7 @@ impl Custodian {
                     observed_capabilities: &observed,
                     leakage: LeakTransfer {
                         source: record.leak_slice,
+                        owner: keys.ledger_owner(),
                         child: child_leak,
                         // The child receives half of this custodian's leakage slice: bits move
                         // with the budget, never copied.

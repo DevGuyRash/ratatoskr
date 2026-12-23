@@ -1,6 +1,9 @@
 # Decryption with a sealed key over a CCA-secure format only (openpgp), every failure collapsed to
 # one `decrypt-failed`. The plaintext returns to the caller: the use is a read right over
 # everything encrypted to that key, and the handle says so.
+# Which keys work: a key block whose primary key and subkeys are all Ed25519 or X25519
+# (Curve25519). One with any RSA, NIST-curve, Ed448 or X448 key imports, and every use of it
+# answers `decrypt-failed`.
 id = "openpgp-decrypt"
 domain = "openpgp-decrypt"
 kind = "decrypt"
