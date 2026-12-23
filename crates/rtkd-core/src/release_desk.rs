@@ -349,13 +349,12 @@ pub fn channel(configuration: &ReleaseConfiguration) -> Result<Vec<u8>> {
     rtk_codec::to_vec(configuration).map_err(domain)
 }
 
-/// A channel file in words, for a person to compare with the copy they keep: who pins it trusts
-/// exactly these keys. Values that a party chose are quoted, so that none can imitate a line.
-pub fn describe_channel(channel: &Path) -> Result<String> {
+/// The trust in a channel file, or alone as `rtk install --system` pins it, in words: for a person
+/// to compare with the copy they keep. Who pins it trusts exactly these keys. Values that a party
+/// chose are quoted, so that none can imitate a line.
+fn describe_trust(trust: &rtk_kt::ReleaseTrust) -> String {
     use std::fmt::Write;
-    let channel: ReleaseConfiguration = read(channel)?;
     let hex = |bytes: &[u8]| data_encoding::HEXLOWER.encode(bytes);
-    let trust = &channel.trust;
     let mut text = String::new();
     // Writing to a string cannot fail.
     let _ = writeln!(text, "Log: {:?}", trust.origin);
@@ -389,6 +388,20 @@ pub fn describe_channel(channel: &Path) -> Result<String> {
         );
     }
     let _ = writeln!(text, "Log operator: {:?}", trust.witnesses.host_operator);
+    text
+}
+
+/// A file that only holds a trust, in words.
+pub fn show_trust(trust: &Path) -> Result<String> {
+    Ok(describe_trust(&read(trust)?))
+}
+
+/// A channel file in words: its trust, and what it says about the download.
+pub fn show_channel(channel: &Path) -> Result<String> {
+    use std::fmt::Write;
+    let channel: ReleaseConfiguration = read(channel)?;
+    let hex = |bytes: &[u8]| data_encoding::HEXLOWER.encode(bytes);
+    let mut text = describe_trust(&channel.trust);
     let _ = writeln!(text, "Served at: {:?}", channel.endpoint);
     for address in &channel.addresses {
         let _ = writeln!(text, "  at address {address}");
@@ -402,7 +415,11 @@ pub fn describe_channel(channel: &Path) -> Result<String> {
     }
     let _ = match &channel.installer_artifact {
         Some(artifact) if artifact.digest == [0; 32] => {
-            writeln!(text, "Accepts nothing older than: {}", artifact.version + 1)
+            writeln!(
+                text,
+                "Accepts nothing older than: {}",
+                artifact.version.saturating_add(1)
+            )
         }
         Some(artifact) => writeln!(
             text,

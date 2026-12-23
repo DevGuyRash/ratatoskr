@@ -687,6 +687,21 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
         update("existing.rce", "existing").unwrap(),
         "package bytes 3"
     );
+    // Both final files read like the channel that was signed with, up to what they add.
+    let alone = run(&["release", "show", "--trust", &path("trust.rce")]).unwrap();
+    let alone = String::from_utf8(alone).unwrap();
+    let signed_with = shown("channel.rce");
+    assert!(signed_with.starts_with(&alone), "{alone}");
+    let digest = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(b"package bytes 1"));
+    let differing: Vec<String> = shown("existing.rce")
+        .lines()
+        .filter(|line| !signed_with.lines().any(|signed| signed == *line))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        differing,
+        [format!("Updates: version 1 with digest {digest}")]
+    );
     let trust: rtk_kt::ReleaseTrust =
         rtk_codec::from_slice(&std::fs::read(path("trust.rce")).unwrap()).unwrap();
     assert_eq!(trust.origin, origin);

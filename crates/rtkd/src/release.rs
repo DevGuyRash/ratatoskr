@@ -146,10 +146,13 @@ pub enum Step {
         #[arg(long)]
         trust_output: Option<PathBuf>,
     },
-    /// Print a channel file in words, to compare with the copy you keep.
+    /// Print a channel file, or a trust alone, in words, to compare with the copy you keep.
     Show {
+        #[arg(long, required_unless_present = "trust", conflicts_with = "trust")]
+        channel: Option<PathBuf>,
+        /// What `--trust-output` wrote.
         #[arg(long)]
-        channel: PathBuf,
+        trust: Option<PathBuf>,
     },
     /// Log a release the signers signed, or witness the current one again, and write what
     /// installations fetch.
@@ -321,8 +324,13 @@ pub fn run(step: Step) -> Result<()> {
             std::fs::write(output, channel)?;
             Ok(())
         }
-        Step::Show { channel } => {
-            print!("{}", desk::describe_channel(&channel)?);
+        Step::Show { channel, trust } => {
+            let text = match (channel, trust) {
+                (Some(channel), _) => desk::show_channel(&channel)?,
+                (None, Some(trust)) => desk::show_trust(&trust)?,
+                (None, None) => return Err(malformed("--channel or --trust")),
+            };
+            print!("{text}");
             Ok(())
         }
         Step::Publish {
