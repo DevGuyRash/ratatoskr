@@ -33,7 +33,7 @@ One mechanism carries both kinds of state, and one module owns it.
 
 Everything a member may, except vouch. PRD §7.7 defines *unchecked* as "Shown. Agents continue according to their policy" and reserves stopping for *contradicted*, "authenticated evidence conflicts". §4.10's `policy-input-stale` is for an input older than its freshness bound; the newcomer's is as fresh as its committer's. Refusing work until a second holder answers would let one absent member stop every newcomer, which the owner's second requirement forbids. So it sends, joins calls, dispatches, edits roles it may edit and admits others; every member judges what it sends by its own state. What it hands on is marked: the next newcomer can see that its committer was itself unconfirmed, and counts nobody behind that committer as a second source.
 
-The state is shown and never dressed up: `SpaceInfo::confirmation`, `space.get` and `space.list` (`confirmation`), `rtk space show`, and the comparison state, which stays `unchecked` however many epoch comparisons succeed. A label does not rely on an unconfirmed speaking policy: until confirmation it says that speaking activity may be visible to the forwarder (LR-17).
+The state is shown and never dressed up: `SpaceInfo::confirmation`, `space.get` and `space.list` (`confirmation`), `rtk space get`, and the comparison state, which stays `unchecked` however many epoch comparisons succeed. A label does not rely on an unconfirmed speaking policy: until confirmation it says that speaking activity may be visible to the forwarder (LR-17).
 
 ## Why a sealed control and not a GroupContext extension
 
