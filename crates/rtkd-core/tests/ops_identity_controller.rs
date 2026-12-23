@@ -836,7 +836,7 @@ async fn a_consent_replacement_from_elsewhere_keeps_what_this_device_blocked() {
         panic!("the reply names the block it lifts: {reply:?}");
     };
     assert!(
-        reason.contains("lifts what was blocked on this device: secrets"),
+        reason.contains("lifts what was blocked on this device: Secrets"),
         "{reason}"
     );
     assert_eq!(consent_of(&daemon).await.rules, lifted.rules);

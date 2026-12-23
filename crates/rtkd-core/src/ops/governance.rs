@@ -613,7 +613,7 @@ pub(super) async fn dispatch(
                 .filter(|_| first)
                 .map(|rule| {
                     let rule = rtk_policy::RuleRef::from_rule(rule);
-                    format!("{} by {}", rule.action, rule.subject)
+                    format!("{:?} by {}", rule.action, rule.subject)
                 })
                 .collect::<Vec<_>>();
             let lifted = (!lifted.is_empty()).then(|| {
