@@ -44,6 +44,9 @@
 //! [`BurnRequest`](rtk_proto::BurnRequest) the broker's burn path consumes.
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "calls")]
+pub mod calls;
+
 pub mod public_fetch;
 /// Canonical managed-quote digest from the retention implementation (PRD §6.7).
 pub use rtk_retention::derivatives::excerpt_digest;
@@ -90,6 +93,7 @@ mod bridge_support;
 mod budget;
 mod bundle;
 mod burn;
+mod capability;
 pub use bridge_approval::{
     ApprovalAsk, BridgeAttachment, EgressWebhook, OP as BRIDGE_ATTACH_OP, StandingApproval,
 };
@@ -101,6 +105,7 @@ mod client;
 mod compaction;
 mod conformance;
 mod consent;
+mod consent_review;
 mod contacts;
 mod coordination;
 mod delegate;
@@ -119,6 +124,7 @@ mod extension;
 pub use egress::{EgressGrowth, StandingPath};
 mod facts;
 mod transparency;
+pub use consent_review::ConsentReview;
 pub use transparency::{KtSource, MonitorState, OperatorObservation, TransparencyStatus};
 mod gateway_inventory;
 mod governance;
@@ -135,13 +141,17 @@ mod identity_confirm;
 mod identity_journal;
 mod identity_kt;
 pub use identity_kt::{MailEncryptionBinding, MailSigningBinding};
+mod contact;
 mod identity_link;
 mod identity_recovery;
 mod identity_ticket;
 mod introduction;
 mod join;
 mod join_flow;
+mod space_archive;
+pub use contact::{IntroductionKey, IntroductionStatus, SentIntroduction};
 pub use introduction::Introduction;
+pub use space_archive::{ArchivedMessage, SpaceArchive};
 mod keys;
 mod label_state;
 mod ledger_retention;
@@ -152,6 +162,11 @@ pub mod local_broker;
 mod mention;
 mod monetary;
 mod native_broker;
+mod newcomer;
+mod state_control;
+#[cfg(feature = "test-support")]
+pub use newcomer::FalseState;
+pub use newcomer::StateConfirmation;
 mod operational;
 mod operator_labels;
 mod ops;
@@ -169,6 +184,7 @@ mod recovery_evidence;
 mod recovery_handoff;
 pub use identity_ticket::{FirstDeviceDecision, TicketPresented};
 pub use recovery_handoff::RECOVERY_CODE_CONTEXT;
+mod broker_consent;
 mod reinitialize;
 mod rejoin;
 mod reporting;
@@ -187,6 +203,8 @@ pub mod space_management;
 mod store;
 mod trust;
 mod verification;
+mod withdrawal;
+pub use broker_consent::BrokerConsentDisclosure;
 mod wss;
 
 pub use admission_key::{
@@ -197,12 +215,16 @@ pub use archive::{
     ArchiveConsent, ArchiveId, ArchivePackage, ArchivePlan, ArchiveSystem, ArchivedCiphertext,
 };
 pub use attachment::{AttachmentInfo, BlobTransport, PreparedAttachment};
-pub use authority::{AuthorityRules, AuthoritySnapshot, AuthorityView, ExportGrant};
+pub use authority::{
+    AuthorityAction, AuthorityRules, AuthoritySnapshot, AuthorityView, ExportGrant,
+};
 pub use backup::{
-    BACKUP_OPERATION, BackupEnvelope, BackupMetadata, BackupPlan, BackupSystem, RestoredBackup,
+    BACKUP_OPERATION, BackupEnvelope, BackupMetadata, BackupPlan, BackupRestored, BackupSystem,
+    MAX_BACKUP_HISTORY, RestoredBackup, RestoredMessage,
 };
 pub use budget::BudgetReservation;
 pub use bundle::{BundleImport, ImportedItem};
+pub use capability::IssuerKey;
 pub use ceremony::{
     AddedDevice, AirlockDecision, CeremonyLabel, ContradictionDecision, EvidenceGapDecision,
     GrowthDecision, HumanApprovalDecision, IntroductionDecision, RecoverySetupDecision,
@@ -234,7 +256,10 @@ pub use facts::{
 };
 #[cfg(feature = "gateway")]
 pub use gateway_read::{GATEWAY_READ, GatewayDisclosure, GatewayRecipients, PreparedGatewayRead};
-pub use governance::{ControllerWrite, RoleMutation, RoleRecord};
+pub use governance::{
+    ControllerWrite, GrantIssuance, GrantRecord, Replacement, RoleEdit, RoleMutation, RoleRecord,
+    RoleWrite,
+};
 pub use handoff::{
     IngestAttachments, IngestEvent, IngestRoute, SecretDeliveryConstraints, VerifiedSecret,
 };
@@ -277,4 +302,5 @@ pub use space::{
     SpaceState, Welcome,
 };
 pub use trust::OrgRootStatement;
+pub use verification::VerifiedWithin;
 pub use wss::{EXPORTER_LABEL, WssConnector, WssTransport};

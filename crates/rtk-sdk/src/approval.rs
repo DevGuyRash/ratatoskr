@@ -298,13 +298,14 @@ pub(crate) fn required(record: &SpaceRecord, descriptor: &rtk_policy::OperationD
 pub(crate) fn named_approvers(
     record: &SpaceRecord,
     excluded: &[PrincipalId],
+    now: Timestamp,
 ) -> BTreeSet<PrincipalId> {
     record
         .policy
         .rights
         .keys()
         .filter(|principal| !excluded.contains(principal))
-        .filter(|principal| record.policy.holds(**principal, "approval:sign"))
+        .filter(|principal| record.policy.holds_at(**principal, "approval:sign", now))
         .copied()
         .collect()
 }
@@ -397,7 +398,7 @@ fn evaluate(
         schema: &descriptor.args_schema_id,
         scope: ceremony::operation_scope(op, args, held.message())?,
         request,
-        named: named_approvers(record, &[held.requester]),
+        named: named_approvers(record, &[held.requester], ctx.now),
         threshold: record.policy.approval_threshold.max(1),
         human_required: descriptor.ceremony_required,
         at: ctx.now,

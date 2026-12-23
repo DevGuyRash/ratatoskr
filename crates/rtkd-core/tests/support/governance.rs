@@ -139,8 +139,21 @@ impl Fixture {
     pub async fn with_members(count: usize) -> Self {
         Self::with_broker_clock(count, Arc::new(SystemClock)).await
     }
+    /// The fixture with `count` member daemons, those at `humans` enrolled as human principals.
+    /// Every other member is an agent.
+    pub async fn with_humans(count: usize, humans: &[usize]) -> Self {
+        Self::build(count, humans, Arc::new(SystemClock), false).await
+    }
     /// The fixture with `count` member daemons whose broker reads `clock`.
     pub async fn with_broker_clock(count: usize, clock: Arc<dyn Clock>) -> Self {
+        Self::build(count, &[], clock, false).await
+    }
+    /// The fixture whose last member the others never met: no identity facts of it are held
+    /// anywhere but at itself, and it holds none of theirs.
+    pub async fn with_stranger(count: usize) -> Self {
+        Self::build(count, &[], Arc::new(SystemClock), true).await
+    }
+    async fn build(count: usize, humans: &[usize], clock: Arc<dyn Clock>, stranger: bool) -> Self {
         let dirs: Vec<_> = (0..count).map(|_| tempfile::tempdir().unwrap()).collect();
         let a = Arc::new(EndpointRuntime::open(dirs[0].path()).await.unwrap());
         let anchor = a.broker_anchor().await.unwrap();
@@ -192,6 +205,19 @@ impl Fixture {
             devices.push(store.signing_key(rtk_sdk::DEVICE_KEY).unwrap().unwrap());
             drop(store);
             members.push(Arc::new(open_runtime(dir.path()).await));
+        }
+        let authority = &shared_keys
+            .iter()
+            .find(|(name, _)| *name == "daemon-identity-authority")
+            .unwrap()
+            .1;
+        for human in humans {
+            let endpoint = members[*human].endpoint();
+            let mut identity = endpoint.identity().await.unwrap();
+            let mut credential = identity.credential.statement;
+            credential.kind = rtk_proto::PrincipalKind::Human;
+            identity.credential = Signed::sign(credential, authority).unwrap();
+            endpoint.install_identity(identity).await.unwrap();
         }
         let seed = zeroize::Zeroizing::new(std::fs::read(directory.join("broker.seed")).unwrap());
         let mut signing_seed = zeroize::Zeroizing::new([0; 32]);
@@ -336,8 +362,11 @@ impl Fixture {
             )),
             ..Default::default()
         };
-        for member in &members {
-            for (facts, posture) in facts.iter().zip(&postures) {
+        for (index, member) in members.iter().enumerate() {
+            for (other, (facts, posture)) in facts.iter().zip(&postures).enumerate() {
+                if stranger && (index == count - 1) != (other == count - 1) {
+                    continue;
+                }
                 member
                     .endpoint()
                     .record_principal(facts.clone())

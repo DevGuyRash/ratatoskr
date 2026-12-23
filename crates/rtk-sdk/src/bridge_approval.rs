@@ -204,7 +204,7 @@ fn decision<'a, S: Standing>(
         request: attachment.request_id(),
         // The attacher is the requester, as for every other request, and the bridge being
         // attached approves nothing.
-        named: approval::named_approvers(record, &attachment.excluded()),
+        named: approval::named_approvers(record, &attachment.excluded(), ctx.now),
         threshold: record.policy.approval_threshold.max(1),
         human_required: true,
         at: ctx.now,

@@ -268,5 +268,6 @@ pub fn solo() -> rtk_api::dto::SpaceCreateRequest {
         archive_custodians: Vec::new(),
         witnesses: None,
         kt_max_staleness: None,
+        verified_within: None,
     }
 }

@@ -142,12 +142,9 @@ pub(crate) mod kind {
     pub const RECOVERY_HANDOFF: &str = "recovery-handoff";
     /// Confirmed identity decisions whose sequencer steps have not completed, by proposal.
     pub const IDENTITY_AUTHORIZED: &str = "identity-authorized";
-    /// Revoked capability-token identifiers.
-    pub const GRANT_REVOKED: &str = "grant-revoked";
-    /// Metadata for capabilities issued through the governance surface.
-    pub const GRANT: &str = "grant";
-    /// Committed role documents, keyed by space and role name.
-    pub const ROLE: &str = "role";
+    /// Capability-token identifiers revoked in a space this endpoint is in, with the time from
+    /// which no token they name can be live.
+    pub const GRANT_REVOKED: &str = "grant-revoked-until";
     /// Controller-approved derivative relaxations.
     pub const DERIVATIVE_RELAX: &str = "derivative-relax";
     pub const CEREMONY_EVIDENCE: &str = "ceremony-evidence";

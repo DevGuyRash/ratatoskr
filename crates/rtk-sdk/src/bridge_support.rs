@@ -229,7 +229,7 @@ impl Endpoint {
                     .get::<rtk_broker::SpacePolicy>("native-broker-policy", space.as_bytes())?
                 {
                     Some(policy) => policy,
-                    None => crate::local_broker::initial_policy(&record)?,
+                    None => crate::local_broker::initial_policy(ctx, &record)?,
                 };
                 let owner = policy
                     .roles
@@ -330,7 +330,7 @@ impl Endpoint {
     ) -> Result<Vec<ControlRecord>> {
         self.run(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
-            if !record.policy.holds(ctx.principal()?, "read") {
+            if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
                 return Ok(Vec::new());
             }
             // Read the log in bounded key-range pages from `after`: no earlier message is
@@ -411,7 +411,7 @@ impl Endpoint {
                 _ => false,
             };
             if !bridged
-                || !record.policy.holds(me, "send")
+                || !record.policy.holds_at(me, "send", ctx.now)
                 || route.source.is_empty()
                 || route.source.len() > 256
             {

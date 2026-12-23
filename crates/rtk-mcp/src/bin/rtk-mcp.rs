@@ -51,7 +51,10 @@ struct Options {
     /// State directory used when this process starts an owned daemon.
     #[arg(long, env = "RTK_STATE_DIR")]
     state_dir: Option<PathBuf>,
-    /// Start a private daemon when no local API token is configured.
+    /// Act as this agent of the installation, added with `rtk up --agent NAME`.
+    #[arg(long, env = "RTK_AGENT", value_name = "NAME")]
+    agent: Option<String>,
+    /// Use this account's running daemon, or start one, when no local API token is configured.
     #[arg(long)]
     start_daemon: bool,
 }
@@ -109,10 +112,13 @@ async fn run(options: Options) -> io::Result<()> {
     } else {
         None
     };
-    let (server, lease) =
-        rtk_mcp::configured_server(options.state_dir.as_deref(), options.start_daemon)
-            .await
-            .map_err(io::Error::other)?;
+    let (server, lease) = rtk_mcp::configured_server(
+        options.state_dir.as_deref(),
+        options.agent.as_deref(),
+        options.start_daemon,
+    )
+    .await
+    .map_err(io::Error::other)?;
     let result = match network {
         Some((listener, access, tls)) => {
             rtk_mcp::Network::new(server, access)

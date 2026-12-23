@@ -474,6 +474,10 @@ async fn scenario() {
 
     // A typed operation from the linked account is a proposal; it runs only after its
     // principal confirms it on an enrolled device, once, under that principal's authority.
+    base.grant(&base.alice, |rights| {
+        rights.insert(rtk_policy::Right::new("deploy").unwrap());
+    })
+    .await;
     let command = base.slack_command("U-alice", "/deploy", "prod").await;
     base.bridge
         .ingest_event(&registration, Inbound::Event(command), &NoFiles, &*base.m)

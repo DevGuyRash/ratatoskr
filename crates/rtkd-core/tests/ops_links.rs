@@ -712,17 +712,40 @@ async fn an_l3_link_is_handed_to_its_gateway_through_the_local_api() {
         "{:?}",
         refused.reply
     );
-    let right = [rtk_policy::Right::new("link:create:L3").unwrap()].into();
-    let update = runtime
-        .endpoint()
-        .extend_authority(&client, space, runtime.principal(), right)
-        .await
-        .unwrap();
-    client
-        .wait_accepted(update, Duration::from_secs(20))
-        .await
-        .unwrap();
-    let created = completed(api.call::<ops::LinkCreate>(&request).await);
+    // The owner gives the right through the daemon, as a role it holds itself.
+    let role = api
+        .call::<ops::RoleCreate>(&rtk_api::dto::RoleWriteRequest {
+            space,
+            role: "gateway-publisher".into(),
+            if_generation: rtk_types::Generation(0),
+            rights: vec![rtk_policy::Right::new("link:create:L3").unwrap()],
+            constraints: vec![],
+            holders: vec![runtime.principal()],
+            parents: vec![],
+            expires: None,
+            reason: "links served by our gateway".into(),
+            stop: vec![],
+        })
+        .await;
+    assert!(
+        matches!(
+            role.reply,
+            Reply::Reported {
+                outcome: Outcome::DurablyQueued,
+                ..
+            }
+        ),
+        "{:?}",
+        role.reply
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let created = loop {
+        match api.call::<ops::LinkCreate>(&request).await.reply {
+            Reply::Completed { result } => break result,
+            reply => assert!(tokio::time::Instant::now() < deadline, "{reply:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
     assert_eq!(created.level, LinkLevel::L3);
     let bytes = take(
         &api,

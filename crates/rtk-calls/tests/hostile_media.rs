@@ -2,7 +2,6 @@
 mod common;
 use common::CallFixture;
 use rtk_calls::{
-    BuildGate,
     keys::{FRAME_BYTES, MediaCrypto},
     media::{Datagram, Forwarder},
 };
@@ -49,7 +48,7 @@ fn forwarder_disconnects_a_peer_that_lies_about_hidden_conformance() {
         let local = "127.0.0.1:47001".parse().unwrap();
         let remote = "127.0.0.1:47000".parse().unwrap();
         let device = fixture.devices[0].certificate.device;
-        let mut sf = Forwarder::new(BuildGate::for_test(), &fixture.call, remote, base).unwrap();
+        let mut sf = Forwarder::new(&fixture.call, remote, base).unwrap();
         let mut crypto = MediaCrypto::new(fixture.keys(0)).unwrap();
         let mut extensions = ExtensionMap::empty();
         extensions.set(4, Extension::RtpMid);
@@ -165,7 +164,6 @@ fn decode_budget_is_per_sender_and_resets_only_on_the_local_slot_clock() {
         .encode(&PcmFrame::silence())
         .unwrap();
     let (mut endpoint, offer, out) = Endpoint::new(
-        BuildGate::for_test(),
         fixture.keys(2),
         2,
         SpeakingMode::Hidden,

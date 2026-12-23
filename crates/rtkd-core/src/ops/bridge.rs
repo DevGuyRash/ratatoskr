@@ -786,8 +786,7 @@ pub(crate) mod enabled {
 
     /// Confirm a typed operation from a platform: one this principal's own linked account sent, or
     /// one the space's policy routes to them as an approver. It runs under this principal's own
-    /// authority and only if this endpoint can mint the capability for it (it created the space);
-    /// the bridge's authority is never used (PRD §17.6).
+    /// authority, with the rights they hold now; the bridge's authority is never used (PRD §17.6).
     async fn confirm(
         operation: OperationId,
         input: rtk_api::dto::ConfirmRequest,
@@ -812,13 +811,12 @@ pub(crate) mod enabled {
             .decode()
             .map_err(|_| Error::malformed("ceremony confirmation"))?;
         let info = endpoint.space_info(view.space).await.map_err(domain)?;
-        // Before the confirmation is spent: one this endpoint could not act on leaves the
-        // operation to whoever can.
+        // Asked for before the confirmation is spent: an operation this principal has no right to
+        // is left to whoever has.
         let capability = endpoint
-            .grant_capability(
+            .request_capability(
                 view.space,
-                endpoint.device_key(),
-                [rtk_policy::Right::new(&asked.name).map_err(domain)?].into(),
+                asked.name.clone(),
                 rtk_types::DurationMs::from_mins(30),
             )
             .await

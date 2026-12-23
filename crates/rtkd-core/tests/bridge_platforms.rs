@@ -890,35 +890,65 @@ async fn github() {
     assert_eq!(
         r.delivers(
             &r.fake
-                .comment("created", known::ISSUE, 504, 42, "rtk burn everything")
+                .comment("created", known::ISSUE, 504, 42, "rtk deploy web")
         )
         .await,
         200
     );
-    r.hears("rtk burn everything").await;
+    r.hears("rtk deploy web").await;
     let bobs = r.proposed(&r.bob, "github:acme/ops/42").await;
     let alices = r.proposed(&r.alice, "github:acme/ops/42").await;
-    assert_eq!((bobs.id, bobs.principal), (alices.id, r.base.bob.principal));
-    assert!(r.requests().await.is_empty(), "asked, and not run");
-    // Bob cannot issue a capability in Alice's space, and his trying leaves it to her.
-    let refused = r.decides(&r.bob, &r.base.bob, &bobs).await;
-    assert!(!matches!(refused, Reply::Completed { .. }), "{refused:?}");
-    let _: Committed = completed(r.decides(&r.alice, &r.base.alice, &alices).await);
     assert_eq!(
-        r.requests().await,
-        [(r.base.alice.principal, "burn".to_owned())],
-        "it runs once, as the approver who confirmed it"
+        (bobs.id, bobs.principal),
+        (alices.id, r.base.bob.principal),
+        "one operation, asked of each as their own decision"
     );
-    let again = r.decides(&r.alice, &r.base.alice, &alices).await;
+    assert!(r.requests().await.is_empty(), "asked, and not run");
+    // It runs under the authority of whoever confirms it. Bob has no right to deploy, and his
+    // trying leaves it to someone who has; once Alice grants him the right he can.
+    let refused = r.decides(&r.bob, &r.base.bob, &bobs).await;
     assert!(
         matches!(
-            again,
+            refused,
+            Reply::Reported {
+                outcome: Outcome::PolicyDenied,
+                ..
+            }
+        ),
+        "{refused:?}"
+    );
+    r.base
+        .grant(&r.base.bob, |rights| {
+            rights.insert(rtk_policy::Right::new("deploy").unwrap());
+        })
+        .await;
+    let _: Committed = completed(r.decides(&r.bob, &r.base.bob, &bobs).await);
+    awaited("the operation to be asked for", || async {
+        r.requests().await == [(r.base.bob.principal, "deploy".to_owned())]
+    })
+    .await;
+    // It is spent for everyone it was proposed to.
+    awaited("nothing to wait for Alice", || async {
+        completed(
+            r.alice
+                .call::<ops::BridgeProposals>(&Default::default())
+                .await
+                .reply,
+        )
+        .items
+        .is_empty()
+    })
+    .await;
+    let late = r.decides(&r.alice, &r.base.alice, &alices).await;
+    assert!(
+        matches!(
+            late,
             Reply::Reported {
                 outcome: Outcome::NotFound,
                 ..
             }
         ),
-        "{again:?}"
+        "{late:?}"
     );
     let linked = r
         .bob
