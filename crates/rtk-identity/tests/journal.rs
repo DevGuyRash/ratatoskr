@@ -2121,6 +2121,26 @@ impl Recovered {
     }
 }
 
+impl Recovered {
+    /// The same announcement in other bytes, as anybody who read it can journal it.
+    fn copied(&self, p: &Principal) -> IdentityEvent {
+        let IdentityEvent::Record(IdentityRecord::Recovery {
+            announcement,
+            controllers,
+            ..
+        }) = self.announced(Some(self.named(p, &p.recovery)))
+        else {
+            unreachable!()
+        };
+        IdentityEvent::Record(IdentityRecord::Recovery {
+            announcement,
+            authority: None,
+            certificate: None,
+            controllers,
+        })
+    }
+}
+
 /// A recovery brings the controllers made on the new device once nobody objected for 72 hours of
 /// the journal's time, whatever the holder of the lost keys changed meanwhile (§4.6, §12.9).
 #[test]
@@ -2175,31 +2195,127 @@ fn a_recovery_brings_the_controllers_of_the_new_device_after_its_window() {
         StatementState::Applied { .. }
     ));
 
-    // What the used code signed is journaled again, in other bytes: it takes nothing back.
-    let IdentityEvent::Record(IdentityRecord::Recovery {
-        announcement,
-        controllers,
-        ..
-    }) = &entries[0].1
-    else {
-        unreachable!()
+    // The announcement is journaled again, in other bytes, within the window as well as a year later,
+    // and somebody objects to the copy. That begins nothing and takes nothing back.
+    let copy = new.copied(&p);
+    let objection = |hour: u64| {
+        let copied = recovery_event(
+            p.id,
+            RecoveryEventKind::RecoveredWithRecoveryKey,
+            Some(new.device),
+            None,
+            at(9 * HOUR),
+            at(hour * HOUR),
+            WINDOW,
+        );
+        object(&p, copied.unwrap().digest().unwrap(), &p.device)
     };
-    entries.push((
-        100 * HOUR,
-        IdentityEvent::Record(IdentityRecord::Recovery {
-            announcement: announcement.clone(),
-            authority: None,
-            certificate: None,
-            controllers: controllers.clone(),
-        }),
-    ));
-    let again = p.replay_with(&new.devices, &set, &entries, &[], 300 * HOUR);
+    let early = [
+        entries[0].clone(),
+        (71 * HOUR, copy.clone()),
+        (100 * HOUR, objection(71)),
+    ];
+    for now in [83, 101, 300] {
+        let seen = p.replay_with(&new.devices, &set, &early, &[], now * HOUR);
+        assert!(matches!(
+            seen.recoveries[0].state,
+            RecoveryState::Applied { .. }
+        ));
+        assert_eq!(seen.high_risk_withheld_until(), None);
+        assert_eq!(seen.controller_set.unwrap().keys(), new.set().keys());
+    }
+    entries.push((9_000 * HOUR, copy));
+    entries.push((9_001 * HOUR, objection(9_000)));
+    let again = p.replay_with(&new.devices, &set, &entries, &[], 9_100 * HOUR);
+    assert_eq!(again.vetoed_recovery_devices().count(), 0);
     assert_eq!(again.controller_set.unwrap().version(), 4);
+}
+
+/// `signer` objects to the recovery `digest`.
+fn object(p: &Principal, digest: [u8; 32], signer: &SigningKey) -> IdentityEvent {
+    let objection = DeviceControllerVeto {
+        principal: p.id,
+        change: digest,
+    };
+    IdentityEvent::Record(IdentityRecord::DeviceVeto(
+        Signed::sign(objection, signer).unwrap(),
+    ))
+}
+
+/// Who was in the set immediately before a recovery may object to it until the window ends, also
+/// after a device of that recovery removed it. Who was removed before has no voice, and neither has
+/// whom the recovery brought (§4.6).
+#[test]
+fn whoever_was_there_before_a_recovery_may_object_to_it() {
+    let p = Principal::new();
+    let set = p.set(2);
+    let new = Recovered::new(&p);
+    let first = DeviceId::from_bytes([43; 16]);
+    // The recovered device links another one of its own and removes the first at once.
+    let linked_key = SigningKey::generate(&mut SeededRng::from_u64(4603), KeyClass::Device);
+    let link = Signed::sign(
+        DeviceCertificate {
+            device: DeviceId::from_bytes([61; 16]),
+            device_key: linked_key.verifying_key(),
+            admitted_by: Admitter::Device(new.device),
+            ..new.certificate.statement.clone()
+        },
+        &new.key,
+    )
+    .unwrap();
+    let mut devices = new.devices.clone();
+    devices
+        .admit_certificate(link, &new.key.verifying_key(), at(11 * HOUR))
+        .unwrap();
+    let removal = Signed::sign(
+        DeviceSetRemoval {
+            principal: p.id,
+            device: first,
+            removed_at: at(11 * HOUR),
+        },
+        &new.key,
+    )
+    .unwrap();
+    devices
+        .remove(removal.clone(), &new.key.verifying_key())
+        .unwrap();
+    let silenced = IdentityEvent::Record(IdentityRecord::DeviceSet(DeviceSetChange::Removed {
+        removal,
+        signer: new.key.verifying_key(),
+    }));
+    let announced = new.announced(Some(new.named(&p, &p.recovery)));
+    let begun = [
+        (10 * HOUR, announced.clone()),
+        (11 * HOUR, silenced.clone()),
+    ];
+    let seen = p.replay_with(&devices, &set, &begun, &[], 12 * HOUR);
+    let digest = seen.recoveries[0].event.as_ref().unwrap().digest().unwrap();
+    let by = |signer: &SigningKey| object(&p, digest, signer);
+    let stopped = |more: &[(u64, IdentityEvent)]| {
+        let entries = [&begun[..], more].concat();
+        let state = p.replay_with(&devices, &set, &entries, &[], 200 * HOUR);
+        state.controller_set.unwrap().keys() == set.keys()
+    };
+    assert!(stopped(&[(82 * HOUR - 1, by(&p.device))]));
+    assert!(!stopped(&[(82 * HOUR, by(&p.device))]));
+    assert!(!stopped(&[
+        (20 * HOUR, by(&new.key)),
+        (20 * HOUR, by(&linked_key))
+    ]));
+
+    // Where the removal reached the journal before the recovery, that device has no voice in it.
+    let before = [
+        (5 * HOUR, silenced),
+        (10 * HOUR, announced),
+        (20 * HOUR, by(&p.device)),
+    ];
+    let state = p.replay_with(&devices, &set, &before, &[], 200 * HOUR);
+    assert_eq!(state.controller_set.unwrap().keys(), new.set().keys());
 }
 
 /// The controllers stay as they are where somebody objected, where the new device was removed in
 /// time, where the org manages them, and where the recovery signer did not name the keys. The
-/// recovery opens its window in every case.
+/// recovery opens its window all the same.
 #[test]
 fn a_recovery_brings_no_controllers_without_every_condition() {
     let p = Principal::new();
@@ -2267,9 +2383,18 @@ fn a_recovery_brings_no_controllers_without_every_condition() {
     unchanged(&new.devices, &[(5 * HOUR, managed), announced]);
 
     let stranger = SigningKey::generate(&mut SeededRng::from_u64(4602), KeyClass::RecoverySigner);
-    for controllers in [None, Some(new.named(&p, &stranger))] {
-        unchanged(&new.devices, &[(10 * HOUR, new.announced(controllers))]);
-    }
+    let strange = new.announced(Some(new.named(&p, &stranger)));
+    unchanged(&new.devices, &[(10 * HOUR, strange)]);
+    // One whose controllers were taken out on the way is no announcement, and does not keep the
+    // whole one from being the first.
+    let stripped = (9 * HOUR, new.announced(None));
+    let whole = (10 * HOUR, new.announced(Some(new.named(&p, &p.recovery))));
+    let seen = p.replay_with(&new.devices, &set, &[stripped, whole], &[], 82 * HOUR);
+    assert!(matches!(
+        seen.recoveries[0].state,
+        RecoveryState::Refused(_)
+    ));
+    assert_eq!(seen.controller_set.unwrap().keys(), new.set().keys());
 }
 
 /// The new device decides from the end of the window on and not before, and the lost one no more.

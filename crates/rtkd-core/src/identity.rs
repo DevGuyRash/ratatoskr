@@ -402,7 +402,7 @@ async fn recovery_proposal(
         .map_err(domain)?
         .recoveries
         .into_iter()
-        .find(|record| record.announcement == announcement)
+        .find(|record| record.announcement == announcement && record.event.is_some())
         .and_then(|record| record.event)
         .and_then(|event| event.digest().ok())
         .map(|digest| rtk_sdk::proposal_id(&digest)))

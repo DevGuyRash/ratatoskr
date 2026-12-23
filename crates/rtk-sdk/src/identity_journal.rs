@@ -254,7 +254,9 @@ pub(crate) fn recovery_state(
         now,
     )?
     .into_iter()
-    .find(|record| record.announcement == *announcement)
+    .filter(|record| record.announcement == *announcement)
+    // A repetition of it, or one something was taken from, counts for nothing.
+    .min_by_key(|record| matches!(record.state, RecoveryState::Refused(_)))
     .map(|record| record.state))
 }
 
