@@ -300,6 +300,7 @@ pub(crate) fn store(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<()> {
     let key = entry_key(entry.space, entry.order);
     if !matches!(entry.state, EntryState::Prepared { .. }) {
         tx.delete(STALE, &entry.id.0)?;
+        tx.delete(COMMIT_BASIS, &entry.id.0)?;
     }
     tx.put(kind::OUTBOX, &key, entry)?;
     tx.put(kind::OUTBOX_ID, &entry.id.0, &key)?;
@@ -880,6 +881,22 @@ pub(crate) fn commit_rests_on(
     };
     ctx.tx.put(COMMIT_BASIS, &id.0, &basis)
 }
+/// A commit under `right` is about to be made: refuse it while a change of this device's own that takes
+/// the right away is on its way ahead of it. The sequencer leaves that one to its author.
+pub(crate) fn require_lasting(ctx: &Ctx<'_>, record: &SpaceRecord, right: &str) -> Result<()> {
+    let me = ctx.principal()?;
+    let mut policy = record.policy.clone();
+    for payload in open_changes(ctx.tx, record.space)? {
+        if let Some((name, bytes)) = crate::state_control::of(&payload) {
+            crate::governance::anticipate(&mut policy, name, bytes)?;
+        }
+    }
+    if !policy.holds_at(me, right, ctx.now) {
+        return Err(Outcome::CasConflict.into());
+    }
+    Ok(())
+}
+
 pub(crate) fn commit_basis(
     tx: &Tx<'_>,
     id: OutboxId,
@@ -887,25 +904,34 @@ pub(crate) fn commit_basis(
     tx.get(COMMIT_BASIS, &id.0)
 }
 
-/// Whether a change of this device's own that moves the policy generation of `space` is still on
-/// its way.
-pub(crate) fn generation_in_flight(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
+/// This device's own changes of authority in `space` that are still on their way, oldest first.
+fn open_changes(tx: &Tx<'_>, space: SpaceId) -> Result<Vec<Payload>> {
+    let mut changes = Vec::new();
     for (key, ()) in tx.scan::<()>(kind::OUTBOX_OPEN, space.as_bytes())? {
         let Some(entry) = tx.get::<OutboxEntry>(kind::OUTBOX, &key)? else {
             continue;
         };
-        if entry.meta.op_class != OpClass::Control {
-            continue;
-        }
-        if let Some(bytes) = body(tx, &entry)?
-            && let Some((name, _)) =
-                crate::state_control::of(&crate::store::stored_body(&bytes)?.payload)
-            && [crate::authority::CONTROL, crate::space_management::CONTROL].contains(&name)
+        if entry.meta.op_class == OpClass::Control
+            && let Some(bytes) = body(tx, &entry)?
         {
-            return Ok(true);
+            let payload = crate::store::stored_body(&bytes)?.payload;
+            if crate::state_control::of(&payload)
+                .is_some_and(|(name, _)| crate::state_control::changes_authority(name))
+            {
+                changes.push(payload);
+            }
         }
     }
-    Ok(false)
+    Ok(changes)
+}
+/// Whether a change of this device's own that moves the policy generation of `space` is still on
+/// its way.
+pub(crate) fn generation_in_flight(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
+    Ok(open_changes(tx, space)?.iter().any(|payload| {
+        crate::state_control::of(payload).is_some_and(|(name, _)| {
+            [crate::authority::CONTROL, crate::space_management::CONTROL].contains(&name)
+        })
+    }))
 }
 
 /// Queue an already prepared commit after everything queued before it.

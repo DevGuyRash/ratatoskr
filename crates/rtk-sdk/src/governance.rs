@@ -194,6 +194,33 @@ pub(crate) struct Conferral<T> {
     pub postures: Vec<Signed<crate::MemberPosture>>,
 }
 
+/// Let `policy` say what it will once this device's own change of authority `name` is sequenced, as far
+/// as the change can take a right away.
+pub(crate) fn anticipate(policy: &mut SpacePolicy, name: &str, bytes: &[u8]) -> Result<()> {
+    match name {
+        ROLE_CONTROL => {
+            let role = rtk_codec::from_slice::<Conferral<RoleEdit>>(bytes)?.statement;
+            policy.roles.insert(role.statement.role.clone(), role);
+        }
+        GRANT_REVOKE_CONTROL => {
+            let revoked: rtk_proto::Signed<GrantRevocation> = rtk_codec::from_slice(bytes)?;
+            let ids = &revoked.statement.ids;
+            policy
+                .grants
+                .retain(|grant| !grant.statement.revocation.iter().any(|id| ids.contains(id)));
+        }
+        crate::authority::CONTROL => {
+            type Snapshot = Conferral<crate::authority::AuthoritySnapshot>;
+            let snapshot = rtk_codec::from_slice::<Snapshot>(bytes)?.statement;
+            policy
+                .authority
+                .insert(snapshot.statement.principal, snapshot);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 pub(crate) const ROLE_CONTROL: &str = "rtk-sdk.role/3";
 pub(crate) const GRANT_CONTROL: &str = "rtk-sdk.grant/2";
 pub(crate) const GRANT_REVOKE_CONTROL: &str = "rtk-sdk.grant-revoke";
