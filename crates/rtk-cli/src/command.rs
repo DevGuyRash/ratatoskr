@@ -2729,17 +2729,21 @@ fn auth_from_stdin() -> Result<Zeroizing<String>, SurfaceError> {
 /// §4.4: the workspace identity is checked before anything else runs. Only enrolling the
 /// workspace as a new device proceeds on a machine it is not bound to, and the workspace acts
 /// only through the daemon of the device it refers to.
-fn workspace_refusal(cli: &Cli, socket: &Path) -> Option<(Outcome, &'static str)> {
+fn workspace_refusal(
+    socket: &Path,
+    state_dir: Option<&Path>,
+    agent: Option<&str>,
+    explicit_socket: bool,
+) -> Option<(Outcome, &'static str)> {
     let cwd = std::env::current_dir().ok()?;
     let path = crate::workspace::find(&cwd)?;
     let device = match crate::workspace::load(&path) {
         Ok(device) => device,
         Err(outcome) => return Some((outcome, crate::workspace::NEW_DEVICE_HINT)),
     };
-    let explicit_socket = cli.socket.is_some() || std::env::var_os("RTK_API_SOCKET").is_some();
-    let daemon = daemon_state_for_socket(socket, cli.state_dir.as_deref(), explicit_socket)
+    let daemon = daemon_state_for_socket(socket, state_dir, explicit_socket)
         .ok()
-        .and_then(|state| match cli.agent.as_deref() {
+        .and_then(|state| match agent {
             Some(agent) => rtkd_core::api::agent_directory(&state, agent),
             None => Some(state),
         })
@@ -2820,7 +2824,12 @@ where
                 Err(error) => Err(error),
             }
         };
-        let client = match workspace_refusal(&cli, &socket) {
+        let client = match workspace_refusal(
+            &socket,
+            cli.state_dir.as_deref(),
+            cli.agent.as_deref(),
+            explicit_socket,
+        ) {
             Some((outcome, reason)) => Err((outcome, reason.to_owned())),
             None => client.map_err(|error| (error.outcome(), error.to_string())),
         };
@@ -2904,10 +2913,18 @@ where
         .socket
         .clone()
         .unwrap_or_else(|| socket_from_environment(cli.state_dir.as_deref()));
+    let explicit_socket = cli.socket.is_some() || std::env::var_os("RTK_API_SOCKET").is_some();
     let new_device = operation == OperationId::Enroll
         && serde_json::from_slice::<Value>(&invocation.arguments)
             .is_ok_and(|value| value["new_device"] == true);
-    if !new_device && let Some((outcome, reason)) = workspace_refusal(&cli, &socket) {
+    if !new_device
+        && let Some((outcome, reason)) = workspace_refusal(
+            &socket,
+            cli.state_dir.as_deref(),
+            cli.agent.as_deref(),
+            explicit_socket,
+        )
+    {
         let value = reported(operation, outcome, Some(reason));
         emit_line(render(&value, cli.json));
         return response_exit_code(&value);
@@ -3023,7 +3040,6 @@ where
         authorization_from_environment()
     };
     let mut lease = None;
-    let explicit_socket = cli.socket.is_some() || std::env::var_os("RTK_API_SOCKET").is_some();
     let client = if let Some(authorization) = authorization {
         if cli.agent.is_some() {
             let error = SurfaceError::TwoAgents;
@@ -3291,11 +3307,11 @@ where
         if operation == OperationId::Enroll
             && value["reply"]["status"] == "completed"
             && value["reply"]["result"]["credential"].is_string()
-            && let Some(cwd) = cwd.as_deref()
+            && let Ok(cwd) = std::env::current_dir()
             && let Ok(device) = serde_json::from_value::<rtk_types::DeviceId>(
                 value["reply"]["result"]["device"].clone(),
             )
-            && let Err(outcome) = crate::workspace::bind(cwd, device)
+            && let Err(outcome) = crate::workspace::bind(&cwd, device)
         {
             // The device is enrolled; only the workspace's reference to it could not be kept.
             value = reported(operation, outcome, Some("workspace identity"));
