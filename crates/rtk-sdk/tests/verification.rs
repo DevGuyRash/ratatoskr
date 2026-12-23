@@ -265,15 +265,15 @@ async fn a_member_that_missed_a_statement_checks_the_ones_it_is_handed() {
     for client in &clients {
         client.connected(WAIT).await.unwrap();
     }
-    let [a, b, c] = &clients;
+    let [a, b, c] = clients;
     let team = || pki.template(rtk_policy::SpaceTemplate::Team);
     let space = alice
         .endpoint
         .create_space(team(), rtk_sdk::SpaceKind::Group)
         .await
         .unwrap();
-    common::join(&pki, &alice, a, &bob, space).await;
-    common::join(&pki, &alice, a, &carol, space).await;
+    common::join(&pki, &alice, &a, &bob, space).await;
+    common::join(&pki, &alice, &a, &carol, space).await;
     let head = alice.endpoint.space_info(space).await.unwrap().cursor;
     for member in [&bob, &carol] {
         eventually(&member.endpoint, || async {
@@ -369,7 +369,7 @@ async fn a_member_that_missed_a_statement_checks_the_ones_it_is_handed() {
         .answer_reinitialization(invited.clone())
         .await
         .unwrap();
-    for client in clients {
+    for client in [a, b] {
         client.close().await;
     }
 }
