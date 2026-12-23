@@ -84,7 +84,6 @@ mod implementation {
     use rtk_types::{DurationMs, HasOutcome, MraClass, RequestId, UseClass};
     use std::{
         collections::{BTreeMap, BTreeSet},
-        io::Write,
         path::{Path, PathBuf},
         sync::{
             Mutex, PoisonError,
@@ -1210,9 +1209,7 @@ mod implementation {
                 None => format!("{address}{}", rtk_custodian::sidecar::TYPED_USE_PATH),
             };
             let environment = BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into()), ("LANG".into(), "C".into()), (mount.environment_name.clone(), mounted), ("HTTPS_PROXY".into(), address.clone()), ("https_proxy".into(), address), ("CURL_CA_BUNDLE".into(), "/tmp/rtk-proxy-ca.pem".into()), ("SSL_CERT_FILE".into(), "/tmp/rtk-proxy-ca.pem".into()), ("REQUESTS_CA_BUNDLE".into(), "/tmp/rtk-proxy-ca.pem".into())]);
-            let bootstrap = serde_json::to_vec(&ToolBootstrap { environment, ca_pem: ca }).map_err(|_| Error::malformed("tool bootstrap"))?;
-            gate.write_all(&(bootstrap.len() as u32).to_be_bytes())?;
-            gate.write_all(&bootstrap)?;
+            ToolBootstrap { environment, files: BTreeMap::from([("rtk-proxy-ca.pem".into(), ca)]) }.send(&mut gate)?;
             drop(gate);
             let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
             let mut pending = next_event(proxy.clone());
