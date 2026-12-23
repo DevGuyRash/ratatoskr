@@ -68,6 +68,17 @@
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "thread": null
   },
+  "availability.declare": {
+    "dormant_capable": true,
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "quiet_hours": {
+      "from": 22,
+      "until": 7
+    }
+  },
+  "availability.list": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
   "backup.create": {
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "history": {
@@ -362,7 +373,9 @@
     },
     "query": ""
   },
-  "directory.unlist": {},
+  "directory.unlist": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
   "disclosure.detail": {
     "ledger": "00000000000000000000000000000000",
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -491,6 +504,14 @@
     "approve": false,
     "proposal": null,
     "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "join.get": {
+    "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "join.list": {
+    "cursor": null,
+    "limit": 1,
+    "space": null
   },
   "key.bind": {
     "statement": "AglzdGF0ZW1lbnQDBGJvZHkMcm9sZS1iaW5kaW5nBQNrZXkDc3NoFXNzaC1lZDI1NTE5IEFBQUEgdGVzdARyb2xlCmNvbnRyb2xsZXIGZXhwaXJ5gJDby4w0DnN0YXR1c19zb3VyY2VzAQN3a2QOdmFsaWRpdHlfc3RhcnSA2MGijDQJcHJpbmNpcGFsJHByaW5jaXBhbDphdWNxa2JpZmF1Y3FrYmlmYXVjcWtiaWZhdQlzaWduZWRfYXTwhsKijDQKc2lnbmF0dXJlcwEMu+OIf4BvODBl6O/mzaZc76b0yidAoIDktV2MfrAXYwdlZDI1NTE5QILFueMY2l9O+dEwtvR2gPrIyPbDpH1xv8relay1WNnJ0Wc3F9TVdrMsjKpcxTIyumMndv5PnNfxk4dp26Mxjgw=",
@@ -923,6 +944,21 @@
     "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "use_name": ""
+  },
+  "space.auto_admit": {
+    "if_generation": 3,
+    "label": "open-sealed",
+    "rule": {
+      "agent": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "agent_operator": "Example Org",
+      "orgs": [
+        {
+          "operator": "Example Org",
+          "org": "org:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      ]
+    },
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
   "space.create": {
     "archive_custodians": [],
