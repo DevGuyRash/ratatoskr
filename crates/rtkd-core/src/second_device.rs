@@ -759,7 +759,7 @@ pub async fn sign_statement(state: &Path) -> Result<()> {
     }))
 }
 
-async fn read() -> Result<String> {
+pub(crate) async fn read() -> Result<String> {
     let bytes = DeviceInput::stdin()
         .text(MAX_TEXT, "text carried from the other device")
         .await?;
@@ -767,7 +767,7 @@ async fn read() -> Result<String> {
         .map_err(|_| Error::malformed("text carried from the other device"))
 }
 
-fn print(value: &serde_json::Value) -> Result<()> {
+pub(crate) fn print(value: &serde_json::Value) -> Result<()> {
     use std::io::Write;
     let mut output = std::io::stdout().lock();
     writeln!(output, "{value}")?;

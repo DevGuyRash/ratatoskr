@@ -101,6 +101,10 @@ impl DispatchContext {
                 Err(error) => tracing::warn!(%error, "installed custodian classes"),
             }
         }
+        #[cfg(feature = "remote-custodian")]
+        if let Some(CustodianPeer::Remote(remote)) = &self.custodian {
+            return remote.classes(self.classes.clone());
+        }
         let mut classes = self.classes.clone();
         if let Some(custodian) = &self.custodian {
             if let Some(class) = custodian.published_class() {

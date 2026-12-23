@@ -9,8 +9,8 @@
 //! statement's digest in the custodian key's KT entry. Each side checks again on every call, so
 //! damage to an installation withdraws the class at the next use, and S2 is refused.
 use super::{
-    Answer, Calls, Command, Conformance, ConformanceInput, CustodianClass, CustodianInfo, Opened,
-    decode, domain, encode, open_role,
+    Answer, Calls, Command, CustodianClass, CustodianInfo, Opened, decode, domain, encode,
+    open_role, recorded,
 };
 use crate::{
     Error, Result,
@@ -42,42 +42,6 @@ const DIGEST: usize = 32;
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// The class statement an installed custodian makes: the same document at every start of the
-/// same build, so that its digest stays the published one.
-fn stated(installation: &Installation) -> impl FnOnce([u8; 32]) -> ConformanceInput {
-    let record = installation.conformance();
-    if let Err(error) = &record {
-        tracing::warn!(target: "rtk_service", %error, "this custodian states SC-3");
-    }
-    move |build_digest| {
-        let issued_at = record
-            .as_ref()
-            .map(|record| record.conformance.issued_at)
-            .unwrap_or_default();
-        ConformanceInput {
-            issued_at,
-            facts: Conformance {
-                claimed: if record.is_ok() {
-                    CustodianClass::Sc2
-                } else {
-                    CustodianClass::Sc3
-                },
-                signed_build_statement: record.is_ok(),
-                // The statement is of the class once it is published. Until the client reports that
-                // it is, the custodian withholds the class (`establish_conformance`).
-                kt_digest_bound: true,
-                every_construction_listed: true,
-                reproducible_harness_pass: record.is_ok(),
-                pinned_vendor_attestation: false,
-                key_build_binding: false,
-                attested_until: None,
-            },
-            build_digest,
-            constructions: vec![if record.is_ok() { CONSTRUCTION } else { "none" }.into()],
-        }
-    }
 }
 
 /// Whether this process is the custodian the installation describes: under the dedicated user,
@@ -147,7 +111,14 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
     } = open_role(
         &state,
         Some(cells(&installation)),
-        stated(&installation),
+        |build| {
+            recorded(
+                installation.conformance(),
+                CustodianClass::Sc2,
+                CONSTRUCTION,
+                build,
+            )
+        },
         cancellation.clone(),
     )
     .await?;

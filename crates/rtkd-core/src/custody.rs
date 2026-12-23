@@ -20,6 +20,8 @@ use serde::{Deserialize, Serialize};
 mod service;
 #[cfg(target_os = "linux")]
 pub use service::{ServicePeer, run_service};
+#[cfg(feature = "remote-custodian")]
+pub mod remote_host;
 use std::{
     collections::BTreeMap,
     num::NonZeroUsize,
@@ -677,34 +679,27 @@ impl CustodianPeer {
             )),
         }
     }
-    /// The class this custodian's KT entry states toward any caller, where no maintenance round
-    /// certifies it: SC-3 for one that runs as its agents' own user, and for a remote one whose
-    /// SC-1 is withheld (§17.5).
+    /// The class this custodian's KT entry states toward any caller, where it does not wait for a
+    /// maintenance round to check an installation: SC-3 for one that runs as its agents' own user
+    /// (§17.5), and what a remote one earns.
     pub(crate) fn published_class(&self) -> Option<CustodianClass> {
         match self {
             Self::Local(_) => Some(CustodianClass::Sc3),
             #[cfg(target_os = "linux")]
             Self::Service(_) => None,
             #[cfg(feature = "remote-custodian")]
-            Self::Remote(remote) if remote.apart => Some(CustodianClass::Sc1),
-            #[cfg(feature = "remote-custodian")]
-            Self::Remote(_) => Some(CustodianClass::Sc3),
+            Self::Remote(remote) => Some(remote.earned()),
         }
     }
-    /// Why this custodian's class is withheld although its statement earned it. A remote
-    /// custodian's SC-1 rests on its running on another machine than the agents (§17.5), which
-    /// its statement does not show and nothing checks yet.
+    /// Why this custodian's class is withheld, if it is. A remote custodian's SC-1 rests on its
+    /// running on another machine than the agents (§17.5), and on what its principal published.
     pub(crate) fn withheld(&self) -> Option<&'static str> {
         match self {
             Self::Local(_) => None,
             #[cfg(target_os = "linux")]
             Self::Service(_) => None,
             #[cfg(feature = "remote-custodian")]
-            Self::Remote(remote) if remote.apart => None,
-            #[cfg(feature = "remote-custodian")]
-            Self::Remote(_) => Some(
-                "SC-1 is not in force: nothing has checked that the remote custodian runs on another machine than this daemon",
-            ),
+            Self::Remote(remote) => remote.shortfall(),
         }
     }
     /// Refuse what this custodian will: to let a value out to a key this daemon names, by sealing
@@ -716,7 +711,7 @@ impl CustodianPeer {
             #[cfg(target_os = "linux")]
             Self::Service(_) => true,
             #[cfg(feature = "remote-custodian")]
-            Self::Remote(remote) => !remote.apart,
+            Self::Remote(remote) => !remote.vouched,
         };
         if apart {
             return Err(Error::absent(
@@ -1043,7 +1038,7 @@ impl CustodianPeer {
             if needs_class && let Some(reason) = self.withheld() {
                 return Err(Error::refused(Outcome::UnsupportedForRecipient, reason));
             }
-            return remote.client.call(&request).await.map_err(domain);
+            return remote.call(request).await;
         }
         match decode(
             &self
@@ -1095,21 +1090,85 @@ impl CustodianPeer {
         }
     }
 }
+/// The §17.5 row a custodian on another machine constructs, as `rtk_labels::platform` names it.
+#[cfg(feature = "remote-custodian")]
+pub const REMOTE: &str = "remote-use-api";
+
+/// A custodian that a stronger class than SC-3 is claimed for. The class is in force only once
+/// this device's principal publishes the custodian's statement in KT (§25 F2), so each identity
+/// maintenance round certifies it and reads the entry back.
+#[cfg(any(target_os = "linux", feature = "remote-custodian"))]
+#[derive(Clone)]
+pub enum Separated {
+    #[cfg(target_os = "linux")]
+    Service(Arc<ServicePeer>),
+    #[cfg(feature = "remote-custodian")]
+    Remote(Arc<RemoteCustodian>),
+}
+#[cfg(any(target_os = "linux", feature = "remote-custodian"))]
+impl Separated {
+    pub(crate) async fn certify(&self, endpoint: &rtk_sdk::Endpoint) -> Result<()> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Service(peer) => peer.certify(endpoint).await,
+            #[cfg(feature = "remote-custodian")]
+            Self::Remote(remote) => remote.certify(endpoint).await,
+        }
+    }
+    /// Record whether the principal's current KT entry carries what [`Self::certify`] certified.
+    pub(crate) fn publication(&self, published: bool) {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Service(peer) => peer.publication(published),
+            #[cfg(feature = "remote-custodian")]
+            Self::Remote(remote) => remote.publication(published),
+        }
+    }
+}
+
 /// A remote custodian selected by configuration (§17.5 "Any platform, remote custodian"): the
-/// existing use API over mutually authenticated TLS 1.3 with pinned SPKIs. Every call is preceded
-/// by the custodian's signed conformance statement, verified against the configured identity and
-/// required to have earned SC-1; ingest and cells stay on the custodian's own host.
+/// existing use API over mutually authenticated TLS 1.3 with pinned SPKIs. At every call the
+/// custodian's signed conformance statement is verified against the configured identity, and
+/// both machines are compared. It is SC-1 only while the statement earns that, the machines are
+/// two, and the principal's KT entry carries the statement; otherwise it is reported as SC-3,
+/// and both sides refuse S2. Ingest and cells stay on the custodian's own host.
 #[cfg(feature = "remote-custodian")]
 pub struct RemoteCustodian {
     client: rtk_custodian::remote::RemoteClient,
     identity: CustodianIdentity,
-    /// Whether it is known to run on another machine than this daemon.
-    apart: bool,
+    /// Whether a test's custodian vouches for the keys this daemon names.
+    vouched: bool,
+    standing: std::sync::Mutex<Standing>,
+}
+/// What the last exchange and the last maintenance round showed.
+#[cfg(feature = "remote-custodian")]
+struct Standing {
+    /// The digest of the statement that earns SC-1 from here, or why there is none.
+    accepted: std::result::Result<[u8; 32], &'static str>,
+    /// The digest the principal's KT entry was last seen to publish.
+    published: Option<[u8; 32]>,
 }
 #[cfg(feature = "remote-custodian")]
 impl RemoteCustodian {
-    /// Connect as `config` names and verify the custodian's SC-1 statement before any use.
+    /// Reach the custodian `config` names. One that does not answer now leaves the daemon without
+    /// S2 until it does. One that its pinned keys do not identify is refused.
     pub async fn connect(config: &crate::config::RemoteCustodian) -> Result<Self> {
+        let remote = Self::open(config)?;
+        match remote.describe().await {
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.outcome(),
+                    Outcome::TargetUnavailable | Outcome::TimedOut | Outcome::OutcomeUnknown { .. }
+                ) =>
+            {
+                tracing::warn!(target: "rtk_service", %error, "the remote custodian does not answer");
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(remote)
+    }
+    fn open(config: &crate::config::RemoteCustodian) -> Result<Self> {
         let read = |path: &Path| std::fs::read(path).map_err(Error::from);
         let target = rtk_net::Destination::parse(&config.endpoint).map_err(domain)?;
         let origin = rtk_net::Origin::parse(&config.endpoint).map_err(domain)?;
@@ -1160,26 +1219,130 @@ impl RemoteCustodian {
             &identity,
             pins,
             expected.clone(),
+            crate::second_device::host_mark,
         )
         .map_err(domain)?;
-        let remote = Self {
+        Ok(Self {
             client,
             identity: expected,
-            apart: false,
-        };
-        remote.describe().await?;
-        Ok(remote)
+            standing: std::sync::Mutex::new(Standing {
+                accepted: Err("the remote custodian has not answered yet"),
+                published: None,
+            }),
+            vouched: false,
+        })
     }
-    /// Take it to run on another machine, as a test's fixture stands for one that does.
+    /// Let it seal to the keys this daemon names, as a fixture whose custodian vouches for them.
     #[cfg(feature = "test-support")]
-    pub fn assume_apart(mut self) -> Self {
-        self.apart = true;
+    pub fn assume_vouched(mut self) -> Self {
+        self.vouched = true;
         self
     }
-    /// The custodian's identity and its verified SC-1 statement. Veiled cells run beside a
+    fn standing(&self) -> std::sync::MutexGuard<'_, Standing> {
+        self.standing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    /// One gate call. A lost answer is never asked for again.
+    async fn call(&self, call: GateCall) -> Result<GateAnswer> {
+        Ok(self.exchange(call).await?.0)
+    }
+    async fn exchange(&self, call: GateCall) -> Result<(GateAnswer, rtk_custodian::remote::Seen)> {
+        let published = self.established();
+        let (answer, seen) = self
+            .client
+            .call(call, published)
+            .await
+            .map_err(|error| Error::refused(error.outcome(), "the remote custodian"))?;
+        let accepted = Self::accept(&seen);
+        self.standing().accepted = accepted;
+        Ok((answer, seen))
+    }
+    /// Whether what an exchange showed earns SC-1 from here, once published.
+    fn accept(seen: &rtk_custodian::remote::Seen) -> std::result::Result<[u8; 32], &'static str> {
+        let statement = &seen.statement.statement;
+        if !seen.separate {
+            return Err(
+                "the custodian runs on this machine, or the two cannot be told apart: that separates nothing from an agent here",
+            );
+        }
+        if statement.claimed != CustodianClass::Sc1
+            || statement.earned_once_published != CustodianClass::Sc1
+            || statement.constructions != [REMOTE]
+        {
+            return Err(
+                "the custodian does not state SC-1: it has no release-signed conformance record for its build",
+            );
+        }
+        statement
+            .digest()
+            .map_err(|_| "the custodian's conformance statement")
+    }
+    /// The digest of a statement that is accepted and published, if they are one.
+    fn established(&self) -> Option<[u8; 32]> {
+        let standing = self.standing();
+        standing
+            .accepted
+            .ok()
+            .filter(|digest| standing.published == Some(*digest))
+    }
+    /// Why SC-1 is not in force now, if it is not.
+    pub fn shortfall(&self) -> Option<&'static str> {
+        let standing = self.standing();
+        match standing.accepted {
+            Err(reason) => Some(reason),
+            Ok(digest) if standing.published != Some(digest) => Some(
+                "the custodian's conformance digest is not in this principal's key-transparency entry yet",
+            ),
+            Ok(_) => None,
+        }
+    }
+    /// `classes` as this custodian changes them: they were found without it, at SC-3.
+    pub fn classes(&self, mut classes: rtk_api::dto::ClassReport) -> rtk_api::dto::ClassReport {
+        match self.shortfall() {
+            None => {
+                classes.custodian = CustodianClass::Sc1;
+                classes.construction_id = Some(REMOTE.to_owned());
+                classes.s2_guidance = None;
+                classes
+                    .unavailable
+                    .retain(|id| !id.to_string().starts_with("secret.s2."));
+            }
+            Some(reason) => {
+                classes.s2_guidance = Some(format!("SC-1 is not in force: {reason}"));
+            }
+        }
+        classes
+    }
+    /// The class the last exchange earned, for the KT entry to state.
+    fn earned(&self) -> CustodianClass {
+        match self.standing().accepted {
+            Ok(_) => CustodianClass::Sc1,
+            Err(_) => CustodianClass::Sc3,
+        }
+    }
+    async fn certify(&self, endpoint: &rtk_sdk::Endpoint) -> Result<()> {
+        let info = self.describe().await?;
+        let class = self.earned();
+        endpoint
+            .certify_custodian(
+                info.identity.custodian_key,
+                info.identity.statement_key,
+                class,
+                info.conformance.statement.digest().map_err(domain)?,
+            )
+            .await
+            .map_err(domain)
+    }
+    /// Record whether the principal's current KT entry carries what [`Self::certify`] certified.
+    pub fn publication(&self, published: bool) {
+        let mut standing = self.standing();
+        standing.published = standing.accepted.ok().filter(|_| published);
+    }
+    /// The custodian's identity and its verified statement. Veiled cells run beside a
     /// custodian on the agent's host; this daemon has none.
     async fn describe(&self) -> Result<CustodianInfo> {
-        let conformance = self.client.conformance().await.map_err(domain)?;
+        let conformance = self.exchange(GateCall::Conformance).await?.1.statement;
         Ok(CustodianInfo {
             identity: self.identity.clone(),
             conformance,
@@ -1726,6 +1889,43 @@ impl Calls {
     }
 }
 
+/// The statement of a custodian whose class rests on the release signers' `record` that the
+/// harness proved `construction` with exactly this build (§25 F2): the same document at every
+/// start of the same build, so that its digest stays the published one. Without the record it
+/// states SC-3.
+#[cfg(any(target_os = "linux", feature = "remote-custodian"))]
+fn recorded(
+    record: Result<rtk_sdk::installation::ConformanceRecord>,
+    class: CustodianClass,
+    construction: &str,
+    build_digest: [u8; 32],
+) -> ConformanceInput {
+    if let Err(error) = &record {
+        tracing::warn!(target: "rtk_service", %error, "this custodian states SC-3");
+    }
+    let proved = record.is_ok();
+    ConformanceInput {
+        issued_at: record
+            .map(|record| record.conformance.issued_at)
+            .unwrap_or_default(),
+        facts: Conformance {
+            claimed: if proved { class } else { CustodianClass::Sc3 },
+            signed_build_statement: proved,
+            // The statement is of the class once it is published. Until the client reports that it
+            // is, the custodian withholds the class (`establish_conformance`).
+            kt_digest_bound: true,
+            every_construction_listed: true,
+            reproducible_harness_pass: proved,
+            pinned_vendor_attestation: false,
+            key_build_binding: false,
+            attested_until: None,
+        },
+        build_digest,
+        constructions: vec![if proved { construction } else { "none" }.into()],
+    }
+}
+
+/// What a user install's custodian states: it runs as the agents' own user (§17.5).
 /// When this build's statement was first made here: KT carries its digest, so a restart of the
 /// same build states the same thing.
 fn stated_at(state: &Path, build: [u8; 32]) -> Timestamp {

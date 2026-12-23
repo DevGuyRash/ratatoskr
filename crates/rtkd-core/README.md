@@ -180,6 +180,32 @@ The service shares its token with its user's commands as `rtk daemon run` does, 
 
 The Linux behavior is proved end to end [with the shipped commands](../rtk-e2e/tests/support/user_service.rs) under a systemd user manager of its own. The macOS and Windows registrations have been compiled and their definitions tested as text; neither has run on its platform.
 
+## Custodian on another machine
+
+A custodian that runs on another machine is SC-1 (`custody::remote_host`, PRD §17.5, §7.11). It is the only custody that may hold a signing or decryption key (§25 F2), and on macOS and Windows the only one that may hold any S2 secret. It serves one daemon. `rtkd remote-custodian` sets it up. Each step prints text to carry to the other machine and a code to compare there, and none of it is secret.
+
+```sh
+# On the custodian's machine
+rtkd remote-custodian init --state-dir /srv/custodian --url https://custodian.example:8443 --address 192.0.2.7 --release-trust release-trust.rce --conformance conformance.rce
+# On the agent's machine
+rtkd remote-custodian request --state-dir "$state"
+# On the custodian's machine, with the request on standard input
+rtkd remote-custodian admit --state-dir /srv/custodian --code CODE
+rtkd remote-custodian serve --state-dir /srv/custodian
+# On the agent's machine, with the answer on standard input; then restart the daemon
+rtkd remote-custodian connect --state-dir "$state" --code CODE
+```
+
+`connect` writes the `[custodian]` table of `daemon.toml`. From its next start the daemon runs no custodian of its own, and secrets that its own custodian held are not moved. `serve` runs in the foreground: keep it running with that machine's service manager.
+
+The daemon reports SC-1 while all of these hold, and SC-3 with the reason otherwise:
+
+- The release signers' conformance record covers the custodian's build.
+- Both sides find that they run on different machines. A virtual machine or container host that the agent's machine controls passes this check and separates nothing, so do not use one.
+- The daemon has read the digest of the custodian's statement in its principal's KT entry.
+
+No value is typed on the agent's machine. A person puts it on their own machine with `rtk secret put`, naming the agent as recipient, and it arrives sealed to the custodian. Compare the `custodian_key` that activation shows with the one `rtkd remote-custodian status` prints. The agent uses it with `rtk secret use`. Contained and veiled uses need a custodian on the agent's machine.
+
 ## Secrets through the local API
 
 `secret.use` performs one operation of a bound-use adapter for the caller: `{space, request, handle, use_name, args: {parameters, content_base64?}, deadline}` (`secret_use`, PRD §7.11). It needs SC-1 or SC-2 custody and an activated secret. An operation with an external effect is journaled under `request` before the custodian is asked, so the same call again reads its outcome, whatever changed since, and never causes a second effect. Once the use began, an error is `outcome-unknown` and never a refusal. Contained and veiled uses, and provider calls that reserve against a budget ledger, run through `rtk run`.

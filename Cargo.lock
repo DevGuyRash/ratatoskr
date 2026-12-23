@@ -6003,6 +6003,7 @@ dependencies = [
  "rtk-crypto",
  "rtk-delivery",
  "rtk-env",
+ "rtk-identity",
  "rtk-ipc",
  "rtk-links",
  "rtk-net",

@@ -1,0 +1,259 @@
+//! A custodian on another machine (PRD §17.5 "Any platform, remote custodian", §7.11 SC-1, §25
+//! F2), set up and served by the shipped `rtkd`. The other machine is a disposable guest with its
+//! own kernel, identity and memory, reached through one forwarded port; this file only carries
+//! text between the two, as the person who sets it up does.
+use super::{guest, release_records, support};
+use serde_json::Value;
+use std::{
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+const PATIENCE: Duration = Duration::from_secs(300);
+
+/// What the operator of the custodian's machine types there.
+const OPERATOR: &str = r#"#!/usr/bin/bash
+set -eu
+export PATH=/usr/bin
+cd /proof
+modprobe virtio_net
+device=
+until [ -n "$device" ]; do
+  device=$(ls /sys/class/net | grep -v '^lo$' | head -n 1) || sleep 0.1
+done
+ip link set lo up
+ip link set "$device" up
+ip address add 10.0.2.15/24 dev "$device"
+state=/var/lib/custodian
+bin/rtkd remote-custodian init --state-dir $state --url "$(cat url)" --address 127.0.0.1 \
+  --listen 0.0.0.0:8443 --release-trust records/release-trust.rce \
+  --conformance records/conformance.rce > status.part
+mv status.part status
+until [ -e request ]; do sleep 0.1; done
+bin/rtkd remote-custodian admit --state-dir $state --code "$(cat code)" < request > answer.part
+mv answer.part answer
+bin/rtkd remote-custodian serve --state-dir $state &
+until [ -e stop ]; do kill -0 $!; sleep 0.2; done
+kill $!
+wait $!
+touch finished
+"#;
+
+/// Run one shipped `rtkd remote-custodian` step and read what it prints.
+pub fn step(rtkd: &Path, arguments: &[&str], state: &Path, carried: Option<&str>) -> Value {
+    let mut child = Command::new(rtkd)
+        .args(["remote-custodian", arguments[0], "--state-dir"])
+        .arg(state)
+        .args(&arguments[1..])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    std::io::Write::write_all(&mut input, carried.unwrap_or_default().as_bytes()).unwrap();
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{arguments:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+/// The records whoever ships this build signs once this suite has proved it (§25 F2).
+fn records(directory: &Path, rtkd: &Path) {
+    let desk = release_records::Desk::open(&directory.join("desk")).unwrap();
+    let records = directory.join("records");
+    std::fs::create_dir(&records).unwrap();
+    let conformance = desk
+        .conformance(rtk_sdk::installation::BuildConformance {
+            sha256: rtk_crypto::sha256(&std::fs::read(rtkd).unwrap()),
+            constructions: [rtkd_core::custody::REMOTE.to_owned()].into(),
+            cell_init: None,
+            proof: [0; 32],
+            issued_at: rtk_env::Clock::now(&rtk_env::SystemClock),
+        })
+        .unwrap();
+    for (name, bytes) in [
+        (
+            "release-trust.rce",
+            rtk_codec::to_vec(&desk.trust().unwrap()).unwrap(),
+        ),
+        ("conformance.rce", rtk_codec::to_vec(&conformance).unwrap()),
+    ] {
+        std::fs::write(records.join(name), bytes).unwrap();
+    }
+}
+
+/// Connect the daemon in `state` to a custodian this machine itself runs, with the same commands:
+/// it works, and separates nothing.
+pub fn beside(rtkd: &Path, custodian: &Path, state: &Path) -> (support::Process, Value) {
+    let work = tempfile::tempdir_in(custodian).unwrap();
+    records(work.path(), rtkd);
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let home = custodian.join("custodian");
+    let record = |name: &str| work.path().join("records").join(name).display().to_string();
+    step(
+        rtkd,
+        &[
+            "init",
+            "--url",
+            &format!("https://127.0.0.1:{port}"),
+            "--address",
+            "127.0.0.1",
+            "--release-trust",
+            &record("release-trust.rce"),
+            "--conformance",
+            &record("conformance.rce"),
+        ],
+        &home,
+        None,
+    );
+    let request = step(rtkd, &["request"], state, None);
+    let answer = step(
+        rtkd,
+        &["admit", "--code", request["code"].as_str().unwrap()],
+        &home,
+        request["handover"].as_str(),
+    );
+    let mut serve = Command::new(rtkd);
+    serve
+        .args(["remote-custodian", "serve", "--state-dir"])
+        .arg(&home);
+    let serving = support::Process::spawn(serve, &custodian.join("captures"), "custodian");
+    let deadline = Instant::now() + PATIENCE;
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "{}",
+            String::from_utf8_lossy(&serving.stderr())
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let connected = step(
+        rtkd,
+        &["connect", "--code", answer["code"].as_str().unwrap()],
+        state,
+        answer["handover"].as_str(),
+    );
+    (serving, connected)
+}
+
+/// The other machine, running until it is told to stop.
+pub struct Machine {
+    share: tempfile::TempDir,
+    guest: Option<std::thread::JoinHandle<String>>,
+    /// What the custodian's operator reads on its screen.
+    pub status: Value,
+}
+impl Machine {
+    pub fn start(rtkd: &Path) -> Self {
+        let share = tempfile::Builder::new()
+            .prefix("remote-custodian-")
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+            .unwrap();
+        let bin = share.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::copy(rtkd, bin.join("rtkd")).unwrap();
+        std::fs::write(bin.join("program"), OPERATOR).unwrap();
+        std::fs::set_permissions(bin.join("program"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        records(share.path(), rtkd);
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        std::fs::write(
+            share.path().join("url"),
+            format!("https://127.0.0.1:{port}"),
+        )
+        .unwrap();
+        let directory = share.path().to_owned();
+        let guest = std::thread::spawn(move || {
+            guest::boot_with_network(
+                &directory,
+                Duration::from_secs(20 * 60),
+                &format!(
+                    "user,model=virtio-net-pci,restrict=on,hostfwd=tcp:127.0.0.1:{port}-10.0.2.15:8443"
+                ),
+            )
+        });
+        let mut machine = Self {
+            share,
+            guest: Some(guest),
+            status: Value::Null,
+        };
+        machine.status = serde_json::from_slice(&machine.wait("status")).unwrap();
+        machine
+    }
+    fn path(&self, name: &str) -> PathBuf {
+        self.share.path().join(name)
+    }
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.path("log")).unwrap_or_default()
+    }
+    fn wait(&self, name: &str) -> Vec<u8> {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            if let Ok(bytes) = std::fs::read(self.path(name)) {
+                return bytes;
+            }
+            assert!(
+                Instant::now() < deadline
+                    && self
+                        .guest
+                        .as_ref()
+                        .is_some_and(|guest| !guest.is_finished()),
+                "the other machine's {name}: {}",
+                self.log()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    /// Carry the daemon's request there and the answer back, each with its code.
+    pub fn connect(&self, rtkd: &Path, state: &Path) -> Value {
+        let request = step(rtkd, &["request"], state, None);
+        std::fs::write(self.path("code"), request["code"].as_str().unwrap()).unwrap();
+        std::fs::write(
+            self.path("request.part"),
+            request["handover"].as_str().unwrap(),
+        )
+        .unwrap();
+        std::fs::rename(self.path("request.part"), self.path("request")).unwrap();
+        let answer: Value = serde_json::from_slice(&self.wait("answer")).unwrap();
+        // The custodian starts to serve once it has answered.
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let connected = step(
+                rtkd,
+                &["connect", "--code", answer["code"].as_str().unwrap()],
+                state,
+                answer["handover"].as_str(),
+            );
+            if connected["reached"] == true {
+                return connected;
+            }
+            assert!(Instant::now() < deadline, "{connected}: {}", self.log());
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+    /// End it, and report whether its own commands all succeeded.
+    pub fn stop(mut self) {
+        std::fs::write(self.path("stop"), b"").unwrap();
+        let console = self.guest.take().unwrap().join().unwrap();
+        assert!(
+            self.path("finished").exists(),
+            "the custodian's machine: {}\n{console}",
+            self.log()
+        );
+    }
+}

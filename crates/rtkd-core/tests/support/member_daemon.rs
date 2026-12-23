@@ -134,7 +134,7 @@ impl Daemon {
         }
         #[cfg(target_os = "linux")]
         if let Some(CustodianPeer::Service(peer)) = &custodian {
-            runtime = runtime.with_installed_custodian(peer.clone());
+            runtime = runtime.with_custodian(rtkd_core::custody::Separated::Service(peer.clone()));
         }
         let mut running = vec![DaemonRole::Endpoint];
         if separated || installed {

@@ -252,10 +252,14 @@ impl Daemon {
                     .await
                 {
                     let status = completed(response);
-                    assert!(
+                    // One whose custodian is on another machine runs none (§17.5).
+                    let remote = std::fs::read_to_string(state.join("daemon.toml"))
+                        .is_ok_and(|text| text.contains("[custodian]"));
+                    assert_eq!(
                         status
                             .running
-                            .contains(&rtk_api::dto::DaemonRole::Custodian)
+                            .contains(&rtk_api::dto::DaemonRole::Custodian),
+                        !remote
                     );
                     assert!(status.running.contains(&rtk_api::dto::DaemonRole::Endpoint));
                     break;

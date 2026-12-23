@@ -1,8 +1,8 @@
 //! Secrets given to somebody else (PRD §7.11 "Import from another device", "Relaying a secret",
 //! "Revoke and burn", §12.9, §4.7), through the members' daemons and a broker: a person's daemon
 //! with the custodian process it supervises, and agents whose custodians are reached over mutually
-//! authenticated TLS. Those run on this machine and are taken to run on another
-//! ([`RemoteCustodian::assume_apart`]), except where the test is that nothing shows it. The value
+//! authenticated TLS. Those run on this machine and say that they run on another, except where the
+//! test is that they do not. The value
 //! is planted as a canary and looked for in everything the endpoints and the broker store.
 #![cfg(target_os = "linux")]
 #[path = "../../rtk-bridges/tests/support/deployment.rs"]
@@ -69,7 +69,7 @@ async fn a_credential_goes_to_no_recipient_whose_custody_does_not_allow_it() {
     .unwrap();
     let mut role = supervisor.role(ProcessRole::Custodian).unwrap();
     role.wait_running().await.unwrap();
-    let (_custodian, unplaced) = separate_custodian(apart.path()).await;
+    let (_custodian, unplaced) = separate_custodian(apart.path(), false).await;
     let peer = CustodianPeer::Remote(Arc::new(unplaced));
     let mut person = Party::start(
         &world,
@@ -140,7 +140,7 @@ async fn a_credential_goes_to_no_recipient_whose_custody_does_not_allow_it() {
         (
             remote.member.principal,
             Outcome::UnsupportedForRecipient,
-            "a custodian not known to run on another machine",
+            "a custodian on the agent's own machine",
         ),
     ] {
         assert_eq!(
@@ -169,7 +169,10 @@ async fn a_credential_goes_to_no_recipient_whose_custody_does_not_allow_it() {
         .err()
         .expect("no use is prepared there");
     assert_eq!(refused.outcome(), Outcome::UnsupportedForRecipient);
-    assert!(refused.to_string().contains("another machine"), "{refused}");
+    assert!(
+        refused.to_string().contains("runs on this machine"),
+        "{refused}"
+    );
     for party in [person, remote, shared] {
         party.stop().await;
     }
@@ -212,10 +215,10 @@ async fn a_person_gives_agents_a_credential_that_one_of_them_relays() {
     .unwrap();
     let mut role = supervisor.role(ProcessRole::Custodian).unwrap();
     role.wait_running().await.unwrap();
-    let (b_custodian, b_peer) = separate_custodian(homes[1].path()).await;
-    let (c_custodian, c_peer) = separate_custodian(homes[2].path()).await;
-    let (d_custodian, d_peer) = separate_custodian(homes[3].path()).await;
-    let apart = |remote: RemoteCustodian| CustodianPeer::Remote(Arc::new(remote.assume_apart()));
+    let (b_custodian, b_peer) = separate_custodian(homes[1].path(), true).await;
+    let (c_custodian, c_peer) = separate_custodian(homes[2].path(), true).await;
+    let (d_custodian, d_peer) = separate_custodian(homes[3].path(), true).await;
+    let apart = |remote: RemoteCustodian| CustodianPeer::Remote(Arc::new(remote.assume_vouched()));
     let mut person = Party::start(&world, human, Some(CustodianPeer::Local(role))).await;
     let mut b = Party::start(&world, agent(9103).await, Some(apart(b_peer))).await;
     let mut c = Party::start(&world, agent(9104).await, Some(apart(c_peer))).await;

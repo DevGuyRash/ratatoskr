@@ -73,7 +73,7 @@ pub struct EndpointRuntime {
     /// The custodian a system install runs beside this endpoint, whose key and conformance the
     /// identity maintenance publishes (§4.1, §25 F2).
     #[cfg(target_os = "linux")]
-    custodian: Arc<std::sync::OnceLock<Arc<crate::custody::ServicePeer>>>,
+    custodian: Arc<std::sync::OnceLock<crate::custody::Separated>>,
     /// Whether this runtime belongs to an installed service (§17.5): its own, or that of an agent
     /// the service made. Whoever calls it has a credential the operator's agents hold too.
     installed: bool,
@@ -564,15 +564,18 @@ impl EndpointRuntime {
     }
 
     /// Publish `custodian` as this device's from now on.
-    #[cfg(target_os = "linux")]
-    pub fn with_installed_custodian(mut self, custodian: Arc<crate::custody::ServicePeer>) -> Self {
+    #[cfg(any(target_os = "linux", feature = "remote-custodian"))]
+    pub fn with_custodian(mut self, custodian: crate::custody::Separated) -> Self {
         // A runtime has one custodian for its life.
+        #[cfg(target_os = "linux")]
+        if matches!(custodian, crate::custody::Separated::Service(_)) {
+            self.installed = true;
+        }
         let _ = self.custodian.set(custodian);
-        self.installed = true;
         self
     }
-    #[cfg(target_os = "linux")]
-    pub(crate) fn installed_custodian(&self) -> Option<&Arc<crate::custody::ServicePeer>> {
+    #[cfg(any(target_os = "linux", feature = "remote-custodian"))]
+    pub(crate) fn separated_custodian(&self) -> Option<&crate::custody::Separated> {
         self.custodian.get()
     }
     /// Whether this is a runtime of an installed service, where nobody's own word is worth more than
@@ -587,7 +590,10 @@ impl EndpointRuntime {
             return Ok(Some(configured.to_owned()));
         }
         #[cfg(target_os = "linux")]
-        if self.installed_custodian().is_some() {
+        if matches!(
+            self.separated_custodian(),
+            Some(crate::custody::Separated::Service(_))
+        ) {
             return Ok(load_remote_provision(&self.state_dir)?.map(|provision| provision.endpoint));
         }
         Ok(None)
