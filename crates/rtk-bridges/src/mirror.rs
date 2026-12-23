@@ -11,7 +11,8 @@ use crate::bridge::{Bridge, transient};
 use crate::error::mapped;
 use crate::notice::Locator;
 use crate::outbound::{
-    BoundaryChecks, Content, Delivery, File, MessageOrigin, MirrorInput, PlatformTransport,
+    BoundaryChecks, Content, CopyFiles, CopyState, Delivery, File, MessageOrigin, MirrorInput,
+    PlatformTransport,
 };
 use crate::registration::{Mode, Registration};
 use crate::store::{key, scan_after};
@@ -559,16 +560,11 @@ impl<T: PlatformTransport> Bridge<T> {
             Ok(EffectOutcome::Done { .. } | EffectOutcome::Recovered { .. }) => {
                 self.set_flight(id, None).await?;
                 if deletion {
+                    let told = self
+                        .tell_copy(registration, message, CopyState::Requested)
+                        .await?;
                     self.retire(id, message).await?;
-                    let at = registration
-                        .store
-                        .post_for(id, message)
-                        .await?
-                        .map_or(self.clock.now(), |(_, at)| at);
-                    report.deletions.push((
-                        message,
-                        Delivery::deletion_notice(registration.config().platform, at),
-                    ));
+                    report.deletions.extend(told.map(|told| (message, told)));
                 } else {
                     if placeholder == Some(true) {
                         report.withheld += 1;
@@ -657,8 +653,7 @@ impl<T: PlatformTransport> Bridge<T> {
                 // A definite refusal of this one delivery: past it. A deletion is of a message the
                 // cursor passed long ago, so only its watch ends.
                 if flight.deletion {
-                    self.retire(registration.config().id, flight.message)
-                        .await?;
+                    self.refused(registration, flight.message).await?;
                     return Ok(true);
                 }
                 self.set_cursor(registration.config().id, flight.message.seq)
@@ -667,10 +662,55 @@ impl<T: PlatformTransport> Bridge<T> {
                 Ok(true)
             }
             Err(error) => {
+                if flight.deletion && self.flight(registration.config().id).await?.is_some() {
+                    self.tell_copy(registration, flight.message, CopyState::Trying)
+                        .await?;
+                }
                 report.deferred = Some(error.0);
                 Ok(false)
             }
         }
+    }
+
+    /// The platform will not delete this post: its people are told, and it is not asked again.
+    async fn refused(&self, registration: &Registration, message: MessageRef) -> Result<()> {
+        self.tell_copy(registration, message, CopyState::Refused)
+            .await?;
+        self.retire(registration.config().id, message).await
+    }
+
+    /// Tell the space what became of the copy of a burned message, once for each change. Returns
+    /// the words its members read, or nothing where no copy is known.
+    async fn tell_copy(
+        &self,
+        registration: &Registration,
+        message: MessageRef,
+        state: CopyState,
+    ) -> Result<Option<String>> {
+        let config = registration.config();
+        let store = &registration.store;
+        let Some((_, posted_at)) = store.post_for(config.id, message).await? else {
+            return Ok(None);
+        };
+        let files = CopyFiles::of(config.platform, store.post_files(config.id, message).await?);
+        let said = key("copy-told", &(config.id, message))?;
+        if store.get::<CopyState>(said.clone()).await? != Some(state) {
+            let dialogue = crate::dialogue::Dialogue::CopyBurned {
+                registration: config.id,
+                message,
+                posted_at,
+                state,
+                files,
+            };
+            crate::dialogue::send(&self.endpoint, &self.client, config.space, &dialogue).await?;
+            store.put(said, state).await?;
+        }
+        Ok(Some(Delivery::deletion_notice(
+            config.platform,
+            posted_at,
+            state,
+            files,
+        )))
     }
 
     /// Request deletion of each post whose message has since burned, using the platform's own
@@ -692,6 +732,8 @@ impl<T: PlatformTransport> Bridge<T> {
             }
             self.burn_carried(&posted).await?;
             if !registration.config().platform.deletes_posts() {
+                self.tell_copy(registration, posted.message, CopyState::Kept)
+                    .await?;
                 self.retire(id, posted.message).await?;
                 continue;
             }
@@ -732,13 +774,20 @@ impl<T: PlatformTransport> Bridge<T> {
                 .await
             {
                 Ok(()) => {}
-                // The request was made and the platform refused it for good (the post is already
-                // gone, or it may not be deleted). Deletion is advisory: the obligation is met,
-                // and a refused one never holds up the thread.
-                Err(_) if self.flight(id).await?.is_none() => {
-                    self.retire(id, posted.message).await?;
+                // The request was made and the platform refused it for good. Deletion is advisory:
+                // the obligation is met, and a refused one never holds up the thread. A fault on
+                // this side leaves the post watched, and the next pass asks again.
+                Err(error) if self.flight(id).await?.is_none() => {
+                    if transient(&error.0) {
+                        return Err(error);
+                    }
+                    self.refused(registration, posted.message).await?;
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    self.tell_copy(registration, posted.message, CopyState::Trying)
+                        .await?;
+                    return Err(error);
+                }
             }
         }
         Ok(())

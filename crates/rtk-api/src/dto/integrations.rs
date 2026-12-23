@@ -793,6 +793,9 @@ pub struct BridgeLinkRequest {
 /// their own account's, or one the space's policy routes to them as an approver.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct BridgeProposalView {
+    /// What `proposal.get` and `bridge.confirm` name it by.
+    #[schemars(with = "Via<ProposalId>")]
+    pub id: ProposalId,
     #[schemars(with = "Via<RegistrationId>")]
     pub registration: RegistrationId,
     #[schemars(with = "Via<SpaceId>")]
