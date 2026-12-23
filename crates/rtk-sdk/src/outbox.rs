@@ -1896,6 +1896,7 @@ pub(crate) fn cancel_space_sends(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()
 
 /// Take back a queued entry that never left this device: it fails with `reason` and is not sent any
 /// more. `false` if it may have been sequenced.
+#[cfg(feature = "calls")]
 pub(crate) fn withdraw(ctx: &mut Ctx<'_>, id: OutboxId, reason: Outcome) -> Result<bool> {
     let Some(mut entry) = load(ctx.tx, id)? else {
         return Ok(false);
