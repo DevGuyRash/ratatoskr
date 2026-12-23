@@ -38,8 +38,8 @@ rtk-policy.workspace = true
 rtk-retention.workspace = true
 rtk-wake.workspace = true
 rtk-delivery.workspace = true
-rtk-net.workspace = true
-rtk-store.workspace = true
+rtk-net = { workspace = true, features = ["sigv4"] }
+rtk-store = { workspace = true, features = ["object-journal"] }
 rtk-store-pg = { workspace = true, optional = true }
 rtk-kt.workspace = true
 rtk-webhooks.workspace = true

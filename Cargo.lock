@@ -6019,7 +6019,6 @@ dependencies = [
  "subtle",
  "tempfile",
  "thiserror 2.0.21",
- "time",
  "tokio",
  "tokio-postgres",
  "tokio-rustls",
@@ -6078,6 +6077,7 @@ dependencies = [
  "rtk-custodian",
  "rtk-delivery",
  "rtk-env",
+ "rtk-ffi",
  "rtk-gateway",
  "rtk-identity",
  "rtk-ipc",
@@ -6519,6 +6519,7 @@ dependencies = [
  "sha2 0.11.0",
  "tempfile",
  "thiserror 2.0.21",
+ "time",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
@@ -6653,6 +6654,8 @@ dependencies = [
 name = "rtk-store"
 version = "0.1.0"
 dependencies = [
+ "data-encoding",
+ "http",
  "proptest",
  "rand_chacha 0.3.1",
  "rand_core 0.6.4",
@@ -6680,6 +6683,7 @@ name = "rtk-store-pg"
 version = "0.1.0"
 dependencies = [
  "deadpool-postgres",
+ "http",
  "rand_chacha 0.3.1",
  "rand_core 0.6.4",
  "reqwest",

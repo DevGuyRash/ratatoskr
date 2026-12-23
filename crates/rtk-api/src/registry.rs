@@ -800,7 +800,9 @@ catalogue! {
     NotifyAdd: "notify.add", 3, NotifyAddRequest => NotifyView, Registration, false, "Register the caller's fixed-schema platform notifications.";
     NotifyRemove: "notify.remove", 2, RegistrationRequest => Committed, Registration, false, "Remove a notification registration journal-first.";
     NotifyList: "notify.list", 2, PageRequest => Page<NotifyView>, Read, false, "List the caller's notification registrations.";
-    GatewayStart: "gateway.start", 3, GatewayRequest => GatewayView, Registration, false, "Start the gateway with an explicit operator and infrastructure declaration.";
+    GatewayInstall: "gateway.install", 1, Empty => GatewayInstallView, Registration, false, "Install or update the gateway from its pinned release channel; a release that fails verification is never written.";
+    GatewayExamine: "gateway.examine", 1, GatewayExamineRequest => GatewayExaminationView, Registration, false, "Record a hosted assistant's signed examination, or this operator's failed check, at the running gateway.";
+    GatewayStart: "gateway.start", 3, GatewayRequest => GatewayView, Registration, false, "Start the installed, verified gateway with an explicit operator and infrastructure declaration.";
     GatewayStatus: "gateway.status", 2, Empty => GatewayView, Read, false, "Read the gateway's declared plaintext inventory.";
     GatewayStop: "gateway.stop", 2, Empty => Empty, Write, false, "Stop gateway service without weakening delegate isolation.";
     DelegateCreate: "delegate.create", 3, DelegateCreateRequest => DelegateView, Identity, false, "Hand threads and rights of your own to a delegate until an expiry; a given program runs isolated from this agent where the platform can do that, and the answer states the class earned.";

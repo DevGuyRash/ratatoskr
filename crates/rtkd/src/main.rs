@@ -61,8 +61,11 @@ enum Command {
         config: Option<PathBuf>,
         #[arg(long)]
         restored: bool,
+        /// Announce over mDNS that a sequencer is present on this network and how to reach it.
+        #[arg(long)]
+        announce_lan: bool,
         /// Internal authenticated enrollment broker role.
-        #[arg(long, hide = true, conflicts_with_all = ["config", "restored"])]
+        #[arg(long, hide = true, conflicts_with_all = ["config", "restored", "announce_lan"])]
         enrollment_child: bool,
         /// Internal lifetime binding for the daemon's embedded broker child.
         #[cfg(target_os = "linux")]
@@ -519,18 +522,37 @@ fn entry() -> Result<()> {
         Command::Broker {
             config: Some(config),
             restored,
+            announce_lan,
             #[cfg(not(target_os = "linux"))]
             parent_stdin,
             ..
         } => {
             #[cfg(feature = "broker")]
             {
+                if announce_lan && !cfg!(feature = "lan") {
+                    return Err(Error::refused(
+                        Outcome::CapabilityAbsent,
+                        "lan feature is disabled",
+                    ));
+                }
                 runtime()?.block_on(async move {
                     let config = rtk_broker::BrokerConfig::load(&config).map_err(service_error)?;
                     let policy = rtkd_core::extension::load_broker_policy(&config.state.dir)?;
                     let broker = rtk_broker::launch_with_metadata(&config, restored, policy)
                         .await
                         .map_err(service_error)?;
+                    #[cfg(feature = "lan")]
+                    let announced = if announce_lan {
+                        match rtkd_core::lan::Announced::start(broker.local_addr.port()) {
+                            Ok(announced) => Some(announced),
+                            Err(error) => {
+                                broker.shutdown().await;
+                                return Err(error);
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     #[cfg(target_os = "linux")]
                     let stopped = shutdown_signal().await;
                     #[cfg(not(target_os = "linux"))]
@@ -538,13 +560,19 @@ fn entry() -> Result<()> {
                         signal = shutdown_signal() => signal,
                         closed = rtk_broker::parent_closed(), if parent_stdin => closed,
                     };
+                    #[cfg(feature = "lan")]
+                    if let Some(announced) = announced
+                        && let Err(error) = announced.withdraw().await
+                    {
+                        tracing::warn!(outcome = %error.outcome(), "the LAN announcement was not withdrawn");
+                    }
                     broker.shutdown().await;
                     stopped.map_err(Error::from)
                 })
             }
             #[cfg(not(feature = "broker"))]
             {
-                let _ = (config, restored);
+                let _ = (config, restored, announce_lan);
                 #[cfg(not(target_os = "linux"))]
                 let _ = parent_stdin;
                 Err(Error::refused(

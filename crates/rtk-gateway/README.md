@@ -4,6 +4,10 @@
 
 Encryption ends at the declared gateway operator. Responses can also be read by the delegate's fetch service, model provider and their logs. These services are outside Ratatoskr's control. Delegates are GD and their external tools are X0; the gateway does not wake them. The current process construction earns SC-3 and refuses S2 secret use with `unsupported-for-recipient`. The complete R1 contract remains **unproven in this build**; see the limitations below.
 
+## Installing it
+
+Under a daemon, the gateway is installed from its own release channel. The operator's installer puts the channel's pinned trust at `gateway/channel.rce` under the daemon's state directory, in the format `rtkd release-update` uses. `rtk gateway install` then downloads the current release, checks its threshold signatures, release-log inclusion and witnesses, and writes the program only if all of them hold. Running it again updates the gateway and refuses a rollback. `rtk gateway start` runs only a program that still is the accepted release, and an update takes effect at the next start. For development, build it with `cargo build -p rtk-gateway`.
+
 ## Bringing a gateway into service
 
 An operator does this with the shipped programs alone. `crates/rtk-e2e/tests/gateway.rs` walks the same path.
@@ -35,6 +39,10 @@ An operator does this with the shipped programs alone. `crates/rtk-e2e/tests/gat
 **A gateway on the host's side.** The broker's signed operator statement names who operates the host. A gateway whose operator or infrastructure is one of those parties is host-operated (PRD §3.4, path 4). A host-confidential space does not admit it, even if an approver says yes. The same holds for a service that declares nothing. Elsewhere it lowers the space's label, and publishing it needs the space's permission for host exports.
 
 Under a daemon the gateway is a separate program with its own state and custodian. `rtk gateway start` takes the declared operator and infrastructure, the listen address and, as `custodian`, the device that `declare` printed. All four have to match.
+
+## Examined assistants
+
+An assistant leaves `not yet examined` through an examination record: a JSON `ExaminationRecord` that holds the dated classification and the release authority's signatures and log evidence over it. `release_trust` in the configuration pins that authority. List record files under `examinations` to import them at start, before the delegates that need them, or send one to the running gateway with `rtk gateway examine --args '{"assistant":"muse","record":{…}}'`. A null `record` records this operator's own failed check, which needs no signature and closes the assistant's access. Producing a record takes a real examination of the assistant through its own user-facing tools and the release signers. This repository contains none.
 
 ## Delegates that sign, links and TLS
 

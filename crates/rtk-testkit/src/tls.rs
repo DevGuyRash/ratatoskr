@@ -40,7 +40,15 @@ impl TestCa {
 
     /// Issues a server certificate valid for `localhost`, `127.0.0.1` and `::1`.
     pub fn issue_localhost(&self) -> ServerCert {
-        let names = ["localhost", "127.0.0.1", "::1"].map(String::from).to_vec();
+        self.issue_server(&["localhost", "127.0.0.1", "::1"])
+    }
+
+    /// A server certificate for `names`.
+    pub fn issue_server(&self, names: &[&str]) -> ServerCert {
+        let names = names
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<_>>();
         let mut params = CertificateParams::new(names).expect("server certificate parameters");
         params
             .distinguished_name

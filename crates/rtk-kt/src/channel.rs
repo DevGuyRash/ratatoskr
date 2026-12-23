@@ -57,8 +57,24 @@ impl ReleaseChannel {
     }
 
     pub fn accepted(&self) -> Result<Option<ReleaseArtifact>, KtError> {
-        let bytes: Option<Vec<u8>> = self
-            .connection
+        Self::read_accepted(&self.connection)
+    }
+
+    /// The artifact last accepted by the channel stored at `path`, for a reader that only
+    /// checks what is installed and needs no trust to do it.
+    pub fn accepted_at(
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<Option<ReleaseArtifact>, KtError> {
+        let connection = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        connection.execute_batch("PRAGMA busy_timeout=5000;")?;
+        Self::read_accepted(&connection)
+    }
+
+    fn read_accepted(connection: &Connection) -> Result<Option<ReleaseArtifact>, KtError> {
+        let bytes: Option<Vec<u8>> = connection
             .query_row(
                 "SELECT value FROM release_state WHERE key='accepted'",
                 [],

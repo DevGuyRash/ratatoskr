@@ -191,6 +191,8 @@ pub async fn dispatch_with_caller(
                 | OperationId::Install
                 | OperationId::DaemonStart
                 | OperationId::DaemonStop
+                | OperationId::GatewayInstall
+                | OperationId::GatewayExamine
                 | OperationId::GatewayStart
                 | OperationId::GatewayStop
                 | OperationId::SecretBackup
@@ -479,7 +481,9 @@ pub async fn dispatch_with_caller(
         | Locate | LocatorResolve => link::dispatch(operation, request, context).await,
         CapabilityWithdraw => withdrawal::dispatch(operation, request, context).await,
         ConsentBrokerFilter => governance::broker_consent(operation, request, context).await,
-        GatewayStart | GatewayStatus | GatewayStop => gateway::dispatch(request, context).await,
+        GatewayInstall | GatewayExamine | GatewayStart | GatewayStatus | GatewayStop => {
+            gateway::dispatch(request, context).await
+        }
         DelegateCreate | DelegateList | DelegateRevoke => {
             Box::pin(delegate::dispatch(request, context)).await
         }

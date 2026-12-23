@@ -6,7 +6,7 @@ use crate::{
     setup::{self, Installation},
 };
 use rtk_sdk::services::{
-    crypto, net, policy,
+    crypto, kt, net, policy,
     store::EndpointStore,
     types::{HasOutcome, KeyCustody, Outcome},
 };
@@ -61,6 +61,13 @@ pub struct GatewayConfig {
     pub delegates: Vec<DelegateFile>,
     #[serde(default)]
     pub links: Vec<LinkFile>,
+    /// The pinned release authority whose records can classify an assistant (§25 A1).
+    #[serde(default)]
+    pub release_trust: Option<kt::ReleaseTrust>,
+    /// [`crate::classification::ExaminationRecord`] files, imported at start before the
+    /// delegates that depend on them.
+    #[serde(default)]
+    pub examinations: Vec<PathBuf>,
 }
 
 /// How often revocations and burns are read: far inside the bounds after which the SDK refuses
@@ -248,6 +255,9 @@ async fn run_owned(
     .await?;
     let store = EndpointStore::open(config.state.join("gateway.db"))?;
     let auth = AuthStore::new(store, pool.clone(), endpoint.clone());
+    for path in &config.examinations {
+        examine(&auth, &config, public_file(path)?).await?;
+    }
     for delegate in config
         .delegates
         .iter()
@@ -553,6 +563,22 @@ async fn install_link(
         )
         .await?;
     Ok(())
+}
+
+/// Accept a signed examination record under the configured release authority.
+pub(crate) async fn examine(
+    auth: &AuthStore,
+    config: &GatewayConfig,
+    record: crate::classification::ExaminationRecord,
+) -> Result<()> {
+    let trust = config.release_trust.clone().ok_or_else(|| {
+        Error::new(
+            Outcome::CapabilityAbsent,
+            "no release_trust is configured to verify examination records",
+        )
+    })?;
+    auth.record_classification(record.classification, trust, record.release)
+        .await
 }
 
 pub fn load(path: &Path) -> Result<GatewayConfig> {

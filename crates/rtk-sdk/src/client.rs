@@ -1061,7 +1061,7 @@ async fn drive<C: Connector>(
     }
 }
 
-struct Session<T: FrameTransport> {
+pub(crate) struct Session<T: FrameTransport> {
     transport: T,
     key: SigningKey,
     session: SessionId,
@@ -1070,13 +1070,13 @@ struct Session<T: FrameTransport> {
 }
 
 impl<T: FrameTransport> Session<T> {
-    fn corr(&mut self) -> u64 {
+    pub(crate) fn corr(&mut self) -> u64 {
         self.corr = self.corr.wrapping_add(1).max(1);
         self.corr
     }
 
     /// Send frames as one session-signed batch.
-    async fn send(&mut self, frames: Vec<Frame>) -> Result<()> {
+    pub(crate) async fn send(&mut self, frames: Vec<Frame>) -> Result<()> {
         if frames.is_empty() {
             return Ok(());
         }
@@ -1201,6 +1201,7 @@ struct Inflight {
     explicit_cursor_reads: bool,
     read_after: BTreeMap<SpaceId, Seq>,
     read_next: BTreeMap<SpaceId, Seq>,
+    push: crate::push::Presented,
 }
 
 /// How a session runs, and the counts of failed attempts to apply items, to prepare queued
@@ -1269,6 +1270,7 @@ async fn run_session<T: FrameTransport>(
             .await?;
     }
     let mut changes = endpoint.changes();
+    inflight.push.present(endpoint, &mut session).await?;
     let mut maintenance_timer = Box::pin(tokio::time::sleep(MAINTENANCE_TICK));
     loop {
         let mut reads = Vec::new();
@@ -1382,6 +1384,7 @@ async fn run_session<T: FrameTransport>(
                 }
             },
             _ = changes.changed() => {
+                inflight.push.present(endpoint, &mut session).await?;
                 // Spaces joined since the session started are resumed from their cursors.
                 if *sending {
                     steps
@@ -1640,6 +1643,17 @@ async fn handle_frame(
             Ok(frame)
         };
         let _ = reply.send(result);
+        return Ok(None);
+    }
+    if inflight.push.answers(frame.corr) {
+        let answer = if frame.is::<Refused>() {
+            Err(frame.open::<Refused>()?.outcome)
+        } else if frame.is::<Overloaded>() {
+            Err(Outcome::Overloaded)
+        } else {
+            Ok(())
+        };
+        inflight.push.answered(endpoint, answer).await?;
         return Ok(None);
     }
     if frame.is::<rtk_broker::wire::NoticeDeliver>() {
