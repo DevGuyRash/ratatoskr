@@ -1201,6 +1201,12 @@ pub(crate) fn revoked_device_key(device: DeviceId) -> rtk_proto::DedupKey {
     state_key("revoked-device", device.as_bytes())
 }
 
+/// The state key the removal of a device from its principal is recorded under (in the principal's
+/// scope).
+pub(crate) fn removed_device_key(device: DeviceId) -> rtk_proto::DedupKey {
+    state_key("device-removed", device.as_bytes())
+}
+
 /// The state key a principal revocation is recorded under (in the principal's scope).
 pub(crate) fn revoked_principal_key() -> rtk_proto::DedupKey {
     state_key("revoked-principal", &[])
@@ -1588,8 +1594,20 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                 crate::org_root::apply(tx, *org, statement).await
             }
             AuthorityEvent::DeviceRemoval { device, .. } => {
-                tx.put(state_key("device-removed", device.as_bytes()), Vec::new())
-                    .await
+                tx.put(removed_device_key(*device), Vec::new()).await
+            }
+            // What a principal's own device journals of a removal (§4.6). Who may sign one is for
+            // the readers of the journal to judge; a principal can only shut out its own device.
+            AuthorityEvent::IdentityRecord { record, .. } => {
+                match rtk_identity::IdentityRecord::decode(record) {
+                    Ok(rtk_identity::IdentityRecord::DeviceSet(
+                        rtk_identity::DeviceSetChange::Removed { removal, signer },
+                    )) if removal.verify(&signer).is_ok() => {
+                        tx.put(removed_device_key(removal.statement.device), Vec::new())
+                            .await
+                    }
+                    _ => Ok(()),
+                }
             }
             // Hosted services replay every event through Authority::committed. The journal
             // retains independent objects and their ordering; a latest-per-category row
