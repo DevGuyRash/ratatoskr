@@ -66,7 +66,9 @@ impl Manager {
         let before = crate::release::installed(&directory(state), &program(state))
             .await
             .ok();
-        let release = crate::release::refresh(&directory(state), &channel, &program(state)).await?;
+        let release = crate::release::refresh(&directory(state), &channel, &program(state))
+            .await?
+            .artifact;
         let restart_required = running && before.as_ref() != Some(&release);
         crate::api::completed(
             OperationId::GatewayInstall,

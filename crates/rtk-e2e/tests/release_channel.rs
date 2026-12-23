@@ -550,8 +550,15 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
         .unwrap();
     };
 
+    let packed = || -> ReleasePackage {
+        rtk_codec::from_slice(&std::fs::read(path("out/package.rce")).unwrap()).unwrap()
+    };
+    let mut kept = vec![packed()];
+
     // Two releases later, the installation that skipped one still has its proof.
+    assert_eq!(update("channel.rce", "victim").unwrap(), "package bytes 1");
     release("2", &["s2", "s3"]).unwrap();
+    kept.push(packed());
     assert!(
         release("1", &["s1", "s2"]).is_err(),
         "an older release needs its downgrade"
@@ -564,6 +571,57 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
     );
     assert_eq!(update("channel.rce", "home").unwrap(), "package bytes 3");
     assert_eq!(update("later.rce", "newer").unwrap(), "package bytes 3");
+    let printed = run(&[
+        "release-update",
+        "--state-dir",
+        &path("home"),
+        "--channel",
+        &path("channel.rce"),
+        "--install",
+        &path("home.package"),
+    ])
+    .unwrap();
+    let printed: serde_json::Value = serde_json::from_slice(&printed).unwrap();
+    assert_eq!(printed["version"], 3);
+    assert_eq!(
+        printed["evidence"]["witnesses"],
+        serde_json::json!(["w1", "w2"])
+    );
+    assert_eq!(
+        printed["evidence"]["signers"].as_array().map(Vec::len),
+        Some(2)
+    );
+
+    // What a download server can try with everything it ever served. Release 2 under today's head,
+    // to an installation that has not seen release 3:
+    kept.push(packed());
+    let genuine = std::fs::read(path("out/package.rce")).unwrap();
+    let offer = |package: &ReleasePackage| {
+        std::fs::write(path("out/package.rce"), rtk_codec::to_vec(package).unwrap()).unwrap();
+    };
+    let mut log = RecordLog::open(origin.into(), MemoryStore::new()).unwrap();
+    for package in &kept {
+        log.append(package.update.log_leaf.clone()).unwrap();
+    }
+    let mut replaced = kept[1].clone();
+    replaced.update.checkpoint = kept[2].update.checkpoint.clone();
+    replaced.update.inclusion_proof = log.inclusion(1).unwrap();
+    replaced.consistency = kept[2].consistency.clone();
+    offer(&replaced);
+    assert!(update("channel.rce", "victim").is_err());
+    // The installed release again, under a head that no witness vouches for:
+    let mut unwitnessed = kept[2].clone();
+    let note = unwitnessed.update.checkpoint.as_bytes().to_vec();
+    let note = String::from_utf8(note).unwrap();
+    let (text, signatures) = note.split_once("\n\n").unwrap();
+    let own = signatures.lines().next().unwrap();
+    unwitnessed.update.checkpoint =
+        CheckpointNote::from_note(format!("{text}\n\n{own}\n").into_bytes()).unwrap();
+    offer(&unwitnessed);
+    assert!(update("channel.rce", "home").is_err());
+    std::fs::write(path("out/package.rce"), genuine).unwrap();
+    assert_eq!(update("channel.rce", "victim").unwrap(), "package bytes 3");
+
     existing("package2");
     assert!(update("existing.rce", "existing").is_err());
     existing("package1");

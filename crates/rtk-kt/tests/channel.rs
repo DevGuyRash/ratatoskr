@@ -121,7 +121,17 @@ fn release_acceptance_persists_exact_artifact_and_never_allows_an_unsigned_rollb
         channel.accept(&lacking, b"version two", now),
         Err(KtError::ReleaseSignatureInvalid)
     );
+    let evidence = channel.accept(&first, b"version two", now).unwrap();
+    assert_eq!(evidence.signers.len(), 2);
+    assert_eq!(evidence.witnesses.len(), 2);
+    assert_eq!((evidence.witnessed_at, evidence.log_size), (now, 1));
+    // Offered again it is fine, but only while the witnesses still vouch for the log.
     channel.accept(&first, b"version two", now).unwrap();
+    let later = now.saturating_add(DurationMs::from_hours(2));
+    assert_eq!(
+        channel.accept(&first, b"version two", later),
+        Err(KtError::ReleaseNotLogged)
+    );
     drop(channel);
     let mut channel = ReleaseChannel::open(&path, trust()).unwrap();
     assert_eq!(channel.accepted().unwrap(), Some(first.artifact.clone()));
@@ -161,6 +171,15 @@ fn release_acceptance_persists_exact_artifact_and_never_allows_an_unsigned_rollb
         ],
     });
     channel.accept(&old, b"version one", now).unwrap();
+    // Version two was withdrawn. Its entry is still in the log, and can be proven under today's
+    // head, but it is not what the log releases now.
+    let mut withdrawn = first.clone();
+    withdrawn.checkpoint = old.checkpoint.clone();
+    withdrawn.inclusion_proof = log.inclusion(first.log_index).unwrap();
+    assert_eq!(
+        channel.accept(&withdrawn, b"version two", now),
+        Err(KtError::ReleaseRollbackRefused)
+    );
     drop(channel);
     assert_eq!(
         ReleaseChannel::open(&path, trust())

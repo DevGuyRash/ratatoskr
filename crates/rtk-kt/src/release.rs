@@ -207,6 +207,71 @@ pub struct ReleaseUpdate {
     pub downgrade: Option<DowngradeStatement>,
 }
 
+/// What an accepted release was checked against, for the person who installs it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseEvidence {
+    /// The signers in force whose signatures hold, how many there have to be, and how often the
+    /// signers have changed since the installer's.
+    pub signers: Vec<VerifyingKey>,
+    pub threshold: u8,
+    pub signer_generation: u64,
+    /// The witnesses that co-signed the log in time, and the oldest of those times.
+    pub witnesses: Vec<String>,
+    pub witnessed_at: Timestamp,
+    pub log_size: u64,
+}
+impl ReleaseEvidence {
+    /// Name what `verify_release_update` counted in `update`, which it has accepted.
+    pub(crate) fn of(
+        update: &ReleaseUpdate,
+        signers: &ReleaseSignerSet,
+        witnesses: &WitnessPolicy,
+        origin: &str,
+        now: Timestamp,
+        max_staleness: DurationMs,
+    ) -> Self {
+        let value = (origin, signers.generation, &update.artifact);
+        let signed = |key: &&VerifyingKey| {
+            update.signatures.iter().any(|signature| {
+                signature.signer == **key
+                    && key.verify(RELEASE, &value, &signature.signature).is_ok()
+            })
+        };
+        let note = &update.checkpoint;
+        let times = witnesses
+            .witnesses
+            .iter()
+            .filter_map(|witness| {
+                note.signatures()
+                    .iter()
+                    .filter_map(|line| crate::Cosignature::from_note_signature(line).ok())
+                    .filter(|cosignature| {
+                        cosignature.is_timely(now, max_staleness)
+                            && cosignature.verify(note.text(), &witness.public_key)
+                    })
+                    .map(|cosignature| cosignature.timestamp)
+                    .max()
+                    .map(|time| (witness.name.clone(), time))
+            })
+            .collect::<Vec<_>>();
+        Self {
+            signers: signers.keys.iter().filter(signed).cloned().collect(),
+            threshold: signers.threshold,
+            signer_generation: signers.generation,
+            witnessed_at: Timestamp::from_millis(
+                times
+                    .iter()
+                    .map(|(_, time)| *time)
+                    .min()
+                    .unwrap_or_default()
+                    .saturating_mul(1000),
+            ),
+            witnesses: times.into_iter().map(|(name, _)| name).collect(),
+            log_size: note.head().size,
+        }
+    }
+}
+
 // These arguments are independent trust anchors and inputs; no speculative policy wrapper.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_release_update(

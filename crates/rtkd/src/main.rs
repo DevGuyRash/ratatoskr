@@ -790,6 +790,8 @@ fn entry() -> Result<()> {
             let accepted = runtime()?.block_on(rtkd_core::user_service::update(
                 &state_dir, &channel, &install,
             ))?;
+            let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+            eprintln!("{}", accepted.describe(now));
             serde_json::to_writer(std::io::stdout().lock(), &accepted)
                 .map_err(|_| Error::refused(Outcome::Failed, "release acceptance output"))
         }

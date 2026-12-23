@@ -1,6 +1,6 @@
 //! Installer-pinned release acceptance and rollback persistence (PRD §7.8; spec 05 §7.8).
 use crate::{
-    CheckpointNote, KtError, ReleaseArtifact, ReleaseSignerSet, ReleaseUpdate,
+    CheckpointNote, KtError, ReleaseArtifact, ReleaseEvidence, ReleaseSignerSet, ReleaseUpdate,
     TransparencyPublicKey, WitnessPolicy,
 };
 use rtk_types::{DurationMs, Timestamp};
@@ -231,14 +231,21 @@ impl ReleaseChannel {
 
     /// Verify the exact delivered bytes, threshold, inclusion, independent witnesses and log
     /// consistency before changing acceptance state. Replays never extend head freshness.
+    ///
+    /// The release must be the last entry of its log, which serves one package line. An earlier
+    /// entry is as genuine, and its place under today's head can be proven just as well, so a
+    /// download server could otherwise offer a release that a later one replaced.
     pub fn accept(
         &mut self,
         update: &ReleaseUpdate,
         artifact: &[u8],
         now: Timestamp,
-    ) -> Result<(), KtError> {
+    ) -> Result<ReleaseEvidence, KtError> {
         if rtk_crypto::sha256(artifact) != update.artifact.digest {
             return Err(KtError::ReleaseSignatureInvalid);
+        }
+        if update.log_index.checked_add(1) != Some(update.checkpoint.head().size) {
+            return Err(KtError::ReleaseRollbackRefused);
         }
         let tx = self
             .connection
@@ -294,12 +301,20 @@ impl ReleaseChannel {
             &self.trust.origin,
             &self.trust.log_key,
         )?;
+        let evidence = ReleaseEvidence::of(
+            update,
+            &signers,
+            &self.trust.witnesses,
+            &self.trust.origin,
+            now,
+            self.trust.max_staleness,
+        );
         let accepted = rtk_codec::to_vec(&Accepted {
             artifact: update.artifact.clone(),
             checkpoint: update.checkpoint.clone(),
         })?;
         tx.execute("INSERT INTO release_state(key,value) VALUES('accepted',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [&accepted])?;
         tx.commit()?;
-        Ok(())
+        Ok(evidence)
     }
 }
