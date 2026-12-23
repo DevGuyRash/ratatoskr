@@ -432,6 +432,7 @@ pub(crate) fn receive(
     }
     observe(ctx, view, Some(at))?;
     if let Some(round) = asks
+        && !asked_too_soon(ctx, space, device, at)?
         && answers(ctx, space, seq, sender, round)?
     {
         send(ctx, space, None)?;
@@ -546,6 +547,20 @@ pub(crate) fn judge_waiting(ctx: &mut Ctx<'_>) -> Result<()> {
         crate::receive::verdict(observe(ctx, view, at))?.ok();
     }
     Ok(())
+}
+
+/// When each member device last asked for a comparison, by space and device.
+const ASKED: &str = "comparison-asked";
+/// Whether `device` asks again much sooner than an honest one does, since its last question that
+/// counted. It names the round itself, so without this one member could keep everybody answering.
+fn asked_too_soon(ctx: &Ctx<'_>, space: SpaceId, device: DeviceId, at: Timestamp) -> Result<bool> {
+    let key = key(space, device);
+    let last: Option<Timestamp> = ctx.tx.get(ASKED, &key)?;
+    if last.is_some_and(|last| at.saturating_since(last).as_millis() < GAP.as_millis() / 2) {
+        return Ok(true);
+    }
+    ctx.tx.put(ASKED, &key, &at)?;
+    Ok(false)
 }
 
 /// Whether this device is among those that answer the question sequenced at `seq`: the principals
