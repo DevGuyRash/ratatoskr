@@ -33,7 +33,7 @@ One mechanism carries both kinds of state, and one module owns it.
 
 Everything a member may, except vouch. PRD §7.7 defines *unchecked* as "Shown. Agents continue according to their policy" and reserves stopping for *contradicted*, "authenticated evidence conflicts". §4.10's `policy-input-stale` is for an input older than its freshness bound; the newcomer's is as fresh as its committer's. Refusing work until a second holder answers would let one absent member stop every newcomer, which the owner's second requirement forbids. So it sends, joins calls, dispatches, edits roles it may edit and admits others; every member judges what it sends by its own state. What it hands on is marked: the next newcomer can see that its committer was itself unconfirmed, and counts nobody behind that committer as a second source.
 
-The state is shown and never dressed up: `SpaceInfo::confirmation`, `space.get` and `space.list` (`confirmation`), `rtk space get`, and the comparison state, which stays `unchecked` however many epoch comparisons succeed. A label does not rely on an unconfirmed speaking policy: until confirmation it says that speaking activity may be visible to the forwarder (LR-17).
+The state is shown and never dressed up: `SpaceInfo::confirmation`, `space.get` and `space.list` (`confirmation`), `rtk space get`, and the comparison state, which stays `unchecked` however many epoch comparisons succeed. The open admission itself holds back nothing: where a space requires `verified-within T`, a newcomer sends once a comparison with any member agreed on epoch, sender chains and KT, its committer included (`crates/rtk-sdk/src/verification.rs`). A label does not rely on an unconfirmed speaking policy: until confirmation it says that speaking activity may be visible to the forwarder (LR-17).
 
 ## Why a sealed control and not a GroupContext extension
 
@@ -41,13 +41,31 @@ An anchor in the GroupContext would make a false one an invalid commit, so a lia
 
 ## The same log must give the same state
 
-A digest comparison turns any difference between honest members into a halt, so every input to the state is judged alike everywhere:
+A digest comparison turns any difference between honest members into a halt that names honest members. So whether a control of the space's state applies, and what it does, may depend only on the control itself, on what the sequencer said about it (position, time), and on state that every member derived from the same sequence. One module, `rtk-sdk/src/state_control.rs`, states which controls these are and applies all of them; no handler looks anything else up.
 
-- A state control is judged at its sequenced time, never at the receiver's clock. A signer's clock may run up to five minutes ahead of the sequencer.
-- The template floor (§25 F1) for a newly conferred right is judged by org-signed device postures the control carries, for the devices the principal has in the space, not by what each member happened to record. The operation boundary still checks the current local posture at use.
-- Lifetime bounds come from the core operation registry, not from what an endpoint registered beside it.
-- A state control in a stale bundle applies. It is the next step of a state this device holds, so it is newer than the device's mark (§5.1); leaving it out would part the device from the members for good. Freshness still gates every effect.
-- Losing a race is `cas-conflict` everywhere. Nothing waits at the cursor for an authority input.
+- **Its form.** A state control carries nothing but itself: a reply, quote, mention, reference, attachment, lineage or restriction on derivatives, or an audience or burn class that keeps it from a member, voids it at everybody. The message checks that read a receiver's own history (quotes, lineage), its delegations or its consent do not run on it, because members hold different histories.
+- **Its author.** The sender is the device whose leaf in the group at this epoch signed it, and every signed document in it is that device's own: it names the device and verifies with the key in its leaf. A document of another device, also of the same principal, is void, because members know different devices of a principal that is not in the group. A member's own copy of the author's device history is not consulted: whether a device was revoked reaches members at different times. A revoked device stops at the sequencer, which refuses it, and at the Remove commit, and until then at every use (below).
+- **Its time.** The sequenced time, never the receiver's clock. A signer's clock may run up to five minutes ahead of the sequencer.
+- **Its context.** Roles, grants, revocations, policy, andons, open admissions, requests to leave and consents to a readmission, all of them part of the state. The template floor (§25 F1) is judged by the org-signed device postures the control carries. Lifetime bounds come from the core operation registry, not from what an endpoint registered beside it. A capability's issuer is one the sequence certified.
+- **A stale bundle.** State controls in it apply. They are the next steps of a state this device holds, so they are newer than the device's mark (§5.1); leaving them out would part the device from the members for good. A device-key rotation announced in it applies too, because the commit behind it needs it. Freshness still gates every effect.
+- **Losing a race** is void everywhere: `cas-conflict`, or `policy-input-stale` for a policy change whose base generation has passed. Nothing waits at the cursor for an authority input.
+
+**Judged at use instead.** What only this endpoint knows still decides what it does: a capability, a grant or a role counts for nothing here while the device that issued it is not an active device of its principal, whatever the shared state says (§4.7, §12.1), and the operation boundary checks the current local posture. Such a check refuses an action. It never changes the state.
+
+**One input that is not sequenced.** The signature of a posture is checked against the live root of the org it names. Members of one org that learned a root rotation (§18.6) at different times can judge a posture signed under it differently until they all have. So can members pinned to different roots for one org.
+
+**A control that never arrives.** The host can keep a control's content from one member, and a control can burn or pass the retention ceiling while a member is away. That member's state may then be behind, through nobody's fault it could name. It knows, because the header arrives. From then on it vouches for nothing, shows itself `unchecked` with itself as the source, and asks for an anchor of a later epoch. One that agrees clears it. One that differs stops the space at this device alone, without a counter-statement that would halt the others.
+
+## Limits on resources
+
+- A limit refuses something new, never a tightening, and the limit on live state is the limit on handed state.
+- The identifiers of a grant are reserved when it is sequenced: the identifiers of live grants and of revoked ones together stay under 4096, so revoking or pruning a grant always fits. A revocation that names no sequenced grant (a token minted without one) is kept for the member that sent it, at most 128 at a time for each member, so made-up identifiers exhaust only their author's allowance.
+- The whole state encodes to at most 256 KiB when something is added to it. A tightening may pass that. A Welcome carries the state twice (the invitation's copy and the handoff) beside the MLS Welcome, and has to fit the broker's frame, 1 MiB by default.
+- A policy change waits for its commit only while its author's device is in the group and its base generation is the current one. Then it is dropped, at the same position everywhere, so an abandoned change keeps nobody out.
+
+## Who left holds nothing
+
+When a principal's last device leaves, its rights entry goes, the grants to it are revoked, and what a role or an authority snapshot conferred on it by name lapses: if it is admitted again it has the member's default rights until a role editor or the policy issuer names it again. What a snapshot took from it stays taken. The exception is a device that is readmitted with a fresh leaf (§4.6): the consent it signed for that names the KeyPackage it returns with, and the principal keeps its standing if exactly that one is added next.
 
 ## Cases
 
@@ -78,6 +96,11 @@ Holders are A (committer), B, D; C is the newcomer. Tests are in `crates/rtk-sdk
 | The policy's author lost `space:admin` since | The bundle is authentic and counts; confirmation covers the rest | `a_newcomer_takes_a_policy_whose_author_no_longer_administers_the_space` |
 | A member catches up from a stale bundle | The state controls in it apply; its content is history only | `a_stale_bundle_brings_the_spaces_state_up_to_date` |
 | A member floods refused governance controls | They change no state and reset nothing: confirmation counts no votes | by construction |
+| A member sends a control only some can check: with lineage or a quote, for a part of the members, or signed by its other device | Void at everybody | `a_control_only_some_members_can_judge_applies_nowhere`, `a_document_of_another_device_applies_nowhere` |
+| A member floods revocations | Its own allowance is exhausted; tightening it and admitting newcomers still work | `flooding_revocations_blocks_neither_a_tightening_nor_an_admission` |
+| An administrator's policy change never got its commit, and it left | The change is dropped; a newcomer that never met it joins | `an_abandoned_policy_change_keeps_no_newcomer_out` |
+| An expelled member is invited back | It has default rights; its roles and grants do not return | `an_expelled_member_returns_without_what_it_held` |
+| The host keeps one member from a control's content | That member vouches for nothing until a later anchor agrees; one that differs stops only that member | `a_member_kept_from_a_control_blames_nobody` |
 | The host reads, drops or alters the state | It is sealed; the Welcome is refused and the genuine one still works | `the_host_neither_reads_nor_alters_the_handed_state` |
 
 ## Limits
@@ -85,5 +108,5 @@ Holders are A (committer), B, D; C is the newcomer. Tests are in `crates/rtk-sdk
 - **Principals, not people.** "Another holder" is another principal. A person who controls two principals in a space can be both sources. Nothing in a credential says so.
 - **Fork.** A committer can always put a newcomer in a group of its own (RFC 9420 §16.12). The epoch comparisons of §7.7 detect that, not this mechanism.
 - **Late truth.** Until an honest holder speaks, colluders can have a false state confirmed. The newcomer has acted on it by then. The evidence says who signed it.
-- **Facts still differ in one case.** Whether a device was active when it sent a control is judged by each member's copy of its principal's device history. The sequencer refuses revoked devices, so members can disagree only about a control a dishonest or lagging sequencer took from one. The next anchor then contradicts, which is the right end for that evidence.
+- **A revoked device until its Remove.** A state control that a dishonest or lagging sequencer takes from a revoked device applies at every member until a commit removes the device. What it issued counts for nothing at a member that knows of the revocation; a role it edited has to be edited again.
 - **An older posture.** A conferral may present an unexpired posture that a newer one has replaced. It stays valid until it expires, and the operation boundary checks the current one.
