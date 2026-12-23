@@ -18,7 +18,8 @@
 //!   request since the last witnessed head `outcome-unknown: evidence-gap` (step 4). A restore
 //!   from a backup (`restored = true`) over a `LocalOnly` authority journal, which can never prove
 //!   its completeness, is fail-closed too. Over a complete authority journal and a `LocalOnly`
-//!   evidence journal, E2/E3 work and authority changes stay closed while messages flow.
+//!   evidence journal, and in a member's own daemon over two `LocalOnly` journals (§5.1), E2/E3
+//!   work and authority changes stay closed while messages flow.
 //!   Witness checkpointing of journal heads is `rtk-kt`'s; without configured witnessed
 //!   heads, completeness is judged against the primary's applied positions, and the gap window
 //!   starts at the epoch (over-marking, never under-marking).
@@ -195,8 +196,10 @@ pub enum ServingMode {
     /// Both journals are complete.
     Serving,
     /// Restored from a backup with a complete authority journal, over an execution-evidence
-    /// journal that nothing shows to be complete (§19 step 4): the evidence-gap requests are `outcome-unknown: evidence-gap`,
-    /// and new E2/E3 attempts and authority events are refused; messages flow.
+    /// journal that nothing shows to be complete (§19 step 4), or embedded in a member's own
+    /// daemon without an independent store (§5.1): the evidence-gap requests are
+    /// `outcome-unknown: evidence-gap`, and new E2/E3 attempts and authority events are refused;
+    /// messages flow.
     EvidenceGap,
     /// A journal is unavailable, has a gap in its hash chain, or is behind its last witnessed
     /// head, or a backup was restored over an authority journal with no independent store, which
@@ -955,6 +958,7 @@ where
     pub(crate) async fn restore(
         &self,
         restored: bool,
+        embedded: bool,
         witnessed: Option<&WitnessedHeads>,
         now: Timestamp,
     ) -> RestoreReport {
@@ -1074,7 +1078,7 @@ where
                 ));
             }
         }
-        let mode = if decision.evidence_gap_only() {
+        let mode = if decision.evidence_gap_only() || embedded && decision.local_only() {
             ServingMode::EvidenceGap
         } else if matches!(decision, RestoreDecision::Serve) {
             ServingMode::Serving

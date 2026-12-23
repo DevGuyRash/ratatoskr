@@ -445,15 +445,27 @@ async fn stop(child: &mut tokio::process::Child) {
 
 /// What a restored broker found in its journals, for the person who restored it (§19).
 pub fn restored(report: &rtk_broker::RestoreReport) -> String {
-    if report.mode == rtk_broker::ServingMode::Serving {
-        return "The restored broker has complete journals and serves.".into();
-    }
-    let mut text = String::from(
-        "The restored broker lets members read and accepts nothing else, because its journals do not prove that nothing is missing:",
-    );
+    use rtk_broker::ServingMode;
+    let mut text = String::from(match report.mode {
+        ServingMode::Serving => {
+            return "The restored broker has complete journals and serves.".into();
+        }
+        ServingMode::EvidenceGap => {
+            "The restored broker delivers messages. It accepts no change of members or rights and no request with an effect outside, because its journals do not prove that nothing is missing:"
+        }
+        ServingMode::FailClosed => {
+            "The restored broker lets members read and accepts nothing else, because its journals do not prove that nothing is missing:"
+        }
+    });
     for (journal, scope, failure) in &report.failures {
         text.push_str(&format!("\n  {journal:?} journal, {scope:?}: {failure:?}"));
     }
-    text.push_str("\nMembers can still read what is here. To go on writing, set up a new server and invite them again.");
+    if !report.evidence_gaps.is_empty() {
+        text.push_str("\nNobody can tell whether these requests took effect, and none is tried again. Look each one up where it would have had its effect:");
+        for (space, gap) in &report.evidence_gaps {
+            text.push_str(&format!("\n  request {} in space {space}", gap.request_id));
+        }
+    }
+    text.push_str("\nThis ends by itself at a start that finds both journals complete, which only journals in an independent store can show. With journals on this machine, set up a new server and invite them again.");
     text
 }
