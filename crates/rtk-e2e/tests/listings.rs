@@ -10,7 +10,8 @@ use rtk_types::{ConfidentialityLabel, Discoverability, Outcome, SpaceId};
 use serde_json::{Value, json};
 use support::Daemon;
 
-/// `count` principals' daemons at one broker, the first principal's ID, and the broker.
+/// `count` principals' daemons at one broker, the last of whom never met the others, with the first
+/// principal's ID and the broker.
 async fn daemons(
     count: usize,
 ) -> (
@@ -25,7 +26,7 @@ async fn daemons(
         broker,
         address,
         ..
-    } = governance::Fixture::with_members(count).await;
+    } = governance::Fixture::with_stranger(count).await;
     for member in &members {
         let client = member.sequencer().await.unwrap();
         client.stop().await.unwrap();
