@@ -2554,6 +2554,12 @@ fn verify_invitation_signature(ctx: &Ctx<'_>, invitation: &Signed<Invitation>) -
         .kind
         .verify_membership(statement.policy.creator, &statement.group)?;
     crate::transparent::check_agreement(&statement.policy, &statement.group)?;
+    // Whoever returns to a space returns to the same kind of space (§6.2).
+    if find(ctx.tx, statement.space)?
+        .is_some_and(|known| known.group.is_transparent() != statement.group.is_transparent())
+    {
+        return Err(Outcome::HeaderMismatch.into());
+    }
     if !crate::join::owner_matches(ctx, statement.space, statement.policy.creator)? {
         return Err(Outcome::PolicyDenied.into());
     }

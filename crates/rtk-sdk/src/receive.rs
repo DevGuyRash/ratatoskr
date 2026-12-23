@@ -1778,6 +1778,9 @@ fn foreign_delivery(
     let processed = with_savepoint(tx, || {
         if clear {
             is_commit = Some(false);
+            if labeled_commit {
+                return Err(SdkError::Outcome(Outcome::HeaderMismatch));
+            }
             let (plaintext, sender) = crate::transparent::open(ctx, space_id, &header, &mls)?;
             return Ok(Decrypted::Application(Box::new((
                 Zeroizing::new(plaintext),

@@ -180,11 +180,12 @@ async fn a_stranger_joins_a_forum_knowing_who_reads_it_and_a_moderator_moderates
             "{read}"
         );
         until(async || {
-            let seen = api.call::<ops::RequestGet>(&RequestRef {
+            let join = RequestRef {
                 space: forum,
                 request,
-            });
-            matches!(seen.await.reply, Reply::Completed { result } if result.accepted)
+            };
+            let seen = api.call::<ops::RequestGet>(&join).await;
+            matches!(seen.reply, Reply::Completed { result } if result.accepted)
         })
         .await;
         let view = completed(

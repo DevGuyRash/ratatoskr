@@ -437,6 +437,16 @@ async fn a_header_cannot_misstate_the_kind_of_its_body() {
         let (_, status) = forum.deliver(forged.0, forged.1).await;
         assert!(matches!(status, Status::Refused(_)), "{name}: {status:?}");
     }
+    // Prose under the operation class of a commit is neither.
+    let mut forum = pair(SpaceTemplate::Forum, 7490).await;
+    let forged = forum
+        .forge(text("x"), Form::Clear, |header| {
+            header.op_class = rtk_types::OpClass::Membership;
+        })
+        .await;
+    forum.offline().await;
+    let (_, status) = forum.deliver(forged.0, forged.1).await;
+    assert_eq!(status, Status::Refused(Outcome::HeaderMismatch));
 }
 
 /// What MLS framing gives a sealed message, its signatures give a clear one: it is not taken
@@ -561,6 +571,49 @@ async fn no_policy_change_turns_one_kind_of_space_into_the_other() {
         let after = pair.alice.endpoint.space_info(pair.space).await.unwrap();
         assert_eq!(after, info, "nothing changed");
     }
+}
+
+/// Bob knows the space as sealed. An administrator who invites him back into a transparent group
+/// under the same name, all of it signed as it should be, is refused.
+#[tokio::test]
+async fn nobody_returns_to_a_sealed_space_that_became_transparent() {
+    let pair = pair(SpaceTemplate::Team, 7751).await;
+    let mut invitation = pair
+        .alice
+        .endpoint
+        .invite(pair.space, pair.bob.principal)
+        .await
+        .unwrap()
+        .statement;
+    let policy = &mut invitation.policy.policy;
+    policy.set_axes(Confidentiality::Transparent, policy.discoverability);
+    let id = "space.transparent".parse().unwrap();
+    invitation.group.required.insert(id);
+    invitation.policy_statement = pair
+        .alice
+        .endpoint
+        .sign_policy_regardless(pair.space, invitation.policy.clone())
+        .await
+        .unwrap();
+    let key = device_key(&pair.alice);
+    let invite = |invitation| Signed::sign(invitation, &key).unwrap();
+    let refused = pair
+        .bob
+        .endpoint
+        .consider_invitation(invite(invitation.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::HeaderMismatch);
+    // Somebody who never knew the space is asked about a transparent one.
+    let carol = Member::enroll(&pair.pki, 7759, PrincipalKind::Human).await;
+    introduce(&pair.alice, &carol).await;
+    invitation.invitee = carol.principal;
+    let held = carol
+        .endpoint
+        .consider_invitation(invite(invitation))
+        .await
+        .unwrap();
+    assert!(matches!(held, JoinDecision::Held { .. }), "{held:?}");
 }
 
 /// Announcements can be transparent (§6.15): publishers send, readers react, and the space says
