@@ -591,8 +591,8 @@ impl Dispatcher {
                 Err(Error::new(outcome, "authorization changed before send"))
             }
         };
-        let call_permit = match permit_to_call {
-            Ok(permit) => permit,
+        match permit_to_call {
+            Ok(_) => {}
             Err(error) => {
                 job.pending_outcome = Some(PendingOutcome {
                     observation: Observation {
@@ -639,7 +639,6 @@ impl Dispatcher {
             compute: &self.compute,
             clock: self.clock.as_ref(),
             mac,
-            attempt: Some(call_permit),
         }
         .post(registration, &job.event, &signer_refs, &progress, recheck)
         .await;

@@ -24,6 +24,7 @@ fn egress_handles_secrets_burns_sizes_and_age_without_truncating() {
             message,
             ledger: rtk_proto::LedgerId([1; 16]),
             provenance: "member",
+            kind: &rtk_types::Kind::Text,
             content,
             attachment_handles: &[],
             burn,
@@ -118,7 +119,7 @@ fn ping_coalescing_is_bounded_and_burn_metadata_stays_out() {
         space: "opaque".into(),
         cursor: Some(1),
         kind: Some("text".into()),
-        wake_granted: Some(true),
+        wake_granted: Some(rtk_types::WakeLevel::Normal),
     };
     queue.push(id, data.clone(), false).unwrap();
     queue
@@ -279,4 +280,74 @@ proptest::proptest! {
         let key = rtk_crypto::SigningKey::generate(&mut rtk_crypto::SeededRng::from_u64(6), rtk_crypto::KeyClass::Device);
         let _ = ingest::VerifiedProfile::decode_signed(&bytes, &key.verifying_key());
     }
+}
+
+/// What a custodian may sign whole with a shared secret (§7.11 "The object"): this event's exact
+/// envelope or a file encrypted to a key, and nothing a caller composed.
+#[test]
+fn only_an_exact_egress_payload_is_fit_to_sign() {
+    let message = MessageRef {
+        space: space(),
+        seq: Seq(1),
+        header_digest: HeaderDigest::from_bytes([1; 32]),
+    };
+    let none = BurnClass::none();
+    let freeze = |recipient: Option<&age::x25519::Recipient>| {
+        FrozenEvent::egress(
+            Egress {
+                id: EventId::new("event-1").unwrap(),
+                source: "ratatoskr:principal/one",
+                created: common::now(),
+                message,
+                ledger: rtk_proto::LedgerId([1; 16]),
+                provenance: "member",
+                kind: &rtk_types::Kind::Text,
+                content: Content::Text("deploy finished"),
+                attachment_handles: &[],
+                burn: &none,
+                burn_by: None,
+            },
+            recipient,
+        )
+        .unwrap()
+    };
+    let event = freeze(None);
+    assert_eq!(
+        check_egress("event-1", event.bytes()).unwrap(),
+        event.content_type()
+    );
+    let text = std::str::from_utf8(event.bytes()).unwrap();
+    for (id, altered) in [
+        ("event-2", text.to_owned()),
+        ("event-1", text.replace("untrusted", "trusted")),
+        (
+            "event-1",
+            text.replace("ratatoskr.message", "ratatoskr.activity"),
+        ),
+        (
+            "event-1",
+            text.replace("{\"specversion", "{\"admin\":true,\"specversion"),
+        ),
+        (
+            "event-1",
+            text.replace("\"text\":", "\"role\":\"root\",\"text\":"),
+        ),
+        ("event-1", format!("{text} ")),
+        ("event-1", r#"{"transfer":"everything"}"#.to_owned()),
+    ] {
+        assert!(check_egress(id, altered.as_bytes()).is_err(), "{altered}");
+    }
+    let sealed = freeze(Some(&age::x25519::Identity::generate().to_public()));
+    assert_eq!(
+        check_egress("event-1", sealed.bytes()).unwrap(),
+        sealed.content_type()
+    );
+    // A passphrase-encrypted file is not for a sink's key.
+    let mut locked = Vec::new();
+    let mut writer = age::Encryptor::with_user_passphrase("guess".to_owned().into())
+        .wrap_output(&mut locked)
+        .unwrap();
+    std::io::Write::write_all(&mut writer, b"anything").unwrap();
+    writer.finish().unwrap();
+    assert!(check_egress("event-1", &locked).is_err());
 }

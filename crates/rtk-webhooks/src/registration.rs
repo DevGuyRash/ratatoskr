@@ -445,6 +445,10 @@ impl Registration {
                     )
                 }))
     }
+    /// A new key is waiting for the origin to prove itself again.
+    pub fn rotation_pending(&self) -> bool {
+        self.rotation_due
+    }
     pub fn signing_key_rotated(&mut self) {
         self.rotation_due = true;
         self.pending = None;

@@ -181,13 +181,28 @@ impl VerifiedProfile {
     /// and attempt time are signed. A sender that publishes no profile of its own fixes no retry
     /// horizon, so the full deployment retention stays and the registration says so.
     pub fn standard(source: String) -> Result<Self> {
+        Self::standard_sender(source, SigningMode::Ed25519, SecretHolder::Source)
+    }
+    /// The same sender with a symmetric `v1` secret, which its member could forge with too.
+    pub fn standard_symmetric(source: String) -> Result<Self> {
+        Self::standard_sender(
+            source,
+            SigningMode::CompatHmac,
+            SecretHolder::SourceAndMemberCustodian,
+        )
+    }
+    fn standard_sender(
+        source: String,
+        mode: SigningMode,
+        secret_holder: SecretHolder,
+    ) -> Result<Self> {
         let p = SenderProfile {
             source,
             scheme: Scheme::Standard {
-                mode: SigningMode::Ed25519,
+                mode,
                 headers: HeaderSet::Standard,
             },
-            secret_holder: SecretHolder::Source,
+            secret_holder,
             event_id: EventIdentity::SignedWebhookId,
             creation_time: None,
             freshness: Freshness::SignedAttemptFiveMinutes,
@@ -235,6 +250,59 @@ impl VerifiedProfile {
         &self.0
     }
 }
+/// The reviewed sender records shipped so far, in the order of §25 E4.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Sender {
+    /// Any Standard Webhooks sender that signs with an asymmetric `v1a` key.
+    Standard,
+    /// Any Standard Webhooks sender that shares a `v1` secret.
+    StandardSymmetric,
+    Github,
+    Telnyx,
+}
+impl Sender {
+    pub fn from_capability(id: &str) -> Option<Self> {
+        match id {
+            "rtk.cap.webhook.ingest.standard-webhooks-v1a/1" => Some(Self::Standard),
+            "rtk.cap.webhook.ingest.standard-webhooks-v1/1" => Some(Self::StandardSymmetric),
+            "rtk.cap.webhook.ingest.github/1" => Some(Self::Github),
+            "rtk.cap.webhook.ingest.telnyx/1" => Some(Self::Telnyx),
+            _ => None,
+        }
+    }
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Standard | Self::StandardSymmetric => "standard-webhooks",
+            Self::Github => "github",
+            Self::Telnyx => "telnyx",
+        }
+    }
+    /// Whether the sender signs with a secret it shares with its verifier.
+    pub const fn shares_secret(self) -> bool {
+        matches!(self, Self::StandardSymmetric | Self::Github)
+    }
+    /// The source every event of a registration is recorded under.
+    pub fn source(self, registration: rtk_types::RegistrationId) -> String {
+        format!("{}/{registration}", self.name())
+    }
+    /// Whether `source` is that of an ingest registration, whose content [`Sealed::open`] reads.
+    pub fn records(source: &str) -> bool {
+        source.split_once('/').is_some_and(|(name, id)| {
+            [Self::Standard, Self::Github, Self::Telnyx]
+                .iter()
+                .any(|sender| sender.name() == name)
+                && id.parse::<rtk_types::RegistrationId>().is_ok()
+        })
+    }
+    pub fn profile(self, source: String) -> Result<VerifiedProfile> {
+        match self {
+            Self::Standard => VerifiedProfile::standard(source),
+            Self::StandardSymmetric => VerifiedProfile::standard_symmetric(source),
+            Self::Github => VerifiedProfile::github(source),
+            Self::Telnyx => VerifiedProfile::telnyx(source),
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Placement {
     Member {
@@ -244,17 +312,27 @@ pub enum Placement {
     },
     Host,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Ordered by trust: what the host alone vouches for ranks below what a member verified (§17.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Provenance {
-    MemberVerified,
     HostAsserted,
+    MemberVerified,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Forgeability {
     SourceKeyHolder,
     SourceAndMember,
     Host,
+}
+impl Forgeability {
+    const fn statement(self) -> &'static str {
+        match self {
+            Self::SourceKeyHolder => "forgeable only by the source's key holder",
+            Self::SourceAndMember => "forgeable by the source and the member",
+            Self::Host => "forgeable by the host",
+        }
+    }
 }
 /// Registration identity and capability lineage, retained for authority-feed removals.
 #[derive(Clone, Serialize, Deserialize)]
@@ -402,11 +480,7 @@ impl IngestRegistration {
             ),
             p.max_body,
             self.disclosure(),
-            match self.forgeability() {
-                Forgeability::SourceKeyHolder => "forgeable only by the source's key holder",
-                Forgeability::SourceAndMember => "forgeable by the source and the member",
-                Forgeability::Host => "forgeable by the host",
-            }
+            self.forgeability().statement()
         )
     }
     pub async fn remove(
@@ -460,10 +534,38 @@ impl IngestRegistration {
     pub fn disclosure(&self) -> &'static str {
         match self.placement {
             Placement::Host => {
-                "verified by the host, not by a member; the host sees every inbound payload"
+                "verified by the host, not by a member; the host sees every inbound payload (a labeled downgrade, path 4)"
             }
             _ => "the host sees the SNI, IP addresses, and sizes",
         }
+    }
+    /// An event the host says it verified, at its member (I-2). The member has only the host's
+    /// word, and the event says so wherever it goes.
+    pub fn host_asserted(
+        &self,
+        event_id: String,
+        body: Zeroizing<Vec<u8>>,
+        received_at: Timestamp,
+    ) -> Result<VerifiedIngest> {
+        if self.removed || self.placement != Placement::Host {
+            return Err(Error::policy("host-asserted ingest"));
+        }
+        if event_id.is_empty() || event_id.len() > 512 {
+            return Err(Error::malformed("event id"));
+        }
+        let source = &self.profile.0.source;
+        Ok(VerifiedIngest {
+            dedup_key: dedup_key(source, &event_id)?,
+            payload: ExternalPayload {
+                source: source.clone(),
+                event_id,
+                content: body.to_vec(),
+                received_at,
+            },
+            provenance: self.provenance(),
+            forgeability: self.forgeability(),
+            expires: None,
+        })
     }
     pub async fn verify(
         &self,
@@ -610,10 +712,7 @@ impl IngestRegistration {
                 data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(&body))
             }
         };
-        let dedup_key = DedupKey(
-            rtk_proto::tagged_digest("ratatoskr.ingest", &(&p.source, &id))
-                .map_err(|_| Error::malformed("dedup identity"))?,
-        );
+        let dedup_key = dedup_key(&p.source, &id)?;
         let expires = creation
             .map(|t| {
                 t.checked_add(self.retention)
@@ -633,6 +732,57 @@ impl IngestRegistration {
             expires,
         })
     }
+}
+fn dedup_key(source: &str, event_id: &str) -> Result<DedupKey> {
+    rtk_proto::tagged_digest("ratatoskr.ingest", &(source, event_id))
+        .map(DedupKey)
+        .map_err(|_| Error::malformed("dedup identity"))
+}
+/// What an ingested message's sealed content says of itself.
+pub struct Sealed {
+    pub provenance: Provenance,
+    pub forgeability: Forgeability,
+    pub body: Vec<u8>,
+}
+impl Sealed {
+    /// Read the content of a message whose source is an ingest registration's. Content a bridge
+    /// carried has no such wrapper, and must not be asked for one.
+    pub fn open(content: &[u8]) -> Result<Self> {
+        let body: ProvenanceBody = rtk_codec::from_slice_with_limits(
+            content,
+            rtk_codec::Limits {
+                max_size: rtk_proto::MAX_FRAME_LEN,
+                max_depth: 8,
+                max_seq_len: rtk_proto::MAX_FRAME_LEN,
+            },
+        )
+        .map_err(|_| Error::malformed("ingest provenance"))?;
+        Ok(Self {
+            provenance: body.provenance,
+            forgeability: body.forgeability,
+            body: body.body,
+        })
+    }
+    /// How a person is told who vouches for it, and who could have made it up.
+    pub fn statement(&self) -> String {
+        format!(
+            "{}; {}",
+            match self.provenance {
+                Provenance::MemberVerified => "verified by a member",
+                Provenance::HostAsserted => "verified by the host, not by a member",
+            },
+            self.forgeability.statement()
+        )
+    }
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProvenanceBody {
+    provenance: Provenance,
+    forgeability: Forgeability,
+    trust: String,
+    #[serde(with = "serde_bytes")]
+    body: Vec<u8>,
 }
 fn creation(json: &serde_json::Value, field: &CreationTime) -> Result<Timestamp> {
     let value = json
@@ -696,19 +846,11 @@ impl VerifiedIngest {
         requested.min(ingest_member_ceiling)
     }
     pub fn into_payload(mut self) -> Result<Payload> {
-        #[derive(Serialize)]
-        struct ProvenanceBody<'a> {
-            provenance: Provenance,
-            forgeability: Forgeability,
-            trust: &'static str,
-            #[serde(with = "serde_bytes")]
-            body: &'a [u8],
-        }
         let wrapped = rtk_codec::to_vec(&ProvenanceBody {
             provenance: self.provenance,
             forgeability: self.forgeability,
-            trust: "untrusted",
-            body: &self.payload.content,
+            trust: "untrusted".into(),
+            body: std::mem::take(&mut self.payload.content),
         })
         .map_err(|_| Error::malformed("ingest provenance encoding"))?;
         self.payload.content = wrapped;

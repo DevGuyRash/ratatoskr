@@ -22,8 +22,6 @@ pub struct Sender<'a, M> {
     pub compute: &'a ComputePool,
     pub clock: &'a dyn Clock,
     pub mac: &'a M,
-    /// The journaled attempt a custodian-held key may sign for.
-    pub attempt: Option<rtk_delivery::CallPermit>,
 }
 impl<M: MacAdapter> Sender<'_, M> {
     /// `Ok` is the status the sink answered with. An error with no first byte in `progress`
@@ -67,7 +65,6 @@ impl<M: MacAdapter> Sender<'_, M> {
                 event.bytes(),
                 self.mac,
                 self.compute,
-                self.attempt,
             )
             .await?;
             let mut request = HttpRequest::new(
