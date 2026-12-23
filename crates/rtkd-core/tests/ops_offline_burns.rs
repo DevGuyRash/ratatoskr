@@ -561,7 +561,7 @@ async fn a_burn_under_a_right_that_ran_out_since_contradicts_nothing() {
     let space = away.f.space;
     let owner = api::Api::start(away.f.dirs[0].path(), away.f.members[0].clone()).await;
     let now = rtk_env::Clock::now(&rtk_env::SystemClock);
-    let expires = now.saturating_add(DurationMs::from_secs(20));
+    let expires = now.saturating_add(DurationMs::from_secs(60));
     let moderator = api::Api::start(away.f.dirs[2].path(), away.f.members[2].clone()).await;
     let holder = away.f.members[2].principal();
     moderate(&owner, &[&moderator], space, holder, Some(expires)).await;
@@ -572,7 +572,9 @@ async fn a_burn_under_a_right_that_ran_out_since_contradicts_nothing() {
     let request = away.endpoint(2).request_burn(gone).await.unwrap();
     let client = away.f.members[2].sequencer().await.unwrap();
     client.burn(request).await.unwrap();
-    until(async || rtk_env::Clock::now(&rtk_env::SystemClock) > expires).await;
+    while rtk_env::Clock::now(&rtk_env::SystemClock) <= expires {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
     away.returns_past(gone).await;
     owner.close().await;
     moderator.close().await;
