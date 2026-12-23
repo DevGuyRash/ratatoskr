@@ -353,7 +353,10 @@ impl Endpoint {
                 policy_generation: held.header.statement.policy_generation,
                 requested: held.header.statement.wake_requested,
                 granted: held.annotation.statement.wake_granted,
-                entry: crate::receive::HistoryEntry::of(held),
+                entry: crate::receive::HistoryEntry::of(
+                    held,
+                    crate::space::find(ctx.tx, reference.space)?.as_ref(),
+                )?,
             };
             Ok(trace)
         })

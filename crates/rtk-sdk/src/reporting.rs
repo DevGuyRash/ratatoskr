@@ -421,6 +421,10 @@ pub(crate) fn verify(ctx: &Ctx<'_>, packet: &EncryptedReport) -> Result<Verified
             at: statement.delivered_at,
             thread: header.statement.thread,
             status: crate::HistoryStatus::Validated,
+            host_readable: crate::transparent::travels(
+                &crate::space::load(ctx.tx, header.statement.space)?,
+                &header.statement.kind,
+            )?,
         },
         body: crate::store::stored_body(report.plaintext())
             .ok()

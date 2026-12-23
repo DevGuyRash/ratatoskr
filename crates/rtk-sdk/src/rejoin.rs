@@ -425,6 +425,7 @@ impl Endpoint {
                     key_package_ref: reference,
                     inviter_principal: readmitter,
                     expiry: ctx.now.saturating_add(DurationMs::from_hours(1)),
+                    redemption: None,
                 },
                 ctx.inner.keys().signing(),
             )?;

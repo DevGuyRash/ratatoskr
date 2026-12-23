@@ -60,7 +60,16 @@ async fn every_get_and_post_path_includes_fact_lookup_in_the_uniform_floor() {
     let start = tokio::time::Instant::now();
     assert!(
         store
-            .begin_ticket(&redemption, &credential, hidden_facts(), &pool())
+            .reserve_ticket(
+                rtk_links::tickets::TicketSubmission::new(
+                    &credential,
+                    redemption.clone(),
+                    Vec::new()
+                ),
+                IpClass::Unknown,
+                hidden_facts(),
+                &pool()
+            )
             .await
             .is_err()
     );
@@ -79,10 +88,12 @@ async fn every_get_and_post_path_includes_fact_lookup_in_the_uniform_floor() {
     let start = tokio::time::Instant::now();
     assert!(
         store
-            .finish_ticket(
-                grant,
+            .consume_ticket(
+                rtk_links::tickets::TicketConsume {
+                    consume: grant,
+                    reply: None
+                },
                 certificate(),
-                IpClass::Unknown,
                 hidden_facts(),
                 &broker
             )

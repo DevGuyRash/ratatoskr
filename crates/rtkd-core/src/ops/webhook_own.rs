@@ -719,7 +719,7 @@ async fn register_ingest(
             Some("no reviewed record of this sender (PRD §25 E4)"),
         );
     };
-    let (broker, _, _) = runtime.broker_http_parameters().await?;
+    let broker = runtime.broker_origin().await?;
     let broker = rtk_net::Destination::parse(&broker).map_err(domain)?;
     if profile.placement == IngestPlacement::I2 {
         return register_host_ingest(
@@ -952,7 +952,7 @@ async fn provider_key(
         (true, None, Some(handle)) => {
             // The credential must be one this endpoint may use to verify, before anyone is told
             // where to send events.
-            let record = crate::secret_state::load(&context.state_dir, handle)?;
+            let record = crate::bound_use::usable(context, handle)?;
             if provider == Sender::StandardSymmetric {
                 crate::notify_worker::permitted(&record, "webhook-verify", "verify")?;
             } else {

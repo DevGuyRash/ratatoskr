@@ -645,6 +645,21 @@ impl DaemonConfig {
         }
         Ok(())
     }
+    /// Refuse a new configuration, written through an installed service's local API, that changes
+    /// who may sign in as a person or where webhooks reach (§17.5): the operator's agents can
+    /// call that API. The administrator writes those sections in the service's own file.
+    pub fn require_reach_of(&self, current: &Self) -> Result<()> {
+        let reach = |config: &Self| {
+            serde_json::to_value((&config.0.webauthn, &config.0.webhooks))
+                .map_err(|_| Error::malformed("daemon configuration"))
+        };
+        if reach(self)? != reach(current)? {
+            return Err(Error::denied(
+                "on a system install the webauthn and webhooks settings are the administrator's, in the service's daemon.toml",
+            ));
+        }
+        Ok(())
+    }
     /// The remote custodian this daemon uses instead of its own, if one is configured.
     pub fn remote_custodian(&self) -> Option<&RemoteCustodian> {
         self.0.custodian.as_ref()

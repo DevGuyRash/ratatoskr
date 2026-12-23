@@ -15,9 +15,88 @@ use rtk_sdk::{BrokerClient, Compose, SpaceKind};
 use rtk_types::{DelegateClass, DeviceId, DurationMs, KeyCustody, PrincipalId};
 use std::os::unix::fs::PermissionsExt;
 
+/// The gateway's own release channel, serving whatever `offered` holds now.
+struct Channel {
+    offered: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    log: rtk_kt::RecordLog<rtk_kt::MemoryStore>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Channel {
+    /// Serve the channel, and put its pinned trust where the operator's installer would.
+    async fn provision(ca: &rtk_testkit::TestCa, state: &std::path::Path) -> Self {
+        let certificate = ca.issue_localhost();
+        let identity = rtk_net::tls::TlsIdentity::from_pkcs8(
+            certificate.chain(),
+            zeroize::Zeroizing::new(certificate.key_der().secret_der().to_vec()),
+        )
+        .unwrap();
+        let tls = tokio_rustls::TlsAcceptor::from(
+            rtk_net::tls::server_config(&identity, None, std::sync::Arc::new(rtk_env::SystemClock))
+                .unwrap(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let offered = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let served = offered.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let Ok(stream) = tls.accept(stream).await else {
+                    continue;
+                };
+                let body = bytes::Bytes::from(served.lock().unwrap().clone());
+                let service = hyper::service::service_fn(move |_| {
+                    let body = body.clone();
+                    async move {
+                        Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                            http_body_util::Full::new(body),
+                        ))
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                    .await;
+            }
+        });
+        let directory = state.join("gateway");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("channel.rce"),
+            rtk_codec::to_vec(&rtkd_core::release::ReleaseConfiguration {
+                trust: super::release::trust(),
+                installer_artifact: None,
+                endpoint: format!("https://{address}/gateway"),
+                ca: vec![ca.cert_der().as_ref().to_vec()],
+                addresses: vec![address.ip()],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        Self {
+            offered,
+            log: rtk_kt::RecordLog::open("release.example/log".into(), rtk_kt::MemoryStore::new())
+                .unwrap(),
+            task,
+        }
+    }
+
+    fn offer(&self, package: &rtkd_core::release::ReleasePackage) {
+        *self.offered.lock().unwrap() = rtk_codec::to_vec(package).unwrap();
+    }
+}
+
+/// A reported outcome of an operation that did not complete.
+fn reported<T: std::fmt::Debug>(response: Response<T>) -> rtk_types::Outcome {
+    match response.reply {
+        Reply::Reported { outcome, .. } => outcome,
+        other => panic!("not reported: {other:?}"),
+    }
+}
+
 async fn gateway_management(backend: Backend) {
     support::binary("rtk-broker", "rtk-broker").await;
-    support::binary("rtk-gateway", "rtk-gateway").await;
+    let program = support::binary("rtk-gateway", "rtk-gateway").await;
     let mut env = Env::new(backend).await.expect("PostgreSQL is required");
     let (pki, anchor) = super::broker_pki(&env);
     let operator: rtk_types::OperatingParty = "staging gateway operator".parse().unwrap();
@@ -212,6 +291,8 @@ async fn gateway_management(backend: Backend) {
         posture: None,
         delegates: Vec::new(),
         links: Vec::new(),
+        release_trust: Some(super::release::trust()),
+        examinations: Vec::new(),
     };
     let daemon = Daemon::start().await;
     support::write_json(&daemon.state.path().join("gateway.json"), &config);
@@ -221,6 +302,48 @@ async fn gateway_management(backend: Backend) {
         custodian,
         listen: config.listen,
     };
+    // Whatever lies beside the daemon is not the gateway: it must come from the channel, and be
+    // the release that was verified.
+    assert_eq!(
+        reported(daemon.call::<ops::GatewayStart>(&request).await),
+        rtk_types::Outcome::TargetUnavailable
+    );
+    assert_eq!(
+        reported(daemon.call::<ops::GatewayInstall>(&Empty {}).await),
+        rtk_types::Outcome::TargetUnavailable,
+        "no channel is provisioned"
+    );
+    let mut channel = Channel::provision(&env.ca, daemon.state.path()).await;
+    let script = |note: &str| {
+        format!("#!/bin/sh\n# {note}\nexec '{}' \"$@\"\n", program.display()).into_bytes()
+    };
+    let first = super::release::package(&mut channel.log, 1, &script("release one"), None);
+    let mut unsigned = first.clone();
+    unsigned.update.signatures.pop();
+    channel.offer(&unsigned);
+    assert!(!matches!(
+        daemon.call::<ops::GatewayInstall>(&Empty {}).await.reply,
+        Reply::Completed { .. }
+    ));
+    let installed = daemon.state.path().join("gateway/rtk-gateway");
+    assert!(
+        !installed.exists(),
+        "an unverified release is never written"
+    );
+    channel.offer(&first);
+    let (status, view) = daemon.cli(&["gateway", "install"], None).await;
+    assert!(status.success(), "{view}");
+    assert_eq!(view["reply"]["result"]["version"], 1);
+    assert_eq!(view["reply"]["result"]["restart_required"], false);
+    let verified = std::fs::read(&installed).unwrap();
+    std::fs::write(&installed, script("something else")).unwrap();
+    assert_eq!(
+        reported(daemon.call::<ops::GatewayStart>(&request).await),
+        rtk_types::Outcome::PolicyDenied,
+        "a replaced program is not started"
+    );
+    std::fs::write(&installed, verified).unwrap();
+
     let started = completed(daemon.call::<ops::GatewayStart>(&request).await);
     assert_eq!(started.principal, member.principal);
     assert!(started.delegates.is_empty());
@@ -314,6 +437,26 @@ async fn gateway_management(backend: Backend) {
     .await;
     assert_ne!(response.status, 200);
     assert!(scanner.scan(&response.body).is_empty());
+    // An update is verified the same way, and takes effect at the next start.
+    let second = super::release::package(
+        &mut channel.log,
+        2,
+        &script("release two"),
+        Some(first.update.checkpoint.head()),
+    );
+    channel.offer(&second);
+    let updated = completed(daemon.call::<ops::GatewayInstall>(&Empty {}).await);
+    assert_eq!((updated.version, updated.restart_required), (2, true));
+    completed(daemon.call::<ops::GatewayStatus>(&Empty {}).await);
+    channel.offer(&first);
+    assert!(
+        !matches!(
+            daemon.call::<ops::GatewayInstall>(&Empty {}).await.reply,
+            Reply::Completed { .. }
+        ),
+        "the channel cannot roll the gateway back"
+    );
+    examinations(&daemon, &network, &origin, &mut channel).await;
     completed(daemon.call::<ops::GatewayStop>(&Empty {}).await);
     assert!(tokio::net::TcpStream::connect(config.listen).await.is_err());
     assert!(matches!(
@@ -333,6 +476,7 @@ async fn gateway_management(backend: Backend) {
     .await;
     assert_ne!(response.status, 200, "revocation survives gateway restart");
     completed(daemon.call::<ops::GatewayStop>(&Empty {}).await);
+    channel.task.abort();
     drop(daemon);
     drop(broker);
     assert!(
@@ -350,6 +494,86 @@ async fn gateway_management(backend: Backend) {
         );
     }
 }
+/// A hosted assistant leaves `unexamined` only through a record the release authority signed,
+/// and an operator's own failed check closes it again (§25 A1).
+async fn examinations(
+    daemon: &Daemon,
+    network: &rtk_net::Network,
+    origin: &str,
+    channel: &mut Channel,
+) {
+    use rtk_gateway::classification::{Assistant, Classification, ExaminationRecord};
+    let public = || async {
+        let response = http_request(
+            network,
+            &format!("{origin}/classification/muse"),
+            None,
+            None,
+        )
+        .await;
+        serde_json::from_slice::<serde_json::Value>(&response.body).unwrap()["display"]["reach"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(public().await, "not yet examined");
+    let mut classification = Classification::unexamined(Assistant::Muse);
+    classification
+        .record(
+            rtk_types::ReachClass::R1,
+            now(),
+            [1; 32],
+            "test envelope".into(),
+            "test suite result".into(),
+            "test wake probe".into(),
+            true,
+        )
+        .unwrap();
+    let release = super::release::package(
+        &mut channel.log,
+        3,
+        &rtk_codec::to_vec(&classification).unwrap(),
+        None,
+    )
+    .update;
+    let request = |record: &ExaminationRecord| GatewayExamineRequest {
+        assistant: HostedAssistant::Muse,
+        record: Some(serde_json::to_value(record).unwrap()),
+    };
+    let mut forged = ExaminationRecord {
+        classification: classification.clone(),
+        release: release.clone(),
+    };
+    forged.classification.envelope = "another envelope".into();
+    assert_eq!(
+        reported(daemon.call::<ops::GatewayExamine>(&request(&forged)).await),
+        rtk_types::Outcome::SignatureInvalid
+    );
+    assert_eq!(public().await, "not yet examined");
+    let record = ExaminationRecord {
+        classification,
+        release,
+    };
+    let view = completed(daemon.call::<ops::GatewayExamine>(&request(&record)).await);
+    assert!(view.delegates_permitted);
+    assert!(view.reach.starts_with("R1 ("), "{}", view.reach);
+    assert_eq!(public().await, view.reach);
+    let (status, failed) = daemon
+        .cli(
+            &[
+                "gateway",
+                "examine",
+                "--args",
+                r#"{"assistant":"muse","record":null}"#,
+            ],
+            None,
+        )
+        .await;
+    assert!(status.success(), "{failed}");
+    assert_eq!(failed["reply"]["result"]["delegates_permitted"], false);
+    assert!(public().await.starts_with("not shown ("));
+}
+
 async fn http_request(
     network: &rtk_net::Network,
     url: &str,

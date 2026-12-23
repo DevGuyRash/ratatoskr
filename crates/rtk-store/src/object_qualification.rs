@@ -5,12 +5,14 @@
 use crate::{StoreError, StoreResult};
 use std::collections::BTreeSet;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StoreResources {
     /// Stable infrastructure identities, including replicas; never local aliases.
     pub storage: BTreeSet<String>,
     /// Credential/role identities, never credential values.
     pub credentials: BTreeSet<String>,
+    #[serde(default)]
     pub backup_repositories: BTreeSet<String>,
 }
 

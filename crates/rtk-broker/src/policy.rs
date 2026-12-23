@@ -71,7 +71,7 @@ pub mod rights {
     /// Edit named roles (§12.2): here, bring the rights below in line with what they confer.
     pub const ROLE_EDIT: &str = "role:edit";
     /// Create named roles and issue or revoke grants (§12.2, §12.3). What they confer is sealed; the
-    /// broker orders commits after the controls of those who hold them ([`changes_authority`]).
+    /// broker orders commits after the controls of those who hold them ([`SpacePolicy::may_change_authority`]).
     pub const ROLE_CREATE: &str = "role:create";
     pub const GRANT_ISSUE: &str = "grant:issue";
     /// Submit abuse reports (§9.4).
@@ -128,6 +128,8 @@ pub struct Departure {
 const OWN: &str = "rights-of:";
 const ASSIGNED: &str = "assigned:";
 const DEFAULTS: &str = "assigned-defaults";
+/// The role of whoever created the space.
+const OWNER: &str = "owner";
 
 /// The broker-enforced policy of one space.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,8 +197,8 @@ impl SpacePolicy {
         .collect();
         Self {
             generation: Generation(1),
-            roles: BTreeMap::from([("owner".to_owned(), owner), ("member".to_owned(), member)]),
-            assignments: BTreeMap::from([(creator, BTreeSet::from(["owner".to_owned()]))]),
+            roles: BTreeMap::from([(OWNER.to_owned(), owner), ("member".to_owned(), member)]),
+            assignments: BTreeMap::from([(creator, BTreeSet::from([OWNER.to_owned()]))]),
             default_roles: BTreeSet::from(["member".to_owned()]),
             lock: MembershipLock::None,
             visibility: Discoverability::Private,
@@ -222,6 +224,22 @@ impl SpacePolicy {
             .filter(|right| self.webhooks || !right.as_str().starts_with("webhook"))
             .cloned()
             .collect()
+    }
+
+    /// Whether a control of `principal` may have changed what members may do. Nobody else's can have,
+    /// whatever its header says. The space's owner issues its members' authority whatever rights it
+    /// keeps itself.
+    pub fn may_change_authority(&self, principal: PrincipalId) -> bool {
+        let held = self.rights_of(principal);
+        self.roles_of(principal).contains(OWNER)
+            || [
+                rights::ADMIN,
+                rights::ROLE_EDIT,
+                rights::ROLE_CREATE,
+                rights::GRANT_ISSUE,
+            ]
+            .iter()
+            .any(|right| holds(&held, right))
     }
 
     /// The roles `principal` was assigned, by name: what a role-addressed rule is about, however
@@ -312,6 +330,12 @@ impl SpacePolicy {
                 })
     }
 
+    /// Whether a message of `kind` is in the clear in this space (§6.2): the one rule by which the
+    /// broker takes a message in, and reads it later.
+    pub fn reads(&self, kind: &rtk_types::Kind) -> bool {
+        self.confidentiality == Confidentiality::Transparent && rtk_proto::travels_clear(kind)
+    }
+
     /// Whether `principal` may be a member under the membership lock.
     pub fn lock_permits(&self, principal: PrincipalId) -> bool {
         self.lock.permits(principal)
@@ -339,7 +363,9 @@ impl SpacePolicy {
                     || slice.concurrency == 0
                     || slice.concurrency > 4096
             })
-            || (locked && self.visibility != Discoverability::Private)
+            || (locked
+                && (self.visibility != Discoverability::Private
+                    || self.confidentiality != Confidentiality::Sealed))
             || self.max_hops == 0
             || self
                 .assignments
@@ -355,7 +381,7 @@ impl SpacePolicy {
 
     /// Whether this policy may replace `current` when submitted by `principal`: the next
     /// generation, the administrator right for any change, `list` for every step into or out of
-    /// Listed, and an unchanged lock (locked spaces cannot be unlocked, §6.11).
+    /// Listed, and an unchanged lock (locked spaces cannot be unlocked, §6.11) and confidentiality.
     pub fn check_change(
         &self,
         current: &SpacePolicy,
@@ -366,7 +392,8 @@ impl SpacePolicy {
             return Err(BrokerError::refused(Outcome::PolicyInputStale));
         }
         let held = current.rights_of(principal);
-        if self.lock != current.lock {
+        // Whether the space is transparent is fixed with its MLS group (§6.2).
+        if self.lock != current.lock || self.confidentiality != current.confidentiality {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
         // An editor of named roles may bring the rights enforced here in line with them, and
@@ -409,19 +436,6 @@ pub fn holds(rights: &BTreeSet<Right>, required: &str) -> bool {
         return false;
     };
     rights.iter().any(|granted| granted.covers(&required))
-}
-
-/// Whether a holder of `rights` may change what members may do. Nobody else's control can have, whatever
-/// its header says.
-pub fn changes_authority(held: &BTreeSet<Right>) -> bool {
-    [
-        rights::ADMIN,
-        rights::ROLE_EDIT,
-        rights::ROLE_CREATE,
-        rights::GRANT_ISSUE,
-    ]
-    .iter()
-    .any(|right| holds(held, right))
 }
 
 /// The header-level authority decision for one operation, through `rtk-policy`'s single

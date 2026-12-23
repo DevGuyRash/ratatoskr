@@ -295,7 +295,7 @@ where
     member.endpoint.burn_local(message).await.unwrap();
     assert_eq!(
         delegate
-            .prepare_read(message, recipients)
+            .prepare_read(message, recipients.clone())
             .await
             .err()
             .unwrap()
@@ -311,6 +311,77 @@ where
             .len(),
         2
     );
+    // A report is its moderator's and an introduction its controller's, not a delegate's, whatever
+    // consent the author gave (§9.4, §12.9).
+    let post = async |payload: Payload, reply: Option<(rtk_types::MessageRef, &str)>| {
+        let mut compose = Compose::new(space, thread, payload);
+        compose.derivative_policy.snapshot = DerivativeValue::Allow;
+        if let Some((target, excerpt)) = reply {
+            let excerpt = rtk_proto::Excerpt::Text(excerpt.into());
+            compose.reply_to = Some(target);
+            compose.quote = Some(rtk_proto::Quote {
+                excerpt_digest: rtk_sdk::excerpt_digest(&excerpt).unwrap(),
+                excerpt,
+            });
+        }
+        let id = member.endpoint.send(compose).await.unwrap();
+        client.wait_accepted(id, WAIT).await.unwrap();
+        let sent = member.endpoint.sent_ref(id).await.unwrap();
+        member
+            .endpoint
+            .apply_burn_feed(space, Vec::new(), pki.burn_head(space, sent.seq))
+            .await
+            .unwrap();
+        sent
+    };
+    let text = |text: &str| {
+        Payload::Text(TextPayload {
+            text: text.into(),
+            supersedes: None,
+        })
+    };
+    let report = rtk_codec::to_vec(&rtk_sdk::ReportBundle {
+        reason: "reason".into(),
+        reported: Vec::new(),
+        context: Vec::new(),
+    })
+    .unwrap();
+    let report = post(Payload::Report(report), None).await;
+    assert_eq!(
+        delegate
+            .prepare_read(report, recipients.clone())
+            .await
+            .err()
+            .expect("a delegate reads no report")
+            .outcome(),
+        Outcome::NotVisible
+    );
+    // An excerpt is the quoted author's: it needs that author's consent, not only the replier's.
+    let allowed = post(text("you may show this"), None).await;
+    for (target, excerpt, expected) in [
+        (allowed, "show this", None),
+        (
+            denied,
+            "author restriction",
+            Some(Outcome::QuoteDeniedByAuthor),
+        ),
+    ] {
+        let reply = post(text("see above"), Some((target, excerpt))).await;
+        let read = delegate
+            .prepare_read(reply, recipients.clone())
+            .await
+            .unwrap();
+        let quote = read.view.reply.unwrap().quote.unwrap();
+        match expected {
+            None => assert_eq!(
+                quote,
+                rtk_api::dto::QuoteView::Verified {
+                    text: excerpt.into()
+                }
+            ),
+            Some(outcome) => assert_eq!(quote, rtk_api::dto::QuoteView::Hidden { outcome }),
+        }
+    }
     client.close().await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

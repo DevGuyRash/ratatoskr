@@ -97,7 +97,16 @@ impl DispatchContext {
                 Err(error) => tracing::warn!(%error, "installed custodian classes"),
             }
         }
-        self.classes.clone()
+        let mut classes = self.classes.clone();
+        if let Some(custodian) = &self.custodian {
+            if let Some(class) = custodian.published_class() {
+                classes.custodian = class;
+            }
+            if let Some(reason) = custodian.withheld() {
+                classes.s2_guidance = Some(reason.to_owned());
+            }
+        }
+        classes
     }
     pub async fn close_joins(&self) {
         let drivers = std::mem::take(&mut *self.join_driver.lock().await);
@@ -229,6 +238,8 @@ pub async fn dispatch_with_caller(
                 | OperationId::Install
                 | OperationId::DaemonStart
                 | OperationId::DaemonStop
+                | OperationId::GatewayInstall
+                | OperationId::GatewayExamine
                 | OperationId::GatewayStart
                 | OperationId::GatewayStop
                 | OperationId::DelegateCreate
@@ -274,8 +285,7 @@ pub async fn dispatch_with_caller(
                         .proposal(proposal)
                         .await
                         .map_err(domain)?;
-                    let decision: rtk_sdk::TypedDecision =
-                        rtk_codec::from_slice(&pending.proposal.decision).map_err(domain)?;
+                    let decision = rtk_sdk::proposal_decision(&pending.proposal).map_err(domain)?;
                     referenced_spaces(
                         &serde_json::to_value(decision)
                             .map_err(|_| Error::malformed("proposal decision"))?,
@@ -347,8 +357,7 @@ pub async fn dispatch_with_caller(
             .proposal(input.proposal)
             .await
             .map_err(domain)?;
-        let decision: rtk_sdk::TypedDecision =
-            rtk_codec::from_slice(&proposal.proposal.decision).map_err(domain)?;
+        let decision = rtk_sdk::proposal_decision(&proposal.proposal).map_err(domain)?;
         // Recording a call starts media at this endpoint, so the call driver completes it.
         #[cfg(all(unix, feature = "calls"))]
         if matches!(decision, rtk_sdk::TypedDecision::CallRecording(_)) {
@@ -444,6 +453,7 @@ pub async fn dispatch_with_caller(
         | SpaceInvite
         | SpaceRemove
         | SpaceFork
+        | SpaceSearch
         | SpacePolicySetEnvelope
         | SpaceLegalHoldApply
         | Dm
@@ -454,8 +464,8 @@ pub async fn dispatch_with_caller(
             thread::dispatch(operation, request, context).await
         }
         MessageSend | MessageRead | MessageEdit | MessageCrossPost | MessageSearch
-        | AttachmentRead | Inbox | InboxWatch | Ack | ReactionSend | ProgressSend
-        | IntroductionSend | Burn | Checkpoint | ApprovalList | ApprovalPropose
+        | MessageModerate | AttachmentRead | Inbox | InboxWatch | Ack | ReactionSend
+        | ProgressSend | IntroductionSend | Burn | Checkpoint | ApprovalList | ApprovalPropose
         | ApprovalRevoke => Box::pin(message::dispatch(operation, request, context)).await,
         AirlockList | AirlockDecline => airlock::dispatch(operation, request, context).await,
         ArchiveRead | ArchiveRotate => archive::dispatch(operation, request, context).await,
@@ -548,9 +558,8 @@ pub async fn dispatch_with_caller(
         }
         CapabilityWithdraw => withdrawal::dispatch(operation, request, context).await,
         ConsentBrokerFilter => governance::broker_consent(operation, request, context).await,
-        GatewayStart | GatewayStatus | GatewayStop | DelegateCreate | DelegateRevoke => {
-            gateway::dispatch(request, context).await
-        }
+        GatewayInstall | GatewayExamine | GatewayStart | GatewayStatus | GatewayStop
+        | DelegateCreate | DelegateRevoke => gateway::dispatch(request, context).await,
         WebhookRegister | WebhookGet | WebhookList | WebhookRemove | WebhookVerify
         | WebhookRotate | WebhookRedrive | BridgeAttach | BridgeDetach | BridgeList
         | BridgeLink | BridgeProposals | BridgeConfirm | DirectorySearch => {

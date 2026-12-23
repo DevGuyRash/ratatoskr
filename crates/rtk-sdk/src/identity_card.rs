@@ -30,6 +30,11 @@ const MAX_CANDIDATE: usize = 64 * 1024;
 const TREE: usize = 1024;
 
 impl IdentityCard {
+    /// This endpoint's own card.
+    pub(crate) fn own(ctx: &Ctx<'_>) -> Result<Self> {
+        Ok(Self::of(ctx, ctx.principal()?)?.ok_or(Outcome::NotAdmitted)?)
+    }
+
     /// What this endpoint knows of `principal`, as a stranger needs it: its devices as the log
     /// shows them now, without every older lookup that showed them.
     pub(crate) fn of(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Option<Self>> {

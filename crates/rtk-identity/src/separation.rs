@@ -268,6 +268,11 @@ pub struct DeviceCustodian {
     pub principal: PrincipalId,
     /// The certified custodian key and its class.
     pub certificate: Signed<rtk_proto::CustodianKeyCertificate>,
+    /// The key the custodian signs its statements with.
+    pub statement_key: rtk_crypto::VerifyingKey,
+    /// Keys this custodian rotated away from, newest first. Policies and relay certificates may
+    /// still name them; nothing is sealed to one.
+    pub earlier: Vec<rtk_crypto::X25519Public>,
     /// The conformance statement's digest.
     pub conformance: [u8; 32],
 }
@@ -311,6 +316,9 @@ impl CustodyRecords {
         self.standings.get(&device)?.last()
     }
 }
+
+/// What limits a class that rests on a device of the principal: who linked it.
+const LINKED_BY: &str = "This is that installation's own word: a daemon that runs under the account of its agents cannot tell a device they linked from the person's";
 
 /// On what the class of one controller key rests.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -359,10 +367,10 @@ impl CustodyBasis {
     pub fn label(&self) -> String {
         match self {
             Self::OtherMachine { device } => format!(
-                "on another machine: held by device {device}, which states that it serves no agent"
+                "on another machine: held by device {device}, which states that it serves no agent. {LINKED_BY}"
             ),
             Self::StatedByDevice { device } => format!(
-                "stated by device {device}, which says it holds the key and serves no agent; this machine could not be compared with it"
+                "stated by device {device}, which says it holds the key and serves no agent; this machine could not be compared with it. {LINKED_BY}"
             ),
             Self::Authenticator => {
                 "a hardware authenticator, by the kind of the key: each signature needs a person at it"
@@ -379,7 +387,7 @@ impl CustodyBasis {
                 "stated by the organization's identity authority: its offline recovery controller"
                     .into()
             }
-            Self::OwnDevice => "on this device, which serves no agent".into(),
+            Self::OwnDevice => format!("on this device, which serves no agent. {LINKED_BY}"),
             Self::AgentMachine { device } => {
                 format!("reachable: device {device}, which serves agents, holds or once held it")
             }
