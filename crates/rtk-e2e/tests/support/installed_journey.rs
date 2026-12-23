@@ -309,15 +309,19 @@ pub async fn journey(report: &mut Report) {
         }
     }
     installed(&options);
-    for (service, kind) in [(Service::Endpoint, [].as_slice()), (slack, &["--bridge"])] {
+    let operated: &[&str] = &["--operated-by", "Acme Bridges"];
+    for (service, kind) in [(Service::Endpoint, [].as_slice()), (slack, operated)] {
         let name = service.name();
-        // An invitation for an agent makes no bridge, and one for a bridge no agent.
-        let wrong: &[&str] = if kind.is_empty() { &["--bridge"] } else { &[] };
         let ask = |words: &[&str]| rtk(OPERATOR, &[&["--service", &name], words].concat(), b"");
-        refused(
-            &ask(&["enroll", "--ticket", &server.invitation(wrong)]),
-            "policy-denied",
-        );
+        if service == slack {
+            // Nobody would see who operates it.
+            for wrong in [&[][..], &["--operated-by", "Somebody Else"]] {
+                refused(
+                    &ask(&["enroll", "--ticket", &server.invitation(wrong)]),
+                    "not-admitted",
+                );
+            }
+        }
         result(ask(&["enroll", "--ticket", &server.invitation(kind)]));
         eventually("the service serves its identity", || {
             let up = ask(&["up"]);
@@ -328,7 +332,7 @@ pub async fn journey(report: &mut Report) {
         hold_controllers(service);
         earns_sc2(&name);
     }
-    report.step("an endpoint and a bridge, installed as services, join one organization with invitations of their own kind and earn SC-2 there");
+    report.step("an endpoint and a bridge, installed as services, join one organization with invitations and earn SC-2 there; the bridge takes only one that names its operator");
 
     // ---- A friend, with a device of their own ----
     server.connect(FRIEND, "/home/friend/state");
