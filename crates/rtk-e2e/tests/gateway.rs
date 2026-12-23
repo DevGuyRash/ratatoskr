@@ -5,8 +5,12 @@
 #![cfg(unix)]
 #[path = "support/gateway_service.rs"]
 mod gateway_service;
+#[path = "support/managed_gateway.rs"]
+mod managed_gateway;
 #[path = "support/organization.rs"]
 mod organization;
+#[path = "support/release.rs"]
+mod release;
 mod support;
 
 use gateway_service::{Curl, GatewayService, rand_id, request_id};

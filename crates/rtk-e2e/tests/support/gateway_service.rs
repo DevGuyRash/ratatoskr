@@ -53,6 +53,10 @@ impl GatewayService {
         }
     }
 
+    pub fn program(&self) -> &Path {
+        &self.program
+    }
+
     pub fn config(&self) -> PathBuf {
         self.dir.path().join("gateway.json")
     }

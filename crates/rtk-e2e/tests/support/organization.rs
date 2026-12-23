@@ -75,6 +75,11 @@ impl Organization {
         self.disk.path().join("server/connection.toml")
     }
 
+    /// Where the operator's own daemon keeps its state.
+    pub fn operator_state(&self) -> PathBuf {
+        self.disk.path().join("server/operator")
+    }
+
     /// What `rtk` answers the operator.
     pub fn answer(&self, arguments: &[&str]) -> Value {
         let output = Command::new(&self.rtk)
@@ -82,7 +87,7 @@ impl Organization {
             .env_clear()
             .env("RTKD_BIN", &self.rtkd)
             .args(["--json", "--state-dir"])
-            .arg(self.disk.path().join("server/operator"))
+            .arg(self.operator_state())
             .args(arguments)
             .output()
             .unwrap();
@@ -108,6 +113,11 @@ impl Organization {
     /// The result of the operation `name`, given its arguments as JSON.
     pub fn operation(&self, name: &str, input: &Value) -> Value {
         self.rtk(&arguments(name, &input.to_string()))
+    }
+
+    /// The reply of an operation that may be refused.
+    pub fn reply(&self, name: &str, input: &Value) -> Value {
+        self.answer(&arguments(name, &input.to_string()))["reply"].take()
     }
 
     pub fn decide_join(&self, request: &Value) {
