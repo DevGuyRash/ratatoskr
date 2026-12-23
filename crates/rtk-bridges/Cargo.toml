@@ -12,6 +12,8 @@ publish.workspace = true
 default = []
 email = ["rtk-custodian/adapter-platform-email", "custodian-http", "dep:mailparse"]
 openpgp = ["email", "dep:pgp", "rtk-crypto/openpgp"]
+# S/MIME signatures on inbound mail. Relay-sealed mail is encrypted with OpenPGP only.
+smime = ["email", "rtk-crypto/smime"]
 slack = ["rtk-custodian/adapter-platform-slack", "custodian-http"]
 github = ["rtk-custodian/adapter-platform-github", "custodian-http", "dep:pulldown-cmark"]
 discord = ["rtk-custodian/adapter-platform-discord", "custodian-http"]

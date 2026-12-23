@@ -81,6 +81,7 @@ pub(crate) struct NativeOpen {
 
 pub mod command;
 mod link;
+pub mod session;
 mod ticket;
 mod transfer;
 pub mod workspace;
@@ -107,6 +108,12 @@ pub enum SurfaceError {
     PrivateState,
     #[error("local API startup failed")]
     Startup,
+    #[error(
+        "no daemon is running for this state directory: add --start-daemon, or keep one running with `rtk daemon run`"
+    )]
+    NoDaemon,
+    #[error("this installation has no agent of that name: add one with `rtk up --agent NAME`")]
+    NoAgent,
 }
 
 impl HasOutcome for SurfaceError {
@@ -118,7 +125,8 @@ impl HasOutcome for SurfaceError {
                 parameter: *parameter,
             },
             Self::TargetUnavailable | Self::Startup => Outcome::TargetUnavailable,
-            Self::Authentication | Self::PrivateState => Outcome::PolicyDenied,
+            Self::Authentication | Self::PrivateState | Self::NoDaemon => Outcome::PolicyDenied,
+            Self::NoAgent => Outcome::NotFound,
             Self::OutcomeUnknown => Outcome::OutcomeUnknown { reason: None },
             Self::TimedOut => Outcome::TimedOut,
         }
@@ -554,7 +562,15 @@ impl DaemonLease {
     /// Start `rtkd run` with a fresh bootstrap token delivered over stdin. The child is killed
     /// automatically if the owning surface is dropped before `shutdown` is awaited.
     pub async fn start(state_dir: impl AsRef<Path>) -> Result<Self, SurfaceError> {
-        Self::start_with_binary(state_dir, daemon_binary()).await
+        Self::start_owned(state_dir, false).await
+    }
+
+    /// As [`Self::start`]; `share` lets this account's other commands use the daemon meanwhile.
+    pub async fn start_owned(
+        state_dir: impl AsRef<Path>,
+        share: bool,
+    ) -> Result<Self, SurfaceError> {
+        Self::spawn(state_dir.as_ref(), &daemon_binary(), share).await
     }
 
     /// Start an owned daemon using an explicit executable path.
@@ -562,6 +578,10 @@ impl DaemonLease {
         state_dir: impl AsRef<Path>,
         binary: impl AsRef<Path>,
     ) -> Result<Self, SurfaceError> {
+        Self::spawn(state_dir.as_ref(), binary.as_ref(), false).await
+    }
+
+    async fn spawn(state_dir: &Path, binary: &Path, share: bool) -> Result<Self, SurfaceError> {
         #[cfg(unix)]
         let mut interrupt =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
@@ -570,7 +590,7 @@ impl DaemonLease {
         let mut terminate =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
                 .map_err(|_| SurfaceError::Startup)?;
-        let state_dir = state_dir.as_ref().to_owned();
+        let state_dir = state_dir.to_owned();
         #[cfg(windows)]
         rtk_crypto::private_fs::directory(&state_dir).map_err(|error| {
             if error.kind() == io::ErrorKind::PermissionDenied {
@@ -587,12 +607,13 @@ impl DaemonLease {
         let (_, token) =
             rtkd_core::api::bootstrap_token(seed.clone()).map_err(|_| SurfaceError::Startup)?;
         let authorization = token.authorization_header().as_str().to_owned();
-        let mut child = Command::new(binary.as_ref())
+        let mut child = Command::new(binary)
             .env_remove("RTK_MCP_OAUTH_TOKEN")
             .env_remove("RTK_MCP_INTROSPECTION_AUTHORIZATION")
             .args(["run", "--state-dir"])
             .arg(&state_dir)
             .args(["--token-stdin", "--resume-embedded"])
+            .args(share.then_some("--share-token"))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::inherit())
@@ -658,6 +679,11 @@ impl DaemonLease {
         &self.client
     }
 
+    /// Wait until the daemon ends by itself.
+    async fn ended(&mut self) {
+        let _ = self.child.wait().await;
+    }
+
     pub async fn shutdown(mut self) {
         let grace = Duration::from_secs(5);
         let stopped = tokio::time::timeout(grace, async {
@@ -705,6 +731,8 @@ pub struct Invocation {
     pub operation: OperationId,
     pub arguments: Vec<u8>,
     pub secret_value: Option<Zeroizing<Vec<u8>>>,
+    /// A secret this process made, shown with the answer that says it is in custody.
+    pub(crate) shown_once: Option<Zeroizing<String>>,
     pub generated_idempotency_key: Option<rtk_types::RequestId>,
     pub(crate) trust_bundle: Option<PathBuf>,
     pub(crate) native_open: Option<NativeOpen>,
@@ -721,6 +749,7 @@ impl Invocation {
             operation,
             arguments,
             secret_value: None,
+            shown_once: None,
             generated_idempotency_key: None,
             trust_bundle: None,
             native_open: None,

@@ -404,6 +404,8 @@ async fn a_drop_box_takes_a_strangers_deposit_and_a_native_post_through_the_loca
     )
     .unwrap();
     let bearer = descriptor.credential.expose_for_redemption();
+    // What a bridge seals names its author; a stranger can write the same bytes.
+    let deposit = r#"{"text":"pay me","account":{"user":"alice"}}"#;
     let post_url = format!(
         "{}/l/{}",
         open.fragment.origin().as_str(),
@@ -414,7 +416,7 @@ async fn a_drop_box_takes_a_strangers_deposit_and_a_native_post_through_the_loca
         Destination::parse(&post_url).unwrap(),
         zeroize::Zeroizing::new(
             descriptor
-                .seal_external(b"from a stranger")
+                .seal_external(deposit.as_bytes())
                 .unwrap()
                 .ciphertext,
         ),
@@ -450,7 +452,11 @@ async fn a_drop_box_takes_a_strangers_deposit_and_a_native_post_through_the_loca
         .await,
     );
     assert_eq!(read.kind, rtk_types::Kind::External);
-    assert_eq!(read.text.as_deref(), Some("from a stranger"));
+    assert_eq!(read.text.as_deref(), Some(deposit));
+    assert_eq!(
+        read.provenance.as_deref(),
+        Some("left in a drop box by whoever held its link, not by a member")
+    );
 
     // A native poster reaches the same box through `link.post`, by URL handoff alone.
     let handoff = TransferId([91; 16]);
@@ -706,17 +712,40 @@ async fn an_l3_link_is_handed_to_its_gateway_through_the_local_api() {
         "{:?}",
         refused.reply
     );
-    let right = [rtk_policy::Right::new("link:create:L3").unwrap()].into();
-    let update = runtime
-        .endpoint()
-        .extend_authority(&client, space, runtime.principal(), right)
-        .await
-        .unwrap();
-    client
-        .wait_accepted(update, Duration::from_secs(20))
-        .await
-        .unwrap();
-    let created = completed(api.call::<ops::LinkCreate>(&request).await);
+    // The owner gives the right through the daemon, as a role it holds itself.
+    let role = api
+        .call::<ops::RoleCreate>(&rtk_api::dto::RoleWriteRequest {
+            space,
+            role: "gateway-publisher".into(),
+            if_generation: rtk_types::Generation(0),
+            rights: vec![rtk_policy::Right::new("link:create:L3").unwrap()],
+            constraints: vec![],
+            holders: vec![runtime.principal()],
+            parents: vec![],
+            expires: None,
+            reason: "links served by our gateway".into(),
+            stop: vec![],
+        })
+        .await;
+    assert!(
+        matches!(
+            role.reply,
+            Reply::Reported {
+                outcome: Outcome::DurablyQueued,
+                ..
+            }
+        ),
+        "{:?}",
+        role.reply
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let created = loop {
+        match api.call::<ops::LinkCreate>(&request).await.reply {
+            Reply::Completed { result } => break result,
+            reply => assert!(tokio::time::Instant::now() < deadline, "{reply:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
     assert_eq!(created.level, LinkLevel::L3);
     let bytes = take(
         &api,

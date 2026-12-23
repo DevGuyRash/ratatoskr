@@ -530,11 +530,12 @@ fn dispatch_consent(
     op: &str,
 ) -> Result<ConsentResult> {
     let identity = ctx.identity()?;
-    let sender_org = facts::load(ctx.tx, sender)?.map(|f| f.credential.statement.org);
+    let credential = facts::load(ctx.tx, sender)?.map(|f| f.credential.statement);
     let descriptor = ctx.inner.registry.resolve(op);
     let mut world = rtk_policy::ConsentWorld {
         sender: Some(sender),
-        sender_org,
+        sender_org: credential.as_ref().map(|c| c.org),
+        sender_kind: credential.as_ref().map(|c| c.kind),
         space: Some(record.space),
         thread: Some(header.thread),
         operation: Some(op.to_owned()),
@@ -1801,16 +1802,18 @@ fn foreign_delivery(
                         return Err(SdkError::Outcome(Outcome::HeaderMismatch));
                     }
                     let summary = staged.summary().clone();
+                    let at = annotation.statement.delivered_at;
                     let consents = space::process_commit(
                         tx,
-                        (now, annotation.statement.delivered_at),
+                        (now, at),
                         &inner.trust,
                         record,
                         header.statement.policy_generation,
                         &group.info(p, v)?.members,
                         &summary,
                     )?;
-                    group.merge(p, *staged, &consents, v, |_| Ok(()))?;
+                    let v = rtk_mls::Validation { now: at, ..*v };
+                    group.merge(p, *staged, &consents, &v, |_| Ok(()))?;
                     Ok(Decrypted::Commit(Box::new(summary)))
                 }
             }
@@ -2086,14 +2089,15 @@ pub(crate) fn apply_burn_notice(ctx: &Ctx<'_>, notice: &BurnNotice) -> Result<()
     {
         burn_copy(ctx, notice.space, notice.seq)?;
     }
-    crate::burn::redact_quotes_of(
-        ctx.tx,
-        MessageRef {
-            space: notice.space,
-            seq: notice.seq,
-            header_digest: notice.header_digest,
-        },
-    )
+    let message = MessageRef {
+        space: notice.space,
+        seq: notice.seq,
+        header_digest: notice.header_digest,
+    };
+    // An archived copy of a message sent before this endpoint joined has no row of its own.
+    crate::archive::burn(ctx.tx, message)?;
+    crate::backup::burn(ctx.tx, message)?;
+    crate::burn::redact_quotes_of(ctx.tx, message)
 }
 
 /// How a held message stands in this endpoint's history.

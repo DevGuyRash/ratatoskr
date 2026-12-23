@@ -11,6 +11,9 @@ use serde_json::Value;
 use std::{path::PathBuf, sync::Arc};
 use tokio::sync::watch;
 
+mod airlock;
+mod archive;
+mod backup;
 pub(crate) mod bridge;
 mod call;
 pub mod config;
@@ -190,6 +193,9 @@ pub async fn dispatch_with_caller(
                 | OperationId::DelegateCreate
                 | OperationId::DelegateRevoke
                 | OperationId::SecretBackup
+                | OperationId::BackupCreate
+                | OperationId::BackupRestore
+                | OperationId::BackupRead
                 | OperationId::SecretRestore
         ) && !matches!(&request, Request::BudgetApply(input) if matches!(input.command.decode(), Ok(rtk_delivery::BudgetCommand::SelfReport { .. })))
             && context.agents.is_managed().await
@@ -250,6 +256,7 @@ pub async fn dispatch_with_caller(
                     | OperationId::BridgeList
                     | OperationId::NotifyList
                     | OperationId::NoticeList
+                    | OperationId::CallList
             ) && spaces.is_empty()
             {
                 spaces.extend(
@@ -388,8 +395,13 @@ pub async fn dispatch_with_caller(
         }
         MessageSend | MessageRead | MessageEdit | MessageCrossPost | MessageSearch
         | AttachmentRead | Inbox | InboxWatch | Ack | ReactionSend | ProgressSend
-        | IntroductionSend | Report | Burn | Checkpoint | ApprovalRevoke => {
+        | IntroductionSend | Report | Burn | Checkpoint | ApprovalPropose | ApprovalRevoke => {
             Box::pin(message::dispatch(operation, request, context)).await
+        }
+        AirlockList | AirlockDecline => airlock::dispatch(operation, request, context).await,
+        ArchiveRead | ArchiveRotate => archive::dispatch(operation, request, context).await,
+        BackupCreate | BackupRestore | BackupRead => {
+            Box::pin(backup::dispatch(operation, request, context)).await
         }
         ReminderSet | ReminderList => reminder::dispatch(operation, request, context).await,
         NoticePost | NoticeList | SubscriptionRequest | ReputationInspect | ReputationRespond => {
@@ -476,8 +488,8 @@ pub async fn dispatch_with_caller(
         NotifyAdd | NotifyRemove | NotifyList => {
             notify::dispatch(operation, request, context).await
         }
-        CallMediaStatus | CallAudioWrite | CallAudioRead | CallStart | CallJoin | CallLeave
-        | CallEnd | CallMute | CallRecord | CallSetSpeakingMode => {
+        CallList | CallMediaStatus | CallAudioWrite | CallAudioRead | CallStart | CallJoin
+        | CallLeave | CallEnd | CallMute | CallRecord | CallSetSpeakingMode => {
             call::dispatch(operation, request, context).await
         }
         BlobWrite | BlobRead | BlobRemove | BundleExport | BundleImport => {

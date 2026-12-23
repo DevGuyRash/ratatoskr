@@ -2,6 +2,11 @@
 //! Appendix A). Call controls are sealed messages in the space's own total order, so every
 //! member derives the same call state. One current call per space bounds the live signaling.
 //! Media keys are derived inside the endpoint transaction and are never stored.
+//!
+//! Whatever decides call state is judged at a sequenced position by inputs every member holds:
+//! rights lapse, a starter leaves and a starter that no longer answers is given up on at the next
+//! commit or call control, by the time the sequencer gave it. What this device itself may send at
+//! any moment is a local question ([`Endpoint::call_standing`]) and never waits for the sequencer.
 use crate::{
     Compose, Endpoint, OutboxId, Result, SdkError,
     endpoint::{Ctx, with_mls},
@@ -13,13 +18,13 @@ use rtk_calls::{
     machine::{
         Authority, Bandwidth, Call, CallId, SendProfile, SpeakingMode, StartCall, StreamInstance,
     },
-    signaling::{Offer, Sdp},
+    signaling::{Sdp, offer_profile},
 };
 use rtk_policy::Right;
 use rtk_proto::{ControlPayload, Payload};
 use rtk_types::{
-    DeviceId, Generation, HasOutcome, MessageRef, Outcome, PrincipalId, SpaceId, ThreadId,
-    Timestamp,
+    DeviceId, DurationMs, Generation, HasOutcome, MessageRef, Outcome, PrincipalId, ProposalId,
+    SpaceId, ThreadId, Timestamp, WakeLevel,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -32,6 +37,9 @@ const STATE: &str = "call-session-v1";
 const RESERVED: &str = "call-stream-reservation-v1";
 const MODE: &str = "call-speaking-mode-v1";
 pub(crate) mod snapshot;
+/// How long, in sequenced time, a starter has to answer that it still serves its call before the
+/// others may end it.
+pub const SERVING_ANSWER: DurationMs = DurationMs::from_secs(30);
 
 /// One sealed call control. Every variant is re-authorized at each receiver against the
 /// authenticated MLS roster and the current sequenced rights, never trusted from the sender.
@@ -78,6 +86,84 @@ pub enum CallCommand {
     },
     /// Start a declared, ledgered recording at the sender's own endpoint.
     Record(Box<CallRecordingProof>),
+    /// Ask the starter whether it still serves the call. Left unanswered for
+    /// [`SERVING_ANSWER`], the call may be ended by whoever could ask.
+    Check {
+        announcement: MessageRef,
+    },
+    /// The starter still serves the call. Like every call control it also settles, at its place in
+    /// the order, whose right to be in the call has lapsed.
+    Serving {
+        announcement: MessageRef,
+    },
+}
+impl CallCommand {
+    /// Whether the control tells its readers nothing but that the sender leaves, ends, mutes or
+    /// still serves a call they know of. It may then precede this member's confirmation of a
+    /// larger audience (§4.3) and a comparison the space waits for (§7.7): waiting would only keep
+    /// it in a call it left.
+    fn without_content(&self) -> bool {
+        matches!(
+            self,
+            Self::Leave { .. }
+                | Self::End { .. }
+                | Self::Mute { .. }
+                | Self::Check { .. }
+                | Self::Serving { .. }
+        )
+    }
+}
+/// [`CallCommand::without_content`] of a sealed control's body.
+pub(crate) fn without_content(name: &str, body: &[u8]) -> bool {
+    name == CONTROL && decode(body).is_ok_and(|command| command.without_content())
+}
+fn decode(bytes: &[u8]) -> Result<CallCommand> {
+    Ok(rtk_codec::from_slice_with_limits(
+        bytes,
+        rtk_codec::Limits {
+            max_size: 128 * 1024,
+            max_depth: 16,
+            max_seq_len: 4096,
+        },
+    )?)
+}
+
+/// What a person reads of a call control that everyone in the space is told of (§6.14): that a
+/// call started, and that a member records it. The message itself is the reference `call.join`
+/// takes. Every other call control only moves the call's state.
+pub fn announcement(payload: &Payload) -> Option<&'static str> {
+    let Payload::Control(ControlPayload::Domain { name, body }) = payload else {
+        return None;
+    };
+    if name != CONTROL {
+        return None;
+    }
+    match decode(body).ok()? {
+        CallCommand::Start { .. } => Some("started a call"),
+        CallCommand::Record(_) => Some("started recording the call"),
+        _ => None,
+    }
+}
+
+/// What this device may do in a call now, by its own clock and the space as it holds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CallStanding {
+    /// It is heard.
+    Speaking,
+    /// It muted itself or was muted.
+    Muted,
+    /// It hears the others, but what it says would reach members a message of its own may not
+    /// reach yet: the pre-send rule holds it (§4.3, §7.5), or the space was not verified recently
+    /// enough (§7.7).
+    Listening {
+        outcome: Outcome,
+        /// The proposal whose confirmation releases it, when a human's is awaited.
+        proposal: Option<ProposalId>,
+    },
+    /// It is not in the call, or its right to be there has ended (§12.1).
+    Out(Outcome),
+    /// This device sends nothing in the space, neither its own media nor other members' (§7.7).
+    Stopped(Outcome),
 }
 
 /// The current call of a space, as every member derives it.
@@ -92,6 +178,8 @@ pub struct CallSession {
     pub muted: BTreeSet<DeviceId>,
     /// Devices recording, each with its disclosure-ledger entry.
     pub recordings: BTreeMap<DeviceId, rtk_proto::LedgerId>,
+    /// When a member asked the starter whether it still serves the call, until it answers.
+    pub checked: Option<Timestamp>,
 }
 impl CallSession {
     /// What this build can claim about the call's media (PRD §6.14, §22.3): its transport has
@@ -112,6 +200,13 @@ impl CallSession {
         self.answers.clear();
         self.muted.clear();
         self.recordings.clear();
+        self.checked = None;
+    }
+    /// Whether the starter left a question unanswered for so long, at `at`, that the call is
+    /// given up on.
+    pub fn abandoned(&self, at: Timestamp) -> bool {
+        self.checked
+            .is_some_and(|asked| at.saturating_since(asked) >= SERVING_ANSWER)
     }
     fn retain_participants(&mut self) {
         let participants = self.call.participants();
@@ -145,6 +240,17 @@ fn load(tx: &Tx<'_>, space: SpaceId) -> Result<CallSession> {
 fn save(tx: &Tx<'_>, state: &CallSession) -> Result<()> {
     tx.put(STATE, state.call.space().as_bytes(), state)
 }
+/// A call that ended wakes nobody any more: what is left of its announcement is history.
+fn ended(tx: &Tx<'_>, state: &mut CallSession) -> Result<()> {
+    state.retire_all();
+    if let Some(mut entry) = crate::dispatch::inbox_entry(tx, state.announcement)?
+        && entry.state == crate::InboxState::Pending
+    {
+        entry.state = crate::InboxState::InboxOnly;
+        crate::dispatch::store_entry(tx, &entry)?;
+    }
+    Ok(())
+}
 fn reference(state: &CallSession, expected: MessageRef) -> Result<()> {
     if state.announcement != expected {
         return Err(Outcome::TargetMismatch.into());
@@ -174,29 +280,51 @@ fn authority(
     })
 }
 
-/// A sequenced membership change: the call roster follows each MLS commit as it is applied,
-/// so every member advances it at the same point of the order. Departed devices lose their
-/// participation here and their media keys at this epoch.
+/// A sequenced membership change, once the space's record holds it: the call roster follows each
+/// MLS commit as it is applied, so every member advances it at the same point of the order.
+/// Departed devices lose their participation here and their media keys at this epoch, as does a
+/// device readmitted with a fresh leaf, which may join again. A call whose starter departed or was
+/// readmitted ends, and so does the participation of whoever's right to it has lapsed by the
+/// commit's sequenced time `at`.
 pub(crate) fn commit_applied(
-    tx: &Tx<'_>,
+    ctx: &mut Ctx<'_>,
     space: SpaceId,
     epoch: u64,
+    at: Timestamp,
     adds: &[DeviceId],
     removes: &[DeviceId],
 ) -> Result<()> {
-    let Some(mut state) = tx.get::<CallSession>(STATE, space.as_bytes())? else {
+    let Some(mut state) = ctx.tx.get::<CallSession>(STATE, space.as_bytes())? else {
         return Ok(());
     };
     if !state.call.is_active() || epoch <= state.call.epoch() {
         return Ok(());
     }
     let mut roster = state.call.roster().clone();
-    roster.extend(adds.iter().copied());
     roster.retain(|d| !removes.contains(d));
+    roster.extend(adds.iter().copied());
     state.call.update_roster(epoch, roster).map_err(error)?;
-    state.retain_participants();
-    save(tx, &state)?;
-    tx.delete(crate::store::LABEL_INPUT_CACHE, space.as_bytes())
+    for returned in removes.iter().filter(|d| adds.contains(d)) {
+        if *returned == state.call.owner() {
+            state.call.close().map_err(error)?;
+            break;
+        }
+        if state.call.participants().contains_key(returned) {
+            state.call.leave(*returned).map_err(error)?;
+        }
+    }
+    if state.call.is_active() {
+        state.retain_participants();
+    } else {
+        ended(ctx.tx, &mut state)?;
+    }
+    save(ctx.tx, &state)?;
+    ctx.tx
+        .delete(crate::store::LABEL_INPUT_CACHE, space.as_bytes())?;
+    let local_now = std::mem::replace(&mut ctx.now, at);
+    let lapsed = authority_changed(ctx, space);
+    ctx.now = local_now;
+    lapsed.map(drop)
 }
 
 /// Calls exist only in a space whose members all hold call state, which the space guarantees by
@@ -213,35 +341,46 @@ pub(crate) fn enabled(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
     }
 }
 
-/// A tightening takes effect at once (§12.2): at the sequenced position of any change to what
-/// members may do, the devices of a participant that may no longer join leave the call.
-pub(crate) fn authority_changed(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
-    let Some(mut state) = ctx.tx.get::<CallSession>(STATE, space.as_bytes())? else {
-        return Ok(());
-    };
+/// The participants that may no longer be in the call at `ctx.now`: a role or grant that conferred
+/// `call:join` was taken away or expired.
+fn lapsed(ctx: &mut Ctx<'_>, state: &CallSession) -> Result<Vec<DeviceId>> {
     if !state.call.is_active() || state.call.participants().is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
+    let space = state.call.space();
     let record = space::load(ctx.tx, space)?;
     let join = Right::new("call:join")?;
-    let mut leaving = Vec::new();
+    let mut lapsed = Vec::new();
     for member in space::roster(ctx, space)? {
         if state.call.participants().contains_key(&member.device)
             && !crate::authority::may(ctx, &record, member.principal, &join)?
         {
-            leaving.push(member.device);
+            lapsed.push(member.device);
         }
     }
-    if leaving.is_empty() {
-        return Ok(());
+    Ok(lapsed)
+}
+
+/// A tightening takes effect at once (§12.2), and a right that ran out ends what it allowed
+/// (§12.1): at the sequenced position of any change to what members may do, and of every commit
+/// and call control, the devices that may no longer join leave the call.
+/// Returns the devices that left here.
+pub(crate) fn authority_changed(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Vec<DeviceId>> {
+    let Some(mut state) = ctx.tx.get::<CallSession>(STATE, space.as_bytes())? else {
+        return Ok(Vec::new());
+    };
+    let left = lapsed(ctx, &state)?;
+    if left.is_empty() {
+        return Ok(left);
     }
-    for device in leaving {
-        state.call.leave(device).map_err(error)?;
-        state.retire(device);
+    for device in &left {
+        state.call.leave(*device).map_err(error)?;
+        state.retire(*device);
     }
     save(ctx.tx, &state)?;
     ctx.tx
-        .delete(crate::store::LABEL_INPUT_CACHE, space.as_bytes())
+        .delete(crate::store::LABEL_INPUT_CACHE, space.as_bytes())?;
+    Ok(left)
 }
 
 /// Apply a sequenced call control, at its sequenced time.
@@ -256,14 +395,7 @@ pub(crate) fn receive(
     let thread = header.statement.thread;
     let device = header.statement.sender_device;
     let at = annotation.statement.delivered_at;
-    let command = rtk_codec::from_slice_with_limits(
-        bytes,
-        rtk_codec::Limits {
-            max_size: 128 * 1024,
-            max_depth: 16,
-            max_seq_len: 4096,
-        },
-    )?;
+    let command = decode(bytes)?;
     // A control that did not go to the whole roster would leave members with
     // different call states, so every receiver of such a message refuses it.
     let roster = space::roster(ctx, message.space)?
@@ -277,6 +409,12 @@ pub(crate) fn receive(
     apply(ctx, message, thread, sender, device, command, at)
 }
 
+/// Who may ask whether the starter still serves the call, and end it when nobody answers: its
+/// participants, and whoever could start another in its place.
+fn may_check(state: &CallSession, actor: &Authority) -> bool {
+    actor.start || state.call.participants().contains_key(&actor.device)
+}
+
 fn apply(
     ctx: &mut Ctx<'_>,
     message: MessageRef,
@@ -286,6 +424,7 @@ fn apply(
     command: CallCommand,
     at: Timestamp,
 ) -> Result<()> {
+    let lapsed = authority_changed(ctx, message.space)?;
     // This guard runs on raw sequenced input as well as the sending path, before writes.
     let actor = authority(ctx, message.space, sender, device)?;
     let space = message.space;
@@ -347,6 +486,7 @@ fn apply(
                     answers: BTreeMap::new(),
                     muted: BTreeSet::new(),
                     recordings: BTreeMap::new(),
+                    checked: None,
                 },
             )?;
             ctx.tx.delete(RESERVED, space.as_bytes())?;
@@ -392,14 +532,7 @@ fn apply(
                     offer,
                 } => {
                     reference(&state, announcement)?;
-                    let profile = Offer {
-                        call: state.call.id(),
-                        space,
-                        epoch,
-                        sdp: offer.clone(),
-                    }
-                    .profile(&state.call)
-                    .map_err(error)?;
+                    let profile = offer_profile(&state.call, epoch, &offer).map_err(error)?;
                     state
                         .call
                         .join_reserved(actor, profile, stream)
@@ -428,13 +561,44 @@ fn apply(
                 }
                 CallCommand::Leave { announcement } => {
                     reference(&state, announcement)?;
-                    state.call.leave(device).map_err(error)?;
-                    state.retire(device);
+                    // A device whose right ran out has just left by that: its own word for it holds.
+                    if !lapsed.contains(&device) {
+                        state.call.leave(device).map_err(error)?;
+                        state.retire(device);
+                    }
                 }
                 CallCommand::End { announcement } => {
                     reference(&state, announcement)?;
-                    state.call.end(actor).map_err(error)?;
-                    state.retire_all();
+                    if state.abandoned(at) && may_check(&state, &actor) {
+                        state.call.close().map_err(error)?;
+                    } else {
+                        state.call.end(actor).map_err(error)?;
+                    }
+                    ended(ctx.tx, &mut state)?;
+                }
+                CallCommand::Check { announcement } => {
+                    reference(&state, announcement)?;
+                    if !state.call.is_active() {
+                        return Err(Outcome::TargetUnavailable.into());
+                    }
+                    if !may_check(&state, &actor) {
+                        return Err(Outcome::PolicyDenied.into());
+                    }
+                    // One question at a time: asking again does not restart the wait.
+                    if state.checked.is_some() {
+                        return Err(Outcome::CasConflict.into());
+                    }
+                    state.checked = Some(at);
+                }
+                CallCommand::Serving { announcement } => {
+                    reference(&state, announcement)?;
+                    if !state.call.is_active() {
+                        return Err(Outcome::TargetUnavailable.into());
+                    }
+                    if device != state.call.owner() {
+                        return Err(Outcome::PolicyDenied.into());
+                    }
+                    state.checked = None;
                 }
                 CallCommand::Mute {
                     announcement,
@@ -558,7 +722,7 @@ fn record(
         )
         .map_err(error)?;
     if intent.statement != expected.disclosure
-        || intent.statement.time > at
+        || intent.statement.time > at.saturating_add(crate::governance::CLOCK_SKEW)
         || proof.event.record().statement.executor != device
         || proof.event.record().statement.effect_class != rtk_types::EffectClass::E1
         || proof.event.record().statement.request_id
@@ -682,10 +846,32 @@ pub(crate) fn confirm_recording(
         event,
         posture,
     }));
-    let outbox = queue_control(ctx, state.call.space(), state.thread, &command)?;
+    let outbox = queue_control(
+        ctx,
+        state.call.space(),
+        state.thread,
+        &command,
+        Wake::none(),
+    )?;
     ctx.tx
         .delete(crate::store::kind::PROPOSAL, pending.id.as_bytes())?;
     Ok(outbox)
+}
+
+/// Whom a call's start asks to wake, and how urgently (§11.1).
+#[derive(Clone, Debug)]
+struct Wake {
+    level: WakeLevel,
+    /// Empty for everyone else in the space.
+    targets: BTreeSet<PrincipalId>,
+}
+impl Wake {
+    fn none() -> Self {
+        Self {
+            level: WakeLevel::None,
+            targets: BTreeSet::new(),
+        }
+    }
 }
 
 /// Queue a call control for the whole roster.
@@ -694,6 +880,7 @@ fn queue_control(
     space: SpaceId,
     thread: ThreadId,
     command: &CallCommand,
+    wake: Wake,
 ) -> Result<OutboxId> {
     let mut compose = Compose::new(
         space,
@@ -703,12 +890,27 @@ fn queue_control(
             body: rtk_codec::to_vec(command)?,
         }),
     );
-    compose.audience = rtk_proto::Audience::Principals(
-        space::roster(ctx, space)?
-            .iter()
-            .map(|m| m.principal)
-            .collect(),
-    );
+    let everyone: BTreeSet<PrincipalId> = space::roster(ctx, space)?
+        .iter()
+        .map(|m| m.principal)
+        .collect();
+    compose.wake = wake.level;
+    compose.wake_targets = wake.targets;
+    if wake.level != WakeLevel::None && compose.wake_targets.is_empty() {
+        let me = ctx.principal()?;
+        compose.wake_targets = everyone.iter().copied().filter(|p| *p != me).collect();
+    }
+    if !compose.wake_targets.is_subset(&everyone) {
+        return Err(Outcome::NotAdmitted.into());
+    }
+    if compose.wake_targets.len() > rtk_wake::MAX_WAKE_TARGETS {
+        return Err(Outcome::Overloaded.into());
+    }
+    // Alone in the space there is nobody to wake.
+    if compose.wake_targets.is_empty() {
+        compose.wake = WakeLevel::None;
+    }
+    compose.audience = rtk_proto::Audience::Principals(everyone);
     crate::outbox::queue(ctx, compose)
 }
 
@@ -740,9 +942,43 @@ impl Endpoint {
         thread: ThreadId,
         command: CallCommand,
     ) -> Result<OutboxId> {
+        self.queue_call(space, thread, command, Wake::none()).await
+    }
+
+    /// Announce a call as [`call_command`](Self::call_command) does, asking to wake `targets` (the
+    /// whole space when empty) at `wake`. Starting it needs `call:start`; the wake is granted, or
+    /// reduced, by the caller's wake rights and each recipient's own policy like any other (§11).
+    pub async fn call_start(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        command: CallCommand,
+        wake: WakeLevel,
+        targets: BTreeSet<PrincipalId>,
+    ) -> Result<OutboxId> {
+        if !matches!(command, CallCommand::Start { .. })
+            || (wake == WakeLevel::None && !targets.is_empty())
+        {
+            return Err(Outcome::Malformed.into());
+        }
+        let level = wake;
+        self.queue_call(space, thread, command, Wake { level, targets })
+            .await
+    }
+
+    async fn queue_call(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        command: CallCommand,
+        wake: Wake,
+    ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
             ready(ctx, space)?;
             space::require_sendable(&space::load(ctx.tx, space)?)?;
+            if !command.without_content() {
+                require_released(ctx, space)?;
+            }
             ctx.tx.raw().execute_batch("SAVEPOINT call_preview")?;
             let preview = apply(
                 ctx,
@@ -761,7 +997,7 @@ impl Endpoint {
                 .raw()
                 .execute_batch("ROLLBACK TO call_preview; RELEASE call_preview")?;
             preview?;
-            queue_control(ctx, space, thread, &command)
+            queue_control(ctx, space, thread, &command, wake)
         })
         .await
     }
@@ -827,6 +1063,52 @@ impl Endpoint {
         .await
     }
 
+    /// What this device may do in the call `announcement` names, now. The gates are a message's
+    /// own: the space still accepts sends (§7.7), and nobody it has not accepted yet would hear it
+    /// (§4.3, §7.5). Its right to be in the call is judged by this device's clock, so that it goes
+    /// quiet when the right runs out and not when the sequencer next says something.
+    pub async fn call_standing(&self, announcement: MessageRef) -> Result<CallStanding> {
+        self.run(move |ctx| {
+            let space = announcement.space;
+            let state = load(ctx.tx, space)?;
+            reference(&state, announcement)?;
+            let record = space::load(ctx.tx, space)?;
+            if let Err(error) = readable(ctx, space).and_then(|()| space::require_sendable(&record))
+            {
+                return Ok(CallStanding::Stopped(error.outcome()));
+            }
+            if !state.call.participants().contains_key(&ctx.inner.device) {
+                return Ok(CallStanding::Out(Outcome::TargetUnavailable));
+            }
+            if !crate::authority::may(ctx, &record, ctx.principal()?, &Right::new("call:join")?)? {
+                return Ok(CallStanding::Out(Outcome::PolicyDenied));
+            }
+            Ok(match content_hold(ctx, space)? {
+                Some((outcome, proposal)) => CallStanding::Listening { outcome, proposal },
+                None if state.muted.contains(&ctx.inner.device) => CallStanding::Muted,
+                None => CallStanding::Speaking,
+            })
+        })
+        .await
+    }
+
+    /// What would hold a message of this member's back in `space` now, and with it a call it
+    /// starts or joins and its voice in one (§4.3, §7.5, §7.7).
+    pub async fn call_hold(&self, space: SpaceId) -> Result<Option<(Outcome, Option<ProposalId>)>> {
+        self.run(move |ctx| content_hold(ctx, space)).await
+    }
+
+    /// Whether the starter of the call has something to state with [`CallCommand::Serving`]: it was
+    /// asked, or somebody's right to be in the call has run out and nothing sequenced says so yet.
+    pub async fn call_needs_serving(&self, announcement: MessageRef) -> Result<bool> {
+        self.run(move |ctx| {
+            let state = load(ctx.tx, announcement.space)?;
+            reference(&state, announcement)?;
+            Ok(state.checked.is_some() || !lapsed(ctx, &state)?.is_empty())
+        })
+        .await
+    }
+
     /// Every space's current call. A fault in one space stays attached to that space.
     pub async fn call_sessions(&self) -> Result<Vec<(SpaceId, Result<CallSession>)>> {
         self.run(move |ctx| {
@@ -857,6 +1139,7 @@ impl Endpoint {
         self.run(move |ctx| {
             ready(ctx, announcement.space)?;
             space::require_sendable(&space::load(ctx.tx, announcement.space)?)?;
+            require_released(ctx, announcement.space)?;
             let mut state = load(ctx.tx, announcement.space)?;
             reference(&state, announcement)?;
             let actor = authority(ctx, announcement.space, ctx.principal()?, ctx.inner.device)?;
@@ -864,7 +1147,10 @@ impl Endpoint {
                 .tx
                 .get(RESERVED, announcement.space.as_bytes())?
                 .unwrap_or((state.call.id(), 0));
-            let previous = if id == state.call.id() { previous } else { 0 };
+            // What the call shows counts too: a device restored from before the call has lost its
+            // own reservations, and its next range still follows the last one it joined with.
+            let previous = if id == state.call.id() { previous } else { 0 }
+                .max(state.call.generation(ctx.inner.device));
             let stream = StreamInstance::next(previous).map_err(error)?;
             // Admission is checked on a copy; the sequenced Join is the real admission.
             state
@@ -899,6 +1185,32 @@ fn derive(ctx: &mut Ctx<'_>, call: &Call, space: SpaceId) -> Result<EpochKeys> {
     with_mls(ctx, |p, v| {
         EpochKeys::derive(call, &rtk_mls::Group::from_space(space), p, v, device).map_err(error)
     })
+}
+/// What holds content of this member's back now: a comparison the space requires is too old
+/// (§7.7), or the pre-send rule (§4.3, §7.5), with the proposal whose confirmation a human's
+/// endpoint waits for.
+fn content_hold(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+) -> Result<Option<(Outcome, Option<ProposalId>)>> {
+    use crate::outbox::SendGate;
+    let record = space::load(ctx.tx, space)?;
+    if let Some(outcome) = crate::verification::hold(ctx, &record)? {
+        return Ok(Some((outcome, None)));
+    }
+    let proposal = match crate::outbox::send_gate(ctx, space)? {
+        SendGate::Refused => return Ok(Some((Outcome::PolicyDenied, None))),
+        SendGate::Paused(proposal) => Some(proposal),
+        SendGate::Open => crate::egress::hold(ctx, space)?,
+    };
+    Ok(proposal.map(|proposal| (Outcome::CeremonyRequired, Some(proposal))))
+}
+fn require_released(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    match content_hold(ctx, space)? {
+        None => Ok(()),
+        Some((_, Some(proposal))) => Err(SdkError::CeremonyRequired(proposal)),
+        Some((outcome, None)) => Err(outcome.into()),
+    }
 }
 /// Call state is only meaningful in a space with calls.
 fn ready(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {

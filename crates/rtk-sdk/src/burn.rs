@@ -70,6 +70,7 @@ pub(crate) fn derived(
     crate::attachment::clear_cache(tx, message)?;
     crate::search::remove(tx, message)?;
     crate::archive::burn(tx, message)?;
+    crate::backup::burn(tx, message)?;
     crate::derivation::burn_manifest(tx, message)?;
     crate::reinitialize::burned(tx, message)?;
     let key = seq_key(message.space, message.seq);

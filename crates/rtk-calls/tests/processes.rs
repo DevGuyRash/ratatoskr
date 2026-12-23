@@ -930,3 +930,80 @@ async fn stalled_playback_keeps_only_the_newest_frames() {
     receiver.stop().await;
     forwarder.stop().await;
 }
+
+/// A datagram the host cannot send is a lost datagram (PRD §6.14): one unreachable address, or a
+/// network that is away, does not end the process.
+#[tokio::test(flavor = "current_thread")]
+async fn a_process_survives_datagrams_the_host_cannot_send() {
+    let mut fixture = CallFixture::new();
+    // A socket bound to loopback cannot send there at all: every send fails.
+    let unreachable: std::net::SocketAddr = "192.0.2.1:9".parse().unwrap();
+    let mut media = ChildProcess::start(env!("CARGO_BIN_EXE_rtk-calls-media"), 910).await;
+    assert!(matches!(
+        media.request(Command::InstallEpoch(fixture.keys(0))).await,
+        Response::Ack
+    ));
+    let Response::Ready {
+        offer: Some(offer), ..
+    } = media
+        .control(Control::StartMedia {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            forwarder: unreachable,
+            cap: 3,
+            mode: SpeakingMode::Hidden,
+        })
+        .await
+    else {
+        panic!("media ready");
+    };
+    let device = fixture.devices[0].certificate.device;
+    let now = std::time::Instant::now();
+    let (answer, _) = rtk_calls::media::Forwarder::new(&fixture.call, unreachable, now)
+        .unwrap()
+        .join(&fixture.call, device, &offer, now)
+        .unwrap();
+    // Accepting the answer starts the connection checks toward the address.
+    assert!(matches!(
+        media.control(Control::AcceptAnswer { sdp: answer }).await,
+        Response::Ack
+    ));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(media.child.try_wait().unwrap().is_none());
+    assert!(!media.stats().await.connected);
+    media.stop().await;
+}
+
+fn signal(signal: &str, child: &Child) {
+    let sent = Process::new("kill")
+        .args([signal, &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+}
+
+/// An endpoint is connected while it hears the forwarder: not when the forwarder has gone silent,
+/// and again once it is back.
+#[tokio::test(flavor = "current_thread")]
+async fn a_silent_forwarder_is_not_a_connection() {
+    let mut fixture = CallFixture::new();
+    let (mut forwarder, mut media) = connected_pair(&mut fixture, 920).await;
+    signal("-STOP", &forwarder.child);
+    let reaches = async |media: &mut ChildProcess, connected| {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while media.stats().await.connected != connected {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("connected: {connected}"));
+    };
+    for child in &mut media {
+        reaches(child, false).await;
+    }
+    signal("-CONT", &forwarder.child);
+    for child in &mut media {
+        reaches(child, true).await;
+        child.stop().await;
+    }
+    forwarder.stop().await;
+}

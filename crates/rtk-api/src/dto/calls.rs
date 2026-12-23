@@ -1,7 +1,7 @@
 //! Local audio and media status of a call (PRD §6.14, §25 B4). No media key crosses this API.
 use super::CallView;
 use crate::schema::Via;
-use rtk_types::{DeviceId, Generation, MessageRef, Outcome};
+use rtk_types::{DeviceId, Generation, MessageRef, Outcome, ProposalId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -13,6 +13,32 @@ pub struct CallAudioInput {
     pub announcement: MessageRef,
     #[schemars(length(min = 960, max = 960))]
     pub samples: Vec<i16>,
+}
+
+/// What became of a capture frame: it is heard only while the voice is `sending`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CallAudioQueued {
+    pub voice: CallVoice,
+}
+
+/// Whether what this endpoint captures reaches the call.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+pub enum CallVoice {
+    Sending,
+    /// This device muted itself or was muted: capture is discarded.
+    Muted,
+    /// Capture is discarded because a message from this member would be held too: the space's
+    /// audience grew and nobody confirmed it yet (§4.3).
+    Held {
+        #[schemars(with = "Via<Outcome>")]
+        outcome: Outcome,
+        /// The proposal whose confirmation releases it.
+        #[schemars(with = "Option<Via<ProposalId>>")]
+        proposal: Option<ProposalId>,
+    },
+    /// This endpoint has no media in the call.
+    Absent,
 }
 
 /// One decoded 20 ms frame of a remote participant, with its RTP time for mixing.
@@ -30,24 +56,21 @@ pub struct CallAudioBatch {
     pub frames: Vec<CallAudioFrame>,
 }
 
-/// Call membership plus the state of this endpoint's media.
+/// The call plus the state of this endpoint's media.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CallMediaView {
     pub call: CallView,
-    /// Whether this endpoint's media process holds a connection to the forwarder.
+    /// Whether this endpoint's media process has a connection to the forwarder and still hears it.
     pub connected: bool,
-    /// Why this endpoint's media is not working, when it is not.
+    /// Why this endpoint's media, or the forwarder it runs, is not working, when it is not.
     #[schemars(with = "Option<Via<Outcome>>")]
     pub held: Option<Outcome>,
+    pub voice: CallVoice,
     /// Joins above this many participants are refused; the speaking mode never changes.
     pub participant_cap: u32,
     /// The generation `call.set_speaking_mode` compares against.
     #[schemars(with = "Via<Generation>")]
     pub speaking_policy_generation: Generation,
-    /// Devices recording the call. A recording is announced to every participant when it
-    /// starts, and names a ledgered plaintext destination.
-    #[schemars(with = "Vec<Via<DeviceId>>")]
-    pub recorders: Vec<DeviceId>,
     /// Where this endpoint's own recording is written, once it has started.
     pub recording_directory: Option<String>,
     pub recording_frames: u64,

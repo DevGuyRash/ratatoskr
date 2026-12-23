@@ -1503,6 +1503,74 @@
     }
   },
   {
+    "name": "approval_propose",
+    "description": "Prepare this principal's decision on an approval another member asked the space for; confirm it in a ceremony.",
+    "inputSchema": {
+      "$defs": {
+        "HeaderDigest": {
+          "pattern": "^header:[a-z2-7]{51}[aq]$",
+          "type": "string"
+        },
+        "MessageRef": {
+          "properties": {
+            "header_digest": {
+              "$ref": "#/$defs/HeaderDigest"
+            },
+            "seq": {
+              "$ref": "#/$defs/Seq"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "seq",
+            "header_digest"
+          ],
+          "type": "object"
+        },
+        "MessageRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "message": {
+              "$ref": "#/$defs/MessageRef"
+            }
+          },
+          "required": [
+            "message"
+          ],
+          "type": "object"
+        },
+        "Seq": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.approval.propose/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "message": {
+          "$ref": "#/$defs/MessageRef"
+        }
+      },
+      "required": [
+        "message"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
     "name": "approval_revoke",
     "description": "Revoke an approval before its commit point, reporting when the operation can no longer be stopped.",
     "inputSchema": {
@@ -4997,7 +5065,7 @@
   },
   {
     "name": "dm",
-    "description": "Open a direct space with contact consent using a target or a linked bridged pair.",
+    "description": "Open a direct space with contact consent using a target or a linked bridged pair; the invitation reaches the peer's airlock sealed to its devices.",
     "inputSchema": {
       "$defs": {
         "DmRequest": {
@@ -5008,6 +5076,14 @@
                 "new": {
                   "default": false,
                   "type": "boolean"
+                },
+                "note": {
+                  "description": "A short note for the recipient, shown to its controller as untrusted text (§12.9).",
+                  "maxLength": 4096,
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 },
                 "target": {
                   "$ref": "#/$defs/PrincipalTarget"
@@ -5091,6 +5167,14 @@
               "default": false,
               "type": "boolean"
             },
+            "note": {
+              "description": "A short note for the recipient, shown to its controller as untrusted text (§12.9).",
+              "maxLength": 4096,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "target": {
               "$ref": "#/$defs/PrincipalTarget"
             }
@@ -5118,6 +5202,585 @@
     },
     "annotations": {
       "readOnlyHint": false
+    }
+  },
+  {
+    "name": "airlock_list",
+    "description": "List the invitations waiting for this principal's controller, whose notes are untrusted, and the introductions it sent.",
+    "inputSchema": {
+      "$defs": {
+        "Empty": {
+          "type": "object"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.airlock.list/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "airlock_decline",
+    "description": "Burn a held invitation; its sender learns nothing more.",
+    "inputSchema": {
+      "$defs": {
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "SpaceRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space"
+          ],
+          "type": "object"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.airlock.decline/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        }
+      },
+      "required": [
+        "space"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "archive_read",
+    "description": "Read this endpoint's archive of a space whose history policy is archive.",
+    "inputSchema": {
+      "$defs": {
+        "ArchiveReadRequest": {
+          "additionalProperties": false,
+          "description": "Read this endpoint's archive of a space whose history policy is `archive`, in sequence order.",
+          "properties": {
+            "after": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Seq"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Return what follows this position."
+            },
+            "limit": {
+              "format": "uint32",
+              "maximum": 256,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "limit"
+          ],
+          "type": "object"
+        },
+        "Seq": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.archive.read/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Read this endpoint's archive of a space whose history policy is `archive`, in sequence order.",
+      "properties": {
+        "after": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Seq"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Return what follows this position."
+        },
+        "limit": {
+          "format": "uint32",
+          "maximum": 256,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        }
+      },
+      "required": [
+        "space",
+        "limit"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "archive_rotate",
+    "description": "Rotate this endpoint's archive epoch: re-wrap the surviving message keys and destroy the old epoch key.",
+    "inputSchema": {
+      "$defs": {
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "SpaceRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space"
+          ],
+          "type": "object"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.archive.rotate/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "space": {
+          "$ref": "#/$defs/SpaceId"
+        }
+      },
+      "required": [
+        "space"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "backup_create",
+    "description": "Back up contacts, consent, verification state and opted-in history, sealed to the recovery key; never MLS state or a secret.",
+    "inputSchema": {
+      "$defs": {
+        "BackupCreateRequest": {
+          "additionalProperties": false,
+          "description": "Back up this endpoint: contacts, device sets, verification state, the consent manifest and\nexternal-key bindings, with the history opted into. Never MLS state, never a secret.",
+          "properties": {
+            "expires": {
+              "$ref": "#/$defs/Timestamp",
+              "description": "When the backup, and every copy restored from it, stops being readable."
+            },
+            "history": {
+              "$ref": "#/$defs/BackupHistory",
+              "default": {
+                "kind": "none"
+              }
+            },
+            "passphrase": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TransferId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "A completed private transfer holding a passphrase that also opens it."
+            },
+            "recovery_key": {
+              "description": "The recovery key it is sealed to: an X25519 public key, 64 hexadecimal digits.",
+              "type": "string"
+            },
+            "space": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SpaceId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "The space whose ledger records the backup, and whose history it may carry; the solo space\nwhen none is named."
+            }
+          },
+          "required": [
+            "recovery_key",
+            "expires"
+          ],
+          "type": "object"
+        },
+        "BackupHistory": {
+          "description": "Which plaintext history a backup carries: none unless the user opts in (§7.9). A message with\na burn class and a secret are never carried.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "const": "none",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "These messages of the backup's space.",
+              "properties": {
+                "kind": {
+                  "const": "messages",
+                  "type": "string"
+                },
+                "messages": {
+                  "items": {
+                    "$ref": "#/$defs/MessageRef"
+                  },
+                  "maxItems": 1024,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              },
+              "required": [
+                "kind",
+                "messages"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "The newest 1024 messages this endpoint holds of the backup's space.",
+              "properties": {
+                "kind": {
+                  "const": "recent",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "HeaderDigest": {
+          "pattern": "^header:[a-z2-7]{51}[aq]$",
+          "type": "string"
+        },
+        "MessageRef": {
+          "properties": {
+            "header_digest": {
+              "$ref": "#/$defs/HeaderDigest"
+            },
+            "seq": {
+              "$ref": "#/$defs/Seq"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "seq",
+            "header_digest"
+          ],
+          "type": "object"
+        },
+        "Seq": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "Timestamp": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "TransferId": {
+          "description": "Caller-owned staging transfer, distinct from a message request's idempotency key.",
+          "pattern": "^[0-9a-f]{32}$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.backup.create/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Back up this endpoint: contacts, device sets, verification state, the consent manifest and\nexternal-key bindings, with the history opted into. Never MLS state, never a secret.",
+      "properties": {
+        "expires": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "When the backup, and every copy restored from it, stops being readable."
+        },
+        "history": {
+          "$ref": "#/$defs/BackupHistory",
+          "default": {
+            "kind": "none"
+          }
+        },
+        "passphrase": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TransferId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "A completed private transfer holding a passphrase that also opens it."
+        },
+        "recovery_key": {
+          "description": "The recovery key it is sealed to: an X25519 public key, 64 hexadecimal digits.",
+          "type": "string"
+        },
+        "space": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SpaceId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The space whose ledger records the backup, and whose history it may carry; the solo space\nwhen none is named."
+        }
+      },
+      "required": [
+        "recovery_key",
+        "expires"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "backup_restore",
+    "description": "Restore a backup of this principal; its spaces are rejoined, never restored.",
+    "inputSchema": {
+      "$defs": {
+        "BackupKey": {
+          "description": "What opens a backup.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "description": "A completed transfer holding the 32-byte recovery key seed.",
+              "properties": {
+                "kind": {
+                  "const": "recovery",
+                  "type": "string"
+                },
+                "upload": {
+                  "$ref": "#/$defs/TransferId"
+                }
+              },
+              "required": [
+                "kind",
+                "upload"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "A completed transfer holding the passphrase.",
+              "properties": {
+                "kind": {
+                  "const": "passphrase",
+                  "type": "string"
+                },
+                "upload": {
+                  "$ref": "#/$defs/TransferId"
+                }
+              },
+              "required": [
+                "kind",
+                "upload"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "BackupRestoreRequest": {
+          "additionalProperties": false,
+          "description": "Restore a backup of this endpoint's principal. The key that opens it reaches the daemon as a\nprivate transfer, never in this request.",
+          "properties": {
+            "backup": {
+              "$ref": "#/$defs/TransferId",
+              "description": "A completed transfer holding the backup."
+            },
+            "key": {
+              "$ref": "#/$defs/BackupKey"
+            }
+          },
+          "required": [
+            "backup",
+            "key"
+          ],
+          "type": "object"
+        },
+        "TransferId": {
+          "description": "Caller-owned staging transfer, distinct from a message request's idempotency key.",
+          "pattern": "^[0-9a-f]{32}$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.backup.restore/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Restore a backup of this endpoint's principal. The key that opens it reaches the daemon as a\nprivate transfer, never in this request.",
+      "properties": {
+        "backup": {
+          "$ref": "#/$defs/TransferId",
+          "description": "A completed transfer holding the backup."
+        },
+        "key": {
+          "$ref": "#/$defs/BackupKey"
+        }
+      },
+      "required": [
+        "backup",
+        "key"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "backup_read",
+    "description": "Read the history restored from a backup until the backup expires.",
+    "inputSchema": {
+      "$defs": {
+        "BackupReadRequest": {
+          "additionalProperties": false,
+          "description": "Read the history restored from backups, in space and sequence order.",
+          "properties": {
+            "after": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/MessageRef"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "limit": {
+              "format": "uint32",
+              "maximum": 256,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "limit"
+          ],
+          "type": "object"
+        },
+        "HeaderDigest": {
+          "pattern": "^header:[a-z2-7]{51}[aq]$",
+          "type": "string"
+        },
+        "MessageRef": {
+          "properties": {
+            "header_digest": {
+              "$ref": "#/$defs/HeaderDigest"
+            },
+            "seq": {
+              "$ref": "#/$defs/Seq"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "seq",
+            "header_digest"
+          ],
+          "type": "object"
+        },
+        "Seq": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.backup.read/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Read the history restored from backups, in space and sequence order.",
+      "properties": {
+        "after": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MessageRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "limit": {
+          "format": "uint32",
+          "maximum": 256,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "limit"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true
     }
   },
   {
@@ -6020,7 +6683,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.message.read/2:request",
+      "$id": "urn:ratatoskr:cli.json.message.read/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -6316,7 +6979,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.message.search/2:request",
+      "$id": "urn:ratatoskr:cli.json.message.search/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Local authorized message search. This is never people or contact discovery.",
@@ -6533,7 +7196,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.inbox/2:request",
+      "$id": "urn:ratatoskr:cli.json.inbox/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read or long-poll a bounded page. A stream uses exactly these parameters.",
@@ -6636,7 +7299,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.inbox.watch/2:request",
+      "$id": "urn:ratatoskr:cli.json.inbox.watch/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read or long-poll a bounded page. A stream uses exactly these parameters.",
@@ -11317,6 +11980,17 @@
             "domain": {
               "type": "string"
             },
+            "key": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WebhookPublicKey"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The provider's published verification key, for a scheme that signs asymmetrically."
+            },
             "placement": {
               "$ref": "#/$defs/IngestPlacement"
             },
@@ -11786,6 +12460,21 @@
             "space_alias"
           ],
           "type": "object"
+        },
+        "PingField": {
+          "description": "Metadata a registrant can add to its pings (§17.3 \"Ping webhook\").",
+          "oneOf": [
+            {
+              "const": "kind",
+              "description": "The kind of the last message it stands for. Never sent about burn-classed messages.",
+              "type": "string"
+            },
+            {
+              "const": "wake-granted",
+              "description": "The highest wake level the broker granted for what it stands for.",
+              "type": "string"
+            }
+          ]
         },
         "Platform": {
           "enum": [
@@ -13264,6 +13953,29 @@
           ],
           "type": "string"
         },
+        "WebhookPublicKey": {
+          "description": "Public verification material for §17.3's asymmetric webhook signing mode.\nCompat-HMAC rotations use `signing_handle`, never shared key bytes.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "algorithm": {
+                  "const": "ed25519",
+                  "type": "string"
+                },
+                "hex": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "algorithm",
+                "hex"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "WebhookRegisterRequest": {
           "additionalProperties": false,
           "description": "Register a specific webhook kind with its declared policy and effect scope.",
@@ -13304,6 +14016,13 @@
                 }
               ]
             },
+            "include": {
+              "description": "What a ping adds to the bare fact of activity, which its sink then holds as metadata.",
+              "items": {
+                "$ref": "#/$defs/PingField"
+              },
+              "type": "array"
+            },
             "ingest": {
               "anyOf": [
                 {
@@ -13328,6 +14047,17 @@
             },
             "signing": {
               "$ref": "#/$defs/WebhookSigning"
+            },
+            "signing_handle": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SecretHandleId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "For an egress webhook signed `compat-hmac`: the shared secret, held by this endpoint's\ncustodian for exactly this sink. A ping's secret is made by the broker that signs it."
             },
             "sink_url": {
               "type": [
@@ -17959,7 +18689,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.open/3:request",
+      "$id": "urn:ratatoskr:cli.json.link.open/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Open by public ID with an existing local grant reference, never a credential in a URL.",
@@ -18078,7 +18808,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.redeem/3:request",
+      "$id": "urn:ratatoskr:cli.json.link.redeem/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Open by public ID with an existing local grant reference, never a credential in a URL.",
@@ -18634,7 +19364,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.locator.resolve/3:request",
+      "$id": "urn:ratatoskr:cli.json.locator.resolve/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Resolve uniformly; unknown or invisible targets both return not-visible.",
@@ -21463,6 +22193,17 @@
             "domain": {
               "type": "string"
             },
+            "key": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WebhookPublicKey"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The provider's published verification key, for a scheme that signs asymmetrically."
+            },
             "placement": {
               "$ref": "#/$defs/IngestPlacement"
             },
@@ -21486,6 +22227,21 @@
             "domain"
           ],
           "type": "object"
+        },
+        "PingField": {
+          "description": "Metadata a registrant can add to its pings (§17.3 \"Ping webhook\").",
+          "oneOf": [
+            {
+              "const": "kind",
+              "description": "The kind of the last message it stands for. Never sent about burn-classed messages.",
+              "type": "string"
+            },
+            {
+              "const": "wake-granted",
+              "description": "The highest wake level the broker granted for what it stands for.",
+              "type": "string"
+            }
+          ]
         },
         "ProposalId": {
           "pattern": "^proposal:[a-z2-7]{25}[aeimquy4]$",
@@ -21513,6 +22269,29 @@
             "ingest"
           ],
           "type": "string"
+        },
+        "WebhookPublicKey": {
+          "description": "Public verification material for §17.3's asymmetric webhook signing mode.\nCompat-HMAC rotations use `signing_handle`, never shared key bytes.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "algorithm": {
+                  "const": "ed25519",
+                  "type": "string"
+                },
+                "hex": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "algorithm",
+                "hex"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "WebhookRegisterRequest": {
           "additionalProperties": false,
@@ -21554,6 +22333,13 @@
                 }
               ]
             },
+            "include": {
+              "description": "What a ping adds to the bare fact of activity, which its sink then holds as metadata.",
+              "items": {
+                "$ref": "#/$defs/PingField"
+              },
+              "type": "array"
+            },
             "ingest": {
               "anyOf": [
                 {
@@ -21578,6 +22364,17 @@
             },
             "signing": {
               "$ref": "#/$defs/WebhookSigning"
+            },
+            "signing_handle": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SecretHandleId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "For an egress webhook signed `compat-hmac`: the shared secret, held by this endpoint's\ncustodian for exactly this sink. A ping's secret is made by the broker that signs it."
             },
             "sink_url": {
               "type": [
@@ -21657,7 +22454,7 @@
           ]
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.register/3:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.register/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Register a specific webhook kind with its declared policy and effect scope.",
@@ -21698,6 +22495,13 @@
             }
           ]
         },
+        "include": {
+          "description": "What a ping adds to the bare fact of activity, which its sink then holds as metadata.",
+          "items": {
+            "$ref": "#/$defs/PingField"
+          },
+          "type": "array"
+        },
         "ingest": {
           "anyOf": [
             {
@@ -21722,6 +22526,17 @@
         },
         "signing": {
           "$ref": "#/$defs/WebhookSigning"
+        },
+        "signing_handle": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SecretHandleId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "For an egress webhook signed `compat-hmac`: the shared secret, held by this endpoint's\ncustodian for exactly this sink. A ping's secret is made by the broker that signs it."
         },
         "sink_url": {
           "type": [
@@ -21771,7 +22586,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.get/3:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.get/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -21830,7 +22645,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.list/3:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.list/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -21928,7 +22743,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.verify/3:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.verify/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -22015,7 +22830,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.rotate/4:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.rotate/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Rotate by existing secret handle or public key reference, never by secret value.",
@@ -23173,8 +23988,87 @@
     }
   },
   {
+    "name": "call_list",
+    "description": "List the calls running in the caller's spaces, each with the announcement the other call operations take; media assurance is unproven until reviewed.",
+    "inputSchema": {
+      "$defs": {
+        "PageRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "cursor": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "limit": {
+              "format": "uint32",
+              "maximum": 256,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "space": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SpaceId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "limit"
+          ],
+          "type": "object"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.call.list/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "cursor": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "format": "uint32",
+          "maximum": 256,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "space": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SpaceId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "limit"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
     "name": "call_start",
-    "description": "Start an MLS-keyed call with the selected speaking policy; media assurance is unproven until reviewed.",
+    "description": "Start an MLS-keyed call with the selected speaking policy, optionally waking whom it is for; media assurance is unproven until reviewed.",
     "inputSchema": {
       "$defs": {
         "CallStartRequest": {
@@ -23189,6 +24083,19 @@
             },
             "thread": {
               "$ref": "#/$defs/ThreadId"
+            },
+            "wake": {
+              "$ref": "#/$defs/WakeLevel",
+              "default": "none",
+              "description": "The wake the announcement asks for (§11.1); the caller's wake rights and each recipient's\nown policy decide what is granted."
+            },
+            "wake_targets": {
+              "default": [],
+              "description": "Whom to wake; empty asks for everyone else in the space.",
+              "items": {
+                "$ref": "#/$defs/PrincipalId"
+              },
+              "type": "array"
             }
           },
           "required": [
@@ -23198,6 +24105,10 @@
           ],
           "type": "object"
         },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
         "SpaceId": {
           "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
@@ -23205,9 +24116,18 @@
         "ThreadId": {
           "pattern": "^thread:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
+        },
+        "WakeLevel": {
+          "enum": [
+            "none",
+            "normal",
+            "urgent",
+            "interrupt"
+          ],
+          "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.start/5:request",
+      "$id": "urn:ratatoskr:cli.json.call.start/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Start a call in a space; production availability is governed by call.sframe.",
@@ -23220,6 +24140,19 @@
         },
         "thread": {
           "$ref": "#/$defs/ThreadId"
+        },
+        "wake": {
+          "$ref": "#/$defs/WakeLevel",
+          "default": "none",
+          "description": "The wake the announcement asks for (§11.1); the caller's wake rights and each recipient's\nown policy decide what is granted."
+        },
+        "wake_targets": {
+          "default": [],
+          "description": "Whom to wake; empty asks for everyone else in the space.",
+          "items": {
+            "$ref": "#/$defs/PrincipalId"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -23285,7 +24218,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.join/5:request",
+      "$id": "urn:ratatoskr:cli.json.call.join/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
@@ -23305,7 +24238,7 @@
   },
   {
     "name": "call_leave",
-    "description": "Leave the announced call and stop receiving media; media assurance is unproven until reviewed.",
+    "description": "Leave the announced call: this device's media stops at once, and the others are told as soon as they can be; media assurance is unproven until reviewed.",
     "inputSchema": {
       "$defs": {
         "CallRequest": {
@@ -23355,7 +24288,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.leave/5:request",
+      "$id": "urn:ratatoskr:cli.json.call.leave/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
@@ -23375,7 +24308,7 @@
   },
   {
     "name": "call_end",
-    "description": "End the announced call for its participants under call policy; media assurance is unproven until reviewed.",
+    "description": "End the announced call for everyone: its starter and a space administrator may, and any participant or call starter once the call's own starter no longer answers; media assurance is unproven until reviewed.",
     "inputSchema": {
       "$defs": {
         "CallRequest": {
@@ -23425,7 +24358,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.end/5:request",
+      "$id": "urn:ratatoskr:cli.json.call.end/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
@@ -23445,7 +24378,7 @@
   },
   {
     "name": "call_mute",
-    "description": "Change the named participant mute state under moderation policy; media assurance is unproven until reviewed.",
+    "description": "Mute or unmute a participant under moderation policy; muting this device silences it at once; media assurance is unproven until reviewed.",
     "inputSchema": {
       "$defs": {
         "CallControlRequest": {
@@ -23507,7 +24440,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.call.mute/5:request",
+      "$id": "urn:ratatoskr:cli.json.call.mute/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Authorized participant moderation; no caller-provided authority proof booleans.",
@@ -23649,7 +24582,7 @@
   },
   {
     "name": "call_media_status",
-    "description": "Read call membership, this endpoint's media connection, the recorders and the participant cap; media assurance is unproven until reviewed.",
+    "description": "Read a call, this endpoint's media connection, whether its voice is sent, and the participant cap; media assurance is unproven until reviewed.",
     "inputSchema": {
       "$defs": {
         "CallRequest": {
@@ -23719,7 +24652,7 @@
   },
   {
     "name": "call_audio_write",
-    "description": "Queue one 20 ms PCM16 capture frame for this endpoint's media process; a full queue is overloaded.",
+    "description": "Queue one 20 ms PCM16 capture frame for this endpoint's media process and learn whether it is sent, muted or held; a full queue is overloaded.",
     "inputSchema": {
       "$defs": {
         "CallAudioInput": {
@@ -24497,7 +25430,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.notice.list/2:request",
+      "$id": "urn:ratatoskr:cli.json.notice.list/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {

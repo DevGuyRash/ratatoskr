@@ -34,3 +34,16 @@ pub(super) async fn dispatch(
         )
     }
 }
+
+impl DispatchContext {
+    /// Start the call driver with the daemon: a call this device started or took part in before
+    /// the daemon last went away is settled now, not when somebody next uses calls.
+    pub async fn resume_calls(&self) {
+        #[cfg(feature = "calls")]
+        if let Some(endpoint) = &self.endpoint
+            && let Err(error) = async { endpoint.calls(self.config.active_calls()?).await }.await
+        {
+            tracing::warn!(outcome = %error.outcome(), "call driver not started");
+        }
+    }
+}
