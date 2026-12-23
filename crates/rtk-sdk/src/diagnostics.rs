@@ -353,7 +353,10 @@ impl Endpoint {
                 policy_generation: held.header.statement.policy_generation,
                 requested: held.header.statement.wake_requested,
                 granted: held.annotation.statement.wake_granted,
-                entry: crate::receive::HistoryEntry::of(held),
+                entry: crate::receive::HistoryEntry::of(
+                    held,
+                    crate::space::find(ctx.tx, reference.space)?.as_ref(),
+                )?,
             };
             Ok(trace)
         })
@@ -674,7 +677,7 @@ impl Endpoint {
             use rtk_types::HasOutcome;
             let principal=ctx.principal()?;
             let facts=crate::facts::load(ctx.tx,principal)?.ok_or(SdkError::from(Outcome::NotAdmitted))?;
-            match facts.kt_evidence(ctx.inner.device,&ctx.inner.trust.kt,&ctx.inner.trust,ctx.now,rtk_types::defaults::KT_MAX_STALENESS) {
+            match facts.kt_evidence(ctx.tx,ctx.inner.device,&ctx.inner.trust.kt,&ctx.inner.trust,ctx.now,rtk_types::defaults::KT_MAX_STALENESS) {
                 Ok(_)=>{},
                 Err(error) if matches!(error.outcome(),Outcome::PolicyInputStale|Outcome::NotAdmitted)=>return Ok(false),
                 Err(error)=>return Err(error),

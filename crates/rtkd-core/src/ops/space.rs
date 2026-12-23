@@ -36,10 +36,20 @@ pub(super) async fn dispatch(
             ),
         ),
         (OperationId::SpaceCreate, Request::SpaceCreate(input)) => {
-            create(operation, input, &endpoint, &context).await
+            guided(
+                operation,
+                create(operation, input, &endpoint, &context).await,
+                &endpoint,
+            )
+            .await
         }
         (OperationId::TemplateApply, Request::TemplateApply(input)) => {
-            create(operation, input.create, &endpoint, &context).await
+            guided(
+                operation,
+                create(operation, input.create, &endpoint, &context).await,
+                &endpoint,
+            )
+            .await
         }
         (OperationId::TemplateList, Request::TemplateList(input)) => {
             let templates = [
@@ -114,6 +124,7 @@ pub(super) async fn dispatch(
                 kt_max_staleness: input.kt_max_staleness,
                 verified_within: input.verified_within.map(verified_within),
                 witness_k,
+                register_writers: input.register_writers.map(register_writers),
                 ..Default::default()
             };
             commit_policy(
@@ -124,6 +135,9 @@ pub(super) async fn dispatch(
                 &endpoint,
             )
             .await
+        }
+        (OperationId::SpaceAutoAdmit, Request::SpaceAutoAdmit(input)) => {
+            auto_admit(operation, input, &endpoint).await
         }
         (OperationId::SpacePolicySetEnvelope, Request::SpacePolicySetEnvelope(input)) => {
             endpoint
@@ -239,6 +253,9 @@ pub(super) async fn dispatch(
                         .map_err(|_| Error::malformed("invitation proposal"))?,
                 },
             )
+        }
+        (OperationId::SpaceSearch, Request::SpaceSearch(input)) => {
+            search(operation, input, &endpoint).await
         }
         (OperationId::SpaceRemove, Request::SpaceRemove(input)) => {
             remove(operation, input.space, input.principal, &endpoint).await
@@ -390,20 +407,85 @@ fn template_view(template: &rtk_policy::TemplateDocument) -> Result<rtk_api::dto
             .id()
             .parse()
             .map_err(|_| Error::malformed("template id"))?,
-        description: template.template.id().to_owned(),
+        description: template.template.description().to_owned(),
         confidentiality: template.policy.confidentiality,
         discoverability: template.policy.discoverability,
-        required_capabilities: if template.template == SpaceTemplate::Direct {
-            vec![
-                "space.direct"
-                    .parse()
-                    .map_err(|_| Error::malformed("direct capability"))?,
-            ]
-        } else {
-            Vec::new()
-        },
+        required_capabilities: match template.template {
+            SpaceTemplate::Direct => Some("space.direct"),
+            _ if template.policy.confidentiality == rtk_types::Confidentiality::Transparent => {
+                Some(rtk_types::capabilities::SPACE_TRANSPARENT)
+            }
+            _ => None,
+        }
+        .map(|id| {
+            id.parse()
+                .map_err(|_| Error::malformed("template capability"))
+        })
+        .into_iter()
+        .collect::<Result<_>>()?,
         document: rtk_api::dto::Rce::new(template).map_err(|_| Error::malformed("template"))?,
     })
+}
+
+/// Search a transparent space's posts at its broker (PRD §6.10, §13.1).
+async fn search(
+    operation: OperationId,
+    input: rtk_api::dto::SpaceSearchRequest,
+    endpoint: &EndpointRuntime,
+) -> Result<Value> {
+    use rtk_api::dto::{PostOrderView, PostView};
+    if !(1..=50).contains(&input.limit) {
+        return Err(Error::malformed("search limit"));
+    }
+    let before = input
+        .cursor
+        .map(|cursor| cursor.parse().map(rtk_types::Seq))
+        .transpose()
+        .map_err(|_| Error::malformed("search cursor"))?;
+    let found = endpoint
+        .sequencer()
+        .await?
+        .search_posts(
+            input.space,
+            input.query,
+            match input.order {
+                PostOrderView::Newest => rtk_sdk::PostOrder::Newest,
+                PostOrderView::Reactions => rtk_sdk::PostOrder::Reactions,
+            },
+            before,
+            input.limit,
+        )
+        .await
+        .map_err(domain)?;
+    let items = found
+        .posts
+        .into_iter()
+        .map(|post| {
+            Ok(PostView {
+                message: post.message,
+                thread: post.thread,
+                device: post.device,
+                author: post.author,
+                text: post.text,
+                at: post.at,
+                reactions: post
+                    .reactions
+                    .into_iter()
+                    .map(|(token, count)| match serde_json::to_value(token) {
+                        Ok(Value::String(name)) => Ok((name, count)),
+                        _ => Err(Error::malformed("reaction token")),
+                    })
+                    .collect::<Result<_>>()?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    crate::api::completed(
+        operation,
+        rtk_api::dto::Page {
+            items,
+            next_cursor: found.continue_before.map(|seq| seq.0.to_string()),
+        },
+    )
 }
 
 async fn create(
@@ -454,6 +536,35 @@ async fn create(
     )
 }
 
+/// A space refused for where this principal's controller keys are (§12.9, §25 F1) says where they
+/// are and what a person can do about it.
+pub(super) async fn guided(
+    operation: OperationId,
+    result: Result<Value>,
+    endpoint: &EndpointRuntime,
+) -> Result<Value> {
+    let Err(error) = result else { return result };
+    if error.outcome() != Outcome::SeparationRequired {
+        return Err(error);
+    }
+    let mut reason = "PRD §12.9: this principal's controller keys must be where its agents cannot reach them. Run `rtk enroll --add-device` here and `rtkd device join` on another machine of yours.".to_owned();
+    if let Ok(custody) = endpoint
+        .endpoint()
+        .controller_custody(endpoint.principal(), endpoint.device())
+        .await
+    {
+        for key in custody
+            .iter()
+            .filter(|key| key.basis.separation() == rtk_types::ControllerSeparation::Cc3)
+        {
+            reason.push_str(" A controller key is ");
+            reason.push_str(&key.basis.label());
+            reason.push('.');
+        }
+    }
+    crate::api::reported(operation, Outcome::SeparationRequired, None, Some(&reason))
+}
+
 fn profile_for(profile: rtk_api::dto::CryptoProfile) -> rtk_mls::Profile {
     match profile {
         rtk_api::dto::CryptoProfile::Standard => rtk_mls::Profile::Standard,
@@ -484,6 +595,33 @@ pub(super) async fn commit_policy(
     change: rtk_sdk::space_management::PolicyChange,
     endpoint: &EndpointRuntime,
 ) -> Result<Value> {
+    let committed = apply_policy(operation, space, base, change, endpoint).await?;
+    if matches!(
+        operation,
+        OperationId::SpaceUpdate | OperationId::SpaceAutoAdmit
+    ) {
+        crate::api::completed(
+            operation,
+            space_view(
+                &endpoint
+                    .endpoint()
+                    .space_info(space)
+                    .await
+                    .map_err(domain)?,
+            ),
+        )
+    } else {
+        crate::api::completed(operation, committed)
+    }
+}
+/// Sequence one policy change of a space and bring the broker in line with it.
+pub(super) async fn apply_policy(
+    operation: OperationId,
+    space: rtk_types::SpaceId,
+    base: rtk_types::Generation,
+    change: rtk_sdk::space_management::PolicyChange,
+    endpoint: &EndpointRuntime,
+) -> Result<rtk_api::dto::Committed> {
     endpoint
         .endpoint()
         .check_space_administration(space)
@@ -506,21 +644,86 @@ pub(super) async fn commit_policy(
         .publish_managed_policy(&client, space)
         .await
         .map_err(domain)?;
-    if operation == OperationId::SpaceUpdate {
-        crate::api::completed(
-            operation,
-            space_view(
-                &endpoint
-                    .endpoint()
-                    .space_info(space)
-                    .await
-                    .map_err(domain)?,
-            ),
-        )
-    } else {
-        crate::api::completed(operation, rtk_api::dto::Committed { generation, seq })
-    }
+    Ok(rtk_api::dto::Committed { generation, seq })
 }
+/// Set or end a space's auto-admission (PRD §13.2). The label the rule produces is computed here
+/// and stated back: a caller that does not repeat it has not seen it, whatever surface it used.
+async fn auto_admit(
+    operation: OperationId,
+    input: rtk_api::dto::AutoAdmitRequest,
+    endpoint: &EndpointRuntime,
+) -> Result<Value> {
+    let mut change = rtk_sdk::space_management::PolicyChange::default();
+    if let Some(rule) = input.rule {
+        let rule = rtk_sdk::AutoAdmitRule {
+            agent: rule.agent,
+            agent_operator: rule.agent_operator,
+            orgs: rule
+                .orgs
+                .into_iter()
+                .map(|accepted| (accepted.org, accepted.operator))
+                .collect(),
+        };
+        endpoint
+            .endpoint()
+            .check_space_administration(input.space)
+            .await
+            .map_err(domain)?;
+        let (label, meaning) = endpoint
+            .endpoint()
+            .auto_admit_label(input.space, rule.clone())
+            .await
+            .map_err(domain)?;
+        if input.label != Some(label) {
+            return crate::api::reported(
+                operation,
+                Outcome::PolicyDenied,
+                None,
+                Some(&format!(
+                    "PRD §13.2: with this admission rule the space is {label}. {meaning} A member that is removed can come straight back while the rule covers it. To choose it, repeat the change with \"label\": \"{label}\"."
+                )),
+            );
+        }
+        change.auto_admit = Some((rule, label));
+    } else {
+        let mut policy = endpoint
+            .endpoint()
+            .managed_policy(input.space)
+            .await
+            .map_err(domain)?
+            .policy;
+        if policy.join_mode != rtk_proto::JoinMode::AutoAdmit {
+            return Err(Error::refused(Outcome::NotFound, "no auto-admit rule"));
+        }
+        policy.join_mode = rtk_proto::JoinMode::RequestToJoin;
+        change.policy = Some(policy);
+    }
+    commit_policy(
+        operation,
+        input.space,
+        input.if_generation,
+        change,
+        endpoint,
+    )
+    .await
+}
+fn register_writers(
+    table: std::collections::BTreeMap<String, rtk_api::dto::RegisterWriters>,
+) -> std::collections::BTreeMap<String, rtk_sdk::RegisterWriters> {
+    table
+        .into_iter()
+        .map(|(register, writers)| {
+            (
+                register,
+                rtk_sdk::RegisterWriters {
+                    roles: writers.roles.into_iter().collect(),
+                    principals: writers.principals.into_iter().collect(),
+                },
+            )
+        })
+        .collect()
+}
+
 async fn remove(
     operation: OperationId,
     space: rtk_types::SpaceId,
@@ -701,6 +904,8 @@ impl DispatchContext {
             }
             let agents = self.agents.endpoints().await;
             for runtime in self.endpoint.iter().chain(&agents) {
+                // An admission agent answers requests whether or not anybody calls it (§13.2).
+                self.resume_joins_of(runtime.clone()).await;
                 if let Ok(client) = runtime.sequencer().await {
                     tokio::select! {
                         () = stop.cancelled() => return,

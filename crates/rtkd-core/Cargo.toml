@@ -10,6 +10,8 @@ publish.workspace = true
 
 [features]
 default = []
+# What only a test may assume of its fixtures; no program is built with it.
+test-support = []
 calls = ["dep:rtk-calls", "rtk-sdk/calls"]
 openpgp = ["rtk-authority/openpgp"]
 smime = ["rtk-authority/smime", "rtk-sdk/smime"]
@@ -64,7 +66,7 @@ rtk-policy.workspace = true
 rtk-delivery.workspace = true
 rtk-mls.workspace = true
 rtk-store.workspace = true
-rtk-sdk.workspace = true
+rtk-sdk = { workspace = true, features = ["surface"] }
 rtk-authority.workspace = true
 rtk-broker = { workspace = true, features = ["gateway-links"] }
 rtk-links.workspace = true

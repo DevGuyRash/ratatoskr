@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use futures::{SinkExt, StreamExt};
+use rtk_broker::wire::{SpaceCreate, SpaceCreated};
 use rtk_crypto::{
     BrokerFrankingKey, ComputePool, FrankingContext, SeededRng, SigningKey, VerifyingKey,
 };
@@ -105,6 +106,7 @@ struct Inner<P, J> {
     accepted: AtomicU64,
     receipts: AtomicU64,
     overload_sends: AtomicU64,
+    fence_next: AtomicU64,
     send_attempts: AtomicU64,
     hold_overloads: AtomicBool,
     keys: StdMutex<BTreeMap<DeviceId, VerifyingKey>>,
@@ -183,6 +185,7 @@ where
                 accepted: AtomicU64::new(0),
                 receipts: AtomicU64::new(0),
                 overload_sends: AtomicU64::new(0),
+                fence_next: AtomicU64::new(0),
                 send_attempts: AtomicU64::new(0),
                 hold_overloads: AtomicBool::new(false),
                 keys: StdMutex::new(BTreeMap::new()),
@@ -211,38 +214,6 @@ where
             .as_ref()
             .ok()
             .map(|page| page.query.clone())
-    }
-
-    /// Dedicated audit-store fixture; tests use a separate broker instance so this is never
-    /// mixed into the execution-evidence journal.
-    pub async fn audit_record(
-        &self,
-        space: SpaceId,
-        event: rtk_retention::audit::AuditEvent,
-    ) -> Signed<rtk_retention::audit::AuditRecord> {
-        let scope = Scope::Space(space);
-        self.inner
-            .journal
-            .advance_generation(scope, Generation(1), self.inner.id)
-            .await
-            .unwrap();
-        let head = self.inner.journal.head(scope).await.unwrap();
-        let log = rtk_retention::audit::AuditLog::from_head(head);
-        let signed = log.prepare(event, Generation(1), &self.inner.key).unwrap();
-        let entry = &signed.statement.entry;
-        self.inner
-            .journal
-            .append_cas(
-                scope,
-                entry.position(),
-                self.lease(),
-                entry.prev_hash(),
-                entry.dedup_key(),
-                entry.body().to_vec(),
-            )
-            .await
-            .unwrap();
-        signed
     }
 
     pub fn key(&self) -> VerifyingKey {
@@ -311,6 +282,12 @@ where
     }
 
     /// Refuse before acceptance, optionally withholding the replies until the client closes.
+    /// Refuse the next `count` messages and space creations as a broker without the sequencer
+    /// lease does.
+    pub fn fence_next(&self, count: u64) {
+        self.inner.fence_next.store(count, Ordering::SeqCst);
+    }
+
     pub fn overload_sends(&self, count: u64, hold: bool) {
         self.inner.overload_sends.store(count, Ordering::SeqCst);
         self.inner.hold_overloads.store(hold, Ordering::SeqCst);
@@ -752,6 +729,24 @@ where
                 );
             }
             return Some(out);
+        }
+        if (frame.is::<SendMessage>() || frame.is::<SpaceCreate>())
+            && self
+                .inner
+                .fence_next
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+        {
+            let outcome = Outcome::Fenced;
+            return Some(vec![Frame::wrap(frame.corr, &Refused { outcome }).unwrap()]);
+        }
+        if frame.is::<SpaceCreate>() {
+            let create: SpaceCreate = frame.open().ok()?;
+            let created = SpaceCreated {
+                space: create.space,
+                generation: Generation(1),
+            };
+            return Some(vec![Frame::wrap(frame.corr, &created).unwrap()]);
         }
         if frame.is::<SendMessage>() {
             let send: SendMessage = frame.open().ok()?;
@@ -1212,12 +1207,19 @@ where
         if header.sender_device != device {
             return refuse(Outcome::PolicyDenied);
         }
-        let Ok(envelope) = rtk_mls::Envelope::decode(&send.mls) else {
-            return refuse(Outcome::Malformed);
+        // A clear message is taken as it comes: what a member makes of it is the members' to
+        // decide, and the real broker's checks have their own tests.
+        let epoch = if let Ok(clear) = rtk_proto::ClearMessage::decode(&send.mls) {
+            clear.epoch()
+        } else {
+            let Ok(envelope) = rtk_mls::Envelope::decode(&send.mls) else {
+                return refuse(Outcome::Malformed);
+            };
+            if envelope.space != header.space || envelope.aad != send.header.aad().unwrap() {
+                return refuse(Outcome::HeaderMismatch);
+            }
+            envelope.epoch
         };
-        if envelope.space != header.space || envelope.aad != send.header.aad().unwrap() {
-            return refuse(Outcome::HeaderMismatch);
-        }
         let Ok(digest) = send.header.digest() else {
             return refuse(Outcome::Malformed);
         };
@@ -1267,7 +1269,7 @@ where
             }
             SequencerDecision::Accepted(acceptance) => acceptance,
         };
-        if envelope.epoch != log.epoch {
+        if epoch != log.epoch {
             return refuse(Outcome::EpochStale);
         }
         // A claim is fenced by its generation (§14.2).
@@ -1329,14 +1331,14 @@ where
                 delivered_at: now,
                 wake_granted: header.wake_requested.min(WakeLevel::Urgent),
                 header_digest: digest,
-                epoch: envelope.epoch,
+                epoch,
                 franking_tag: rtk_crypto::broker_tag(
                     &self.inner.franking,
                     &header.content_commitment,
                     &FrankingContext {
                         sender: header.sender_device,
                         space: header.space,
-                        epoch: envelope.epoch,
+                        epoch,
                         seq: acceptance.seq,
                     },
                 ),

@@ -573,3 +573,87 @@ async fn stale_during_backoff(burn: bool) {
         client.close().await;
     }
 }
+
+/// A broker cluster electing a leader refuses with `fenced`. A space being published and a
+/// message being sent wait for the election instead of failing (§18.3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn publishing_and_sending_wait_for_a_sequencer() {
+    let clock = ManualClock::new(Timestamp::from_millis(1_800_000_000_000));
+    let pki = Pki::new(Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 8904, PrincipalKind::Human).await;
+    let space = member
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Solo),
+            SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
+    let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+
+    broker.fence_next(2);
+    member.endpoint.publish_space(&client, space).await.unwrap();
+
+    broker.fence_next(2);
+    let id = member
+        .endpoint
+        .send_text(space, thread, "sent during an election".into())
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            match member.endpoint.outbox_status(id).await.unwrap() {
+                OutboxStatus::Accepted { .. } => break,
+                OutboxStatus::Failed(outcome) => panic!("the message failed: {outcome}"),
+                _ => {}
+            }
+            clock.advance(DurationMs::from_secs(4));
+            client.flush();
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(broker.send_attempts(), 1);
+    client.close().await;
+}
+
+/// A connected client looks for something to send after every frame and every tick, over all its
+/// spaces. Where there is nothing, that must not cost a durable commit (§15.1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pass_over_spaces_with_nothing_to_send_writes_nothing() {
+    let pki = Pki::new(Arc::new(ManualClock::new(Timestamp::from_millis(
+        1_800_000_000_000,
+    ))));
+    let member = Member::enroll(&pki, 8907, PrincipalKind::Human).await;
+    for _ in 0..3 {
+        let space = pki.template(rtk_policy::SpaceTemplate::Solo);
+        let created = member.endpoint.create_space(space, SpaceKind::Solo).await;
+        created.unwrap();
+    }
+    // Whatever creating the spaces left to do is done by the first pass.
+    assert!(member.endpoint.outbox_batch(16).await.unwrap().is_empty());
+    let watch = rusqlite::Connection::open(&member.db).unwrap();
+    watch
+        .execute_batch(
+            "CREATE TABLE written(kind TEXT);
+             CREATE TRIGGER watch_insert AFTER INSERT ON sdk_records
+                 BEGIN INSERT INTO written VALUES (NEW.kind); END;
+             CREATE TRIGGER watch_update AFTER UPDATE ON sdk_records
+                 BEGIN INSERT INTO written VALUES (NEW.kind); END;
+             CREATE TRIGGER watch_delete AFTER DELETE ON sdk_records
+                 BEGIN INSERT INTO written VALUES (OLD.kind); END;",
+        )
+        .unwrap();
+    assert!(member.endpoint.outbox_batch(16).await.unwrap().is_empty());
+    let mut written = watch.prepare("SELECT kind FROM written").unwrap();
+    let written: Vec<String> = written
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(written, Vec::<String>::new());
+}

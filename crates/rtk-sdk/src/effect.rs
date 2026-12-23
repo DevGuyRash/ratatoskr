@@ -372,6 +372,23 @@ impl EffectOutcome {
     }
 }
 
+/// Where an effect stands, as the endpoint that executes it knows (§10.2, §10.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EffectStanding {
+    /// Nothing of it can have happened: no call was started, the last one provably never left, or a
+    /// reconciler confirmed that it was not done. Only here may another request carry the effect: a
+    /// second request has no history of the first, and would do it again.
+    NotDone,
+    /// Its one call was started and nothing is on record of how it ended.
+    Started,
+    /// Its outcome is unknown, and a reconciler is asked for it.
+    AwaitsReconciler,
+    /// It happened.
+    Done,
+    /// It definitely failed, or a reconciler abandoned it.
+    Ended,
+}
+
 /// The persisted local attempt log of one effect (§10.3 additional copies).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct AttemptLog {
@@ -477,6 +494,16 @@ fn read_log(ctx: &Ctx<'_>, key: &[u8]) -> Result<Option<AttemptLog>> {
     Ok(log)
 }
 
+/// The space an effect takes content out of, whose own rules decide whether the host may read it
+/// (§3.5). An endpoint runs its outbound effects from a space of its own, which says nothing about
+/// the message they carry.
+fn disclosed_space(object: Option<&DisclosedObject>, carrier: SpaceId) -> SpaceId {
+    match object {
+        Some(DisclosedObject::Message(message)) => message.space,
+        _ => carrier,
+    }
+}
+
 /// SDK-owned adapters verify the durable call state as well as the argument commitment;
 /// calling their public trait method directly cannot manufacture a journaled authorization.
 pub(crate) fn verify_local_permit(
@@ -540,7 +567,11 @@ pub(crate) fn verify_local_permit(
         .as_ref()
         .is_some_and(|d| d.statement.host_operated)
     {
-        crate::space::host_export_gate(ctx, &space)?;
+        let source = disclosed_space(
+            log.disclosure.as_ref().map(|d| &d.statement.object),
+            permit.space,
+        );
+        crate::space::host_export_gate(ctx, &space::load(ctx.tx, source)?)?;
     }
     crate::approval::committed(ctx.tx, permit.space, permit.request, &log.approvals)?;
     if crate::dispatch::automation_paused(ctx.tx, ctx.now, &space)?
@@ -1465,6 +1496,33 @@ impl EffectRunner {
             .await
     }
 
+    /// Where the request's effect stands by this endpoint's own records: its attempt log and the
+    /// resolutions it holds. No broker is asked, so it answers while none can be reached.
+    pub async fn standing(&self, space: SpaceId, request: RequestId) -> Result<EffectStanding> {
+        self.endpoint
+            .run(move |ctx| standing(ctx, space, request))
+            .await
+    }
+
+    /// Hand an effect whose call was started, and whose outcome never got on record, to whoever
+    /// reconciles it (§10.2), and say where it stands then. It is for an at-most-once effect: one
+    /// that may be repeated finds out by running again.
+    pub async fn hand_over(&self, space: SpaceId, request: RequestId) -> Result<EffectStanding> {
+        // A call in progress has not lost its outcome.
+        let _guard = self.lock(space, request).await;
+        self.endpoint
+            .run_changed(move |ctx| {
+                if standing(ctx, space, request)? == EffectStanding::Started {
+                    let key = log_key(space, request);
+                    let log =
+                        read_log(ctx, &key)?.ok_or_else(|| crate::store::missing("attempt log"))?;
+                    ctx.tx.put(RECONCILE_PENDING, &key, &log.revision)?;
+                }
+                standing(ctx, space, request)
+            })
+            .await
+    }
+
     /// Authenticated attempt records for diagnostics. Failed stored integrity is a local
     /// storage fault. The returned records contain metadata and commitments only.
     pub async fn attempt_records(
@@ -1686,7 +1744,13 @@ impl EffectRunner {
             });
         }
         machine.restore_epochs(&epochs)?;
-        let key = self.effect_key(space, request).await?;
+        let key = match self.effect_key(space, request).await {
+            Ok(key) => key,
+            // A burn took the request's content and with it the key of a further call, which a
+            // resolution does not make: what already happened can still be settled.
+            Err(SdkError::Outcome(Outcome::TargetBurned)) => EffectKey::from_bytes([0; 32]),
+            Err(error) => return Err(error),
+        };
         machine.mark_evidence_gap(&key);
         let event = machine.reconcile(
             record.clone(),
@@ -2034,8 +2098,8 @@ impl<S: ExternalSystem> Run<'_, S> {
         event: EvidenceEvent,
     ) -> Result<RunStep> {
         self.recheck_approvals(&log).await?;
-        if self.system.disclosure().is_some_and(|d| d.host_operated) {
-            let space = log.space;
+        if let Some(disclosure) = self.system.disclosure().filter(|d| d.host_operated) {
+            let space = disclosed_space(Some(&disclosure.object), log.space);
             self.endpoint()
                 .run(move |ctx| crate::space::host_export_gate(ctx, &space::load(ctx.tx, space)?))
                 .await?;
@@ -2146,8 +2210,8 @@ impl<S: ExternalSystem> Run<'_, S> {
         self.endpoint()
             .run(move |ctx| crate::approval::committed(ctx.tx, space, request, &approvals))
             .await?;
-        if self.system.disclosure().is_some_and(|d| d.host_operated) {
-            let space = log.space;
+        if let Some(disclosure) = self.system.disclosure().filter(|d| d.host_operated) {
+            let space = disclosed_space(Some(&disclosure.object), log.space);
             self.endpoint()
                 .run(move |ctx| crate::space::host_export_gate(ctx, &space::load(ctx.tx, space)?))
                 .await?;
@@ -2525,6 +2589,52 @@ impl<S: ExternalSystem> Run<'_, S> {
 
 const RECONCILE_PENDING: &str = "effect-reconcile-pending";
 
+fn standing(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<EffectStanding> {
+    let key = log_key(space, request);
+    let Some(log) = read_log(ctx, &key)? else {
+        return Ok(EffectStanding::NotDone);
+    };
+    let Some(attempt) = log
+        .record
+        .as_ref()
+        .map(|record| record.statement.attempt_id)
+    else {
+        return Ok(if log.evidence_gap {
+            EffectStanding::AwaitsReconciler
+        } else {
+            EffectStanding::NotDone
+        });
+    };
+    // A resolution decides first, as it does when the effect is run, and settles only the attempt
+    // it names.
+    let resolution = ctx
+        .tx
+        .scan::<Signed<ReconciliationRecord>>(kind::RECONCILIATION, &key)?
+        .into_iter()
+        .map(|(_, record)| record.statement)
+        .filter(|resolution| resolution.attempt_id == attempt)
+        .max_by_key(|resolution| resolution.time);
+    if let Some(resolution) = resolution {
+        return Ok(match resolution.resolution {
+            Resolution::ConfirmedDone => EffectStanding::Done,
+            Resolution::ConfirmedNotDone => EffectStanding::NotDone,
+            Resolution::Abandoned => EffectStanding::Ended,
+        });
+    }
+    match log.outcome.as_ref().map(|outcome| outcome.statement.status) {
+        Some(OutcomeStatus::Done) => return Ok(EffectStanding::Done),
+        Some(OutcomeStatus::FailedDefinite) => return Ok(EffectStanding::Ended),
+        Some(OutcomeStatus::Unknown) | None => {}
+    }
+    Ok(if pending_reconciliation(ctx, &log)?.is_some() {
+        EffectStanding::AwaitsReconciler
+    } else if log.call_started == Some(attempt) && log.not_sent != Some(attempt) {
+        EffectStanding::Started
+    } else {
+        EffectStanding::NotDone
+    })
+}
+
 fn pending_reconciliation(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<Option<bool>> {
     if log.result.is_some()
         || log.resolutions.last().is_some_and(|resolution| {
@@ -2588,17 +2698,19 @@ impl Endpoint {
     /// Every effect this endpoint executed whose outcome is unknown, for the reconciliation
     /// inbox (§20 UX-17): `(space, request, evidence gap)`.
     pub async fn unknown_effects(&self) -> Result<Vec<(SpaceId, RequestId, bool)>> {
-        self.run(|ctx| {
-            let mut unknown = Vec::new();
-            for (_, log) in ctx.tx.scan::<AttemptLog>(kind::ATTEMPT, &[])? {
-                if let Some(gap) = pending_reconciliation(ctx, &log)? {
-                    unknown.push((log.space, log.request, gap));
-                }
-            }
-            Ok(unknown)
-        })
-        .await
+        self.run(|ctx| unknown(ctx)).await
     }
+}
+
+/// [`Endpoint::unknown_effects`] in a transaction of the caller.
+pub(crate) fn unknown(ctx: &Ctx<'_>) -> Result<Vec<(SpaceId, RequestId, bool)>> {
+    let mut unknown = Vec::new();
+    for (_, log) in ctx.tx.scan::<AttemptLog>(kind::ATTEMPT, &[])? {
+        if let Some(gap) = pending_reconciliation(ctx, &log)? {
+            unknown.push((log.space, log.request, gap));
+        }
+    }
+    Ok(unknown)
 }
 
 pub(crate) fn local_disclosure(
@@ -2643,10 +2755,21 @@ fn verify_stored_attempt(ctx: &Ctx<'_>, record: &Signed<AttemptRecord>) -> Resul
     Ok(())
 }
 
+fn disclosure_key(space: SpaceId, ledger: rtk_proto::LedgerId) -> Vec<u8> {
+    [space.as_bytes().as_slice(), ledger.as_bytes()].concat()
+}
+/// Whether this device's ledger for `space` holds the disclosure `ledger`.
+pub(crate) fn disclosed(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    ledger: rtk_proto::LedgerId,
+) -> Result<bool> {
+    tx.exists("disclosure-intent", &disclosure_key(space, ledger))
+}
 pub(crate) fn record_disclosure(ctx: &Ctx<'_>, signed: &Signed<DisclosureIntent>) -> Result<()> {
     let tx = ctx.tx;
     let d = &signed.statement;
-    let key = [d.space.as_bytes().to_vec(), d.ledger_id.as_bytes().to_vec()].concat();
+    let key = disclosure_key(d.space, d.ledger_id);
     if let Some(old) = ctx
         .tx
         .get::<Signed<DisclosureIntent>>("disclosure-intent", &key)?

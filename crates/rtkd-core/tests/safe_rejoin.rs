@@ -169,3 +169,59 @@ async fn a_restored_member_is_readmitted_with_a_fresh_leaf_by_the_upkeep_tasks()
     drop((a, alice, bob, members));
     broker.shutdown().await;
 }
+
+/// Bob's device was removed from the space after the snapshot, so nobody readmits it there and its
+/// work stays held. Its daemon says which space that is, and leaving that one ends the hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restored_device_that_was_removed_learns_which_space_holds_its_work() {
+    let governance::Fixture {
+        dirs,
+        mut members,
+        space,
+        broker,
+        address,
+        ..
+    } = governance::Fixture::with_members(2).await;
+    let alice = members[0].clone();
+    let a = alice.sequencer().await.unwrap();
+    let thread = alice.endpoint().space_info(space).await.unwrap();
+    let thread = thread.main_thread;
+    let bob = members.pop().unwrap();
+    let bob_dir = dirs[1].path().to_owned();
+    let bob = restore::restore(bob, &bob_dir, &address, async |bob| {
+        let sent = bob.endpoint().send_text(space, thread, "later".into());
+        let client = bob.sequencer().await.unwrap();
+        let id = sent.await.unwrap();
+        client.wait_accepted(id, governance::WAIT).await.unwrap();
+        let removed = alice.endpoint().remove_device(space, bob.device()).await;
+        a.wait_accepted(removed.unwrap(), governance::WAIT)
+            .await
+            .unwrap();
+    })
+    .await;
+    let restored = api::Api::start(&bob_dir, bob.clone()).await;
+    let upkeep = tokio::spawn(restored.context().run_readmission());
+    let rejoining = async || {
+        let status = restored.call::<rtk_api::ops::DaemonStatus>(&rtk_api::dto::Empty {});
+        api::completed(status.await).rejoining
+    };
+    eventually(async || (rejoining().await == [space]).then_some(())).await;
+    assert!(bob.endpoint().resync_pending().await.unwrap());
+
+    let left = restored
+        .call::<rtk_api::ops::SpaceLeave>(&rtk_api::dto::SpaceRequest { space })
+        .await;
+    api::completed(left);
+    eventually(async || (!bob.endpoint().resync_pending().await.ok()?).then_some(())).await;
+    assert!(rejoining().await.is_empty());
+    restored.context().lifecycle.shutdown.cancel();
+    upkeep.await.unwrap();
+    restored.close().await;
+
+    // Nor does a space it is no member of any more keep its daemon from its broker later.
+    restore::release(bob, &bob_dir).await;
+    let bob = std::sync::Arc::new(governance::open_runtime(&bob_dir).await);
+    bob.start_remote_broker(&address).await.unwrap();
+    drop((a, alice, bob, members));
+    broker.shutdown().await;
+}

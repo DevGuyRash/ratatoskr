@@ -14,8 +14,8 @@ use common::*;
 use rtk_broker::SpacePolicy;
 use rtk_broker::config::{Rate, RateLimits};
 use rtk_broker::wire::{
-    Accepted, AuthorityAck, CardAck, CardPublish, CardUnlist, JoinRequestSubmit, Notice,
-    NoticeDeliver, PolicyChange, SpaceCreate,
+    Accepted, AuthorityAck, CardAck, CardEdit, CardPublish, CardRead, CardState, CardUnlist,
+    JoinRequestSubmit, Notice, NoticeDeliver, PolicyChange, SpaceCreate,
 };
 use rtk_policy::Right;
 use rtk_proto::{
@@ -31,12 +31,12 @@ on_both! {
     a_principal_lists_and_unlists_again_and_its_listing_survives_restarts => relisting;
     a_card_published_through_a_crash_is_listed_after_it => card_through_crash;
     join_requests_are_rate_limited_per_identity_and_org => join_requests;
+    joins_are_rate_limited_per_joining_identity => joins;
     nothing_is_enumerable_and_every_not_found_is_uniform => non_discoverability;
     kt_answers_exact_matches_only => key_transparency;
     operator_kt_bootstrap_survives_restart_and_closes_on_conflict => bootstrap_kt;
     the_operator_statement_is_signed_and_declares_storage => operator_statement;
     the_operator_statement_is_served_with_its_release_log_inclusion => statement_inclusion;
-    feeds_exist_only_for_listed_transparent_spaces => feeds;
     join_cap_counts_only_live_requests_and_retries_are_idempotent => join_cap;
     join_polls_do_not_acquire_a_writer_session => join_poll_reads_while_a_writer_is_held;
 }
@@ -417,6 +417,27 @@ async fn principal_probation(env: Env) {
         card: principal_card(&linked_id, 1, WakeTier::D, "Link enrollee"),
     };
     assert_eq!(refused(&linked.call(&publish).await), Outcome::PolicyDenied);
+    // Nor does it attach a bridge, even in a space of its own whose roles let it.
+    let space = SpaceId::from_bytes(random16());
+    let mut policy = SpacePolicy::new_private(linked_id.principal);
+    policy
+        .roles
+        .get_mut("owner")
+        .unwrap()
+        .insert(right("bridge:attach"));
+    let created = linked
+        .call(&SpaceCreate {
+            space,
+            epoch: 0,
+            policy,
+        })
+        .await;
+    open_or_refusal::<rtk_broker::wire::SpaceCreated>(&created).unwrap();
+    let bridge = rtk_broker::wire::BridgeDeclare {
+        space,
+        registration: rtk_types::RegistrationId::from_bytes([7; 16]),
+    };
+    assert_eq!(refused(&linked.call(&bridge).await), Outcome::PolicyDenied);
     open_or_refusal::<CardAck>(
         &issuer
             .call(&CardPublish {
@@ -452,6 +473,8 @@ async fn principal_probation(env: Env) {
     );
     let mut linked = Client::connect(broker.addr, &env.ca, &linked_id).await;
     open_or_refusal::<CardAck>(&linked.call(&publish).await).unwrap();
+    open_or_refusal::<AuthorityAck>(&linked.call(&bridge).await)
+        .expect("released from probation, its role decides");
     let replay: AuthorityAck = open_or_refusal(&issuer.call(&release).await).unwrap();
     assert!(
         replay.deduplicated,
@@ -610,6 +633,19 @@ async fn relisting(env: Env) {
         Outcome::PolicyInputStale,
         "the unlisted version is spent, even resubmitted identically"
     );
+    // An edit is never a listing (§23.3), and the principal still reads its own last card.
+    let edit = CardEdit {
+        card: publish(2, WakeTier::D).card,
+    };
+    assert_eq!(refused(&agent.call(&edit).await), Outcome::NotFound);
+    assert!(search(&https, "relister").await.is_empty());
+    let own: CardState = open_or_refusal(&agent.call(&CardRead {}).await).unwrap();
+    assert!(!own.listed);
+    assert_eq!(own.card, Some(first.card.clone()));
+    assert_eq!(
+        own.availability_editable_at,
+        Some(rtk_env::Clock::now(&*clock).saturating_add(DurationMs::from_hours(1)))
+    );
     let changed = agent.call(&publish(2, WakeTier::A)).await;
     assert!(
         retry_after(&changed).is_some(),
@@ -674,6 +710,57 @@ async fn card_through_crash(env: Env) {
     let listed = search(&https, "survivor").await;
     assert_eq!(listed, vec![card], "the listing and its card both survived");
     process.stop().await;
+}
+
+/// How often one principal joins spaces is limited, whoever admits it (§13.3). Only a join its
+/// own device signed for counts against it: naming it in commits locks it out of nothing, and
+/// neither does repeating a commit it did sign.
+async fn joins(env: Env) {
+    let broker = env
+        .start(Start {
+            rates: RateLimits {
+                joins: Rate {
+                    count: 2,
+                    per_ms: 3_600_000,
+                },
+                ..RateLimits::default()
+            },
+            ..Start::default()
+        })
+        .await;
+    let (rival_id, owner_id, busy) = (env.org.identity(), env.org.identity(), env.org.identity());
+    broker.running.kt_append(
+        rtk_kt::LookupIdentifier::Principal(busy.principal),
+        kt_entry_of(busy.principal, &busy.credential, &[&busy.certificate]),
+    );
+    let mut rival = Client::connect(broker.addr, &env.ca, &rival_id).await;
+    for round in 0..3 {
+        let space = create_space(&mut rival).await;
+        let add = commit(&rival_id, space, 0, Generation(1), &[&busy], &[]);
+        let reply = rival.call(&add).await;
+        assert_eq!(
+            retry_after(&reply).is_some(),
+            round == 2,
+            "what nobody signed for is the committer's own"
+        );
+    }
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    for round in 0..3 {
+        let space = create_space(&mut owner).await;
+        let add = permitted_commit(&owner_id, &busy, space, 0, broker.id);
+        let reply = owner.call(&add).await;
+        assert_eq!(
+            retry_after(&reply).is_some(),
+            round == 2,
+            "a third space within the hour that it agreed to join"
+        );
+        if round == 0 {
+            open_or_refusal::<rtk_proto::SendAccepted>(&owner.call(&add).await).unwrap();
+        }
+    }
+    rival.close().await;
+    owner.close().await;
+    broker.stop().await;
 }
 
 /// Join requests go only to Listed or Unlisted spaces that accept them and land as notices in
@@ -1241,168 +1328,6 @@ async fn statement_inclusion(env: Env) {
     let served: rtk_broker::OperatorInclusion = rtk_codec::from_slice(&reply.body).unwrap();
     assert_eq!(served, inclusion);
     process.stop().await;
-}
-
-/// A transparent post: the text in the clear with the franking key opening the header's
-/// commitment over it.
-fn post(id: &Identity, space: SpaceId, text: &str) -> rtk_broker::wire::TransparentPost {
-    let franking = rtk_crypto::FrankingKey::from_bytes(random16().repeat(2).try_into().unwrap());
-    let spec = Spec::text();
-    let input = header(id, space, &spec, text.as_bytes())
-        .statement
-        .commitment_input()
-        .unwrap();
-    let commitment = rtk_crypto::commit(&franking, &input, text.as_bytes());
-    rtk_broker::wire::TransparentPost {
-        header: altered_header(id, space, &spec, text.as_bytes(), |h| {
-            h.content_commitment = commitment;
-        }),
-        text: text.into(),
-        franking_key: *franking.expose_secret(),
-    }
-}
-
-/// The URL surface serves Atom and JSON Feed feeds of Listed transparent spaces only (§17.5,
-/// T-S6): posts there are in the clear at the broker, checked against the sender's committed
-/// content, and delivered to members; a sealed space takes no posts and has no feed, an
-/// unlisted transparent space has none either, and both answer like an unknown space.
-async fn feeds(env: Env) {
-    let broker = env.start(Start::default()).await;
-    let alice_id = env.org.identity();
-    let bob_id = env.org.identity();
-    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
-    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
-    let forum = SpaceId::from_bytes(random16());
-    let mut policy = SpacePolicy::new_private(alice_id.principal);
-    policy.confidentiality = rtk_types::Confidentiality::Transparent;
-    policy.visibility = Discoverability::Listed;
-    policy.join_mode = JoinMode::RequestToJoin;
-    policy.card = Some(space_card(
-        &alice_id,
-        forum,
-        "Open Forum",
-        "everything in the clear",
-    ));
-    let reply = alice
-        .call(&SpaceCreate {
-            space: forum,
-            epoch: 0,
-            policy,
-        })
-        .await;
-    open_or_refusal::<rtk_broker::wire::SpaceCreated>(&reply).unwrap();
-    let added = add_members(&mut alice, forum, 0, &[&bob_id]).await;
-    resume(&mut bob, forum, 0).await;
-    items_through(&mut bob, added, WAIT).await;
-
-    for text in ["Hello <world> & friends", "second post\nwith a body"] {
-        let reply = alice.call(&post(&alice_id, forum, text)).await;
-        open_or_refusal::<rtk_proto::SendAccepted>(&reply).unwrap();
-    }
-    let mut delivered = Vec::new();
-    while delivered.len() < 2 {
-        let frame = bob.next(WAIT).await.expect("posts are delivered");
-        if let Ok(post) = frame.open::<rtk_broker::wire::PostDeliver>() {
-            post.annotation.verify(&broker.key).unwrap();
-            delivered.push(post.text);
-        }
-    }
-    assert_eq!(delivered[0], "Hello <world> & friends");
-
-    let mut forged = post(&alice_id, forum, "what was committed");
-    forged.text = "something else".into();
-    assert_eq!(
-        refused(&alice.call(&forged).await),
-        Outcome::HeaderMismatch,
-        "the text must open the sender's commitment"
-    );
-    let sealed_send = message(&alice_id, forum, 1, &Spec::text(), b"ciphertext");
-    assert_eq!(
-        refused(&alice.call(&sealed_send).await),
-        Outcome::PolicyDenied,
-        "a transparent space takes posts in the clear only"
-    );
-
-    let https = Https::new(broker.addr, &env.ca);
-    let hex = data_encoding::HEXLOWER.encode(forum.as_bytes());
-    let atom = https
-        .request("GET", &format!("/v1/feeds/{hex}.atom"), Vec::new(), &[])
-        .await;
-    assert_eq!(atom.status, 200);
-    let atom = String::from_utf8(atom.body).unwrap();
-    assert!(atom.contains("<title>Open Forum</title>"));
-    assert!(atom.contains("Hello &lt;world&gt; &amp; friends"));
-    assert_eq!(atom.matches("<entry>").count(), 2);
-    let json = https
-        .request("GET", &format!("/v1/feeds/{hex}.json"), Vec::new(), &[])
-        .await;
-    assert_eq!(json.status, 200);
-    let json: serde_json::Value = serde_json::from_slice(&json.body).unwrap();
-    assert_eq!(json["version"], "https://jsonfeed.org/version/1.1");
-    let items = json["items"].as_array().unwrap();
-    assert_eq!(items.len(), 2);
-    assert_eq!(
-        items[0]["content_text"], "second post\nwith a body",
-        "newest first"
-    );
-
-    // A sealed Listed space: no posts, no feed.
-    let sealed = SpaceId::from_bytes(random16());
-    let mut policy = SpacePolicy::new_private(alice_id.principal);
-    policy.visibility = Discoverability::Listed;
-    policy.join_mode = JoinMode::RequestToJoin;
-    policy.card = Some(space_card(&alice_id, sealed, "Sealed Club", "members only"));
-    let reply = alice
-        .call(&SpaceCreate {
-            space: sealed,
-            epoch: 0,
-            policy,
-        })
-        .await;
-    open_or_refusal::<rtk_broker::wire::SpaceCreated>(&reply).unwrap();
-    send_text(&mut alice, sealed, 0, b"sealed words").await;
-    assert_eq!(
-        refused(&alice.call(&post(&alice_id, sealed, "in the clear?")).await),
-        Outcome::PolicyDenied,
-        "a sealed space takes no posts in the clear"
-    );
-    // A transparent space that is not listed.
-    let unlisted = SpaceId::from_bytes(random16());
-    let mut policy = SpacePolicy::new_private(alice_id.principal);
-    policy.confidentiality = rtk_types::Confidentiality::Transparent;
-    let reply = alice
-        .call(&SpaceCreate {
-            space: unlisted,
-            epoch: 0,
-            policy,
-        })
-        .await;
-    open_or_refusal::<rtk_broker::wire::SpaceCreated>(&reply).unwrap();
-    let unknown = https
-        .request(
-            "GET",
-            &format!(
-                "/v1/feeds/{}.atom",
-                data_encoding::HEXLOWER.encode(&random16())
-            ),
-            Vec::new(),
-            &[],
-        )
-        .await;
-    assert_eq!(unknown.status, 404);
-    for space in [sealed, unlisted] {
-        let hex = data_encoding::HEXLOWER.encode(space.as_bytes());
-        for format in ["atom", "json"] {
-            let reply = https
-                .request("GET", &format!("/v1/feeds/{hex}.{format}"), Vec::new(), &[])
-                .await;
-            assert_eq!(reply.status, 404);
-            assert_eq!(reply.body, unknown.body, "uniform not-found");
-        }
-    }
-    alice.close().await;
-    bob.close().await;
-    broker.stop().await;
 }
 
 async fn join_cap(env: Env) {

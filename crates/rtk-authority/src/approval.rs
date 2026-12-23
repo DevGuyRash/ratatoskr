@@ -140,7 +140,8 @@ pub fn approval_proposal(
 pub fn render_approval(statement: &ControllerStatement) -> Result<String> {
     Ok(format!(
         "Approve the following controller statement. This approval does not grant rights or membership.\n{}",
-        serde_json::to_string_pretty(statement).map_err(|_| Error::Refused(Outcome::Malformed))?
+        rtk_policy::render_statement(statement)
+            .map_err(|e| Error::Refused(rtk_types::HasOutcome::outcome(&e)))?
     ))
 }
 
@@ -251,6 +252,67 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .read(key("org-controller-set", &principal)?)
             .await?
             .ok_or_else(missing)
+    }
+    /// Who holds each key of `principal`'s org-managed set (§25 F1), as this deployment set it up:
+    /// the approval service made its key here, the accountable operator is the one the
+    /// operators' command named with a key off the agent's host, and the recovery controller is
+    /// the one the org's root-signed configuration names.
+    pub async fn org_controller_custody(
+        &self,
+        principal: PrincipalId,
+    ) -> Result<rtk_identity::SignedOrgCustody> {
+        let set = self.org_managed_controllers(principal).await?;
+        let approval: VerifyingKey = self
+            .db
+            .read(key("approval-key", &principal)?)
+            .await?
+            .ok_or_else(missing)?;
+        let operator: PrincipalId = self
+            .db
+            .read(key("approval-operator", &principal)?)
+            .await?
+            .ok_or_else(missing)?;
+        let keys = set
+            .keys()
+            .iter()
+            .map(|material| {
+                let holder = match material {
+                    rtk_proto::KeyMaterial::Ed25519(key) if *key == approval => {
+                        rtk_identity::OrgHolder::ApprovalService
+                    }
+                    rtk_proto::KeyMaterial::Ed25519(key)
+                        if *key == self.config.org_recovery_controller =>
+                    {
+                        rtk_identity::OrgHolder::Recovery
+                    }
+                    _ => rtk_identity::OrgHolder::Operator(operator),
+                };
+                Ok((material.id()?, holder))
+            })
+            .collect::<Result<_>>()?;
+        let custody = self
+            .sign(rtk_identity::OrgControllerCustody {
+                principal,
+                keys,
+                at: self.clock.now(),
+            })
+            .await?;
+        Ok(rtk_identity::SignedOrgCustody {
+            custody,
+            authority: self.config.authority.clone(),
+        })
+    }
+    /// Sign what this authority's deployment declares of a principal it certified (§12.1, §12.9).
+    pub async fn sign_declaration<T: Statement + Send + 'static>(
+        &self,
+        principal: PrincipalId,
+        declaration: T,
+    ) -> Result<Signed<T>> {
+        let record = self.principal(principal).await?;
+        if record.revoked || self.clock.now() >= record.enrollment.credential.statement.expiry {
+            return Err(missing());
+        }
+        self.sign(declaration).await
     }
     pub(crate) async fn validate_org_managed_plan(
         &self,

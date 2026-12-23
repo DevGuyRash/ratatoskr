@@ -17,9 +17,6 @@ pub struct ReleaseConfiguration {
     pub addresses: Vec<IpAddr>,
 }
 
-/// The most an installation downloads for one update.
-pub(crate) const MAX_PACKAGE: usize = 64 * 1024 * 1024;
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReleasePackage {
     pub update: rtk_kt::ReleaseUpdate,
@@ -30,6 +27,8 @@ pub struct ReleasePackage {
     pub artifact: Vec<u8>,
 }
 
+/// The largest package, and so the largest executable, the channel delivers.
+pub(crate) const MAX_PACKAGE: usize = 512 * 1024 * 1024;
 /// What the release's signers, log and witnesses say about an artifact delivered beside it, for an
 /// installer that is given both as files.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -69,6 +68,40 @@ pub(crate) fn accept(
         update.consistency_proof = proof.to_vec();
     }
     channel.accept(&update, artifact, now).map_err(domain)
+}
+
+/// Check that `destination` still holds the release its channel accepted (PRD §25 B2): the
+/// program was verified before it was written, and nothing replaced it since.
+pub async fn installed(state: &Path, destination: &Path) -> Result<rtk_kt::ReleaseArtifact> {
+    let database = state.join("release.db");
+    let destination = destination.to_owned();
+    crate::custody::pool()?
+        .submit(move || {
+            if !database.is_file() || !destination.is_file() {
+                return Err(Error::refused(
+                    Outcome::TargetUnavailable,
+                    "no verified release is installed",
+                ));
+            }
+            let accepted = rtk_kt::ReleaseChannel::accepted_at(&database)
+                .map_err(domain)?
+                .ok_or_else(|| {
+                    Error::refused(
+                        Outcome::TargetUnavailable,
+                        "no verified release is installed",
+                    )
+                })?;
+            if rtk_crypto::sha256(&std::fs::read(&destination)?) != accepted.digest {
+                return Err(Error::refused(
+                    Outcome::PolicyDenied,
+                    "the installed program is not the release that was verified",
+                ));
+            }
+            Ok(accepted)
+        })
+        .map_err(domain)?
+        .await
+        .map_err(domain)?
 }
 
 fn domain(error: impl HasOutcome) -> Error {
@@ -137,7 +170,7 @@ pub async fn refresh(
             ),
             rtk_net::Limits {
                 // At least 256 KiB/s for the maximum package, plus connection overhead.
-                absolute: rtk_types::DurationMs::from_mins(5),
+                absolute: rtk_types::DurationMs::from_mins(35),
                 response_bytes: MAX_PACKAGE,
                 ..Default::default()
             },

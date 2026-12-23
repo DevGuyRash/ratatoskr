@@ -133,8 +133,9 @@ fn packages_carry_their_programs_notices_and_channel_and_repeat_exactly() {
         std::fs::write(programs.join(program.file_name()), bytes).unwrap();
     }
     for component in package::COMPONENTS {
-        let name = format!("{}.rce", component.name);
-        std::fs::write(channels.join(&name), &name).unwrap();
+        for line in component.channels {
+            std::fs::write(channels.join(format!("{line}.rce")), line).unwrap();
+        }
     }
     let graph = inventory::metadata(&workspace::root()).unwrap();
     let build = |output: &str| {
@@ -157,7 +158,7 @@ fn packages_carry_their_programs_notices_and_channel_and_repeat_exactly() {
 
     let deb = first
         .iter()
-        .find(|package| package.component == "ratatoskr")
+        .find(|package| package.name == "ratatoskr")
         .unwrap();
     let shell = |script: &str| {
         let output = Command::new("sh")
@@ -178,6 +179,7 @@ fn packages_carry_their_programs_notices_and_channel_and_repeat_exactly() {
         "./usr/share/doc/ratatoskr/RUST-STANDARD-LIBRARY-NOTICES.html",
         "./usr/share/doc/ratatoskr/LICENSE-MIT",
         "./usr/share/ratatoskr/channels/ratatoskr.rce",
+        "./usr/share/ratatoskr/channels/rtk-gateway.rce",
     ] {
         assert!(listing.contains(path), "{path}: {listing}");
     }
@@ -186,6 +188,13 @@ fn packages_carry_their_programs_notices_and_channel_and_repeat_exactly() {
             .lines()
             .any(|line| line.starts_with("-rwxr-xr-x") && line.ends_with("/rtkd")),
         "{listing}"
+    );
+
+    // The daemon alone, as `rtkd release-update` and `rtk install --system` take it.
+    let alone = first.iter().find(|package| package.name == "rtkd").unwrap();
+    assert_eq!(
+        std::fs::read(dir.path().join("first").join(&alone.file)).unwrap(),
+        std::fs::read(programs.join("rtkd")).unwrap()
     );
 
     std::fs::remove_file(programs.join("rtkd")).unwrap();

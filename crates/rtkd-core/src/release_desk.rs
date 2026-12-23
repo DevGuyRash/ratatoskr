@@ -18,7 +18,8 @@ use rtk_kt::{
     ReleaseLogLeaf, ReleaseSignature, ReleaseSignerSet, ReleaseUpdate, SqliteStore,
     TransparencyPublicKey, TransparencySigningKey,
 };
-use rtk_types::{HasOutcome, Outcome};
+use rtk_sdk::installation::{BuildConformance, ConformanceRecord};
+use rtk_types::{HasOutcome, Outcome, Timestamp};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     path::Path,
@@ -48,6 +49,14 @@ pub struct SignedRelease {
 #[serde(deny_unknown_fields)]
 pub struct SignedRotation {
     pub next: ReleaseSignerSet,
+    pub signature: ReleaseSignature,
+}
+
+/// One signer's part of a conformance record.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedConformance {
+    pub conformance: BuildConformance,
     pub signature: ReleaseSignature,
 }
 
@@ -122,6 +131,72 @@ pub fn sign_rotation(
     let signature =
         rtk_kt::sign_release_signer_rotation(&signer(state)?, current, &next).map_err(domain)?;
     Ok(SignedRotation { next, signature })
+}
+
+/// What a passing `system_install` proof of exactly this `rtkd` supports (§25 F2), and of this
+/// `rtk-cell-init` where one is given.
+pub fn proven_conformance(
+    program: &Path,
+    proof: &Path,
+    cell_init: Option<&Path>,
+    issued_at: Timestamp,
+) -> Result<BuildConformance> {
+    let digest =
+        |path: &Path| -> Result<[u8; 32]> { Ok(rtk_crypto::sha256(&std::fs::read(path)?)) };
+    let named = |value: &serde_json::Value, digest: &[u8; 32]| {
+        value.as_str() == Some(&data_encoding::HEXLOWER.encode(digest))
+    };
+    let bytes = std::fs::read(proof)?;
+    let proof: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| Error::malformed("installation proof"))?;
+    let construction = proof["construction"]
+        .as_str()
+        .ok_or_else(|| Error::malformed("installation proof construction"))?;
+    let build = digest(program)?;
+    if proof["passed"] != true || !named(&proof["build"], &build) {
+        return Err(Error::denied(
+            "the proof did not pass, or is of another build",
+        ));
+    }
+    let cell_init = cell_init.map(digest).transpose()?;
+    if cell_init.is_some_and(|digest| !named(&proof["cell_init"], &digest)) {
+        return Err(Error::denied(
+            "the proof ran no veiled use with this rtk-cell-init",
+        ));
+    }
+    Ok(BuildConformance {
+        sha256: build,
+        constructions: [construction.to_owned()].into(),
+        cell_init,
+        proof: rtk_crypto::sha256(&bytes),
+        issued_at,
+    })
+}
+
+/// Sign a conformance statement as this signer.
+pub fn sign_conformance(state: &Path, conformance: BuildConformance) -> Result<SignedConformance> {
+    let signature =
+        rtk_sdk::installation::sign_conformance(&signer(state)?, &conformance).map_err(domain)?;
+    Ok(SignedConformance {
+        conformance,
+        signature,
+    })
+}
+
+/// Join the signers' parts, which must all be the same statement.
+pub fn conformance(parts: Vec<SignedConformance>) -> Result<Vec<u8>> {
+    let first = parts
+        .first()
+        .ok_or_else(|| Error::malformed("a conformance record without signatures"))?;
+    let conformance = first.conformance.clone();
+    if parts.iter().any(|part| part.conformance != conformance) {
+        return Err(Error::denied("a signature is about another statement"));
+    }
+    rtk_codec::to_vec(&ConformanceRecord {
+        conformance,
+        signatures: parts.into_iter().map(|part| part.signature).collect(),
+    })
+    .map_err(domain)
 }
 
 /// The log's public key under `origin`, made on first use.

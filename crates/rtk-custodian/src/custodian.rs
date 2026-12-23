@@ -73,6 +73,9 @@ pub(crate) struct Inner {
     pub network: Option<crate::net::NetworkConfig>,
     pub compute: Arc<ComputePool>,
     pub conformance: crate::conformance::ConformanceInput,
+    /// Whether the class the conformance facts earn is withheld for now
+    /// ([`Custodian::establish_conformance`]).
+    conformance_withheld: std::sync::atomic::AtomicBool,
     pub cells: CellBackend,
     pub adapters: Registry,
     pub gate_minted_lifetime: DurationMs,
@@ -81,6 +84,9 @@ pub(crate) struct Inner {
     pub cell_uses:
         Mutex<std::collections::BTreeMap<[u8; 32], std::sync::Weak<tokio::sync::Mutex<()>>>>,
     pub in_flight: Mutex<std::collections::BTreeSet<[u8; 32]>>,
+    /// The recipient key made to follow the one in force, until its device certifies it (§4.5).
+    pub next_recipient:
+        tokio::sync::Mutex<Option<(crate::keys::Recipient, crate::keys::WrappedSeeds)>>,
     rng: Mutex<Box<dyn Rng + Send>>,
 }
 
@@ -203,12 +209,14 @@ impl Custodian {
                     network,
                     compute,
                     conformance,
+                    conformance_withheld: Default::default(),
                     cells,
                     adapters: Registry::with_reviews(reviewed_adapters),
                     gate_minted_lifetime,
                     use_tasks: Mutex::new(tokio::task::JoinSet::new()),
                     cell_uses: Mutex::new(std::collections::BTreeMap::new()),
                     in_flight: Mutex::new(std::collections::BTreeSet::new()),
+                    next_recipient: Default::default(),
                     rng: Mutex::new(rng),
                 });
                 tracing::info!("custodian created");
@@ -251,12 +259,14 @@ impl Custodian {
             network,
             compute,
             conformance,
+            conformance_withheld: Default::default(),
             cells,
             adapters: Registry::with_reviews(reviewed_adapters),
             gate_minted_lifetime,
             use_tasks: Mutex::new(tokio::task::JoinSet::new()),
             cell_uses: Mutex::new(std::collections::BTreeMap::new()),
             in_flight: Mutex::new(std::collections::BTreeSet::new()),
+            next_recipient: Default::default(),
             rng: Mutex::new(rng),
         });
         let custodian = Self { inner };
@@ -279,11 +289,12 @@ impl Custodian {
             // detected again. An ordinary restart changes none of this.
             tracing::warn!("custodian restored from an earlier state: discarding its slices");
             let now = custodian.now();
-            let me = custodian.inner.keys.custodian_id();
+            let keys = custodian.inner.keys.clone();
             custodian
                 .transact(|txn, durable| {
                     for id in txn.handle_ids() {
                         if let Some(record) = txn.handle_mut(&id) {
+                            let me = keys.named_in(&record.bundle.policy);
                             record.state.discard_restored_slices(me);
                         }
                     }
@@ -392,6 +403,7 @@ impl Custodian {
                     origin: rtk_proto::IngestOrigin::Exchange,
                     relay_signers: vec![],
                     activation: None,
+                    recipient_root: None,
                 },
             )
             .await?;
@@ -409,6 +421,7 @@ impl Custodian {
         CustodianIdentity {
             custodian_key: self.inner.keys.custodian_key(),
             statement_key: self.inner.keys.statement_key(),
+            earlier: self.inner.keys.earlier_keys(),
         }
     }
 
@@ -419,7 +432,47 @@ impl Custodian {
 
     /// The custody class and basis this custodian can honestly report now (§25 F2).
     pub fn custody(&self) -> Custody {
+        if self.conformance_withheld() {
+            return Custody {
+                class: rtk_types::CustodianClass::Sc3,
+                basis: rtk_secrets::custody::ClassBasis::Declared,
+            };
+        }
         self.inner.conformance.facts.evaluate(self.now())
+    }
+
+    /// Whether this custodian seals a value to another custodian: at its creation for others, or
+    /// by a relay. One that claims SC-2 does not. The other's key, class and consent reach it on
+    /// the word of the endpoint beside it, whose breach must not open a value (§7.11 zero-trust
+    /// table), and it holds no key-transparency trust of its own to check them with. The claim
+    /// decides, not the class in force: that one is withheld and granted from outside.
+    pub(crate) fn seals_to_others(&self) -> Result<()> {
+        if self.inner.conformance.facts.claimed == rtk_types::CustodianClass::Sc2 {
+            return Err(Error::new(
+                Outcome::CapabilityAbsent,
+                "an SC-2 custodian cannot verify another custodian's key",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether this custodian must establish its construction and has not
+    /// ([`Self::establish_conformance`]). A confined cell then lifts nothing either: what the
+    /// cell is confined from is not known to be separate from it.
+    pub(crate) fn conformance_withheld(&self) -> bool {
+        self.inner
+            .conformance_withheld
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Hold back, or grant again, the class this custodian's conformance facts earn. A
+    /// system install's custodian states the class its verified construction earns, and reports
+    /// SC-3 until that statement's digest is in the custodian key's KT entry and whenever its
+    /// construction no longer verifies (§25 F2, §17.5). It can never raise the class.
+    pub fn establish_conformance(&self, established: bool) {
+        self.inner
+            .conformance_withheld
+            .store(!established, std::sync::atomic::Ordering::Release);
     }
 
     /// Capability observations come from the whole admitted operation set, so selecting
@@ -428,30 +481,7 @@ impl Custodian {
         &self,
         policy: &rtk_secrets::policy::UsePolicy,
     ) -> rtk_secrets::custody::CapabilityEvidence {
-        let mut evidence = policy.evidence.clone();
-        for clause in &policy.uses {
-            if let rtk_secrets::policy::UseForm::Bound {
-                adapter, operation, ..
-            } = &clause.form
-            {
-                evidence.policy_mints |= adapter == "assertion-exchange";
-                evidence.policy_decrypts |= self
-                    .inner
-                    .adapters
-                    .get(adapter)
-                    .and_then(|a| a.manifest().operation(operation).ok())
-                    .is_some_and(|op| {
-                        matches!(
-                            op.output,
-                            Some(
-                                rtk_secrets::custody::CryptoOutput::Decryption
-                                    | rtk_secrets::custody::CryptoOutput::PublicDecryption
-                            )
-                        )
-                    });
-            }
-        }
-        evidence
+        crate::adapter::observed_capabilities(policy)
     }
 
     /// Every adapter in this build and every §25 E1 queue entry, with its evidence status and
@@ -538,6 +568,10 @@ impl Custodian {
         self.inner.clock.now()
     }
 
+    pub(crate) fn key_store(&self) -> &dyn KeyStore {
+        self.inner.key_store.as_ref()
+    }
+
     pub(crate) fn rng(&self) -> MutexGuard<'_, Box<dyn Rng + Send>> {
         self.inner
             .rng
@@ -559,10 +593,21 @@ impl Custodian {
         durable: &mut Durable,
         changes: Changes,
     ) -> Result<()> {
+        self.commit_with(durable, changes, None).await
+    }
+
+    /// [`Self::commit_changes`], replacing the wrapped key seeds in the same store transaction
+    /// when `seeds` holds new ones.
+    pub(crate) async fn commit_with(
+        &self,
+        durable: &mut Durable,
+        changes: Changes,
+        seeds: Option<Vec<u8>>,
+    ) -> Result<()> {
         let counter = self.next_counter(durable);
         let prepared = {
             let mut rng = self.rng();
-            durable.prepare_commit(&self.inner.keys, changes, counter, rng.as_mut())?
+            durable.prepare_commit(&self.inner.keys, changes, seeds, counter, rng.as_mut())?
         };
         let Some(prepared) = prepared else {
             return Ok(());

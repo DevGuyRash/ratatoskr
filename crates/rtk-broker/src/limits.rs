@@ -142,7 +142,26 @@ impl RateLimiter {
         rates: &RateLimits,
         now: Timestamp,
     ) -> bool {
-        let identity = if caller.probationary {
+        self.allow_principal(
+            category,
+            (caller.principal, caller.org, caller.probationary),
+            rate,
+            rates,
+            now,
+        )
+    }
+
+    /// The same check for a principal that is not the caller, with its org and whether it is
+    /// probationary.
+    pub(crate) fn allow_principal(
+        &self,
+        category: &'static str,
+        (principal, org, probationary): (PrincipalId, OrgId, bool),
+        rate: Rate,
+        rates: &RateLimits,
+        now: Timestamp,
+    ) -> bool {
+        let identity = if probationary {
             Rate {
                 count: rate.count / rates.probationary_divisor.max(1),
                 per_ms: rate.per_ms,
@@ -157,8 +176,8 @@ impl RateLimiter {
         self.allow(
             category,
             &[
-                (Subject::Principal(caller.principal), identity),
-                (Subject::Org(caller.org), org_rate),
+                (Subject::Principal(principal), identity),
+                (Subject::Org(org), org_rate),
             ],
             now,
         )

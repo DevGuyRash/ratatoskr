@@ -7,14 +7,15 @@
 use std::collections::BTreeSet;
 
 use rtk_crypto::{KeyClass, StatementClass, VerifyingKey};
+pub use rtk_identity::RecoveryBinding;
 use rtk_identity::{
-    CommitterAdmission, DeviceSet, IdentityAuthorityKeyCertificate, KtAdmissionEvidence,
+    CommitterAdmission, DeviceSet, IdentityAuthorityKeyCertificate, KtAdmissionEvidence, OrgRoot,
 };
 use rtk_proto::{
     BurnNotice, DeviceCertificate, FeedHead, KeyPackageRef, KtTreeHead, PrincipalCredential,
     Signed, Statement, Tombstone,
 };
-use rtk_types::{DeviceId, Outcome, PrincipalId, Seq, SpaceId, Timestamp};
+use rtk_types::{DeviceId, Generation, Outcome, PrincipalId, Seq, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::endpoint::{Ctx, TrustAnchors};
@@ -85,21 +86,6 @@ pub struct KeyRotationRecord {
     pub after_certificates: usize,
     /// The rotation, signed by the device's previous key.
     pub rotation: rtk_identity::DeviceKeyRotation,
-}
-
-/// Initial recovery verifier, bound by the first device before replaying the device-set chain.
-/// Later replacements require both the previous recovery key and an active device.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RecoveryBinding {
-    pub principal: PrincipalId,
-    pub key: VerifyingKey,
-    pub bound_at: Timestamp,
-}
-
-impl Statement for RecoveryBinding {
-    fn statement_class(&self) -> StatementClass {
-        StatementClass::new("ratatoskr.sdk.recovery-binding", KeyClass::Device)
-    }
 }
 
 /// What the endpoint knows, authenticated, about one principal: its credential, its
@@ -188,16 +174,18 @@ impl PrincipalFacts {
     /// Rebuild the authenticated device set, verifying every signature in the chain.
     pub(crate) fn device_set_with_trust(
         &self,
+        tx: &Tx<'_>,
         now: Timestamp,
         trust: &TrustAnchors,
     ) -> Result<DeviceSet> {
-        self.rebuild_device_set(now, Some(trust))
+        // What the org's authority signed stays readable after a rotation, with or without a new
+        // certificate for its key, and while the root is compromised: only admissions wait then
+        // (§18.6).
+        let org = self.credential.statement.org;
+        let root = crate::trust::root_behind(tx, trust, org, &self.authority);
+        self.rebuild_device_set(now, root)
     }
-    fn rebuild_device_set(
-        &self,
-        now: Timestamp,
-        trust: Option<&TrustAnchors>,
-    ) -> Result<DeviceSet> {
+    fn rebuild_device_set(&self, now: Timestamp, root: Result<OrgRoot>) -> Result<DeviceSet> {
         if self.removals.iter().any(|r| {
             r.after_certificates == 0
                 || r.after_certificates > self.chain.len()
@@ -225,29 +213,30 @@ impl PrincipalFacts {
             }
             _ => return Err(SdkError::Outcome(Outcome::NotAdmitted)),
         }
-        // Trust-aware callers can validate org enrollment through its existing owner.
-        // Callers without a root retain the original device-chain contract and refusal.
-        let mut set = if let Some(trust) = trust.filter(|_| {
-            matches!(
-                first.certificate.statement.admitted_by,
-                rtk_proto::Admitter::OrgEnrollment(_)
-            )
-        }) {
+        // A set its own first device began needs no org's root.
+        let mut set = if matches!(
+            first.certificate.statement.admitted_by,
+            rtk_proto::Admitter::OrgEnrollment(_)
+        ) {
             if first.signer != self.authority.key {
                 return Err(Outcome::NotAdmitted.into());
             }
+            let root = root?;
+            // The key's certificate may have lapsed since. Whether the principal is still who the
+            // org said is asked of the credential.
+            let authority = root.certified(&self.authority);
             DeviceSet::from_initial_org(
                 first.certificate.clone(),
-                &self.authority,
-                trust.root(self.credential.statement.org)?,
-                now,
+                authority,
+                &root,
+                now.min(crate::trust::last_valid(authority)),
                 self.credential.statement.kind,
                 self.recovery_key,
             )?
         } else if let rtk_proto::Admitter::Device(id) = first.certificate.statement.admitted_by
             && id != first.certificate.statement.device
         {
-            let trust = trust.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+            let root = root?;
             let admission = self
                 .sponsored_admission()
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
@@ -257,8 +246,8 @@ impl PrincipalFacts {
             DeviceSet::from_sponsored(
                 first.certificate.clone(),
                 admission,
-                &self.authority,
-                trust.root(self.credential.statement.org)?,
+                root.certified(&self.authority),
+                &root,
                 now,
                 self.credential.statement.kind,
                 self.recovery_key,
@@ -331,7 +320,12 @@ impl PrincipalFacts {
     }
 
     /// Replay the authenticated history through the time of a sequenced statement (§4.3, §6.5).
-    fn device_set_at(mut self, now: Timestamp, trust: &TrustAnchors) -> Result<DeviceSet> {
+    fn device_set_at(
+        mut self,
+        tx: &Tx<'_>,
+        now: Timestamp,
+        trust: &TrustAnchors,
+    ) -> Result<DeviceSet> {
         // A catch-up statement can precede later admissions or removals already recorded here.
         // Replay the prefix through the identity crate, which owns device-set verification.
         self.chain
@@ -350,7 +344,7 @@ impl PrincipalFacts {
             self.recovery_binding = None;
             self.recovery_key = None;
         }
-        self.device_set_with_trust(now, trust)
+        self.device_set_with_trust(tx, now, trust)
     }
 
     /// Every key this principal's authenticated history ever certified for one of its devices.
@@ -359,6 +353,15 @@ impl PrincipalFacts {
             .iter()
             .map(|entry| &entry.certificate.statement.device_key)
             .chain(self.rotations.iter().map(|entry| &entry.rotation.new_key))
+    }
+
+    /// The handles the newest KT entry held here gives this principal (§13.9).
+    pub(crate) fn active_handles(&self) -> impl Iterator<Item = &str> {
+        self.kt
+            .iter()
+            .max_by_key(|proof| proof.lookup.head.size)
+            .into_iter()
+            .flat_map(|proof| handles_of(&proof.lookup.entry))
     }
 
     /// The chain entry that certifies `device`.
@@ -372,6 +375,7 @@ impl PrincipalFacts {
     /// The newest KT evidence for `device`, as it stands after its key rotations (§4.5).
     pub(crate) fn kt_evidence(
         &self,
+        tx: &Tx<'_>,
         device: DeviceId,
         trust: &KtTrust,
         org_trust: &TrustAnchors,
@@ -381,7 +385,7 @@ impl PrincipalFacts {
         self.entry(device)
             .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
         let certificate = &self
-            .device_set_with_trust(now, org_trust)?
+            .device_set_with_trust(tx, now, org_trust)?
             .device(device)
             .map(rtk_identity::Device::current_certificate)
             .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
@@ -511,6 +515,22 @@ pub(crate) fn load(tx: &Tx<'_>, principal: PrincipalId) -> Result<Option<Princip
     tx.get(kind::PEER, principal.as_bytes())
 }
 
+/// The active handles a KT entry gives its principal (§13.9).
+pub(crate) fn handles_of(entry: &rtk_kt::KtEntry) -> impl Iterator<Item = &str> {
+    entry
+        .attributes
+        .iter()
+        .filter_map(|attribute| match attribute {
+            rtk_kt::KtAttribute::Handle(binding)
+                if binding.principal == entry.principal
+                    && binding.status == rtk_kt::HandleStatus::Active =>
+            {
+                Some(binding.handle.as_str())
+            }
+            _ => None,
+        })
+}
+
 /// Verify and record `facts`, refusing a chain that does not extend the recorded one.
 /// How many principal lookups the facts of one principal keep (the newest by head).
 const PRINCIPAL_LOOKUPS_KEPT: usize = 64;
@@ -519,6 +539,32 @@ pub(crate) fn record(
     tx: &Tx<'_>,
     trust: &TrustAnchors,
     now: Timestamp,
+    facts: PrincipalFacts,
+) -> Result<()> {
+    let credential =
+        crate::trust::verify_credential(tx, trust, &facts.credential, &facts.authority, now)?;
+    record_verified(tx, trust, now, &credential, facts)
+}
+
+/// Record the facts of somebody whose signature on a document of a space's state has to be checked
+/// and who left it since. They show whose key it was. Whether the person is still who the org said
+/// is no question then, so a credential that has run out counts as it did before that (§4.2).
+pub(crate) fn record_signer(
+    tx: &Tx<'_>,
+    trust: &TrustAnchors,
+    now: Timestamp,
+    facts: PrincipalFacts,
+) -> Result<()> {
+    let credential =
+        crate::trust::verify_departed(tx, trust, &facts.credential, &facts.authority, now)?;
+    record_verified(tx, trust, now, &credential, facts)
+}
+
+fn record_verified(
+    tx: &Tx<'_>,
+    trust: &TrustAnchors,
+    now: Timestamp,
+    credential: &PrincipalCredential,
     mut facts: PrincipalFacts,
 ) -> Result<()> {
     if facts.kt.len() > 4096
@@ -529,8 +575,6 @@ pub(crate) fn record(
     {
         return Err(SdkError::Outcome(Outcome::Malformed));
     }
-    let credential =
-        crate::trust::verify_credential(tx, trust, &facts.credential, &facts.authority, now)?;
     for proof in &facts.kt {
         if proof.checkpoint.head().origin != trust.kt.origin
             || proof.checkpoint.head() != &proof.lookup.head
@@ -543,7 +587,7 @@ pub(crate) fn record(
             return Err(SdkError::Outcome(Outcome::NotAdmitted));
         }
     }
-    facts.device_set_with_trust(now, trust)?;
+    facts.device_set_with_trust(tx, now, trust)?;
     for proof in &facts.kt {
         if let Some((left, right)) =
             crate::verification::kt_conflict(tx, &trust.kt, &proof.checkpoint, now)?
@@ -656,7 +700,7 @@ pub(crate) fn check_certificate(
     };
     let set = facts
         .clone()
-        .device_set_at(now, trust)
+        .device_set_at(tx, now, trust)
         .map_err(|_| rtk_mls::Error::Credential)?;
     // The certificate as it stands after the device's authenticated key rotations (§4.5).
     match set.device(cert.device) {
@@ -692,7 +736,7 @@ pub(crate) fn device_key(
     device: DeviceId,
 ) -> Result<VerifyingKey> {
     let facts = load(tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    let set = facts.device_set_at(now, trust)?;
+    let set = facts.device_set_at(tx, now, trust)?;
     set.device(device)
         .filter(|device| device.is_active())
         .map(|device| device.current_key())
@@ -750,18 +794,16 @@ pub(crate) fn principal_of(tx: &Tx<'_>, device: DeviceId) -> Result<Option<Princ
     Ok(owners.get(&device).copied())
 }
 
-fn admission_key(
+fn admission_prefix(
     space: SpaceId,
     candidate: PrincipalId,
     committer: DeviceId,
     package: KeyPackageRef,
-    generation: u64,
 ) -> Vec<u8> {
     let mut key = space.as_bytes().to_vec();
     key.extend_from_slice(candidate.as_bytes());
     key.extend_from_slice(committer.as_bytes());
     key.extend_from_slice(&package.0);
-    key.extend_from_slice(&generation.to_be_bytes());
     key
 }
 
@@ -778,28 +820,33 @@ pub(crate) fn record_committer_admission(
         claim.committer,
     )?;
     let statement = admission.verify(&key)?;
-    let key = admission_key(
+    let mut key = admission_prefix(
         statement.space,
         statement.candidate_principal,
         statement.committer,
         statement.key_package_ref,
-        statement.policy_generation,
     );
+    key.extend_from_slice(&statement.policy_generation.to_be_bytes());
     ctx.tx.put(kind::ADMISSION, &key, &admission)
 }
 
+/// The committer's latest claim to admit `candidate` with `package`, among those made under a policy
+/// no newer than `generation`. A change sequenced between the claim and its commit voids no claim:
+/// whether the committer may still admit is asked of the policy itself.
 pub(crate) fn committer_admission(
     tx: &Tx<'_>,
     space: SpaceId,
     candidate: PrincipalId,
     committer: DeviceId,
     package: KeyPackageRef,
-    generation: u64,
+    generation: Generation,
 ) -> Result<Option<Signed<CommitterAdmission>>> {
-    let admission: Option<Signed<CommitterAdmission>> = tx.get(
-        kind::ADMISSION,
-        &admission_key(space, candidate, committer, package, generation),
-    )?;
+    let claims = admission_prefix(space, candidate, committer, package);
+    let admission = tx
+        .scan::<Signed<CommitterAdmission>>(kind::ADMISSION, &claims)?
+        .into_iter()
+        .map(|(_, admission)| admission)
+        .rfind(|admission| admission.statement.policy_generation <= generation.0);
     if let Some(admission) = &admission {
         let facts = load(tx, admission.statement.committer_principal)?
             .ok_or_else(|| crate::store::corrupt("committer admission signer"))?;
@@ -1275,7 +1322,9 @@ pub(crate) fn burn_notice(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<Optio
 /// An endpoint that never held the target still removes excerpts and records its tombstone view.
 pub(crate) fn record_burn_notice_only(ctx: &mut Ctx<'_>, notice: &BurnNotice) -> Result<()> {
     let key = seq_key(notice.space, notice.seq);
-    if crate::receive::message(ctx.tx, notice.space, notice.seq)?.is_none() {
+    if crate::receive::message(ctx.tx, notice.space, notice.seq)?
+        .is_none_or(|held| held.status == crate::receive::MessageStatus::Withheld)
+    {
         crate::receive::apply_burn_notice(ctx, notice)?;
         ctx.tx.put(kind::BURN, &key, notice)?;
     }

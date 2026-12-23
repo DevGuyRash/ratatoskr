@@ -50,6 +50,29 @@ pub enum Step {
         #[arg(long)]
         next: PathBuf,
     },
+    /// Sign that a passing `system_install` proof is of this `rtkd`, so that it earns SC-2.
+    SignConformance {
+        #[arg(long)]
+        state_dir: PathBuf,
+        /// The `rtkd` you rebuilt.
+        #[arg(long)]
+        program: PathBuf,
+        #[arg(long)]
+        proof: PathBuf,
+        /// The `rtk-cell-init` the proof ran, for veiled uses.
+        #[arg(long)]
+        cell_init: Option<PathBuf>,
+        /// The `issued_at` the first signer's output has. The first signer leaves it out.
+        #[arg(long)]
+        issued_at: Option<u64>,
+    },
+    /// Join what `sign-conformance` printed into the record `rtk install --conformance` takes.
+    Conformance {
+        #[arg(long = "signature", required = true)]
+        signatures: Vec<PathBuf>,
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Make the release log's key on first use, and print its public key.
     LogKey {
         #[arg(long)]
@@ -92,8 +115,14 @@ pub enum Step {
         /// The version of the package this file goes into: it will accept nothing older.
         #[arg(long)]
         package_version: Option<u64>,
+        /// The program already installed as that version, for a channel that updates it in place.
+        #[arg(long, requires = "package_version")]
+        installed_program: Option<PathBuf>,
         #[arg(long)]
         output: PathBuf,
+        /// Also write the trust alone, as `rtk install --system --release-trust` pins it.
+        #[arg(long)]
+        trust_output: Option<PathBuf>,
     },
     /// Log a release the signers signed, or witness the current one again, and write what
     /// installations fetch.
@@ -155,6 +184,25 @@ pub fn run(step: Step) -> Result<()> {
             &read(&current)?,
             read(&next)?,
         )?),
+        Step::SignConformance {
+            state_dir,
+            program,
+            proof,
+            cell_init,
+            issued_at,
+        } => {
+            let issued_at = issued_at.map_or_else(
+                || rtk_env::Clock::now(&rtk_env::SystemClock),
+                rtk_types::Timestamp::from_millis,
+            );
+            let statement =
+                desk::proven_conformance(&program, &proof, cell_init.as_deref(), issued_at)?;
+            print(&desk::sign_conformance(&state_dir, statement)?)
+        }
+        Step::Conformance { signatures, output } => {
+            std::fs::write(output, desk::conformance(read_all(&signatures)?)?)?;
+            Ok(())
+        }
         Step::LogKey { state_dir, origin } => print(&desk::log_key(&state_dir, &origin)?),
         Step::Channel {
             signers,
@@ -168,7 +216,9 @@ pub fn run(step: Step) -> Result<()> {
             ca,
             addresses,
             package_version,
+            installed_program,
             output,
+            trust_output,
         } => {
             let trust = rtk_kt::ReleaseTrust {
                 signers: read(&signers)?,
@@ -184,10 +234,21 @@ pub fn run(step: Step) -> Result<()> {
             };
             // The package cannot hold its own digest. The version before it, with a digest no
             // package has, refuses everything older and still accepts the package itself.
-            let installer_artifact = package_version.map(|version| rtk_kt::ReleaseArtifact {
-                version: version.saturating_sub(1),
-                digest: [0; 32],
-            });
+            let installer_artifact = match (package_version, installed_program) {
+                (Some(version), Some(program)) => Some(rtk_kt::ReleaseArtifact {
+                    version,
+                    digest: rtk_crypto::sha256(&std::fs::read(program)?),
+                }),
+                (Some(version), None) => Some(rtk_kt::ReleaseArtifact {
+                    version: version.saturating_sub(1),
+                    digest: [0; 32],
+                }),
+                (None, _) => None,
+            };
+            if let Some(path) = trust_output {
+                let trust = rtk_codec::to_vec(&trust).map_err(|_| malformed("release trust"))?;
+                std::fs::write(path, trust)?;
+            }
             let channel = desk::channel(&ReleaseConfiguration {
                 trust,
                 installer_artifact,

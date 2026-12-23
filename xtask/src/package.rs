@@ -1,5 +1,6 @@
 //! PRD §20.1 and §7.8: the platform packages that release signers sign, one per component with its
-//! own release line (§25 B2, B4): a Debian package on Linux and an archive elsewhere. Each carries its programs, the complete license and notice set
+//! own release line (§25 B2, B4): a Debian package on Linux and an archive elsewhere. The programs
+//! that Ratatoskr installs and updates itself are signed on their own as well. Each carries its programs, the complete license and notice set
 //! (§25 B1) and, when given, the release channel its installations pin.
 //!
 //! A package depends only on its inputs, so every signer who rebuilds it gets the same bytes.
@@ -16,10 +17,14 @@ pub struct Program {
     /// Features beyond the package's defaults.
     pub features: &'static [&'static str],
     pub linux_only: bool,
+    /// Whether `rtkd release-update`, `rtk install --system` or `rtk gateway install` takes this
+    /// program alone, so that it needs a release line of its own.
+    pub released_alone: bool,
 }
 pub struct Component {
-    /// The package name, and the name of its channel file in the channels directory.
     pub name: &'static str,
+    /// The release channels it installs, by the name of the package or program each updates.
+    pub channels: &'static [&'static str],
     pub programs: &'static [Program],
     pub summary: &'static str,
 }
@@ -30,12 +35,14 @@ pub const fn program(name: &'static str, package: &'static str) -> Program {
         package,
         features: &[],
         linux_only: false,
+        released_alone: false,
     }
 }
 
 pub const COMPONENTS: &[Component] = &[
     Component {
         name: "ratatoskr",
+        channels: &["ratatoskr", "rtk-gateway"],
         programs: &[
             program("rtk", "rtk-cli"),
             program("rtk-mcp", "rtk-mcp"),
@@ -53,9 +60,9 @@ pub const COMPONENTS: &[Component] = &[
                     "adapter-postgres",
                     "adapter-registry",
                     "adapter-ssh",
-                    "lan",
                     "postgres",
                 ],
+                released_alone: true,
                 ..program("rtkd", "rtkd")
             },
             Program {
@@ -68,16 +75,22 @@ pub const COMPONENTS: &[Component] = &[
     },
     Component {
         name: "ratatoskr-broker",
+        channels: &["ratatoskr-broker"],
         programs: &[program("rtk-broker", "rtk-broker")],
         summary: "standalone broker for Ratatoskr",
     },
     Component {
         name: "ratatoskr-gateway",
-        programs: &[program("rtk-gateway", "rtk-gateway")],
+        channels: &["ratatoskr-gateway"],
+        programs: &[Program {
+            released_alone: true,
+            ..program("rtk-gateway", "rtk-gateway")
+        }],
         summary: "reference gateway for hosted assistants that use Ratatoskr",
     },
     Component {
         name: "ratatoskr-calls",
+        channels: &["ratatoskr-calls"],
         programs: &[
             program("rtk-calls-media", "rtk-calls"),
             program("rtk-forwarder", "rtk-calls"),
@@ -132,7 +145,8 @@ pub fn fixtures(program: &Program, tree: &str) -> Vec<String> {
 /// What a signer is asked to sign: `rtkd release-sign` takes the file and the version.
 #[derive(Debug, Serialize)]
 pub struct Packaged {
-    pub component: &'static str,
+    /// The component, or the program that is released alone.
+    pub name: &'static str,
     pub file: String,
     /// The release line's number for this version (§7.8 compares these to refuse a rollback).
     pub version: u64,
@@ -154,7 +168,7 @@ pub fn release_number(version: &str) -> Result<u64, String> {
 }
 
 /// Package every component from the programs in `binaries`, and list the results in
-/// `packages.json`. `channels` holds each component's `<name>.rce`; a public release needs them.
+/// `packages.json`. `channels` holds each release line's `<name>.rce`; a public release needs them.
 pub fn all(
     root: &Path,
     metadata: &Metadata,
@@ -164,6 +178,7 @@ pub fn all(
 ) -> Result<Vec<Packaged>, String> {
     let version = env!("CARGO_PKG_VERSION");
     let number = release_number(version)?;
+    let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
     std::fs::create_dir_all(output).map_err(|e| e.to_string())?;
     let documents = tempfile::tempdir_in(output).map_err(|e| e.to_string())?;
     license::stage(root, &workspace::packages()?, documents.path())?;
@@ -200,19 +215,32 @@ pub fn all(
                 ar(&members),
             )
         } else {
-            let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
             (
                 format!("{}-{version}-{platform}.tar.gz", component.name),
                 tree,
             )
         };
-        std::fs::write(output.join(&file), &bytes).map_err(|e| format!("{file}: {e}"))?;
-        packaged.push(Packaged {
-            component: component.name,
-            file,
-            version: number,
-            sha256: supply::digest(&bytes),
-        });
+        let mut add = |name, file: String, bytes: Vec<u8>| -> Result<(), String> {
+            std::fs::write(output.join(&file), &bytes).map_err(|e| format!("{file}: {e}"))?;
+            packaged.push(Packaged {
+                name,
+                file,
+                version: number,
+                sha256: supply::digest(&bytes),
+            });
+            Ok(())
+        };
+        add(component.name, file, bytes)?;
+        for program in component.programs().filter(|p| p.released_alone) {
+            let path = binaries.join(program.file_name());
+            let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let file = format!(
+                "{}-{version}-{platform}{}",
+                program.name,
+                std::env::consts::EXE_SUFFIX
+            );
+            add(program.name, file, bytes)?;
+        }
     }
     let list = serde_json::to_vec_pretty(&packaged).map_err(|e| e.to_string())?;
     std::fs::write(output.join("packages.json"), list).map_err(|e| e.to_string())?;
@@ -255,11 +283,13 @@ fn stage(
         copy(&documents.join(name), &directory.join(name))?;
     }
     if let Some(channels) = channels {
-        let name = format!("{}.rce", component.name);
-        copy(
-            &channels.join(&name),
-            &staging.join("usr/share/ratatoskr/channels").join(&name),
-        )?;
+        for line in component.channels {
+            let name = format!("{line}.rce");
+            copy(
+                &channels.join(&name),
+                &staging.join("usr/share/ratatoskr/channels").join(&name),
+            )?;
+        }
     }
     Ok(staged)
 }

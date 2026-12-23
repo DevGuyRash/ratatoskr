@@ -81,9 +81,6 @@ struct State {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Positions(BTreeMap<DeviceId, Vec<(u64, u64)>>);
 impl Positions {
-    fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
     fn count(&self) -> u64 {
         let ranges = self.0.values().flatten();
         ranges.map(|(from, to)| to - from + 1).sum()
@@ -213,6 +210,8 @@ pub struct ArchivedMessage {
     pub thread: ThreadId,
     pub kind: Kind,
     pub at: Timestamp,
+    /// Whether the host could read it where it was sent (§6.2).
+    pub host_readable: bool,
     pub body: crate::SealedBodyView,
 }
 /// This endpoint's archive of a space.
@@ -887,7 +886,10 @@ pub(crate) fn receive_page(
         &aad,
         &control.sealed,
     )?)?;
-    if page.items.len() > PAGE_LOG || page.authors.len() > PAGE_ITEMS {
+    if page.items.len() > PAGE_LOG
+        || page.authors.len() > PAGE_ITEMS
+        || !in_order(&page.items, ask.after)
+    {
         return Err(Outcome::Malformed.into());
     }
     for facts in page.authors {
@@ -912,8 +914,10 @@ pub(crate) fn receive_page(
             continue;
         }
         // Whoever asks this device later gets the same account of the space.
+        let account =
+            |ctx: &Ctx<'_>| sequenced(ctx.tx, space, item.seq, item.sender, item.position);
         if !ctx.tx.exists(LOG, &seq_key(space, item.seq))? {
-            sequenced(ctx.tx, space, item.seq, item.sender, item.position)?;
+            account(ctx)?;
         }
         let Some(message) = item.message else {
             if fetch.owed.remove(item.sender, item.position) {
@@ -931,6 +935,8 @@ pub(crate) fn receive_page(
             Err(Outcome::HeaderMismatch.into())
         })? {
             Ok(()) => {
+                // The message itself says who sent it, whatever another custodian said before.
+                account(ctx)?;
                 fetch.owed.remove(item.sender, item.position);
                 fetch.omitted.remove(item.sender, item.position);
             }
@@ -960,6 +966,19 @@ pub(crate) fn receive_page(
                 .put_with_secret(FETCH, space.as_bytes(), &fetch, Some(seed.as_slice()))
         }
     }
+}
+
+/// Whether a page goes forward in the space's log and in each sender's chain. So no message stands
+/// for two positions, and one that is withheld leaves its position owed or declared omitted.
+fn in_order(items: &[Item], after: Seq) -> bool {
+    let mut last = after;
+    let mut positions = BTreeMap::new();
+    items.iter().all(|item| {
+        let forward = item.seq > last;
+        last = item.seq;
+        let before = positions.insert(item.sender, item.position);
+        forward && before.is_none_or(|before| before < item.position)
+    })
 }
 
 fn import(
@@ -1159,6 +1178,7 @@ impl Endpoint {
                     thread: header.thread,
                     kind: header.kind.clone(),
                     at: entry.annotation.statement.delivered_at,
+                    host_readable: crate::transparent::travels(&record, &header.kind)?,
                     body: crate::SealedBodyView::of(&body, None, None),
                 });
                 Ok(true)
@@ -1166,5 +1186,35 @@ impl Endpoint {
             Ok(messages)
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A custodian that names one message twice, or a sender's positions out of order, could clear
+    /// what it withholds without saying so.
+    #[test]
+    fn a_page_goes_forward_in_the_log_and_in_every_chain() {
+        let [one, other] = [1, 2].map(|n| DeviceId::from_bytes([n; 16]));
+        let page = |items: &[(u64, DeviceId, u64)]| {
+            let items: Vec<Item> = items
+                .iter()
+                .map(|&(seq, sender, position)| Item {
+                    seq: Seq(seq),
+                    sender,
+                    position,
+                    message: None,
+                })
+                .collect();
+            in_order(&items, Seq(4))
+        };
+        assert!(page(&[]));
+        assert!(page(&[(5, one, 3), (6, other, 1), (9, one, 4)]));
+        assert!(!page(&[(5, one, 3), (5, one, 4)]), "one message, twice");
+        assert!(!page(&[(5, one, 3), (6, one, 3)]), "one position, twice");
+        assert!(!page(&[(5, one, 4), (6, one, 3)]), "backwards");
+        assert!(!page(&[(4, one, 3)]), "of the page before");
     }
 }
