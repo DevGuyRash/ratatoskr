@@ -17,7 +17,7 @@ use crate::endpoint::Ctx;
 use crate::facts::{self, PrincipalFacts};
 use crate::{BrokerClient, Endpoint, KtSource, MemberPosture, Result};
 use rtk_proto::{DeviceCertificate, Signed};
-use rtk_types::{DurationMs, HasOutcome, Outcome, PrincipalId, SpaceId, Timestamp};
+use rtk_types::{DeviceId, DurationMs, HasOutcome, Outcome, PrincipalId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroizing;
@@ -50,6 +50,8 @@ const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 const STORED: &str = "stored-introductions";
 /// The members a Welcome introduces, by its commit.
 const FOR_WELCOME: &str = "welcome-introductions";
+/// Whom a newcomer met by the cards at the broker, by their blob.
+const MET: &str = "met-introductions";
 
 impl IdentityCard {
     /// This endpoint's own card.
@@ -276,8 +278,9 @@ fn size(cards: &[IdentityCard]) -> Result<usize> {
     Ok(rtk_codec::to_vec(cards)?.len())
 }
 
-/// Who the Welcome of `newcomer` introduces, and how. Refused when the cards do not fit it and none
-/// are at the broker; `cas-conflict` when those there are out of date, and have to be left again.
+/// Who the Welcome of `newcomer` introduces, and how. `cas-conflict` when the cards do not fit it and
+/// those at the broker, if any, are out of date: they have to be left there first
+/// ([`Endpoint::prepare_introductions`]).
 pub(crate) fn introductions(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
@@ -290,7 +293,10 @@ pub(crate) fn introductions(
             stored: None,
         });
     }
-    let stored: Stored = ctx.tx.get(STORED, space.as_bytes())?.ok_or(TOO_LARGE)?;
+    let stored: Stored = ctx
+        .tx
+        .get(STORED, space.as_bytes())?
+        .ok_or(Outcome::CasConflict)?;
     if stored.until < ctx.now.saturating_add(EXCHANGE) {
         return Err(Outcome::CasConflict.into());
     }
@@ -430,7 +436,7 @@ impl Endpoint {
                 }
                 match introductions(ctx, space, newcomer) {
                     Ok(_) => return Ok(None),
-                    Err(error) if matches!(error.outcome(), TOO_LARGE | Outcome::CasConflict) => {}
+                    Err(error) if error.outcome() == Outcome::CasConflict => {}
                     Err(error) => return Err(error),
                 }
                 let cards = members(ctx, space, newcomer)?;
@@ -525,16 +531,70 @@ impl Endpoint {
         failure.map_or(Ok(()), Err)
     }
 
-    /// Read who the members are where `welcome` says their cards are at the broker. Call it before
-    /// [`accept_welcome`](Self::accept_welcome), which checks the certificate of every member.
+    /// Meet the members `welcome` introduces, those at the broker included, before
+    /// [`accept_welcome`](Self::accept_welcome) checks the certificate of each. Whoever introduces
+    /// them may hold an old word of the log's, so with `kt` the log is asked itself about every member
+    /// whose lookup is older than an admission may rest on (§4.3 check (b)).
+    ///
+    /// `policy-input-stale` while the log does not answer for all of them. `not-admitted` when it no
+    /// longer lists a device a card shows as active: the Welcome is for a group that had it, so asking
+    /// again helps once the space has removed that device.
     pub async fn meet_members<B: BlobTransport>(
         &self,
         welcome: &crate::Welcome,
         blobs: &B,
+        kt: Option<&KtSource>,
     ) -> Result<()> {
-        let Some(place) = welcome.stored.clone() else {
+        let mut met = self.meet(welcome.introductions.clone()).await?;
+        if let Some(place) = welcome.stored.clone() {
+            let hash = place.hash;
+            // A step that waited for the log is taken again, and what was read is known by then.
+            let known = self.run(move |ctx| ctx.tx.get(MET, &hash)).await?;
+            met.extend(match known {
+                Some(known) => known,
+                None => {
+                    let space = welcome.invitation.statement.space;
+                    let met = self
+                        .meet(self.fetch_cards(space, place, blobs).await?)
+                        .await?;
+                    let shown = met.clone();
+                    self.run(move |ctx| ctx.tx.put(MET, &hash, &shown)).await?;
+                    met
+                }
+            });
+        }
+        let Some(kt) = kt else {
             return Ok(());
         };
+        let asked: Vec<_> = met.iter().map(|(member, _)| *member).collect();
+        let unanswered = self.refresh_old_lookups(kt, asked).await?;
+        if unanswered > 0 {
+            tracing::info!(target: "rtk_sdk", members = unanswered, "a join waits for the log's word on the members");
+            return Err(Outcome::PolicyInputStale.into());
+        }
+        self.run(move |ctx| {
+            for (member, devices) in met {
+                let Some(facts) = facts::load(ctx.tx, member)? else {
+                    continue;
+                };
+                for device in devices {
+                    if !facts.lists(ctx.tx, device, ctx.now, &ctx.inner.trust)? {
+                        tracing::warn!(target: "rtk_sdk", principal = %member, %device, "the log no longer lists a device of a member; asking to join again works once the space has removed it");
+                        return Err(Outcome::NotAdmitted.into());
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn fetch_cards<B: BlobTransport>(
+        &self,
+        space: SpaceId,
+        place: StoredIntroductions,
+        blobs: &B,
+    ) -> Result<Vec<IdentityCard>> {
         if place.size > MAX_STORED {
             return Err(TOO_LARGE.into());
         }
@@ -542,18 +602,31 @@ impl Endpoint {
             key: rtk_crypto::AttachmentKey::from_bytes(*place.key),
             ciphertext_hash: place.hash,
         };
-        let space = welcome.invitation.statement.space;
         let cards = self.fetch_sealed(space, &sealed, place.size, blobs).await?;
+        Ok(rtk_codec::from_slice_with_limits(
+            &cards,
+            rtk_codec::Limits {
+                max_size: cards.len(),
+                max_depth: 64,
+                max_seq_len: 1 << 16,
+            },
+        )?)
+    }
+
+    /// Take the cards of members, and say whose they are and which active devices they show.
+    async fn meet(&self, cards: Vec<IdentityCard>) -> Result<Vec<(PrincipalId, Vec<DeviceId>)>> {
         self.run_changed(move |ctx| {
-            let cards: Vec<IdentityCard> = rtk_codec::from_slice_with_limits(
-                &cards,
-                rtk_codec::Limits {
-                    max_size: cards.len(),
-                    max_depth: 64,
-                    max_seq_len: 1 << 16,
-                },
-            )?;
-            cards.into_iter().try_for_each(|card| card.take_member(ctx))
+            let mut met = Vec::new();
+            for card in cards {
+                let set = card
+                    .facts
+                    .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust);
+                if let Ok(set) = crate::receive::verdict(set)? {
+                    met.push((card.principal(), set.active_devices().collect()));
+                }
+                card.take_member(ctx)?;
+            }
+            Ok(met)
         })
         .await
     }

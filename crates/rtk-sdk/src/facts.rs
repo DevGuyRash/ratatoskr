@@ -386,6 +386,13 @@ impl PrincipalFacts {
         }))
     }
 
+    /// Whether the newest lookup is recent enough for an admission to rest on (§4.3 check (b)).
+    pub(crate) fn log_recent(&self, now: Timestamp, trust: &TrustAnchors) -> bool {
+        self.newest_lookup()
+            .and_then(|proof| proof.witnessed_at(&trust.kt, now))
+            .is_some_and(|at| now.saturating_since(at) <= rtk_types::defaults::KT_MAX_STALENESS)
+    }
+
     /// Whether the newest lookup stays fresh for half of what admissions allow, and shows every
     /// active device: what a daemon keeps true of its own principal and of whoever it admits.
     pub(crate) fn log_current(

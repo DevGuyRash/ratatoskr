@@ -779,7 +779,7 @@ impl Endpoint {
             return Ok(false);
         };
         let welcome: crate::space::Welcome = rtk_codec::from_slice(&welcome)?;
-        self.meet_members(&welcome, client).await?;
+        self.meet_members(&welcome, client, None).await?;
         self.accept_welcome(welcome).await?;
         Ok(true)
     }

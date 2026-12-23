@@ -527,7 +527,7 @@ async fn a_stranger_joins_300_members() {
     );
     carol
         .endpoint
-        .meet_members(&welcome, &client)
+        .meet_members(&welcome, &client, None)
         .await
         .unwrap();
     carol.endpoint.accept_welcome(welcome).await.unwrap();

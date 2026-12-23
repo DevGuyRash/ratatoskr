@@ -823,7 +823,7 @@ impl Endpoint {
                     if space::invitation_digest(&welcome.invitation)? != asked.invitation {
                         return Err(Outcome::PolicyDenied.into());
                     }
-                    self.meet_members(&welcome, client).await?;
+                    self.meet_members(&welcome, client, kt).await?;
                     self.run_changed(move |ctx| {
                         // A Welcome accepted before this step was recorded is not accepted again.
                         if !is_member(ctx, asked.space)? {

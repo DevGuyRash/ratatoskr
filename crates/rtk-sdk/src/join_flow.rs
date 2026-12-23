@@ -715,7 +715,7 @@ impl Endpoint {
                     (Phase::Welcome, JoinHandoff::Welcome(welcome))
                         if welcome.invitation.statement.space == space =>
                     {
-                        self.meet_members(welcome, client).await?;
+                        self.meet_members(welcome, client, kt).await?;
                     }
                     _ => {}
                 }
