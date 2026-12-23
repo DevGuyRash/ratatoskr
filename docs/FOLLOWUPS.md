@@ -221,6 +221,7 @@ Source review: `.git/review1-gpt-w2-secrets.md` R4 and its blocked-claim table. 
   - *What the PRD requires:* revoking the creating device or its principal ends what it created (§4.7). It does not say what holds when the device only leaves the space.
   - *What the code does now:* a gift ends for its holders once the device that made it is out of the space, and stays over if that device comes back, also after its own restore from a backup. Holders see that it ended and whom to ask for it again. `rtk leave` publishes these ends first and does not leave until the broker has them.
   - *Why:* nobody outside a space can have a revocation published in it, so a secret that went on would be out of its creator's reach. A restored device may have forgotten what it had revoked. The cost is that a restore ends good gifts too, and the person has to give them again.
+- **A space's retention ceiling can end a secret before the expiry its creator confirmed.** The creator's copy of the message burns at the ceiling, and that ends the secret for everybody. `secret.put` does not say so yet; it should show the earlier end.
 - **The broker sees that a secret was rotated (decided 23 December 2026).** The journal entry above names the handle and the generation that ended. The broker already saw handles in revocations; now it also learns how often one is rotated, never what it is or for whom. Without that entry, a recipient could not tell a newer value it may not read from an unrelated message.
 
 ## Webhooks

@@ -1535,9 +1535,14 @@ fn burn_refusal(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<Option<Outcome>> {
     Ok(None)
 }
 
-/// A waiting `secret` message whose secret ended since it was queued is not sent (§7.11).
+/// A waiting `secret` message whose secret ended since it was queued is not sent (§7.11). One that
+/// was handed to the broker before may be sequenced already, so it stays in the sender chain and
+/// goes out again: its readers learn the end from the journal.
 fn secret_refusal(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<Option<Outcome>> {
-    if entry.meta.kind != Kind::Secret || !matches!(entry.kind, EntryKind::Message) {
+    if entry.meta.kind != Kind::Secret
+        || !matches!(entry.kind, EntryKind::Message)
+        || crate::transmission::attempted(ctx, entry.id)?
+    {
         return Ok(None);
     }
     let body = crate::store::stored_body(&pending_body(ctx.tx, entry)?)?;

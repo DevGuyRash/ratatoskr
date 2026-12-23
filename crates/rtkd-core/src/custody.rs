@@ -592,7 +592,7 @@ enum Command {
         recovery: rtk_crypto::X25519Public,
         declaration: String,
         /// The secrets that may go in, as the daemon found them to stand.
-        standing: std::collections::BTreeSet<SecretHandleId>,
+        standing: std::collections::BTreeSet<(SecretHandleId, rtk_types::Generation)>,
     },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -963,7 +963,7 @@ impl CustodianPeer {
         &self,
         recovery: rtk_crypto::X25519Public,
         declaration: String,
-        standing: std::collections::BTreeSet<SecretHandleId>,
+        standing: std::collections::BTreeSet<(SecretHandleId, rtk_types::Generation)>,
     ) -> Result<(
         rtk_proto::CustodyBackup,
         Vec<(SecretHandleId, rtk_types::SpaceId)>,
