@@ -136,8 +136,8 @@ impl Pair {
         };
         until("Bob is admitted", || async {
             let progress = completed(self.bob.call::<ops::RequestGet>(&asked).await);
-            assert_eq!(progress.outcome, None, "{progress:?}");
-            progress.accepted
+            assert_eq!(progress.status.outcome, None, "{progress:?}");
+            progress.status.accepted
         })
         .await;
     }
