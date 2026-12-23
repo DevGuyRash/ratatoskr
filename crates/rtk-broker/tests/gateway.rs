@@ -763,8 +763,7 @@ async fn post_scenario(env: Env) {
         corr: 0,
         body: rtk_codec::to_vec(&other).unwrap(),
     });
-    let refused = client.call_frame(ask).await.open::<rtk_proto::Refused>();
-    assert_eq!(refused.unwrap().outcome, Outcome::NotFound);
+    assert_eq!(post(&client.call_frame(ask).await), PostAnswer::Gone);
 
     // A live member and declared gateway loses both read and evidence access when read is
     // removed from its current role, even though its device/session remains valid.

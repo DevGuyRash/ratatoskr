@@ -255,16 +255,17 @@ where
                     .await
                     .map_err(|e| BrokerError::from_outcome(&e))?;
                 self.posters.note(space);
+                let unknown = || BrokerError::refused(Outcome::OutcomeUnknown { reason: None });
                 let standing = match posted {
                     PostResult::Refused => return Err(BrokerError::not_found()),
-                    PostResult::InDoubt => {
-                        return Err(BrokerError::refused(Outcome::OutcomeUnknown {
-                            reason: None,
-                        }));
-                    }
+                    PostResult::InDoubt => return Err(unknown()),
                     PostResult::Stands(_, standing) => standing,
                 };
-                rtk_codec::to_vec(&answer(&store, claim, standing, &signer).await?)?
+                // It is there, whatever keeps this broker from saying how it stands.
+                let answer = answer(&store, claim, Some(standing), &signer)
+                    .await
+                    .map_err(|_| unknown())?;
+                rtk_codec::to_vec(&answer)?
             }
             STANDING => {
                 let signed: Signed<PostRequest> = crate::wire::decode(&request.frame.body)?;
@@ -277,8 +278,7 @@ where
                 let standing = store
                     .gateway_standing(&claim, request.caller.principal)
                     .await
-                    .map_err(|e| BrokerError::from_outcome(&e))?
-                    .ok_or_else(BrokerError::not_found)?;
+                    .map_err(|e| BrokerError::from_outcome(&e))?;
                 rtk_codec::to_vec(&answer(&store, claim, standing, &signer).await?)?
             }
             _ => return Err(BrokerError::refused(Outcome::CapabilityAbsent)),
@@ -295,7 +295,7 @@ where
 async fn answer<P, J>(
     store: &rtk_links::serving::LinkStore<'_, P, J>,
     claim: PostRequest,
-    standing: Standing,
+    standing: Option<Standing>,
     signer: &BrokerSigner<'_>,
 ) -> BrokerResult<PostAnswer>
 where
@@ -303,8 +303,9 @@ where
     J: JournalStore + Clone + 'static,
 {
     Ok(match standing {
-        Standing::Waiting => PostAnswer::Waiting,
-        Standing::Redeemed { redemption, .. } => PostAnswer::Redeemed(
+        None => PostAnswer::Gone,
+        Some(Standing::Waiting) => PostAnswer::Waiting,
+        Some(Standing::Redeemed { redemption, .. }) => PostAnswer::Redeemed(
             store
                 .post_permit(claim, redemption, signer)
                 .await

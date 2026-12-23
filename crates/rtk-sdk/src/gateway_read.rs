@@ -604,6 +604,7 @@ impl crate::BrokerClient {
         loop {
             match rtk_codec::from_slice(&answer.body).map_err(|_| unknown())? {
                 PostAnswer::Redeemed(permit) => return Ok(permit),
+                PostAnswer::Gone => return Err(Outcome::NotFound.into()),
                 PostAnswer::Waiting => {}
             }
             answer = loop {
@@ -619,11 +620,9 @@ impl crate::BrokerClient {
                         claim.clone(),
                     )
                     .await;
-                match asked {
-                    Ok(answer) => break answer,
-                    Err(error) if error.outcome() == Outcome::NotFound => return Err(error),
-                    // It is queued, so a fault on the way to the answer is none.
-                    Err(_) => {}
+                // It is queued, so an error on the way to the answer says nothing of it.
+                if let Ok(answer) = asked {
+                    break answer;
                 }
             };
         }

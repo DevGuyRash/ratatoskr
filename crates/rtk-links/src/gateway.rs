@@ -58,14 +58,16 @@ impl Statement for PostPermit {
         StatementClass::new("ratatoskr.gateway.post-permit/1", KeyClass::Broker)
     }
 }
-/// What the broker tells a gateway of its post. A post that was refused, or that nobody took in
-/// time, is not found.
+/// What the broker tells a gateway of its post once it was queued. An error in its place is a
+/// fault, or about the gateway itself, and never a verdict on the post.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PostAnswer {
     /// It waits for its receiver; the gateway asks again.
     Waiting,
     /// The link was redeemed for it.
     Redeemed(Signed<PostPermit>),
+    /// It was refused, its link ended, or nobody took it in time: nothing was or will be redeemed.
+    Gone,
 }
 pub struct GatewayStore {
     private: rtk_store::EndpointStore,
