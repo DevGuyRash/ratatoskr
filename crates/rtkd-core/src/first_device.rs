@@ -40,8 +40,11 @@ const PAGE: &str = include_str!("first_device/passkey.html");
 /// Enroll this computer as the first device of the person `invitation` invites. The state directory
 /// has to be connected to the organization's server (`rtk connect`) and unused otherwise.
 pub async fn enroll(state: &Path, invitation: &str) -> Result<()> {
-    let handoff = TicketHandoff::parse(invitation)
-        .map_err(|_| Error::malformed("invitation: copy it whole, with the part after `#`"))?;
+    let parse = || {
+        TicketHandoff::parse(invitation)
+            .map_err(|_| Error::malformed("invitation: copy it whole, with the part after `#`"))
+    };
+    let handoff = parse()?;
     if handoff.ticket.mode != rtk_identity::EnrollmentMode::HumanFirstDevice {
         return Err(Error::refused(
             Outcome::PolicyDenied,
@@ -54,16 +57,19 @@ pub async fn enroll(state: &Path, invitation: &str) -> Result<()> {
     let keys = runtime.identity_keys()?;
     let controllers = crate::identity::controller_set(&keys)?;
     let recipient = X25519Secret::generate(&mut OsRng);
-    let present = |confirmation, authentication| {
-        endpoint.present_enrollment_ticket(
-            handoff.ticket.clone(),
-            controllers.clone(),
-            Some(recipient.public_key()),
-            confirmation,
-            authentication,
-        )
+    let present = async |confirmation, authentication| {
+        endpoint
+            .present_enrollment_ticket(
+                parse()?.ticket,
+                controllers.clone(),
+                Some(recipient.public_key()),
+                confirmation,
+                authentication,
+            )
+            .await
+            .map_err(domain)
     };
-    let proposal = match present(None, None).await.map_err(domain)? {
+    let proposal = match present(None, None).await? {
         TicketPresented::Ceremony(proposal) => proposal,
         // Everything was confirmed before, and the organization's answer got lost.
         TicketPresented::Presentation(presentation) => {
@@ -120,9 +126,7 @@ pub async fn enroll(state: &Path, invitation: &str) -> Result<()> {
     .map_err(domain)?;
     let authentication = authenticate(shown.proposal.principal, challenge).await?;
     let TicketPresented::Presentation(presentation) =
-        present(Some(confirmation.clone()), Some(authentication))
-            .await
-            .map_err(domain)?
+        present(Some(confirmation.clone()), Some(authentication)).await?
     else {
         return Err(Error::denied("first-device presentation"));
     };

@@ -133,6 +133,8 @@ impl Clock for PausableClock {
     }
 }
 
+const TEAM: rtk_policy::SpaceTemplate = rtk_policy::SpaceTemplate::Team;
+
 impl Fixture {
     pub async fn new() -> Self {
         Self::with_members(3).await
@@ -141,21 +143,32 @@ impl Fixture {
     pub async fn with_members(count: usize) -> Self {
         Self::with_broker_clock(count, Arc::new(SystemClock)).await
     }
+    /// [`Fixture::new`] with a community space, whose holders of `admit` answer join requests.
+    pub async fn community() -> Self {
+        let template = rtk_policy::SpaceTemplate::Community;
+        Self::build(3, &[], Arc::new(SystemClock), false, template).await
+    }
     /// The fixture with `count` member daemons, those at `humans` enrolled as human principals.
     /// Every other member is an agent.
     pub async fn with_humans(count: usize, humans: &[usize]) -> Self {
-        Self::build(count, humans, Arc::new(SystemClock), false).await
+        Self::build(count, humans, Arc::new(SystemClock), false, TEAM).await
     }
     /// The fixture with `count` member daemons whose broker reads `clock`.
     pub async fn with_broker_clock(count: usize, clock: Arc<dyn Clock>) -> Self {
-        Self::build(count, &[], clock, false).await
+        Self::build(count, &[], clock, false, TEAM).await
     }
     /// The fixture whose last member the others never met: no identity facts of it are held
     /// anywhere but at itself, and it holds none of theirs.
     pub async fn with_stranger(count: usize) -> Self {
-        Self::build(count, &[], Arc::new(SystemClock), true).await
+        Self::build(count, &[], Arc::new(SystemClock), true, TEAM).await
     }
-    async fn build(count: usize, humans: &[usize], clock: Arc<dyn Clock>, stranger: bool) -> Self {
+    async fn build(
+        count: usize,
+        humans: &[usize],
+        clock: Arc<dyn Clock>,
+        stranger: bool,
+        template: rtk_policy::SpaceTemplate,
+    ) -> Self {
         let dirs: Vec<_> = (0..count).map(|_| tempfile::tempdir().unwrap()).collect();
         let a = Arc::new(EndpointRuntime::open(dirs[0].path()).await.unwrap());
         let anchor = a.broker_anchor().await.unwrap();
@@ -447,9 +460,7 @@ impl Fixture {
         let space = members[0]
             .endpoint()
             .create_space(
-                members[0]
-                    .release_template(rtk_policy::SpaceTemplate::Team)
-                    .unwrap(),
+                members[0].release_template(template).unwrap(),
                 rtk_sdk::SpaceKind::Group,
             )
             .await

@@ -223,6 +223,90 @@ async fn an_operator_brings_a_gateway_into_service_and_takes_it_out_again() {
     gateway.stop().await;
 }
 
+/// §13.5, §17.4 (R1): somebody who can send a header and a body, and nothing else, leaves a message
+/// in a drop box that the gateway serves for its creator.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_header_only_client_leaves_a_message_in_a_drop_box_of_the_gateway() {
+    let ca = rtk_testkit::TestCa::new();
+    let organization = Organization::start().await;
+    let mut gateway = GatewayService::new(&organization.connection(), &ca).await;
+    gateway.ask("declare", &[OPERATOR, INFRASTRUCTURE]).unwrap();
+    let principal = enroll(&organization, &gateway);
+    gateway.start().await;
+    let space = organization.space("suggestions");
+    join(&organization, &gateway, space).await;
+
+    // No default role holds the right to create L3 links; the owner gives it by a role.
+    let role = organization.reply(
+        "role.create",
+        &json!({
+            "space": space, "role": "gateway-publisher", "if_generation": 0,
+            "rights": ["link:create:L3"], "constraints": [],
+            "holders": [organization.rtk(&["up"])["principal"]], "parents": [],
+            "expires": null, "reason": "links served by our gateway", "stop": [],
+        }),
+    );
+    assert_eq!(role["outcome"], "durably-queued", "{role}");
+    let expiry =
+        rtk_env::Clock::now(&rtk_env::SystemClock).saturating_add(DurationMs::from_mins(50));
+    let request = json!({
+        "space": space, "level": "L3", "verb": "post", "mode": "repeatable", "messages": [],
+        "expiry": expiry, "rights": [], "uses": 2, "gateway": principal,
+        "gateway_endpoint": {
+            "origin": gateway.origin, "operator": OPERATOR, "infrastructure": INFRASTRUCTURE,
+            "host_independent": true,
+        },
+    });
+    let mut created = Value::Null;
+    until("the role lets its holder create L3 links", || {
+        created = organization.reply("link.create", &request);
+        created["status"] == "completed"
+    })
+    .await;
+    let created = &created["result"];
+    let link = created["link"].clone();
+    let url = created["share_url"].as_str().unwrap();
+    let path = url.strip_prefix(gateway.origin.as_str()).unwrap();
+    let authorization = created["authorization"].as_str().unwrap();
+    gateway.stop().await;
+    gateway.add_link(created);
+    gateway.start().await;
+
+    // Without the credential, or with another, there is nothing here.
+    let curl = Curl::new(&gateway, &ca);
+    let wrong = format!("Bearer {}", "A".repeat(22));
+    for bearer in [None, Some(wrong.as_str())] {
+        assert_eq!(curl.deposit(path, bearer, "let me in", None).0, 404);
+    }
+    let first = curl.deposit(path, Some(authorization), "a first suggestion", Some("one"));
+    assert_eq!(first.0, 200, "{}", first.1);
+    // A client that lost the answer asks again, and leaves nothing twice.
+    let again = curl.deposit(path, Some(authorization), "a first suggestion", Some("one"));
+    assert_eq!(again, first);
+    let second = curl.deposit(path, Some(authorization), "a second suggestion", None);
+    assert_eq!(second.0, 200, "{}", second.1);
+    let mut left = Vec::new();
+    until("both suggestions are in the space", || {
+        left = organization
+            .messages(space)
+            .into_iter()
+            .filter(|message| message["kind"] == "external")
+            .collect();
+        left.len() == 2
+    })
+    .await;
+    for message in &left {
+        let text = message["text"].as_str().unwrap();
+        assert!(text.ends_with("suggestion"), "{message}");
+    }
+    let explained = organization.operation("link.get", &json!({"link": link}));
+    assert_eq!(explained["redemptions"], 2, "{explained}");
+    // Its quota is used.
+    let third = curl.deposit(path, Some(authorization), "one too many", None);
+    assert_eq!(third.0, 404);
+    gateway.stop().await;
+}
+
 /// What the R1 contract asks of a delegate that can only send a header and a `POST` (§17.4).
 async fn exercise(
     organization: &Organization,
@@ -324,8 +408,21 @@ async fn exercise(
     assert_ne!(status, 200);
 }
 
-/// §3.4 path 4, §13.6: a gateway on the host's side is refused where the host must not read, and
-/// named for what it is elsewhere.
+/// Ask to join `space` and wait for the end of it; returns whether the gateway was admitted.
+async fn ask_to_join(gateway: &GatewayService, space: SpaceId) -> bool {
+    let asked = gateway.ask("join", &[&space.to_string(), ""]).unwrap();
+    let request = asked["reply"]["result"]["request"].clone();
+    let mut progress = Value::Null;
+    until("the join ends", || {
+        progress = gateway.call("request.get", &json!({"space": space, "request": request}));
+        progress["accepted"] == true || progress["outcome"] != Value::Null
+    })
+    .await;
+    progress["accepted"] == true
+}
+
+/// §3.4 path 4, §13.6: a gateway on the host's side is kept out of a space whose content the host
+/// must not read. The same gateway is let in from infrastructure of its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_host_operated_gateway_is_kept_out_of_a_host_confidential_space() {
     let ca = rtk_testkit::TestCa::new();
@@ -337,27 +434,16 @@ async fn a_host_operated_gateway_is_kept_out_of_a_host_confidential_space() {
         .unwrap();
     enroll(&organization, &gateway);
     gateway.start().await;
+    // Such a space takes a request by hand only after a comparison of codes, so a rule admits.
     let space = organization.host_confidential_space("host must not read");
-    let asked = gateway.ask("join", &[&space.to_string(), ""]).unwrap();
-    let request = asked["reply"]["result"]["request"].clone();
-    let mut shown = Value::Null;
-    until("the approver sees the request", || {
-        let page = organization.operation(
-            "join.list",
-            &json!({"space": space, "cursor": null, "limit": 50}),
-        );
-        shown = page["items"][0].clone();
-        !shown.is_null()
-    })
-    .await;
-    assert_eq!(shown["destinations"][0]["host_operated"], true);
-    // Even an approval does not let it in.
-    organization.decide_join(&request);
-    until("the join ends", || {
-        let progress = gateway.call("request.get", &json!({"space": space, "request": request}));
-        assert_eq!(progress["accepted"], false);
-        progress["outcome"] != Value::Null
-    })
-    .await;
+    organization.admit_members_by_rule(space);
+    assert!(!ask_to_join(&gateway, space).await);
+    let told = organization.label_text(space);
+    assert!(!told.contains(&format!("gateway {OPERATOR}")), "{told}");
+    gateway.stop().await;
+
+    gateway.ask("declare", &[OPERATOR, INFRASTRUCTURE]).unwrap();
+    gateway.start().await;
+    assert!(ask_to_join(&gateway, space).await);
     gateway.stop().await;
 }

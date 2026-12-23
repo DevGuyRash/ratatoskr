@@ -13,7 +13,7 @@ use rtk_net::{Destination, Limits};
 use rtk_policy::SpaceTemplate;
 use rtk_proto::PrincipalKind;
 use rtk_sdk::{
-    BrokerClient, SpaceKind,
+    BrokerClient, SpaceKind, WssConnector,
     links::{DropSpec, LinkCreate, LinkCredential},
 };
 use rtk_types::{DurationMs, HasOutcome, LinkLevel, MessageRef, Outcome, SpaceId};
@@ -2208,21 +2208,6 @@ async fn published_cards_disclose_org_enrollment_only_for_managed_agents() {
     }
 }
 
-/// A client of `member` at the world's broker.
-async fn attach(world: &World, member: &Member) -> BrokerClient {
-    let client = BrokerClient::start_bootstrap(
-        member.endpoint.clone(),
-        WssConnector::new(
-            loopback_network(&world.ca, world.pki.clock.clone(), &[world.port]),
-            Destination::parse(&format!("wss://127.0.0.1:{}/v1/ws", world.port)).unwrap(),
-            Limits::default(),
-        ),
-    );
-    client.connected(WAIT).await.unwrap();
-    client.register_endpoint_state().await.unwrap();
-    client
-}
-
 /// A community space of Alice's with its card in the directory.
 async fn listed_community(world: &World) -> SpaceId {
     let space = bare_space_of(world, SpaceTemplate::Community).await;
@@ -2253,7 +2238,8 @@ async fn strangers_complete_a_join_request() {
     let space = listed_community(&world).await;
     let alice = &world.alice.endpoint;
     let carol = Member::enroll(&world.pki, 7411, PrincipalKind::Human).await;
-    let c = attach(&world, &carol).await;
+    let c = session(&world, &carol).await;
+    c.register_endpoint_state().await.unwrap();
     for (one, other) in [
         (alice, carol.principal),
         (&carol.endpoint, world.alice.principal),
@@ -2424,7 +2410,8 @@ async fn an_admission_agent_admits_by_rule_and_the_mark_outlives_the_rule() {
     .await
     .unwrap();
     let carol = Member::enroll(&world.pki, 7412, PrincipalKind::Human).await;
-    let c = attach(&world, &carol).await;
+    let c = session(&world, &carol).await;
+    c.register_endpoint_state().await.unwrap();
     common::introduce(&world.alice, &carol).await;
     let request = rtk_types::RequestId::from_bytes([78; 16]);
     let sealed = carol

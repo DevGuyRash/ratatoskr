@@ -3,11 +3,11 @@
 #![cfg(unix)]
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
-#[path = "support/broker_pki.rs"]
+#[path = "../../rtk-e2e/tests/support/broker_pki.rs"]
 mod pki;
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
 mod sdk;
-#[path = "../../rtk-ffi/tests/support/surface.rs"]
+#[path = "support/surface.rs"]
 mod surface;
 
 use common::{Backend, Env, Start, WAIT};

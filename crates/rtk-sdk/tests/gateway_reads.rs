@@ -281,8 +281,10 @@ where
         serving_only: true,
         admission_key: None,
     };
-    delegate
-        .prepare_l3_read(declaration, recipients.clone())
+    let request = rtk_types::RequestId::from_bytes([83; 16]);
+    member
+        .endpoint
+        .prepare_l3_read(declaration, request, recipients.clone())
         .await
         .unwrap();
     assert_eq!(

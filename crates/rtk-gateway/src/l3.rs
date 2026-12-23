@@ -1,9 +1,9 @@
 //! L3 generated-header-credential path. No web-session or chosen-password substitute exists.
-use crate::{Error, Gateway, Result, classification::Assistant};
+use crate::{Error, Gateway, Result, classification::Assistant, server::random_request};
 use bytes::Bytes;
 use http::{HeaderMap, Method, Response};
 use rtk_sdk::services::{
-    crypto::{self, rand_core::RngCore as _},
+    crypto,
     links::{
         self, LinkVerb,
         gateway::GatewayStore,
@@ -13,13 +13,11 @@ use rtk_sdk::services::{
     store::EndpointStore,
     types::{HasOutcome, LinkId, Outcome, RequestId},
 };
-use rtk_sdk::{DelegateContext, DelegatedEndpoint};
 use std::sync::Arc;
 use zeroize::Zeroizing;
 pub(crate) struct InstalledLink {
     store: GatewayStore,
     declaration: Declaration,
-    delegated: DelegatedEndpoint,
     assistant: Option<Assistant>,
     services: Vec<String>,
 }
@@ -29,7 +27,6 @@ impl Gateway {
     pub async fn install_link(
         &self,
         link: NewLink,
-        context: DelegateContext,
         assistant: Option<Assistant>,
         services: Vec<String>,
         private: EndpointStore,
@@ -67,7 +64,6 @@ impl Gateway {
             Arc::new(InstalledLink {
                 store,
                 declaration,
-                delegated: self.endpoint.delegate(context),
                 assistant,
                 services,
             }),
@@ -129,14 +125,13 @@ impl Gateway {
                     .serve(
                         request,
                         async {
-                            binding.delegated.link_facts(d.clone()).await.map_err(|e| {
+                            self.endpoint.link_facts(d.clone()).await.map_err(|e| {
                                 links::Error::new(e.outcome(), "current gateway facts")
                             })
                         },
                         || async {
-                            binding
-                                .delegated
-                                .prepare_l3_read(d.clone(), recipient)
+                            self.endpoint
+                                .prepare_l3_read(d.clone(), random_request(), recipient)
                                 .await
                                 .map_err(|e| {
                                     links::Error::new(e.outcome(), "gateway disclosure refused")
@@ -201,8 +196,7 @@ impl Gateway {
                 id,
                 Zeroizing::new(body.to_vec()),
                 async {
-                    binding
-                        .delegated
+                    self.endpoint
                         .link_facts(binding.declaration.clone())
                         .await
                         .map_err(|e| links::Error::new(e.outcome(), "current gateway facts"))
@@ -231,15 +225,15 @@ impl Gateway {
 /// The deposit a request names. With an `Idempotency-Key`, the same key and content under the
 /// same credential are the same deposit; without one, every request is a deposit of its own.
 fn request_id(headers: &HeaderMap, authorization: Option<&str>, body: &[u8]) -> Result<RequestId> {
-    let mut id = [0; 16];
-    match headers.get("idempotency-key") {
+    Ok(match headers.get("idempotency-key") {
         Some(key) => {
             let credential = authorization.ok_or(Outcome::NotFound)?;
             let mut named = crypto::sha256(key.as_bytes()).to_vec();
             named.extend_from_slice(&crypto::sha256(body));
+            let mut id = [0; 16];
             id.copy_from_slice(&crypto::hmac_sha256(credential.as_bytes(), &named)[..16]);
+            RequestId::from_bytes(id)
         }
-        None => crypto::OsRng.fill_bytes(&mut id),
-    }
-    Ok(RequestId::from_bytes(id))
+        None => random_request(),
+    })
 }

@@ -30,9 +30,16 @@ pub struct DelegateFile {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LinkFile {
+    /// The creation its creator signed, as `rtk link create` prints it.
     pub creation: PathBuf,
+    /// A private file with the `Authorization` value its readers send.
     pub credential: PathBuf,
-    pub delegate: DelegateFile,
+    /// The assistant the link is for, if it reads through one that has to be examined.
+    #[serde(default)]
+    pub assistant: Option<crate::classification::Assistant>,
+    /// Services besides the gateway that see what the link's readers fetch (§13.6).
+    #[serde(default)]
+    pub services: Vec<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -378,12 +385,6 @@ async fn serve(
             Ok(())
         });
     }
-    tasks.spawn(control::serve(
-        service.operator,
-        gateway.clone(),
-        Arc::new(config.clone()),
-        shutdown.clone(),
-    ));
     tasks.spawn(
         gateway
             .clone()
@@ -418,7 +419,9 @@ async fn serve(
                     None => std::future::pending().await,
                 }
             } => result,
-            // One of them ending is either the operator's stop or a fault.
+            // Ends when the operator asks the gateway to stop.
+            stopped = control::serve(service.operator, &gateway, config) => stopped,
+            // None of these ends by itself unless something is wrong.
             joined = tasks.join_next() => joined
                 .unwrap_or(Ok(Ok(())))
                 .unwrap_or_else(|_| Err(Error::from(Outcome::Failed))),
@@ -532,26 +535,20 @@ async fn install_link(
 ) -> Result<()> {
     let credential = private_file(&link.credential)?;
     let credential = Zeroizing::new(
-        String::from_utf8(credential.to_vec()).map_err(|_| Error::from(Outcome::Malformed))?,
+        std::str::from_utf8(&credential)
+            .map_err(|_| Error::from(Outcome::Malformed))?
+            .trim_end()
+            .to_owned(),
     );
     let installed = gateway
         .broker
         .import_gateway_link(public_file(&link.creation)?, credential)
         .await?;
-    let registration = &link.delegate.registration;
-    let context = rtk_sdk::DelegateContext::new(
-        registration.principal,
-        token(&link.delegate.token_file)?,
-        registration.holder,
-        true,
-        rtk_sdk::services::types::RequestId::from_bytes([0; 16]),
-    );
     gateway
         .install_link(
             installed,
-            context,
-            registration.assistant.clone(),
-            registration.services.clone(),
+            link.assistant.clone(),
+            link.services.clone(),
             EndpointStore::open(config.state.join("link-reads.db"))?,
             broker_key,
         )

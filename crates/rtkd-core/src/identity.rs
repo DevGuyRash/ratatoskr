@@ -20,7 +20,7 @@ use rtk_sdk::{
     BrokerClient, ControllerWrite, Endpoint, IdentityOutcome, LinkProposal, TicketHandoff,
     TicketPresented,
 };
-use rtk_types::{Outcome, ProposalId};
+use rtk_types::{HasOutcome as _, Outcome, ProposalId};
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;

@@ -64,12 +64,12 @@ impl Parent {
             task: MessageRef {
                 space,
                 seq: rtk_types::Seq(0),
-                header_digest: rtk_types::HeaderDigest([0; 32]),
+                header_digest: rtk_types::HeaderDigest::from_bytes([0; 32]),
             },
             secret: MessageRef {
                 space,
                 seq: rtk_types::Seq(0),
-                header_digest: rtk_types::HeaderDigest([0; 32]),
+                header_digest: rtk_types::HeaderDigest::from_bytes([0; 32]),
             },
         };
         parent.task = parent.say(shared, TASK).await;

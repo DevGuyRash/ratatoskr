@@ -823,7 +823,7 @@ fn private_error(error: rtk_sdk::SdkError) -> Error {
         _ => error.into(),
     }
 }
-fn random_request() -> RequestId {
+pub(crate) fn random_request() -> RequestId {
     let mut bytes = [0; 16];
     rtk_sdk::services::crypto::rand_core::RngCore::fill_bytes(
         &mut rtk_sdk::services::crypto::OsRng,

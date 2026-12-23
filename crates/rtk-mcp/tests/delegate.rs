@@ -5,7 +5,7 @@
 #[path = "../../rtkd-core/tests/support/ops_daemon.rs"]
 mod support;
 
-use rtk_api::{dto::*, ops};
+use rtk_api::ops;
 use serde_json::{Value, json};
 use std::process::Stdio;
 use support::{Daemon, completed};

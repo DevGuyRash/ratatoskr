@@ -5,6 +5,7 @@
 //! machine was made there by a command or carried to it as a person would carry it.
 use serde_json::{Value, json};
 use std::{
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
@@ -116,6 +117,13 @@ impl Machine {
         });
         service
     }
+    /// Run this machine's daemon and bring its endpoint up. Returns its principal.
+    fn up(&self) -> (Service, String) {
+        let service = self.daemon();
+        let up = self.done(&["up"]);
+        assert_eq!(up["embedded_broker"], false);
+        (service, up["principal"].as_str().unwrap().to_owned())
+    }
     /// Take a file another machine's owner sent.
     fn receive(&self, from: &Path, name: &str) -> String {
         std::fs::copy(from, self.disk.path().join(name)).unwrap();
@@ -178,33 +186,184 @@ impl Server {
         });
         service
     }
-    /// A machine joined to this server, with an enrolled agent and its daemon.
-    fn enroll_agent(&self) -> (Machine, Service, String) {
+    /// A new machine whose user compared the connection file with what the operator told them.
+    fn join(&self) -> Machine {
         let machine = Machine::new();
         let file = machine.receive(&self.directory.join("connection.toml"), "connection.toml");
         let shown = machine.rtk(&["connect", &file]);
         assert_eq!(shown["installed"], false);
-        // A person compares what the file says with what the operator told them.
         assert_eq!(shown["connection"]["fingerprint"], self.fingerprint);
         let joined = machine.rtk(&["connect", &file, "--fingerprint", &self.fingerprint]);
         assert_eq!(joined["installed"], true, "{joined}");
-
-        let ticket = self.machine.done(&["enroll", "--issue-ticket"]);
-        let ticket = ticket["handoff"].as_str().unwrap();
-        let claim = machine.done(&["--start-daemon", "enroll", "--ticket", ticket]);
-        let redeem =
-            json!({"display_name": "", "link": {"step": "redeem-ticket", "claim": claim["claim"]}});
-        let approval = self
+        machine
+    }
+    fn invitation(&self, kind: &[&str]) -> String {
+        let ticket = self
             .machine
-            .done(&["enroll", "--args", &redeem.to_string()]);
-        let install = json!({"display_name": "", "link": {"step": "install", "approval": approval["approval"]}});
-        machine.done(&["--start-daemon", "enroll", "--args", &install.to_string()]);
-        let service = machine.daemon();
-        let up = machine.done(&["up"]);
-        assert_eq!(up["embedded_broker"], false);
-        let principal = up["principal"].as_str().unwrap().to_owned();
+            .done(&[&["enroll", "--issue-ticket"], kind].concat());
+        ticket["handoff"].as_str().unwrap().to_owned()
+    }
+    /// A joined machine with an enrolled agent and its daemon.
+    fn enroll_agent(&self) -> (Machine, Service, String) {
+        let machine = self.join();
+        let enrolled = machine.done(&[
+            "--start-daemon",
+            "enroll",
+            "--ticket",
+            &self.invitation(&[]),
+        ]);
+        assert!(enrolled["credential"].is_string(), "{enrolled}");
+        let (service, principal) = machine.up();
         (machine, service, principal)
     }
+    /// A joined computer whose owner enrolled it as their first device. Returns the recovery code
+    /// they wrote down.
+    fn enroll_person(&self) -> (Machine, Service, String, String) {
+        let machine = self.join();
+        let invitation = machine.disk.path().join("invitation");
+        std::fs::write(&invitation, self.invitation(&["--human"])).unwrap();
+        let mut client = machine
+            .command(rtkd())
+            .args(["device", "enroll", "--state-dir"])
+            .arg(&machine.state)
+            .arg("--invitation")
+            .arg(&invitation)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut typed = client.stdin.take().unwrap();
+        let mut said = BufReader::new(client.stdout.take().unwrap()).lines();
+        let mut line_with = |start: &str| {
+            let mut all = String::new();
+            for line in said.by_ref() {
+                let line = line.unwrap();
+                all.push_str(&line);
+                all.push('\n');
+                if let Some((_, rest)) = line.split_once(start) {
+                    return (all.clone(), rest.trim().to_owned());
+                }
+            }
+            panic!("the client never said {start:?}: {all}");
+        };
+        let (decision, code) = line_with("type: CONFIRM ");
+        assert!(
+            decision.contains("Losing every device and the recovery code loses this identity"),
+            "{decision}"
+        );
+        writeln!(typed, "CONFIRM {code}").unwrap();
+        let (_, page) = line_with("http://localhost:47654/");
+        Passkey::new().use_at(&format!("http://localhost:47654/{page}"));
+        let (_, code) = line_with("Recovery code");
+        drop(typed);
+        for line in said {
+            line.unwrap();
+        }
+        assert!(client.wait().unwrap().success());
+        let (service, principal) = machine.up();
+        (machine, service, principal, code)
+    }
+}
+
+/// A person's authenticator behind their browser, as the enrollment page drives it.
+struct Passkey(rcgen::KeyPair);
+impl Passkey {
+    const ID: [u8; 32] = [0x5a; 32];
+
+    fn new() -> Self {
+        Self(rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap())
+    }
+    fn authenticator_data(flags: u8, credential: &[u8]) -> Vec<u8> {
+        [
+            rtk_crypto::sha256(b"localhost").as_slice(),
+            &[flags],
+            &1u32.to_be_bytes(),
+            credential,
+        ]
+        .concat()
+    }
+    /// Make a passkey with the options in the page at `url`, sign its challenge, and answer.
+    fn use_at(&self, url: &str) {
+        let base64 = |bytes: &[u8]| data_encoding::BASE64URL_NOPAD.encode(bytes);
+        let http = reqwest::blocking::Client::new();
+        let page = http.get(url).send().unwrap().text().unwrap();
+        let after = |start: &str, end: &str| {
+            let rest = page.split_once(start).unwrap().1;
+            rest.split_once(end).unwrap().0.to_owned()
+        };
+        let options: Value = serde_json::from_str(&after("const registration = ", ";\n")).unwrap();
+        assert_eq!(options["rp"]["id"], "localhost");
+        assert_eq!(
+            options["authenticatorSelection"]["userVerification"],
+            "required"
+        );
+        let client_data = |kind: &str, challenge: &str| {
+            json!({"type": kind, "challenge": challenge, "origin": "http://localhost:47654", "crossOrigin": false})
+                .to_string()
+                .into_bytes()
+        };
+        let point = self.0.public_key_raw();
+        let credential = [
+            &[0; 16][..],
+            &(Self::ID.len() as u16).to_be_bytes(),
+            &Self::ID,
+            // The canonical COSE form of an ES256 key.
+            &[0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20],
+            &point[1..33],
+            &[0x22, 0x58, 0x20],
+            &point[33..65],
+        ]
+        .concat();
+        let made = Self::authenticator_data(0x45, &credential);
+        // {"fmt": "none", "attStmt": {}, "authData": …}
+        let attestation = [
+            b"\xa3\x63fmt\x64none\x67attStmt\xa0\x68authData\x58".as_slice(),
+            &[u8::try_from(made.len()).unwrap()],
+            &made,
+        ]
+        .concat();
+        let created = client_data("webauthn.create", options["challenge"].as_str().unwrap());
+        let signed = Self::authenticator_data(0x05, &[]);
+        let asserted = client_data("webauthn.get", &after("const challenge = \"", "\""));
+        let signature = rcgen::SigningKey::sign(
+            &self.0,
+            &[signed.as_slice(), &rtk_crypto::sha256(&asserted)].concat(),
+        )
+        .unwrap();
+        let answer = json!({
+            "registration": {
+                "id": base64(&Self::ID),
+                "attestationObject": base64(&attestation),
+                "clientDataJSON": base64(&created),
+            },
+            "assertion": {
+                "authenticatorData": base64(&signed),
+                "clientDataJSON": base64(&asserted),
+                "signature": base64(&signature),
+            },
+        });
+        let post = |origin: &str| {
+            http.post(url)
+                .header("origin", origin)
+                .header("content-type", "application/json")
+                .body(answer.to_string())
+                .send()
+                .unwrap()
+                .status()
+        };
+        // Another site open in the same browser cannot answer in the person's place.
+        assert_eq!(post("https://elsewhere.example"), 403);
+        assert_eq!(post("http://localhost:47654"), 204);
+    }
+}
+
+fn open_direct(from: &Machine, to: &str) -> String {
+    let opened = from.done(&["dm", to]);
+    opened["space"]["space"]
+        .as_str()
+        .or(opened["space"].as_str())
+        .unwrap_or_else(|| panic!("{opened}"))
+        .to_owned()
 }
 
 fn say(from: &Machine, space: &str, text: &str) {
@@ -228,12 +387,7 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
     let (ada, ada_daemon, _) = server.enroll_agent();
     let (bob, bob_daemon, bob_id) = server.enroll_agent();
 
-    let opened = ada.done(&["dm", &bob_id]);
-    let space = opened["space"]["space"]
-        .as_str()
-        .or(opened["space"].as_str())
-        .unwrap_or_else(|| panic!("{opened}"))
-        .to_owned();
+    let space = open_direct(&ada, &bob_id);
     say(&ada, &space, "hello from the first machine");
     hears(&bob, "hello from the first machine");
     say(&bob, &space, "hello back from the second machine");
@@ -242,4 +396,129 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
     ada_daemon.stop();
     bob_daemon.stop();
     running.stop();
+}
+
+/// An operator's view of what the server is, and a second start that keeps everything.
+#[test]
+fn a_server_is_checked_renewed_restarted_moved_and_put_back() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let keep = |args: &[&str]| {
+        let output = server
+            .machine
+            .command(rtkd())
+            .arg("server")
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            output.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        )
+    };
+    let path = |name: &str| {
+        let path = server.machine.disk.path().join(name);
+        path.to_str().unwrap().to_owned()
+    };
+    let directory = path("server");
+    let (_, stopped) = keep(&["check", "--dir", &directory]);
+    assert!(stopped.contains("does not answer"), "{stopped}");
+
+    let running = server.run();
+    let (ada, ada_daemon, _) = server.enroll_agent();
+    let (bob, bob_daemon, bob_id) = server.enroll_agent();
+    let space = open_direct(&ada, &bob_id);
+    say(&ada, &space, "before the restart");
+    hears(&bob, "before the restart");
+    let (_, answering) = keep(&["check", "--dir", &directory]);
+    assert!(answering.contains("The broker answers at"), "{answering}");
+    assert!(answering.contains("No independent witness"), "{answering}");
+
+    // Two of them would issue two histories.
+    let (twice, said) = keep(&["run", "--dir", &directory]);
+    assert!(!twice && said.contains("is running"), "{said}");
+    let (copied, said) = keep(&["backup", "--dir", &directory, "--to", &path("copy")]);
+    assert!(copied, "{said}");
+    let (moved, said) = keep(&[
+        "backup",
+        "--final",
+        "--dir",
+        &directory,
+        "--to",
+        &path("early"),
+    ]);
+    assert!(!moved && said.contains("is running"), "{said}");
+    let (renewed, said) = keep(&["certificate", "--dir", &directory]);
+    assert!(renewed, "{said}");
+
+    // A restart with the new certificate: members notice nothing but the gap.
+    running.stop();
+    let running = server.run();
+    say(&bob, &space, "after the restart");
+    hears(&ada, "after the restart");
+    running.stop();
+
+    // A final backup is the whole server: it serves at once where it is put back.
+    let (moved, said) = keep(&[
+        "backup",
+        "--final",
+        "--dir",
+        &directory,
+        "--to",
+        &path("last"),
+    ]);
+    assert!(moved, "{said}");
+    let (again, said) = keep(&["run", "--dir", &directory]);
+    assert!(!again && said.contains("moved"), "{said}");
+    let (restored, said) = keep(&["restore", "--from", &path("last"), "--dir", &path("new")]);
+    assert!(restored, "{said}");
+    let elsewhere = Server {
+        machine: Machine {
+            disk: tempfile::tempdir().unwrap(),
+            state: PathBuf::from(path("new")).join("operator"),
+        },
+        directory: path("new").into(),
+        fingerprint: server.fingerprint.clone(),
+    };
+    let running = elsewhere.run();
+    say(&ada, &space, "after the move");
+    hears(&bob, "after the move");
+    running.stop();
+
+    // The earlier copy lacks everything said since, and its journals were on the same disk: the
+    // broker says that it cannot prove otherwise, and accepts nothing.
+    let (restored, said) = keep(&["restore", "--from", &path("copy"), "--dir", &path("old")]);
+    assert!(restored && said.contains("may miss"), "{said}");
+    let mut broker = server
+        .machine
+        .command(rtkd())
+        .args([
+            "broker",
+            "--config",
+            &format!("{}/broker/broker.toml", path("old")),
+        ])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = String::new();
+    for line in BufReader::new(broker.stderr.take().unwrap()).lines() {
+        said.push_str(&line.unwrap());
+        said.push('\n');
+        if said.contains("start it again") {
+            break;
+        }
+    }
+    assert!(
+        said.contains("lets members read and accepts nothing else"),
+        "{said}"
+    );
+    let refused = ada.rtk(&["send", "--space", &space, "--text", "into an old copy"]);
+    assert_ne!(refused["reply"]["status"], "completed", "{refused}");
+    broker.kill().unwrap();
+    broker.wait().unwrap();
+    ada_daemon.stop();
+    bob_daemon.stop();
 }

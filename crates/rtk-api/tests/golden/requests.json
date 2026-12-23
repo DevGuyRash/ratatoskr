@@ -68,6 +68,17 @@
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "thread": null
   },
+  "availability.declare": {
+    "dormant_capable": true,
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "quiet_hours": {
+      "from": 22,
+      "until": 7
+    }
+  },
+  "availability.list": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
   "backup.create": {
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "history": {
