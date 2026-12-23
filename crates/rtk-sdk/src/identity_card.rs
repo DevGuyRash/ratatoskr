@@ -41,7 +41,7 @@ const MAX_WELCOME: usize = 768 * 1024;
 const MAX_STORED: u64 = 64 * 1024 * 1024;
 /// How long cards wait at the broker: as long as an exchange can (§12.9).
 const KEPT: DurationMs = DurationMs::from_days(14);
-/// The cards left at the broker for a newcomer, by space and newcomer.
+/// The cards left at the broker for the newcomers of a space.
 const STORED: &str = "stored-introductions";
 /// The members a Welcome introduces, by its commit.
 const FOR_WELCOME: &str = "welcome-introductions";
@@ -168,16 +168,13 @@ pub(crate) struct Introductions {
     pub stored: Option<StoredIntroductions>,
 }
 
-/// Cards left at the broker, and whose they are. A member whose devices changed since needs
-/// another one.
+/// Cards left at the broker, and whose they are, for every newcomer from then on: whoever joined
+/// since, or changed its devices, is introduced beside them.
 #[derive(Clone, Serialize, Deserialize)]
 struct Stored {
     place: StoredIntroductions,
     members: BTreeMap<PrincipalId, [u8; 32]>,
     until: Timestamp,
-}
-fn stored_key(space: SpaceId, newcomer: PrincipalId) -> Vec<u8> {
-    [space.as_bytes().as_slice(), newcomer.as_bytes()].concat()
 }
 fn devices_digest(card: &IdentityCard) -> Result<[u8; 32]> {
     let facts = &card.facts;
@@ -220,10 +217,13 @@ pub(crate) fn introductions(
             stored: None,
         });
     }
-    let stored: Stored = ctx
-        .tx
-        .get(STORED, &stored_key(space, newcomer))?
-        .ok_or(TOO_LARGE)?;
+    let mut stored: Stored = ctx.tx.get(STORED, space.as_bytes())?.ok_or(TOO_LARGE)?;
+    // A newcomer learns who the members are, and not who left.
+    let current: BTreeSet<_> = cards.iter().map(IdentityCard::principal).collect();
+    let mut kept = stored.members.keys();
+    if kept.any(|member| *member != newcomer && !current.contains(member)) {
+        return Err(TOO_LARGE.into());
+    }
     let mut rest = Vec::new();
     for card in cards {
         if stored.members.get(&card.principal()) != Some(&devices_digest(&card)?) {
@@ -233,6 +233,8 @@ pub(crate) fn introductions(
     if size(&rest)? > MAX_INLINE {
         return Err(TOO_LARGE.into());
     }
+    stored.until = ctx.now.saturating_add(KEPT);
+    ctx.tx.put(STORED, space.as_bytes(), &stored)?;
     Ok(Introductions {
         cards: rest,
         stored: Some(stored.place),
@@ -370,17 +372,15 @@ impl Endpoint {
             size: blob.size,
         };
         self.run(move |ctx| {
-            let key = stored_key(space, newcomer);
-            if let Some(older) = ctx.tx.get::<Stored>(STORED, &key)? {
-                // The Welcome that names it may still be on its way.
-                let mut replaced = key.clone();
-                replaced.extend_from_slice(&older.place.hash);
+            if let Some(older) = ctx.tx.get::<Stored>(STORED, space.as_bytes())? {
+                // A Welcome that names it may still be on its way.
+                let replaced = [space.as_bytes().as_slice(), &older.place.hash].concat();
                 ctx.tx.put(STORED, &replaced, &older)?;
             }
             let until = ctx.now.saturating_add(KEPT);
             ctx.tx.put(
                 STORED,
-                &key,
+                space.as_bytes(),
                 &Stored {
                     place,
                     members,
