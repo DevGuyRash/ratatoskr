@@ -637,6 +637,9 @@ pub(crate) fn retention_gate(
         receive::burn_copy(ctx, message.space, message.seq)?;
         return Ok(Err(Outcome::TargetBurned));
     }
+    if crate::burn_sync::hidden(ctx, message.space, message.seq)? {
+        return Ok(Err(Outcome::NotVisible));
+    }
     let Some(record) = space::find(ctx.tx, message.space)? else {
         return Ok(Err(Outcome::NotVisible));
     };
@@ -843,6 +846,9 @@ fn gate(
     if facts::burn_notice(ctx.tx, message.space, message.seq)?.is_some() {
         receive::burn_copy(ctx, message.space, message.seq)?;
         return Ok(Gate::Settled(InboxState::BurnedBeforeDelivery));
+    }
+    if crate::burn_sync::hidden(ctx, message.space, message.seq)? {
+        return Ok(Gate::Settled(InboxState::Pending));
     }
     let mut copy: RecipientCopy = ctx
         .tx

@@ -186,7 +186,7 @@ pub(crate) fn record(ctx: &Ctx<'_>, copy: MessageRef, body: &SealedBody) -> Resu
     shareable(&record.group.history, &original.header, &inner)?;
     author(ctx.tx, &original)?;
     for source in std::iter::once(source).chain(quoted(copy.space, &inner)) {
-        if crate::facts::burn_notice(ctx.tx, source.space, source.seq)?.is_some() {
+        if crate::facts::withdrawn(ctx, source.space, source.seq)? {
             return Err(Outcome::TargetBurned.into());
         }
         crate::derivation::record_copy(ctx, source, copy)?;

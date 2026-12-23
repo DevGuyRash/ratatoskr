@@ -206,11 +206,13 @@ fn dependents(ctx: &mut Ctx<'_>, space: SpaceId, prefix: &[u8]) -> Result<()> {
 }
 
 impl Endpoint {
-    /// Delete what burns with requests that closed by time alone: an acceptance that never came,
-    /// or a dispute window that ended (§6.5). A driver calls this now and then.
-    pub async fn settle_closed_requests(&self) -> Result<()> {
-        self.run(|ctx| {
+    /// Delete what time alone makes due: the messages of requests that closed because an
+    /// acceptance never came or a dispute window ended (§6.5), and those of burns that waited a
+    /// day for the log. A driver calls this now and then.
+    pub async fn settle_due_burns(&self) -> Result<()> {
+        self.run_changed(|ctx| {
             for record in crate::space::all(ctx.tx)? {
+                let _ = crate::burn_sync::settle(ctx, record.space)?;
                 dependents(ctx, record.space, record.space.as_bytes())?;
             }
             Ok(())

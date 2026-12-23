@@ -1729,15 +1729,10 @@ fn generation_key(tombstone: &Signed<Tombstone>) -> Result<[u8; 32]> {
     )?)
 }
 
-/// Judge a burn again by what the log says now, without what its first verification settled.
-pub(crate) fn verify_tombstone_again(
-    ctx: &Ctx<'_>,
-    tombstone: &Signed<Tombstone>,
-    annotation: Option<&rtk_proto::SignedAnnotation>,
-) -> Result<Option<rtk_retention::integrity::VerifiedTombstone>> {
-    ctx.tx
-        .delete("burn-policy-generation", &generation_key(tombstone)?)?;
-    verify_tombstone_with(ctx, tombstone, annotation)
+/// Whether no copy of a message may show or travel: it burned, or a burn that arrived ahead of the
+/// log hides it until the log gets there.
+pub(crate) fn withdrawn(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<bool> {
+    Ok(burn_notice(ctx.tx, space, seq)?.is_some() || crate::burn_sync::hidden(ctx, space, seq)?)
 }
 
 /// Keep an authenticated notice without using it as deletion authority (PRD §8.5–§8.6).

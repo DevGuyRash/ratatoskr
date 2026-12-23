@@ -1257,7 +1257,7 @@ fn drain(ctx: &mut Ctx<'_>, space: SpaceId, reports: &mut Vec<DeliveryReport>) -
         let Some(next) = next else {
             return Ok(applied);
         };
-        crate::burn_sync::judge_again(ctx, space, next.annotation().statement.delivered_at)?;
+        crate::burn_sync::catch_up(ctx, space, next.annotation().statement.delivered_at)?;
         match apply(ctx, next, reports)? {
             Step::Applied => {
                 ctx.tx.delete(kind::AHEAD, &key)?;

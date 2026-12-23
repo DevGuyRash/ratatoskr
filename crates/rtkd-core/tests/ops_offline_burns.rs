@@ -592,10 +592,14 @@ async fn a_burn_under_a_right_given_meanwhile_contradicts_nothing() {
         away.endpoint(1).space_info(space).await.unwrap().state,
         rtk_sdk::SpaceState::Active
     );
-    assert_eq!(away.status(1, own).await, Some(HistoryStatus::Burned));
-    assert_ne!(away.status(1, held).await, Some(HistoryStatus::Burned));
+    // Hidden at once and deleted when the log gets there, whoever burned it.
+    for message in [own, held] {
+        assert!(away.endpoint(1).body(message).await.is_err());
+        assert_ne!(away.status(1, message).await, Some(HistoryStatus::Burned));
+    }
     client.flush();
     away.reads(1, after).await;
+    until(async || away.status(1, own).await == Some(HistoryStatus::Burned)).await;
     until(async || away.status(1, held).await == Some(HistoryStatus::Burned)).await;
     client.refresh_authority().await.unwrap();
     assert_eq!(

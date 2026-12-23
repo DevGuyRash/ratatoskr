@@ -95,7 +95,7 @@ pub use rtk_sdk::provision::RemoteBrokerProvision;
 
 /// How often an attached device asks its broker for changes of the org's root.
 const ORG_ROOT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
-/// How often it looks for messages whose request closed by time alone (§6.5).
+/// How often it looks for messages that time alone made due.
 const REQUEST_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The attached standalone broker, and how this session reaches it.
@@ -189,8 +189,8 @@ impl BrokerSession {
                 }
                 if requests.is_none_or(|settled| settled.elapsed() >= REQUEST_INTERVAL) {
                     requests = Some(tokio::time::Instant::now());
-                    if let Err(error) = follow.settle_closed_requests().await {
-                        tracing::debug!(outcome = %error.outcome(), "closed requests keep their messages for now");
+                    if let Err(error) = follow.settle_due_burns().await {
+                        tracing::debug!(outcome = %error.outcome(), "messages whose time came stay for now");
                     }
                 }
                 // A device that shares no space with whoever changed the org's root learns of it
