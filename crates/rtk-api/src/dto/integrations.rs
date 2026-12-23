@@ -674,6 +674,39 @@ pub struct BridgeLinkRequest {
     pub confirmation: Option<Rce<rtk_proto::Signed<rtk_proto::CeremonyConfirmation>>>,
 }
 
+/// A typed operation a platform user sent through a bridge, waiting for the caller to confirm it:
+/// their own account's, or one the space's policy routes to them as an approver.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BridgeProposalView {
+    #[schemars(with = "Via<RegistrationId>")]
+    pub registration: RegistrationId,
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    /// What a ceremony shows, and what an enrolled device signs the digest of.
+    pub rendered: String,
+    #[schemars(description = "Canonical RCE artifact: Proposal.")]
+    pub proposal: Rce<rtk_proto::Proposal>,
+}
+
+/// Name a principal in the caller's own contact list, or forget the name. It stays on this
+/// endpoint; only a notify registration that opted in to `sender_alias` sends it to its platform.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ContactRequest {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    #[schemars(length(min = 1, max = 32))]
+    pub alias: Option<String>,
+}
+
+/// One entry of the caller's own contact list.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ContactView {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    pub alias: Option<String>,
+}
+
 /// Register the caller's own fixed-schema notices; mention/reply are explicit opt-ins.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

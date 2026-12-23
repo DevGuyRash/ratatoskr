@@ -1,6 +1,6 @@
 #![cfg(all(unix, feature = "notify"))]
-//! GitHub, Discord, SMS (Telnyx and Twilio) and Teams through a running bridge process (PRD
-//! §17.6, §17.3 I-1, §25 E3). The bridge is the shipped `BridgeServiceWorker` over a real broker,
+//! GitHub, Discord, SMS (Telnyx and Twilio), Teams, Matrix and Telegram through a running bridge
+//! process, and their notices through the recipient's own daemon (PRD §17.6, §17.3 I-1, §25 E3). The bridge is the shipped `BridgeServiceWorker` over a real broker,
 //! with a real custodian behind its own socket; Alice's and Bob's daemons run their shipped
 //! workers. Each provider is a fake of its documented API that accepts a call only with the
 //! credential the custodian holds, signs what it delivers, and misbehaves as the real one does.
@@ -119,6 +119,41 @@ const TEAMS: Terms = Terms {
     workspace: known::TENANT,
     target: known::CONVERSATION,
 };
+const TELEGRAM: Terms = Terms {
+    provider: Provider::Telegram,
+    platform: Platform::Telegram,
+    role: BridgePlatform::Telegram,
+    workspace: "telegram",
+    target: known::TELEGRAM_CHAT,
+};
+const MATRIX: Terms = Terms {
+    provider: Provider::Matrix,
+    platform: Platform::Matrix,
+    role: BridgePlatform::Matrix,
+    workspace: known::HOMESERVER,
+    target: known::MATRIX_ROOM,
+};
+impl Terms {
+    /// The account of the platform the credential is for, as its creator fixes it.
+    fn account(&self) -> String {
+        match self.provider {
+            Provider::GitHub => known::REPOSITORY.into(),
+            Provider::Discord => "bridge".into(),
+            Provider::Telnyx => known::NUMBER.into(),
+            Provider::Twilio => known::ACCOUNT.into(),
+            Provider::Teams => format!("{}/teams", known::APP),
+            Provider::Telegram => known::TELEGRAM_BOT.into(),
+            Provider::Matrix => known::MATRIX_BOT.into(),
+        }
+    }
+    /// Whether the platform calls the bridge, which then serves an endpoint of its own.
+    fn calls(&self) -> bool {
+        !matches!(
+            self.provider,
+            Provider::Discord | Provider::Telegram | Provider::Matrix
+        )
+    }
+}
 
 /// Everything running: the bridge process, its custodian and provider, and two members' daemons.
 struct Running {
@@ -138,11 +173,89 @@ struct Running {
     _state: tempfile::TempDir,
 }
 
+fn key_store(state: &std::path::Path) -> Arc<rtk_crypto::FileKeyStore> {
+    let machine = rtk_crypto::MachineId::detect().unwrap();
+    let machine_key = rtk_crypto::MachineKey::load_or_create(&state.join("machine.key")).unwrap();
+    Arc::new(
+        rtk_crypto::FileKeyStore::create(
+            &state.join("keys.rce"),
+            rtk_crypto::Unlock::MachineKey(&machine_key),
+            Default::default(),
+            &machine,
+        )
+        .unwrap(),
+    )
+}
+/// A space `owner` administers for its own credentials. Using one is a right of its own there, as
+/// for any member (PRD §12.1).
+async fn secret_space(
+    base: &Base,
+    owner: &sdk::Member,
+    client: &Arc<rtk_sdk::BrokerClient>,
+) -> SpaceId {
+    let space = owner
+        .endpoint
+        .create_space(
+            base.world.pki.template(rtk_policy::SpaceTemplate::Team),
+            rtk_sdk::SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    base.world.publish(owner, client, space).await;
+    let mut rights = owner
+        .endpoint
+        .authority_view(space, owner.principal)
+        .await
+        .unwrap()
+        .rights;
+    rights.insert(rtk_policy::Right::new("secret:use").unwrap());
+    let granted = owner
+        .endpoint
+        .publish_authority(
+            space,
+            owner.principal,
+            rtk_sdk::AuthorityRules {
+                rights: Some(rights),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    client.wait_accepted(granted, sdk::WAIT).await.unwrap();
+    space
+}
+/// How the daemon in `state` reaches the world's broker.
+fn remote_broker(base: &Base, member: &sdk::Member, state: &std::path::Path) {
+    std::fs::write(
+        state.join("remote-broker.rce"),
+        rtk_codec::to_vec(&rtkd_core::endpoint::RemoteBrokerProvision {
+            endpoint: format!("wss://127.0.0.1:{}/v1/ws", base.world.port),
+            ca: base.world.ca.cert_der().to_vec(),
+            broker: member.endpoint.secret_sequencer_key(),
+            anchor: rtk_sdk::local_broker::TrustAnchor {
+                org: base.world.pki.org,
+                root: base.world.pki.root.verifying_key(),
+                authorities: vec![base.world.pki.authority_cert.clone()],
+                namespace: None,
+                probationary: false,
+            },
+            addresses: vec!["127.0.0.1".parse().unwrap()],
+        })
+        .unwrap(),
+    )
+    .unwrap();
+}
+
 impl Running {
     async fn start(terms: &Terms) -> Self {
         let base = Base::build_for(Arc::new(rtk_env::SystemClock), terms.platform).await;
         let ca = TestCa::new();
         let fake = ProviderFake::start(&ca, terms.provider).await;
+        if terms.provider == Provider::Matrix {
+            // An operator joined the bridge's account to the room, which has a past.
+            fake.matrix_says(terms.target, "@ann:matrix.example", "before the bridge");
+            fake.matrix_joined(terms.target);
+        }
         let mut origins = vec![fake.url(), fake.media_url()];
         if terms.provider == Provider::Discord {
             origins.push(fake.gateway().0);
@@ -150,53 +263,9 @@ impl Running {
         origins.dedup();
         let custody = Custody::start(&ca, &origins).await;
         let state = rtk_testkit::private_tempdir().unwrap();
-        let machine = rtk_crypto::MachineId::detect().unwrap();
-        let machine_key =
-            rtk_crypto::MachineKey::load_or_create(&state.path().join("machine.key")).unwrap();
-        let keys = Arc::new(
-            rtk_crypto::FileKeyStore::create(
-                &state.path().join("keys.rce"),
-                rtk_crypto::Unlock::MachineKey(&machine_key),
-                Default::default(),
-                &machine,
-            )
-            .unwrap(),
-        );
+        let keys = key_store(state.path());
         // The operator provisions the credential in a space the bridge itself administers.
-        let provisioning = base
-            .member
-            .endpoint
-            .create_space(
-                base.world.pki.template(rtk_policy::SpaceTemplate::Team),
-                rtk_sdk::SpaceKind::Group,
-            )
-            .await
-            .unwrap();
-        base.world
-            .publish(&base.member, &base.m, provisioning)
-            .await;
-        // Using a credential is a right of its own there, as for any member (PRD §12.1).
-        let bridge = &base.member;
-        let mut rights = bridge
-            .endpoint
-            .authority_view(provisioning, bridge.principal)
-            .await
-            .unwrap()
-            .rights;
-        rights.insert(rtk_policy::Right::new("secret:use").unwrap());
-        let granted = bridge
-            .endpoint
-            .publish_authority(
-                provisioning,
-                bridge.principal,
-                rtk_sdk::AuthorityRules {
-                    rights: Some(rights),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        base.m.wait_accepted(granted, sdk::WAIT).await.unwrap();
+        let provisioning = secret_space(&base, &base.member, &base.m).await;
         let port = rtk_testkit::free_port();
         let url = format!("https://localhost:{port}/platform/events");
         let config = Self::provision(
@@ -211,24 +280,7 @@ impl Running {
             &url,
         )
         .await;
-        std::fs::write(
-            state.path().join("remote-broker.rce"),
-            rtk_codec::to_vec(&rtkd_core::endpoint::RemoteBrokerProvision {
-                endpoint: format!("wss://127.0.0.1:{}/v1/ws", base.world.port),
-                ca: base.world.ca.cert_der().to_vec(),
-                broker: base.member.endpoint.secret_sequencer_key(),
-                anchor: rtk_sdk::local_broker::TrustAnchor {
-                    org: base.world.pki.org,
-                    root: base.world.pki.root.verifying_key(),
-                    authorities: vec![base.world.pki.authority_cert.clone()],
-                    namespace: None,
-                    probationary: false,
-                },
-                addresses: vec!["127.0.0.1".parse().unwrap()],
-            })
-            .unwrap(),
-        )
-        .unwrap();
+        remote_broker(&base, &base.member, state.path());
         let bridge_daemon = Daemon::start_in(
             &base,
             &base.member,
@@ -333,13 +385,7 @@ impl Running {
                 Provider::Twilio => "twilio",
                 _ => terms.platform.name(),
             },
-            account: match terms.provider {
-                Provider::GitHub => known::REPOSITORY.into(),
-                Provider::Discord => "bridge".into(),
-                Provider::Telnyx => known::NUMBER.into(),
-                Provider::Twilio => known::ACCOUNT.into(),
-                Provider::Teams => format!("{}/teams", known::APP),
-            },
+            account: terms.account(),
             gateway,
             gateway_pin,
             origin: fake.url(),
@@ -372,7 +418,7 @@ impl Running {
         if terms.provider == Provider::GitHub {
             file.push_str("private_repository = true\n");
         }
-        if terms.provider != Provider::Discord {
+        if terms.calls() {
             let certificate = ca.issue_localhost();
             let (chain, key) = (state.join("callback.pem"), state.join("callback.key"));
             std::fs::write(&chain, certificate.cert_pem()).unwrap();
@@ -429,6 +475,10 @@ impl Running {
     /// reach his endpoint after he composed; the send then waits for him to confirm the growth
     /// (PRD §4.3), which he does through his own daemon.
     async fn bob_says(&self, text: &str) -> MessageRef {
+        self.bob_sends(text, &[]).await
+    }
+    /// The same, with files: each a name, a media type and bytes.
+    async fn bob_sends(&self, text: &str, files: &[(&str, &str, &[u8])]) -> MessageRef {
         let bob = &self.base.bob.endpoint;
         let mut compose = rtk_sdk::Compose::new(
             self.base.space,
@@ -443,6 +493,20 @@ impl Running {
             bridge_platforms: [self.base.platform.name().to_owned()].into(),
             ..Default::default()
         };
+        for (name, media_type, bytes) in files {
+            let prepared = bob
+                .prepare_attachment(
+                    self.base.space,
+                    std::io::Cursor::new(bytes.to_vec()),
+                    (*name).into(),
+                    (*media_type).into(),
+                    bytes.len() as u64,
+                    self.base.b.as_ref(),
+                )
+                .await
+                .unwrap();
+            compose.attachments.push(prepared);
+        }
         let sent = bob.send(compose).await.unwrap();
         let deadline = tokio::time::Instant::now() + PATIENCE;
         while self
@@ -530,6 +594,16 @@ impl Running {
     /// Bob asks to link `user` on the platform to himself. The bridge says the code to that
     /// account alone, and his enrolled device confirms it (PRD §17.6, §20.1).
     async fn links_bob(&self, workspace: &str, user: &str, private: &str) {
+        self.links_bob_in(workspace, user, |_| private.to_owned())
+            .await;
+    }
+    /// The same, where the bridge first opens the private conversation `private` then names.
+    async fn links_bob_in(
+        &self,
+        workspace: &str,
+        user: &str,
+        private: impl Fn(&ProviderFake) -> String,
+    ) {
         let account = format!("{workspace}/{user}");
         let before = self.fake.posts().len();
         let request = BridgeLinkRequest {
@@ -551,7 +625,11 @@ impl Running {
             .skip(before)
             .find(|post| post.text.contains("link code is "))
             .expect("the code went to the platform");
-        assert_eq!(said.to, private, "the code is said to that account alone");
+        assert_eq!(
+            said.to,
+            private(&self.fake),
+            "the code is said to that account alone"
+        );
         let code = said
             .text
             .split("link code is ")
@@ -576,6 +654,68 @@ impl Running {
                 .await
                 .reply,
         );
+    }
+
+    /// The operation `account` typed waits for `daemon`'s owner, whom the space's policy names as an
+    /// approver, in the list their own client reads.
+    async fn proposed(&self, daemon: &Daemon, account: &str) -> rtk_proto::Proposal {
+        let held = std::sync::Mutex::new(None);
+        awaited("the approver to be asked", || async {
+            let page = completed(
+                daemon
+                    .call::<ops::BridgeProposals>(&Default::default())
+                    .await
+                    .reply,
+            );
+            let found = page
+                .items
+                .into_iter()
+                .find(|item| item.rendered.contains(account));
+            let there = found.is_some();
+            *held.lock().unwrap() = found;
+            there
+        })
+        .await;
+        let item = held.into_inner().unwrap().unwrap();
+        assert_eq!(item.registration, self.view.registration);
+        let proposal = item.proposal.decode().unwrap();
+        assert_eq!(
+            item.rendered,
+            rtk_bridges::identity::render(&proposal).unwrap()
+        );
+        proposal
+    }
+    /// `member` confirms a proposed operation on their enrolled device, through their daemon.
+    async fn decides(
+        &self,
+        daemon: &Daemon,
+        member: &sdk::Member,
+        proposal: &rtk_proto::Proposal,
+    ) -> Reply<Committed> {
+        let rendered = rtk_bridges::identity::render(proposal).unwrap();
+        let digest = rtk_proto::rendered_digest(proposal, &rendered).unwrap();
+        daemon
+            .call::<ops::BridgeConfirm>(&ConfirmRequest {
+                secret_grants: Vec::new(),
+                proposal: proposal.id,
+                confirmation: Some(Rce::new(&confirmation(member, proposal, digest)).unwrap()),
+            })
+            .await
+            .reply
+    }
+    /// Who asked the space to run what, in order.
+    async fn requests(&self) -> Vec<(rtk_types::PrincipalId, String)> {
+        let alice = &self.base.alice.endpoint;
+        let mut out = Vec::new();
+        for row in alice.history(self.base.space).await.unwrap() {
+            if row.kind == rtk_types::Kind::Request
+                && let Ok(body) = alice.body(row.message).await
+                && let rtk_proto::Payload::Request(request) = body.payload
+            {
+                out.push((row.sender, request.op));
+            }
+        }
+        out
     }
 
     /// Alice detaches the bridge: an authority event, after which nothing crosses either way.
@@ -667,15 +807,28 @@ async fn attach(base: &Base, alice: &Daemon, bob: &Daemon, platform: Platform) -
         reply => panic!("the space's approval is a ceremony: {reply:?}"),
     };
     confirm(alice, &base.alice, proposal).await;
+    // Bob's own client lists what waits for him, and says which bridge it is before he prepares
+    // anything.
     let asks = world::until(&base.bob.endpoint, || async {
-        base.bob
-            .endpoint
-            .bridge_attach_asks(base.space)
-            .await
-            .ok()
-            .filter(|asks| !asks.is_empty())
+        let page = completed(
+            bob.call::<ops::ApprovalList>(&Default::default())
+                .await
+                .reply,
+        );
+        (!page.items.is_empty()).then_some(page.items)
     })
     .await;
+    assert_eq!(asks.len(), 1);
+    assert_eq!(asks[0].requester, base.alice.principal);
+    assert_eq!(asks[0].operation, "bridge:attach");
+    for shown in [
+        platform.name(),
+        OPERATOR,
+        &base.member.principal.to_string(),
+        "this platform keeps what it receives",
+    ] {
+        assert!(asks[0].rendered.contains(shown), "{}", asks[0].rendered);
+    }
     for ask in &asks {
         let held = completed(
             bob.call::<ops::ApprovalPropose>(&rtk_api::dto::MessageRequest {
@@ -774,8 +927,8 @@ async fn github() {
     r.hears("last word").await;
     assert_eq!(r.heard_texts().await, ["ship it", "last word"]);
 
-    // A command in a comment is a proposal for a linked principal, never run; an unlinked
-    // account's lapses. A forge cannot be told a code in private, so no account links.
+    // A command in a comment is a proposal, never run. A forge cannot be told a code in private, so
+    // no account links, and what one types is asked of the approvers the space's policy names.
     assert_eq!(
         r.delivers(
             &r.fake
@@ -785,6 +938,30 @@ async fn github() {
         200
     );
     r.hears("rtk burn everything").await;
+    let bobs = r.proposed(&r.bob, "github:acme/ops/42").await;
+    let alices = r.proposed(&r.alice, "github:acme/ops/42").await;
+    assert_eq!((bobs.id, bobs.principal), (alices.id, r.base.bob.principal));
+    assert!(r.requests().await.is_empty(), "asked, and not run");
+    // Bob cannot issue a capability in Alice's space, and his trying leaves it to her.
+    let refused = r.decides(&r.bob, &r.base.bob, &bobs).await;
+    assert!(!matches!(refused, Reply::Completed { .. }), "{refused:?}");
+    let _: Committed = completed(r.decides(&r.alice, &r.base.alice, &alices).await);
+    assert_eq!(
+        r.requests().await,
+        [(r.base.alice.principal, "burn".to_owned())],
+        "it runs once, as the approver who confirmed it"
+    );
+    let again = r.decides(&r.alice, &r.base.alice, &alices).await;
+    assert!(
+        matches!(
+            again,
+            Reply::Reported {
+                outcome: Outcome::NotFound,
+                ..
+            }
+        ),
+        "{again:?}"
+    );
     let linked = r
         .bob
         .call::<ops::BridgeLink>(&BridgeLinkRequest {
@@ -1023,6 +1200,53 @@ async fn sms(terms: &'static Terms) {
     r.shows("bring boots").await;
     assert!(r.fake.posts().iter().all(|post| !post.deleted));
 
+    let photo: &[u8] = b"a photo of the van";
+    let pictured = r
+        .bob_sends(
+            "this one",
+            &[
+                ("van.png", "image/png", photo),
+                ("plan.zip", "application/zip", b"plans"),
+            ],
+        )
+        .await;
+    r.shows("this one").await;
+    if terms.provider == Provider::Twilio {
+        // Twilio takes no file: it fetches each from the bridge, once it has taken the message. It
+        // would refuse the message over a kind it does not carry, so that one stays behind and the
+        // text says so.
+        let post = r.fake.posts().last().unwrap().clone();
+        assert_eq!(post.files, 1);
+        assert!(
+            post.text.contains("open it in a native client"),
+            "{}",
+            post.text
+        );
+        awaited("the provider to fetch the picture", || async {
+            !r.fake.fetched().is_empty()
+        })
+        .await;
+        let got = r.fake.fetched()[0].clone();
+        assert_eq!((got.status, got.media_type.as_str()), (200, "image/png"));
+        assert_eq!(got.bytes, photo);
+        assert!(got.url.starts_with(&r.url), "{}", got.url);
+        assert_eq!(
+            r.fake.fetch(&got.url).await.bytes,
+            photo,
+            "as often as it likes"
+        );
+        let guess = format!("{}/{}", got.url.rsplit_once('/').unwrap().0, "A".repeat(43));
+        assert_eq!(r.fake.fetch(&guess).await.status, 404);
+        // Burned, it is no longer to be had from the bridge.
+        r.burn(pictured).await;
+        awaited("the picture to be withdrawn", || async {
+            r.fake.fetch(&got.url).await.status == 404
+        })
+        .await;
+    } else {
+        assert_eq!(r.fake.posts().last().unwrap().files, 2);
+    }
+
     // Bob links the number: the code is texted to it.
     r.links_bob(terms.workspace, PHONE, PHONE).await;
     let linked = r
@@ -1227,4 +1451,477 @@ async fn start_talking() {
     assert_eq!(r.delivers(&there).await, 200);
     r.hears("still me").await;
     r.close().await;
+}
+
+#[test]
+fn a_telegram_group_is_bridged_both_ways_and_survives_what_telegram_does() {
+    world::on_large_stack(telegram);
+}
+async fn telegram() {
+    let _serial = SERIAL.lock().await;
+    let r = Running::start(&TELEGRAM).await;
+    let group: i64 = known::TELEGRAM_CHAT.parse().unwrap();
+    awaited("the bridge to read the bot's updates", || async {
+        r.fake.telegram_reads() > 0
+    })
+    .await;
+
+    // Out: a limited call posts nothing, and the message is posted later. Telegram would tell
+    // whoever is called @here; a mirrored text calls nobody.
+    r.fake.fail_next(Fault::RateLimited);
+    let message = r.bob_says("standup in five @here").await;
+    r.shows("standup in five @\u{200b}here").await;
+    assert_eq!(r.fake.posts().len(), 1);
+    assert_eq!(r.fake.posts()[0].to, known::TELEGRAM_CHAT);
+
+    // In: someone answers, while another program holds the bot for a moment.
+    r.fake.telegram_conflicts();
+    r.fake.telegram_says(group, 41, "on my way");
+    let heard = r.hears("on my way").await;
+    assert_eq!(heard["account"]["user"], "41");
+    assert_eq!(heard["account"]["workspace"], "telegram");
+    assert_eq!(heard["trust"], "BridgeAsserted");
+    // The same update again, though it was confirmed; and a chat this bridge does not serve.
+    r.fake.telegram_repeats_last();
+    r.fake.telegram_says(-77, 41, "elsewhere");
+    // A photo comes in its largest size, with what was written under it.
+    r.fake
+        .telegram_sends(group, 42, true, "the site today", b"large photo");
+    let heard = r.hears("the site today").await;
+    assert_eq!(heard["attachment_refusals"], serde_json::json!([]));
+    assert_eq!(heard["attachment_urls"].as_array().unwrap().len(), 1);
+    // An answer lost after Telegram took the message: it is posted again, which is a nuisance, and
+    // Telegram never tells a bot its own words.
+    r.fake.fail_next(Fault::LostAnswer);
+    r.bob_says("rolling back").await;
+    awaited("the post to be settled", || async {
+        r.posted()
+            .iter()
+            .filter(|text| *text == "rolling back")
+            .count()
+            == 2
+    })
+    .await;
+    // A file follows the words about it, under its own name.
+    r.bob_sends("the plan", &[("pl\"an.pdf", "application/pdf", b"%PDF")])
+        .await;
+    r.shows("pl_an.pdf").await;
+    let texts = r.posted();
+    let at = |wanted: &str| texts.iter().position(|text| text == wanted).unwrap();
+    assert!(at("the plan") < at("pl_an.pdf"));
+
+    // The group becomes a supergroup and has another number from then on. Telegram refuses a post
+    // to the old one and says where the group is; what is said there is still this conversation.
+    let moved: i64 = -1009000000999;
+    r.fake.telegram_moves(group, moved);
+    r.bob_says("still with us").await;
+    r.shows("still with us").await;
+    assert_eq!(r.fake.posts().last().unwrap().to, moved.to_string());
+    r.fake.telegram_says(moved, 41, "still here");
+    r.hears("still here").await;
+    assert_eq!(
+        r.heard_texts().await,
+        ["on my way", "the site today", "still here"]
+    );
+
+    // A bot cannot write first to someone who never opened it, so Bob opens it; it tells him what
+    // he can say. Then the link code goes to him alone, and his words carry his principal.
+    r.fake.telegram_says(9001, 9001, "/start");
+    awaited("the bot to answer", || async {
+        r.fake
+            .posts()
+            .iter()
+            .any(|post| post.to == "9001" && post.text.contains("Say `talk name"))
+    })
+    .await;
+    r.links_bob("telegram", "9001", "9001").await;
+    r.fake.telegram_says(moved, 9001, "this is Bob");
+    let heard = r.hears("this is Bob").await;
+    assert_eq!(
+        heard["trust"]["Linked"]["principal"],
+        serde_json::to_value(r.base.bob.principal).unwrap()
+    );
+    // A command names its bot in a group with several. It is a proposal; one for another bot is
+    // only words.
+    r.fake
+        .telegram_says(moved, 41, &format!("/deploy@{} web", known::TELEGRAM_BOT));
+    r.fake.telegram_says(moved, 41, "/deploy@other_bot web");
+    r.hears("/deploy@other_bot web").await;
+    let operations: Vec<_> = r
+        .heard()
+        .await
+        .iter()
+        .filter(|message| !message["operation"].is_null())
+        .map(|message| message["operation"]["args"]["text"].clone())
+        .collect();
+    assert_eq!(operations, ["web"]);
+    let asked = r.proposed(&r.alice, "telegram:telegram/41").await;
+    let _: Committed = completed(r.decides(&r.alice, &r.base.alice, &asked).await);
+    assert_eq!(
+        r.requests().await,
+        [(r.base.alice.principal, "deploy".to_owned())]
+    );
+    // Whoever presses a button is told at once that nothing has run.
+    let press = r.fake.telegram_presses(&r.fake.posts()[0], 41, "deploy");
+    awaited("the button to be answered", || async {
+        r.fake
+            .telegram_told(&press)
+            .is_some_and(|told| told.contains("Nothing has run"))
+    })
+    .await;
+
+    r.burn(message).await;
+    awaited("the message to be deleted", || async {
+        r.fake.posts()[0].deleted
+    })
+    .await;
+    r.bob_says("onwards").await;
+    r.shows("onwards").await;
+    r.detach().await;
+    r.close().await;
+}
+
+#[test]
+fn a_matrix_room_is_bridged_both_ways_and_survives_what_a_homeserver_does() {
+    world::on_large_stack(matrix);
+}
+async fn matrix() {
+    let _serial = SERIAL.lock().await;
+    let r = Running::start(&MATRIX).await;
+    let room = known::MATRIX_ROOM;
+    let (ann, ben) = ("@ann:matrix.example", "@ben:other.example");
+    r.fake.fail_next(Fault::RateLimited);
+    let message = r.bob_says("the build is green").await;
+    r.shows("the build is green").await;
+    assert_eq!(r.fake.posts().len(), 1);
+    assert_eq!(r.fake.posts()[0].to, room);
+    // The homeserver shows the bridge its own words too, and the room's past is not repeated.
+    let first = r.fake.matrix_says(room, ann, "ship it");
+    let heard = r.hears("ship it").await;
+    assert_eq!(heard["account"]["user"], ann);
+    assert_eq!(heard["account"]["workspace"], known::HOMESERVER);
+    assert_eq!(heard["trust"], "BridgeAsserted");
+    assert_eq!(heard["attachment_urls"], serde_json::json!([]));
+    // An answer lost after the event was taken: sent again it is the same event, not another.
+    r.fake.fail_next(Fault::LostAnswer);
+    r.bob_says("rolling back").await;
+    r.shows("rolling back").await;
+    r.bob_says("rolled back").await;
+    r.shows("rolled back").await;
+    assert_eq!(
+        r.posted(),
+        ["the build is green", "rolling back", "rolled back"]
+    );
+
+    // An edit, another bot's notice, an encrypted event and a redacted one add nothing.
+    r.fake.matrix_event(
+        room,
+        ann,
+        "m.room.message",
+        serde_json::json!({
+            "msgtype": "m.text", "body": "* ship it not",
+            "m.relates_to": {"rel_type": "m.replace", "event_id": first},
+        }),
+    );
+    r.fake.matrix_event(
+        room,
+        "@bot:matrix.example",
+        "m.room.message",
+        serde_json::json!({"msgtype": "m.notice", "body": "beep"}),
+    );
+    r.fake.matrix_event(
+        room,
+        ann,
+        "m.room.encrypted",
+        serde_json::json!({"ciphertext": "x"}),
+    );
+    r.fake
+        .matrix_event(room, ann, "m.room.message", serde_json::json!({}));
+    // The room says more at once than one sync tells. All of it arrives, in order.
+    let burst: Vec<String> = (0..130).map(|n| format!("line {n}")).collect();
+    for line in &burst {
+        r.fake.matrix_says(room, ben, line);
+    }
+    r.hears("line 129").await;
+    assert!(r.fake.matrix_gaps_read() > 1, "the gap was read back");
+    let heard = r.heard_texts().await;
+    assert_eq!(heard[0], "ship it");
+    assert_eq!(
+        heard[1..],
+        burst[..],
+        "nothing is lost, repeated or reordered"
+    );
+
+    // A picture with a caption, then a file the other way.
+    r.fake
+        .matrix_sends(room, ann, "the site today", b"a picture");
+    let heard = r.hears("the site today").await;
+    assert_eq!(heard["attachment_refusals"], serde_json::json!([]));
+    assert_eq!(heard["attachment_urls"].as_array().unwrap().len(), 1);
+    r.bob_sends("the plan", &[("plan.pdf", "application/pdf", b"%PDF")])
+        .await;
+    r.shows("plan.pdf").await;
+
+    // Restored from a backup, the homeserver knows none of the positions it gave out. The bridge
+    // starts anew, and what it already took in is not taken in again.
+    let before = r.heard_texts().await.len();
+    r.fake.matrix_forgets_positions();
+    tokio::time::sleep(ROUND).await;
+    r.fake.matrix_says(room, ann, "after the restore");
+    r.hears("after the restore").await;
+    assert_eq!(r.heard_texts().await.len(), before + 1);
+
+    // Bob links his account: the code goes to a room of his own, which the bridge opens for him.
+    let bob = "@bob:matrix.example";
+    r.links_bob_in(known::HOMESERVER, bob, |fake| {
+        fake.matrix_room_of(bob).expect("a room for Bob alone")
+    })
+    .await;
+    r.fake.matrix_says(room, bob, "this is Bob");
+    let heard = r.hears("this is Bob").await;
+    assert_eq!(
+        heard["trust"]["Linked"]["principal"],
+        serde_json::to_value(r.base.bob.principal).unwrap()
+    );
+    // Someone opens a conversation with the bridge's account and asks for Bob in it, before the
+    // bridge has joined: it joins, reads what was said, and answers there.
+    let dan = "@dan:other.example";
+    let asked = r
+        .fake
+        .matrix_opens(dan, &format!("talk {}", world::BOB_HANDLE));
+    awaited("the one who asked to be told", || async {
+        r.fake
+            .posts()
+            .iter()
+            .any(|post| post.to == asked && post.text.contains("Bridged conversation"))
+    })
+    .await;
+    // The same words in the shared room are only words.
+    r.fake
+        .matrix_says(room, dan, &format!("talk {}", world::BOB_HANDLE));
+    r.hears(&format!("talk {}", world::BOB_HANDLE)).await;
+
+    r.burn(message).await;
+    awaited("the message to be redacted", || async {
+        r.fake.posts()[0].deleted
+    })
+    .await;
+    r.detach().await;
+
+    // The end-to-end-encrypted variant is not in this build, and says so before anyone is asked.
+    let sealed = r
+        .alice
+        .call::<ops::BridgeAttach>(&BridgeAttachRequest {
+            space: r.base.space,
+            principal: r.base.member.principal,
+            platform: rtk_api::dto::Platform::Matrix,
+            mode: rtk_proto::BridgeMode::RelaySealed,
+            operator: OPERATOR.into(),
+            infrastructure: "Acme Cloud".into(),
+            stance: Platform::Matrix.outbound_kind().default_stance(),
+            approval: None,
+            relay_certificate: None,
+        })
+        .await
+        .reply;
+    assert!(
+        matches!(
+            sealed,
+            Reply::Reported {
+                outcome: Outcome::CapabilityAbsent,
+                proposal_id: None,
+                ..
+            }
+        ),
+        "{sealed:?}"
+    );
+    r.close().await;
+}
+
+/// Bob's own daemon tells him on Telegram, or on Matrix, that something happened: the closed schema
+/// and nothing else, and his own name for who wrote only once he opted in to it (PRD §17.6
+/// "Notify", §25 E3 notify-egress).
+#[test]
+fn a_telegram_notice_names_its_sender_as_the_recipient_does() {
+    world::on_large_stack(|| notices(&TELEGRAM));
+}
+#[test]
+fn a_matrix_notice_names_its_sender_as_the_recipient_does() {
+    world::on_large_stack(|| notices(&MATRIX));
+}
+async fn notices(terms: &'static Terms) {
+    let _serial = SERIAL.lock().await;
+    let base = Base::build_for(Arc::new(rtk_env::SystemClock), terms.platform).await;
+    let ca = TestCa::new();
+    let fake = ProviderFake::start(&ca, terms.provider).await;
+    let custody = Custody::start(&ca, &[fake.url()]).await;
+    let state = rtk_testkit::private_tempdir().unwrap();
+    let keys = key_store(state.path());
+    let space = secret_space(&base, &base.bob, &base.b).await;
+    remote_broker(&base, &base.bob, state.path());
+    let credential = custody
+        .credential(
+            state.path(),
+            &base.bob,
+            space,
+            &fake.credential(),
+            &[Use {
+                operation: "notify",
+                platform: terms.platform.name(),
+                account: terms.account(),
+                gateway: fake.url(),
+                gateway_pin: fake.spki(),
+                origin: fake.url(),
+                pin: fake.spki(),
+            }],
+        )
+        .await;
+    let bob = Daemon::start_in(
+        &base,
+        &base.bob,
+        base.b.clone(),
+        state.path().to_owned(),
+        true,
+        Some(keys),
+    )
+    .await;
+    let target = match terms.provider {
+        // A bot writes only to someone who has opened it.
+        Provider::Telegram => {
+            fake.telegram_says(9001, 9001, "/start");
+            "9001"
+        }
+        _ => "@bob:matrix.example",
+    };
+    let worker = rtkd_core::notify_worker::NotifyWorker::start(bob.context.clone(), custody.gate());
+    let add = |sender_alias| rtk_api::dto::NotifyAddRequest {
+        platform: serde_json::from_value(terms.platform.name().into()).unwrap(),
+        destinations: vec![rtk_api::dto::NotifySpace {
+            space: base.space,
+            space_alias: "work".into(),
+        }],
+        mentions: false,
+        replies: false,
+        sender_alias,
+        choice: rtk_api::dto::DigestChoice::EveryMessage,
+        cadence: rtk_api::dto::DigestCadence::Immediate,
+        credential: Some(credential),
+        target: target.into(),
+    };
+    // Bob's own name for Alice. A name that would not fit the schema is refused where he types it.
+    let contact = |alias: &str| rtk_api::dto::ContactRequest {
+        principal: base.alice.principal,
+        alias: Some(alias.into()),
+    };
+    let refused = bob
+        .call::<ops::ContactSet>(&contact(&"x".repeat(33)))
+        .await
+        .reply;
+    assert!(!matches!(refused, Reply::Completed { .. }), "{refused:?}");
+    let _ = completed(bob.call::<ops::ContactSet>(&contact("Ally")).await.reply);
+    let listed = completed(
+        bob.call::<ops::ContactList>(&Default::default())
+            .await
+            .reply,
+    );
+    assert_eq!(listed.items.len(), 1);
+    assert_eq!(listed.items[0].alias.as_deref(), Some("Ally"));
+
+    let tells = async |who: &sdk::Member, client: &rtk_sdk::BrokerClient, text: &str| {
+        let thread = who
+            .endpoint
+            .space_info(base.space)
+            .await
+            .unwrap()
+            .main_thread;
+        let words = rtk_proto::Payload::Text(rtk_proto::TextPayload {
+            text: text.into(),
+            supersedes: None,
+        });
+        let sent = who
+            .endpoint
+            .send(rtk_sdk::Compose::new(base.space, thread, words))
+            .await
+            .unwrap();
+        client.wait_accepted(sent, sdk::WAIT).await.unwrap();
+    };
+    // Not opted in: a notice says that something happened, and not who did it.
+    let plain = completed(bob.call::<ops::NotifyAdd>(&add(false)).await.reply);
+    tells(&base.alice, &base.a, "the words themselves").await;
+    let notices = || -> Vec<serde_json::Value> {
+        fake.posts()
+            .iter()
+            .map(|post| serde_json::from_str(&post.text).expect("the closed schema"))
+            .collect()
+    };
+    awaited("a notice", || async { !notices().is_empty() }).await;
+    let first = &notices()[0];
+    assert_eq!(first["event"], "new-message");
+    assert_eq!(first["space_alias"], "work");
+    assert_eq!(first["count"], "1");
+    assert!(first.get("sender_alias").is_none(), "{first}");
+    let _: Committed = completed(
+        bob.call::<ops::NotifyRemove>(&RegistrationRequest {
+            registration: plain.registration,
+        })
+        .await
+        .reply,
+    );
+    // Opted in: Bob's own name for Alice, and none for Carol, whom he has not named.
+    let _ = completed(bob.call::<ops::NotifyAdd>(&add(true)).await.reply);
+    let before = notices().len();
+    // The provider limits the first try; the notice is sent later, once.
+    fake.fail_next(Fault::RateLimited);
+    tells(&base.alice, &base.a, "more words").await;
+    awaited("a notice that names Alice", || async {
+        notices()[before..]
+            .iter()
+            .any(|notice| notice["sender_alias"] == "Ally")
+    })
+    .await;
+    let named = notices().len();
+    tells(&base.carol, &base.c, "and others").await;
+    awaited("a notice of Carol's message", || async {
+        notices().len() > named
+    })
+    .await;
+    assert!(notices().last().unwrap().get("sender_alias").is_none());
+    // An operation someone on a platform typed, that waits for Bob, is a decision pending.
+    let operation = rtk_bridges::identity::Operation {
+        name: "deploy".into(),
+        args: serde_json::json!({"text": "secret words"}),
+    };
+    let now = base.alice.endpoint.now();
+    rtk_bridges::dialogue::send(
+        &base.alice.endpoint,
+        &base.a,
+        base.space,
+        &rtk_bridges::dialogue::Dialogue::OperationProposal {
+            registration: rtk_types::RegistrationId::from_bytes([9; 16]),
+            proposal: rtk_proto::Proposal {
+                id: ProposalId::from_bytes([8; 16]),
+                class: rtk_proto::CeremonyClass::BridgeProposedOperation,
+                principal: base.carol.principal,
+                decision: serde_json::to_vec(&operation).unwrap(),
+                created_at: now,
+                expiry: now.saturating_add(rtk_types::DurationMs::from_mins(5)),
+            },
+            approvers: [base.bob.principal, base.carol.principal].into(),
+        },
+    )
+    .await
+    .unwrap();
+    awaited("a notice of the decision", || async {
+        notices()
+            .iter()
+            .any(|notice| notice["event"] == "decision-pending")
+    })
+    .await;
+    for post in fake.posts() {
+        assert!(!post.text.contains("words"), "{}", post.text);
+        assert!(post.text.len() <= 512);
+    }
+    worker.shutdown().await;
+    bob.close().await;
+    custody.close().await;
 }

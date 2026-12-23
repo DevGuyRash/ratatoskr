@@ -337,21 +337,22 @@ impl Base {
         attachment: &rtk_sdk::BridgeAttachment,
     ) -> (rtk_types::ProposalId, rtk_sdk::RenderedProposal) {
         let space = self.space;
+        let args = rtk_codec::to_vec(attachment).unwrap();
         sdk::eventually(&approver.endpoint, || async {
             approver
                 .endpoint
-                .bridge_attach_asks(space)
+                .approval_asks(space)
                 .await
-                .is_ok_and(|asks| asks.iter().any(|ask| ask.attachment == *attachment))
+                .is_ok_and(|asks| asks.iter().any(|ask| ask.request.args == args))
         })
         .await;
         let ask = approver
             .endpoint
-            .bridge_attach_asks(space)
+            .approval_asks(space)
             .await
             .unwrap()
             .into_iter()
-            .find(|ask| ask.attachment == *attachment)
+            .find(|ask| ask.request.args == args)
             .unwrap();
         let expiry = approver
             .endpoint
@@ -1161,7 +1162,15 @@ pub fn confirmation(
     proposal: &Proposal,
     channel: CeremonyChannel,
 ) -> Signed<CeremonyConfirmation> {
-    let key = rtk_crypto::KeyStore::signing_key(&*s.bob.keystore, rtk_sdk::DEVICE_KEY)
+    confirmation_of(&s.bob, proposal, channel)
+}
+/// What `member`'s enrolled device signs after the proposal is rendered to them.
+pub fn confirmation_of(
+    member: &sdk::Member,
+    proposal: &Proposal,
+    channel: CeremonyChannel,
+) -> Signed<CeremonyConfirmation> {
+    let key = rtk_crypto::KeyStore::signing_key(&*member.keystore, rtk_sdk::DEVICE_KEY)
         .unwrap()
         .unwrap();
     Signed::sign(
@@ -1171,8 +1180,8 @@ pub fn confirmation(
             decision: CeremonyDecision::Confirm,
             rendered: rtk_proto::rendered_digest(proposal, &render(proposal).unwrap()).unwrap(),
             channel,
-            device: s.bob.device,
-            confirmed_at: s.bob.endpoint.now(),
+            device: member.device,
+            confirmed_at: member.endpoint.now(),
         },
         &key,
     )

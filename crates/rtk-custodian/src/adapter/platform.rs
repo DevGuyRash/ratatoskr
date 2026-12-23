@@ -3,7 +3,9 @@
 //! journal binding, custody, scrubbing and durable outcomes. Socket sessions own bounded
 //! heartbeat/event tasks; session retirement cancels them.
 mod mail;
+mod matrix;
 mod socket;
+mod telegram;
 mod transfer;
 
 use super::schema::{bridge_platform, fixed_error, outside};
@@ -28,6 +30,8 @@ pub const MAX_DOCUMENT: usize = 768 * 1024;
 /// Teams: the credential is the bot's client secret, `gateway` its Microsoft Entra token
 /// endpoint, and `account` the app ID followed by the path of the connector's service URL, for
 /// example `<app id>/teams` for `https://smba.trafficmanager.net/teams/`.
+///
+/// Matrix: `account` is the bridge account's full user ID. Telegram: it is the bot's username.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Profile {
     pub platform: String,
@@ -127,6 +131,13 @@ pub enum Request {
     },
     Poll {
         cursor: Option<String>,
+    },
+    /// What a Matrix room said between two positions, newest first: a sync says no more of a busy
+    /// room than its last events, and where the ones before them start.
+    Messages {
+        room: String,
+        from: String,
+        to: String,
     },
     Post {
         target: String,
@@ -254,6 +265,11 @@ impl Request {
                     atom(&cursor.session, 256)?;
                 }
             }
+            Self::Messages { room, from, to } => {
+                atom(room, 256)?;
+                atom(from, 1024)?;
+                atom(to, 1024)?;
+            }
             Self::Poll { cursor } => {
                 if let Some(cursor) = cursor {
                     atom(cursor, 1024)?;
@@ -296,7 +312,10 @@ impl Request {
             | Self::Post { .. }
             | Self::PostMedia { .. }
             | Self::Delete { .. } => "send",
-            Self::Mailbox { .. } | Self::Socket { .. } | Self::Poll { .. } => "receive",
+            Self::Mailbox { .. }
+            | Self::Socket { .. }
+            | Self::Poll { .. }
+            | Self::Messages { .. } => "receive",
             Self::Upload { .. } => "upload",
             Self::Download { .. } | Self::TelegramFile { .. } | Self::TwilioMessage { .. } => {
                 "download"
@@ -381,6 +400,7 @@ impl BoundAdapter for Adapter {
             Request::Notify { .. } => true,
             Request::Mail { .. } | Request::Mailbox { .. } => platform == "email",
             Request::Socket { .. } => matches!(platform.as_str(), "slack" | "discord"),
+            Request::Messages { .. } => platform == "matrix",
             Request::Poll { .. } => matches!(platform.as_str(), "matrix" | "telegram"),
             Request::VerifyTwilio { .. } | Request::TwilioMessage { .. } => platform == "twilio",
             Request::TelegramFile { .. } => platform == "telegram",

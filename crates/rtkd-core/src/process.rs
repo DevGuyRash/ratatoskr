@@ -27,6 +27,8 @@ pub enum BridgePlatform {
     Sms,
     Teams,
     Voice,
+    Matrix,
+    Telegram,
 }
 impl BridgePlatform {
     pub const fn as_str(self) -> &'static str {
@@ -38,6 +40,8 @@ impl BridgePlatform {
             Self::Sms => "sms",
             Self::Teams => "teams",
             Self::Voice => "voice",
+            Self::Matrix => "matrix",
+            Self::Telegram => "telegram",
         }
     }
 }
@@ -94,6 +98,8 @@ impl ProcessRole {
                     "sms" => BridgePlatform::Sms,
                     "teams" => BridgePlatform::Teams,
                     "voice" => BridgePlatform::Voice,
+                    "matrix" => BridgePlatform::Matrix,
+                    "telegram" => BridgePlatform::Telegram,
                     _ => return Err(Error::malformed("bridge platform")),
                 };
                 Ok(Self::Bridge(platform))

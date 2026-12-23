@@ -62,6 +62,7 @@ pub fn exchange(
         Request::CallSetSpeakingMode(args) => {
             Box::pin(unary::<ops::CallSetSpeakingMode>(client, args))
         }
+        Request::ApprovalList(args) => Box::pin(unary::<ops::ApprovalList>(client, args)),
         Request::ApprovalPropose(args) => Box::pin(unary::<ops::ApprovalPropose>(client, args)),
         Request::ApprovalRevoke(args) => Box::pin(unary::<ops::ApprovalRevoke>(client, args)),
         Request::SubscriptionRequest(args) => {
@@ -191,6 +192,9 @@ pub fn exchange(
         Request::BridgeList(args) => Box::pin(unary::<ops::BridgeList>(client, args)),
         Request::BridgeLink(args) => Box::pin(unary::<ops::BridgeLink>(client, args)),
         Request::BridgeConfirm(args) => Box::pin(unary::<ops::BridgeConfirm>(client, args)),
+        Request::BridgeProposals(args) => Box::pin(unary::<ops::BridgeProposals>(client, args)),
+        Request::ContactSet(args) => Box::pin(unary::<ops::ContactSet>(client, args)),
+        Request::ContactList(args) => Box::pin(unary::<ops::ContactList>(client, args)),
         Request::NotifyAdd(args) => Box::pin(unary::<ops::NotifyAdd>(client, args)),
         Request::NotifyRemove(args) => Box::pin(unary::<ops::NotifyRemove>(client, args)),
         Request::NotifyList(args) => Box::pin(unary::<ops::NotifyList>(client, args)),

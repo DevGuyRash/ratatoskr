@@ -258,6 +258,10 @@ pub enum Command {
         #[command(subcommand)]
         command: BridgeCommand,
     },
+    Contact {
+        #[command(subcommand)]
+        command: ContactCommand,
+    },
     Notify {
         #[command(subcommand)]
         command: NotifyCommand,
@@ -547,7 +551,8 @@ simple_group!(ControllerCommand { Get => ControllerGet, Change => ControllerChan
 simple_group!(StateCommand { Read => StateRead, Write => StateWrite, History => StateHistory, Watch => StateWatch });
 simple_group!(WebhookCommand { Register => WebhookRegister, Get => WebhookGet, List => WebhookList, Remove => WebhookRemove, Challenge => WebhookVerify, Verify => WebhookVerify, Rotate => WebhookRotate, Redrive => WebhookRedrive });
 simple_group!(ClaimCommand { Renew => ClaimRenew, Release => ClaimRelease });
-simple_group!(BridgeCommand { Attach => BridgeAttach, Detach => BridgeDetach, List => BridgeList, Link => BridgeLink, Confirm => BridgeConfirm });
+simple_group!(BridgeCommand { Attach => BridgeAttach, Detach => BridgeDetach, List => BridgeList, Link => BridgeLink, Proposals => BridgeProposals, Confirm => BridgeConfirm });
+simple_group!(ContactCommand { Set => ContactSet, List => ContactList });
 simple_group!(NotifyCommand { Add => NotifyAdd, Remove => NotifyRemove, List => NotifyList });
 simple_group!(GatewayCommand { Start => GatewayStart, Status => GatewayStatus, Stop => GatewayStop });
 simple_group!(CallCommand { Start => CallStart, Join => CallJoin, Leave => CallLeave, End => CallEnd, Mute => CallMute, Record => CallRecord, SetSpeakingMode => CallSetSpeakingMode });
@@ -563,7 +568,7 @@ simple_group!(DirectoryCommand { Search => DirectorySearch });
 simple_group!(ThreadCommand { Create => ThreadCreate, List => ThreadList, Follow => ThreadFollow, Unfollow => ThreadUnfollow });
 simple_group!(MessageCommand { Read => MessageRead, Edit => MessageEdit, CrossPost => MessageCrossPost, Search => MessageSearch, Lineage => MessageLineage, Derived => MessageDerived });
 simple_group!(AttachmentCommand { Read => AttachmentRead });
-simple_group!(ApprovalCommand { Propose => ApprovalPropose, Revoke => ApprovalRevoke });
+simple_group!(ApprovalCommand { List => ApprovalList, Propose => ApprovalPropose, Revoke => ApprovalRevoke });
 simple_group!(ProposalCommand { Get => ProposalGet });
 simple_group!(SubscriptionCommand { Request => SubscriptionRequest });
 simple_group!(HandlingCommand { Begin => HandlingBegin, Report => HandlingReport, Get => HandlingGet });
@@ -1714,6 +1719,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         .map(Some),
         Command::Webhook { command } => generic(operation, command.request().1).map(Some),
         Command::Bridge { command } => generic(operation, command.request().1).map(Some),
+        Command::Contact { command } => generic(operation, command.request().1).map(Some),
         Command::Notify { command } => generic(operation, command.request().1).map(Some),
         Command::Gateway { command } => generic(operation, command.request().1).map(Some),
         Command::Call { command } => generic(operation, command.request().1).map(Some),
@@ -1845,6 +1851,7 @@ fn operation_hint(command: &Command) -> OperationId {
         },
         Command::Webhook { command } => command.request().0,
         Command::Bridge { command } => command.request().0,
+        Command::Contact { command } => command.request().0,
         Command::Notify { command } => command.request().0,
         Command::Gateway { command } => command.request().0,
         Command::Call { command } => command.request().0,

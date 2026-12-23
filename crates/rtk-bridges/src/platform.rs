@@ -97,7 +97,13 @@ impl Platform {
     pub const fn reaches_accounts(self) -> bool {
         matches!(
             self,
-            Self::Email | Self::Slack | Self::Discord | Self::Sms | Self::Teams
+            Self::Email
+                | Self::Slack
+                | Self::Discord
+                | Self::Sms
+                | Self::Teams
+                | Self::Matrix
+                | Self::Telegram
         )
     }
     /// Whether the platform's API can take back a post. A text message is on the recipient's phone

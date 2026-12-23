@@ -17,6 +17,11 @@
     "scope": "space",
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
+  "approval.list": {
+    "cursor": null,
+    "limit": 1,
+    "space": null
+  },
   "approval.propose": {
     "message": {
       "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -85,6 +90,20 @@
     "registration": "registration:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
   "bridge.list": {
+    "cursor": null,
+    "limit": 1,
+    "space": null
+  },
+  "bridge.proposals": {
+    "cursor": null,
+    "limit": 1,
+    "space": null
+  },
+  "contact.set": {
+    "alias": "Ally",
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "contact.list": {
     "cursor": null,
     "limit": 1,
     "space": null

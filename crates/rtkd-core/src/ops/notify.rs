@@ -49,6 +49,48 @@ pub(super) async fn dispatch(
     }
 }
 
+/// The caller's own contact list, whose names a notice may carry once its registration opted in to
+/// `sender_alias` (PRD §17.6).
+pub(super) async fn contacts(
+    operation: OperationId,
+    request: Request,
+    context: Arc<DispatchContext>,
+) -> Result<Value> {
+    use rtk_api::dto::ContactView;
+    let runtime = context.endpoint()?;
+    let endpoint = runtime.endpoint();
+    match request {
+        Request::ContactSet(input) => {
+            endpoint
+                .set_contact_alias(input.principal, input.alias.clone())
+                .await
+                .map_err(domain)?;
+            crate::api::completed(
+                operation,
+                ContactView {
+                    principal: input.principal,
+                    alias: input.alias,
+                },
+            )
+        }
+        Request::ContactList(page) => {
+            super::thread::offset(&page)?;
+            let items = endpoint
+                .contact_aliases()
+                .await
+                .map_err(domain)?
+                .into_iter()
+                .map(|(principal, alias)| ContactView {
+                    principal,
+                    alias: Some(alias),
+                })
+                .collect();
+            crate::api::completed(operation, super::thread::page(items, &page)?)
+        }
+        _ => Err(Error::malformed("contact operation mismatch")),
+    }
+}
+
 pub(super) async fn diagnostic(
     context: &DispatchContext,
     id: rtk_types::RegistrationId,
@@ -149,6 +191,8 @@ pub(crate) mod enabled {
             B::Sms => Platform::Sms,
             B::Teams => Platform::Teams,
             B::Voice => Platform::Voice,
+            B::Matrix => Platform::Matrix,
+            B::Telegram => Platform::Telegram,
         };
         let view = records(state)
             .await?

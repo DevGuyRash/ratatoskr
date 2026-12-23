@@ -146,13 +146,6 @@ async fn a_typed_operation_from_a_linked_account_journey() {
         rtk_store::EndpointStore::open(store_dir.path().join("principal.db")).unwrap(),
         s.world.pki.pool.clone(),
     );
-    // An account nobody linked has no one to confirm for it: its command lapses.
-    let stranger = s.slack_command("U-eve", "/deploy", "prod").await;
-    s.bridge
-        .ingest_event(&registration, Inbound::Event(stranger), &NoFiles, &*s.m)
-        .await
-        .unwrap();
-    // Bob's linked account sends the same command.
     let command = s.slack_command("U-bob", "/deploy", "prod").await;
     s.bridge
         .ingest_event(&registration, Inbound::Event(command), &NoFiles, &*s.m)
@@ -172,6 +165,7 @@ async fn a_typed_operation_from_a_linked_account_journey() {
     // A shell on the same host does not confirm it, and the refusal spends nothing.
     let refused = principal::confirm_operation(
         &s.bob.endpoint,
+        &s.b,
         &store,
         s.space,
         bridge,
@@ -186,6 +180,7 @@ async fn a_typed_operation_from_a_linked_account_journey() {
     );
     let confirmed = principal::confirm_operation(
         &s.bob.endpoint,
+        &s.b,
         &store,
         s.space,
         bridge,
@@ -237,6 +232,7 @@ async fn a_typed_operation_from_a_linked_account_journey() {
     // The proposal is spent.
     let again = principal::confirm_operation(
         &s.bob.endpoint,
+        &s.b,
         &store,
         s.space,
         bridge,
@@ -246,6 +242,161 @@ async fn a_typed_operation_from_a_linked_account_journey() {
     )
     .await;
     assert_eq!(again.err().map(|e| e.0), Some(Outcome::NotFound));
+}
+
+/// An account linked to nobody has no one to confirm for it, so what it types goes to the approvers
+/// the space's policy names (PRD §17.6, §6.9). Of two who confirm, the first in the space's order
+/// runs it, as themselves; where the policy names nobody, it lapses.
+#[test]
+fn an_unlinked_accounts_operation_is_run_by_the_first_approver_who_confirms_it() {
+    world::on_large_stack(an_unlinked_accounts_operation_journey);
+}
+async fn an_unlinked_accounts_operation_journey() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    let registration = s.adopted().await;
+    let bridge = s.member.principal;
+    // Alice keeps every other right, and is no longer one the space names.
+    s.grant(&s.alice, |rights| {
+        rights.retain(|right| right.as_str() != "approval:sign");
+    })
+    .await;
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let stores = dirs.each_ref().map(|dir| {
+        rtk_bridges::store::BridgeStore::new(
+            rtk_store::EndpointStore::open(dir.path().join("principal.db")).unwrap(),
+            s.world.pki.pool.clone(),
+        )
+    });
+    let command = s.slack_command("U-eve", "/deploy", "prod").await;
+    s.bridge
+        .ingest_event(&registration, Inbound::Event(command), &NoFiles, &*s.m)
+        .await
+        .unwrap();
+    let held = |member: &'static str| {
+        let (who, store) = match member {
+            "bob" => (&s.bob, &stores[0]),
+            _ => (&s.carol, &stores[1]),
+        };
+        let s = &s;
+        async move {
+            until(&who.endpoint, || async {
+                principal::operation_proposals(&who.endpoint, store, s.space, bridge)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .next()
+            })
+            .await
+        }
+    };
+    let ((bobs, operation), (carols, _)) = (held("bob").await, held("carol").await);
+    assert_eq!(
+        (operation.name.as_str(), &operation.args["text"]),
+        ("deploy", &"prod".into())
+    );
+    assert_eq!(bobs.id, carols.id, "one operation, asked of each");
+    // Each reads it as their own decision, and whose words it was.
+    for (proposal, member) in [(&bobs, &s.bob), (&carols, &s.carol)] {
+        assert_eq!(proposal.principal, member.principal);
+        let shown = rtk_bridges::identity::render(proposal).unwrap();
+        assert!(shown.contains(&member.principal.to_string()), "{shown}");
+        assert!(
+            shown.contains("bridge-asserted: slack:team/U-eve"),
+            "{shown}"
+        );
+    }
+    assert!(
+        principal::operation_proposals(&s.alice.endpoint, &stores[0], s.space, bridge)
+            .await
+            .unwrap()
+            .is_empty(),
+        "nobody the policy does not name is asked"
+    );
+    // What Bob's device signed says nothing of Carol's decision.
+    let crossed = principal::confirm_operation(
+        &s.carol.endpoint,
+        &s.c,
+        &stores[1],
+        s.space,
+        bridge,
+        carols.id,
+        Some(&world::confirmation_of(
+            &s.bob,
+            &bobs,
+            CeremonyChannel::SeparateDevice,
+        )),
+        s.carol.endpoint.now(),
+    )
+    .await;
+    assert!(crossed.is_err());
+    // Both confirm at once.
+    let confirm = |member: &'static str| {
+        let (who, client, store, proposal) = match member {
+            "bob" => (&s.bob, &s.b, &stores[0], &bobs),
+            _ => (&s.carol, &s.c, &stores[1], &carols),
+        };
+        let space = s.space;
+        async move {
+            let signed = world::confirmation_of(who, proposal, CeremonyChannel::SeparateDevice);
+            principal::confirm_operation(
+                &who.endpoint,
+                client,
+                store,
+                space,
+                bridge,
+                proposal.id,
+                Some(&signed),
+                who.endpoint.now(),
+            )
+            .await
+        }
+    };
+    let (bob, carol) = tokio::join!(confirm("bob"), confirm("carol"));
+    let (won, lost, winner) = match (bob, carol) {
+        (Ok(won), Err(lost)) => (won, lost, s.bob.principal),
+        (Err(lost), Ok(won)) => (won, lost, s.carol.principal),
+        (bob, carol) => panic!(
+            "one of the two runs it: {:?} {:?}",
+            bob.err().map(|error| error.0),
+            carol.err().map(|error| error.0)
+        ),
+    };
+    assert_eq!(won.principal(), winner, "as themselves");
+    assert!(matches!(lost.0, Outcome::PolicyDenied | Outcome::NotFound));
+    for member in ["bob", "carol"] {
+        let again = confirm(member).await;
+        assert_eq!(again.err().map(|error| error.0), Some(Outcome::NotFound));
+    }
+
+    // Where the policy names nobody, it lapses: the words are in the space and nothing is asked.
+    for member in [&s.bob, &s.carol] {
+        s.grant(member, |rights| {
+            rights.retain(|right| right.as_str() != "approval:sign");
+        })
+        .await;
+    }
+    sdk::eventually(&s.member.endpoint, || async {
+        s.member
+            .endpoint
+            .approvers(s.space, vec![])
+            .await
+            .is_ok_and(|named| named.is_empty())
+    })
+    .await;
+    let command = s.slack_command("U-eve", "/deploy", "staging").await;
+    s.bridge
+        .ingest_event(&registration, Inbound::Event(command), &NoFiles, &*s.m)
+        .await
+        .unwrap();
+    s.bridged_messages_count(2).await;
+    s.says(&s.bob, &s.b, "still here").await;
+    for (member, store) in [(&s.bob, &stores[0]), (&s.carol, &stores[1])] {
+        let held = principal::operation_proposals(&member.endpoint, store, s.space, bridge)
+            .await
+            .unwrap();
+        assert!(held.is_empty());
+    }
 }
 
 /// More dialogue than any one read returns: records of other attachments, from other members.
@@ -303,6 +454,7 @@ async fn linking_and_confirming_keep_working_after_more_than_a_page_of_dialogue_
     let (proposal, _) = &proposals[0];
     let confirmed = principal::confirm_operation(
         &s.bob.endpoint,
+        &s.b,
         &store,
         s.space,
         s.member.principal,

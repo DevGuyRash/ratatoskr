@@ -246,6 +246,8 @@ pub async fn dispatch_with_caller(
                     | OperationId::SecretList
                     | OperationId::WebhookList
                     | OperationId::BridgeList
+                    | OperationId::BridgeProposals
+                    | OperationId::ApprovalList
                     | OperationId::NotifyList
                     | OperationId::NoticeList
             ) && spaces.is_empty()
@@ -381,9 +383,8 @@ pub async fn dispatch_with_caller(
         }
         MessageSend | MessageRead | MessageEdit | MessageCrossPost | MessageSearch
         | AttachmentRead | Inbox | InboxWatch | Ack | ReactionSend | ProgressSend
-        | IntroductionSend | Report | Burn | Checkpoint | ApprovalPropose | ApprovalRevoke => {
-            Box::pin(message::dispatch(operation, request, context)).await
-        }
+        | IntroductionSend | Report | Burn | Checkpoint | ApprovalList | ApprovalPropose
+        | ApprovalRevoke => Box::pin(message::dispatch(operation, request, context)).await,
         ReminderSet | ReminderList => reminder::dispatch(operation, request, context).await,
         NoticePost | NoticeList | SubscriptionRequest | ReputationInspect | ReputationRespond => {
             notification::dispatch(operation, request, context).await
@@ -460,9 +461,10 @@ pub async fn dispatch_with_caller(
         }
         WebhookRegister | WebhookGet | WebhookList | WebhookRemove | WebhookVerify
         | WebhookRotate | WebhookRedrive | BridgeAttach | BridgeDetach | BridgeList
-        | BridgeLink | BridgeConfirm | DirectorySearch => {
+        | BridgeLink | BridgeProposals | BridgeConfirm | DirectorySearch => {
             integration::dispatch(operation, request, context).await
         }
+        ContactSet | ContactList => notify::contacts(operation, request, context).await,
         NotifyAdd | NotifyRemove | NotifyList => {
             notify::dispatch(operation, request, context).await
         }

@@ -1018,6 +1018,21 @@ fn approval_statement(
     })
 }
 
+/// The human's decision on `request`, as a ceremony shows it.
+pub(crate) fn human_approval(
+    ctx: &Ctx<'_>,
+    request: &ApprovalRequest,
+    decision: ApprovalDecision,
+    expiry: Timestamp,
+) -> Result<crate::ceremony::HumanApprovalDecision> {
+    Ok(crate::ceremony::HumanApprovalDecision {
+        approval: approval_statement(ctx, request, decision, expiry)?,
+        schema: ctx.inner.registry.resolve(&request.op).args_schema_id,
+        args: request.args.clone(),
+        scope: request.scope.clone(),
+    })
+}
+
 fn record_locator_key(tx: &Tx<'_>, space: SpaceId, bytes: &[u8], current: bool) -> Result<()> {
     let (id, key): (LocatorKeyId, [u8; 32]) = rtk_codec::from_slice(bytes)?;
     let key = Zeroizing::new(key);
@@ -1900,23 +1915,16 @@ impl Endpoint {
         expiry: Timestamp,
     ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
-            let approval = approval_statement(ctx, &request, decision, expiry)?;
-            let descriptor = ctx.inner.registry.resolve(&request.op);
-            if descriptor.ceremony_required {
+            if ctx.inner.registry.resolve(&request.op).ceremony_required {
                 // Proposed and kept; the machine path refuses (committed, so the proposal stays).
+                let value = human_approval(ctx, &request, decision, expiry)?;
                 return Ok(Err(crate::ceremony::require(
                     ctx,
-                    crate::ceremony::TypedDecision::HumanApproval(
-                        crate::ceremony::HumanApprovalDecision {
-                            approval,
-                            schema: descriptor.args_schema_id,
-                            args: request.args.clone(),
-                            scope: request.scope.clone(),
-                        },
-                    ),
+                    crate::ceremony::TypedDecision::HumanApproval(value),
                     expiry.saturating_since(ctx.now),
                 )?));
             }
+            let approval = approval_statement(ctx, &request, decision, expiry)?;
             let signed = Signed::sign(approval, ctx.inner.keys().signing())?;
             Ok(Ok(outbox::queue(
                 ctx,

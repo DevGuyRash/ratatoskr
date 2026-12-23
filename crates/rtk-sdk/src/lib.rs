@@ -91,7 +91,7 @@ mod budget;
 mod bundle;
 mod burn;
 pub use bridge_approval::{
-    BridgeAsk, BridgeAttachment, EgressWebhook, OP as BRIDGE_ATTACH_OP, StandingApproval,
+    ApprovalAsk, BridgeAttachment, EgressWebhook, OP as BRIDGE_ATTACH_OP, StandingApproval,
 };
 pub use bridge_support::{BridgeCandidate, BridgeMessage, ControlRecord, MessageFacts};
 mod burn_sync;
@@ -101,6 +101,7 @@ mod client;
 mod compaction;
 mod conformance;
 mod consent;
+mod contacts;
 mod coordination;
 mod delegate;
 mod derivation;

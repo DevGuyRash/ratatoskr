@@ -115,7 +115,7 @@ Require active tokens with matching issuer and audience, an unexpired `exp` and 
 
 Use the [member-delivery setup](crates/rtk-cli/README.md#receive-encrypted-member-deliveries) to register an HTTPS receiver for encrypted frames. A [ping, egress or ingest webhook](crates/rtkd-core/README.md#webhooks) needs its own `webhook:register:⟨kind⟩` right, and an egress webhook also the approval of another member. Serve the challenge at the exact URL `webhook register` returns, then run `webhook verify`. `webhook get` shows the state, the keys to pin and what did not arrive. `webhook rotate`, `webhook redrive` and `webhook remove` change it.
 
-A saved notification preference does not confirm delivery. The [platform milestones](crates/rtkd-core/bridge-milestones.json) list the bridges this build offers. Each was exercised against a local fake of its provider and none yet against the provider itself. No custodian an ordinary installation starts may use a platform credential yet, as [the follow-ups](docs/FOLLOWUPS.md#rtk-secrets) explain.
+A saved notification preference does not confirm delivery. `rtk contact set` names a person in your own contact list, and a registration that opted in to `sender_alias` sends that name and never one the sender chose. The [platform milestones](crates/rtkd-core/bridge-milestones.json) list the bridges this build offers. Each was exercised against a local fake of its provider and none yet against the provider itself. No custodian an ordinary installation starts may use a platform credential yet, as [the follow-ups](docs/FOLLOWUPS.md#rtk-secrets) explain.
 
 ## Verify the build
 

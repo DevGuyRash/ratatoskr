@@ -97,14 +97,25 @@ where
     a.wait_accepted(sent, WAIT).await.unwrap();
     eventually(&bob.endpoint, || async {
         bob.endpoint
-            .bridge_attach_asks(space)
+            .approval_asks(space)
             .await
             .is_ok_and(|asks| asks.len() == 1)
     })
     .await;
-    let asks = bob.endpoint.bridge_attach_asks(space).await.unwrap();
+    let asks = bob.endpoint.approval_asks(space).await.unwrap();
     assert_eq!(asks[0].requester, alice.principal);
-    assert_eq!(asks[0].attachment, asked);
+    for shown in ["matrix", &asked.bridge.to_string(), &asked.operator] {
+        assert!(asks[0].rendered.contains(shown), "{}", asks[0].rendered);
+    }
+    // The one who asked is asked nothing.
+    assert!(
+        alice
+            .endpoint
+            .approval_asks(space)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(asks[0].request, request);
 
     // A request whose scope is not the one its arguments state asks nothing of anyone.
@@ -128,10 +139,7 @@ where
         bob.endpoint.space_info(space).await.unwrap().cursor >= seq
     })
     .await;
-    assert_eq!(
-        bob.endpoint.bridge_attach_asks(space).await.unwrap().len(),
-        1
-    );
+    assert_eq!(bob.endpoint.approval_asks(space).await.unwrap().len(), 1);
 
     // Nobody has decided: the decision is a ceremony still to come.
     assert_eq!(

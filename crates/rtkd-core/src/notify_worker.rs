@@ -170,6 +170,18 @@ async fn deliver<G: Gate + 'static>(
     aliases
         .set_space(destination.space, destination.space_alias.clone())
         .map_err(|error| Error::refused(error.outcome(), "notify space alias"))?;
+    // The recipient's own names for people; a notice carries one only where its registration opted
+    // in (PRD §17.6).
+    for (principal, alias) in runtime
+        .endpoint()
+        .contact_aliases()
+        .await
+        .map_err(|error| Error::refused(error.outcome(), "contact list"))?
+    {
+        aliases
+            .set_contact(principal, alias)
+            .map_err(|error| Error::refused(error.outcome(), "contact alias"))?;
+    }
     let report = sender
         .pass(&registration, &aliases)
         .await

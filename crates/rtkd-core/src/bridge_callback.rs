@@ -13,7 +13,7 @@ use axum::{
     extract::{DefaultBodyLimit, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
 };
 use rtk_bridges::{
     Platform,
@@ -136,6 +136,10 @@ impl<G: Gate + 'static> Callback<G> {
         let listener = tokio::net::TcpListener::bind(config.listener.listen).await?;
         let router = Router::new()
             .route(&path, post(deliver::<G>))
+            .route(
+                &format!("{}/{{address}}", media_path(&path)),
+                get(media::<G>),
+            )
             .layer(DefaultBodyLimit::max(rtk_bridges::ingest::MAX_EVENT))
             .with_state(Shared {
                 receiver: receiver.clone(),
@@ -190,6 +194,65 @@ impl<G: Gate + 'static> Callback<G> {
     }
 }
 
+/// Where a provider that takes no files fetches them, beside the path it calls.
+fn media_path(callback: &str) -> String {
+    format!("{}/media", callback.trim_end_matches('/'))
+}
+/// The base of the addresses a bridge serves files under, given the URL its provider calls.
+pub(crate) fn media_base(config: &InboundConfig) -> Result<String> {
+    Ok(format!(
+        "{}{}",
+        config.destination()?.origin().as_str(),
+        media_path(&config.path()?)
+    ))
+}
+
+/// One file of a mirrored message, to whoever holds its address: the provider the message went to.
+async fn media<G: Gate + 'static>(
+    State(shared): State<Shared<G>>,
+    axum::extract::Path(address): axum::extract::Path<String>,
+) -> Response {
+    let receiver = shared
+        .receiver
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let Some(receiver) = receiver else {
+        return again();
+    };
+    let file = match receiver.bridge.media(&address).await {
+        Ok(file) => file,
+        Err(error) => {
+            tracing::info!(outcome = %error.0, "file of a mirrored message not served");
+            return StatusCode::NOT_FOUND.into_response();
+        }
+    };
+    let name: String = file
+        .name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() && !matches!(c, '"' | '\\') || c == ' ' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    (
+        [
+            (header::CONTENT_TYPE, file.media_type),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{name}\""),
+            ),
+            (header::CACHE_CONTROL, "no-store".into()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
+        ],
+        file.bytes,
+    )
+        .into_response()
+}
+
 async fn deliver<G: Gate + 'static>(
     State(shared): State<Shared<G>>,
     headers: HeaderMap,
@@ -225,7 +288,7 @@ async fn deliver<G: Gate + 'static>(
             serde_json::json!({
                 "statusCode": 200,
                 "type": "application/vnd.microsoft.activity.message",
-                "value": "This is now a proposal in the bridged space. Nothing has run. It runs only if the member your account is linked to confirms it on one of their own devices. If your account is linked to nobody, or nobody confirms, it lapses.",
+                "value": "This is now a proposal in the bridged space. Nothing has run. It runs only if someone confirms it on a device of their own: the member your account is linked to or, if it is linked to nobody, someone the space names to approve such requests. If nobody confirms it, it lapses.",
             })
             .to_string(),
         )

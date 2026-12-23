@@ -1,5 +1,5 @@
 //! The providers a bridge's own process meets (§21.2, §17.6): GitHub, Discord with its gateway, the
-//! two telephony providers and the Bot Framework's connector. Each answers its documented API
+//! two telephony providers, the Bot Framework's connector, Telegram and a Matrix homeserver. Each answers its documented API
 //! with its documented shapes and refusals and holds what it accepted, and each can misbehave as
 //! the real one does: limit a caller, lose the answer to a request it took, refuse, end a session,
 //! repeat and reorder what it delivers.
@@ -29,6 +29,9 @@ use tokio::sync::{broadcast, watch};
 use tokio_tungstenite::tungstenite::Message;
 use zeroize::Zeroizing;
 
+mod matrix;
+mod telegram;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Provider {
     GitHub,
@@ -36,6 +39,8 @@ pub enum Provider {
     Telnyx,
     Twilio,
     Teams,
+    Telegram,
+    Matrix,
 }
 
 /// How the next call to the provider goes wrong.
@@ -74,12 +79,7 @@ impl Callback {
     }
     /// The same, with what the answer says.
     pub async fn answered(&self, ca: &TestCa, url: &str) -> (u16, String) {
-        let client = reqwest::Client::builder()
-            .tls_certs_only([reqwest::Certificate::from_der(&ca.cert_der()).expect("the test CA")])
-            .no_proxy()
-            .build()
-            .expect("a client");
-        let response = client
+        let response = client(ca)
             .post(url)
             .headers(self.headers.clone())
             .body(self.body.clone())
@@ -89,6 +89,14 @@ impl Callback {
         let status = response.status().as_u16();
         (status, response.text().await.unwrap_or_default())
     }
+}
+
+fn client(ca: &TestCa) -> reqwest::Client {
+    reqwest::Client::builder()
+        .tls_certs_only([reqwest::Certificate::from_der(&ca.cert_der()).expect("the test CA")])
+        .no_proxy()
+        .build()
+        .expect("a client")
 }
 
 /// The names the fake knows itself by. They are what the provisioning of a bridge must name.
@@ -105,6 +113,11 @@ pub mod known {
     pub const TENANT: &str = "tenant-1";
     pub const APP: &str = "app-1";
     pub const CONVERSATION: &str = "19:channel@thread.tacv2";
+    pub const TELEGRAM_BOT: &str = "acme_bridge_bot";
+    pub const TELEGRAM_CHAT: &str = "-1009000000001";
+    pub const HOMESERVER: &str = "matrix.example";
+    pub const MATRIX_BOT: &str = "@bridge:matrix.example";
+    pub const MATRIX_ROOM: &str = "!ops:matrix.example";
 }
 
 struct Session {
@@ -128,6 +141,20 @@ struct Inner {
     resumed: usize,
     /// Discord commands and buttons someone used, by their ID.
     interactions: BTreeMap<String, Interaction>,
+    telegram: telegram::Telegram,
+    matrix: matrix::Matrix,
+    /// How this provider reaches the addresses it is given (Twilio).
+    client: reqwest::Client,
+    fetched: Vec<Fetched>,
+    to_fetch: Vec<String>,
+}
+/// A file the provider fetched from the address a message named.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fetched {
+    pub url: String,
+    pub status: u16,
+    pub media_type: String,
+    pub bytes: Vec<u8>,
 }
 struct Interaction {
     token: String,
@@ -196,6 +223,11 @@ impl ProviderFake {
             identified: 0,
             resumed: 0,
             interactions: BTreeMap::new(),
+            telegram: Default::default(),
+            matrix: Default::default(),
+            client: client(ca),
+            fetched: Vec::new(),
+            to_fetch: Vec::new(),
         }));
         let connector = (provider == Provider::Teams).then(Connector::new);
         let jwks = connector
@@ -268,6 +300,15 @@ impl ProviderFake {
     /// Faults not yet met.
     pub fn faults_left(&self) -> usize {
         lock(&self.state).faults.len()
+    }
+    /// What Twilio got from the addresses its messages named.
+    pub fn fetched(&self) -> Vec<Fetched> {
+        lock(&self.state).fetched.clone()
+    }
+    /// Fetch `url` as a provider does, now.
+    pub async fn fetch(&self, url: &str) -> Fetched {
+        let client = lock(&self.state).client.clone();
+        fetch(&client, url).await
     }
     /// Refuse every access token issued so far (Teams).
     pub fn expire_tokens(&self) {
@@ -679,6 +720,23 @@ fn json_reply(status: u16, body: Value) -> Response {
         .into_response()
 }
 
+/// As Twilio does: it asks for the headers first, then for the file.
+async fn fetch(client: &reqwest::Client, url: &str) -> Fetched {
+    let _ = client.head(url).send().await;
+    let response = client.get(url).send().await.expect("the address answers");
+    Fetched {
+        url: url.to_owned(),
+        status: response.status().as_u16(),
+        media_type: response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned(),
+        bytes: response.bytes().await.unwrap_or_default().to_vec(),
+    }
+}
+
 async fn answer(
     State(state): State<Arc<Mutex<Inner>>>,
     Extension(close): Extension<CloseConnection>,
@@ -689,8 +747,17 @@ async fn answer(
     body: Bytes,
 ) -> Response {
     let answered = {
-        let mut state = lock(&state);
-        state.answer(&method, &uri, &headers, &body, &jwks)
+        let mut held = lock(&state);
+        let answered = held.answer(&method, &uri, &headers, &body, &jwks);
+        for url in std::mem::take(&mut held.to_fetch) {
+            let (client, state) = (held.client.clone(), state.clone());
+            // After the message was accepted, in Twilio's own time.
+            tokio::spawn(async move {
+                let file = fetch(&client, &url).await;
+                lock(&state).fetched.push(file);
+            });
+        }
+        answered
     };
     match answered {
         Some(response) => response,
@@ -734,9 +801,16 @@ impl Inner {
                 ));
             }
         }
+        let query = uri.query().unwrap_or("");
+        if self.provider == Provider::Telegram {
+            return self.telegram(path, query, headers, body);
+        }
         let authorization = headers
             .get("authorization")
             .and_then(|value| value.to_str().ok());
+        if self.provider == Provider::Matrix && self.authorized(authorization) {
+            return self.matrix(method, path, query, headers, body);
+        }
         if self.provider == Provider::Telnyx
             && method == Method::GET
             && let Some(bytes) = self.media.get(path)
@@ -830,7 +904,11 @@ impl Inner {
         };
         let credential = String::from_utf8_lossy(&self.credential);
         match self.provider {
-            Provider::GitHub | Provider::Telnyx => authorization == format!("Bearer {credential}"),
+            Provider::GitHub | Provider::Telnyx | Provider::Matrix => {
+                authorization == format!("Bearer {credential}")
+            }
+            // Its token is in the path.
+            Provider::Telegram => false,
             Provider::Discord => authorization == format!("Bot {credential}"),
             Provider::Twilio => {
                 let login = format!("{}:{credential}", known::ACCOUNT);
@@ -908,6 +986,7 @@ impl Inner {
                 Provider::Teams => path.starts_with("/teams/v3/conversations/"),
                 // A telephony provider has no request that takes a text message back.
                 Provider::Telnyx | Provider::Twilio => false,
+                Provider::Telegram | Provider::Matrix => false,
             };
             return match self
                 .posts
@@ -1005,9 +1084,20 @@ impl Inner {
             {
                 let form: BTreeMap<String, String> =
                     url::form_urlencoded::parse(body).into_owned().collect();
-                (form.get("From").map(String::as_str) == Some(known::NUMBER))
-                    .then(|| Some((form.get("To")?.clone(), form.get("Body")?.clone(), 0)))
+                let media: Vec<String> = url::form_urlencoded::parse(body)
+                    .filter(|(name, _)| name == "MediaUrl")
+                    .map(|(_, url)| url.into_owned())
+                    .collect();
+                let files = media.len();
+                let taken = (form.get("From").map(String::as_str) == Some(known::NUMBER)
+                    && files <= 10)
+                    .then(|| Some((form.get("To")?.clone(), form.get("Body")?.clone(), files)))
                     .flatten()
+                    .filter(|(_, text, _)| text.chars().count() <= 1600);
+                if taken.is_some() {
+                    self.to_fetch.extend(media);
+                }
+                taken
             }
             (Provider::Teams, ["teams", "v3", "conversations", conversation, "activities"])
                 if json["type"] == "message" =>
@@ -1048,7 +1138,7 @@ impl Inner {
             ),
             Provider::Telnyx => json_reply(200, json!({"data": {"id": id}})),
             Provider::Twilio => json_reply(201, json!({"sid": id, "status": "queued"})),
-            Provider::Discord | Provider::Teams => json_reply(200, json!({"id": id})),
+            _ => json_reply(200, json!({"id": id})),
         }
     }
 }

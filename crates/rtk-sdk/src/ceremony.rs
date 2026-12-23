@@ -655,7 +655,7 @@ fn render_sources(sources: &[rtk_types::MessageRef]) -> String {
         .collect()
 }
 
-fn render_arguments(value: &HumanApprovalDecision) -> Result<String> {
+pub(crate) fn render_arguments(value: &HumanApprovalDecision) -> Result<String> {
     // Extension owners may use this fixed primitive schema. An unknown schema gets no
     // digest-only human confirmation; its owning surface must provide a conforming client.
     if value.schema == "rtk.scalar.u64/1" {

@@ -41,6 +41,28 @@
     },
     "schema": "cli.json.andon/2"
   },
+  "approval.list": {
+    "operation": "approval.list",
+    "reply": {
+      "result": {
+        "items": [
+          {
+            "message": {
+              "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "seq": 0,
+              "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "operation": "bridge:attach",
+            "rendered": "Attach bridge.",
+            "requester": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ],
+        "next_cursor": "page-2"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.approval.list/1"
+  },
   "approval.propose": {
     "operation": "approval.propose",
     "reply": {
@@ -183,6 +205,51 @@
       "status": "completed"
     },
     "schema": "cli.json.bridge.list/2"
+  },
+  "bridge.proposals": {
+    "operation": "bridge.proposals",
+    "reply": {
+      "result": {
+        "items": [
+          {
+            "proposal": "BgJpZCNwcm9wb3NhbDpoaTVkdW9yMmhpNWR1b3IyaGk1ZHVvcjJoaQVjbGFzcw5odW1hbi1hcHByb3ZhbAZleHBpcnnAp+aijDQIZGVjaXNpb27+AgwFb3BfaWQNYnJpZGdlLmF0dGFjaAZleHBpcnmAtZ2kjDQIZGVjaXNpb24HYXBwcm92ZQhzcGFjZV9pZCBzcGFjZTphZWFxY2FpYmFlYXFjYWliYWVhcWNhaWJhZQlvcF9kaWdlc3SSIf5Y4FyCpjLCxz2OEA5hBPncPAnKuRaM4k/lJJ+ocApub3RfYmVmb3JlgNjBoow0CnJlcXVlc3RfaWQicmVxdWVzdDphNGRxb2J5aGE0ZHFvYnloYTRkcW9ieWhhNAthcmdzX2RpZ2VzdILYoCS5Ur6EbxzsWxOlUsk6qfhh0ldS6zbCn5pRH9QvDHNjb3BlX2RpZ2VzdIvAl/J3qhOA/iOE9bm97HUxGgEJvV6Yeq+9dTG7DXmiEXBvbGljeV9nZW5lcmF0aW9uAxJhcHByb3Zlcl9wcmluY2lwYWwkcHJpbmNpcGFsOmF5ZGFtYnFnYXlkYW1icWdheWRhbWJxZ2F5EnJlcXVlc3RfZ2VuZXJhdGlvbgEJcHJpbmNpcGFsJHByaW5jaXBhbDphdWNxa2JpZmF1Y3FrYmlmYXVjcWtiaWZhdQpjcmVhdGVkX2F0gNjBoow0",
+            "registration": "registration:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "rendered": "Confirm bridge-proposed operation deploy.",
+            "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ],
+        "next_cursor": "page-2"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.bridge.proposals/1"
+  },
+  "contact.set": {
+    "operation": "contact.set",
+    "reply": {
+      "result": {
+        "alias": "Ally",
+        "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.contact.set/1"
+  },
+  "contact.list": {
+    "operation": "contact.list",
+    "reply": {
+      "result": {
+        "items": [
+          {
+            "alias": "Ally",
+            "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ],
+        "next_cursor": "page-2"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.contact.list/1"
   },
   "bundle.export": {
     "operation": "bundle.export",
