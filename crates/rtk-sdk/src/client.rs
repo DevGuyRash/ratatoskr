@@ -1420,6 +1420,17 @@ async fn run_session<T: FrameTransport>(
     }
 }
 
+/// The position after which a session reads a space again. The last item this device holds comes
+/// once more, and is compared: a broker whose record was lost and has grown past this cursor since
+/// is as long as before, and another one. Where the record was `lost` from some position on,
+/// everything since is compared, but nothing from before this stay in the space began: a device that
+/// was readmitted can't read what lies before that, and an answer about its earlier stay ends there.
+fn read_from(cursor: Seq, joined_at: Seq, lost: Option<u64>) -> Seq {
+    let last = cursor.0.saturating_sub(1);
+    let from = lost.map_or(last, |end| last.min(end));
+    Seq(from.max(joined_at.0).min(cursor.0))
+}
+
 /// Resume every operational space this session has not resumed yet.
 async fn resume<T: FrameTransport>(
     endpoint: &Endpoint,
@@ -1456,17 +1467,12 @@ async fn resume<T: FrameTransport>(
                 {
                     continue;
                 }
-                // The last item this device holds comes again, and is compared: a broker whose
-                // record was lost and has grown past this cursor since is as long as before, and
-                // another one. Where a loss is known, everything since is compared.
-                let compared = record.cursor.0.saturating_sub(1).max(record.joined_at.0);
-                let after = crate::contradiction::lost_from(ctx.tx, record.space)?
-                    .map_or(compared, |broker| compared.min(broker))
-                    .min(record.cursor.0);
+                let lost = crate::contradiction::lost_from(ctx.tx, record.space)?;
+                let after = read_from(record.cursor, record.joined_at, lost);
                 cursors.push((
                     Cursor {
                         space: record.space,
-                        after: Seq(after),
+                        after,
                     },
                     (record.cursor, record.joined_at),
                 ));
@@ -2248,6 +2254,18 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn a_session_reads_again_from_the_loss_but_not_from_an_earlier_stay() {
+        let from = |cursor, joined, lost| read_from(Seq(cursor), Seq(joined), lost).0;
+        assert_eq!(from(20, 5, None), 19);
+        assert_eq!(from(20, 5, Some(12)), 12);
+        // The loss reaches back before this device was readmitted at 15.
+        assert_eq!(from(20, 15, Some(12)), 15);
+        assert_eq!(from(20, 15, Some(0)), 15);
+        assert_eq!(from(15, 15, None), 15, "nothing of this stay is held yet");
+        assert_eq!(from(0, 0, None), 0);
     }
 
     /// Draws spread the waits: distinct draws give distinct waits, in the order of the draws.
