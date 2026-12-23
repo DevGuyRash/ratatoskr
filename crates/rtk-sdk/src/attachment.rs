@@ -663,8 +663,12 @@ impl Endpoint {
         Ok(plaintext)
     }
 
-    /// Retry bounded broker chunk deletion work after global burns. Local-copy burns never
-    /// delete another recipient's ciphertext. Failed deletion remains queued for retry.
+    /// Delete at the broker what global burns left there: the attachments of burned messages
+    /// (§8.1, §8.5). A driver calls this for as long as it has a session. Local-copy burns never
+    /// delete another recipient's ciphertext, and an attachment that another message here still
+    /// has stays until that one burns too. The broker lets the device that uploaded an attachment
+    /// delete it, and members with `burn`; for anybody else there is nothing to do. What fails for
+    /// another reason stays queued.
     pub async fn flush_blob_deletions<B: BlobTransport>(
         &self,
         blobs: &B,
@@ -676,9 +680,26 @@ impl Endpoint {
                     .scan_after::<(MessageRef, [u8; 32])>(DELETE, &[], None, limit.min(128))
             })
             .await?;
-        let count = pending.len();
+        let mut count = 0;
         for (key, (message, hash)) in pending {
-            blobs.delete(message.space, hash, message).await?;
+            let shared = self
+                .run(move |ctx| {
+                    Ok(ctx
+                        .tx
+                        .scan::<(MessageRef, Vec<[u8; 32]>)>(REFS, message.space.as_bytes())?
+                        .iter()
+                        .any(|(_, (_, hashes))| hashes.contains(&hash)))
+                })
+                .await?;
+            if !shared {
+                match blobs.delete(message.space, hash, message).await {
+                    Ok(()) => count += 1,
+                    Err(error)
+                        if matches!(error.outcome(), Outcome::NotFound | Outcome::PolicyDenied) => {
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
             self.run(move |ctx| ctx.tx.delete(DELETE, &key)).await?;
         }
         Ok(count)
@@ -692,7 +713,10 @@ pub(crate) fn record(
     message: MessageRef,
     body: &rtk_proto::SealedBody,
 ) -> Result<()> {
-    if !body.attachments.is_empty() {
+    // A message shared again carries its original's attachments, which burn with the original.
+    let shared = matches!(&body.payload, rtk_proto::Payload::External(value)
+        if value.source == rtk_delivery::RESHARE_SOURCE);
+    if !body.attachments.is_empty() && !shared {
         let hashes: Vec<_> = body
             .attachments
             .iter()
