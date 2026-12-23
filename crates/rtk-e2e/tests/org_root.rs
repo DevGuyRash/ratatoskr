@@ -490,6 +490,19 @@ async fn a_root_rotates_with_its_signers_and_a_stolen_one_is_given_up_and_pinned
     }
     // One that was not pinned again still holds the org's admissions stale.
     assert!(compromised(&newcomer.root()));
+    // An installed service is pinned through the file its administrator gives the installer.
+    let copy = offline.path("broker-endpoint.rce");
+    std::fs::copy(newcomer.state.path().join("remote-broker.rce"), &copy).unwrap();
+    let copy = copy.to_str().unwrap();
+    offline
+        .step(
+            &["repin", "--provision", copy, "--fingerprint", told],
+            &replaced,
+        )
+        .unwrap();
+    let pinned: RemoteBrokerProvision =
+        rtk_codec::from_slice(&std::fs::read(copy).unwrap()).unwrap();
+    assert_eq!(pinned.anchor, trust_of(&replaced).anchor);
     running.stop().await;
 }
 
@@ -500,7 +513,7 @@ async fn a_root_rotates_with_its_signers_and_a_stolen_one_is_given_up_and_pinned
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_comes_back_with_a_recovery_code_through_the_orgs_own_authority() {
     let mut org = Org::new();
-    let (_offline, provision, kt, _broker) = certified(&mut org);
+    let (offline, provision, kt, broker) = certified(&mut org);
     let running = host(&org).await;
     let lost = Member::new(&provision, &kt);
     let human = lost.enroll(&mut org, &running, 2).await;
@@ -543,5 +556,19 @@ async fn a_member_comes_back_with_a_recovery_code_through_the_orgs_own_authority
     let spent = recovered_with(&human.recovery_code, &request);
     let refused = thief.run(&["enroll", "--recovery-proof", &spent]);
     assert_eq!(refused["outcome"], "not-admitted", "{refused}");
+
+    // The operator installs the next root before any member heard of it. The broker still takes
+    // the rotation that ended in it, and the member follows (§18.6).
+    let rotated = offline.rotate("root", "next", &["first", "second"]);
+    running.stop().await;
+    offline.install(&mut org, &broker, &rotated[2]);
+    let running = host(&org).await;
+    assert_eq!(new.up(&provision)["status"], "completed");
+    let applied = new.apply(&rotated[1]);
+    assert_eq!(applied["status"], "completed", "{applied}");
+    assert_eq!(
+        applied["result"]["root"],
+        hex(trust_of(&rotated[2]).anchor.root)
+    );
     running.stop().await;
 }
