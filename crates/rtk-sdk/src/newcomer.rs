@@ -126,14 +126,7 @@ struct State {
 }
 impl State {
     fn digest(&self) -> Result<[u8; 32]> {
-        // An attachment that ended is handed on, so that nothing revives it, and is not compared: a
-        // member that missed its beginning and knows its end holds what the others hold.
-        let mut compared = self.clone();
-        compared.bridges.retain(|_, held| held.ended.is_none());
-        Ok(rtk_proto::tagged_digest(
-            "ratatoskr.sdk.space-state",
-            &compared,
-        )?)
+        Ok(rtk_proto::tagged_digest("ratatoskr.sdk.space-state", self)?)
     }
 }
 

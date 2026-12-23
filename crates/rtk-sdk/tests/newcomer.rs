@@ -2146,6 +2146,163 @@ async fn attachments_are_part_of_the_state() {
     t.close(vec![m, d, e]).await;
 }
 
+/// An announcement as it travels, open for a forger to change.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Announced {
+    declaration: rtk_sdk::BridgeDeclaration,
+    bridge: PrincipalId,
+    approved: Approved,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Approved {
+    reach_bound: u64,
+    approval: Approvals,
+    relay_certificate: Option<String>,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Approvals {
+    generation: Generation,
+    approvals: Vec<Given>,
+}
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct Given {
+    approval: Signed<rtk_proto::Approval>,
+    device: rtk_types::DeviceId,
+    ceremony: Ceremony,
+    devices: History,
+}
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct Ceremony {
+    approval: rtk_proto::ApprovalDigest,
+    signed_approval: Signed<rtk_proto::Approval>,
+    proposal: rtk_proto::Proposal,
+    confirmation: Signed<rtk_proto::CeremonyConfirmation>,
+}
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct History {
+    chain: Vec<rtk_sdk::ChainEntry>,
+    recovery_key: Option<rtk_crypto::VerifyingKey>,
+    recovery_binding: Option<Signed<rtk_identity::RecoveryBinding>>,
+    recovery_changes: Vec<rtk_sdk::RecoveryChange>,
+    removals: Vec<rtk_sdk::DeviceRemoval>,
+    rotations: Vec<rtk_sdk::KeyRotationRecord>,
+}
+fn history(facts: &rtk_sdk::PrincipalFacts) -> History {
+    History {
+        chain: facts.chain.clone(),
+        recovery_key: facts.recovery_key,
+        recovery_binding: facts.recovery_binding.clone(),
+        recovery_changes: facts.recovery_changes.clone(),
+        removals: facts.removals.clone(),
+        rotations: facts.rotations.clone(),
+    }
+}
+
+/// Alice may attach bridges and announces one that no human approved: the confirmation is not signed
+/// by the approver, by a device that somebody else put into the approver's history, or by an agent
+/// that approved it itself. Every member refuses each alike and goes on. Words that another build
+/// showed the person part nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nobody_takes_an_attachment_no_human_approved() {
+    let t = team(10_321).await;
+    let (bridge, m) = person(&t, 10_323, &[&t.alice, &t.bob]).await;
+    t.with_a_bridge(&bridge).await;
+    // An agent with the rights every member has, `approval:sign` among them.
+    let agent = Member::enroll(&t.pki, 10_324, PrincipalKind::Agent).await;
+    for other in [&t.alice, &t.bob, &bridge] {
+        introduce(other, &agent).await;
+    }
+    let g = BrokerClient::start(agent.endpoint.clone(), t.broker.connector());
+    g.connected(WAIT).await.unwrap();
+    t.admit(&agent).await;
+    t.confirmed(&agent).await;
+    for member in [&t.alice, &t.bob] {
+        common::confirm_growth(member, t.space).await;
+    }
+    let everyone = [&t.alice, &t.bob, &bridge, &agent];
+    let (id, genuine) = t.approved_attachment(&bridge).await;
+    let genuine: Announced = rtk_codec::from_slice(&genuine).unwrap();
+    let given = genuine.approved.approval.approvals[0].clone();
+    let with = |given: Given| {
+        rtk_codec::to_vec(&Announced {
+            declaration: genuine.declaration.clone(),
+            bridge: genuine.bridge,
+            approved: Approved {
+                reach_bound: genuine.approved.reach_bound,
+                approval: Approvals {
+                    generation: genuine.approved.approval.generation,
+                    approvals: vec![given],
+                },
+                relay_certificate: None,
+            },
+        })
+        .unwrap()
+    };
+
+    let mut unsigned = given.clone();
+    let said = given.ceremony.confirmation.statement.clone();
+    unsigned.ceremony.confirmation = Signed::sign(said.clone(), &device_key(&t.alice)).unwrap();
+
+    // A device of the forger's making, put into Bob's history behind his first one.
+    let mut slipped = given.clone();
+    let mut certificate = slipped.devices.chain[0].certificate.statement.clone();
+    certificate.device = t.alice.device;
+    certificate.device_key = device_key(&t.alice).verifying_key();
+    certificate.admitted_by = rtk_proto::Admitter::Device(t.bob.device);
+    slipped.devices.chain.push(rtk_sdk::ChainEntry {
+        certificate: Signed::sign(certificate, &device_key(&t.alice)).unwrap(),
+        signer: device_key(&t.alice).verifying_key(),
+    });
+    let mut own = said.clone();
+    own.device = t.alice.device;
+    slipped.ceremony.confirmation = Signed::sign(own, &device_key(&t.alice)).unwrap();
+
+    let mut machine = given.clone();
+    let mut approval = given.approval.statement.clone();
+    approval.approver_principal = agent.principal;
+    let mut decision: rtk_sdk::TypedDecision =
+        rtk_codec::from_slice(&machine.ceremony.proposal.decision).unwrap();
+    let rtk_sdk::TypedDecision::HumanApproval(decided) = &mut decision else {
+        panic!("an attachment is a human approval");
+    };
+    decided.approval = approval.clone();
+    machine.ceremony.proposal.principal = agent.principal;
+    machine.ceremony.proposal.decision = rtk_codec::to_vec(&decision).unwrap();
+    machine.approval = Signed::sign(approval, &device_key(&agent)).unwrap();
+    machine.device = agent.device;
+    machine.devices = history(&agent.facts);
+    machine.ceremony.approval = machine.approval.digest().unwrap();
+    machine.ceremony.signed_approval = machine.approval.clone();
+    let mut own = said.clone();
+    own.device = agent.device;
+    machine.ceremony.confirmation = Signed::sign(own, &device_key(&agent)).unwrap();
+
+    for (forged, what) in [
+        (unsigned, "somebody else's signature"),
+        (slipped, "a device nobody of Bob's admitted"),
+        (machine, "an agent's own approval"),
+    ] {
+        let said = t.send_raw(&t.alice, ATTACHED, with(forged)).await;
+        assert!(t.a.wait_accepted(said, WAIT).await.is_err(), "{what}");
+        t.attached(&everyone, &[]).await;
+    }
+
+    let mut reworded = given.clone();
+    let mut own = said;
+    own.rendered = rtk_proto::RenderedDigest([7; 32]);
+    reworded.ceremony.confirmation = Signed::sign(own, &device_key(&t.bob)).unwrap();
+    let said = t.send_raw(&t.alice, ATTACHED, with(reworded)).await;
+    t.a.wait_accepted(said, WAIT).await.unwrap();
+    t.attached(&everyone, &[id]).await;
+    let (dave, d) = person(&t, 10_325, &everyone).await;
+    t.admit(&dave).await;
+    t.confirmed(&dave).await;
+    for member in everyone {
+        assert_eq!(t.state(member).await, SpaceState::Active);
+    }
+    t.close(vec![m, g, d]).await;
+}
+
 /// The host keeps the end of an attachment from Bob. He goes on believing in the bridge, and says
 /// that he may be behind; the next member to join stops him and nobody else. That is Erin, who was
 /// removed while the bridge was attached: what she held from then does not come back with her.

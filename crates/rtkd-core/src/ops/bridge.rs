@@ -101,6 +101,8 @@ pub(crate) mod enabled {
         /// The announcement, and the message that ends the attachment, as last queued.
         pub(crate) announcing: Option<rtk_sdk::OutboxId>,
         pub(crate) ending: Option<rtk_sdk::OutboxId>,
+        /// The members held it as standing once.
+        pub(crate) stood: bool,
     }
 
     /// Whether the message `id` is still on its way to the space.
@@ -138,7 +140,7 @@ pub(crate) mod enabled {
     }
 
     pub(crate) async fn records(context: &DispatchContext) -> Result<Vec<Record>> {
-        match tokio::fs::read(context.state_dir.join("bridge/index.rce")).await {
+        match tokio::fs::read(context.state_dir.join("bridge/attachments.rce")).await {
             Ok(bytes) => {
                 rtk_codec::from_slice(&bytes).map_err(|_| Error::malformed("bridge index"))
             }
@@ -151,7 +153,7 @@ pub(crate) mod enabled {
         rtk_ipc::ensure_secure_socket_dir(&directory)?;
         let bytes = rtk_codec::to_vec(records).map_err(|_| Error::malformed("bridge index"))?;
         use tokio::io::AsyncWriteExt;
-        let temporary = directory.join("index.partial");
+        let temporary = directory.join("attachments.partial");
         let mut options = tokio::fs::OpenOptions::new();
         options.create(true).truncate(true).write(true);
         #[cfg(unix)]
@@ -159,7 +161,7 @@ pub(crate) mod enabled {
         let mut file = options.open(&temporary).await?;
         file.write_all(&bytes).await?;
         file.sync_all().await?;
-        tokio::fs::rename(temporary, directory.join("index.rce")).await?;
+        tokio::fs::rename(temporary, directory.join("attachments.rce")).await?;
         Ok(())
     }
 
@@ -207,6 +209,7 @@ pub(crate) mod enabled {
             mode: attachment.mode,
             operator: attachment.operator,
             infrastructure: attachment.infrastructure,
+            withdrawn: None,
         })
     }
     /// The consent candidate a visible attachment is to the authors of its space.
@@ -383,7 +386,7 @@ pub(crate) mod enabled {
             Request::BridgeDetach(input) => {
                 detach(operation, input.registration, &context, &runtime).await
             }
-            Request::BridgeList(page) => list(operation, page, &runtime).await,
+            Request::BridgeList(page) => list(operation, page, &context, &runtime).await,
             Request::BridgeLink(input) => link(operation, input, &runtime).await,
             Request::BridgeProposals(page) => proposals(operation, page, &context, &runtime).await,
             Request::BridgeConfirm(input) => confirm(operation, input, &context, &runtime).await,
@@ -559,6 +562,7 @@ pub(crate) mod enabled {
             mode: held.mode,
             operator: held.operator,
             infrastructure: held.infrastructure,
+            withdrawn: None,
         };
         let mut records = records(context).await?;
         records.push(Record {
@@ -569,6 +573,7 @@ pub(crate) mod enabled {
             announced: false,
             announcing: None,
             ending: None,
+            stood: false,
         });
         save(context, &records).await?;
         context
@@ -584,11 +589,13 @@ pub(crate) mod enabled {
         runtime: &EndpointRuntime,
     ) -> Result<Value> {
         let mut records = records(context).await?;
-        let record = records
+        let client = runtime.sequencer().await?;
+        let Some(record) = records
             .iter_mut()
             .find(|record| record.view.registration == id && record.owner == runtime.principal())
-            .ok_or_else(|| Error::refused(Outcome::NotFound, "bridge attachment"))?;
-        let client = runtime.sequencer().await?;
+        else {
+            return detach_as_administrator(operation, id, context, runtime, &client).await;
+        };
         let registration = Registration::open(store(context)?, id)
             .await
             .map_err(domain)?;
@@ -598,6 +605,7 @@ pub(crate) mod enabled {
             .await
             .map_err(domain)?;
         record.removed = true;
+        record.view.withdrawn = None;
         save(context, &records).await?;
         // The bridge is still a member: the space is told that it speaks for the platform no more.
         // Should this fail or the daemon stop here, the worker says it.
@@ -628,13 +636,64 @@ pub(crate) mod enabled {
         )
     }
 
+    /// Detach what another member attached. The journal decides whether this principal may; the
+    /// space is told by this daemon, and by the attacher's own should that fail.
+    async fn detach_as_administrator(
+        operation: OperationId,
+        id: RegistrationId,
+        context: &DispatchContext,
+        runtime: &EndpointRuntime,
+        client: &rtk_sdk::BrokerClient,
+    ) -> Result<Value> {
+        let endpoint = runtime.endpoint();
+        let mut found = None;
+        for space in endpoint.spaces().await.map_err(domain)? {
+            let held = endpoint.bridge_attachments(space).await.map_err(domain)?;
+            if held.iter().any(|row| row.attachment.registration == id) {
+                found = Some(space);
+                break;
+            }
+        }
+        let space = found.ok_or_else(|| Error::refused(Outcome::NotFound, "bridge attachment"))?;
+        let head = attach::detach_as_administrator(endpoint, client, space, id)
+            .await
+            .map_err(domain)?;
+        endpoint
+            .announce_detached(space, id)
+            .await
+            .map_err(domain)?;
+        client.flush();
+        context
+            .changes
+            .send_modify(|value| *value = value.wrapping_add(1));
+        crate::api::completed(
+            operation,
+            Committed {
+                generation: head.generation,
+                seq: rtk_types::Seq(head.position),
+            },
+        )
+    }
+
     async fn list(
         operation: OperationId,
         page: PageRequest,
+        context: &DispatchContext,
         runtime: &EndpointRuntime,
     ) -> Result<Value> {
         super::super::thread::offset(&page)?;
-        let items = visible(runtime, page.space).await?;
+        let mut items = visible(runtime, page.space).await?;
+        // Whoever attached one that did not last reads why, where they look for it.
+        items.extend(
+            records(context)
+                .await?
+                .into_iter()
+                .filter(|record| {
+                    record.owner == runtime.principal() && record.view.withdrawn.is_some()
+                })
+                .map(|record| record.view)
+                .filter(|view| page.space.is_none_or(|space| view.space == space)),
+        );
         crate::api::completed(operation, super::super::thread::page(items, &page)?)
     }
 

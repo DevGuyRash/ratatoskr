@@ -592,7 +592,7 @@ pub async fn journal_ended(
 }
 
 /// Faults that say nothing about the declaration or message itself: a later pass retries.
-pub(crate) fn transient(outcome: &Outcome) -> bool {
+pub fn transient(outcome: &Outcome) -> bool {
     matches!(
         outcome,
         Outcome::JournalUnavailable

@@ -563,7 +563,7 @@ fn ceremony_matches(
     else {
         return Ok(false);
     };
-    Ok(decides(&proposal, approval, schema)
+    Ok(decides(&proposal, approval, schema).is_some()
         && ceremony::complete(
             &proposal,
             &evidence.confirmation,
@@ -576,15 +576,19 @@ fn ceremony_matches(
         .is_ok())
 }
 
-/// Whether `proposal` is the human decision to give exactly `approval`.
-fn decides(proposal: &Proposal, approval: &Signed<Approval>, schema: &str) -> bool {
-    matches!(
-        ceremony::decision(proposal),
-        Ok(ceremony::TypedDecision::HumanApproval(decided))
-            if decided.approval == approval.statement
-                && decided.schema == schema
-                && proposal.principal == approval.statement.approver_principal
-    )
+/// The scope `proposal` is about, if it is the human decision to give exactly `approval`.
+fn decides(
+    proposal: &Proposal,
+    approval: &Signed<Approval>,
+    schema: &str,
+) -> Option<rtk_proto::ApprovalScope> {
+    let Ok(ceremony::TypedDecision::HumanApproval(decided)) = ceremony::decision(proposal) else {
+        return None;
+    };
+    (decided.approval == approval.statement
+        && decided.schema == schema
+        && proposal.principal == approval.statement.approver_principal)
+        .then_some(decided.scope)
 }
 
 fn separation(evidence: &CeremonyEvidence) -> ControllerSeparation {
@@ -595,25 +599,33 @@ fn separation(evidence: &CeremonyEvidence) -> ControllerSeparation {
     }
 }
 
-/// What the evidence another member sent beside `approval` shows by itself: the channel on which
-/// somebody confirmed exactly that decision in time, or `None`. Every member reads it alike,
-/// because whose device signed the confirmation is not asked. Evidence that does not decode is an
-/// error of whoever sent it.
-pub(crate) fn confirmed_in_form(
+/// What the evidence another member sent beside `approval` shows to every member alike: that one of
+/// the approver's own `devices` confirmed exactly that decision in time, on which channel, and the
+/// scope the decision was about. `None` where it shows something else. Evidence that does not decode
+/// is an error of whoever sent it.
+pub(crate) fn confirmed_by(
     evidence: &CeremonyEvidence,
     approval: &Signed<Approval>,
+    devices: &rtk_identity::DeviceSet,
     schema: &str,
     args: &[u8],
     now: Timestamp,
-) -> Result<Option<ControllerSeparation>> {
+) -> Result<Option<(ControllerSeparation, rtk_proto::ApprovalScope)>> {
     let Some(proposal) = ceremony::restore_received(&evidence.proposal, args)? else {
         return Ok(None);
     };
+    let Some(scope) = decides(&proposal, approval, schema) else {
+        return Ok(None);
+    };
     let confirmed = &evidence.confirmation.statement;
+    let signed = devices
+        .device(confirmed.device)
+        .filter(|device| device.is_active())
+        .is_some_and(|device| evidence.confirmation.verify(&device.current_key()).is_ok());
     let in_time = confirmed.confirmed_at.min(now);
-    Ok((decides(&proposal, approval, schema)
-        && ceremony::decided(&proposal, confirmed, Separation::Required, in_time).is_ok())
-    .then(|| separation(evidence)))
+    let holds = signed
+        && ceremony::confirmed_in_form(&proposal, confirmed, Separation::Required, in_time).is_ok();
+    Ok(holds.then(|| (separation(evidence), scope)))
 }
 
 /// Mark approvals consumed: at the attempt's acknowledged journal append, or at an E1 commit.

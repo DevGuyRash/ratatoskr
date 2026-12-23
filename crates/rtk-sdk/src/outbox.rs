@@ -860,6 +860,8 @@ fn admission_carrier(ctx: &mut Ctx<'_>, space: SpaceId, payload: &Payload) -> Re
     ];
     Ok(if ends.contains(&name.as_str()) {
         true
+    } else if name == crate::derivation::CONSENT_CONTROL {
+        crate::derivation::withdraws(ctx, space, body)?
     } else if name == space::ADMISSION_CONTROL {
         verdict(space::check_admission_data(
             ctx,
@@ -1164,11 +1166,63 @@ pub(crate) fn prepare_space(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     }
     // Every outbound pass comes here for every space: one with nothing to send must not make the
     // pass a durable commit.
-    let Some(entry) = next_open(ctx, &record)? else {
+    let Some(mut entry) = next_open(ctx, &record)? else {
         return Ok(());
     };
+    if lift_urgent(ctx, &entry)? {
+        record = space::load(ctx.tx, space)?;
+        let Some(first) = next_open(ctx, &record)? else {
+            return Ok(());
+        };
+        entry = first;
+    }
     prepare_entry(ctx, &mut record, entry)?;
     space::store(ctx.tx, &record)
+}
+
+/// `first` is next to be sent. While it waits for a person to confirm who joined, whatever does not
+/// wait for that ([`admission_carrier`]) goes ahead of it and of everything that waits with it: the
+/// end of a bridge's attachment or a withdrawn consent is no use to anybody later. Nothing that waits
+/// is sealed yet, so no link of the sender's chain changes place. Returns whether anything moved.
+fn lift_urgent(ctx: &mut Ctx<'_>, first: &OutboxEntry) -> Result<bool> {
+    let space = first.space;
+    if !held_by_pre_send(ctx, first)? || !matches!(send_gate(ctx, space)?, SendGate::Paused(_)) {
+        return Ok(false);
+    }
+    let mut urgent = Vec::new();
+    let mut waiting = Vec::new();
+    for entry in entries(ctx.tx, space)? {
+        if entry.id != first.id
+            && entry.meta.kind == Kind::Control
+            && matches!(entry.state, EntryState::Queued)
+            && !held_by_pre_send(ctx, &entry)?
+        {
+            urgent.push(entry.id);
+        } else {
+            waiting.push(entry.id);
+        }
+    }
+    if urgent.is_empty() {
+        return Ok(false);
+    }
+    defer_held_prepared(ctx, space)?;
+    let mut moved = Vec::new();
+    for id in urgent.into_iter().chain(waiting) {
+        moved.push(load(ctx.tx, id)?.ok_or_else(|| crate::store::missing("outbox entry"))?);
+    }
+    if moved
+        .iter()
+        .any(|entry| !matches!(entry.state, EntryState::Queued))
+    {
+        return Ok(false);
+    }
+    let mut places: Vec<_> = moved.iter().map(|entry| entry.order).collect();
+    places.sort_unstable();
+    for (mut entry, order) in moved.into_iter().zip(places) {
+        entry.order = order;
+        store(ctx.tx, &entry)?;
+    }
+    Ok(true)
 }
 
 /// The next entry of a space that may leave it. In a contradicted space that is only this

@@ -511,6 +511,27 @@ pub async fn detach(
     journal.removal().ok_or(Error(Outcome::JournalUnavailable))
 }
 
+/// Detach an attachment that somebody else made, as an administrator of its space (PRD §19: the
+/// authority journal takes it from its registrant and from an administrator). As with [`detach`],
+/// the caller then ends it in the space.
+pub async fn detach_as_administrator(
+    endpoint: &rtk_sdk::Endpoint,
+    client: &rtk_sdk::BrokerClient,
+    space: SpaceId,
+    registration: RegistrationId,
+) -> Result<rtk_proto::JournalHead> {
+    let journal = BridgeJournal::new(endpoint, client, space, registration);
+    journal
+        .remove(&AuthorityEvent::RegistrationRemoved {
+            space,
+            registration,
+            kind: RegistrationKind::Bridge,
+        })
+        .await
+        .map_err(mapped)?;
+    journal.removal().ok_or(Error(Outcome::JournalUnavailable))
+}
+
 /// Admit the bridge endpoint through the SDK's ordinary admission and sequenced membership
 /// commit (PRD §17.6, §4.3). `offer` is the bridge's signed consent to this exact invitation;
 /// the returned welcome is for the bridge to accept.
