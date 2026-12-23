@@ -562,7 +562,6 @@ impl EndpointRuntime {
             })
             .await
     }
-    #[cfg(all(unix, feature = "calls"))]
     pub(crate) fn state_dir(&self) -> &Path {
         &self.state_dir
     }
