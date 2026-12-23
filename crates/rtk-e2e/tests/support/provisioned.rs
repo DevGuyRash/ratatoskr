@@ -198,102 +198,143 @@ pub async fn provisioned(env: &Env, config: &str) -> (Daemon, Process, String) {
 
 /// One daemon for each of `configs`, all of one org and attached to one standalone broker.
 pub async fn team(env: &Env, configs: &[&str]) -> (Vec<Daemon>, Process, String) {
-    let mut states: Vec<tempfile::TempDir> = Vec::new();
-    let mut identities = Vec::new();
-    let mut anchor = None;
-    let mut now = Timestamp::from_millis(0);
-    for config in configs {
-        let state = tempfile::tempdir().unwrap();
-        std::fs::write(state.path().join("daemon.toml"), config).unwrap();
-        if let Some(first) = states.first() {
-            let (org, own) = (keys(first.path()).await, keys(state.path()).await);
-            for name in ORG_KEYS {
-                let key = org.signing_key(name).unwrap().unwrap();
-                own.put_signing_key(name, &key).unwrap();
-            }
-            std::fs::copy(
-                first.path().join("daemon.org"),
-                state.path().join("daemon.org"),
-            )
-            .unwrap();
-        }
-        let runtime = EndpointRuntime::open(state.path()).await.unwrap();
-        now = runtime.endpoint().now();
-        identities.push(runtime.endpoint().identity().await.unwrap());
-        if anchor.is_none() {
-            anchor = Some(runtime.broker_anchor().await.unwrap());
-        }
-        drop(runtime);
-        states.push(state);
-    }
-    let anchor = anchor.unwrap();
-    let root = keys(states[0].path())
-        .await
-        .signing_key(ORG_KEYS[0])
-        .unwrap()
-        .unwrap();
-
+    let members = Members::new(configs).await;
     let broker_state = env.path("provisioned-broker");
-    std::fs::create_dir_all(&broker_state).unwrap();
-    for (index, identity) in identities.iter().enumerate() {
-        std::fs::write(
-            broker_state.join(format!("kt-bootstrap-{index}.rce")),
-            rtk_codec::to_vec(&entry(identity)).unwrap(),
-        )
-        .unwrap();
-    }
+    members.list_in(&broker_state);
     let broker_key = rtk_broker::BrokerKeys::load_or_create(&broker_state, "rtk.broker.kt")
         .unwrap()
         .verifying_key();
-    let broker_config = write_config_for(env, &broker_state, &Stores::main(env), &[&anchor], "");
+    let stores = Stores::main(env);
+    let broker_config = write_config_for(env, &broker_state, &stores, &[&members.anchor], "");
     let (broker, address, mode) =
         Process::broker(&broker_config, &env.path("captures"), None, false).await;
     assert_eq!(mode, "Serving");
-    let remote = RemoteBrokerProvision {
-        endpoint: format!("wss://{address}/v1/ws"),
-        ca: env.ca.cert_der().to_vec(),
-        broker: broker_key,
-        anchor,
-        addresses: vec![address.ip()],
-    };
+    let (daemons, remote) = members.attach(env, broker_key, address).await;
+    (daemons, broker, remote)
+}
 
-    // The deployment hands every endpoint its org's declarations while attached to its broker,
-    // before the daemon runs. One daemon alone has nobody to know.
-    let known = if configs.len() > 1 {
-        directory(&identities, now)
-    } else {
-        Vec::new()
-    };
-    let mut daemons = Vec::new();
-    for (index, state) in states.into_iter().enumerate() {
-        std::fs::write(
-            state.path().join("remote-broker.rce"),
-            rtk_codec::to_vec(&remote).unwrap(),
-        )
-        .unwrap();
-        drop(keys(state.path()).await);
-        let runtime = EndpointRuntime::open(state.path()).await.unwrap();
-        runtime.start_remote_broker(&remote.endpoint).await.unwrap();
-        let endpoint = runtime.endpoint();
-        if known.is_empty() {
-            let posture = declared(&identities[index], &root, now);
-            endpoint.record_posture(posture).await.unwrap();
-        } else {
-            for (facts, identity) in known.iter().zip(&identities) {
-                endpoint.record_principal(facts.clone()).await.unwrap();
-                let posture = declared(identity, &root, now);
-                endpoint.record_posture(posture).await.unwrap();
+/// The devices of one org, enrolled and not yet attached to a broker.
+pub struct Members {
+    states: Vec<tempfile::TempDir>,
+    pub identities: Vec<rtk_sdk::Identity>,
+    pub anchor: rtk_sdk::local_broker::TrustAnchor,
+    now: Timestamp,
+}
+
+impl Members {
+    pub async fn new(configs: &[&str]) -> Self {
+        let mut states: Vec<tempfile::TempDir> = Vec::new();
+        let mut identities = Vec::new();
+        let mut anchor = None;
+        let mut now = Timestamp::from_millis(0);
+        for config in configs {
+            let state = tempfile::tempdir().unwrap();
+            std::fs::write(state.path().join("daemon.toml"), config).unwrap();
+            if let Some(first) = states.first() {
+                let (org, own) = (keys(first.path()).await, keys(state.path()).await);
+                for name in ORG_KEYS {
+                    let key = org.signing_key(name).unwrap().unwrap();
+                    own.put_signing_key(name, &key).unwrap();
+                }
+                std::fs::copy(
+                    first.path().join("daemon.org"),
+                    state.path().join("daemon.org"),
+                )
+                .unwrap();
             }
-            trusts_its_org(&runtime, remote.anchor.org, now).await;
+            let runtime = EndpointRuntime::open(state.path()).await.unwrap();
+            now = runtime.endpoint().now();
+            identities.push(runtime.endpoint().identity().await.unwrap());
+            if anchor.is_none() {
+                anchor = Some(runtime.broker_anchor().await.unwrap());
+            }
+            drop(runtime);
+            states.push(state);
         }
-        let client = runtime.sequencer().await.unwrap();
-        client.register_endpoint_state().await.unwrap();
-        client.stop().await.unwrap();
-        drop(client);
-        runtime.stop_monitoring().await;
-        drop(runtime);
-        drop(keys(state.path()).await);
-        daemons.push(Daemon::resume(state).await);
+        Self {
+            states,
+            identities,
+            anchor: anchor.unwrap(),
+            now,
+        }
     }
-    (daemons, broker, remote.endpoint)
+
+    /// Have the broker whose state is in `broker_state` start with these devices in its log.
+    pub fn list_in(&self, broker_state: &std::path::Path) {
+        std::fs::create_dir_all(broker_state).unwrap();
+        for (index, identity) in self.identities.iter().enumerate() {
+            std::fs::write(
+                broker_state.join(format!("kt-bootstrap-{index}.rce")),
+                rtk_codec::to_vec(&entry(identity)).unwrap(),
+            )
+            .unwrap();
+        }
+    }
+
+    /// A daemon for each device, attached to the broker with `key` at `address`.
+    pub async fn attach(
+        self,
+        env: &Env,
+        key: rtk_crypto::VerifyingKey,
+        address: std::net::SocketAddr,
+    ) -> (Vec<Daemon>, String) {
+        let Self {
+            states,
+            identities,
+            anchor,
+            now,
+        } = self;
+        let root = keys(states[0].path())
+            .await
+            .signing_key(ORG_KEYS[0])
+            .unwrap()
+            .unwrap();
+        let remote = RemoteBrokerProvision {
+            endpoint: format!("wss://{address}/v1/ws"),
+            ca: env.ca.cert_der().to_vec(),
+            broker: key,
+            anchor,
+            addresses: vec![address.ip()],
+        };
+
+        // The deployment hands every endpoint its org's declarations while attached to its broker,
+        // before the daemon runs. One daemon alone has nobody to know.
+        let known = if identities.len() > 1 {
+            directory(&identities, now)
+        } else {
+            Vec::new()
+        };
+        let mut daemons = Vec::new();
+        for (index, state) in states.into_iter().enumerate() {
+            std::fs::write(
+                state.path().join("remote-broker.rce"),
+                rtk_codec::to_vec(&remote).unwrap(),
+            )
+            .unwrap();
+            drop(keys(state.path()).await);
+            let runtime = EndpointRuntime::open(state.path()).await.unwrap();
+            runtime.start_remote_broker(&remote.endpoint).await.unwrap();
+            let endpoint = runtime.endpoint();
+            if known.is_empty() {
+                let posture = declared(&identities[index], &root, now);
+                endpoint.record_posture(posture).await.unwrap();
+            } else {
+                for (facts, identity) in known.iter().zip(&identities) {
+                    endpoint.record_principal(facts.clone()).await.unwrap();
+                    let posture = declared(identity, &root, now);
+                    endpoint.record_posture(posture).await.unwrap();
+                }
+                trusts_its_org(&runtime, remote.anchor.org, now).await;
+            }
+            let client = runtime.sequencer().await.unwrap();
+            client.register_endpoint_state().await.unwrap();
+            client.stop().await.unwrap();
+            drop(client);
+            runtime.stop_monitoring().await;
+            drop(runtime);
+            drop(keys(state.path()).await);
+            daemons.push(Daemon::resume(state).await);
+        }
+        (daemons, remote.endpoint)
+    }
 }
