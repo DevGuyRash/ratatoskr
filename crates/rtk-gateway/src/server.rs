@@ -22,6 +22,16 @@ pub(crate) type Body = UnsyncBoxBody<Bytes, Infallible>;
 const MAX_CONNECTIONS: usize = 128;
 const RESPONSE_WAIT: Duration = Duration::from_secs(30);
 const MAX_BODY: usize = 2 * 1024 * 1024;
+/// What this gateway carries out for a delegate that calls tools (§17.4). Everything else answers
+/// `unsupported-for-reach-class`, so an agent is not offered it.
+const OPERATIONS: [OperationId; 6] = [
+    OperationId::MessageRead,
+    OperationId::MessageSend,
+    OperationId::Inbox,
+    OperationId::RequestSubmit,
+    OperationId::Claim,
+    OperationId::Result,
+];
 
 pub struct Gateway {
     pub(crate) endpoint: Endpoint,
@@ -705,7 +715,14 @@ impl Gateway {
             Some("notifications/initialized") => {
                 return Ok(response(202, "application/json", Vec::new()));
             }
-            Some("tools/list") => serde_json::json!({"tools":api::mcp_tools()}),
+            Some("tools/list") => {
+                let offered: Vec<_> = OPERATIONS.iter().map(|id| id.spec().mcp_name()).collect();
+                let tools: Vec<_> = api::mcp_tools()
+                    .into_iter()
+                    .filter(|tool| offered.contains(&tool.name))
+                    .collect();
+                serde_json::json!({"tools":tools})
+            }
             Some("tools/call") => {
                 let name = message["params"]["name"]
                     .as_str()

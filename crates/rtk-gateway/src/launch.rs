@@ -253,8 +253,14 @@ async fn run_owned(
         .iter()
         .chain(config.links.iter().map(|link| &link.delegate))
     {
-        auth.register(delegate.registration.clone(), token(&delegate.token_file)?)
-            .await?;
+        // One that expired or was revoked since is out of service; the others are not.
+        let registered = match token(&delegate.token_file) {
+            Ok(token) => auth.register(delegate.registration.clone(), token).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = registered {
+            report("a configured delegate was not accepted", &error.outcome);
+        }
     }
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await
@@ -341,7 +347,7 @@ async fn serve(
         )
         .await?,
     );
-    install_links(config, &gateway, service.installation.trust.broker_key()).await?;
+    install_links(config, &gateway, service.installation.trust.broker_key()).await;
     let shutdown = CancellationToken::new();
     let mut tasks = tokio::task::JoinSet::new();
     let joining = service.client.clone();
@@ -506,35 +512,46 @@ async fn install_links(
     config: &GatewayConfig,
     gateway: &Gateway,
     broker_key: crypto::VerifyingKey,
-) -> Result<()> {
+) {
     for link in &config.links {
-        let credential = private_file(&link.credential)?;
-        let credential = Zeroizing::new(
-            String::from_utf8(credential.to_vec()).map_err(|_| Error::from(Outcome::Malformed))?,
-        );
-        let installed = gateway
-            .broker
-            .import_gateway_link(public_file(&link.creation)?, credential)
-            .await?;
-        let registration = &link.delegate.registration;
-        let context = rtk_sdk::DelegateContext::new(
-            registration.principal,
-            token(&link.delegate.token_file)?,
-            registration.holder,
-            true,
-            rtk_sdk::services::types::RequestId::from_bytes([0; 16]),
-        );
-        gateway
-            .install_link(
-                installed,
-                context,
-                registration.assistant.clone(),
-                registration.services.clone(),
-                EndpointStore::open(config.state.join("link-reads.db"))?,
-                broker_key,
-            )
-            .await?;
+        if let Err(error) = install_link(config, gateway, link, broker_key).await {
+            report("a configured link was not installed", &error.outcome);
+        }
     }
+}
+
+async fn install_link(
+    config: &GatewayConfig,
+    gateway: &Gateway,
+    link: &LinkFile,
+    broker_key: crypto::VerifyingKey,
+) -> Result<()> {
+    let credential = private_file(&link.credential)?;
+    let credential = Zeroizing::new(
+        String::from_utf8(credential.to_vec()).map_err(|_| Error::from(Outcome::Malformed))?,
+    );
+    let installed = gateway
+        .broker
+        .import_gateway_link(public_file(&link.creation)?, credential)
+        .await?;
+    let registration = &link.delegate.registration;
+    let context = rtk_sdk::DelegateContext::new(
+        registration.principal,
+        token(&link.delegate.token_file)?,
+        registration.holder,
+        true,
+        rtk_sdk::services::types::RequestId::from_bytes([0; 16]),
+    );
+    gateway
+        .install_link(
+            installed,
+            context,
+            registration.assistant.clone(),
+            registration.services.clone(),
+            EndpointStore::open(config.state.join("link-reads.db"))?,
+            broker_key,
+        )
+        .await?;
     Ok(())
 }
 
