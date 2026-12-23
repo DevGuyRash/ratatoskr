@@ -553,6 +553,56 @@ async fn somebody_who_was_added_and_stayed_away_can_be_invited_again() {
     team.close().await;
 }
 
+/// Bob joined and wrote while Alice was away, and she comes back after the window. Before she has
+/// read the space she knows nothing of it, and she does not remove him for that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_who_joined_unheard_stays_when_it_is_invited_again() {
+    let _serial = FAILPOINTS.lock().await;
+    let away = DurationMs::from_days(15);
+    let start = SystemClock.now().as_millis() - away.as_millis();
+    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(start)));
+    let mut team = Team::new_on(clock.clone(), 7481, 2).await;
+    team.invite(ALICE, BOB).await;
+    team.pass(ALICE).await.unwrap();
+    team.pass(BOB).await.unwrap();
+    team.until_alone(ALICE, async || team.size(ALICE).await == 2)
+        .await;
+    team.pass(ALICE).await.unwrap();
+    close_broker_client(team.clients.remove(ALICE)).await;
+    let client = team.clients.remove(0);
+    let bob = &team.members[BOB].endpoint;
+    bob.drive_introductions(&client, None).await.unwrap();
+    assert!(team.is_in(BOB).await);
+    sdk::confirm_growth(&team.members[BOB], team.space).await;
+    let thread = bob.space_info(team.space).await.unwrap().main_thread;
+    let text = "here I am".to_owned();
+    let id = bob.send_text(team.space, thread, text).await.unwrap();
+    client.wait_accepted(id, sdk::WAIT).await.unwrap();
+    close_broker_client(client).await;
+
+    clock.advance(away);
+    for who in [ALICE, BOB] {
+        let feeds = team.world.pki.feeds(2);
+        team.members[who].endpoint.apply_feeds(feeds).await.unwrap();
+        team.members[who].reopen(&team.world.pki).await;
+    }
+    // The first pass after the window, and the invitation, come before she has read the space.
+    let alice = &team.members[ALICE].endpoint;
+    let before = team.world.client(&team.members[ALICE]).await;
+    let _ = alice.drive_introductions(&before, None).await;
+    close_broker_client(before).await;
+    team.invite(ALICE, BOB).await;
+    for who in [ALICE, BOB] {
+        let client = team.world.client(&team.members[who]).await;
+        team.clients.push(client);
+    }
+    assert_eq!(team.settled(ALICE, BOB).await, IntroductionStatus::Accepted);
+    assert!(team.is_in(BOB).await);
+    assert_eq!(team.size(ALICE).await, 2);
+    team.say(ALICE, &[BOB]).await;
+    team.close().await;
+}
+
 /// Alice invites again while her earlier invitation, which ended, is still being closed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_invitation_made_while_the_last_one_closes_is_sent() {

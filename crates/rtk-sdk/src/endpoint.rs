@@ -109,6 +109,8 @@ pub(crate) struct Inner {
     pub startup: Mutex<StartupState>,
     /// Set when a broker's record was found behind this endpoint's state.
     pub regressed: std::sync::atomic::AtomicBool,
+    /// The spaces that the session under way has read to where they stood when it resumed them.
+    pub read_to_end: std::sync::Mutex<BTreeSet<SpaceId>>,
     duplicate: std::sync::atomic::AtomicBool,
     pub retirement_overdue: std::sync::atomic::AtomicBool,
     pub verified_egress: Mutex<VerifiedEgressCache>,
@@ -528,6 +530,7 @@ impl Endpoint {
                 retirement_overdue: std::sync::atomic::AtomicBool::new(false),
                 verified_egress: Mutex::new(BTreeMap::new()),
                 regressed: std::sync::atomic::AtomicBool::new(false),
+                read_to_end: Default::default(),
                 duplicate: std::sync::atomic::AtomicBool::new(false),
                 effect_locks: Default::default(),
                 evidence_locks: Default::default(),
