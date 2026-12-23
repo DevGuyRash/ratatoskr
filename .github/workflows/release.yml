@@ -86,7 +86,7 @@
           "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
           "with": {
             "name": "packages-${{ matrix.platform }}",
-            "path": "target/packages/*\ntarget/xtask-results/*-evidence.json",
+            "path": "target/packages/*\ntarget/xtask-results/*-evidence.json\ntarget/xtask-supply/inventory.json",
             "if-no-files-found": "error",
             "retention-days": 30
           }

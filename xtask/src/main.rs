@@ -350,13 +350,15 @@ fn release_packages(programs: &str, output: &str, channels: Option<String>) -> S
     if channels.is_none() {
         println!("xtask package: no channels given, so these packages pin no release channel");
     }
-    for package in package::all(
+    let made = package::all(
         &root,
         &inventory::metadata(&root)?,
         programs.as_ref(),
         channels.as_deref().map(std::path::Path::new),
         output.as_ref(),
-    )? {
+    )?;
+    println!("commit {}", made.provenance.commit);
+    for package in made.packages {
         println!("{}  {}  {}", package.sha256, package.version, package.file);
     }
     Ok(())

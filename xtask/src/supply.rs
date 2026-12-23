@@ -98,12 +98,16 @@ pub fn release_build(
             .ok_or("neither CARGO_HOME nor a home directory is set")?
             .join(".cargo"),
     };
+    std::fs::create_dir_all(target).map_err(|e| e.to_string())?;
+    let target = target.canonicalize().map_err(|e| e.to_string())?;
     let mut maps = vec![(source.clone(), "/ratatoskr"), (home.clone(), "/cargo")];
     if let Ok(resolved) = home.canonicalize()
         && resolved != home
     {
         maps.push((resolved, "/cargo"));
     }
+    // The last map that fits wins, and the target directory may be inside the checkout.
+    maps.push((target.clone(), "/target"));
     let map = |flag: &str| {
         maps.iter()
             .map(|(from, to)| format!("{flag}={}={to}", from.display()))
@@ -163,7 +167,7 @@ pub fn release_build(
                 &flags,
                 "--target-dir",
             ])
-            .arg(target);
+            .arg(&target);
         // The C and C++ of aws-lc, ring and SQLite name their files too. MSVC has no such flag.
         #[cfg(not(windows))]
         for variable in ["CFLAGS", "CXXFLAGS"] {

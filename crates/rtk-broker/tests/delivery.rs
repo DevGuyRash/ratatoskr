@@ -1443,6 +1443,49 @@ async fn attachments(env: Env) {
         "deleted"
     );
 
+    // An owner that may be gone by then says beforehand when a blob ends.
+    let mut blobs = Vec::new();
+    for body in [b"one".as_slice(), b"two"] {
+        let (chunks, sealed) = rtk_crypto::seal_attachment(&mut rtk_crypto::OsRng, body).unwrap();
+        let blob = sealed.ciphertext_hash;
+        let put = BlobPut {
+            space,
+            blob,
+            index: 0,
+            chunk: chunks[0].clone(),
+        };
+        open_or_refusal::<Accepted>(&alice.call(&put).await).unwrap();
+        let seal = BlobSeal {
+            space,
+            blob,
+            chunks: 1,
+        };
+        open_or_refusal::<Accepted>(&alice.call(&seal).await).unwrap();
+        blobs.push(blob);
+    }
+    let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+    let ends = |blob, until| rtk_broker::blob::BlobExpire { space, blob, until };
+    let soon = ends(blobs[0], now.saturating_add(DurationMs::from_secs(1)));
+    let foreign = https
+        .frames(vec![rtk_proto::Frame::wrap(2, &soon).unwrap()])
+        .await;
+    assert_eq!(refused(&foreign[0]), Outcome::NotFound, "the owner's word");
+    open_or_refusal::<Accepted>(&alice.call(&soon).await).unwrap();
+    let read = |blob| BlobGet {
+        space,
+        blob,
+        index: 0,
+    };
+    open_or_refusal::<BlobChunk>(&alice.call(&read(blobs[0])).await).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    let later = ends(blobs[1], now.saturating_add(DurationMs::from_days(1)));
+    open_or_refusal::<Accepted>(&alice.call(&later).await).unwrap();
+    assert_eq!(
+        refused(&alice.call(&read(blobs[0])).await),
+        Outcome::NotFound
+    );
+    open_or_refusal::<BlobChunk>(&alice.call(&read(blobs[1])).await).unwrap();
+
     outsider.close().await;
     alice.close().await;
     broker.stop().await;
@@ -2838,7 +2881,7 @@ async fn recovery_with_an_overdue_retention_deadline_does_not_advance_authority(
             ..Start::default()
         })
         .await;
-    assert_eq!(broker.mode, rtk_broker::ServingMode::EvidenceGap);
+    assert_eq!(broker.mode, rtk_broker::ServingMode::FailClosed);
     // No member connects to the recovered broker (PRD §19). HTTPS only supplies I/O barriers.
     let https = Https::new(broker.addr, &env.ca);
     rtk_testkit::with_paused_time(async {

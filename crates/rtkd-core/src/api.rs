@@ -507,6 +507,8 @@ impl AgentDirectory {
             let Some(_id) = id else {
                 continue;
             };
+            rtk_env::failpoint!("agents.open")
+                .map_err(|_| Error::refused(Outcome::Failed, "agent identity directory"))?;
             state.reopen(tokens, &entry.path(), &installation).await;
         }
         drop(state);

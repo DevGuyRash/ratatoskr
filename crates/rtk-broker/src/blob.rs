@@ -7,7 +7,7 @@
 //! the owner seals it once every chunk is stored, and the broker serves a blob only after it
 //! checked that the chunks hash to its name, so a partial or substituted upload is never
 //! served. The owner, or a member holding `burn`, deletes it (a burn deletes the chunks at the
-//! broker, E-7.9-3). Only members of the space read or write its blobs; anyone else gets the
+//! broker, E-7.9-3). An owner that may be gone by then says beforehand when a blob ends. Only members of the space read or write its blobs; anyone else gets the
 //! uniform not-found.
 //!
 //! Chunks live in files under the broker's state directory: one directory per space and blob,
@@ -16,7 +16,7 @@
 use std::path::{Path, PathBuf};
 
 use rtk_proto::FrameBody;
-use rtk_types::{DeviceId, Outcome, SpaceId};
+use rtk_types::{DeviceId, Outcome, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{BrokerError, BrokerResult};
@@ -84,6 +84,17 @@ pub struct BlobDelete {
     pub blob: BlobName,
 }
 
+/// Delete a blob of this device at `until`, whatever becomes of the device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobExpire {
+    /// The space.
+    pub space: SpaceId,
+    /// The blob.
+    pub blob: BlobName,
+    /// When nobody needs it any more.
+    pub until: Timestamp,
+}
+
 macro_rules! frame_body {
     ($ty:ty, $op:expr) => {
         impl FrameBody for $ty {
@@ -98,6 +109,7 @@ frame_body!(BlobSeal, ops::BLOB_SEAL);
 frame_body!(BlobGet, ops::BLOB_GET);
 frame_body!(BlobChunk, ops::BLOB_CHUNK);
 frame_body!(BlobDelete, ops::BLOB_DELETE);
+frame_body!(BlobExpire, ops::BLOB_EXPIRE);
 
 /// Chunk files under a directory.
 pub(crate) struct BlobStore {
@@ -106,6 +118,7 @@ pub(crate) struct BlobStore {
 
 const OWNER: &str = "owner";
 const SEALED: &str = "sealed";
+const UNTIL: &str = "until";
 
 fn hex(bytes: &[u8]) -> String {
     data_encoding::HEXLOWER.encode(bytes)
@@ -245,6 +258,35 @@ impl BlobStore {
         blob: &BlobName,
     ) -> BrokerResult<Option<DeviceId>> {
         self.owner(space, blob).await
+    }
+
+    /// Note when the blob of `device` ends, and delete those of the space that have. A blob is
+    /// given an end when it replaces another, so what ended is found when the next one comes.
+    pub(crate) async fn expire(
+        &self,
+        device: DeviceId,
+        expire: &BlobExpire,
+        now: Timestamp,
+    ) -> BrokerResult<()> {
+        if self.owner(expire.space, &expire.blob).await? != Some(device) {
+            return Err(BrokerError::not_found());
+        }
+        let until = expire.until.as_millis().to_be_bytes();
+        let blob = self.path(expire.space, &expire.blob);
+        write_atomic(&blob.join(UNTIL), &until).await?;
+        let mut blobs = tokio::fs::read_dir(self.dir.join(hex(expire.space.as_bytes())))
+            .await
+            .map_err(io)?;
+        while let Some(blob) = blobs.next_entry().await.map_err(io)? {
+            let ended = read_optional(&blob.path().join(UNTIL))
+                .await?
+                .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
+                .is_some_and(|until| Timestamp::from_millis(u64::from_be_bytes(until)) <= now);
+            if ended {
+                tokio::fs::remove_dir_all(blob.path()).await.map_err(io)?;
+            }
+        }
+        Ok(())
     }
 
     /// Delete a blob's chunks.

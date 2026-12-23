@@ -42,6 +42,11 @@ async fn send(
     Ok(response.body(body.to_vec()).expect("a received response"))
 }
 
+/// The key every journal of a test uses.
+pub fn key() -> rtk_store::ObjectKey {
+    rtk_store::ObjectKey::new(zeroize::Zeroizing::new([7; 32]))
+}
+
 pub fn deployment() -> rtk_store::ObjectJournalDeployment {
     let resources = |name: &str| rtk_store::StoreResources {
         storage: [format!("{name}-storage")].into(),

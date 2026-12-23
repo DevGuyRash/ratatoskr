@@ -600,10 +600,27 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     }
     // The burn class must fit the space's retention envelope: a trigger that could fire
     // before the floor is refused before anything is sealed (§8.3).
+    //
+    // A trigger that waits for a request needs one to wait for. Without it the message would stay
+    // until the ceiling, against its label, so an explicit choice is refused and a space's
+    // default does not apply.
+    if compose.request.is_none()
+        && compose
+            .burn
+            .as_ref()
+            .is_some_and(|burn| crate::request_close::waits(&burn.triggers))
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let default_burn = if compose.request.is_none() {
+        crate::request_close::without_request(record.policy.default_burn.clone())
+    } else {
+        record.policy.default_burn.clone()
+    };
     let mut burn_class = match &compose.burn {
         // A message can be stricter than its space, never looser (§8.2).
         Some(burn) if space::post_right(&compose.payload.kind()) == Some("send") => {
-            let mut tightened = rtk_retention::policy::tighten(&record.policy.default_burn, burn);
+            let mut tightened = rtk_retention::policy::tighten(&default_burn, burn);
             tightened.hide_until_floor = burn.hide_until_floor;
             tightened
         }
@@ -615,9 +632,10 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
         {
             HeaderBurnClass::default()
         }
-        None => record.policy.default_burn.clone(),
+        None => default_burn,
     };
     let lineage = crate::lineage::compose(ctx, &record, &compose, &mut burn_class)?;
+    burn_class = crate::request_close::applicable(&compose.payload.kind(), burn_class);
     crate::space_management::check_send(&record, &burn_class)?;
     let mut envelope = crate::space_management::thread_envelope(ctx.tx, &record, compose.thread)?;
     if let Some(retention) = compose.retention {
@@ -853,7 +871,12 @@ fn admission_carrier(ctx: &mut Ctx<'_>, space: SpaceId, payload: &Payload) -> Re
     let Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) = payload else {
         return Ok(false);
     };
-    Ok(if name == crate::space_management::LEAVE_CONTROL {
+    // The end of a bridge's attachment stops content from leaving, so nothing holds it up.
+    let ends = [
+        crate::space_management::LEAVE_CONTROL,
+        crate::bridge_approval::DETACHED,
+    ];
+    Ok(if ends.contains(&name.as_str()) {
         true
     } else if name == space::ADMISSION_CONTROL {
         verdict(space::check_admission_data(
@@ -1157,13 +1180,15 @@ pub(crate) fn prepare_space(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     if record.pending_commit.is_some() {
         return Ok(());
     }
-    // Every outbound pass comes here for every space: one with nothing to send must not make the
-    // pass a durable commit.
+    // Every outbound pass comes here for a space with an open entry: one that can send nothing
+    // now must not make the pass a durable commit.
     let Some(entry) = next_open(ctx, &record)? else {
         return Ok(());
     };
-    prepare_entry(ctx, &mut record, entry)?;
-    space::store(ctx.tx, &record)
+    if prepare_entry(ctx, &mut record, entry)? {
+        space::store(ctx.tx, &record)?;
+    }
+    Ok(())
 }
 
 /// The next entry of a space that may leave it. In a contradicted space that is only this
@@ -1280,7 +1305,11 @@ pub(crate) fn prepare_entry(
     // (§4.3): held under `expansion: hold` until confirmed, failed if the agent's policy
     // refuses it. Nothing after it is sealed either, so the send order stays the chain order.
     if held_by_pre_send(ctx, &entry)? {
-        space::store(ctx.tx, record)?;
+        // The gate reads the stored record; only entries sealed before this one in the same
+        // transaction can have moved past it.
+        if space::load(ctx.tx, space)?.chain_position != record.chain_position {
+            space::store(ctx.tx, record)?;
+        }
         match entry_gate(ctx, &entry)? {
             SendGate::Open => {}
             SendGate::Paused(_) => return Ok(false),

@@ -52,6 +52,10 @@ use crate::wire::{
 const MAX_EVENT_BYTES: usize = 128 * 1024;
 /// Entries returned by one journal read.
 const LOG_PAGE: usize = 128;
+/// How far this broker's clock may have been set back for the journal's times to go on from the
+/// last entry. A last entry later than that was dated by a clock that was wrong, and going on from
+/// it would date everything until then in the future.
+const SET_BACK: rtk_types::DurationMs = rtk_types::DurationMs::from_hours(1);
 /// The devices of a principal whose admission evidence one peer journal read carries, and that
 /// the principal's home broker checks.
 const EVIDENCE: usize = 8;
@@ -128,7 +132,7 @@ where
     let kt = shared.kt.clone();
     let access = access.clone();
     crate::space::run_compute(shared, move || {
-        let entry = kt.entry(principal).ok_or_else(BrokerError::not_found)?;
+        let entry = kt.entry(principal)?.ok_or_else(BrokerError::not_found)?;
         if entry.credentials.is_empty()
             || entry
                 .credentials
@@ -148,9 +152,9 @@ where
 }
 
 /// Whether `event` is one of the records the identity authority of `access` journals for
-/// `principal` (§4.1, §4.6, §12.9): its veto of a one-key set's change, a re-issuance or a
-/// re-establishment it announced, or a renewed credential, each about `principal` and signed by
-/// the access's authority key; its declaration of one of the principal's devices (§12.1), whose signature every
+/// `principal` (§4.1, §4.6, §4.7, §12.9): its veto of a one-key set's change, a re-issuance or a
+/// re-establishment it announced, a renewed credential, or its expulsion, each about `principal`
+/// and signed by the access's authority key; its declaration of one of the principal's devices (§12.1), whose signature every
 /// reader checks; or the announcement of a device it admitted on the recovery signer's word, which
 /// that device signed and cannot be trusted to send. Anything else a device or the recovery signer
 /// signs goes in only through the principal's own sessions.
@@ -200,6 +204,15 @@ fn authority_record(
             principal: declared,
             ..
         }) => declared == principal,
+        Ok(IdentityRecord::Expulsion {
+            expulsion,
+            authority,
+        }) => {
+            expulsion.statement.principal == principal
+                && expulsion.statement.org == authority.org
+                && authority == access.authority
+                && expulsion.verify(&authority.key).is_ok()
+        }
         _ => false,
     }
 }
@@ -233,13 +246,13 @@ fn announces_recovery(
 fn newly_recovered<P, J>(
     shared: &Shared<P, J>,
     entry: &rtk_kt::KtEntry,
-) -> Vec<rtk_proto::DeviceCertificate>
+) -> BrokerResult<Vec<rtk_proto::DeviceCertificate>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let held = shared.kt.entry(entry.principal);
-    entry
+    let held = shared.kt.entry(entry.principal)?;
+    Ok(entry
         .devices
         .iter()
         .filter(|device| {
@@ -251,7 +264,7 @@ where
                 })
         })
         .cloned()
-        .collect()
+        .collect())
 }
 
 /// Journal the announcements among `records` of the devices that `entry` newly names and a
@@ -265,7 +278,7 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let new = newly_recovered(shared, entry);
+    let new = newly_recovered(shared, entry)?;
     if new.is_empty() {
         return Ok(());
     }
@@ -305,7 +318,7 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let mut missing: std::collections::BTreeSet<_> = newly_recovered(shared, entry)
+    let mut missing: std::collections::BTreeSet<_> = newly_recovered(shared, entry)?
         .into_iter()
         .map(|device| device.device)
         .collect();
@@ -377,6 +390,52 @@ where
     journal(shared, principal, &submit.event).await
 }
 
+/// The time of the next entry of `scope`'s identity journal: later than the last one, also when
+/// this broker's clock was set back a little in between, because its readers take it in order.
+async fn stamp<P, J>(
+    shared: &Shared<P, J>,
+    scope: Scope,
+) -> BrokerResult<rtk_types::Timestamp>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let now = shared.now();
+    shared.journals.settle(scope).await?;
+    let mut through = shared
+        .journals
+        .primary
+        .applied_head(JournalKind::Authority, scope)
+        .await?
+        .position;
+    // Entries of other kinds, which carry no such time, may stand behind the last one.
+    while through > 0 {
+        let from = through.saturating_sub(LOG_PAGE as u64 - 1).max(1);
+        let page = shared
+            .journals
+            .authority
+            .read_from(scope, from, LOG_PAGE)
+            .await?;
+        for entry in page
+            .iter()
+            .rev()
+            .filter(|entry| entry.position() <= through)
+        {
+            if let Some((_, data)) = crate::journal::recorded_event(entry.body())?
+                && let Some(last) = data.sequenced_at
+            {
+                return Ok(if last.saturating_since(now) <= SET_BACK {
+                    now.max(last.saturating_add(rtk_types::DurationMs::from_millis(1)))
+                } else {
+                    now
+                });
+            }
+        }
+        through = from - 1;
+    }
+    Ok(now)
+}
+
 /// Journal `event`, which the caller checked, in `principal`'s scope. The same event again keeps
 /// its first position and time.
 pub(crate) async fn journal<P, J>(
@@ -407,7 +466,7 @@ where
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
     let lease = crate::authority::scope_lease(shared, scope).await?;
-    let now = shared.now();
+    let now = stamp(shared, scope).await?;
     let outcome = shared
         .journals
         .commit_authority_data(
@@ -512,7 +571,7 @@ where
     };
     let kt = shared.kt.clone();
     crate::space::run_compute(shared, move || {
-        Ok(kt.entry(principal).is_some_and(|entry| {
+        Ok(kt.entry(principal)?.is_some_and(|entry| {
             !entry.credentials.is_empty()
                 && entry
                     .credentials
@@ -733,6 +792,20 @@ where
     let signed = publish.publication.clone();
     crate::space::run_compute(shared, move || {
         let (root, authorities) = trust.current()?;
+        // An org's authority gives names in the namespace its root signed, and in no other.
+        for attribute in &signed.statement.entry.attributes {
+            if let rtk_kt::KtAttribute::Handle(binding) = attribute
+                && (binding.principal != signed.statement.entry.principal
+                    || root.namespace()
+                        != rtk_identity::normalize_handle(&binding.handle)
+                            .ok()
+                            .filter(|handle| handle.as_str() == binding.handle)
+                            .map(|handle| handle.org)
+                            .as_deref())
+            {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
+        }
         if authorities.iter().any(|authority| {
             authority.verify(root, now).is_ok() && signed.verify(&authority.key).is_ok()
         }) {

@@ -529,7 +529,14 @@ fn decide(ctx: &mut Ctx<'_>, mut waiting: Waiting, decision: Decision) -> Result
     if decision != Decision::Admit {
         return join_flow::refuse(ctx, target, request, expires, redemption);
     }
-    let invitation = space::invite_guest(ctx, target, redemption.principal, declaration.link)?;
+    let of = crate::permission::Exchange {
+        request,
+        device: redemption.device,
+        key_package: None,
+        link: Some(declaration.link),
+        until: expires,
+    };
+    let invitation = space::invite_guest(ctx, target, redemption.principal, of)?;
     join_flow::invite(
         ctx,
         target,
@@ -573,6 +580,7 @@ fn receive(ctx: &mut Ctx<'_>, declaration: Declaration, task: TicketTask) -> Res
     let record = space::load(ctx.tx, target)?;
     if redemption.link != link
         || record.policy.rights.contains_key(&redemption.principal)
+        || record.policy.join_links.is_closed(link)
         || !record.policy.stands(&declaration, ctx.now)
     {
         return Ok(false);

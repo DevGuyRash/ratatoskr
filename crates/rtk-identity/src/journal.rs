@@ -60,6 +60,49 @@ pub const RECOVERY_ANNOUNCEMENT_AUTHORITY: StatementClass = StatementClass::new(
     KeyClass::IdentityAuthority,
 );
 
+/// A principal's expulsion by the identity authority of its org.
+pub const EXPULSION: StatementClass =
+    StatementClass::new("ratatoskr.identity.expulsion", KeyClass::IdentityAuthority);
+
+/// The identity authority of `org` expels a principal it certified (§4.1, §4.7). It is final, and
+/// it is the word on which the members of a space remove the principal's devices from it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Expulsion {
+    /// Who is expelled.
+    pub principal: PrincipalId,
+    /// The org that expels them.
+    pub org: OrgId,
+    /// When the authority decided it; displayed only.
+    pub at: Timestamp,
+}
+
+impl Statement for Expulsion {
+    fn statement_class(&self) -> StatementClass {
+        EXPULSION
+    }
+}
+
+impl Expulsion {
+    /// Verify that an authority key which `root` certified when `signed` was journaled signed it.
+    pub fn verify(
+        signed: &Signed<Self>,
+        authority: &IdentityAuthorityKeyCertificate,
+        root: &OrgRoot,
+        sequenced_at: Timestamp,
+    ) -> Result<(), IdentityError> {
+        let authority = root.certified(authority);
+        if signed.statement.org != root.org() || authority.org != root.org() {
+            return Err(IdentityError::PolicyDenied);
+        }
+        // A certificate the root gave the same key again later counts from the start.
+        authority.verify(root, sequenced_at.max(authority.issued_at))?;
+        signed
+            .verify(&authority.key)
+            .map(|_| ())
+            .map_err(|_| IdentityError::SignatureInvalid)
+    }
+}
+
 /// Who signs a recovery announcement (§4.6 loss-case table).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -350,6 +393,13 @@ pub enum IdentityRecord {
     /// The identity authority renewed the principal's credential (§4.1). It changes nothing but
     /// how long the principal stays certified, so it bears on no statement and no window.
     Renewal(crate::renewal::CredentialRenewal),
+    /// The identity authority expelled the principal (§4.7).
+    Expulsion {
+        /// The expulsion.
+        expulsion: Signed<Expulsion>,
+        /// The authority key that signed it, certified by the org root.
+        authority: IdentityAuthorityKeyCertificate,
+    },
 }
 
 /// A change of a principal's device set: each is signed by a device already in the set or by
@@ -441,6 +491,7 @@ impl IdentityRecord {
             Self::Custodian(custodian) => custodian.statement.principal,
             Self::Posture { principal, .. } => *principal,
             Self::Renewal(renewal) => renewal.credential.statement.principal_id,
+            Self::Expulsion { expulsion, .. } => expulsion.statement.principal,
         }
     }
 
@@ -458,7 +509,8 @@ impl IdentityRecord {
             | Self::OrgCustody(_)
             | Self::Custodian(_)
             | Self::Posture { .. }
-            | Self::Renewal(_) => None,
+            | Self::Renewal(_)
+            | Self::Expulsion { .. } => None,
         }
     }
 
@@ -1494,7 +1546,8 @@ fn vetoes_of(ordered: &[&JournaledIdentity], owner: PrincipalId) -> Vetoes {
                 | IdentityRecord::OrgCustody(_)
                 | IdentityRecord::Custodian(_)
                 | IdentityRecord::Posture { .. }
-                | IdentityRecord::Renewal(_),
+                | IdentityRecord::Renewal(_)
+                | IdentityRecord::Expulsion { .. },
             ) => {}
         }
     }
@@ -1527,11 +1580,7 @@ pub fn replay_custody(
                 if let Some(key) = device_set.device_key_at(device, entry.point())
                     && let Ok(standing) = DeviceStanding::verify(signed, owner, &key)
                 {
-                    records
-                        .standings
-                        .entry(device)
-                        .or_default()
-                        .push(standing.clone());
+                    records.state(standing.clone());
                 }
             }
             IdentityRecord::OrgCustody(custody) => {

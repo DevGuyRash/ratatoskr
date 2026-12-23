@@ -493,8 +493,6 @@ pub struct Start {
     pub limits: Limits,
     pub rates: RateLimits,
     pub restored: bool,
-    /// A server of its own, not one embedded in a member's daemon.
-    pub standalone: bool,
     pub push: Option<Arc<dyn PushDispatcher>>,
     pub trust: Option<Vec<TrustAnchor>>,
     /// The broker's clock (the system clock when `None`).
@@ -529,7 +527,6 @@ impl Default for Start {
             },
             rates: RateLimits::default(),
             restored: false,
-            standalone: false,
             push: None,
             trust: None,
             clock: None,
@@ -913,7 +910,6 @@ impl Env {
         )
         .allowed_origins(vec!["https://app.example".into()])
         .restored(options.restored)
-        .embedded(!options.standalone)
         .postgres(postgres);
         let broker = match options.member_network {
             Some(network) => broker.member_network(network),
@@ -1198,24 +1194,70 @@ impl Env {
                     .await
                     .unwrap()
             }
-            Backend::Postgres => {
-                let pg = self.pg.as_ref().unwrap();
-                let primary =
-                    rtk_store_pg::PostgresPrimaryStore::from_pool(pg.pool(&pg.primary, 2))
-                        .await
-                        .unwrap();
-                let journal = rtk_store_pg::PostgresJournalStore::from_pool(
-                    pg.pool(&self.pg_db(db), 2),
-                    &primary,
-                )
+            Backend::Postgres => rtk_store::JournalStore::head(&self.pg_journal(db).await, scope)
                 .await
+                .unwrap(),
+        }
+    }
+
+    async fn pg_journal(&self, db: Db) -> rtk_store_pg::PostgresJournalStore {
+        let pg = self.pg.as_ref().unwrap();
+        let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(pg.pool(&pg.primary, 2))
+            .await
+            .unwrap();
+        rtk_store_pg::PostgresJournalStore::from_pool(pg.pool(&self.pg_db(db), 2), &primary)
+            .await
+            .unwrap()
+    }
+
+    /// Do what anybody can who may write to the authority journal's store: append to `scope` a
+    /// body made from the one at its head. The chain is unbroken afterwards.
+    pub async fn append_after_last(
+        &self,
+        scope: rtk_proto::Scope,
+        body: impl FnOnce(&[u8]) -> Vec<u8>,
+    ) {
+        match self.backend {
+            Backend::Sqlite => {
+                let journal = rtk_store::SqliteJournalStore::open(
+                    self.path(Self::sqlite_file(Db::Authority)),
+                )
                 .unwrap();
-                rtk_store::JournalStore::head(&journal, scope)
-                    .await
-                    .unwrap()
+                append_after_last(&journal, scope, body).await;
+            }
+            Backend::Postgres => {
+                append_after_last(&self.pg_journal(Db::Authority).await, scope, body).await;
             }
         }
     }
+}
+
+async fn append_after_last<J: rtk_store::JournalStore>(
+    journal: &J,
+    scope: rtk_proto::Scope,
+    body: impl FnOnce(&[u8]) -> Vec<u8>,
+) {
+    let head = journal.head(scope).await.unwrap();
+    let last = journal.read_from(scope, head.position, 1).await.unwrap();
+    let lease = rtk_store::SequencerLease::new(
+        head.generation.next().unwrap(),
+        BrokerId::from_bytes([0xee; 32]),
+    );
+    journal
+        .advance_generation(scope, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    journal
+        .append_cas(
+            scope,
+            head.position + 1,
+            lease,
+            head.hash,
+            rtk_proto::DedupKey([0xee; 32]),
+            body(last[0].body()),
+        )
+        .await
+        .unwrap();
 }
 
 /// A witness's key and its pinned record, independent of every other witness made here.
@@ -1855,6 +1897,7 @@ pub fn open_or_refusal<B: FrameBody>(frame: &Frame) -> Result<B, Outcome> {
 }
 
 /// The outcome a response refused with.
+#[track_caller]
 pub fn refused(frame: &Frame) -> Outcome {
     if let Ok(refused) = frame.open::<rtk_proto::Refused>() {
         return refused.outcome;
