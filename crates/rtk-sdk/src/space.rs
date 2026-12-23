@@ -2805,26 +2805,7 @@ pub(crate) fn invite(
     invitee: PrincipalId,
     note: Option<String>,
 ) -> Result<Signed<Invitation>> {
-    let way = Way::Person {
-        note,
-        replaces: None,
-        until: None,
-    };
-    invite_by(ctx, space, invitee, way)
-}
-/// Invite a person whose `device` this device takes out first: it was admitted and never joined.
-pub(crate) fn invite_instead(
-    ctx: &mut Ctx<'_>,
-    space: SpaceId,
-    invitee: PrincipalId,
-    note: Option<String>,
-    device: DeviceId,
-) -> Result<Signed<Invitation>> {
-    let way = Way::Person {
-        note,
-        replaces: Some(device),
-        until: None,
-    };
+    let way = Way::Person { note, until: None };
     invite_by(ctx, space, invitee, way)
 }
 /// Say what `invitation` said to `invitee` again, to what the space is now. Nobody decides anything
@@ -2843,11 +2824,7 @@ pub(crate) fn invite_again(
         space,
         permission::Which::Invitation(invitee, invitation),
     )?;
-    let way = Way::Person {
-        note,
-        replaces: None,
-        until,
-    };
+    let way = Way::Person { note, until };
     invite_by(ctx, space, invitee, way)
 }
 /// The invitation that answers a redemption of a join link, in the exchange `of`: into the link's
@@ -2942,8 +2919,6 @@ enum Way {
     /// It goes to the person, whichever of its devices answers.
     Person {
         note: Option<String>,
-        /// The device of theirs that is taken out first.
-        replaces: Option<DeviceId>,
         /// When it runs out, where that is decided already.
         until: Option<Timestamp>,
     },
@@ -2982,14 +2957,10 @@ fn invite_by(
     crate::identity_journal::require_high_risk(ctx)?;
     let recorded = !matches!(way, Way::Return);
     let mut expires = ctx.now.saturating_add(ctx.operational()?.airlock_window);
-    let (mut note, mut replaced, mut join_intent, mut link) = (None, None, None, None);
+    let (mut note, mut join_intent, mut link) = (None, None, None);
     match way {
-        Way::Person {
-            note: said,
-            replaces,
-            until,
-        } => {
-            (note, replaced) = (said, replaces);
+        Way::Person { note: said, until } => {
+            note = said;
             expires = until.map_or(expires, |until| until.min(expires));
         }
         Way::Request(asked) => join_intent = Some(asked.intent),
@@ -3036,7 +3007,7 @@ fn invite_by(
     };
     let invitation = Signed::sign(invitation, ctx.inner.keys().signing())?;
     if recorded {
-        permission::give(ctx, &invitation, exchange, by_rule, replaced)?;
+        permission::give(ctx, &invitation, exchange, by_rule)?;
     }
     Ok(invitation)
 }
@@ -3088,7 +3059,7 @@ pub(crate) fn invite_planned(
         link: None,
     };
     let invitation = Signed::sign(invitation, ctx.inner.keys().signing())?;
-    permission::give(ctx, &invitation, None, false, None)?;
+    permission::give(ctx, &invitation, None, false)?;
     Ok(invitation)
 }
 
@@ -4927,7 +4898,15 @@ pub(crate) fn commit_accepted(
             let removes: Vec<DeviceId> = removes.iter().map(|m| m.device).collect();
             crate::calls::commit_applied(ctx, space, snapshot.epoch, at, &adds, &removes)?;
         }
-        crate::newcomer::epoch_started(ctx, space, (seq, at), &me, &adds, &removes)?;
+        crate::newcomer::epoch_started(
+            ctx,
+            space,
+            (seq, at),
+            &me,
+            Some(entry.id),
+            &adds,
+            &removes,
+        )?;
         crate::contradiction::administrators(ctx, space, true)?;
         if let (Some(mut welcome), [newcomer]) = (release, adds.as_slice()) {
             let by_link = welcome.invitation.statement.link.is_some();
@@ -5164,7 +5143,7 @@ pub(crate) fn record_commit(
     if record.state != SpaceState::Removed {
         let at = (seq, admitted_at);
         let removes = &summary.removes;
-        crate::newcomer::epoch_started(ctx, space, at, &summary.committer, &adds, removes)?;
+        crate::newcomer::epoch_started(ctx, space, at, &summary.committer, None, &adds, removes)?;
         crate::contradiction::administrators(ctx, space, true)?;
     }
     Ok(())

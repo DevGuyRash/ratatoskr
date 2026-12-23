@@ -900,6 +900,13 @@ async fn remove(
         .await
         .map_err(domain)?;
     let client = endpoint.sequencer().await?;
+    // Whoever is being invited again is taken out as well: this decision is the later one, also
+    // where the removal that invitation ordered is under way already.
+    endpoint
+        .endpoint()
+        .end_invitations(space, principal)
+        .await
+        .map_err(domain)?;
     let generation = endpoint
         .endpoint()
         .space_info(space)
