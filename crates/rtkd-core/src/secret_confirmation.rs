@@ -291,9 +291,7 @@ pub async fn confirm_device(state: &Path, reveal: bool) -> Result<()> {
         return confirm_reveal(endpoint, keys.as_ref(), key).await;
     }
     let mut input = DeviceInput::stdin();
-    let proposal: rtk_proto::Proposal = input
-        .artifact("proposal", "confirmation proposal")
-        .await?;
+    let proposal: rtk_proto::Proposal = input.artifact("proposal", "confirmation proposal").await?;
     device.admits(&proposal)?;
     if proposal.class != rtk_proto::CeremonyClass::SecretActivation {
         let confirmation = device.confirm(&mut input, &proposal).await?;

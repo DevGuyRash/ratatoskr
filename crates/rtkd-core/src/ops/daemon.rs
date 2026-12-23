@@ -9,7 +9,7 @@ pub struct Lifecycle {
     pub(super) reminders: Arc<tokio::sync::Notify>,
     /// Asks for an introduction pass now, by whoever waits for one to finish.
     pub(super) introductions: Arc<tokio::sync::Notify>,
-    /// Every bound use of this daemon's own secrets shares one execution cell.
+    /// The execution cell of `secret.use`, kept between its calls.
     #[cfg(feature = "notify")]
     pub(crate) bound_uses: Arc<crate::bound_use::BoundUses>,
 }
@@ -118,6 +118,19 @@ pub(super) async fn dispatch(
                 });
             }
             let executable = std::env::current_exe()?;
+            // The installed daemon is running: its bytes were verified when they were put there, by
+            // the distribution or, since then, by the release channel (§7.8), and are in place.
+            let installed = context
+                .state_dir
+                .join("bin")
+                .join(format!("rtkd{}", std::env::consts::EXE_SUFFIX));
+            if !input.system
+                && let (Ok(running), Ok(installed)) =
+                    (executable.canonicalize(), installed.canonicalize())
+                && running == installed
+            {
+                return crate::api::completed(operation, rtk_api::dto::Empty {});
+            }
             let signers = crate::config::DaemonConfig::from_toml(&context.config.get()?.toml)?
                 .release_signers()
                 .to_vec();
