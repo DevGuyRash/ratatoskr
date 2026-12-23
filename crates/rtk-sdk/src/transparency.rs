@@ -1,4 +1,5 @@
 //! Persistent self monitoring and operator change alerts (PRD §3.8, §7.6–§7.7).
+use crate::partner::OrgLog;
 use crate::store::{Tx, kind};
 use crate::{Endpoint, Result, SdkError};
 use rtk_kt::{CheckpointNote, KtEntry, MonitorAlert, SignedOperatorStatement};
@@ -202,15 +203,71 @@ fn merge_roles(
     }
 }
 
+/// `log` signed two heads that cannot both be: the evidence stays, and the spaces with people it
+/// names stop. Those are all of them where it is the own org's log (§7.7), and its status is
+/// returned.
 pub(crate) fn record_conflict(
     ctx: &mut crate::endpoint::Ctx<'_>,
+    log: &OrgLog,
     left: CheckpointNote,
     right: CheckpointNote,
 ) -> Result<TransparencyStatus> {
-    ctx.tx
-        .put(kind::SINGLETON, b"kt-contradiction", &(left, right))?;
+    let evidence = log.key(crate::partner::CONFLICT);
+    ctx.tx.put(kind::SINGLETON, &evidence, &(left, right))?;
+    halt(ctx, log.partner())?;
+    status(ctx)
+}
+
+/// The fresh head a checkpoint of `log` shows, as the log's pinned witnesses signed it: it extends
+/// what this endpoint knows of the log, by `consistency`. `None` when the log contradicts itself
+/// with it, which is recorded.
+pub(crate) fn judge_checkpoint(
+    ctx: &mut crate::endpoint::Ctx<'_>,
+    log: &OrgLog,
+    checkpoint: &CheckpointNote,
+    consistency: &[u8],
+) -> Result<Option<rtk_kt::FreshHead>> {
+    let known = crate::verification::known_kt_head(ctx.tx, log)?;
+    let conflict = crate::verification::kt_conflict(ctx.tx, log, checkpoint, ctx.now)?;
+    let freshness = match conflict {
+        Some((left, right)) => rtk_kt::KtFreshness::Contradicted { left, right },
+        None => rtk_kt::evaluate_freshness(
+            checkpoint,
+            known.as_ref(),
+            consistency,
+            &log.kt.witnesses,
+            ctx.now,
+            rtk_types::defaults::KT_MAX_STALENESS,
+            &log.kt.origin,
+            &log.kt.log_key,
+        )?,
+    };
+    if let rtk_kt::KtFreshness::Contradicted { left, right } = freshness {
+        record_conflict(ctx, log, left, right)?;
+        return Ok(None);
+    }
+    Ok(Some(freshness.require_fresh(ctx.now)?.clone()))
+}
+
+/// The log of `org` was found to have contradicted itself, and the evidence is kept already.
+pub(crate) fn conflict_found(ctx: &mut crate::endpoint::Ctx<'_>, org: OrgId) -> Result<()> {
+    let own = &ctx.inner.trust.org_roots;
+    let partner = (!own.iter().any(|root| root.org() == org)).then_some(org);
+    halt(ctx, partner)
+}
+
+fn halt(ctx: &mut crate::endpoint::Ctx<'_>, partner: Option<OrgId>) -> Result<()> {
     for space in crate::space::all(ctx.tx)? {
-        crate::space::contradict_with(ctx, space.space, "authenticated-kt-conflict")?;
+        let concerned = match &partner {
+            Some(org) => crate::partner::orgs_in(ctx, space.space)?.contains(org),
+            None => true,
+        };
+        if concerned {
+            crate::space::contradict_with(ctx, space.space, "authenticated-kt-conflict")?;
+        }
+    }
+    if partner.is_some() {
+        return Ok(());
     }
     let mut status = ctx
         .tx
@@ -223,8 +280,20 @@ pub(crate) fn record_conflict(
         });
     status.state = MonitorState::Contradicted;
     status.at = ctx.now;
-    ctx.tx.put(kind::SINGLETON, STATUS, &status)?;
-    Ok(status)
+    ctx.tx.put(kind::SINGLETON, STATUS, &status)
+}
+
+/// What the watch over the own org's log last found.
+fn status(ctx: &crate::endpoint::Ctx<'_>) -> Result<TransparencyStatus> {
+    Ok(ctx
+        .tx
+        .get(kind::SINGLETON, STATUS)?
+        .unwrap_or(TransparencyStatus {
+            state: MonitorState::Unchecked,
+            at: ctx.now,
+            alerts: Vec::new(),
+            operator_changes: Vec::new(),
+        }))
 }
 
 /// When the log was last asked for a principal whose lookup did not show what was needed.
@@ -286,16 +355,7 @@ impl Endpoint {
             )?;
             let consistency = match old {
                 Some(old) if old.head() != checkpoint.head() => {
-                    fetch(
-                        network,
-                        &format!(
-                            "{broker}/v1/kt/consistency?size={}&root={}",
-                            old.head().size,
-                            data_encoding::HEXLOWER.encode(&old.head().root)
-                        ),
-                        Vec::new(),
-                    )
-                    .await?
+                    fetch_consistency(network, broker, old.head()).await?
                 }
                 _ => Vec::new(),
             };
@@ -327,17 +387,9 @@ impl Endpoint {
                         let proof = if observed.head() == checkpoint.head() {
                             Vec::new()
                         } else {
-                            fetch(
-                                &network,
-                                &format!(
-                                    "{broker}/v1/kt/consistency?size={}&root={}",
-                                    observed.head().size,
-                                    data_encoding::HEXLOWER.encode(&observed.head().root)
-                                ),
-                                Vec::new(),
-                            )
-                            .await
-                            .ok()?
+                            fetch_consistency(&network, broker, observed.head())
+                                .await
+                                .ok()?
                         };
                         Some((witness.name, observed, proof))
                     }
@@ -365,23 +417,11 @@ impl Endpoint {
             self.monitoring_unavailable().await?;
         }
         let status = result?;
-        // A peer may have compared at a head this device never read itself. It counts once the
-        // log proves it a prefix of the head it did read (PRD §7.7); a failure leaves it waiting.
-        for head in self.unproved_kt_heads().await? {
-            if let Ok(proof) = fetch(
-                network,
-                &format!(
-                    "{broker}/v1/kt/consistency?size={}&root={}",
-                    head.size,
-                    data_encoding::HEXLOWER.encode(&head.root)
-                ),
-                Vec::new(),
-            )
-            .await
-            {
-                let _ = self.prove_kt_head(head, proof).await;
-            }
-        }
+        let source = KtSource {
+            network: network.clone(),
+            broker: broker.to_owned(),
+        };
+        self.prove_waiting_heads(None, &source).await?;
         // Operator inclusion has its own failure boundary. A release-log outage cannot
         // erase a successful direct KT quorum (PRD §3.8 and §7.6).
         if let Some((trust, release_endpoint)) = release {
@@ -434,6 +474,63 @@ impl Endpoint {
         }
         Ok(status)
     }
+    /// Read the log of the partner `org` from `source` as far as it has grown, and judge what waited
+    /// for that. Its witnesses' signatures on the checkpoint are checked against the pinned ones.
+    pub(crate) async fn refresh_partner_log(
+        &self,
+        org: rtk_types::OrgId,
+        source: &KtSource,
+    ) -> Result<()> {
+        let (network, broker) = (&source.network, source.broker.as_str());
+        let known = self
+            .run(move |ctx| {
+                let log = crate::partner::log_of(ctx.tx, &ctx.inner.trust, org)?;
+                crate::verification::known_kt_head(ctx.tx, &log)
+            })
+            .await?;
+        let checkpoint = CheckpointNote::from_note(
+            fetch(
+                network,
+                &format!("{broker}{KT_CHECKPOINT_PATH}"),
+                Vec::new(),
+            )
+            .await?,
+        )?;
+        let consistency = match known {
+            Some(known) if known.head() != checkpoint.head() => {
+                fetch_consistency(network, broker, known.head()).await?
+            }
+            _ => Vec::new(),
+        };
+        self.run_changed(move |ctx| {
+            let log = crate::partner::log_of(ctx.tx, &ctx.inner.trust, org)?;
+            if judge_checkpoint(ctx, &log, &checkpoint, &consistency)?.is_none() {
+                return Ok(Err(Outcome::PolicyDenied));
+            }
+            crate::verification::keep_verified(ctx.tx, &log, &checkpoint)?;
+            crate::verification::judge_waiting(ctx)?;
+            Ok(Ok(()))
+        })
+        .await?
+        .map_err(SdkError::Outcome)?;
+        self.prove_waiting_heads(Some(org), source).await
+    }
+
+    /// A peer may have compared at a head this device never read itself. It counts once the log
+    /// proves it a prefix of the head it did read (PRD §7.7); a failure leaves it waiting.
+    async fn prove_waiting_heads(
+        &self,
+        partner: Option<rtk_types::OrgId>,
+        source: &KtSource,
+    ) -> Result<()> {
+        for head in self.unproved_kt_heads(partner).await? {
+            if let Ok(proof) = fetch_consistency(&source.network, &source.broker, &head).await {
+                let _ = self.prove_kt_head(partner, head, proof).await;
+            }
+        }
+        Ok(())
+    }
+
     /// Fetch `principal`'s current lookup from the broker together with the checkpoint it was
     /// answered at, and record it beside the principal's facts after the pinned log-signature,
     /// VRF, principal and fork checks `facts::record` makes (§7.6). A reader that needs a fresh
@@ -445,8 +542,8 @@ impl Endpoint {
         source: &KtSource,
         principal: rtk_types::PrincipalId,
     ) -> Result<()> {
-        let (network, broker) = (&source.network, source.broker.as_str());
-        let proof = fetch_proof(network, broker, principal).await?;
+        let source = self.log_source(source, principal).await?;
+        let proof = fetch_proof(&source.network, &source.broker, principal).await?;
         let mut facts = self
             .run(move |ctx| crate::facts::load(ctx.tx, principal))
             .await?
@@ -556,7 +653,7 @@ impl Endpoint {
             Ok((
                 ctx.inner.trust.kt.clone(),
                 expected,
-                crate::verification::known_kt_head(ctx.tx)?,
+                crate::verification::known_kt_head(ctx.tx, &OrgLog::own(&ctx.inner.trust))?,
             ))
         })
         .await
@@ -591,18 +688,7 @@ impl Endpoint {
     }
 
     pub async fn transparency_status(&self) -> Result<TransparencyStatus> {
-        self.run(move |ctx| {
-            Ok(ctx
-                .tx
-                .get(kind::SINGLETON, STATUS)?
-                .unwrap_or(TransparencyStatus {
-                    state: MonitorState::Unchecked,
-                    at: ctx.now,
-                    alerts: Vec::new(),
-                    operator_changes: Vec::new(),
-                }))
-        })
-        .await
+        self.run(|ctx| status(ctx)).await
     }
 
     /// Every direct observation must have an actual timely signature from its pinned witness.
@@ -636,16 +722,17 @@ impl Endpoint {
         direct: Vec<(String, CheckpointNote, Vec<u8>)>,
     ) -> Result<TransparencyStatus> {
         self.run_changed(move |ctx| {
-            let trust = &ctx.inner.trust.kt;
+            let log = OrgLog::own(&ctx.inner.trust);
+            let trust = &log.kt;
             if checkpoint.head().origin != trust.origin {
                 return Err(Outcome::SignatureInvalid.into());
             }
             checkpoint.verify_log_signature(&trust.log_key)?;
-            let old = crate::verification::known_kt_head(ctx.tx)?;
+            let old = crate::verification::known_kt_head(ctx.tx, &log)?;
             if let Some((left, right)) =
-                crate::verification::kt_conflict(ctx.tx, trust, &checkpoint, ctx.now)?
+                crate::verification::kt_conflict(ctx.tx, &log, &checkpoint, ctx.now)?
             {
-                return Ok(Ok(record_conflict(ctx, left, right)?));
+                return Ok(Ok(record_conflict(ctx, &log, left, right)?));
             }
             let freshness = rtk_kt::evaluate_observed_freshness(
                 &checkpoint,
@@ -659,7 +746,7 @@ impl Endpoint {
                 &trust.log_key,
             )?;
             if let rtk_kt::KtFreshness::Contradicted { left, right } = &freshness {
-                return Ok(Ok(record_conflict(ctx, left.clone(), right.clone())?));
+                return Ok(Ok(record_conflict(ctx, &log, left.clone(), right.clone())?));
             }
             let fresh = match freshness.require_fresh(ctx.now) {
                 Ok(fresh) => fresh,
@@ -700,9 +787,7 @@ impl Endpoint {
                     tree_size: anchor.head().size,
                     root_hash: anchor.head().root,
                 });
-                ctx.tx
-                    .put(kind::SINGLETON, b"verified-kt-checkpoint", anchor)?;
-                crate::verification::keep_note(ctx.tx, anchor)?;
+                crate::verification::keep_verified(ctx.tx, &log, anchor)?;
             }
             marks.kt_at = Some(Timestamp::from_millis(
                 fresh
@@ -847,6 +932,17 @@ fn decode_lookup(bytes: &[u8]) -> Result<rtk_kt::LookupResponse> {
             max_seq_len: 65536,
         },
     )?)
+}
+
+/// The proof that the log's present head extends `from`.
+async fn fetch_consistency(
+    network: &rtk_net::Network,
+    broker: &str,
+    from: &rtk_kt::LogHead,
+) -> Result<Vec<u8>> {
+    let root = data_encoding::HEXLOWER.encode(&from.root);
+    let url = format!("{broker}/v1/kt/consistency?size={}&root={root}", from.size);
+    fetch(network, &url, Vec::new()).await
 }
 
 async fn fetch_lookup(

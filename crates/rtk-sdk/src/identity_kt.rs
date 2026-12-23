@@ -534,7 +534,8 @@ fn fresh_entry(
     proof: &crate::KtProof,
     principal: rtk_types::PrincipalId,
 ) -> Result<KtEntry> {
-    let trust = &ctx.inner.trust.kt;
+    let log = crate::partner::log_of_principal(ctx.tx, &ctx.inner.trust, principal)?;
+    let trust = &log.kt;
     let freshness = rtk_kt::evaluate_freshness(
         &proof.checkpoint,
         None,
@@ -568,6 +569,7 @@ impl crate::Endpoint {
     ) -> Result<KtEntry> {
         let read = match source {
             Some(source) => {
+                let source = self.log_source(source, principal).await?;
                 crate::transparency::fetch_proof(&source.network, &source.broker, principal)
                     .await
                     .ok()
@@ -589,13 +591,8 @@ impl crate::Endpoint {
                 Some(proof) => proof,
                 None => held_proof(ctx, principal)?,
             };
-            if crate::verification::kt_conflict(
-                ctx.tx,
-                &ctx.inner.trust.kt,
-                &proof.checkpoint,
-                ctx.now,
-            )?
-            .is_some()
+            let log = crate::partner::log_of_principal(ctx.tx, &ctx.inner.trust, principal)?;
+            if crate::verification::kt_conflict(ctx.tx, &log, &proof.checkpoint, ctx.now)?.is_some()
             {
                 return Err(rtk_kt::KtError::Contradicted.into());
             }

@@ -344,10 +344,15 @@ fn current_device(ctx: &Ctx<'_>, principal: PrincipalId, device: DeviceId) -> Re
         return Ok(false);
     };
     let trust = &ctx.inner.trust;
+    let org = facts.credential.statement.org;
+    let log = match verdict(crate::partner::log_of(ctx.tx, trust, org))? {
+        Ok(log) => log,
+        Err(_) => return Ok(false),
+    };
     Ok(verdict(facts.kt_evidence(
         ctx.tx,
         device,
-        &trust.kt,
+        &log.kt,
         trust,
         ctx.now,
         rtk_types::defaults::KT_MAX_STALENESS,

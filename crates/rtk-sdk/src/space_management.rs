@@ -1404,29 +1404,6 @@ impl Endpoint {
         .await
     }
 }
-pub(crate) fn admission_trust(
-    trust: &crate::KtTrust,
-    record: &SpaceRecord,
-) -> Result<crate::KtTrust> {
-    let mut selected = trust.clone();
-    // A log without independent witnesses has no quorum for the space to choose (§7.6).
-    if selected.witnesses.is_member_operated() {
-        return Ok(selected);
-    }
-    selected.witnesses.k = u8::try_from(record.policy.witness_k)
-        .map_err(|_| SdkError::Outcome(Outcome::PolicyDenied))?;
-    if !record.group.witness_keys.is_empty() {
-        selected.witnesses.witnesses.retain(|witness| {
-            record
-                .group
-                .witness_keys
-                .iter()
-                .any(|key| key.to_bytes() == witness.public_key.to_bytes())
-        });
-    }
-    Ok(selected)
-}
-
 pub(crate) fn bind_admission(ctx: &Ctx<'_>, pending: crate::PendingAdmission) -> Result<()> {
     let entry =
         crate::outbox::load(ctx.tx, pending.commit)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;

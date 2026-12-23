@@ -3934,10 +3934,12 @@ pub(crate) fn check_admission(
         .device(candidate.device)
         .map(rtk_identity::Device::current_certificate)
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    let org = candidate_facts.credential.statement.org;
+    let (log, witness_k) = crate::partner::admission_log(tx, trust, record, org)?;
     let kt = candidate_facts.kt_evidence_at(
         data.candidate.as_ref().map(IdentityCard::lookups),
         &certificate,
-        &crate::space_management::admission_trust(&trust.kt, record)?,
+        &log,
         (now, at),
         record.policy.kt_max_staleness,
     )?;
@@ -3993,12 +3995,7 @@ pub(crate) fn check_admission(
         device_set: candidate_set,
         kt,
         kt_max_staleness: record.policy.kt_max_staleness,
-        // The deployment's own log may have no witnesses for the space to require (§7.6).
-        witness_k: if trust.kt.witnesses.is_member_operated() {
-            0
-        } else {
-            usize::try_from(record.policy.witness_k).map_err(|_| SdkError::Invalid("witness k"))?
-        },
+        witness_k,
         policy_generation: authorization.statement.policy_generation,
         committer: authorization,
         committer_certificate: committer_entry.certificate.clone(),

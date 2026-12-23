@@ -537,6 +537,7 @@ pub(crate) fn handoff(
     let labels = by_link
         .then(|| crate::label_state::snapshot(ctx, space))
         .transpose()?;
+    let roots = crate::trust::rotations(ctx, space)?;
     let signed = Signed::sign(
         Handoff {
             space,
@@ -545,7 +546,7 @@ pub(crate) fn handoff(
             state,
             departed,
             labels,
-            roots: crate::trust::rotations(ctx.tx, &ctx.inner.trust)?,
+            roots,
             missed: gaps(ctx.tx, space)?.before(u64::MAX),
         },
         ctx.inner.keys().signing(),

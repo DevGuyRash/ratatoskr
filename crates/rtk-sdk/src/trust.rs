@@ -1,6 +1,7 @@
 //! Live pinned org trust (§18.6, §4.1).
 //!
-//! An org's root is pinned at installation ([`TrustAnchors::org_roots`]). It rotates only with
+//! An org's root is pinned at installation ([`TrustAnchors::org_roots`], and
+//! [`Endpoint::trust_partners`] for the orgs of an administrator's list). It rotates only with
 //! a signature from the old root plus a threshold of the org's signers, and a root declared
 //! compromised stays compromised until it is re-pinned out of band. This endpoint persists the
 //! live state of each pinned root and every credential, admission and identity check reads it
@@ -47,22 +48,28 @@ struct LiveRoot {
     rotations: Vec<OrgRootStatement>,
 }
 
-fn installed(trust: &TrustAnchors, org: OrgId) -> Result<&OrgRoot> {
-    trust
-        .org_roots
-        .iter()
-        .find(|root| root.org() == org)
-        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))
+/// The root pinned for `org`: with this endpoint's own trust, or by the installed list of partners.
+fn installed(tx: &Tx<'_>, trust: &TrustAnchors, org: OrgId) -> Result<OrgRoot> {
+    match trust.org_roots.iter().find(|root| root.org() == org) {
+        Some(root) => Ok(root.clone()),
+        None => crate::partner::root(tx, org)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted)),
+    }
+}
+
+/// Whether this endpoint pins a root for `org`.
+fn pins(tx: &Tx<'_>, trust: &TrustAnchors, org: OrgId) -> Result<bool> {
+    Ok(trust.org_roots.iter().any(|root| root.org() == org)
+        || crate::partner::find(tx, org)?.is_some())
 }
 
 fn live(tx: &Tx<'_>, trust: &TrustAnchors, org: OrgId) -> Result<LiveRoot> {
-    let pinned = installed(trust, org)?;
+    let pinned = installed(tx, trust, org)?;
     match tx.get::<LiveRoot>(kind::ORG_ROOT, org.as_bytes())? {
         Some(live) if live.installed == pinned.key() => Ok(live),
         // Re-pinned out of band: the operator's new anchor replaces the old live state.
         _ => Ok(LiveRoot {
             installed: pinned.key(),
-            root: pinned.clone(),
+            root: pinned,
             rotations: Vec::new(),
         }),
     }
@@ -107,7 +114,7 @@ fn recognized(
     in_force: impl FnOnce(OrgRoot) -> bool,
     by: impl Fn(&VerifyingKey) -> bool,
 ) -> Result<SignedBy> {
-    if installed(trust, org).is_err() {
+    if !pins(tx, trust, org)? {
         return Ok(SignedBy::Unknown);
     }
     let live = live(tx, trust, org)?;
@@ -182,11 +189,23 @@ pub(crate) fn tell(ctx: &mut Ctx<'_>, space: rtk_types::SpaceId, org: OrgId) -> 
     ctx.tx.put(TOLD, &key, &live.root.generation())
 }
 
-/// The rotations of every org this endpoint pins, for a newcomer that may not have heard of them.
-pub(crate) fn rotations(tx: &Tx<'_>, trust: &TrustAnchors) -> Result<Vec<OrgRootStatement>> {
+/// The orgs whose roots concern `space`: this endpoint's own, and the partners with a member there.
+/// Which other partners an org has is nobody else's business.
+fn concerned(ctx: &mut Ctx<'_>, space: rtk_types::SpaceId) -> Result<Vec<OrgId>> {
+    let partners = crate::partner::orgs_in(ctx, space)?;
+    let own = ctx.inner.trust.org_roots.iter().map(OrgRoot::org);
+    Ok(own.chain(partners).collect())
+}
+
+/// The rotations of every org that concerns `space`, for a newcomer that may not have heard of
+/// them.
+pub(crate) fn rotations(
+    ctx: &mut Ctx<'_>,
+    space: rtk_types::SpaceId,
+) -> Result<Vec<OrgRootStatement>> {
     let mut statements = Vec::new();
-    for root in &trust.org_roots {
-        statements.extend(live(tx, trust, root.org())?.rotations);
+    for org in concerned(ctx, space)? {
+        statements.extend(live(ctx.tx, &ctx.inner.trust, org)?.rotations);
     }
     Ok(statements)
 }
@@ -204,8 +223,7 @@ pub(crate) fn follow(
             tracing::debug!(target: "rtk_sdk", %outcome, "a handed org root was not followed");
         }
     }
-    let orgs: Vec<_> = ctx.inner.trust.org_roots.iter().map(OrgRoot::org).collect();
-    for org in orgs {
+    for org in concerned(ctx, space)? {
         tell(ctx, space, org)?;
     }
     Ok(())
@@ -340,7 +358,7 @@ fn apply(ctx: &Ctx<'_>, statement: &OrgRootStatement) -> Result<bool> {
 pub(crate) fn receive(ctx: &Ctx<'_>, space: rtk_types::SpaceId, bytes: &[u8]) -> Result<()> {
     let statement: OrgRootStatement = rtk_codec::from_slice_with_limits(bytes, ROOT_LIMITS)?;
     // A statement for an org this endpoint does not pin concerns no admission it makes.
-    if installed(&ctx.inner.trust, statement.org()).is_err() {
+    if !pins(ctx.tx, &ctx.inner.trust, statement.org())? {
         return Ok(());
     }
     apply(ctx, &statement)?;
@@ -383,7 +401,9 @@ impl Endpoint {
                 return Ok(true);
             }
             for record in crate::space::all(ctx.tx)? {
-                if record.is_operational() {
+                if record.is_operational()
+                    && concerned(ctx, record.space)?.contains(&statement.org())
+                {
                     tell(ctx, record.space, statement.org())?;
                 }
             }
