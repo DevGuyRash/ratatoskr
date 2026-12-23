@@ -470,84 +470,83 @@ fn unavailable_reports_name_constructions_failed_layers_and_s2_guidance() {
 }
 
 #[test]
-fn systemd_generation_stages_text_and_installation_requires_root_before_mutation() {
+fn systemd_generation_stages_one_custodian_and_one_user_per_service() {
     let directory = tempfile::tempdir().unwrap();
     let target = directory.path().join("etc");
-    let roles = vec![
-        ProcessRole::Run,
-        ProcessRole::Custodian,
-        ProcessRole::Broker,
-        ProcessRole::Bridge(BridgePlatform::Email),
-        ProcessRole::ExtHost,
-        ProcessRole::Authority,
-        ProcessRole::Witness,
-        ProcessRole::Verifier,
-    ];
     let install = SystemInstall::generate(&SystemInstallRequest {
         executable: "/usr/bin/true".into(),
-        roles,
+        services: [Service::Endpoint, Service::Bridge(BridgePlatform::Email)].into(),
+        cells: false,
     })
     .unwrap();
     let files = install.write(&target).unwrap();
-    assert_eq!(files.len(), 10);
-    let root = directory.path().join("root");
-    std::fs::create_dir(&root).unwrap();
-    std::fs::write(root.join("unrelated"), "preserved").unwrap();
-    for result in [install.apply(&root), install.uninstall(&root)] {
-        assert_eq!(
-            result.unwrap_err().outcome().to_string(),
-            if cfg!(target_os = "linux") {
-                "policy-denied"
-            } else {
-                "capability-absent"
-            }
-        );
-    }
-    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
-    assert_eq!(
-        std::fs::read_to_string(root.join("unrelated")).unwrap(),
-        "preserved"
-    );
+    assert_eq!(files.len(), 6);
     let users = std::fs::read_to_string(target.join("sysusers.d/ratatoskr.conf")).unwrap();
-    assert!(users.contains("u rtk-endpoint "));
-    assert!(users.contains("u rtk-custodian "));
-    assert!(users.contains("u rtk-broker "));
-    for name in [
-        "run",
-        "custodian",
-        "broker",
-        "bridge-email",
-        "ext-host",
-        "authority",
-        "witness",
-        "verifier",
+    for user in ["rtk-custodian", "rtk-endpoint", "rtk-bridge-email"] {
+        assert!(users.contains(&format!("u {user} ")), "{users}");
+    }
+    let unit =
+        |name: &str| std::fs::read_to_string(target.join("systemd/system").join(name)).unwrap();
+    for (service, user, command, custodian, client) in [
+        (
+            "rtkd-run.service",
+            "rtk-endpoint",
+            "run --service",
+            "rtkd-custodian.service",
+            "endpoint",
+        ),
+        (
+            "rtkd-bridge-email.service",
+            "rtk-bridge-email",
+            "bridge email --service",
+            "rtkd-custodian-bridge-email.service",
+            "bridge-email",
+        ),
     ] {
-        let text =
-            std::fs::read_to_string(target.join(format!("systemd/system/rtkd-{name}.service")))
-                .unwrap();
-        assert!(
-            !text.contains("Environment="),
-            "no unused installation environment contract"
-        );
-        for directive in [
-            "NoNewPrivileges=true",
-            "StateDirectoryMode=0700",
-            "UMask=0077",
-            "KillMode=control-group",
-            "Restart=on-failure",
-            "StartLimitBurst=5",
-            "ProtectSystem=strict",
-            "ProtectHome=true",
+        let text = unit(service);
+        for line in [
+            format!("User={user}"),
+            format!("ExecStart=/usr/bin/true {command}"),
+            format!("Requires={custodian}"),
+            format!("After={custodian}"),
         ] {
-            assert!(text.lines().any(|l| l == directive), "missing {directive}");
+            assert!(text.lines().any(|l| l == line), "{service} lacks {line}");
+        }
+        let text = unit(custodian);
+        for line in [
+            "User=rtk-custodian".to_owned(),
+            format!("ExecStart=/usr/bin/true custodian --service {client}"),
+            format!("StateDirectory=rtk-custodian/{client}"),
+        ] {
+            assert!(text.lines().any(|l| l == line), "{custodian} lacks {line}");
+        }
+        // The seed that authenticates this pair comes from root's directory to these two alone.
+        for name in [service, custodian] {
+            let text = unit(name);
+            assert_eq!(
+                text.matches("LoadCredential=link:").count(),
+                1,
+                "{name}: {text}"
+            );
+            assert!(text.contains(&format!("credentials/{client}.link")));
+            for directive in [
+                "Type=notify",
+                "NoNewPrivileges=true",
+                "StateDirectoryMode=0700",
+                "UMask=0077",
+                "LimitCORE=0",
+                "KillMode=control-group",
+                "StartLimitBurst=5",
+                "ProtectSystem=strict",
+                "ProtectHome=true",
+            ] {
+                assert!(
+                    text.lines().any(|l| l == directive),
+                    "{name} lacks {directive}"
+                );
+            }
         }
     }
-    let endpoint = std::fs::read_to_string(target.join("systemd/system/rtkd-run.service")).unwrap();
-    assert!(endpoint.contains("User=rtk-endpoint\n"));
-    assert!(endpoint.contains("Requires=rtkd-custodian.service\n"));
-    let custodian =
-        std::fs::read_to_string(target.join("systemd/system/rtkd-custodian.service")).unwrap();
-    assert!(custodian.contains("User=rtk-custodian\n"));
     assert!(
         install.write(&target).is_err(),
         "never overwrite a generated install"
@@ -560,11 +559,49 @@ fn systemd_generation_stages_text_and_installation_requires_root_before_mutation
         assert!(
             SystemInstall::generate(&SystemInstallRequest {
                 executable: invalid.into(),
-                roles: vec![ProcessRole::Run, ProcessRole::Custodian]
+                services: [Service::Endpoint].into(),
+                cells: false,
             })
             .is_err()
         );
     }
+    assert_eq!(
+        SystemInstall::generate(&SystemInstallRequest {
+            executable: "/usr/bin/true".into(),
+            services: [Service::Endpoint, Service::Bridge(BridgePlatform::Voice)].into(),
+            cells: false,
+        })
+        .unwrap_err()
+        .outcome(),
+        Outcome::CapabilityAbsent
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_system_installation_requires_root_before_mutation() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("unrelated"), "preserved").unwrap();
+    let installer = rtkd_core::service::SystemInstaller {
+        root: root.path().to_owned(),
+        operator: Some("nobody".into()),
+        executable: Some("/usr/bin/true".into()),
+        release: Some("/dev/null".into()),
+        conformance: None,
+        cell_init: None,
+        release_trust: None,
+        bridges: Default::default(),
+        networks: Default::default(),
+        brokers: Default::default(),
+        kt_trust: Default::default(),
+    };
+    for result in [
+        installer.apply(),
+        rtkd_core::service::uninstall(root.path()),
+    ] {
+        assert_eq!(result.unwrap_err().outcome(), Outcome::PolicyDenied);
+    }
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
 }
 
 #[test]

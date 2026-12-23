@@ -84,8 +84,46 @@ pub(crate) fn permits(policy: &SpacePolicy, agent: PrincipalId, org: OrgId) -> b
             .is_some_and(|rule| rule.admits(org))
 }
 
-/// Check a rule its author is about to sequence: the agent is a member that can admit, and the
-/// author stated the label the space earns with it.
+/// Judge a join request by what the space demands now, whoever approved it under `approved` and
+/// whatever held then: when it is approved, and again when its offer is about to be admitted.
+pub(crate) fn judge_request(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+    requester: PrincipalId,
+    approved: &SpacePolicy,
+) -> Result<()> {
+    let me = ctx.principal()?;
+    let by_rule = is_agent(&record.policy, me);
+    // What was approved by a rule rests on it: once it is gone or no longer covers the requester,
+    // no person ever approved the request.
+    if by_rule || is_agent(approved, me) {
+        let org = crate::facts::load(ctx.tx, requester)?
+            .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?
+            .credential
+            .statement
+            .org;
+        if !permits(&record.policy, me, org) {
+            return Err(Outcome::NotAdmitted.into());
+        }
+    }
+    // Whoever approves a request into a host-confidential space first compares a short code with
+    // the requester, in a ceremony (§13.9, §21.2). This build has none for join requests, so it
+    // admits none there. A rule the host cannot satisfy needs no person to compare (§13.2).
+    let host = crate::label_state::host_parties(ctx, record.space, &record.policy)?;
+    let independent =
+        by_rule && admission(&record.policy, &host) == AdmissionPolicy::HostIndependent;
+    if !independent
+        && (record.policy.policy.min_label == ConfidentialityLabel::HostConfidential
+            || space::view(ctx, record.space)?.label == ConfidentialityLabel::HostConfidential)
+    {
+        return Err(Outcome::CapabilityAbsent.into());
+    }
+    Ok(())
+}
+
+/// Check a policy its author is about to sequence: its rule may stand in the space it describes,
+/// and a rule that is new names an agent that is a member and can admit, with the label the space
+/// earns by it as its author stated it.
 pub(crate) fn choose(
     ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
@@ -95,16 +133,6 @@ pub(crate) fn choose(
     let Some(rule) = &next.auto_admit else {
         return Ok(());
     };
-    if next.auto_admit == record.policy.auto_admit {
-        return Ok(());
-    }
-    if !record.policy.holds_at(rule.agent, "admit", ctx.now)
-        || !space::roster(ctx, record.space)?
-            .iter()
-            .any(|member| member.principal == rule.agent)
-    {
-        return Err(Outcome::PolicyDenied.into());
-    }
     let host = crate::label_state::host_parties(ctx, record.space, next)?;
     if next.policy.min_label == ConfidentialityLabel::HostConfidential
         && admission(next, &host) != AdmissionPolicy::HostIndependent
@@ -114,6 +142,16 @@ pub(crate) fn choose(
             rule: "PC-01".parse().map_err(|_| Outcome::Failed)?,
         }
         .into());
+    }
+    if next.auto_admit == record.policy.auto_admit {
+        return Ok(());
+    }
+    if !record.policy.holds_at(rule.agent, "admit", ctx.now)
+        || !space::roster(ctx, record.space)?
+            .iter()
+            .any(|member| member.principal == rule.agent)
+    {
+        return Err(Outcome::PolicyDenied.into());
     }
     if stated != Some(earned(ctx, record, next)?.label) {
         return Err(Outcome::PolicyDenied.into());
@@ -165,7 +203,8 @@ impl Endpoint {
                     &[],
                 )? {
                     if pending.expires <= ctx.now
-                        || crate::join_flow::decided(ctx, pending.request)?
+                        || crate::join_flow::decision(ctx, pending.request)?
+                            != crate::join_flow::Decision::None
                     {
                         continue;
                     }

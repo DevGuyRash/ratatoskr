@@ -119,6 +119,10 @@ pub enum SurfaceError {
     NoDaemon,
     #[error("this installation has no agent of that name: add one with `rtk up --agent NAME`")]
     NoAgent,
+    #[error(
+        "this installation belongs to an organization somebody else runs, so it cannot add agents by itself: ask its operator for an invitation (`rtk enroll --issue-ticket`), then run `rtk up --agent NAME --ticket @INVITATION`"
+    )]
+    NotFounder,
 }
 
 impl HasOutcome for SurfaceError {
@@ -134,6 +138,7 @@ impl HasOutcome for SurfaceError {
             }
             Self::Authentication | Self::PrivateState | Self::NoDaemon => Outcome::PolicyDenied,
             Self::NoAgent => Outcome::NotFound,
+            Self::NotFounder => Outcome::NotAdmitted,
             Self::OutcomeUnknown => Outcome::OutcomeUnknown { reason: None },
             Self::TimedOut => Outcome::TimedOut,
         }
@@ -728,7 +733,7 @@ impl DaemonLease {
     }
 }
 
-fn daemon_binary() -> PathBuf {
+pub(crate) fn daemon_binary() -> PathBuf {
     if let Some(path) = std::env::var_os("RTKD_BIN") {
         return PathBuf::from(path);
     }

@@ -153,3 +153,28 @@ async fn local_peers_observe_each_others_process_ids() {
     .await
     .unwrap();
 }
+
+/// A listener bound for several service identities admits exactly those, and names which one
+/// connected (PRD §17.5).
+#[cfg(unix)]
+#[tokio::test]
+async fn a_listener_for_several_users_admits_only_them() {
+    let own = rtk_ipc::current_user_id();
+    let (service, stranger) = (own + 1, own + 2);
+    let directory = tempfile::tempdir().unwrap();
+    for (name, admitted, expected) in [
+        ("either", [service, own], true),
+        ("neither", [service, stranger], false),
+    ] {
+        let path = directory.path().join(name);
+        let listener = PeerListener::bind_for(&path, &admitted).await.unwrap();
+        let _client = tokio::net::UnixStream::connect(&path).await.unwrap();
+        match listener.accept().await {
+            Ok((_, peer)) => assert!(expected && peer.uid == own),
+            Err(rtk_ipc::IpcError::PeerUidMismatch { actual, .. }) => {
+                assert!(!expected && actual == own);
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+}

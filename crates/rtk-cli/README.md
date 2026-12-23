@@ -4,6 +4,8 @@ The CLI translates commands into the `rtk-api` catalogue and uses the local Unix
 
 `rtk open <url>` and `rtk link open <url>` fetch and decrypt L1/L2 boxes locally (PRD §13.4 and spec 11, LINK-13.4-RTK-OPEN). The fragment retains the age identity and final-origin pin on the client. `rtk-links::client::fetch_box` fetches the public target, preserves the fragment through a shortener, and refuses an unpinned redirect. `--redeem` explicitly selects POST for a once-mode box. L2 factors come from `--passphrase-file <path>` or `--passphrase-stdin`; terminal input has echo disabled, and neither factor enters an HTTP request. Age decryption, work-factor checks, KT freshness evaluation and provenance verification run on the bounded `rtk-crypto::ComputePool`.
 
+`rtk install --system OPTIONS`, run as root, runs the native installer in the `rtkd` beside it and reports its outcome; `rtk --service endpoint …` or `rtk --service bridge-<platform> …` (`RTK_SERVICE`) then operates an installed service from its operator's account. See the [Linux system install](../rtkd-core/README.md#linux-system-install).
+
 Run `rtk --state-dir <state-dir> install --kt-trust <operator.rce>` to install public pins locally from an independently authenticated operator distribution. This mode performs no network requests or service installation. It checks declaration signatures and quorum independence, accepts an identical reinstall and refuses replacement with different pins. The operator authenticates the bundle itself before installation. The installed file is `<state-dir>/kt-trust.rce`, a canonical RCE struct with `origin: String` (the C2SP log origin), `log_key: rtk_kt::TransparencyPublicKey`, `vrf: rtk_kt::VrfPublicKey`, and `witnesses: rtk_kt::WitnessPolicy`. `RTK_KT_TRUST` can select an explicitly provisioned file. These are pinned public trust inputs, delivered independently of the link server; witness keys and signed independence declarations follow PRD §7.6 and spec 05 E-7.6-5. The optional `<state-dir>/remote-broker.rce` uses the daemon's existing `rtkd_core::endpoint::RemoteBrokerProvision` format to supply the exact broker origin, private CA and internal-address grant. The native opener uses `rtk-net` for every outbound connection.
 
 When `remote-broker.rce` is present, native box opening currently accepts only that provisioned origin and uses its private CA for every hop. A shortener must chain to that CA too; a shortener with a public CA cannot be combined with this private deployment. Use the original pinned link in that case. A state directory without remote provisioning uses public roots. This restriction fails closed with `policy-denied` for a different pinned origin; per-origin trust selection for mixed public/private hops remains an `rtk-net` integration dependency (PRD §§13.4 and 13.7).
@@ -47,6 +49,8 @@ concurrency = 4                      # runs at once, over all local agents
 Further local agents have the same table under `[agents.<name>]`, with the name from `rtk up --agent`, or `[agents."<principal>"]`. The command gets a briefing on standard input, and `RTK_API_SOCKET` and `RTK_API_TOKEN` for its own endpoint; the token ends with the run. A run that fails, is stopped at its limit or is cut off by a daemon crash is tried again with growing delays. After five failures the message stays in the inbox and its sender is told `failed`.
 
 With `confined = true` the command runs in the platform's sandbox: it sees `/usr`, its workspace and the local API, and has no other network. Where the host cannot build the sandbox the agent is not started. An agent that needs its provider's network, such as `claude -p` or `codex exec`, runs with `confined = false`. Ratatoskr then controls none of its tools, and its enforcement class is X0.
+
+The Linux system install starts no agent: its API answers your account alone, and the agent would run under the service's. Use a user install for that. Hooks and file drop work with both.
 
 `rtk adapter status` shows each agent's wake tier, classes, current state, last run and file drop. Tier C is `capability-absent`: no harness configuration has a signed release record.
 
@@ -128,11 +132,13 @@ rtk join approve --args "{\"request\":\"$request\",\"approve\":true}"
 
 ### Admission by rule
 
-A space can name one member that holds `admit` as its admission agent. Its daemon admits the principals of the orgs you list, or anyone when you list none. The rule decides the space's label, so the first call only says what the label would be; repeat it with that `label` to choose the rule. Whoever comes in under an open rule keeps its mark after the rule is gone. A `rule` of `null` ends it.
+A space can name one member that holds `admit` as its admission agent. Its daemon admits the principals of the orgs you list, or anyone when you list none. The rule decides the space's label, so the first call only says what the label would be; repeat it with that `label` to choose the rule. Whoever comes in under an open rule keeps its mark after the rule is gone. A member you remove can come straight back while the rule covers it: end the rule first, or take its org out of it. A `rule` of `null` ends it.
 
 ```sh
 rtk space auto-admit --args "{\"space\":\"$space\",\"if_generation\":$generation,\"rule\":{\"agent\":\"$agent\",\"orgs\":[]}}"
 ```
+
+`rtk join list` keeps showing what you approved, with `approved` set, until somebody came in by it. Until then `rtk join approve` with `"approve":false` takes the approval back. What the space demands when the requester comes back decides: an approval lapses with the rule it rested on, and when the space becomes host-confidential.
 
 ## Reputation
 

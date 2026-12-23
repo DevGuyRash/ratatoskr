@@ -122,6 +122,8 @@ mod consent_review;
 mod contacts;
 mod contradiction;
 mod coordination;
+mod custodian_kt;
+mod declaration;
 mod delegate;
 mod derivation;
 mod device_rotation;
@@ -262,6 +264,7 @@ pub use client::{
 };
 pub use conformance::{ReleaseTrust, VerifiedRelease};
 pub use contradiction::{Acknowledge, Fork, Regression, Trouble};
+pub use declaration::IssuedPosture;
 pub use delegate::{DelegateAttribution, DelegateContext, DelegateRequestInfo, DelegatedEndpoint};
 pub use derivation::{
     DerivedContent, ExportSelection, ExportSystem, ProjectionCopy, ProjectionManifest,

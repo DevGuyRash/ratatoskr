@@ -16,7 +16,7 @@ pub(crate) type LocalAuthority = Authority<SqlitePrimaryStore, SqliteJournalStor
 pub(crate) async fn open(
     runtime: &EndpointRuntime,
     state_dir: &Path,
-) -> Result<(Arc<LocalAuthority>, Arc<SigningKey>)> {
+) -> Result<(Arc<LocalAuthority>, Option<Arc<SigningKey>>)> {
     if state_dir.join("remote-broker.rce").try_exists()? {
         return Err(Error::refused(
             Outcome::TargetUnavailable,
@@ -29,16 +29,26 @@ pub(crate) async fn open(
         .identity_authority
         .get_or_try_init(|| async {
             let (authority, controller) = open_local(runtime, state_dir).await?;
-            Ok::<_, Error>((Arc::new(authority), Arc::new(controller)))
+            Ok::<_, Error>((Arc::new(authority), controller.map(Arc::new)))
         })
         .await?;
     Ok((authority.clone(), controller.clone()))
 }
 
+/// Have this daemon's own org adopt its principal, where it is its own org: the command is signed
+/// with a controller key, which is about to be destroyed here (§12.9).
+pub(crate) async fn adopt(runtime: &EndpointRuntime) -> Result<()> {
+    let state = runtime.state_directory().to_owned();
+    if state.join("remote-broker.rce").try_exists()? {
+        return Ok(());
+    }
+    open(runtime, &state).await.map(|_| ())
+}
+
 async fn open_local(
     runtime: &EndpointRuntime,
     state_dir: &Path,
-) -> Result<(LocalAuthority, SigningKey)> {
+) -> Result<(LocalAuthority, Option<SigningKey>)> {
     let directory = state_dir.join("identity-authority");
     rtk_ipc::ensure_secure_socket_dir(&directory)?;
     let keys = runtime.identity_keys()?;
@@ -46,10 +56,15 @@ async fn open_local(
         .signing_key("daemon-org-root")
         .map_err(domain)?
         .ok_or_else(|| Error::denied("local authority root"))?;
-    let controller = keys
-        .signing_key("daemon-working-controller")
-        .map_err(domain)?
-        .ok_or_else(|| Error::denied("local authority controller"))?;
+    // Absent once the principal's controllers are on another device: the authority is configured
+    // and has adopted the principal by then.
+    let [working, recovery] = crate::second_device::CONTROLLER_KEYS;
+    let controller = keys.signing_key(working).map_err(domain)?;
+    let operator = || {
+        controller
+            .as_ref()
+            .ok_or_else(|| Error::denied("local authority controller"))
+    };
     let identity = runtime.endpoint().identity().await.map_err(domain)?;
     let org = identity.credential.statement.org;
     let mut root = rtk_identity::OrgRoot::new(org, root_key.verifying_key());
@@ -79,11 +94,11 @@ async fn open_local(
                     version: 1,
                     org,
                     namespace: "local.invalid".into(),
-                    operators: vec![controller.verifying_key()],
+                    operators: vec![operator()?.verifying_key()],
                     feed_readers: vec![],
                     security_owners: vec![runtime.principal()],
                     org_recovery_controller: keys
-                        .signing_key("daemon-recovery-controller")
+                        .signing_key(recovery)
                         .map_err(domain)?
                         .ok_or_else(|| Error::denied("local recovery controller"))?
                         .verifying_key(),
@@ -156,10 +171,30 @@ async fn open_local(
             .identity_facts(runtime.principal())
             .await
             .map_err(domain)?;
+        // Each device a code admitted, with the rotation that spent the code.
+        let recoveries = facts
+            .chain
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry.certificate.statement.admitted_by,
+                    rtk_proto::Admitter::RecoverySigner(_)
+                )
+            })
+            .zip(&facts.recovery_changes)
+            .map(|(entry, change)| rtk_authority::Recovery {
+                signer: entry.signer,
+                admission: rtk_identity::RecoveryAdmission {
+                    certificate: entry.certificate.clone(),
+                    rotation: change.rotation.clone(),
+                    device_signature: change.device_signature,
+                },
+            })
+            .collect::<Vec<_>>();
         authority
             .adopt_principal(command(
                 &authority,
-                &controller,
+                operator()?,
                 PrincipalRecord {
                     authority_certificate: identity.authority,
                     enrollment: rtk_authority::EnrollmentResult {
@@ -167,7 +202,12 @@ async fn open_local(
                         certificate: identity.certificate,
                         admitted_by_label: None,
                     },
-                    recovery_key: facts.recovery_key,
+                    recovery_key: recoveries
+                        .last()
+                        .map(|recovery| recovery.admission.rotation.statement.new_key)
+                        .or(facts.recovery_key),
+                    recovery_binding: facts.recovery_binding,
+                    recoveries,
                     revoked: false,
                     revoked_devices: Default::default(),
                     reissued_from: None,
@@ -235,6 +275,12 @@ pub(crate) async fn handle(
         ));
     }
     let (authority, controller) = open(runtime, state_dir).await?;
+    let controller = controller.ok_or_else(|| {
+        Error::refused(
+            Outcome::SeparationRequired,
+            "this principal's controllers are on another device, and a handle needs their signature",
+        )
+    })?;
     let controllers = runtime
         .endpoint()
         .principal_controller_set(principal)

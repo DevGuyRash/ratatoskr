@@ -57,6 +57,12 @@ impl SshPublicKey {
         Ok(SshPublicKey(key))
     }
 
+    /// Whether a FIDO authenticator holds the key. [`verify_sshsig`] accepts none of its
+    /// signatures without the authenticator's user-presence flag.
+    pub fn needs_presence(&self) -> bool {
+        matches!(self.0.key_data(), KeyData::SkEd25519(_))
+    }
+
     /// The key's `SHA256:…` fingerprint, as `ssh-keygen -l` prints it.
     pub fn fingerprint(&self) -> String {
         self.0.fingerprint(ssh_key::HashAlg::Sha256).to_string()

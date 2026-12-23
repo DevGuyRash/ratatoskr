@@ -115,7 +115,9 @@ pub struct AgentWorker {
 
 impl AgentWorker {
     /// Start the adapters of `context`'s agents as its active configuration has them.
-    pub async fn start(context: Arc<DispatchContext>) -> Result<Self> {
+    /// `serves_other_account` is the system install (§17.5): its local API answers the operator's
+    /// account alone, so an agent started under the service's own could never use it.
+    pub async fn start(context: Arc<DispatchContext>, serves_other_account: bool) -> Result<Self> {
         let config = context.config.active()?;
         let mut worker = Self {
             stop: CancellationToken::new(),
@@ -154,7 +156,26 @@ impl AgentWorker {
                 state_dir,
                 config,
             };
-            worker.add(&context, agent, &confinement, &slots);
+            let obstacle = if serves_other_account {
+                Some("the system install starts no agent under its service account".to_owned())
+            } else if !agent.config.confined {
+                None
+            } else if agent
+                .config
+                .workspace
+                .as_deref()
+                .is_some_and(|workspace| overlaps(workspace, &context.state_dir))
+            {
+                Some("its workspace holds the daemon's own state".to_owned())
+            } else {
+                confinement.as_ref().err().map(|layer| {
+                    format!(
+                        "this host cannot confine it ({layer}). `confined = false` starts it \
+                         unconfined, as X0"
+                    )
+                })
+            };
+            worker.add(&context, agent, obstacle, &slots);
         }
         Ok(worker)
     }
@@ -163,23 +184,12 @@ impl AgentWorker {
         &mut self,
         context: &Arc<DispatchContext>,
         agent: Agent,
-        confinement: &std::result::Result<(), String>,
+        obstacle: Option<String>,
         slots: &Arc<Semaphore>,
     ) {
         let endpoint = agent.runtime.endpoint();
         endpoint.set_wake_ceiling(agent.config.wake);
-        let exposed = agent
-            .config
-            .workspace
-            .as_deref()
-            .filter(|_| agent.config.confined)
-            .is_some_and(|workspace| overlaps(workspace, &context.state_dir));
-        let confinement = if exposed {
-            &Err("its workspace holds the daemon's own state".to_owned())
-        } else {
-            confinement
-        };
-        let (view, activates) = plan(agent.runtime.principal(), &agent.config, confinement);
+        let (view, activates) = plan(agent.runtime.principal(), &agent.config, obstacle);
         context.lifecycle.adapters.set(view);
         if agent.config.file_drop.is_some() {
             self.tasks.spawn(file_drop::run(
@@ -236,37 +246,28 @@ async fn confinement<'a>(
     Err("agent confinement is not built for this platform".into())
 }
 
-/// The tier an agent really has, and whether a wake starts its command.
+/// The tier an agent really has, and whether a wake starts its command. `obstacle` says why it
+/// cannot be started here.
 fn plan(
     principal: PrincipalId,
     config: &AgentConfig,
-    confinement: &std::result::Result<(), String>,
+    obstacle: Option<String>,
 ) -> (dto::AdapterView, bool) {
-    let refusal = |outcome, reason: String| {
-        Some(dto::AdapterRefusal {
-            wake_tier: config.wake_tier,
-            outcome,
-            reason,
-        })
-    };
     let wanted = matches!(config.wake_tier, WakeTier::C | WakeTier::D) && config.command.is_some();
-    let confined = !config.confined || confinement.is_ok();
-    let activates = wanted && confined;
-    let unavailable = match confinement {
-        Err(layer) if wanted && config.confined => refusal(
-            Outcome::CapabilityAbsent,
-            format!(
-                "the agent cannot be confined ({layer}), so it is not started. `confined = \
-                 false` starts it unconfined, as X0"
-            ),
-        ),
-        _ if config.wake_tier == WakeTier::C => refusal(
-            Outcome::CapabilityAbsent,
+    let activates = wanted && obstacle.is_none();
+    let reason = match obstacle {
+        Some(obstacle) if wanted => Some(format!("the agent is not started: {obstacle}")),
+        _ if config.wake_tier == WakeTier::C => Some(
             "no signed release record lists a harness configuration for tier C in this build"
-                .into(),
+                .to_owned(),
         ),
         _ => None,
     };
+    let unavailable = reason.map(|reason| dto::AdapterRefusal {
+        wake_tier: config.wake_tier,
+        outcome: Outcome::CapabilityAbsent,
+        reason,
+    });
     let mut view = unconfigured(principal);
     view.wake = config.wake;
     view.wake_tier = match config.wake_tier {

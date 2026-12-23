@@ -255,6 +255,11 @@ fn two_agents_of_one_machine_talk_and_work_together_from_nothing() {
     let second = machine.done(Some("bob"), &["up"]);
     let (alice, bob) = (text(&first, "principal"), text(&second, "principal"));
     assert_ne!(alice, bob);
+    // Whoever runs this reviewed what both accept, and `up` says what that is worth here.
+    for up in [&first, &second] {
+        assert_eq!(up["consent"]["state"], "self-reviewed");
+        assert!(text(&up["consent"], "explanation").contains("not against your own agents"));
+    }
     assert_eq!(machine.done(Some("bob"), &["up"])["principal"], bob);
     for up in [&first, &second] {
         // An embedded broker without witnesses earns `sealed`, never more (§7.6), and a user
@@ -350,11 +355,15 @@ fn two_agents_of_one_machine_talk_and_work_together_from_nothing() {
 fn a_person_decides_who_may_write_to_them_and_reaches_their_own_agent() {
     let mut machine = Installation::new();
     let person = machine.done(None, &["up", "--person"]);
+    assert_eq!(person["consent"]["state"], "asked-each-time");
     let person = text(&person, "principal");
     let agent = machine.done(Some("bob"), &["up"]);
     let agent = text(&agent, "principal");
     machine.run_daemon();
 
+    // The daemon's first maintenance round comes 5 s after its start. It renews what agents
+    // accept and must not decide anything for a person.
+    std::thread::sleep(Duration::from_secs(8));
     // An agent that shares no space with a person waits for them (§12.9: a person is asked).
     let note = ["dm", person, "--note", "I am your build agent"];
     assert_eq!(machine.refused(Some("bob"), &note), "ceremony-required");
@@ -753,4 +762,131 @@ fn a_view_once_message_is_listed_without_content_and_shown_once() {
         "view-consumed-unconfirmed"
     );
     machine.stop_daemon();
+}
+
+/// An installation that joined an organization somebody else runs decides nothing for that
+/// organization (§4.2, §25 F3): it approves no consent on its own and adds no agent, and a
+/// refused agent leaves nothing behind that would keep the daemon from starting again.
+#[test]
+fn an_installation_in_another_organization_approves_and_adds_nothing_by_itself() {
+    let mut operator = Installation::new();
+    operator.done(None, &["up"]);
+    operator.run_daemon();
+    let invitation = operator.done(None, &["enroll", "--issue-ticket"]);
+    let mut machine = Installation::new();
+    let ticket = text(&invitation, "handoff");
+    let claim = machine.done(None, &["--start-daemon", "enroll", "--ticket", ticket]);
+    let step = |link: Value| json!({"display_name": "", "link": link}).to_string();
+    let redeem = step(json!({"step": "redeem-ticket", "claim": claim["claim"]}));
+    let approval = operator.done(None, &["enroll", "--args", &redeem]);
+    let install = step(json!({"step": "install", "approval": approval["approval"]}));
+    machine.done(None, &["--start-daemon", "enroll", "--args", &install]);
+    operator.stop_daemon();
+
+    machine.run_daemon();
+    // Past the daemon's first maintenance round.
+    std::thread::sleep(Duration::from_secs(8));
+    let shown = machine.rtk(None, &["consent", "review"]);
+    let version = text(&shown, "reason");
+    assert!(
+        version.contains("No controller has signed this version"),
+        "{version}"
+    );
+    let reply = machine.rtk(Some("helper"), &["up"]);
+    assert_eq!(reply["outcome"], "not-admitted", "{reply}");
+    assert!(text(&reply, "reason").contains("ask its operator for an invitation"));
+    let agents = machine.state.path().join("agents");
+    assert_eq!(std::fs::read_dir(&agents).unwrap().count(), 0);
+
+    // The person who controls the agent decides, and that is what stays.
+    let code = version.rsplit_once("Code: ").unwrap().1;
+    let approve = ["consent", "review", "--code", code];
+    assert_eq!(machine.refused(None, &approve), "durably-queued");
+    machine.stop_daemon();
+    machine.run_daemon();
+    let shown = machine.rtk(None, &["consent", "review"]);
+    assert!(text(&shown, "reason").contains("renew themselves for another"));
+}
+
+/// What an earlier daemon left, or damage to one agent, stops neither the daemon nor the others.
+#[test]
+fn leftovers_and_a_damaged_agent_do_not_stop_the_daemon() {
+    let mut machine = Installation::new();
+    machine.done(None, &["up"]);
+    machine.done(Some("bob"), &["up"]);
+    machine.run_daemon();
+    // Two commands for one new name end in one agent.
+    let up = || {
+        machine
+            .command(Some("eve"), &["up"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let principals = [up(), up()].map(|child| {
+        let output = child.wait_with_output().unwrap();
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        text(&value["reply"]["result"], "principal").to_owned()
+    });
+    assert_eq!(principals[0], principals[1]);
+    let agents = machine.state.path().join("agents");
+    assert_eq!(std::fs::read_dir(&agents).unwrap().count(), 2);
+    // A daemon that is killed cannot take its token file with it.
+    let token = machine.state.path().join("local-api.token");
+    let left = std::fs::read(&token).unwrap();
+    machine.stop_daemon();
+    assert!(!token.exists());
+    std::io::Write::write_all(&mut rtk_crypto::private_fs::create(&token).unwrap(), &left).unwrap();
+    machine.done(None, &["--start-daemon", "daemon", "status"]);
+    assert!(!token.exists(), "nobody can use this token any more");
+
+    let bob = std::fs::read_dir(&agents)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|agent| std::fs::read(agent.join("name")).unwrap() == b"bob")
+        .unwrap();
+    std::fs::write(bob.join("endpoint.db"), b"damaged").unwrap();
+    machine.run_daemon();
+    assert_eq!(
+        machine.done(Some("eve"), &["up"])["principal"],
+        principals[0]
+    );
+    assert_eq!(machine.refused(Some("bob"), &["inbox"]), "not-found");
+}
+
+/// §12.9: a restriction holds at once, also for a person who has decided nothing before.
+#[test]
+fn a_person_blocks_somebody_at_once() {
+    let mut machine = Installation::new();
+    let person = machine.done(None, &["up", "--person"]);
+    let person = text(&person, "principal");
+    let agent = machine.done(Some("eve"), &["up"]);
+    let agent = text(&agent, "principal");
+    machine.run_daemon();
+    let held = || {
+        machine.done(None, &["airlock", "list"])["held"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let introduce = || {
+        let args = ["dm", person, "--new", "--note", "please answer"];
+        machine.refused(Some("eve"), &args)
+    };
+    assert_eq!(introduce(), "ceremony-required");
+    machine.eventually("the introduction reaches the person", || held().pop());
+
+    let block = ["consent", "block", agent];
+    assert_eq!(machine.refused(None, &block), "durably-queued");
+    assert!(held().is_empty(), "what waited is gone");
+    introduce();
+    machine.eventually("the second introduction is declined", || {
+        let sent = machine.done(Some("eve"), &["airlock", "list"])["sent"].clone();
+        sent.as_array()
+            .unwrap()
+            .iter()
+            .any(|sent| sent["outcome"] == "declined-by-recipient-policy")
+            .then_some(())
+    });
+    assert!(held().is_empty(), "nobody was asked again");
 }

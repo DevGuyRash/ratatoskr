@@ -58,15 +58,6 @@ pub struct TrustAnchors {
     pub release_signers: Vec<VerifyingKey>,
 }
 
-impl TrustAnchors {
-    pub(crate) fn root(&self, org: rtk_types::OrgId) -> Result<&OrgRoot> {
-        self.org_roots
-            .iter()
-            .find(|root| root.org() == org)
-            .ok_or(SdkError::Outcome(Outcome::NotAdmitted))
-    }
-}
-
 /// This device's installed identity: its certificate, who signed it, and its principal's
 /// credential with the identity-authority key that issued it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
