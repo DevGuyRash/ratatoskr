@@ -804,6 +804,9 @@ impl rtkd_core::api::ApiExecutor for Control {
     fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.context.changes.subscribe()
     }
+    fn delegates(&self) -> Option<&rtkd_core::delegates::Delegates> {
+        Some(&self.context.delegates)
+    }
 }
 #[cfg(any(unix, windows))]
 async fn run(
@@ -1023,6 +1026,7 @@ async fn run(
             state_dir: state_dir.clone(),
             embedded_broker,
             gateway: Default::default(),
+            delegates: Default::default(),
             join_driver: Default::default(),
             changes,
             tokens: tokens.clone(),
@@ -1040,6 +1044,7 @@ async fn run(
             .agents
             .configure_operational_defaults(config.operational())
             .await?;
+        context.delegates.open(&context).await?;
         context.agents.apply_consent(config.consent()).await?;
         context.agents.attach().await;
         context.resume_joins().await;
@@ -1176,6 +1181,7 @@ async fn run(
                 service.shutdown().await;
             }
         }
+        context.delegates.shutdown().await;
         context.close_joins().await;
         context.lifecycle.shutdown.cancel();
         let _ = admission.await;

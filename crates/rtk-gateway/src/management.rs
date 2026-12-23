@@ -1,14 +1,14 @@
 //! What the operator may ask of a running gateway (PRD §17.4). The requests arrive from the
 //! daemon that started it over inherited pipes, or on the gateway's private local socket
 //! ([`crate::control`]). Neither is ever exposed on the delegates' HTTP listener.
-use crate::{DelegateRegistration, Error, Gateway, Result, launch::GatewayConfig};
+use crate::{DelegateRegistration, Error, Gateway, Result, launch::GatewayConfig, session::report};
 use rtk_sdk::services::{
     api::{OperationId, Request, dto},
     crypto::{self, rand_core::RngCore},
     ipc, policy,
     types::{DelegateClass, HasOutcome, Outcome, PrincipalId, ProposalId, RequestId, Timestamp},
 };
-use std::{path::Path, sync::Arc};
+use std::{collections::BTreeSet, path::Path, sync::Arc};
 
 const LIMIT: usize = dto::MAX_JSON_BYTES;
 
@@ -187,21 +187,18 @@ fn join_view(progress: rtk_sdk::JoinProgress) -> Result<serde_json::Value> {
 }
 
 /// End a delegate: nothing it sends or has queued is taken from here on, and the members' list
-/// of who receives plaintext loses it.
+/// of who receives plaintext loses it. The gateway is the only one that ever accepted its
+/// credential, so its own durable record is what ends it.
 async fn revoke(gateway: &Gateway, principal: PrincipalId) -> Result<serde_json::Value> {
-    gateway.auth.revoke(principal).await?;
+    let ended = gateway.auth.revoke(principal).await?;
     if let Err(error) = gateway.publish_inventory().await {
-        crate::session::report(
+        report(
             "members were not yet told of a revoked delegate",
             &error.outcome,
         );
     }
-    // The SDK persists the local hold but has no principal-journal receipt.
-    // Do not invent the generation/sequence required by Committed.
-    Err(Error::new(
-        Outcome::OutcomeUnknown { reason: None },
-        "delegate revoked locally; sequenced revocation receipt unavailable",
-    ))
+    let delegate = ended.ok_or(Outcome::NotFound)?;
+    delegate_view(&delegate, dto::DelegateState::Revoked, None)
 }
 
 pub(crate) async fn view(gateway: &Gateway) -> Result<serde_json::Value> {
@@ -228,33 +225,36 @@ async fn create(
     state: &Path,
     input: dto::DelegateCreateRequest,
 ) -> Result<serde_json::Value> {
-    if input.class != DelegateClass::Gd {
+    let (Some(DelegateClass::Gd), Some(principal), None) =
+        (input.class, input.principal, &input.program)
+    else {
+        return Err(Outcome::UnsupportedForReachClass.into());
+    };
+    // This gateway's custodian and its remote tools stay below the floor for secret uses (§7.11).
+    if !input.secrets.is_empty() {
         return Err(Outcome::UnsupportedForReachClass.into());
     }
-    let threads = std::collections::BTreeSet::from([gateway
-        .endpoint
-        .space_info(input.space)
-        .await?
-        .main_thread]);
+    let threads: BTreeSet<_> = if input.threads.is_empty() {
+        [gateway.endpoint.space_info(input.space).await?.main_thread].into()
+    } else {
+        input.threads.into_iter().collect()
+    };
+    let rights: BTreeSet<_> = input.rights.into_iter().collect();
     let capability = gateway
         .endpoint
-        .delegate_capability(
-            input.space,
-            threads.clone(),
-            input.rights.into_iter().collect(),
-            input.expiry,
-        )
+        .delegate_capability(input.space, threads.clone(), rights.clone(), input.expiry)
         .await?;
     // The capability names a key of this device that the members learn in the space's sequence.
     gateway.broker.flush();
     let token =
         policy::CapabilityToken::from_bytes(capability.0).map_err(|e| Error::from(e.outcome()))?;
     let registration = DelegateRegistration {
-        principal: input.principal,
+        principal,
         holder: gateway.endpoint.device_key(),
         signature_key: None,
         space: input.space,
         threads,
+        rights,
         assistant: None,
         services: Vec::new(),
         expires: Some(input.expiry),
@@ -266,41 +266,62 @@ async fn create(
     // Members learn of the delegate before it can read anything (§7.10). AuthStore then holds it
     // to the bearer ceiling and to the gateway's current authority.
     gateway.announce(&registration).await?;
-    gateway.auth.register(registration, token).await?;
+    gateway.auth.register(registration.clone(), token).await?;
     let mut id = [0; 16];
     crypto::OsRng.fill_bytes(&mut id);
     let proposal = ProposalId::from_bytes(id);
     let directory = state.join("delegate-handoffs");
+    let expiry = input.expiry;
     gateway
         .pool
-        .submit(move || -> Result<()> {
-            use std::io::Write;
-            crate::custodian::secure_dir(&directory)?;
-            let mut expiry_file =
-                crypto::private_fs::create(directory.join(format!("{proposal}.expires")))
-                    .map_err(|_| Error::from(Outcome::Failed))?;
-            let expiry_bytes = rtk_sdk::services::codec::to_vec(&input.expiry)
-                .map_err(|_| Error::from(Outcome::Malformed))?;
-            expiry_file
-                .write_all(&expiry_bytes)
-                .and_then(|()| expiry_file.sync_all())
-                .map_err(|_| Error::from(Outcome::Failed))?;
-            // Commit the expiry marker before the bearer so a crash cannot strand a token
-            // that the expiry sweep cannot identify.
-            let mut file = crypto::private_fs::create(directory.join(proposal.to_string()))
-                .map_err(|_| Error::from(Outcome::Failed))?;
-            file.write_all(bearer.as_bytes())
-                .and_then(|()| file.sync_all())
-                .map_err(|_| Error::from(Outcome::Failed))?;
-            crypto::private_fs::sync_directory(directory)
-                .map_err(|_| Error::from(Outcome::Failed))?;
-            Ok(())
-        })?
+        .submit(move || hand_off(&directory, proposal, expiry, &bearer))?
         .await??;
+    delegate_view(&registration, dto::DelegateState::Active, Some(proposal))
+}
+
+/// Leave the credential in a private file for whoever hands it to the agent.
+fn hand_off(directory: &Path, proposal: ProposalId, expiry: Timestamp, bearer: &str) -> Result<()> {
+    use std::io::Write;
+    let failed = |_| Error::from(Outcome::Failed);
+    crate::custodian::secure_dir(directory)?;
+    let write = |name: String, bytes: &[u8]| -> Result<()> {
+        let mut file = crypto::private_fs::create(directory.join(name)).map_err(failed)?;
+        file.write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(failed)
+    };
+    // The expiry marker comes before the bearer, so that a crash cannot strand a credential that
+    // the expiry sweep cannot identify.
+    let expiry =
+        rtk_sdk::services::codec::to_vec(&expiry).map_err(|_| Error::from(Outcome::Malformed))?;
+    write(format!("{proposal}.expires"), &expiry)?;
+    write(proposal.to_string(), bearer.as_bytes())?;
+    crypto::private_fs::sync_directory(directory).map_err(failed)
+}
+
+fn delegate_view(
+    delegate: &DelegateRegistration,
+    state: dto::DelegateState,
+    credential_proposal: Option<ProposalId>,
+) -> Result<serde_json::Value> {
     serde_json::to_value(dto::DelegateView {
-        principal: input.principal,
-        class: input.class,
-        credential_proposal: proposal,
+        principal: delegate.principal,
+        class: DelegateClass::Gd,
+        space: delegate.space,
+        threads: delegate.threads.iter().copied().collect(),
+        rights: delegate.rights.iter().cloned().collect(),
+        secrets: Vec::new(),
+        expires: delegate.expires.unwrap_or(Timestamp::UNIX_EPOCH),
+        state,
+        credential_proposal,
+        credential_file: None,
+        started: false,
+        isolation: "isolated by the gateway's process and network boundary; compromise of the \
+                    gateway exposes every delegate under it"
+            .into(),
+        isolation_unavailable: None,
+        exit: None,
+        output: None,
     })
     .map_err(|_| Error::from(Outcome::Malformed))
 }

@@ -205,6 +205,7 @@ pub fn exchange(
         Request::GatewayStatus(args) => Box::pin(unary::<ops::GatewayStatus>(client, args)),
         Request::GatewayStop(args) => Box::pin(unary::<ops::GatewayStop>(client, args)),
         Request::DelegateCreate(args) => Box::pin(unary::<ops::DelegateCreate>(client, args)),
+        Request::DelegateList(args) => Box::pin(unary::<ops::DelegateList>(client, args)),
         Request::DelegateRevoke(args) => Box::pin(unary::<ops::DelegateRevoke>(client, args)),
         Request::CallList(args) => Box::pin(unary::<ops::CallList>(client, args)),
         Request::CallStart(args) => Box::pin(unary::<ops::CallStart>(client, args)),

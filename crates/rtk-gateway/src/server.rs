@@ -794,6 +794,7 @@ fn message_view(read: PreparedGatewayRead) -> Result<dto::MessageView> {
     Ok(dto::MessageView {
         message: read.message,
         author: read.author,
+        on_behalf_of: None,
         thread: read.thread,
         kind,
         text,

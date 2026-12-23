@@ -819,6 +819,7 @@ fn snapshot_view(
     Ok(rtk_api::dto::MessageView {
         message: message.message,
         author: message.author,
+        on_behalf_of: None,
         thread: message.thread,
         kind,
         text,

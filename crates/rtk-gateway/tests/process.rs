@@ -676,6 +676,7 @@ async fn scenario(mut env: Env) {
                 signature_key: Some(holder.to_bytes()),
                 space,
                 threads: [thread].into(),
+                rights: Default::default(),
                 assistant: None,
                 services: vec!["scripted fetch client".into()],
                 expires: None,
@@ -713,6 +714,7 @@ async fn scenario(mut env: Env) {
             signature_key: None,
             space,
             threads: [thread].into(),
+            rights: Default::default(),
             assistant: None,
             services: vec!["scripted R1 fetch client".into()],
             expires: None,
@@ -1539,9 +1541,12 @@ async fn scenario(mut env: Env) {
         &mut input,
         &mut output,
         ManagementRequest::DelegateCreate(dto::DelegateCreateRequest {
-            principal: created_principal,
-            class: rtk_types::DelegateClass::Gd,
+            principal: Some(created_principal),
+            class: Some(rtk_types::DelegateClass::Gd),
             space,
+            threads: Vec::new(),
+            secrets: Vec::new(),
+            program: None,
             rights: vec![rtk_policy::Right::new("read").unwrap()],
             expiry: pki.now().saturating_add(DurationMs::from_mins(5)),
         }),
@@ -1586,18 +1591,14 @@ async fn scenario(mut env: Env) {
     let revoked = managed_call(
         &mut input,
         &mut output,
-        ManagementRequest::DelegateRevoke(dto::PrincipalRequest {
+        ManagementRequest::DelegateRevoke(dto::DelegateRevokeRequest {
             principal: created_principal,
+            exited: false,
         }),
     )
     .await;
-    assert_eq!(revoked["reply"]["outcome"], "outcome-unknown");
-    assert!(
-        revoked["reply"]["reason"]
-            .as_str()
-            .unwrap()
-            .contains("revoked locally")
-    );
+    assert_eq!(revoked["reply"]["status"], "completed", "{revoked}");
+    assert_eq!(revoked["reply"]["result"]["state"], "revoked");
     let denied = http(
         &network,
         format!("{origin}/v1/operations/message.read"),
@@ -1647,7 +1648,7 @@ async fn scenario(mut env: Env) {
         .await
         .unwrap();
     let revoked: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(revoked["reply"]["outcome"], "outcome-unknown");
+    assert_eq!(revoked["reply"]["result"]["state"], "revoked", "{revoked}");
     let read = http(
         &network,
         format!("{origin}/v1/operations/message.read"),

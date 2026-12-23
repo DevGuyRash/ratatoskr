@@ -8,7 +8,7 @@ use rtk_sdk::services::{
     Ed25519VerifyingKey, codec,
     crypto::{ComputePool, VerifyingKey},
     http_signatures,
-    policy::{CapabilityToken, OperationRequest},
+    policy::{CapabilityToken, OperationRequest, Right},
     store::{EndpointStore, StoreError},
     types::{HasOutcome, Outcome, PrincipalId, RequestId, SpaceId, ThreadId, Timestamp},
 };
@@ -30,6 +30,9 @@ pub struct DelegateRegistration {
     pub space: SpaceId,
     /// The threads its capability is scoped to; it sees and touches no other.
     pub threads: BTreeSet<ThreadId>,
+    /// What its capability was made with, for the operator to read. The capability decides.
+    #[serde(default)]
+    pub rights: BTreeSet<Right>,
     pub assistant: Option<Assistant>,
     pub services: Vec<String>,
     /// The credential expiry when the trusted provisioner knows it. File-configured
@@ -616,12 +619,14 @@ pub fn parse_authorization(headers: &http::HeaderMap) -> Result<Zeroizing<Vec<u8
 
 impl AuthStore {
     /// Permanently revoke this principal's registrations and queued delegated operations.
-    pub async fn revoke(&self, principal: PrincipalId) -> Result<()> {
+    /// Returns the latest of them, if it had any.
+    pub async fn revoke(&self, principal: PrincipalId) -> Result<Option<DelegateRegistration>> {
         let _transition = self.transitions.lock().await;
         self.endpoint.set_delegate_revoked(principal, true).await?;
         let private = self.private.clone();
         let now = self.endpoint.now();
-        self.compute
+        Ok(self
+            .compute
             .submit(move || {
                 private.with_txn(|tx| {
                     let records = {
@@ -637,6 +642,7 @@ impl AuthStore {
                         rows.collect::<std::result::Result<Vec<_>, _>>()
                             .map_err(store_error)?
                     };
+                    let mut latest: Option<DelegateRegistration> = None;
                     for (key, bytes) in records {
                         let mut record = decode_record(&bytes)?;
                         if record.registration.principal == principal {
@@ -644,13 +650,18 @@ impl AuthStore {
                             record.operator_revoked = true;
                             record.revoked_at = Some(now);
                             put(tx, &key, &record)?;
+                            if latest
+                                .as_ref()
+                                .is_none_or(|held| held.expires < record.registration.expires)
+                            {
+                                latest = Some(record.registration);
+                            }
                         }
                     }
-                    Ok(())
+                    Ok(latest)
                 })
             })?
-            .await??;
-        Ok(())
+            .await??)
     }
 
     pub async fn registrations(&self) -> Result<Vec<DelegateRegistration>> {

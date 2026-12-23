@@ -264,6 +264,21 @@ impl PlatformReport {
         }
     }
 }
+/// What a delegate of this class is separated from, and what it is not (§12.5).
+pub fn delegate_isolation(class: DelegateClass) -> &'static str {
+    match class {
+        DelegateClass::D1 => {
+            "scoped-plaintext delegate; parent compromise exposes parent and delegate content"
+        }
+        DelegateClass::D2 => {
+            "parent-state delegate; attribution only, no confidentiality separation"
+        }
+        DelegateClass::D3 => "own device and MLS leaf",
+        DelegateClass::Gd => {
+            "remote scoped gateway delegate; gateway compromise exposes all delegate content"
+        }
+    }
+}
 fn reported<T>(class: T, label: &'static str, construction_id: &'static str) -> ClassReport<T> {
     ClassReport {
         class,
@@ -304,27 +319,14 @@ pub fn classify(host: &HostProbe, context: ClassContext<'_>) -> PlatformReport {
     );
     let confined = x.class == EnforcementClass::X2;
     let delegate = match context.delegate {
-        DelegatePlacement::Member => reported(
-            DelegateClass::D3,
-            "own device and MLS leaf",
-            "member-endpoint",
-        ),
-        DelegatePlacement::RemoteGateway => reported(
-            DelegateClass::Gd,
-            "remote scoped gateway delegate; gateway compromise exposes all delegate content",
-            "remote-scoped-gateway",
-        ),
-        DelegatePlacement::Local if confined => reported(
-            DelegateClass::D1,
-            "scoped-plaintext delegate; parent compromise exposes parent and delegate content",
-            "linux-userns-landlock-seccomp",
-        ),
-        _ => reported(
-            DelegateClass::D2,
-            "parent-state delegate; attribution only, no confidentiality separation",
-            "none",
-        ),
+        DelegatePlacement::Member => (DelegateClass::D3, "member-endpoint"),
+        DelegatePlacement::RemoteGateway => (DelegateClass::Gd, "remote-scoped-gateway"),
+        DelegatePlacement::Local if confined => {
+            (DelegateClass::D1, "linux-userns-landlock-seccomp")
+        }
+        _ => (DelegateClass::D2, "none"),
     };
+    let delegate = reported(delegate.0, delegate_isolation(delegate.0), delegate.1);
     let x2_reason = if row.is_some_and(|row| row.sandbox_built) {
         match &host.sandbox.failed_layer {
             Some(layer) => format!("Linux sandbox construction failed at {layer}"),

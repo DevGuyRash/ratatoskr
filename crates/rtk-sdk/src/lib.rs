@@ -158,6 +158,7 @@ mod lineage;
 pub mod links;
 pub use label_state::{LabelStateSnapshot, SpaceInventories};
 pub mod local_broker;
+mod local_delegate;
 mod mention;
 mod monetary;
 mod native_broker;
@@ -268,6 +269,7 @@ pub use identity_link::{DeviceSetNotice, LinkProposal};
 pub use join::{JoinHandoff, JoinIntent, JoinRequestInfo};
 pub use join_flow::{JoinDriver, JoinProgress, JoinStatus};
 pub use keys::{DEVICE_KEY, SealedLocal, WRAP_KEY};
+pub use local_delegate::{DelegateEnd, DelegateScope, LocalDelegate, delegate_principal};
 pub use mention::{ALL_MEMBERS_ROLE, RoleMembership};
 pub use ops::{
     ApprovalRequest, LocatorResolution, MentionResult, NoticeView, Quoted, RegisterValue,

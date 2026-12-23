@@ -1,7 +1,7 @@
 //! How `rtk` and `rtk-mcp` reach the daemon of an installation, and as which of its agents (PRD
 //! §4.9, §17.5): the one that is running for this account, or one started for the caller alone.
 
-use crate::{DaemonLease, SurfaceClient, SurfaceError};
+use crate::{DaemonLease, Route, SurfaceClient, SurfaceError};
 use rtk_types::{HasOutcome as _, Outcome};
 use std::path::Path;
 
@@ -60,23 +60,21 @@ pub async fn connect(
 async fn act_as(owner: &SurfaceClient, agent: Agent<'_>) -> Result<SurfaceClient, SurfaceError> {
     let token = rtk_ipc::BearerToken::from_authorization(owner.authorization.clone())
         .map_err(|_| SurfaceError::Authentication)?;
-    let credential = rtkd_core::api::named_local_agent(
-        &owner.socket,
-        owner.expected_uid,
-        &token,
-        agent.name,
-        agent.create,
-    )
-    .await
-    .map_err(|error| match error.outcome() {
-        Outcome::NotFound => SurfaceError::NoAgent,
-        Outcome::Malformed => SurfaceError::Malformed,
-        Outcome::PolicyDenied => SurfaceError::Authentication,
-        _ => SurfaceError::TargetUnavailable,
-    })?;
+    let Route::Socket { path, uid } = &owner.route else {
+        return Err(SurfaceError::Malformed);
+    };
+    let credential =
+        rtkd_core::api::named_local_agent(path, *uid, &token, agent.name, agent.create)
+            .await
+            .map_err(|error| match error.outcome() {
+                Outcome::NotFound => SurfaceError::NoAgent,
+                Outcome::Malformed => SurfaceError::Malformed,
+                Outcome::PolicyDenied => SurfaceError::Authentication,
+                _ => SurfaceError::TargetUnavailable,
+            })?;
     Ok(SurfaceClient::new(
-        &owner.socket,
-        owner.expected_uid,
+        path,
+        *uid,
         credential.authorization.as_str(),
     ))
 }

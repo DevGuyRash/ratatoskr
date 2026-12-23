@@ -95,6 +95,51 @@ impl Endpoint {
         ) {
             return Err(Outcome::Malformed.into());
         }
+        self.publish_destination(space, destination, removed).await
+    }
+
+    /// Declare that this member hands content of `space` to delegates of `class` on its own
+    /// machine (§12.5). A class stays declared once it was: a member that uses short-lived
+    /// delegates does not announce each one. `None` when it is declared already.
+    pub async fn publish_delegate_class(
+        &self,
+        space: SpaceId,
+        class: rtk_types::DelegateClass,
+    ) -> Result<Option<OutboxId>> {
+        let mut destination = Destination {
+            id: rtk_labels::inventory::DestinationId([0; 16]),
+            name: format!("local delegates of class {class}"),
+            kind: rtk_labels::inventory::DestinationKind::Delegate { class },
+            placement: rtk_labels::inventory::Placement::EndpointLocal,
+        };
+        destination.id = destination
+            .expected_id()
+            .map_err(|error| SdkError::from(error.outcome()))?;
+        let id = destination.id;
+        let declared = self
+            .run(move |ctx| {
+                Ok(records(ctx, space)?.iter().any(|inventory| {
+                    let declaration = &inventory.statement.declaration.statement;
+                    declaration.device == ctx.inner.device
+                        && declaration.destinations.iter().any(|held| held.id == id)
+                }))
+            })
+            .await?;
+        if declared {
+            return Ok(None);
+        }
+        self.publish_destination(space, destination, false)
+            .await
+            .map(Some)
+    }
+
+    /// Republish this device's declaration with one destination added or removed.
+    async fn publish_destination(
+        &self,
+        space: SpaceId,
+        destination: Destination,
+        removed: bool,
+    ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
             let old = records(ctx, space)?.into_iter().find(|inventory| {

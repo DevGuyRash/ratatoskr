@@ -742,24 +742,92 @@
     "operation": "delegate.create",
     "reply": {
       "result": {
-        "class": "GD",
-        "credential_proposal": "proposal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "class": "D1",
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "threads": [
+          "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        "rights": [
+          "read",
+          "send"
+        ],
+        "secrets": [],
+        "expires": 5000,
+        "state": "active",
+        "credential_proposal": null,
+        "credential_file": null,
+        "started": true,
+        "isolation": "a separate confined process",
+        "isolation_unavailable": null,
+        "exit": null,
+        "output": null
       },
       "status": "completed"
     },
-    "schema": "cli.json.delegate.create/2"
+    "schema": "cli.json.delegate.create/3"
+  },
+  "delegate.list": {
+    "operation": "delegate.list",
+    "reply": {
+      "result": {
+        "delegates": [
+          {
+            "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "class": "D1",
+            "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "threads": [
+              "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            ],
+            "rights": [
+              "read",
+              "send"
+            ],
+            "secrets": [],
+            "expires": 5000,
+            "state": "exited",
+            "credential_proposal": null,
+            "credential_file": null,
+            "started": true,
+            "isolation": "a separate confined process",
+            "isolation_unavailable": null,
+            "exit": 0,
+            "output": "done"
+          }
+        ]
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.delegate.list/1"
   },
   "delegate.revoke": {
     "operation": "delegate.revoke",
     "reply": {
       "result": {
-        "generation": 3,
-        "seq": 7
+        "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "class": "D1",
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "threads": [
+          "thread:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        "rights": [
+          "read",
+          "send"
+        ],
+        "secrets": [],
+        "expires": 5000,
+        "state": "revoked",
+        "credential_proposal": null,
+        "credential_file": null,
+        "started": true,
+        "isolation": "a separate confined process",
+        "isolation_unavailable": null,
+        "exit": null,
+        "output": null
       },
       "status": "completed"
     },
-    "schema": "cli.json.delegate.revoke/2"
+    "schema": "cli.json.delegate.revoke/3"
   },
   "device.get": {
     "operation": "device.get",
