@@ -124,6 +124,9 @@ impl Recipient {
     pub(crate) fn public(&self) -> X25519Public {
         self.public
     }
+    pub(crate) fn hpke(&self) -> &X25519Secret {
+        &self.hpke
+    }
 }
 
 /// How many replaced recipient keys a custodian still answers to. A policy older than that many
@@ -432,9 +435,6 @@ impl CustodianKeys {
         PrincipalId::from_bytes(id)
     }
 
-    pub(crate) fn hpke(&self) -> &X25519Secret {
-        &self.hpke
-    }
     pub(crate) fn device(&self) -> &SigningKey {
         &self.device
     }
