@@ -134,13 +134,145 @@ pub(crate) struct Publisher {
     cycle: tokio::sync::Mutex<()>,
 }
 
-pub(crate) fn network(
+/// The operator's route to the witnesses.
+pub fn network(
     config: &WitnessNetwork,
     endpoints: &[String],
     clock: Arc<dyn rtk_env::Clock>,
 ) -> BrokerResult<rtk_net::Network> {
     rtk_net::Network::https(endpoints, &config.ca, &config.internal_destinations, clock)
         .map_err(|error| BrokerError::refused(error.outcome()))
+}
+
+/// Have the witnesses of `policy` co-sign `checkpoint` over C2SP tlog-witness (§7.6), registering
+/// the log where it is new, and return it once enough independent ones did. A witness that is
+/// unreachable or answers wrongly does not count. `consistency` proves growth from the head a
+/// witness holds; `running` stops between requests.
+pub async fn cosign<F>(
+    network: &rtk_net::Network,
+    policy: &rtk_kt::WitnessPolicy,
+    log_key: &rtk_kt::TransparencyPublicKey,
+    checkpoint: CheckpointNote,
+    now: impl Fn() -> rtk_types::Timestamp,
+    running: impl Fn() -> BrokerResult<()>,
+    consistency: impl Fn(LogHead) -> F,
+) -> BrokerResult<CheckpointNote>
+where
+    F: Future<Output = BrokerResult<Vec<u8>>>,
+{
+    let hash =
+        data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(checkpoint.head().origin.as_bytes()));
+    let mut combined = checkpoint.clone();
+    for witness in &policy.witnesses {
+        running()?;
+        let endpoint = witness.cosigning_endpoint.trim_end_matches('/');
+        let old = request(
+            network,
+            &format!("{endpoint}/{hash}/checkpoint"),
+            Vec::new(),
+        )
+        .await;
+        let old = match old {
+            Ok(response) if response.status == http::StatusCode::OK => {
+                let Ok(note) = CheckpointNote::from_note(response.body.to_vec()) else {
+                    continue;
+                };
+                if note.head().origin != checkpoint.head().origin
+                    || note.verify_log_signature(log_key).is_err()
+                {
+                    continue;
+                }
+                note.head().clone()
+            }
+            Ok(response) if response.status == http::StatusCode::NOT_FOUND => {
+                #[derive(Serialize)]
+                struct Registration<'a> {
+                    origin: &'a str,
+                    key: rtk_kt::TransparencyPublicKey,
+                }
+                let registration = serde_json::to_vec(&Registration {
+                    origin: &checkpoint.head().origin,
+                    key: log_key.clone(),
+                })
+                .map_err(|_| BrokerError::refused(Outcome::Malformed))?;
+                running()?;
+                if !matches!(request(network, &format!("{endpoint}/register"), registration).await, Ok(response) if response.status == http::StatusCode::OK)
+                {
+                    continue;
+                }
+                LogHead::empty(checkpoint.head().origin.clone())?
+            }
+            _ => continue,
+        };
+        let old_size = old.size;
+        let Ok(proof) = consistency(old).await else {
+            continue;
+        };
+        let body = rtk_kt::AddCheckpointRequest {
+            old_size,
+            consistency_proof: proof,
+            checkpoint: checkpoint.as_bytes().to_vec(),
+        }
+        .to_bytes()?;
+        running()?;
+        let response = match request(network, &format!("{endpoint}/add-checkpoint"), body).await {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        if response.status != http::StatusCode::OK {
+            continue;
+        }
+        let mut bytes = checkpoint.as_bytes().to_vec();
+        bytes.extend_from_slice(&response.body);
+        let Ok(observed) = CheckpointNote::from_note(bytes) else {
+            continue;
+        };
+        for signature in observed.signatures() {
+            if let Ok(cosignature) = rtk_kt::Cosignature::from_note_signature(signature)
+                && cosignature.verify(observed.text(), &witness.public_key)
+            {
+                combined = combined.with_signature(signature.clone())?;
+            }
+        }
+    }
+    rtk_kt::evaluate_freshness(
+        &combined,
+        None,
+        &[],
+        policy,
+        now(),
+        rtk_types::defaults::KT_MAX_STALENESS,
+        &checkpoint.head().origin,
+        log_key,
+    )?
+    .require_fresh(now())?;
+    Ok(combined)
+}
+
+async fn request(
+    network: &rtk_net::Network,
+    url: &str,
+    body: Vec<u8>,
+) -> BrokerResult<rtk_net::HttpResponse> {
+    network
+        .send(
+            rtk_net::HttpRequest::new(
+                if body.is_empty() {
+                    http::Method::GET
+                } else {
+                    http::Method::POST
+                },
+                rtk_net::Destination::parse(url).map_err(|e| BrokerError::refused(e.outcome()))?,
+                zeroize::Zeroizing::new(body),
+            ),
+            rtk_net::Limits {
+                response_bytes: 20_000,
+                ..Default::default()
+            },
+            rtk_net::SendProgress::default(),
+        )
+        .await
+        .map_err(|e| BrokerError::refused(e.outcome()))
 }
 
 impl Publisher {
@@ -245,132 +377,32 @@ impl Publisher {
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
-        let hash = data_encoding::HEXLOWER
-            .encode(&rtk_crypto::sha256(checkpoint.head().origin.as_bytes()));
-        let mut combined = checkpoint.clone();
-        for witness in &self.config.policy.witnesses {
-            shared.check_running()?;
-            let endpoint = witness.cosigning_endpoint.trim_end_matches('/');
-            let old = self
-                .request(&format!("{endpoint}/{hash}/checkpoint"), Vec::new())
-                .await;
-            let old = match old {
-                Ok(response) if response.status == http::StatusCode::OK => {
-                    let Ok(note) = CheckpointNote::from_note(response.body.to_vec()) else {
-                        continue;
-                    };
-                    if note.head().origin != checkpoint.head().origin
-                        || note
-                            .verify_log_signature(&shared.keys.kt_log().public_key())
-                            .is_err()
-                    {
-                        continue;
-                    }
-                    note.head().clone()
-                }
-                Ok(response) if response.status == http::StatusCode::NOT_FOUND => {
-                    #[derive(Serialize)]
-                    struct Registration<'a> {
-                        origin: &'a str,
-                        key: rtk_kt::TransparencyPublicKey,
-                    }
-                    let registration = serde_json::to_vec(&Registration {
-                        origin: &checkpoint.head().origin,
-                        key: shared.keys.kt_log().public_key(),
-                    })
-                    .map_err(|_| BrokerError::refused(Outcome::Malformed))?;
-                    shared.check_running()?;
-                    if !matches!(self.request(&format!("{endpoint}/register"), registration).await, Ok(response) if response.status == http::StatusCode::OK)
-                    {
-                        continue;
-                    }
-                    LogHead::empty(checkpoint.head().origin.clone())?
-                }
-                _ => continue,
-            };
-            let publisher = shared
-                .publisher
-                .clone()
-                .ok_or_else(|| BrokerError::refused(Outcome::TargetUnavailable))?;
-            let kt_log = shared.kt.clone();
-            let old_head = old.clone();
-            let proof = crate::space::run_compute(shared, move || {
-                if kt {
-                    return kt_log.consistency(&old_head);
-                }
-                Ok(publisher
-                    .log
-                    .lock()
-                    .map_err(|_| BrokerError::refused(Outcome::Failed))?
-                    .consistency(&old_head)?)
-            })
-            .await;
-            let Ok(proof) = proof else { continue };
-            let request = rtk_kt::AddCheckpointRequest {
-                old_size: old.size,
-                consistency_proof: proof,
-                checkpoint: checkpoint.as_bytes().to_vec(),
-            }
-            .to_bytes()?;
-            shared.check_running()?;
-            let response = match self
-                .request(&format!("{endpoint}/add-checkpoint"), request)
-                .await
-            {
-                Ok(r) => r,
-                Err(_) => continue,
-            };
-            if response.status != http::StatusCode::OK {
-                continue;
-            }
-            let mut bytes = checkpoint.as_bytes().to_vec();
-            bytes.extend_from_slice(&response.body);
-            let Ok(observed) = CheckpointNote::from_note(bytes) else {
-                continue;
-            };
-            for signature in observed.signatures() {
-                if let Ok(cosignature) = rtk_kt::Cosignature::from_note_signature(signature)
-                    && cosignature.verify(observed.text(), &witness.public_key)
-                {
-                    combined = combined.with_signature(signature.clone())?;
-                }
-            }
-        }
-        rtk_kt::evaluate_freshness(
-            &combined,
-            None,
-            &[],
+        let log = shared.publisher.clone();
+        cosign(
+            &self.network,
             &self.config.policy,
-            shared.now(),
-            rtk_types::defaults::KT_MAX_STALENESS,
-            &checkpoint.head().origin,
             &shared.keys.kt_log().public_key(),
-        )?
-        .require_fresh(shared.now())?;
-        Ok(combined)
-    }
-
-    async fn request(&self, url: &str, body: Vec<u8>) -> BrokerResult<rtk_net::HttpResponse> {
-        self.network
-            .send(
-                rtk_net::HttpRequest::new(
-                    if body.is_empty() {
-                        http::Method::GET
-                    } else {
-                        http::Method::POST
-                    },
-                    rtk_net::Destination::parse(url)
-                        .map_err(|e| BrokerError::refused(e.outcome()))?,
-                    zeroize::Zeroizing::new(body),
-                ),
-                rtk_net::Limits {
-                    response_bytes: 20_000,
-                    ..Default::default()
-                },
-                rtk_net::SendProgress::default(),
-            )
-            .await
-            .map_err(|e| BrokerError::refused(e.outcome()))
+            checkpoint,
+            || shared.now(),
+            || shared.check_running(),
+            |old| {
+                let publisher = log.clone();
+                let kt_log = shared.kt.clone();
+                crate::space::run_compute(shared, move || {
+                    if kt {
+                        return kt_log.consistency(&old);
+                    }
+                    Ok(publisher
+                        .as_ref()
+                        .ok_or_else(|| BrokerError::refused(Outcome::TargetUnavailable))?
+                        .log
+                        .lock()
+                        .map_err(|_| BrokerError::refused(Outcome::Failed))?
+                        .consistency(&old)?)
+                })
+            },
+        )
+        .await
     }
 
     pub(crate) async fn publish<P, J>(

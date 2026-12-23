@@ -65,6 +65,7 @@ pub mod process;
 pub mod recovery;
 #[cfg(any(unix, windows))]
 pub mod release;
+pub mod release_desk;
 #[cfg(any(unix, windows))]
 pub mod renewal;
 #[cfg(any(unix, windows))]

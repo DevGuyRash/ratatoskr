@@ -150,4 +150,10 @@ fn used_entries_must_turn_default_features_off() {
 fn the_dependency_manifest_covers_the_workspace() {
     let packages = packages().expect("cargo metadata");
     assert_eq!(check_workspace(&root(), &packages), Ok(Vec::new()));
+    let mut unassessed = packages[0].clone();
+    unassessed.name = "rtk-new".into();
+    assert_eq!(
+        check_workspace(&root(), &[unassessed]),
+        Ok(vec!["rtk-new has no row in docs/COMPONENTS.md".to_owned()])
+    );
 }

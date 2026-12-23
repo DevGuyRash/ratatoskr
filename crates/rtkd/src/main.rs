@@ -8,6 +8,8 @@ use std::{io::Read, path::PathBuf, sync::Arc};
 
 #[cfg(all(any(unix, windows), feature = "broker"))]
 mod server;
+#[cfg(any(unix, windows))]
+mod release;
 
 #[derive(Parser)]
 #[command(name = "rtkd", version)]
@@ -384,6 +386,31 @@ enum Command {
         channel: PathBuf,
         #[arg(long)]
         install: PathBuf,
+    },
+    /// Sign, log and publish releases of this software, as one of the parties who may (§7.8).
+    #[cfg(any(unix, windows))]
+    #[command(subcommand)]
+    Release(release::Step),
+    /// Sign this witness's declaration, write the configuration `rtkd witness` runs with, and
+    /// print the record that others pin.
+    #[cfg(any(unix, windows))]
+    WitnessConfigure {
+        #[arg(long)]
+        state_dir: PathBuf,
+        /// JSON: name, operator, infrastructure, endpoint and independence.
+        #[arg(long)]
+        declaration: PathBuf,
+        /// The first log to witness; others register themselves.
+        #[arg(long)]
+        log_origin: String,
+        /// That log's public key, as `release log-key` prints it.
+        #[arg(long)]
+        log_key: PathBuf,
+        #[arg(long)]
+        listen: std::net::SocketAddr,
+        /// The TLS certificate chain in DER, the server's own first.
+        #[arg(long = "certificate", required = true)]
+        certificates: Vec<PathBuf>,
     },
     /// Provision an encrypted witness role key and print its public C2SP key.
     #[cfg(any(unix, windows))]
@@ -835,6 +862,26 @@ fn entry() -> Result<()> {
             serde_json::to_writer(std::io::stdout().lock(), &keys)
                 .map_err(|_| Error::refused(Outcome::Failed, "authority public keys output"))
         }
+        #[cfg(any(unix, windows))]
+        Command::Release(step) => release::run(step),
+        #[cfg(any(unix, windows))]
+        Command::WitnessConfigure {
+            state_dir,
+            declaration,
+            log_origin,
+            log_key,
+            listen,
+            certificates,
+        } => release::print(&rtkd_core::roles::configure_witness(
+            &state_dir,
+            release::read(&declaration)?,
+            rtkd_core::roles::WitnessLogRegistration {
+                origin: log_origin,
+                key: release::read(&log_key)?,
+            },
+            listen,
+            release::files(&certificates)?,
+        )?),
         #[cfg(any(unix, windows))]
         Command::WitnessKey { state_dir, name } => {
             let key =
