@@ -259,7 +259,7 @@ fn entry() -> Result<()> {
             rtkd_core::custody::run,
         ));
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if matches!(cli.command, Command::ExtHost) {
         let bootstrap = rtkd_core::supervisor::read_child_bootstrap(ProcessRole::ExtHost)?;
         return runtime()?.block_on(rtkd_core::supervisor::run_child(
@@ -610,7 +610,7 @@ fn entry() -> Result<()> {
             }
             #[cfg(not(all(any(unix, windows), feature = "opaque")))]
             let _ = web_session_state;
-            #[cfg(all(unix, feature = "notify"))]
+            #[cfg(all(any(unix, windows), feature = "notify"))]
             {
                 let (Some(state_dir), Some(config)) = (state_dir, config) else {
                     return Err(Error::refused(
@@ -640,7 +640,7 @@ fn entry() -> Result<()> {
                 };
                 runtime()?.block_on(run(state_dir, daemon, seed, false, Some(role)))
             }
-            #[cfg(not(all(unix, feature = "notify")))]
+            #[cfg(not(all(any(unix, windows), feature = "notify")))]
             {
                 let _ = (platform, state_dir, config, token_stdin);
                 Err(Error::refused(
