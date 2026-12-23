@@ -53,6 +53,8 @@ pub struct JoinRequestData {
     pub client_class: rtk_types::ClientClass,
     pub note: String,
     pub expires: Timestamp,
+    /// Who the requester is, for an approver that never met it.
+    pub card: Option<crate::IdentityCard>,
 }
 impl Statement for JoinRequestData {
     fn statement_class(&self) -> StatementClass {
@@ -543,6 +545,11 @@ pub(crate) fn open_join_request_ctx(
         &request.envelope,
     )?;
     let value: Signed<JoinRequestData> = rtk_codec::from_slice(&bytes)?;
+    if let Some(card) = value.statement.card.clone()
+        && card.principal() == request.requester
+    {
+        card.take(ctx)?;
+    }
     value.verify(&crate::facts::device_key(
         ctx.tx,
         ctx.now,
@@ -581,6 +588,7 @@ pub(crate) fn seal_join_request_ctx(
             client_class: identity.certificate.statement.client_class,
             note,
             expires: ctx.now.saturating_add(DurationMs::from_days(14)),
+            card: crate::IdentityCard::of(ctx, requester)?,
         },
         ctx.inner.keys().signing(),
     )?;

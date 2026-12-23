@@ -6,163 +6,17 @@
 
 mod common;
 
-use std::sync::Arc;
-
+use common::world::*;
 use common::{Member, WAIT, loopback_network};
-use rtk_broker::config::OperatorConfig;
-use rtk_broker::{BrokerBuilder, BrokerKeys, Leases, ProviderPush, TrustAnchor};
-use rtk_crypto::{KeyClass, SeededRng, SigningKey};
 use rtk_links::{linkbox, machine::State, snapshot::Snapshot, urls::OpenUrl};
 use rtk_net::{Destination, Limits};
 use rtk_policy::SpaceTemplate;
 use rtk_proto::PrincipalKind;
 use rtk_sdk::{
-    BrokerClient, SpaceKind, WssConnector,
+    BrokerClient, SpaceKind,
     links::{DropSpec, LinkCreate, LinkCredential},
 };
-use rtk_store::{SqliteJournalStore, SqlitePrimaryStore};
-use rtk_testkit::TestCa;
 use rtk_types::{DurationMs, HasOutcome, LinkLevel, MessageRef, Outcome, SpaceId};
-
-struct World {
-    primary: SqlitePrimaryStore,
-    pki: common::Pki,
-    alice: Member,
-    client: BrokerClient,
-    broker: rtk_broker::Broker<SqlitePrimaryStore, SqliteJournalStore>,
-    ca: TestCa,
-    port: u16,
-    _dir: tempfile::TempDir,
-}
-
-impl World {
-    fn origin(&self) -> String {
-        format!("https://127.0.0.1:{}", self.port)
-    }
-
-    /// The network of a holder with no membership: it trusts the test CA and nothing else.
-    fn holder(&self) -> rtk_net::Network {
-        loopback_network(&self.ca, self.pki.clock.clone(), &[self.port])
-    }
-
-    /// Fetch the served box exactly as `rtk open` does: only the public URL leaves the host.
-    async fn fetch(&self, url: &str, redeem: bool) -> Result<Vec<u8>, rtk_links::Error> {
-        let mut open = OpenUrl::parse(url).unwrap();
-        rtk_links::client::fetch_box(&self.holder(), &mut open, redeem)
-            .await
-            .map(|bytes| bytes.to_vec())
-    }
-}
-
-async fn world() -> World {
-    broker_world(PrincipalKind::Human, rtk_types::KeyCustody::PrincipalHeld).await
-}
-
-async fn broker_world(kind: PrincipalKind, custody: rtk_types::KeyCustody) -> World {
-    let pki = broker_pki();
-    let alice = Member::enroll_with_custody(&pki, 311, kind, pki.feeds(1), custody).await;
-    connect_world(pki, alice).await
-}
-
-fn broker_pki() -> common::Pki {
-    let mut pki = common::system_pki();
-    // The endpoint pins the broker's key: derive both from one seed.
-    let mut seed = [0u8; 32];
-    rtk_crypto::hkdf_sha256(
-        b"ratatoskr.broker.keys/1",
-        &[31; 32],
-        b"ratatoskr.broker.signing",
-        &mut seed,
-    )
-    .unwrap();
-    pki.broker = SigningKey::generate(&mut SeededRng::from_seed(seed), KeyClass::Broker);
-    pki
-}
-
-async fn connect_world(pki: common::Pki, alice: Member) -> World {
-    let dir = tempfile::tempdir().unwrap();
-    let ca = TestCa::new();
-    let keys = BrokerKeys::from_seed(&[31; 32], "sdk-links-test").unwrap();
-    let leases = Leases::single(keys.broker_id());
-    let primary = SqlitePrimaryStore::open(dir.path().join("primary.db")).unwrap();
-    let broker = BrokerBuilder::new(
-        primary.clone(),
-        SqliteJournalStore::open(dir.path().join("authority.db")).unwrap(),
-        SqliteJournalStore::open(dir.path().join("evidence.db")).unwrap(),
-        keys,
-        leases,
-        pki.clock.clone(),
-        Arc::new(ca.issue_localhost().server_config()),
-        "127.0.0.1:0".parse().unwrap(),
-        rtk_broker::operator_statement(&OperatorConfig {
-            independence: Default::default(),
-            gateway_configs: Vec::new(),
-            operator: "SDK integration fixture".into(),
-            jurisdiction: "test".into(),
-            client_ip_retention: "test lifetime".into(),
-            session_log_retention: "test lifetime".into(),
-            audit_log_retention: "test lifetime".into(),
-            delivery_record_retention: "test lifetime".into(),
-            link_webhook_log_retention: "test lifetime".into(),
-            join_request_retention: "test lifetime".into(),
-            call_metadata_retention: "test lifetime".into(),
-            at_rest_encryption: "test fixture only".into(),
-            backup_retention_days: None,
-            legal_demand_policy: "test fixture only".into(),
-            transparency_report_cadence: "test fixture only".into(),
-            roles: Vec::new(),
-            inclusion: None,
-        }),
-        Arc::new(ProviderPush::new(None, None)),
-        dir.path().join("state"),
-    )
-    .trust(vec![TrustAnchor {
-        org: pki.org,
-        root: pki.root.verifying_key(),
-        authorities: vec![pki.authority_cert.clone()],
-        namespace: None,
-        probationary: false,
-    }])
-    .start()
-    .await
-    .unwrap();
-    let identity = alice.endpoint.identity().await.unwrap();
-    broker
-        .kt_append(
-            rtk_kt::LookupIdentifier::Principal(alice.principal),
-            rtk_kt::KtEntry {
-                principal: alice.principal,
-                devices: vec![identity.certificate.statement.clone()],
-                custodian_keys: Vec::new(),
-                credentials: vec![identity.credential.statement.clone()],
-                controller_set: identity.credential.statement.controller_set.clone(),
-                attributes: Vec::new(),
-            },
-            pki.now(),
-        )
-        .unwrap();
-    let port = broker.local_addr().port();
-    let client = BrokerClient::start_bootstrap(
-        alice.endpoint.clone(),
-        WssConnector::new(
-            loopback_network(&ca, pki.clock.clone(), &[port]),
-            Destination::parse(&format!("wss://127.0.0.1:{port}/v1/ws")).unwrap(),
-            Limits::default(),
-        ),
-    );
-    client.connected(WAIT).await.unwrap();
-    client.register_endpoint_state().await.unwrap();
-    World {
-        primary,
-        pki,
-        alice,
-        client,
-        broker,
-        ca,
-        port,
-        _dir: dir,
-    }
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_deposed_sequencer_cannot_authorize_a_grant() {
@@ -436,11 +290,6 @@ impl World {
             .unwrap()
             .state
     }
-}
-
-async fn shutdown(world: World) {
-    world.client.stop().await.ok();
-    world.broker.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -833,22 +682,6 @@ async fn a_burn_of_an_included_message_ends_serving() {
 // it into the room, and the broker redeems only once the screened message is in hand.
 // ---------------------------------------------------------------------------------------------
 
-async fn bare_space(world: &World) -> SpaceId {
-    bare_space_of(world, SpaceTemplate::Team).await
-}
-
-async fn bare_space_of(world: &World, template: SpaceTemplate) -> SpaceId {
-    let endpoint = &world.alice.endpoint;
-    let space = endpoint
-        .create_space(world.pki.template(template), SpaceKind::Group)
-        .await
-        .unwrap();
-    endpoint.publish_space(&world.client, space).await.unwrap();
-    world.client.register_endpoint_state().await.unwrap();
-    world.client.flush();
-    space
-}
-
 fn drop_input(space: SpaceId, level: LinkLevel, uses: u32, world: &World) -> LinkCreate {
     LinkCreate {
         space,
@@ -1198,40 +1031,6 @@ async fn a_deposit_made_while_the_receiver_was_away_is_taken_when_posted_again()
     assert_eq!(world.redemptions(&boxed).await, 1);
     assert_eq!(world.externals(space).await, 1);
     shutdown(world).await;
-}
-
-/// Another principal, a member of `space`, with its own session.
-async fn second_member(world: &World, space: SpaceId, seed: u64) -> (Member, BrokerClient) {
-    let bob = Member::enroll(&world.pki, seed, PrincipalKind::Agent).await;
-    let identity = bob.endpoint.identity().await.unwrap();
-    world
-        .broker
-        .kt_append(
-            rtk_kt::LookupIdentifier::Principal(bob.principal),
-            rtk_kt::KtEntry {
-                principal: bob.principal,
-                devices: vec![identity.certificate.statement.clone()],
-                custodian_keys: Vec::new(),
-                credentials: vec![identity.credential.statement.clone()],
-                controller_set: identity.credential.statement.controller_set.clone(),
-                attributes: Vec::new(),
-            },
-            world.pki.now(),
-        )
-        .unwrap();
-    let port = world.port;
-    let client = BrokerClient::start(
-        bob.endpoint.clone(),
-        WssConnector::new(
-            loopback_network(&world.ca, world.pki.clock.clone(), &[port]),
-            Destination::parse(&format!("wss://127.0.0.1:{port}/v1/ws")).unwrap(),
-            Limits::default(),
-        ),
-    );
-    client.connected(WAIT).await.unwrap();
-    common::introduce(&world.alice, &bob).await;
-    common::join(&world.pki, &world.alice, &world.client, &bob, space).await;
-    (bob, client)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

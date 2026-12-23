@@ -603,7 +603,8 @@ impl Endpoint {
                 let decided = self
                     .run_changed(move |ctx| {
                         let (device, key, handoff) = open(ctx, space, sender, &bytes)?;
-                        let JoinHandoff::Invitation(invitation) = handoff else {
+                        // The two people of a direct space showed their cards in the step itself.
+                        let JoinHandoff::Invitation(invitation, _) = handoff else {
                             return Err(Outcome::Malformed.into());
                         };
                         let statement = &invitation.statement;
@@ -800,7 +801,7 @@ impl Endpoint {
                     if current.is_empty() {
                         return Err(Outcome::PolicyInputStale.into());
                     }
-                    let handoff = JoinHandoff::Invitation(*invitation);
+                    let handoff = JoinHandoff::Invitation(*invitation, Vec::new());
                     let sealed = seal(ctx, space, recipient, &current, handoff)?;
                     put_sent(ctx, space, &at(Phase::Submit(sealed)))
                 })
