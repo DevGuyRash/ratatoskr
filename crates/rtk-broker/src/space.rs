@@ -567,6 +567,9 @@ struct ClaimRecord {
 struct JoinPending {
     requester: PrincipalId,
     approver: Option<PrincipalId>,
+    /// The device that approved: it alone holds the invitation, so it alone answers the offer.
+    #[serde(default)]
+    approver_device: Option<DeviceId>,
     expires: Timestamp,
     phase: JoinPhase,
     /// Handoffs are retained until expiry so a requester can reconnect after receiving a reply.
@@ -3991,8 +3994,10 @@ where
 
     /// How often a principal joins spaces is limited per identity and per org (§13.3), whoever
     /// admits it. Only a join its device signed for, as this broker or its home validated it, is
-    /// charged to it: anybody can name a principal in an Add. The rest of a commit is charged to
-    /// the committer, once. A further device of a present member is no join.
+    /// charged to it, and one signature once: anybody can name a principal in an Add, and whoever
+    /// admitted it holds what it signed. The rest of a commit is charged to the committer, once.
+    /// Everybody in a commit is charged, or nobody. A further device of a present member is no
+    /// join.
     async fn limit_joins(
         &self,
         caller: &Caller,
@@ -4000,6 +4005,7 @@ where
         validations: &[Signed<crate::identity_admission::ValidatedAdmission>],
         now: Timestamp,
     ) -> BrokerResult<()> {
+        const CATEGORY: &str = "join";
         let members = self.roster.principals();
         let joining: BTreeSet<_> = commit
             .adds
@@ -4007,25 +4013,42 @@ where
             .map(|added| added.statement.principal)
             .filter(|principal| !members.contains(principal))
             .collect();
-        let mut signed = BTreeMap::new();
-        for validation in validations {
-            let permission = &validation.statement.permission.statement;
-            signed.insert(permission.principal, permission.org);
-        }
         let (limiter, rates) = (&self.shared.limiter, &self.shared.rates);
-        let mut allowed = joining
-            .iter()
-            .all(|principal| signed.contains_key(principal))
-            || limiter.allow_identity("join-unsigned", caller, rates.joins, rates, now);
+        let mut checks = Vec::new();
+        let mut unsigned = false;
         for principal in joining {
-            let Some(org) = signed.get(&principal) else {
+            let signed = validations
+                .iter()
+                .map(|validation| &validation.statement.permission)
+                .find(|permission| permission.statement.principal == principal);
+            let Some(permission) = signed else {
+                unsigned = true;
                 continue;
             };
-            let probationary = self.shared.probationary(*org, principal).await?;
-            let joiner = (principal, *org, probationary);
-            allowed = allowed && limiter.allow_principal("join", joiner, rates.joins, rates, now);
+            let org = permission.statement.org;
+            let once = crate::limits::Subject::Permission(rtk_crypto::sha256(&encode(permission)?));
+            // A home answers only for principals that are its own.
+            let elsewhere = self.shared.kt.entry(principal).is_some_and(|entry| {
+                entry
+                    .credentials
+                    .iter()
+                    .all(|credential| credential.org != org)
+            });
+            if elsewhere || limiter.charged(CATEGORY, once.clone(), now) {
+                unsigned = true;
+                continue;
+            }
+            let probationary = self.shared.probationary(org, principal).await?;
+            let joiner = crate::limits::Subject::Principal(principal);
+            checks.extend(rates.shares(joiner, org, probationary, rates.joins));
+            let left = permission.statement.expires.saturating_since(now);
+            checks.push((once, crate::config::Rate::new(1, left.as_millis())));
         }
-        if !allowed {
+        if unsigned {
+            let adder = crate::limits::Subject::Adder(caller.principal);
+            checks.extend(rates.shares(adder, caller.org, caller.probationary, rates.joins));
+        }
+        if !limiter.allow(CATEGORY, &checks, now) {
             return Err(BrokerError::Overloaded {
                 retry_after: DurationMs::from_millis(rates.joins.per_ms),
             });
@@ -4147,6 +4170,7 @@ where
                         return Err(BrokerError::refused(Outcome::PolicyDenied));
                     }
                     value.approver = Some(caller.principal);
+                    value.approver_device = Some(caller.device);
                     // The response is opaque to the broker. A decline is still durable in the
                     // requester slot; the requester stops at that terminal handoff, and the
                     // approver cannot overwrite it because the phase has advanced.
@@ -4170,7 +4194,12 @@ where
                     };
                 }
                 JoinPhase::AwaitWelcome => {
-                    if Some(caller.principal) != value.approver || recipient != value.requester {
+                    if Some(caller.principal) != value.approver
+                        || value
+                            .approver_device
+                            .is_some_and(|device| device != caller.device)
+                        || recipient != value.requester
+                    {
                         return Err(BrokerError::refused(Outcome::PolicyDenied));
                     }
                     value.responses.insert(recipient, response);
@@ -4282,6 +4311,7 @@ where
             readmission: rejoining,
             requester: caller.principal,
             approver: None,
+            approver_device: None,
             expires: now.saturating_add(DurationMs::from_days(14)),
             phase: JoinPhase::AwaitApproval,
             responses: BTreeMap::new(),
